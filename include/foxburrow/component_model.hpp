@@ -421,7 +421,7 @@ protected:
                         is_streamed ? DeviceCopy::Form::Streamed
                                     : DeviceCopy::Form::Full,
                         stream_total_bytes_);
-        if (g.has_ledger()) {
+        if (g.has_residency()) {
             ComponentTenancy re;
             re.family         = family_;
             re.subkind        = subkind_;

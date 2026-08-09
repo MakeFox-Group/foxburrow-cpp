@@ -4850,14 +4850,14 @@ void handle_one_request(
                 for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
                     const auto& card =
                         foxburrow::Gpus::instance().lane(static_cast<int>(i)).card();
-                    if (!card.has_ledger()) continue;
+                    if (!card.has_residency()) continue;
                     nlohmann::json j;
                     j["index"]            = i;              // logical worker (lane)
                     j["cuda_index"]       = card.cuda_index();       // physical card
                     j["store_id"]         = card.residency_store_id();
                     j["device"]           = card.device().str();
-                    j["total_vram_bytes"] = card.ledger_total_vram();
-                    j["free_vram_bytes"]  = card.ledger_free_vram();
+                    j["total_vram_bytes"] = card.arena_total_vram();
+                    j["free_vram_bytes"]  = card.arena_free_vram();
                     j["resident_bytes"]   = card.resident_bytes();
 
                     // The ledger. budget is the static usable cap; available is
@@ -5079,10 +5079,10 @@ void handle_one_request(
                         foxburrow::Gpus::instance().lane(static_cast<int>(i)).card();
                     nlohmann::json g;
                     g["index"] = i;
-                    if (card.has_ledger()) {
+                    if (card.has_residency()) {
                         g["device"] = card.device().str();
-                        g["vram"]["free"]     = card.ledger_free_vram();
-                        g["vram"]["total"]    = card.ledger_total_vram();
+                        g["vram"]["free"]     = card.arena_free_vram();
+                        g["vram"]["total"]    = card.arena_total_vram();
                         g["vram"]["resident"] = card.resident_bytes();
                     }
                     if (i < wsts.size()) {

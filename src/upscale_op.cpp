@@ -107,7 +107,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     if (tile_size == 0) {
         std::size_t budget = SIZE_MAX;
         Gpu& card = Gpus::instance().card(device.index());
-        const bool reg = device.is_cuda() && card.has_ledger();
+        const bool reg = device.is_cuda() && card.has_residency();
         // EVICT-BEFORE-SIZE (Blocker 2): the old budget = (avail+evictable)*0.90
         // sized the first tile for a near-empty card, then allocated it on a FULL
         // card → first tile malloc failed → the pre-throw OOM observer fired

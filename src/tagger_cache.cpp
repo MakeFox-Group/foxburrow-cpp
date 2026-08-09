@@ -397,7 +397,7 @@ void TaggerCache::pin_model(const std::string& name, torch::Device device) {
     if (token != kNoTenant) {
         if (device.is_cuda()) {
             Gpu& g = Gpus::instance().card(device.index());
-            if (g.has_ledger()) g.pin_model(token, true);
+            if (g.has_residency()) g.pin_model(token, true);
         }
     }
 }

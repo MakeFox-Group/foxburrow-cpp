@@ -75,7 +75,7 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
     // correct here because a co-scheduled generation job can fill the card
     // AFTER placement.
     torch::Tensor probs;
-    if (Gpus::instance().card(device.index()).has_ledger() && device.is_cuda()) {
+    if (Gpus::instance().card(device.index()).has_residency() && device.is_cuda()) {
         namespace cca = c10::cuda::CUDACachingAllocator;
         const int didx = device.index();
 
@@ -229,7 +229,7 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
             return outs.back().squeeze(0).squeeze(0);
         };
         if (Gpu& card = Gpus::instance().card(device.index());
-            card.has_ledger() && device.is_cuda()) {
+            card.has_residency() && device.is_cuda()) {
             logit = (run)();
         } else {
             logit = run();
@@ -297,7 +297,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     // resident VLM is protected. The pre-throw OOM observer means reactive
     // recovery alone can't keep "0 throws"; the with_oom_recovery wrap is residual.
     Gpu& vlm_card = Gpus::instance().card(device.index());
-    const bool reg = vlm_card.has_ledger();
+    const bool reg = vlm_card.has_residency();
     TenancyPins cap_resv;
     if (reg) {
         std::unordered_set<TenantId> keep;

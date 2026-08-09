@@ -43,10 +43,16 @@ inline void allocate_storage_on(torch::nn::Module& m,
     //
     // The layout hash is computed from the very module we are about to fill, so
     // two checkpoints of the same component hash identically and land in the
-    // same slot. begin_fill resets that slot's cursor, so the walk below hands
-    // every tensor back the address it had last time: a swap becomes a memcpy
-    // over live bytes with no cudaMalloc, no cudaFree, and no second copy
-    // resident while the first is still referenced.
+    // same slot. Committing the fill resets that slot's cursor, so the walk
+    // below hands every tensor back the address it had last time: a swap becomes
+    // a memcpy over live bytes with no cudaMalloc, no cudaFree, and no second
+    // copy resident while the first is still referenced.
+    //
+    // PLAN, EVICT, THEN COMMIT -- and that order is the whole correctness
+    // argument. Committing first overwrites bytes while the displaced tenant's
+    // module is still alive and its tensors still point into them. The result
+    // is a fully black render, and because it is deterministic it hashes
+    // identically on every run, so an md5 comparison passes it.
     struct FillScope {
         fb::Arena* a = nullptr;
         ~FillScope() { if (a != nullptr) a->end_fill(); }
@@ -56,34 +62,26 @@ inline void allocate_storage_on(torch::nn::Module& m,
         if (auto* arena = fb::FbCudaAllocator::instance().arena(dev.index())) {
             const auto lay = module_layout(m, float_dtype);
             const auto& tenant = fb::WeightTenantScope::current();
-            if (auto rep = arena->begin_fill(lay.hash, lay.bytes,
-                                             lay.tensor_count, tenant)) {
+            if (auto plan = arena->plan_fill(lay.hash, lay.bytes, tenant)) {
+                // 1. EVICT FOR REAL. forget_label runs the displaced tenancy's
+                //    unload hook, which drops the owner's module and releases
+                //    the tensors referencing this slot. Only after that is the
+                //    memory genuinely ours to overwrite.
+                if (!plan->must_evict.empty()) {
+                    residency_of(dev.index()).forget_label(plan->must_evict);
+                    spdlog::info("[fb-slot] dev={} key=0x{:x} REFILL {} -> {} "
+                                 "({} MiB, no allocation)",
+                                 dev.index(), plan->key, plan->must_evict, tenant,
+                                 plan->slot_bytes >> 20);
+                }
+                // 2. COMMIT. Resets the cursor so the walk reproduces the layout.
+                arena->commit_fill(*plan, tenant);
                 _fb_fill.a = arena;
                 spdlog::debug("[fb-slot] dev={} key=0x{:x} base=+0x{:x} cap={}MiB "
                               "n={} tenant={}{}",
-                              dev.index(), rep->key, rep->base, rep->slot_bytes >> 20,
-                              lay.tensor_count, tenant,
-                              rep->same_tenant ? " (already resident)" : "");
-
-                // MAKE THE LEDGER AGREE. A slot refill physically overwrites the
-                // previous tenant, but GpuLedger owns residency and never saw an
-                // eviction -- so it would keep reporting the displaced checkpoint
-                // as resident, skip its next load, and run the job against
-                // whatever now occupies those bytes. That is a fully black
-                // render, and it hashes identically every time.
-                //
-                // Retiring the displaced label here is the bridge that keeps the
-                // two views one fact. It goes away entirely when the ledger does:
-                // then the slot IS residency and there is nothing to reconcile.
-                if (!rep->evicted.empty()) {
-                    fb::notify_slot_evicted(dev.index(), rep->evicted);
-                }
-                if (rep->refill) {
-                    spdlog::info("[fb-slot] dev={} key=0x{:x} REFILL {} -> {} "
-                                  "({} MiB, no allocation)",
-                                  dev.index(), rep->key, rep->evicted, tenant,
-                                  rep->slot_bytes >> 20);
-                }
+                              dev.index(), plan->key, plan->base,
+                              plan->slot_bytes >> 20, lay.tensor_count, tenant,
+                              plan->resident ? " (already resident)" : "");
             }
         }
     }

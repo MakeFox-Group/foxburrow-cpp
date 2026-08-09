@@ -1729,7 +1729,7 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     // alloc. Anima's DiT/Qwen are HOT (is_hot_component), so the selector never evicts them; it
     // shrinks the tile instead. The DiT stays resident for the following dit_sample.
     int tile = kMaxEncodeTileLatent, enc_tile_batch = 1;
-    if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_ledger()) {
+    if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_residency()) {
         card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
                                          // free_vram() reflects what a fresh alloc can actually get
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
@@ -1738,7 +1738,7 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
         const std::unordered_set<TenantId> active_sel = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
-        auto choice = pick_vae_tile_encode(card, card.ledger_free_vram(), Himg, Wimg,
+        auto choice = pick_vae_tile_encode(card, card.arena_free_vram(), Himg, Wimg,
                                            /*requested_tile_batch=*/1, active_sel,
                                            kMaxEncodeTileLatent, /*allow_whole_frame=*/false);
         tile = choice.tile_size;
@@ -1780,7 +1780,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     // driver-free), capped at 96 latent. Anima DiT/Qwen are HOT so the selector never evicts them —
     // it shrinks the tile under pressure. 0 ⇒ whole-frame.
     int tile = 0, dec_tile_batch = 1;
-    if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_ledger()) {
+    if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_residency()) {
         card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
                                          // free_vram() reflects what a fresh alloc can actually get
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
@@ -1794,7 +1794,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         // charges 2048 for the same tile — so it sized against a budget ~1.9x
         // looser than admission would enforce and could choose a tile the
         // reservation then refused. One constant now feeds both.
-        auto choice = pick_vae_tile_decode(card, card.ledger_free_vram(), Hlat * 8, Wlat * 8,
+        auto choice = pick_vae_tile_decode(card, card.arena_free_vram(), Hlat * 8, Wlat * 8,
                                            /*requested_tile_batch=*/1, active_sel,
                                            /*max_tile_latent=*/96, /*allow_whole_frame=*/true,
                                            vram_coeff::kAnimaVaeDecodeTilePxBpp);

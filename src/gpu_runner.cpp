@@ -594,7 +594,7 @@ void GpuRunner::loop() {
             bool cancelled_in_retry = false;
             if (is_oom(e)) {
                 std::size_t freed = 0;
-                if (lane_.card().has_ledger()) {
+                if (lane_.card().has_residency()) {
                     // Active-set fix (all four design verdicts flagged the old
                     // hard_teardown({})): protect THIS work's own model
                     // components so the teardown doesn't evict the very tensors

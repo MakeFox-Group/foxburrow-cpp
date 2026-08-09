@@ -164,7 +164,7 @@ protected:
         // floor while logging the max, so an operator read one MiB figure in the
         // load line and a different one on /vram for the same entry.
         DeviceCopy copy(model, measured);
-        if (g.has_ledger()) {
+        if (g.has_residency()) {
             ComponentTenancy re;
             re.family  = "vae";
             re.subkind = subkind_;

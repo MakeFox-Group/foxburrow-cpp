@@ -950,7 +950,7 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
     // decoder chunks temporally, so a shortfall must not throw the way the
     // weights do.
     if (activation_bytes) {
-        if (Gpu& card = Gpus::instance().card(device_.index()); card.has_ledger()) {
+        if (Gpu& card = Gpus::instance().card(device_.index()); card.has_residency()) {
             const std::size_t avail = card.available_bytes();
             if (activation_bytes > avail)
                 card.evict_for(activation_bytes - avail, h3_active({vvae_token_}));

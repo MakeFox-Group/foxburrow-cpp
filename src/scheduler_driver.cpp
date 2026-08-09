@@ -234,7 +234,7 @@ SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
             // heavily loaded even though its stage COUNT is 1 — the count-blind load piled jobs onto a
             // filling GPU and deadlocked it (B2). used = ceil - available so the most-free GPU wins.
             std::size_t used = 0;
-            if (gpu.has_ledger()) {
+            if (gpu.has_residency()) {
                 const std::size_t avail = gpu.available_bytes();
                 constexpr std::size_t CEIL = static_cast<std::size_t>(64) << 30;   // 64 GiB > any card
                 used = (avail != SIZE_MAX && CEIL > avail) ? (CEIL - avail) : 0;

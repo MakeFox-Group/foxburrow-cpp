@@ -917,7 +917,7 @@ TenancyPins Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
     // tokens so they're never evicted mid-stage. Returns an RAII reservation
     // the caller must hold across the forward.
     Gpu& card = Gpus::instance().card(impl_->device.index());
-    if (!card.has_ledger()) return {};
+    if (!card.has_residency()) return {};
     // Sort EVERY component: keep-set members are hard-active (never a victim
     // mid-stage), the rest are soft-active. Flux2 previously built only the
     // hard set and left its other components fully evictable, unlike Z-Image

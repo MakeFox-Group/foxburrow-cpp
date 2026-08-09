@@ -97,7 +97,7 @@ public:
     static Gpu* ledger_card(torch::Device device) {
         if (!device.is_cuda()) return nullptr;
         Gpu& g = Gpus::instance().card(device.index());
-        return g.has_ledger() ? &g : nullptr;
+        return g.has_residency() ? &g : nullptr;
     }
 
     // Get-or-load the value for `key` on `device`. On a HIT the cached shared_ptr

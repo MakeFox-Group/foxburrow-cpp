@@ -103,7 +103,7 @@ protected:
         const std::size_t footprint = loaded->bytes;
 
         DeviceCopy copy(loaded, footprint);
-        if (g.has_ledger()) {
+        if (g.has_residency()) {
             ComponentTenancy re;
             re.family  = "bgremover";
             re.subkind = "birefnet";

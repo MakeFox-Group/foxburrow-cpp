@@ -86,7 +86,7 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     // contract is "callers take max(...) so the registry never under-counts",
     // which UnetModel and ComponentModel already follow.
     DeviceCopy copy(model, measured);
-    if (g.has_ledger()) {
+    if (g.has_residency()) {
         ComponentTenancy re;
         re.family         = "sdxl";
         re.subkind        = subkind_;
@@ -226,7 +226,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         constexpr std::size_t kCap    = 2048ull * 1024 * 1024;
         constexpr std::size_t kFloor  = 128ull * 1024 * 1024;
         std::size_t budget = 0;
-        if (g.has_ledger()) {
+        if (g.has_residency()) {
             const std::size_t avail = g.available_bytes();
             const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
             budget = std::clamp<std::size_t>(hdr, kFloor, kCap);
@@ -263,7 +263,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                  dev.str(), label_, ms, measured / (1024.0 * 1024.0));
 
     DeviceCopy copy(model, measured);
-    if (g.has_ledger()) {
+    if (g.has_residency()) {
         ComponentTenancy re;
         re.family         = "sdxl";
         re.subkind        = "unet";

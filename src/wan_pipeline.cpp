@@ -933,7 +933,7 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     if (do_cfg) {
         const std::size_t extra_once = static_cast<std::size_t>(
             vram_coeff::kWanDitGateBpp * static_cast<double>(g.effective_pixels()));
-        if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_ledger())
+        if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_residency())
             batch_cfg = card.available_bytes() == SIZE_MAX
                      || card.available_bytes() > extra_once;
     }

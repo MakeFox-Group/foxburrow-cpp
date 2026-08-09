@@ -452,7 +452,7 @@ EsrganResult sdxl_esrgan_upscale(
     // here is what picked tile=1024 on a card with 11.7 GiB resident and
     // hard-OOM'd on a 534 MiB alloc.
     Gpu& esrgan_card = Gpus::instance().card(esrgan_dev.index());
-    const bool esrgan_ledger = esrgan_card.has_ledger();
+    const bool esrgan_ledger = esrgan_card.has_residency();
     std::size_t esrgan_budget;
     if (esrgan_ledger && esrgan_card.available_bytes() != SIZE_MAX) {
         esrgan_budget = esrgan_card.available_bytes();
@@ -538,7 +538,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
         const int in_w = static_cast<int>(img01.size(3));
         auto choice = pick_vae_tile_encode(
             Gpus::instance().card(mgr.device().index()),
-            Gpus::instance().card(mgr.device().index()).ledger_free_vram(),
+            Gpus::instance().card(mgr.device().index()).arena_free_vram(),
                                                  // DRIVER truth (cudaMemGetInfo): what a fresh
                                                  // cudaMalloc can actually get contiguously, so a
                                                  // fragmented reserved-but-free pool can't over-credit

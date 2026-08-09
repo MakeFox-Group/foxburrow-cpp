@@ -20,9 +20,6 @@ std::string_view to_string(ModelSubkind k) {
         case ModelSubkind::AnimaQwen3:      return "anima_qwen3";
         case ModelSubkind::AnimaDit:        return "anima_dit";
         case ModelSubkind::AnimaVae:        return "anima_vae";
-        case ModelSubkind::WanUmT5:         return "wan_umt5";
-        case ModelSubkind::WanDit:          return "wan_dit";
-        case ModelSubkind::WanVae:          return "wan_vae";
         case ModelSubkind::LtxGemma:        return "ltx_gemma";
         case ModelSubkind::LtxConnector:    return "ltx_connector";
         case ModelSubkind::LtxDit:          return "ltx_dit";

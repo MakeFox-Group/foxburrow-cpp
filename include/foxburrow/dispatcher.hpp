@@ -59,7 +59,6 @@ public:
         std::vector<std::filesystem::path> zimage_dirs;
         std::vector<std::filesystem::path> flux2_dirs;
         std::vector<std::filesystem::path> anima_dirs;
-        std::vector<std::filesystem::path> wan_dirs;
         std::vector<std::filesystem::path> ltx_dirs;
         std::vector<std::filesystem::path> h3_dirs;
         // RealESRGAN-style .pth (or .safetensors) upscalers. Looked up by file
@@ -123,7 +122,6 @@ public:
         // T5 unigram tokenizer file — Anima tokenizes each prompt with the Qwen3
         // tokenizer AND this one (feeds the DiT's llm_adapter). Optional.
         std::filesystem::path t5_tokenizer_json;
-        std::filesystem::path umt5_tokenizer_json;
     };
 
     explicit Dispatcher(Config config);
@@ -605,9 +603,6 @@ private:
     std::unique_ptr<ClipBPE> bpe_;
     std::unique_ptr<struct Qwen3Tokenizer> qwen_tok_;
     std::unique_ptr<struct T5Tokenizer>    t5_tok_;
-    // Wan's umT5 unigram vocab is a DIFFERENT file from Anima's T5 (256384 vs
-    // 32100 pieces); sharing one would silently mistokenize every Wan prompt.
-    std::unique_ptr<struct T5Tokenizer>    umt5_tok_;
     std::unique_ptr<ModelRegistry> registry_;
 
     // Set in the ctor, consumed by wire_pool_eviction() once the pools exist.

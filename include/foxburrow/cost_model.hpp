@@ -113,38 +113,17 @@ inline constexpr double kFlux2DitGateBpp      = 1100.0;
 // measured peak (fragmentation + margin); still only ~2.1 GiB reserved at 2048².
 inline constexpr double kAnimaDitGateBpp      = 512.0;
 inline constexpr double kEsrganGateBpp        = 4500.0;
-// ---- Wan 2.2 TI2V-5B (video) ------------------------------------------------
-// Wan's working set is NOT a function of image area: the DiT attends over
-// T_latent × (H/32) × (W/32) tokens, so a 49-frame 832×480 clip and a 121-frame
-// 1280×704 clip differ by 5.4× in tokens at only 4× in pixels. Every Wan gate
-// therefore sizes by "effective pixels" = width × height × T_latent, which is
-// exactly 1024 × tokens — so one Bpp constant serves both the scheduler's
-// per-card pixel ceiling and the stages' own formulas.
+// The Wan constants are REMOVED with the family (plan section 0.7). One idea in
+// them outlived it and is now LTX's and H3's too: a video DiT's working set is
+// NOT a function of image area. It attends over T_latent × (H/32) × (W/32)
+// tokens, so a 49-frame 832×480 clip and a 121-frame 1280×704 clip differ by
+// 5.4× in tokens at only 4× in pixels. Video gates size by "effective pixels" =
+// width × height × T_latent, and the geometry-independent part (cross-attention
+// over the text context, the RoPE tables, the cuBLAS workspace) is carried as a
+// separate additive term rather than folded into the per-pixel coefficient --
+// folding it over-reserves several-fold at high frame counts and under-reserves
+// at 480p, in the same constant.
 //
-// MEASURED (peak − resident), two points, fitted linear in tokens. RE-FITTED
-// after the FFN was token-sliced: the original fit predated that change and so
-// carried the cost of a full-sequence 3072→14336 intermediate that no longer
-// exists. It over-quoted dit_sample at 11620 MiB against a real 9.95 GiB peak,
-// which is more than the whole margin on a 12 GiB card — the accept gate then
-// refused 1280×704×121f outright. An estimate fitted to a superseded code path
-// is worse than no estimate, because it fails closed and looks principled.
-//   832×480×49f   (T_lat 13,  5 070 tok) → 1.85 GiB activation, fp8, 5080
-//   1280×704×121f (T_lat 31, 27 280 tok) → 4.63 GiB activation, fp8, 4070S
-//   ⇒ ~131 B per effective pixel + ~1.22 GiB fixed.
-// Shipped at 145 B (+10%) and 1450 MiB (+16%): at 27 280 tok that predicts
-// 5.19 GiB against a measured 4.63, and at 5 070 tok 2.12 against 1.85 — always
-// over, never under, which is the only safe direction for an admission gate.
-inline constexpr double      kWanDitGateBpp        = 145.0;   // per (px × latent frame)
-// The token-linear term does NOT extrapolate to zero: cross-attention over the
-// 512-token umT5 context, the RoPE tables and the cuBLAS workspace are geometry
-// independent. Carried as a separate additive term, never folded into the Bpp
-// (folding it would over-reserve ~4× at 1280×704×121 and under-reserve at 480p).
-inline constexpr std::size_t kWanDitFixedActBytes  = 1450ull * 1024 * 1024;
-// Resident DiT weights. fp16/bf16 is the default; quantize_blocks_to_fp8 roughly
-// halves it. Both MEASURED; the gate uses the fp16 figure unless [wan] fp8 is on.
-inline constexpr std::size_t kWanDitBytesFp16      = 9830ull * 1024 * 1024;   // ~9.6 GiB
-inline constexpr std::size_t kWanDitBytesFp8       = 5325ull * 1024 * 1024;   // ~5.2 GiB
-// umT5-XXL bf16 (fp8-native file, dequant-free) and the Wan 2.2 3D VAE bf16.
 // LTX-2.3, measured on the 5080 (see the --ltx-generate logs): Gemma reports
 // 10.91 GiB resident, the DiT 13.87 with the connector already released, and
 // the DiT peaks 15.32 at 720p — which is why the connector is a separate stage.
@@ -254,15 +233,6 @@ inline constexpr std::size_t kH3DitBytesDequant   = 48800ull * 1024 * 1024;
 inline constexpr double      kLtxVaeDecodeSeedBpp = 180.0;
 // Gemma's 49 hidden states at 1024 tokens plus the 188160-wide projection.
 inline constexpr std::size_t kLtxTextActBytes     = 2048ull * 1024 * 1024;
-inline constexpr std::size_t kWanUmT5Bytes         = 6349ull * 1024 * 1024;   // ~6.2 GiB
-inline constexpr std::size_t kWanVaeBytes          = 1383ull * 1024 * 1024;   // ~1.35 GiB
-// Turbo LoRA, applied AT-OUTPUT (survives an fp8 base) — a flat adder, not a
-// re-baked DiT, so it is the same 316 MiB at every geometry.
-inline constexpr std::size_t kWanLoraBytes         =  316ull * 1024 * 1024;
-// Per-card pixel-ceiling keep-reserve for a Wan stage: the DiT is the resident
-// component through the pixel-bound stage (umT5 and the VAE are dropped before
-// it — see the residency discipline in wan_generate.cpp).
-inline constexpr std::size_t kWanDitReserveBytes   = kWanDitBytesFp16;
 // What the scheduler keeps reserved for a resident LTX DiT when it has no
 // measured figure yet. Falling back to the SDXL UNet's number here would let
 // the gate admit work against 13.9 GiB of weights it thinks are ~2.

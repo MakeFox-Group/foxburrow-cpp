@@ -1115,14 +1115,12 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::AnimaDiT)) {
         ckpts.push_back(entry_to_slim_json(e));
     }
-    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::WanDiT)) {
-        ckpts.push_back(entry_to_slim_json(e));
-    }
-    // LTX-2.3. Omitting this was why /video silently ran WAN: the bot builds its
-    // video model list from THIS inventory, found no LTX DiT, and PickWanModel()
-    // fell back to the Wan checkpoint. The registry classified the DiT correctly
-    // the whole time -- it just never reached the wire, so no amount of work on
-    // the LTX pipeline could change what a /video job actually executed.
+    // LTX-2.3. Omitting this was once why /video silently ran the other engine:
+    // the bot builds its video model list from THIS inventory, and a DiT the
+    // registry had classified correctly the whole time simply never reached the
+    // wire -- so no amount of work on the LTX pipeline could change what a
+    // /video job actually executed. Worth keeping in mind for the next family:
+    // classification is not advertisement.
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::LtxDiT)) {
         ckpts.push_back(entry_to_slim_json(e));
     }
@@ -2481,7 +2479,6 @@ const char* model_kind_wire(ModelKind k) {
         case ModelKind::ZImageDiT:      return "zimage";
         case ModelKind::Flux2DiT:       return "flux2";
         case ModelKind::AnimaDiT:       return "anima";
-        case ModelKind::WanDiT:         return "wan";
         case ModelKind::LtxDiT:         return "ltx";
         case ModelKind::H3DiT:          return "h3";
         case ModelKind::LoRA:           return "lora";
@@ -4004,8 +4001,6 @@ void handle_one_request(
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     for (auto& e : ckpts_of(ModelKind::Flux2DiT))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
-                    for (auto& e : ckpts_of(ModelKind::WanDiT))
-                        body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     body["loras"] = loras_json("");
@@ -4033,11 +4028,6 @@ void handle_one_request(
                     if (!req.keep_alive()) break;
                     continue;
                 }
-                if (path_only == "/models/wan") {
-                    if (!write_json(ser(ckpts_of(ModelKind::WanDiT)))) break;
-                    if (!req.keep_alive()) break;
-                    continue;
-                }
                 if (path_only == "/models/ltx") {
                     if (!write_json(ser(ckpts_of(ModelKind::LtxDiT)))) break;
                     if (!req.keep_alive()) break;
@@ -4055,7 +4045,6 @@ void handle_one_request(
                     for (auto& e : ckpts_of(ModelKind::ZImageDiT))      all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::Flux2DiT))       all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))       all.push_back(e);
-                    for (auto& e : ckpts_of(ModelKind::WanDiT))         all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::LtxDiT))         all.push_back(e);
                     if (!write_json(ser(all))) break;
                     if (!req.keep_alive()) break;

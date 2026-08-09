@@ -961,6 +961,118 @@ std::size_t Arena::slot_bytes_for(LayoutKey key) const noexcept {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Placement queries. See the header for why these live here and not in the
+// scheduler. All of them take the lock and none of them touch CUDA.
+// ---------------------------------------------------------------------------
+
+std::string Arena::slot_tenant(LayoutKey key) const noexcept {
+    if (!carved()) return {};
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& sl : slots_)
+        if (sl.key() == key) return sl.occupied() ? sl.tenant() : std::string{};
+    return {};
+}
+
+LayoutKey Arena::slot_for(const std::string& tenant) const noexcept {
+    if (!carved() || tenant.empty()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& sl : slots_)
+        if (sl.occupied() && sl.tenant() == tenant) return sl.key();
+    return 0;
+}
+
+Arena::SwitchCost Arena::switch_cost(LayoutKey key, std::size_t bytes,
+                                     const std::string& tenant) const {
+    SwitchCost c;
+    if (!carved()) {
+        // Nothing carved means nothing is resident and nothing is in the way:
+        // the whole cost is the transfer. Reporting "free" here would rank an
+        // un-carved card above a card that already holds the weights.
+        c.refill_bytes = bytes;
+        c.would_carve  = true;
+        return c;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+
+    const WeightSlot* slot = nullptr;
+    for (const auto& sl : slots_)
+        if (sl.key() == key) { slot = &sl; break; }
+
+    if (slot == nullptr) {
+        // No slot for this layout yet. It has to be carved out of the weight
+        // band or the middle, so the cost is the transfer plus whatever the
+        // carve itself has to displace -- which would_need answers below, and
+        // which the caller folds in. Carving is charged as a distinct fact
+        // rather than as extra bytes: it is a layout CHANGE, and section 1.11's
+        // hysteresis wants to see those specifically.
+        c.would_carve  = true;
+        c.refill_bytes = bytes;
+        return c;
+    }
+
+    if (slot->occupied() && slot->tenant() == tenant) {
+        c.resident = true;               // already there; refill_bytes stays 0
+        return c;
+    }
+
+    c.refill_bytes = bytes;
+    if (slot->occupied()) {
+        c.displaces   = slot->tenant();
+        c.evict_bytes = slot->used();
+        // A pinned occupant is not "expensive to displace", it is undisplaceable
+        // for as long as the pin is held. The distinction has to survive into
+        // the score or the ranker picks the card it cannot actually use.
+        c.blocked = slot->pins() > 0;
+    }
+    return c;
+}
+
+std::size_t Arena::would_need(std::size_t bytes) const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    // Same denominator admissible_bytes() uses -- middle plus weight side. The
+    // lane, job and workspace bands are not reachable by a weight or a large
+    // activation, and counting them here is exactly how a caller concludes it
+    // needs to evict nothing and then OOMs anyway.
+    const std::size_t have = (middle_.capacity() - middle_.live())
+                           + (weights_.capacity() - weights_.live());
+    if (bytes <= have) return 0;
+    const std::size_t deficit = bytes - have;
+
+    // Cap at what eviction can actually deliver. An uncapped answer invites the
+    // caller to evict everything for a request that still will not fit -- the
+    // card ends up empty AND the job still fails, which is strictly worse than
+    // failing with the weights intact.
+    std::size_t reachable = 0;
+    for (const auto& sl : slots_)
+        if (sl.occupied() && sl.pins() == 0 && sl.key() != filling_key_)
+            reachable += sl.capacity();
+    for (const auto& r : rings_)
+        if (!r.filling()) reachable += r.capacity();
+
+    return deficit < reachable ? deficit : reachable;
+}
+
+bool Arena::all_pinned() const noexcept {
+    if (!carved()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    bool any_occupied = false;
+    for (const auto& sl : slots_) {
+        if (!sl.occupied()) continue;
+        any_occupied = true;
+        if (sl.pins() == 0) return false;
+    }
+    // A ring nothing is filling is reclaimable, so its presence means there is
+    // still something to take even when every slot is pinned.
+    for (const auto& r : rings_)
+        if (!r.filling() && r.capacity() > 0) return false;
+    // An empty card is not "all pinned" -- there is simply nothing there, and
+    // the caller's remedy for that is different (it does not fit at all).
+    return any_occupied;
+}
+
 std::string Arena::slot_report() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::ostringstream os;

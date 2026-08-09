@@ -110,10 +110,10 @@ enum class ModelKind {
     AnimaDiT,          // MiniTrainDIT + llm_adapter (model.diffusion_model.*, has llm_adapter.*)
     AnimaVAE,          // Qwen-Image VAE (= Wan 2.1; conv1/conv2 + encoder/decoder, 16-ch)
     AnimaTextEncoder,  // Qwen3-0.6B (hidden=1024, layers=28)
-    // Wan 2.2 TI2V-5B (video) split files:
-    WanDiT,            // Wan DiT (blocks.N.self_attn.* + patch_embedding, dim 3072)
-    WanVAE,            // Wan 2.2 3D causal video VAE (48 latent ch, encoder/decoder + conv1/conv2)
-    WanTextEncoder,    // umT5-XXL (d_model 4096, 24 encoder layers, relative-bias per layer)
+    // WanDiT / WanVAE / WanTextEncoder are REMOVED with the family (plan 0.7).
+    // The classifier still RECOGNISES all three -- it has to, or a Wan 2.2 VAE
+    // is mistaken for the Anima one it shares a root topology with -- and
+    // returns Unknown for them, so the files are declined rather than offered.
     LtxDiT,            // LTX-2.3 DiT (transformer_blocks.N.* + patchify_proj, dim 4096)
     LtxTAE,            // TAEHV tiny video autoencoder (128 latent ch, encoder.N/decoder.N)
     LtxTextEncoder,    // Gemma 3 12B (48 layers, hidden 3840, embedded spiece_model)
@@ -240,9 +240,6 @@ public:
         // Anima bundle directories. Each holds a Cosmos-Predict2 DiT, Qwen-Image
         // VAE, and Qwen3-0.6B TE — auto-classified by header inspection.
         std::vector<std::filesystem::path> anima_dirs;
-        // Wan 2.2 bundle directories. Each holds a Wan DiT, the Wan 2.2 3D VAE
-        // and umT5-XXL — auto-classified by header inspection.
-        std::vector<std::filesystem::path> wan_dirs;
         std::vector<std::filesystem::path> ltx_dirs;
         // MiniMax-H3. Scanned RECURSIVELY like the others, which matters here:
         // the four files live in text_encoders/ and vae/ subdirectories.
@@ -367,13 +364,6 @@ public:
     std::optional<ModelEntry> first_anima_vae() const;
     std::optional<ModelEntry> first_anima_text_encoder() const;
     std::vector<ModelEntry> list_anima_dits() const;
-
-    // Wan 2.2 (TI2V-5B video) equivalents — split files (DiT + Wan 2.2 3D VAE +
-    // umT5-XXL), one of each; dispatcher picks first.
-    std::optional<ModelEntry> find_wan_dit(std::string_view name) const;
-    std::optional<ModelEntry> first_wan_vae() const;
-    std::optional<ModelEntry> first_wan_text_encoder() const;
-    std::vector<ModelEntry> list_wan_dits() const;
 
 private:
     void scan_directory(const std::filesystem::path& dir, ModelKind hint);

@@ -77,12 +77,6 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             Qwen3Tokenizer::load(config_.qwen3_tokenizer_json));
     }
 
-    if (!config_.umt5_tokenizer_json.empty()) {
-        spdlog::info("dispatcher: loading umT5 tokenizer from {}",
-                     config_.umt5_tokenizer_json.string());
-        umt5_tok_ = std::make_unique<T5Tokenizer>(
-            T5Tokenizer::load(config_.umt5_tokenizer_json));
-    }
     if (!config_.t5_tokenizer_json.empty()) {
         spdlog::info("dispatcher: loading T5 tokenizer from {}",
                      config_.t5_tokenizer_json.string());
@@ -140,7 +134,6 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     rcfg.zimage_dirs     = config_.zimage_dirs;
     rcfg.flux2_dirs      = config_.flux2_dirs;
     rcfg.anima_dirs      = config_.anima_dirs;
-    rcfg.wan_dirs        = config_.wan_dirs;
     rcfg.ltx_dirs        = config_.ltx_dirs;
     rcfg.h3_dirs         = config_.h3_dirs;
     rcfg.hasher_threads  = config_.hasher_threads;
@@ -853,7 +846,6 @@ Pipeline* ensure_pipeline(WorkerT* w,
                           const ClipBPE* bpe,
                           const Qwen3Tokenizer* qwen_tok,
                           const T5Tokenizer* t5_tok,
-                          const T5Tokenizer* umt5_tok,
                           std::size_t cudnn_workspace_bytes,
                           double baked_evict_priority = 1.0,
                           AuxDeviceFinder aux_finder = {})
@@ -1621,7 +1613,6 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     Pipeline* pipe = ensure_pipeline(w, family, entry->name,
                                      config_.inference_dtype,
                                      bpe_.get(), qwen_tok_.get(), t5_tok_.get(),
-                                     umt5_tok_.get(),
                                      cudnn_ws_bytes,
                                      config_.sdxl_baked_evict_priority,
                                      std::move(aux));
@@ -2682,24 +2673,14 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
                 ModelKind::AnimaTextEncoder)) {
             add_if_allowed("anima_components", e.name);
         }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::WanDiT)) {
-            add_if_allowed("wan_components", e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::WanVAE)) {
-            add_if_allowed("wan_components", e.name);
-        }
-        for (const auto& e : registry_->list_checkpoints_of_kind(
-                ModelKind::WanTextEncoder)) {
-            add_if_allowed("wan_components", e.name);
-        }
-        // LTX-2.3. Without these groups models_available never carried an
-        // "ltx_checkpoints" key, so the bot's PickWanModel() fell through to
-        // wan_components and EVERY /video job ran WAN 2.2 -- the LTX pipeline was
-        // unreachable no matter what it contained. ltx_checkpoints holds ONLY the
-        // DiTs, because the bot names its video model with FirstOrDefault() and
-        // must not get the text encoder.
+        // LTX-2.3. ltx_checkpoints holds ONLY the DiTs, because the bot names
+        // its video model with FirstOrDefault() over a sorted set: a mixed bag
+        // would hand it the Gemma text encoder as the thing to generate with.
+        // This key existing at all is load-bearing -- when it was missing, the
+        // bot's video-model pick fell through to the wan_components group and
+        // every /video job ran Wan, leaving the LTX pipeline unreachable no
+        // matter what it contained. That group is gone now, so the same failure
+        // would present as "no video model" rather than as the wrong engine.
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LtxDiT)) {
             add_if_allowed("ltx_checkpoints", e.name);

@@ -43,6 +43,11 @@
                                         // private ledger, not part of its API.
 #include <c10/cuda/CUDAStream.h>
 
+// Forward-declared for Gpu::arena(). Including cuda_arena.hpp here would pull
+// the allocator's internals into every translation unit that knows what a card
+// is, which is most of them.
+namespace fb { class Arena; }
+
 namespace foxburrow {
 
 class EventBus;
@@ -427,6 +432,32 @@ public:
     // partly done and no reroute left to take.
     [[nodiscard]] bool        can_ever_fit(std::size_t bytes) const;
     [[nodiscard]] std::size_t max_available_bytes() const;
+
+    // The arena itself, for the placement queries that have no scalar form:
+    // slot_tenant / slot_for / switch_cost / would_need / all_pinned.
+    //
+    // Exposed rather than mirrored one accessor at a time. Every mirror is a
+    // chance for the copy to answer differently from the thing that owns the
+    // memory, and this rewrite exists because that kept happening -- the
+    // scheduler's byte model and the card's actual occupancy were two records
+    // with nothing forcing them to agree.
+    //
+    // Null when the card has no carved arena (CPU-only, or a device that failed
+    // to carve). Callers MUST treat null as "unknown, do not gate", never as
+    // "empty": gating on a null arena rejects work from a card that is merely
+    // un-instrumented.
+    [[nodiscard]] fb::Arena*       arena() noexcept;
+    [[nodiscard]] const fb::Arena* arena() const noexcept;
+
+    // How many bytes eviction would have to reclaim before `bytes` is
+    // admissible here. 0 = fits now. SIZE_MAX is never returned: a card with no
+    // arena answers 0, because "unknown" must not read as "needs eviction".
+    [[nodiscard]] std::size_t would_need(std::size_t bytes) const;
+
+    // Every occupied slot is pinned by a live stage. Eviction has nothing to
+    // take, so a request that does not fit will not fit by waiting for reclaim
+    // -- only by waiting for a stage to finish.
+    [[nodiscard]] bool all_pinned() const;
 
     // CAN THIS CARD HOST A JOB OF N PIXELS? The one implementation.
     //

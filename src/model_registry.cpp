@@ -555,26 +555,24 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
                            { out.kind = ModelKind::LtxTextEncoder;    return; }
     if (ltx_tae_enc0)      { out.kind = ModelKind::LtxTAE;            return; }
 
-    // ---- Wan 2.2 (TI2V-5B video) classification — BEFORE Anima, because the
-    // Wan 2.2 VAE and the Anima (Wan 2.1) VAE share the bare conv1/conv2 root
-    // and are told apart only by the 48-vs-16 latent width. ----
-    if (wan_dit_patch_embed) {
-        out.kind = ModelKind::WanDiT;
-        return;
-    }
-    if (wan_vae_z48) {
-        out.kind = ModelKind::WanVAE;
-        return;
-    }
-    if (umt5_shared_vocab) {
-        out.kind = ModelKind::WanTextEncoder;
-        return;
-    }
-    // Wan LoRA — before the Anima diffusion_model.blocks. branch (same prefix,
-    // different module naming) and before the generic lora_unet_ → SDXL fallback.
-    if (wan_lora_keys && !has_unet_keys) {
-        out.kind = ModelKind::LoRA;
-        out.lora_arch = "wan";
+    // ---- Wan REJECTION, not classification (plan section 0.7) ----
+    //
+    // The Wan kinds are gone with the family. The DETECTORS are not, and must
+    // not be: they are what stops a Wan file being mistaken for something we do
+    // still run. The Wan 2.2 VAE and the Anima (Wan 2.1) VAE share the bare
+    // conv1/conv2 root and differ only in latent width (48 vs 16), so deleting
+    // the z48 test does not make the Wan VAE unclassifiable -- it makes it
+    // classify as AnimaVAE, get picked up by an Anima bundle, and fail deep
+    // inside the decoder with a shape mismatch. Likewise umT5-XXL embeds a
+    // SentencePiece model and would otherwise drift toward the LTX Gemma
+    // branch's `spiece_model` marker.
+    //
+    // So each still matches, and each returns Unknown: recognised, and
+    // deliberately not offered. That is a file the burrow declines to advertise,
+    // which is the loud-and-early failure the removal is for.
+    if (wan_dit_patch_embed || wan_vae_z48 || umt5_shared_vocab ||
+        (wan_lora_keys && !has_unet_keys)) {
+        out.kind = ModelKind::Unknown;
         return;
     }
 
@@ -743,7 +741,6 @@ void ModelRegistry::start() {
     for (const auto& d : cfg_.zimage_dirs)     scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.flux2_dirs)      scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.anima_dirs)      scan_directory(d, ModelKind::Unknown);
-    for (const auto& d : cfg_.wan_dirs)        scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.ltx_dirs)        scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.h3_dirs)         scan_directory(d, ModelKind::Unknown);
     auto t1 = std::chrono::steady_clock::now();
@@ -805,7 +802,6 @@ void ModelRegistry::start() {
         seed(cfg_.zimage_dirs);
         seed(cfg_.flux2_dirs);
         seed(cfg_.anima_dirs);
-        seed(cfg_.wan_dirs);
         seed(cfg_.ltx_dirs);
         seed(cfg_.h3_dirs);
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
@@ -1146,7 +1142,6 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                         else if (kk->second == "an_dit") e->kind = ModelKind::AnimaDiT;
                         else if (kk->second == "an_vae") e->kind = ModelKind::AnimaVAE;
                         else if (kk->second == "an_te")  e->kind = ModelKind::AnimaTextEncoder;
-                        else if (kk->second == "wn_dit") e->kind = ModelKind::WanDiT;
                         else if (kk->second == "lt_dit") e->kind = ModelKind::LtxDiT;
                         else if (kk->second == "lt_tae") e->kind = ModelKind::LtxTAE;
                         else if (kk->second == "lt_te")  e->kind = ModelKind::LtxTextEncoder;
@@ -1155,8 +1150,13 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                         else if (kk->second == "h3_te")   e->kind = ModelKind::H3TextEncoder;
                         else if (kk->second == "h3_vvae") e->kind = ModelKind::H3VideoVAE;
                         else if (kk->second == "h3_avae") e->kind = ModelKind::H3AudioVAE;
-                        else if (kk->second == "wn_vae") e->kind = ModelKind::WanVAE;
-                        else if (kk->second == "wn_te")  e->kind = ModelKind::WanTextEncoder;
+                        // "wn_dit" / "wn_vae" / "wn_te" are intentionally absent.
+                        // A tree hashed before the Wan removal still carries them
+                        // in its extras cache; leaving the mapping in would
+                        // resurrect the kind from a stale cache entry on the one
+                        // path that skips re-classification. Unmapped, the entry
+                        // falls through to the header classifier, which now
+                        // returns Unknown for exactly these files.
                     }
                     e->status = HashStatus::Ready;
                     cached_ready = true;
@@ -1178,11 +1178,10 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                        e->kind == ModelKind::ZImageDiT ||
                        e->kind == ModelKind::Flux2DiT ||
                        e->kind == ModelKind::AnimaDiT ||
-                       e->kind == ModelKind::WanDiT ||
                        e->kind == ModelKind::LtxDiT ||
                        e->kind == ModelKind::H3DiT) {
-                // The DiT is the user-visible "checkpoint" for Z-Image / Flux2 / Anima / Wan;
-                // VAE/text_encoder are auto-discovered separately.
+                // The DiT is the user-visible "checkpoint" for Z-Image / Flux2 /
+                // Anima / LTX / H3; VAE/text_encoder are auto-discovered separately.
                 ckpt_by_lname_[lname] = e;
             }
             // Unknown / ZImageVAE / ZImageTextEncoder kinds wait for the hasher
@@ -1456,9 +1455,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         else if (e->kind == ModelKind::AnimaDiT)          r.extras["kind"] = "an_dit";
         else if (e->kind == ModelKind::AnimaVAE)          r.extras["kind"] = "an_vae";
         else if (e->kind == ModelKind::AnimaTextEncoder)  r.extras["kind"] = "an_te";
-        else if (e->kind == ModelKind::WanDiT)            r.extras["kind"] = "wn_dit";
-        else if (e->kind == ModelKind::WanVAE)            r.extras["kind"] = "wn_vae";
-        else if (e->kind == ModelKind::WanTextEncoder)    r.extras["kind"] = "wn_te";
         else if (e->kind == ModelKind::LtxDiT)            r.extras["kind"] = "lt_dit";
         else if (e->kind == ModelKind::LtxTAE)            r.extras["kind"] = "lt_tae";
         else if (e->kind == ModelKind::LtxTextEncoder)    r.extras["kind"] = "lt_te";
@@ -1516,7 +1512,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             e->kind == ModelKind::ZImageDiT ||
             e->kind == ModelKind::Flux2DiT ||
             e->kind == ModelKind::AnimaDiT ||
-            e->kind == ModelKind::WanDiT ||
             e->kind == ModelKind::LtxDiT ||
             e->kind == ModelKind::H3DiT) {
             ckpt_by_lname_[lname] = e;
@@ -1551,9 +1546,6 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         case ModelKind::Flux2DiT:          kind_str = "flux2/dit"; break;
         case ModelKind::Flux2VAE:          kind_str = "flux2/vae"; break;
         case ModelKind::Flux2TextEncoder:  kind_str = "flux2/qwen3-8b"; break;
-        case ModelKind::WanDiT:            kind_str = "wan/dit"; break;
-        case ModelKind::WanVAE:            kind_str = "wan/vae"; break;
-        case ModelKind::WanTextEncoder:    kind_str = "wan/umt5-xxl"; break;
         case ModelKind::AnimaDiT:          kind_str = "anima/dit"; break;
         case ModelKind::AnimaVAE:          kind_str = "anima/vae"; break;
         case ModelKind::AnimaTextEncoder:  kind_str = "anima/qwen3-0.6b"; break;
@@ -1954,44 +1946,6 @@ std::vector<ModelEntry> ModelRegistry::list_anima_dits() const {
     std::shared_lock lock(mu_);
     for (const auto& [_, e] : ckpt_by_lname_) {
         if (e->kind == ModelKind::AnimaDiT) out.push_back(*e);
-    }
-    std::sort(out.begin(), out.end(),
-              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
-    return out;
-}
-
-// ---- Wan 2.2 (TI2V-5B video) helpers ----
-std::optional<ModelEntry> ModelRegistry::find_wan_dit(std::string_view name) const {
-    const std::string lname = to_lower(std::string(name));
-    std::shared_lock lock(mu_);
-    auto it = ckpt_by_lname_.find(lname);
-    if (it == ckpt_by_lname_.end()) return std::nullopt;
-    if (it->second->kind != ModelKind::WanDiT) return std::nullopt;
-    return *it->second;
-}
-std::optional<ModelEntry> ModelRegistry::first_wan_vae() const {
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : by_path_) {
-        if (e->kind == ModelKind::WanVAE && e->status == HashStatus::Ready) {
-            return *e;
-        }
-    }
-    return std::nullopt;
-}
-std::optional<ModelEntry> ModelRegistry::first_wan_text_encoder() const {
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : by_path_) {
-        if (e->kind == ModelKind::WanTextEncoder && e->status == HashStatus::Ready) {
-            return *e;
-        }
-    }
-    return std::nullopt;
-}
-std::vector<ModelEntry> ModelRegistry::list_wan_dits() const {
-    std::vector<ModelEntry> out;
-    std::shared_lock lock(mu_);
-    for (const auto& [_, e] : ckpt_by_lname_) {
-        if (e->kind == ModelKind::WanDiT) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });

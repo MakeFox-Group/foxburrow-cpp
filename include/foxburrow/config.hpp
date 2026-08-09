@@ -78,7 +78,6 @@ struct DirsConfig {
     std::filesystem::path zimage;
     std::filesystem::path flux2;
     std::filesystem::path anima;
-    std::filesystem::path wan;
     // LTX-2.3: one directory holding the DiT, the Gemma 3 text encoder, the
     // text projection and the TAE. Four files rather than a bundle because the
     // Pipeline::Bundle struct carries only three handles.
@@ -101,7 +100,6 @@ struct TokenizersConfig {
     std::filesystem::path clip;    // dir with vocab.json + merges.txt
     std::filesystem::path qwen3;   // dir with tokenizer.json
     std::filesystem::path t5;      // dir with tokenizer.json (Anima's T5 unigram)
-    std::filesystem::path umt5;    // dir with tokenizer.json (Wan's umT5 unigram)
 };
 
 // One [cache-N] section: a named system-RAM master store with its own budget
@@ -584,15 +582,6 @@ struct AnimaConfig {
     int    fbcache_taylor_order = 1;   // TaylorSeer forecast order (0=freeze,1=linear,2=quad)
 };
 
-// Wan 2.2 (video) family tunables — INI [wan] section. Mirrors WanTuning in
-// runtime_tuning.hpp, which main() populates from this after parse.
-struct WanConfig {
-    // "auto" (default) | "true"/"on" | "false"/"off". Auto decides per CARD from
-    // that card's real budget: fp16 where it fits (and it is faster), fp8 where it
-    // does not. See runtime_tuning.hpp WanFp8Mode.
-    std::string fp8 = "auto";
-};
-
 struct MinimaxH3Config_ {
     // [minimax_h3] text_encoder — FILENAME (not a path) inside <models>/minimax_h3/
     // text_encoders/. The encoder was hardcoded, so swapping it meant renaming a
@@ -974,7 +963,6 @@ struct Config {
     DefaultsConfig   defaults;
     VAEConfig        vae;
     AnimaConfig      anima;                 // [anima] section — Cosmos DiT family tunables
-    WanConfig        wan;                   // [wan] section — Wan 2.2 video family tunables
     LtxConfig        ltx;                    // [ltx] section — LTX-2.3 video family tunables
     MinimaxH3Config_ minimax_h3;            // [minimax_h3] section — H3 family tunables
     std::vector<GpuConfig> gpus;            // one per [GPU-...] section

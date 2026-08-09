@@ -301,7 +301,6 @@ add_library(foxburrow_core STATIC
     src/shared_module_guard.cpp
     src/nvfp4.cpp
     src/nvfp4_native.cpp
-    src/umt5.cpp
     src/video_encoder.cpp
     src/vae_tile_selector.cpp
     src/zimage_pipeline.cpp

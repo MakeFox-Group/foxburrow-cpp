@@ -197,6 +197,27 @@ std::size_t Gpu::budget_bytes() const {
     return a != nullptr ? a->span().bytes : 0;
 }
 
+fb::Arena* Gpu::arena() noexcept {
+    return fb::FbCudaAllocator::instance().arena(device().index());
+}
+
+const fb::Arena* Gpu::arena() const noexcept {
+    return fb::FbCudaAllocator::instance().arena(device().index());
+}
+
+// No arena means no instrumentation, and "unknown" must not read as "needs
+// eviction" -- a card that answered a large deficit here would be scored as the
+// worst candidate on the burrow for the sole reason that we cannot see it.
+std::size_t Gpu::would_need(std::size_t bytes) const {
+    const auto* a = arena();
+    return a != nullptr ? a->would_need(bytes) : 0;
+}
+
+bool Gpu::all_pinned() const {
+    const auto* a = arena();
+    return a != nullptr && a->all_pinned();
+}
+
 std::vector<ResidentComponent> Gpu::residency_snapshot() const {
     return residency_of(device().index()).snapshot();
 }

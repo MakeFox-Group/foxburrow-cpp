@@ -106,16 +106,6 @@ model_groups_for(const ModelRegistry& registry) {
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaTextEncoder)) {
         out["anima_components"].insert(e.name);
     }
-    // Wan components (TI2V-5B: DiT + Wan 2.2 3D VAE + umT5-XXL).
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::WanDiT)) {
-        out["wan_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::WanVAE)) {
-        out["wan_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::WanTextEncoder)) {
-        out["wan_components"].insert(e.name);
-    }
     // LTX-2.3 components (DiT + Gemma 3 12B + text projection + TAE). The DiT
     // goes in FIRST because the bot picks FirstOrDefault() from this set as the
     // checkpoint name to request.
@@ -189,7 +179,7 @@ std::string canonical_gate_op(const std::string& op_tag) {
     if (known_op_tags().count(op_tag) > 0) return op_tag;
 
     std::string s = op_tag;
-    for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_", "wan_"}) {
+    for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_"}) {
         const std::size_t n = std::char_traits<char>::length(fam);
         if (s.size() > n && s.compare(0, n, fam) == 0) { s = s.substr(n); break; }
     }
@@ -198,7 +188,7 @@ std::string canonical_gate_op(const std::string& op_tag) {
     // ORDER MATTERS: text_encode must be tested before the generic encode/decode
     // fallbacks, or a text-encode stage would be gated as a VAE encode.
     if (has("text_encode") || has("encode_prompt") || has("clip")) return "clip_l_encode";
-    // BEFORE the generic encode fallbacks: "wan_encode_video" contains "encode"
+    // BEFORE the generic encode fallbacks: "ltx_encode_video" contains "encode"
     // and would otherwise be gated as a VAE encode, so deny_ops = vae_encode
     // would kill NVENC and deny_ops = video_encode would do nothing.
     if (has("encode_video") || has("nvenc")) return "video_encode";
@@ -241,7 +231,7 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
     // ordering safe by construction rather than by that coincidence.
     if (!g.capabilities_derived.empty()) {
         for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_",
-                                "anima_", "wan_", "ltx_", "h3_"}) {
+                                "anima_", "ltx_", "h3_"}) {
             const std::size_t n = std::char_traits<char>::length(fam);
             if (op_tag.size() > n && op_tag.compare(0, n, fam) == 0) {
                 if (!gpu_has_capability(g, std::string(fam, n - 1))) return false;
@@ -370,18 +360,11 @@ void compute_derived_caps(GpuConfig& g) {
             g.capabilities_derived.insert("flux2_hires");
         }
     }
-    // Wan 2.2 (video). Its op-set is DELIBERATELY not the SDXL one: there is no
-    // CLIP-G (umT5 is the only text encoder) and there IS an NVENC leaf, so it
-    // derives from its own probe. A card with no NVENC session, or one the
-    // operator has denied video_encode on, will not advertise "wan" — which is
-    // the whole point of the separate leaf: the DiT could run there, the encode
-    // could not, and a job placed on it would wedge at the last stage.
-    if (allows({"clip_l_encode", "unet_sample", "vae_encode", "vae_decode",
-                "video_encode"})) {
-        g.capabilities_derived.insert("wan");
-    }
-    // LTX-2.3 (video). Same reasoning as Wan and the same leaf set: a text
-    // encode, a denoise, a decode and an NVENC encode. There is no vae_encode
+    // LTX-2.3 (video). A video family derives from its OWN leaf probe rather
+    // than the SDXL one, and the reason is the NVENC leaf: a card with no
+    // encode session, or one the operator has denied video_encode on, could run
+    // the DiT and could not run the last stage, so a job placed there wedges at
+    // the end with the expensive part already paid for. There is no vae_encode
     // leaf because LTX is text-to-video only here — no image conditioning path
     // exists yet, so demanding it would deny cards that could run every stage
     // this family actually has.
@@ -423,7 +406,7 @@ void compute_derived_caps(GpuConfig& g) {
     // drop the hires variant too. Without this, deny_capabilities=zimage left
     // zimage_hires advertised (zimage:0 / zimage_hires:N), and the same latent
     // inconsistency existed for sdxl/flux2.
-    for (const char* fam : {"sdxl", "sd15", "zimage", "flux2", "anima", "wan"}) {
+    for (const char* fam : {"sdxl", "sd15", "zimage", "flux2", "anima"}) {
         if (!g.capabilities_derived.count(fam))
             g.capabilities_derived.erase(std::string(fam) + "_hires");
     }
@@ -440,7 +423,7 @@ const std::set<std::string>& known_capabilities() {
         "zimage", "zimage_hires",
         "flux2", "flux2_hires",
         "anima", "anima_hires",
-        "wan", "ltx", "h3",
+        "ltx", "h3",
         "upscale", "tag", "tags", "bgremove", "vlm",
     };
     return caps;
@@ -471,7 +454,7 @@ const std::set<std::string>& slot_capabilities() {
         "zimage", "zimage_hires",
         "flux2", "flux2_hires",
         "anima", "anima_hires",
-        "wan", "ltx", "h3",
+        "ltx", "h3",
         "upscale", "bgremove", "vlm",
     };
     return caps;
@@ -480,7 +463,7 @@ const std::set<std::string>& slot_capabilities() {
 const std::set<std::string>& main_lane_generate_families() {
     // Keep in sync with the hires-cleanup family list in finalize_gpu_capabilities.
     static const std::set<std::string> fams = {
-        "sdxl", "sd15", "zimage", "flux2", "anima", "wan", "ltx", "h3",
+        "sdxl", "sd15", "zimage", "flux2", "anima", "ltx", "h3",
     };
     return fams;
 }
@@ -843,7 +826,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("zimage");      it != s->end()) c.dirs.zimage      = it->second;
         if (auto it = s->find("flux2");       it != s->end()) c.dirs.flux2       = it->second;
         if (auto it = s->find("anima");       it != s->end()) c.dirs.anima       = it->second;
-        if (auto it = s->find("wan");         it != s->end()) c.dirs.wan         = it->second;
         if (auto it = s->find("ltx");         it != s->end()) c.dirs.ltx         = it->second;
         if (auto it = s->find("h3");          it != s->end()) c.dirs.h3          = it->second;
         if (auto it = s->find("upscalers");   it != s->end()) c.dirs.upscalers   = it->second;
@@ -876,7 +858,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("clip");  it != s->end()) c.tokenizers.clip  = it->second;
         if (auto it = s->find("qwen3"); it != s->end()) c.tokenizers.qwen3 = it->second;
         if (auto it = s->find("t5");    it != s->end()) c.tokenizers.t5    = it->second;
-        if (auto it = s->find("umt5");  it != s->end()) c.tokenizers.umt5  = it->second;
     }
 
     // ---- [cache-N] pools + [type-<name>] policy --------------------------
@@ -1143,11 +1124,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             throw std::runtime_error("anima.fbcache_threshold must be >= 0");
     }
 
-    // [wan] — Wan 2.2 (TI2V-5B video) family tunables.
-    if (auto* s = find_section(ini, "wan")) {
-        c.wan.fp8 = get_or<std::string>(*s, "fp8", c.wan.fp8);
-    }
-
     // [minimax_h3] — MiniMax-H3 family tunables.
     if (auto* s = find_section(ini, "minimax_h3")) {
         c.minimax_h3.text_encoder =
@@ -1282,6 +1258,18 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // builds the cap set. Validated against the canonical capability list so
         // typos hard-error instead of silently allowing the cap through.
         for (const auto& cap : split_csv(get_or<std::string>(s, "deny_capabilities", ""))) {
+            // RETIRED, not unknown. Denying a family that no longer exists is
+            // harmless in intent, and telling the operator it is a typo sends
+            // them looking for a spelling mistake in a line that was correct
+            // when they wrote it. Name the removal and the fix instead.
+            if (cap == "wan") {
+                throw std::runtime_error(
+                    "[" + name + "]: deny_capabilities names 'wan', which was "
+                    "REMOVED with the Wan family. Delete the token -- there is "
+                    "nothing left to deny. Also drop any [wan] section, "
+                    "[dirs] wan, [tokenizers] umt5, and 'wan' in a [cache-N] "
+                    "types list.");
+            }
             if (!known_capabilities().count(cap)) {
                 // Built FROM known_capabilities() rather than restated. The
                 // hardcoded list had drifted: it omitted five capabilities the

@@ -830,29 +830,14 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             }
         }
 
-        // Eviction-aware placement: consult EvictionPlanner to compute
-        // the actual cost of evicting THIS GPU's resident components
-        // (other than the requested model's) to make room for the
-        // expected_vram_cost. The scorer then weights `evict` so a
-        // "tight free, big evictable" GPU competes fairly with a
-        // "roomy free, no eviction needed" GPU. Without this the
-        // scorer hardcoded evict=0 and would happily route to a
-        // 1300-MiB-free card when a 6-GiB-free card was right next
-        // to it, then OOM mid-stage.
+        // Eviction-aware placement: how much would running here cost in
+        // displaced weights? The scorer weights that so a "tight free, big
+        // evictable" card competes fairly with a "roomy free, nothing to evict"
+        // card. Without it the scorer hardcoded evict=0 and would route to a
+        // 1300-MiB-free card with a 6-GiB-free card right next to it, then OOM
+        // mid-stage.
         double evict_ms = 0.0;
-        // Deterministic free-for-new-work from the registry ledger
-        // (budget − resident − reserved), NOT a cudaMemGetInfo poll. The poll
-        // races with the in-flight stage already running on this card and is
-        // polluted by the caching pool; it's what let SDXL 1024² land on a
-        // 4070S and OOM at VAE decode. available_bytes() already nets out the
-        // CUDA context + safety margin (the budget) plus everything resident
-        // and reserved — and it is the EXACT number the admission gate
-        // (reserve_activation) will use, so placement and admission can't
-        // disagree and thrash-evict each other. Caching-pool reclaim no longer
-        // needs special handling: the ledger never counted the pool as
-        // committed, so those bytes are already inside available_bytes().
-        const bool        has_residency = g.has_residency();
-        const std::size_t free_b     = g.available_bytes();
+        const bool has_residency = g.has_residency();
         // Already-resident bytes of the REQUESTED model on this GPU.
         // `expected_vram_cost` is the total job footprint (weights +
         // activations); when the weights are ALREADY here we don't have
@@ -937,8 +922,22 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // rather than the scorer hardcoding zero and routing to a 1.3 GiB-free
         // card next to a 6 GiB-free one. Reload time is proportional to bytes
         // over the link, so estimate it from the deficit directly.
-        if (effective_cost > free_b && has_residency) {
-            const std::size_t deficit = effective_cost - free_b;
+        // HOW MUCH WOULD HAVE TO GO, asked of the arena rather than derived.
+        //
+        // This was `effective_cost - available_bytes()`, which is the right
+        // shape and the wrong denominator: available_bytes() is the whole free
+        // side, and a weight or a large activation can only reach the middle
+        // plus the weight band. Subtracting the wider figure reports a deficit
+        // of zero for requests that genuinely need eviction, so the scorer
+        // ranked a card as free that was about to displace 5 GiB.
+        //
+        // would_need() is that subtraction against the reachable denominator,
+        // capped at what eviction can actually deliver -- so a request larger
+        // than the card can ever serve reports the reachable shortfall instead
+        // of an imaginary one, and the scorer is not asked to compare a real
+        // number on one card with a fictional one on another.
+        const std::size_t deficit = has_residency ? g.would_need(effective_cost) : 0;
+        if (deficit > 0) {
             const auto& snap = gpu_snapshot(i);
             for (const auto& e : snap) {
                 ++n_seen;
@@ -997,7 +996,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // unpinned tenant displaced, computed from bytes we handed out. There is
         // nothing left to second-guess, so the press-on branch has no reason to
         // exist and the defer branch cannot fire spuriously.
-        if (effective_cost > free_b && has_residency && !g.can_ever_fit(effective_cost)) {
+        if (deficit > 0 && !g.can_ever_fit(effective_cost)) {
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " can't fit "
                         + std::to_string(effective_cost / (1024 * 1024)) + " MiB"
                         + " (ceiling " + std::to_string(g.max_available_bytes() / (1024 * 1024))
@@ -1010,15 +1009,24 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             auto& stamp = s_last[{static_cast<int>(i), sch.op_tag}];
             if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
                 stamp = tnow;
-                spdlog::warn("[{}] placement DEFER {}: needs {:.0f} MiB, free {:.0f} MiB, "
-                             "ceiling {:.0f} MiB even with every unpinned tenant displaced "
-                             "({} resident, {} pinned holding {:.0f} MiB). This is a REAL "
-                             "shortfall, not a planner artefact -- the ceiling is exact.",
+                spdlog::warn("[{}] placement DEFER {}: needs {:.0f} MiB, must reclaim "
+                             "{:.0f} MiB, ceiling {:.0f} MiB even with every unpinned "
+                             "tenant displaced ({} resident, {} pinned holding {:.0f} "
+                             "MiB){}. This is a REAL shortfall, not a planner artefact "
+                             "-- the ceiling is exact.",
                              lane_tag(gpus, static_cast<int>(i)),
                              sch.op_tag, effective_cost / (1024.0 * 1024.0),
-                             free_b / (1024.0 * 1024.0),
+                             deficit / (1024.0 * 1024.0),
                              g.max_available_bytes() / (1024.0 * 1024.0),
-                             n_seen, n_pinned, unevictable_b / (1024.0 * 1024.0));
+                             n_seen, n_pinned, unevictable_b / (1024.0 * 1024.0),
+                             // The two ways to reach this line need telling apart
+                             // and the byte totals alone do not do it. All-pinned
+                             // means the card is momentarily saturated by live
+                             // stages and the deferral resolves itself the moment
+                             // one finishes; not-all-pinned with a real ceiling
+                             // shortfall means the card is simply too small for
+                             // this job and will still be too small when idle.
+                             g.all_pinned() ? " [ALL SLOTS PINNED -- transient]" : "");
             }
             deferred_busy = true;
             continue;
@@ -1106,7 +1114,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // keep-set (e.g. the CLIPs for text_encode) is fits_free — the argmax
         // below prefers these so a stage never evicts/reloads on a busy card
         // when a free card (or one that already holds its encoders) exists.
-        vc.fits_free      = (effective_cost <= free_b);
+        // "Fits without evicting anything" is exactly deficit == 0 -- the same
+        // question the deficit was computed to answer, against the same
+        // reachable denominator. It was `effective_cost <= available_bytes()`,
+        // which counted lane, job and workspace bands a weight can never reach
+        // and so reported fits_free on cards that were about to displace
+        // several GiB, defeating the argmax's whole purpose.
+        vc.fits_free      = (deficit == 0);
         vcands.push_back(vc);
 
         spdlog::debug("[sched] {} cand {} value={:.0f}ms (switch_cost={:.0f} "

@@ -55,10 +55,10 @@ enum class ModelSubkind : std::uint8_t {
     AnimaQwen3     = 43,
     AnimaDit       = 44,
     AnimaVae       = 45,
-    // Wan 2.2 TI2V-5B (video)
-    WanUmT5        = 46,
-    WanDit         = 47,
-    WanVae         = 48,
+    // 46-48 were Wan's UmT5 / DiT / VAE, removed with the family (plan 0.7).
+    // The numbers are NOT reused: a subkind is persisted in cache extras, so
+    // handing 46 to a different component would make a stale entry name the
+    // wrong thing rather than name nothing.
     // VLM (JoyCaption)
     // The whole captioner as ONE cacheable unit. The three JoyCap* subkinds
     // below name the sub-modules of the JoyCaption bundle, but what the pool

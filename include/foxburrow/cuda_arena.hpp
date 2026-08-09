@@ -679,6 +679,64 @@ public:
     [[nodiscard]] bool        evict_tenant(const std::string& tenant) noexcept;
     [[nodiscard]] bool        is_resident(const std::string& tenant) const noexcept;
     [[nodiscard]] std::size_t slot_bytes_for(LayoutKey key) const noexcept;
+
+    // ---- placement queries -----------------------------------------------
+    //
+    // The scheduler used to answer these from a model of VRAM it kept itself:
+    // a per-card byte total, a per-label residency map, and a 120-line eviction
+    // plan built on every candidate card of every placement and then thrown
+    // away unread. That model could be -- and repeatedly was -- wrong in ways
+    // the card never was, because nothing forced the two to agree.
+    //
+    // These are the same questions asked of the thing that actually owns the
+    // memory. They take the arena lock and touch no CUDA API, so they are cheap
+    // enough to call per candidate card and cannot themselves synchronise.
+
+    // Who occupies the slot this layout would use. Empty when the slot is free,
+    // or when no slot for that layout has been carved yet -- both mean "a fill
+    // here displaces nobody", which is what the caller is asking.
+    [[nodiscard]] std::string slot_tenant(LayoutKey key) const noexcept;
+
+    // Which layout's slot holds `tenant`, 0 when it is not slot-resident.
+    // 0 is unambiguous: a LayoutKey is a hash of a non-empty descriptor, and
+    // the fill path rejects key 0 before a slot is ever carved for it.
+    [[nodiscard]] LayoutKey slot_for(const std::string& tenant) const noexcept;
+
+    // What it costs to make `tenant` the occupant of the slot for `key`.
+    //
+    // This is the scheduler's ranking input, and its shape is the point: a
+    // switch is not one number. Refilling a slot that is free costs a transfer;
+    // refilling one that is occupied costs a transfer AND throws away work
+    // somebody may want back in a minute; refilling one that is PINNED cannot
+    // be done at all right now and must not be scored as merely expensive.
+    struct SwitchCost {
+        bool        resident     = false;  // already the occupant: free
+        bool        blocked      = false;  // occupant pinned by a live stage
+        bool        would_carve  = false;  // no slot yet; one must be carved
+        std::size_t refill_bytes = 0;      // host->device bytes to write
+        std::size_t evict_bytes  = 0;      // resident bytes displaced
+        std::string displaces;             // the occupant that would go
+    };
+    [[nodiscard]] SwitchCost switch_cost(LayoutKey key, std::size_t bytes,
+                                         const std::string& tenant) const;
+
+    // How many bytes would have to be evicted for `bytes` to be admissible.
+    // 0 means it already fits. Capped at what eviction can actually reach, so
+    // a request larger than the card can EVER serve reports the reachable
+    // deficit rather than an unreachable one -- use can_fit().fits_ever for the
+    // structural question.
+    [[nodiscard]] std::size_t would_need(std::size_t bytes) const noexcept;
+
+    // Is every occupied slot pinned by a live stage?
+    //
+    // This is the one condition eviction cannot resolve, and section 1.10 asks
+    // for it by name: when a request will not fit and all_pinned() is true,
+    // there is nothing to take and retrying is a spin. The correct response is
+    // to fail the job and let it reroute -- and to print the map, because a
+    // card that reaches this state has either over-admitted lanes or leaked a
+    // pin, and those two need telling apart.
+    [[nodiscard]] bool all_pinned() const noexcept;
+
     [[nodiscard]] std::string slot_report() const;
     [[nodiscard]] std::size_t headroom_bytes() const noexcept;
     [[nodiscard]] std::string describe() const;

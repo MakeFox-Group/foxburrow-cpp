@@ -327,11 +327,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> zimage_dirs;
     std::vector<std::string> flux2_dirs;
     std::vector<std::string> anima_dirs;
-    std::vector<std::string> wan_dirs;
     std::vector<std::string> ltx_dirs;
     std::vector<std::string> h3_dirs;
     std::string t5_tokenizer_dir;
-    std::string umt5_tokenizer_dir;
     std::vector<std::string> upscalers_dirs;
     std::vector<std::string> taggers_dirs;
     std::vector<std::string> bgremovers_dirs;
@@ -387,7 +385,6 @@ int main(int argc, char** argv) {
         else if (a == "--zimage-dir")      zimage_dirs.push_back(need("--zimage-dir"));
         else if (a == "--flux2-dir")       flux2_dirs.push_back(need("--flux2-dir"));
         else if (a == "--anima-dir")       anima_dirs.push_back(need("--anima-dir"));
-        else if (a == "--wan-dir")         wan_dirs.push_back(need("--wan-dir"));
         else if (a == "--ltx-dir")         ltx_dirs.push_back(need("--ltx-dir"));
         else if (a == "--h3-dir")          h3_dirs.push_back(need("--h3-dir"));
         else if (a == "--upscalers-dir")   upscalers_dirs.push_back(need("--upscalers-dir"));
@@ -536,7 +533,6 @@ int main(int argc, char** argv) {
         if (!ini.dirs.zimage.empty())      zimage_dirs.push_back(ini.dirs.zimage.string());
         if (!ini.dirs.flux2.empty())       flux2_dirs.push_back(ini.dirs.flux2.string());
         if (!ini.dirs.anima.empty())       anima_dirs.push_back(ini.dirs.anima.string());
-        if (!ini.dirs.wan.empty())         wan_dirs.push_back(ini.dirs.wan.string());
         if (!ini.dirs.ltx.empty())       { ltx_dirs.push_back(ini.dirs.ltx.string());
                                            foxburrow::set_ltx_dir(ini.dirs.ltx); }
         foxburrow::ltx_set_cuda_graph(ini.ltx.cuda_graph);
@@ -550,7 +546,6 @@ int main(int argc, char** argv) {
         if (!ini.tokenizers.clip.empty())  assets_dir = ini.tokenizers.clip.string();
         if (!ini.tokenizers.qwen3.empty()) qwen3_tokenizer_dir = ini.tokenizers.qwen3.string();
         if (!ini.tokenizers.t5.empty())    t5_tokenizer_dir    = ini.tokenizers.t5.string();
-        if (!ini.tokenizers.umt5.empty())  umt5_tokenizer_dir  = ini.tokenizers.umt5.string();
         vae_sdxl_default   = ini.vae.sdxl;
         vae_sd15_default   = ini.vae.sd15;
         vae_zimage_default = ini.vae.zimage;
@@ -773,7 +768,6 @@ int main(int argc, char** argv) {
     for (const auto& d : zimage_dirs)    cfg.zimage_dirs.emplace_back(d);
     for (const auto& d : flux2_dirs)     cfg.flux2_dirs.emplace_back(d);
     for (const auto& d : anima_dirs)     cfg.anima_dirs.emplace_back(d);
-    for (const auto& d : wan_dirs)       cfg.wan_dirs.emplace_back(d);
     for (const auto& d : ltx_dirs)       cfg.ltx_dirs.emplace_back(d);
     for (const auto& d : h3_dirs)        cfg.h3_dirs.emplace_back(d);
     for (const auto& d : upscalers_dirs) cfg.upscaler_dirs.emplace_back(d);
@@ -802,7 +796,7 @@ int main(int argc, char** argv) {
     cfg.inference_dtype = c10::kHalf;
     cfg.tokenizer_vocab  = std::filesystem::path(assets_dir) / "vocab.json";
     cfg.tokenizer_merges = std::filesystem::path(assets_dir) / "merges.txt";
-    // PRE-VALIDATE, like the qwen3/t5/umt5 tokenizers below already do. Without
+    // PRE-VALIDATE, like the qwen3/t5 tokenizers below already do. Without
     // this the CLIP tokenizer's absence surfaces as a throw out of the
     // Dispatcher constructor, which escapes main into std::terminate — an
     // ordinary "you pointed me at the wrong assets dir" reported as a crash
@@ -829,18 +823,6 @@ int main(int argc, char** argv) {
     if (std::filesystem::exists(t5_tok_path)) {
         cfg.t5_tokenizer_json = t5_tok_path;
     }
-    // umT5 tokenizer for Wan. A DIFFERENT vocab from Anima's T5 (256384 vs
-    // 32100 pieces), so it gets its own [tokenizers] umt5 key; default to an
-    // `umt5_tokenizer` sibling of the qwen3 tokenizer dir.
-    std::filesystem::path umt5_tok_path =
-        !umt5_tokenizer_dir.empty()
-            ? std::filesystem::path(umt5_tokenizer_dir) / "tokenizer.json"
-            : std::filesystem::path(qwen3_tokenizer_dir).parent_path()
-                  / "umt5_tokenizer" / "tokenizer.json";
-    if (std::filesystem::exists(umt5_tok_path)) {
-        cfg.umt5_tokenizer_json = umt5_tok_path;
-    }
-
 
     // Per-device VRAM budget anchor: free_post.
     //

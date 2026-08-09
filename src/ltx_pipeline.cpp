@@ -1,16 +1,15 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 
 #include "foxburrow/progress.hpp"   // report_step: per-step progress + cancel poll
 #include "foxburrow/noise_blend.hpp"   // build_init_noise_for (variation seed)
 
-#include "foxburrow/oom_recovery.hpp"   // is_cuda_oom (tiled-VAE shrink-on-OOM)
 #include "foxburrow/video_encoder.hpp"
 
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/nvfp4_native.hpp"   // has_nvfp4_tensorcores — packed-vs-dequant residency
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / LoraBakeScope — per-component LOAD_* timing rows
-#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/runtime_tuning.hpp"   // [ltx] scheduler ladder parameters
 
 #include <unordered_set>
@@ -414,16 +413,16 @@ ComponentStore<LtxLatentUpsampler>& ltx_ups_cache() {
 // So {} is correct at a cold-load site (nothing of ours is resident) and a bug
 // at a warm one — and "am I warm" must be asked of the store, never of a local
 // handle that a sibling stage is free to drop.
-std::unordered_set<ledger::Token> ltx_active(std::initializer_list<ledger::Token> ts) {
-    std::unordered_set<ledger::Token> s;
-    for (auto t : ts) if (t != ledger::kInvalidToken) s.insert(t);
+std::unordered_set<TenantId> ltx_active(std::initializer_list<TenantId> ts) {
+    std::unordered_set<TenantId> s;
+    for (auto t : ts) if (t != kNoTenant) s.insert(t);
     return s;
 }
 
 void ltx_ensure_vram(torch::Device dev, std::size_t need,
-                     const std::unordered_set<ledger::Token>& active,
+                     const std::unordered_set<TenantId>& active,
                      const char* stage,
-                     const std::unordered_set<ledger::Token>& soft_active = {}) {
+                     const std::unordered_set<TenantId>& soft_active = {}) {
     if (need == 0) return;
     Gpu& card = Gpus::instance().card(dev.index());
     if (!card.has_ledger()) return;
@@ -621,7 +620,7 @@ static std::string shape_str(const torch::Tensor& t) {
 // seconds against multi-second stages — and it forces a sync-free .item() only
 // on already-computed values.
 void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
-                              ledger::Token tok) const {
+                              TenantId tok) const {
     if (!t.defined() || t.numel() == 0) {
         spdlog::info("[ltx-fp] lane={} {}: <empty>", lane_slot(), stage);
         return;
@@ -726,7 +725,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
     }
     return text_;
 }
-void LtxPipeline::unload_text() { text_token_ = ledger::kInvalidToken; text_ = LtxTextEncoder{nullptr}; }
+void LtxPipeline::unload_text() { text_token_ = kNoTenant; text_ = LtxTextEncoder{nullptr}; }
 bool LtxPipeline::text_loaded() const { return static_cast<bool>(text_); }
 
 LtxConnector& LtxPipeline::load_conn() {
@@ -800,8 +799,8 @@ LtxConnector& LtxPipeline::load_conn() {
     return conn_;
 }
 void LtxPipeline::unload_conn() {
-    conn_token_ = ledger::kInvalidToken; conn_ = LtxConnector{nullptr};
-    aconn_token_ = ledger::kInvalidToken; aconn_ = LtxConnector{nullptr};
+    conn_token_ = kNoTenant; conn_ = LtxConnector{nullptr};
+    aconn_token_ = kNoTenant; aconn_ = LtxConnector{nullptr};
 }
 
 // The audio connector is the 2048-wide twin of load_conn(). It is a quarter the
@@ -817,7 +816,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
         aconn_token_ = warm.token();
         aconn_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
     } else if (aconn_) {
-        aconn_token_ = ledger::kInvalidToken;
+        aconn_token_ = kNoTenant;
         aconn_ = LtxConnector{nullptr};
     }
     if (!aconn_) {
@@ -1245,7 +1244,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     return dit_;
 }
 void LtxPipeline::unload_dit() {
-    dit_token_ = ledger::kInvalidToken; dit_ = LtxDiT{nullptr}; dit_lora_key_.clear();
+    dit_token_ = kNoTenant; dit_ = LtxDiT{nullptr}; dit_lora_key_.clear();
     // Drop the guard WITH the handle. Keeping a stale mutex would mean the next
     // load_dit on a different payload locks an object this pipeline no longer holds.
     dit_mu_.reset();
@@ -1286,7 +1285,7 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
     }
     return ups_;
 }
-void LtxPipeline::unload_ups() { ups_token_ = ledger::kInvalidToken; ups_ = LtxLatentUpsampler{nullptr}; }
+void LtxPipeline::unload_ups() { ups_token_ = kNoTenant; ups_ = LtxLatentUpsampler{nullptr}; }
 bool LtxPipeline::ups_loaded() const { return static_cast<bool>(ups_); }
 
 LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
@@ -1329,7 +1328,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
         tae_token_ = warm.token();          // authoritative, per re-materialise
         tae_mu_    = warm.mutation_mu_ptr();
     } else if (tae_) {
-        tae_token_ = ledger::kInvalidToken;
+        tae_token_ = kNoTenant;
         tae_ = LtxVideoVAE{nullptr};
     }
     if (!tae_) {
@@ -1372,7 +1371,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     }
     return tae_;
 }
-void LtxPipeline::unload_tae() { tae_token_ = ledger::kInvalidToken; tae_ = LtxVideoVAE{nullptr}; }
+void LtxPipeline::unload_tae() { tae_token_ = kNoTenant; tae_ = LtxVideoVAE{nullptr}; }
 bool LtxPipeline::tae_loaded() const { return static_cast<bool>(tae_); }
 
 // ---- stages --------------------------------------------------------------

@@ -66,9 +66,9 @@ bool budget_fraction_is_large(Gpu& card, std::size_t need) {
     return budget == 0 || need * 4 >= budget;   // >= 25% of the card
 }
 
-std::unordered_set<ledger::Token> h3_active(std::initializer_list<ledger::Token> ts) {
-    std::unordered_set<ledger::Token> s;
-    for (auto t : ts) if (t != ledger::kInvalidToken) s.insert(t);
+std::unordered_set<TenantId> h3_active(std::initializer_list<TenantId> ts) {
+    std::unordered_set<TenantId> s;
+    for (auto t : ts) if (t != kNoTenant) s.insert(t);
     return s;
 }
 
@@ -77,9 +77,9 @@ std::unordered_set<ledger::Token> h3_active(std::initializer_list<ledger::Token>
 // whose working set nearly fills it must clear fully or the planner's
 // under-counted entry sizes wedge the stage forever on an idle GPU.
 void h3_ensure_vram(torch::Device dev, std::size_t need,
-                    const std::unordered_set<ledger::Token>& active,
+                    const std::unordered_set<TenantId>& active,
                     const char* stage,
-                    const std::unordered_set<ledger::Token>& soft_active = {}) {
+                    const std::unordered_set<TenantId>& soft_active = {}) {
     if (need == 0) return;
     Gpu& card = Gpus::instance().card(dev.index());
     if (!card.has_ledger()) return;
@@ -585,7 +585,7 @@ void MinimaxH3Pipeline::unload_text() {
     //     two: its transfer hides behind ~32 s of denoise, while the encoder's
     //     has only ~0.6 s of encode to hide behind.
     const bool had = static_cast<bool>(text_);
-    text_token_ = ledger::kInvalidToken;
+    text_token_ = kNoTenant;
     text_ = MinimaxH3TextEncoder{nullptr};
     if (runtime_tuning().h3_stream_text_encoder
         || runtime_tuning().stream_always("h3_dit"))
@@ -926,7 +926,7 @@ void MinimaxH3Pipeline::unload_dit() {
     // Handle AND store entry — see unload_text(). Dropping only the handle
     // leaves the module alive in the store, which the ledger then reports as
     // evicted while the driver still holds every byte.
-    dit_token_ = ledger::kInvalidToken;
+    dit_token_ = kNoTenant;
     dit_ = MinimaxH3DiT{nullptr};
     dit_lora_key_.clear();
     if (dit_payload_ != ComponentPayloadHash{})
@@ -986,19 +986,19 @@ void MinimaxH3Pipeline::release_vvae() {
     // warm; this merely stops US from being the live holder that makes the
     // eviction ladder decline.
     vvae_ = MinimaxH3VideoVAE{nullptr};
-    vvae_token_ = ledger::kInvalidToken;
+    vvae_token_ = kNoTenant;
 }
 
 void MinimaxH3Pipeline::release_avae() {
     avae_ = MinimaxH3AudioVAE{nullptr};
-    avae_token_ = ledger::kInvalidToken;
+    avae_token_ = kNoTenant;
 }
 
 void MinimaxH3Pipeline::unload_vvae() {
     // Handle AND store entry — see unload_text(). Dropping only the handle
     // leaves the module alive in the store, which the ledger then reports as
     // evicted while the driver still holds every byte.
-    vvae_token_ = ledger::kInvalidToken;
+    vvae_token_ = kNoTenant;
     vvae_ = MinimaxH3VideoVAE{nullptr};
     if (vvae_payload_ != ComponentPayloadHash{})
         h3_vvae_cache().drop(vvae_payload_, device_, dtype_);
@@ -1045,7 +1045,7 @@ void MinimaxH3Pipeline::unload_avae() {
     // Handle AND store entry — see unload_text(). Dropping only the handle
     // leaves the module alive in the store, which the ledger then reports as
     // evicted while the driver still holds every byte.
-    avae_token_ = ledger::kInvalidToken;
+    avae_token_ = kNoTenant;
     avae_ = MinimaxH3AudioVAE{nullptr};
     if (avae_payload_ != ComponentPayloadHash{})
         h3_avae_cache().drop(avae_payload_, device_, dtype_);

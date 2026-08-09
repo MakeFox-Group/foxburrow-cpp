@@ -1,8 +1,8 @@
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/upscaler_cache.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include <torch/torch.h>
 
@@ -44,7 +44,7 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
                                        const UpscalerSlot& slot,
                                        RRDBNet& net,
                                        const torch::Tensor& img01,
-                                       const std::unordered_set<ledger::Token>& keep,
+                                       const std::unordered_set<TenantId>& keep,
                                        std::size_t budget,
                                        int tile_batch,
                                        int tile_pad,

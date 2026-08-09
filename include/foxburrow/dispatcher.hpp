@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/sdxl_components.hpp"   // SdxlCheckpointLoader (cache.hpp is gone)
 #include "foxburrow/sdxl_component_owner.hpp"
 #include "foxburrow/config.hpp"
@@ -10,7 +11,6 @@
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/tokenization.hpp"
 #include "foxburrow/vlm_model.hpp"
-#include "foxburrow/vram_ledger.hpp"   // forward-declares GpuLedger; Worker only
                                        // HOLDS a shared_ptr to it, which does not
                                        // need the complete type (the deleter is
                                        // type-erased at construction in the .cpp)

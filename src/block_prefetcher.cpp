@@ -1,10 +1,10 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/block_prefetcher.hpp"
 
 #include "foxburrow/runtime_tuning.hpp"   // INI prefetch_depth_override (was FOXBURROW_PREFETCH_DEPTH)
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/pinned_staging.hpp"
-#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/gpus.hpp"
 
 #include <ATen/cuda/CUDAContext.h>

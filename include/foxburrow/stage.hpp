@@ -127,7 +127,7 @@ public:
     // existed, and nothing called tokens_for -- the chain was complete at both
     // ends and connected nowhere. A key with no resident copy resolves to
     // nothing, which is correct: you cannot pin what is not there.
-    [[nodiscard]] std::unordered_set<ledger::Token> keep_tokens(const Gpu& g) const {
+    [[nodiscard]] std::unordered_set<TenantId> keep_tokens(const Gpu& g) const {
         const auto toks = g.tokens_for(keep_set(g));
         return {toks.begin(), toks.end()};
     }

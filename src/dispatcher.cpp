@@ -1,3 +1,4 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
 
@@ -6,7 +7,6 @@
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/model_cache.hpp"       // ModelPool: SDXL checkpoints live here now
 #include "foxburrow/model_loader_gate.hpp" // was reaching us via cache.hpp, now deleted
-#include "foxburrow/oom_recovery.hpp"   // terminal OOM drop-all-pipelines hook
 #include "foxburrow/sdxl_components.hpp"   // load_checkpoint_pooled
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_LORA / BAKE_LORA timing)
 #include "foxburrow/lora_bake.hpp"
@@ -1343,7 +1343,7 @@ protected:
 
         DeviceCopy copy(vlm, total_bytes);
         if (g.has_ledger()) {
-            ledger::Entry re;
+            ComponentTenancy re;
             re.family  = "vlm";
             re.subkind = subkind;
             re.label   = name_;

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "foxburrow/vram_ledger.hpp"
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
@@ -320,10 +320,10 @@ public:
     // GpuRunner pops one stage at a time on a lane, and under parallel_stages
     // each lane owns its own pipeline object. Exactly one stage can be mid-run
     // against a given pipeline. (If that stops being true, revisit this.)
-    void set_stage_keep(std::unordered_set<ledger::Token> keep) {
+    void set_stage_keep(std::unordered_set<TenantId> keep) {
         stage_keep_ = std::move(keep);
     }
-    [[nodiscard]] const std::unordered_set<ledger::Token>& stage_keep() const noexcept {
+    [[nodiscard]] const std::unordered_set<TenantId>& stage_keep() const noexcept {
         return stage_keep_;
     }
 
@@ -342,11 +342,11 @@ public:
     //
     // Invalid tokens are dropped: a component still loading has kInvalidToken,
     // and inserting 0 into the active set would be a silent wildcard.
-    [[nodiscard]] std::unordered_set<ledger::Token> stage_keep_with(
-        std::initializer_list<ledger::Token> extra) const {
-        std::unordered_set<ledger::Token> out = stage_keep_;
-        for (ledger::Token t : extra)
-            if (t != ledger::kInvalidToken) out.insert(t);
+    [[nodiscard]] std::unordered_set<TenantId> stage_keep_with(
+        std::initializer_list<TenantId> extra) const {
+        std::unordered_set<TenantId> out = stage_keep_;
+        for (TenantId t : extra)
+            if (t != kNoTenant) out.insert(t);
         return out;
     }
 
@@ -404,7 +404,7 @@ public:
 private:
     // Resolved keep tokens for the stage currently running against this
     // pipeline. Empty between stages, which is correct: nothing is mid-forward.
-    std::unordered_set<ledger::Token> stage_keep_;
+    std::unordered_set<TenantId> stage_keep_;
     // 0 until a Lane claims this pipeline (ensure_*_pipeline_for). 0 is also the
     // correct value for an unsplit card, so the default is never wrong.
     int lane_slot_ = 0;

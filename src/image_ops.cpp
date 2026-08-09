@@ -1,3 +1,4 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/image_ops.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"
@@ -8,8 +9,6 @@
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/vlm_model.hpp"
-#include "foxburrow/vram_ledger.hpp"
-#include "foxburrow/oom_recovery.hpp"
 
 #include <chrono>
 
@@ -301,7 +300,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     const bool reg = vlm_card.has_ledger();
     VRAMReservation cap_resv;
     if (reg) {
-        std::unordered_set<ledger::Token> keep;
+        std::unordered_set<TenantId> keep;
         for (const auto& e : vlm_card.residency_snapshot())
             if (e.family == "vlm") keep.insert(e.token);
         cap_resv = vlm_card.reserve_aux(std::size_t{9} << 30, keep);
@@ -327,7 +326,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     std::string caption;
     if (reg) {
         Gpu& card = Gpus::instance().card(device.index());
-        std::unordered_set<ledger::Token> keep;   // VLM now resident → protect it
+        std::unordered_set<TenantId> keep;   // VLM now resident → protect it
         for (const auto& e : card.residency_snapshot())
             if (e.family == "vlm") keep.insert(e.token);
         caption = with_oom_recovery(device, card, keep, run);

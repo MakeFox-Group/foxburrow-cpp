@@ -18,6 +18,7 @@
 // (The per-call CUDA generator TODO is also done: make_job_generator gives each
 //  job its own generator, which is what makes concurrent lanes safe here.)
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 
 #include "foxburrow/inpaint_common.hpp"
@@ -34,7 +35,6 @@
 #include "foxburrow/fp8_native.hpp"        // has_fp8_tensorcores (sm_89+ gate)
 #include "foxburrow/lora.hpp"                    // bake_module_inplace (GPU-resident LoRA bake)
 #include "foxburrow/noise_blend.hpp"            // make_job_generator (per-job stochastic sampler RNG)
-#include "foxburrow/oom_recovery.hpp"           // with_oom_recovery (ESRGAN hires forward)
 #include "foxburrow/realesrgan.hpp"             // rrdbnet_tiled_forward / pick_rrdbnet_tile_size (hires)
 #include "foxburrow/qwen3_encoder.hpp"          // Qwen3Model + qwen_module_cache()
 #include "foxburrow/qwen3_tokenizer.hpp"
@@ -51,7 +51,6 @@
 #include "foxburrow/fbcache.hpp"                 // First-Block-Cache — per-gen DiT block-skip acceleration
 #include "foxburrow/runtime_tuning.hpp"          // INI [anima] toggles (fp8, cfg-interval)
 #include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
-#include "foxburrow/vram_ledger.hpp"          // ledger::Token
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>   // at::cuda::getDeviceProperties (fp8 per-arch key)
@@ -398,9 +397,9 @@ struct AnimaPipeline::Impl {
     AnimaDiT      dit{nullptr};   bool dit_loaded  = false;
     QwenImageVAE  vae{nullptr};   bool vae_loaded  = false;
     // Registry tokens for the three tracked components (kInvalidToken when unloaded).
-    ledger::Token qwen_token = ledger::kInvalidToken;
-    ledger::Token dit_token  = ledger::kInvalidToken;
-    ledger::Token vae_token  = ledger::kInvalidToken;
+    TenantId qwen_token = kNoTenant;
+    TenantId dit_token  = kNoTenant;
+    TenantId vae_token  = kNoTenant;
     // GPU-SPLIT GUARD for the Qwen3 text encoder. That DeviceCopy is keyed by
     // physical cuda ordinal, not by lane — and ContentKey compares the payload
     // hash only, so every Anima checkpoint shipping the same Qwen3-0.6B file
@@ -464,9 +463,9 @@ void AnimaPipeline::invalidate_loaded() {
     // addressed ComponentModuleCaches (refcounted); releasing our holder just drops a
     // use_count — the registry keeps the entry resident + reusable until another model
     // needs the room, then its eviction hook reclaims it (use_count recheck).
-    impl_->qwen = Qwen3Model{nullptr};   impl_->qwen_loaded = false; impl_->qwen_token = ledger::kInvalidToken;
-    impl_->dit  = AnimaDiT{nullptr};     impl_->dit_loaded  = false; impl_->dit_token  = ledger::kInvalidToken;
-    impl_->vae  = QwenImageVAE{nullptr}; impl_->vae_loaded  = false; impl_->vae_token  = ledger::kInvalidToken;
+    impl_->qwen = Qwen3Model{nullptr};   impl_->qwen_loaded = false; impl_->qwen_token = kNoTenant;
+    impl_->dit  = AnimaDiT{nullptr};     impl_->dit_loaded  = false; impl_->dit_token  = kNoTenant;
+    impl_->vae  = QwenImageVAE{nullptr}; impl_->vae_loaded  = false; impl_->vae_token  = kNoTenant;
     impl_->dit_lora_sig.clear();
 }
 
@@ -528,7 +527,7 @@ Qwen3Model& AnimaPipeline::load_qwen() {
 }
 void AnimaPipeline::unload_qwen() {
     impl_->qwen = Qwen3Model{nullptr}; impl_->qwen_loaded = false;
-    impl_->qwen_token = ledger::kInvalidToken;
+    impl_->qwen_token = kNoTenant;
 }
 bool AnimaPipeline::qwen_loaded() const { return impl_->qwen_loaded; }
 
@@ -555,7 +554,7 @@ AnimaDiT& AnimaPipeline::load_dit(
     if (impl_->dit_loaded) {
         impl_->dit        = AnimaDiT{nullptr};
         impl_->dit_loaded = false;
-        impl_->dit_token  = ledger::kInvalidToken;
+        impl_->dit_token  = kNoTenant;
     }
 
     // Per-LoRA (name, on-disk bytes) for the LOAD_LORA / BAKE_LORA stage rows.
@@ -703,7 +702,7 @@ void AnimaPipeline::release_vae_handle() {
 
 void AnimaPipeline::unload_dit() {
     impl_->dit = AnimaDiT{nullptr}; impl_->dit_loaded = false;
-    impl_->dit_token = ledger::kInvalidToken;
+    impl_->dit_token = kNoTenant;
     impl_->dit_lora_sig.clear();
 }
 bool AnimaPipeline::dit_loaded() const { return impl_->dit_loaded; }
@@ -751,7 +750,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
 }
 void AnimaPipeline::unload_vae() {
     impl_->vae = QwenImageVAE{nullptr}; impl_->vae_loaded = false;
-    impl_->vae_token = ledger::kInvalidToken;
+    impl_->vae_token = kNoTenant;
 }
 bool AnimaPipeline::vae_loaded() const { return impl_->vae_loaded; }
 
@@ -869,7 +868,7 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
         // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->qwen_token});
+        const std::unordered_set<TenantId> active = stage_keep_with({impl_->qwen_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         stage_hold = reserve_stage_run(impl_->device, "anima", "text_encode", 512ull * 1024 * 1024, active, kStageChurnFloorBytes);
@@ -1341,7 +1340,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
         // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->dit_token});
+        const std::unordered_set<TenantId> active = stage_keep_with({impl_->dit_token});
 
         // The STAGE declares what it keeps; this used to be rebuilt here from
 
@@ -1581,8 +1580,8 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
         const std::size_t avail0 = card.available_bytes();
         if (avail0 != SIZE_MAX) {
             budget = static_cast<std::size_t>(double(avail0 + evictable) * 0.90);
-            std::unordered_set<ledger::Token> keep;
-            if (slot.registry_token != ledger::kInvalidToken) keep.insert(slot.registry_token);
+            std::unordered_set<TenantId> keep;
+            if (slot.registry_token != kNoTenant) keep.insert(slot.registry_token);
             aux_resv = card.reserve_aux(budget, keep);
         }
     }
@@ -1750,7 +1749,7 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
         // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<ledger::Token> active_sel = stage_keep_with({impl_->vae_token});
+        const std::unordered_set<TenantId> active_sel = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         auto choice = pick_vae_tile_encode(card, card.ledger_free_vram(), Himg, Wimg,
@@ -1764,7 +1763,7 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
         // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->vae_token});
+        const std::unordered_set<TenantId> active = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         const double full_px = static_cast<double>(Himg) * static_cast<double>(Wimg);
@@ -1801,7 +1800,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
         // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<ledger::Token> active_sel = stage_keep_with({impl_->vae_token});
+        const std::unordered_set<TenantId> active_sel = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         // Pass Anima's OWN per-tile-pixel cost. The selector defaulted to the
@@ -1822,7 +1821,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
         // requester and keep_set() resolves EMPTY for every later one.
-        const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->vae_token});
+        const std::unordered_set<TenantId> active = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;

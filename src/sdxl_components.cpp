@@ -1,3 +1,4 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/sdxl_components.hpp"
 
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
@@ -7,7 +8,6 @@
 #include "foxburrow/module_load.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/stage_bus.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -87,7 +87,7 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     // which UnetModel and ComponentModel already follow.
     DeviceCopy copy(model, measured);
     if (g.has_ledger()) {
-        ledger::Entry re;
+        ComponentTenancy re;
         re.family         = "sdxl";
         re.subkind        = subkind_;
         re.label          = label_;
@@ -264,7 +264,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
 
     DeviceCopy copy(model, measured);
     if (g.has_ledger()) {
-        ledger::Entry re;
+        ComponentTenancy re;
         re.family         = "sdxl";
         re.subkind        = "unet";
         re.label          = label_;

@@ -1,0 +1,248 @@
+// residency.cpp — residency answered from the arena's slot table.
+
+#include "foxburrow/residency.hpp"
+
+#include "foxburrow/cuda_allocator.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <chrono>
+#include <mutex>
+#include <unordered_map>
+
+namespace foxburrow {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+struct Record {
+    ComponentTenancy e;
+    Clock::time_point born  = Clock::now();
+    Clock::time_point used  = Clock::now();
+    std::uint32_t     pins  = 0;
+    bool              live  = true;
+};
+
+struct DeviceState {
+    mutable std::mutex                     mu;
+    std::unordered_map<Token, Record>      rows;
+    TenantId                                  next = 1;   // 0 is kNoTenant
+};
+
+DeviceState& state(int device) {
+    static std::mutex mu;
+    static std::unordered_map<int, std::unique_ptr<DeviceState>> map;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& p = map[device];
+    if (!p) p = std::make_unique<DeviceState>();
+    return *p;
+}
+
+double secs(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double>(b - a).count();
+}
+
+}  // namespace
+
+CardResidency& residency_of(int device) {
+    static std::mutex mu;
+    static std::unordered_map<int, std::unique_ptr<CardResidency>> map;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& p = map[device];
+    if (!p) p = std::make_unique<CardResidency>(device);
+    return *p;
+}
+
+TenantId CardResidency::adopt(ComponentTenancy e) {
+    if (e.label.empty()) return kNoTenant;
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+
+    // Re-registering the same label replaces the row rather than adding a
+    // second one: two rows for one set of bytes is exactly the duplicate
+    // bookkeeping this file exists to remove.
+    for (auto& [t, r] : s.rows) {
+        if (r.live && r.e.label == e.label) {
+            r.e   = std::move(e);
+            r.used = Clock::now();
+            return t;
+        }
+    }
+    const TenantId t = s.next++;
+    s.rows.emplace(t, Record{std::move(e), Clock::now(), Clock::now(), 0, true});
+    return t;
+}
+
+bool CardResidency::forget(TenantId t) {
+    std::function<void()> unload;
+    {
+        DeviceState& s = state(device_);
+        std::lock_guard<std::mutex> lk(s.mu);
+        auto it = s.rows.find(t);
+        if (it == s.rows.end() || !it->second.live) return false;
+        if (it->second.pins > 0) return false;      // in use by a live stage
+        unload = it->second.e.unload;
+        s.rows.erase(it);
+    }
+    // OUTSIDE the lock, and BEFORE the bytes can be reused: the hook drops the
+    // owner's module, which is what actually releases the tensors pointing into
+    // the slot. Running it after a refill would be a use-after-free.
+    if (unload) {
+        try { unload(); }
+        catch (const std::exception& ex) {
+            spdlog::error("[residency] dev={} unload hook threw: {}", device_, ex.what());
+        } catch (...) {
+            spdlog::error("[residency] dev={} unload hook threw (unknown)", device_);
+        }
+    }
+    return true;
+}
+
+bool CardResidency::forget_label(const std::string& label) {
+    TenantId t = kNoTenant;
+    {
+        DeviceState& s = state(device_);
+        std::lock_guard<std::mutex> lk(s.mu);
+        for (const auto& [tok, r] : s.rows) {
+            if (!r.live || r.e.label.empty()) continue;
+            // A slot tenant is "<checkpoint>.<component>"; callers may name
+            // either that or the bare checkpoint.
+            if (r.e.label == label
+                || label.rfind(r.e.label + ".", 0) == 0
+                || r.e.label.rfind(label + ".", 0) == 0) { t = tok; break; }
+        }
+    }
+    return t != kInvalidTenantId && forget(t);
+}
+
+bool CardResidency::is_resident(TenantId t) const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    if (it == s.rows.end() || !it->second.live) return false;
+
+    // THE fix for the black render. A row is only residency evidence if the
+    // arena still has these bytes: a slot refill displaces a tenant physically,
+    // and answering from the row alone is how a job came to run on another
+    // model's weights. Reporting false when unsure is always safe -- it costs a
+    // reload. Reporting true when wrong corrupts.
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
+        if (fb::FbCudaAllocator::use_slots()) return a->is_resident(it->second.e.label);
+    }
+    return true;
+}
+
+bool CardResidency::is_resident_label(const std::string& label) const {
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
+        if (fb::FbCudaAllocator::use_slots()) return a->is_resident(label);
+    }
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (const auto& [t, r] : s.rows) {
+        (void)t;
+        if (r.live && r.e.label == label) return true;
+    }
+    return false;
+}
+
+std::size_t CardResidency::bytes_resident() const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::size_t n = 0;
+    for (const auto& [t, r] : s.rows) { (void)t; if (r.live) n += r.e.bytes; }
+    return n;
+}
+
+std::size_t CardResidency::resident_bytes_for(const std::string& family,
+                                          const std::string& subkind) const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::size_t n = 0;
+    for (const auto& [t, r] : s.rows) {
+        (void)t;
+        if (!r.live) continue;
+        if (!family.empty()  && r.e.family  != family)  continue;
+        if (!subkind.empty() && r.e.subkind != subkind) continue;
+        n += r.e.bytes;
+    }
+    return n;
+}
+
+std::vector<ResidentComponent> CardResidency::snapshot() const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    const auto now = Clock::now();
+    std::vector<ResidentComponent> out;
+    out.reserve(s.rows.size());
+    for (const auto& [t, r] : s.rows) {
+        if (!r.live) continue;
+        out.push_back(ResidentComponent{t, r.e.family, r.e.subkind, r.e.label,
+                                    r.e.bytes, secs(r.born, now), secs(r.used, now),
+                                    r.pins > 0});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ResidentComponent& a, const ResidentComponent& b) {
+                  return a.token < b.token;
+              });
+    return out;
+}
+
+std::vector<TenantId> CardResidency::tokens_for(const std::vector<std::string>& labels) const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::vector<TenantId> out;
+    for (const auto& want : labels) {
+        for (const auto& [t, r] : s.rows) {
+            if (r.live && r.e.label == want) { out.push_back(t); break; }
+        }
+    }
+    return out;
+}
+
+void CardResidency::pin(TenantId t) {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    if (it == s.rows.end()) return;
+    ++it->second.pins;
+    it->second.used = Clock::now();
+}
+
+void CardResidency::unpin(TenantId t) {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    if (it == s.rows.end() || it->second.pins == 0) return;
+    --it->second.pins;
+}
+
+bool CardResidency::is_pinned(TenantId t) const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    return it != s.rows.end() && it->second.pins > 0;
+}
+
+std::vector<TenantId> CardResidency::pinned_tokens() const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::vector<TenantId> out;
+    for (const auto& [t, r] : s.rows) if (r.live && r.pins > 0) out.push_back(t);
+    return out;
+}
+
+EvictionCost CardResidency::estimate_eviction(std::size_t want) const {
+    EvictionCost est;
+    est.bytes_freed = available_bytes();
+    est.feasible    = est.bytes_freed >= want;
+    return est;
+}
+
+std::size_t CardResidency::available_bytes() const {
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_))
+        return a->admissible_bytes();
+    return 0;
+}
+
+}  // namespace foxburrow

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include <memory>
 #include <mutex>
 
@@ -10,7 +11,6 @@
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/unet.hpp"
 #include "foxburrow/vae.hpp"
-#include "foxburrow/vram_ledger.hpp"   // VRAMReservation / AdmissionResult / Token
 
 #include <torch/torch.h>
 

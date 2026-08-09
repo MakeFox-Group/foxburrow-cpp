@@ -40,6 +40,7 @@
 // keyframes, not the text, so it runs in parallel with the 32B text encode and
 // happily on a different card (the video VAE is 5 GiB against the encoder's 16).
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/job_params.hpp"
 #include "foxburrow/minimax_h3_audio_vae.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
@@ -49,7 +50,6 @@
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/shared_module_guard.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include <torch/torch.h>
 
@@ -209,14 +209,14 @@ private:
     std::string dit_lora_key_;
     ComponentPayloadHash vvae_payload_{};
     ComponentPayloadHash avae_payload_{};
-    ledger::Token text_token_ = ledger::kInvalidToken;
-    ledger::Token dit_token_  = ledger::kInvalidToken;
+    TenantId text_token_ = kNoTenant;
+    TenantId dit_token_  = kNoTenant;
     // What load_dit() decided this job costs, so the denoise can tell whether it
     // is about to fill the card without recomputing the fit.
     std::size_t   dit_weight_bytes_     = 0;
     std::size_t   job_activation_bytes_ = 0;
-    ledger::Token vvae_token_ = ledger::kInvalidToken;
-    ledger::Token avae_token_ = ledger::kInvalidToken;
+    TenantId vvae_token_ = kNoTenant;
+    TenantId avae_token_ = kNoTenant;
 };
 
 }  // namespace foxburrow

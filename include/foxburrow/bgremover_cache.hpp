@@ -1,7 +1,7 @@
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/birefnet.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include <torch/torch.h>
 

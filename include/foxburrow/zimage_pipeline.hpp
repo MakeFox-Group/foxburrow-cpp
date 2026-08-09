@@ -1,7 +1,7 @@
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/pipeline.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include <torch/torch.h>
 
@@ -65,17 +65,17 @@ public:
     Qwen3Model&         load_qwen();
     void                unload_qwen();
     bool                qwen_loaded()  const;
-    ledger::Token qwen_token()   const;
+    TenantId qwen_token()   const;
 
     S3DiT&              load_dit();
     void                unload_dit();
     bool                dit_loaded()   const;
-    ledger::Token dit_token()    const;
+    TenantId dit_token()    const;
 
     FluxAutoencoderKL&  load_vae();
     void                unload_vae();
     bool                vae_loaded()   const;
-    ledger::Token vae_token()    const;
+    TenantId vae_token()    const;
 
     // Which Z-Image component a stage WANTS to keep resident for the
     // duration of its run. Maps 1:1 onto the registered GpuLedger

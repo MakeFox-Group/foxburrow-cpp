@@ -14,10 +14,10 @@
 
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include <functional>
 #include <string>
 
-#include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/model.hpp"
 #include "foxburrow/job.hpp"

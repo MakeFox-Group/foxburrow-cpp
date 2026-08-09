@@ -15,10 +15,10 @@
 // global table) so the registry's LRU eviction can drop the VAE when
 // memory pressure rises. The unload hook clears the cache entry.
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/vae.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"   // LoadStats
 
@@ -41,7 +41,7 @@ struct SDXLCheckpoint;
 // is cheap).
 struct LoadedVAE {
     AutoencoderKL          model{nullptr};
-    ledger::Token    token = ledger::kInvalidToken;
+    TenantId    token = kNoTenant;
     torch::Device          device{torch::kCPU};
     std::string            label;   // operator-friendly id (file stem)
 };

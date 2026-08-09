@@ -25,7 +25,7 @@
 //   tiled_vae_decode(vae, z, choice.tile_size, overlap, choice.tile_batch);
 
 #include "foxburrow/cost_model.hpp"   // vram_coeff::* (the ONE coefficient home)
-#include "foxburrow/gpu.hpp"          // Gpu (pulls ledger::Token with it)
+#include "foxburrow/gpu.hpp"          // Gpu (pulls TenantId with it)
 
 #include <cstddef>
 #include <unordered_set>
@@ -41,7 +41,7 @@ struct VAETileChoice {
     // Components the caller should unload before running the decode.
     // Pre-eviction here is preferable to reactive eviction during the
     // decode (which can't free in-flight conv activations).
-    std::vector<ledger::Token> components_to_evict;
+    std::vector<TenantId> components_to_evict;
 
     // Diagnostic: predicted peak bytes for the chosen (tile_size,tile_batch).
     // Mostly for logging.
@@ -68,7 +68,7 @@ VAETileChoice pick_vae_tile_decode(
     int                 output_h,
     int                 output_w,
     int                 requested_tile_batch,
-    const std::unordered_set<ledger::Token>& active_tokens,
+    const std::unordered_set<TenantId>& active_tokens,
     int                 max_tile_latent = 128,     // latent cap (128 = 1024 px)
     bool                allow_whole_frame = true,  // false ⇒ never untiled (encode safety)
     // Per-tile-pixel decode cost. Defaults to the SDXL-calibrated figure, which
@@ -89,7 +89,7 @@ VAETileChoice pick_vae_tile_encode(
     int                 input_h,
     int                 input_w,
     int                 requested_tile_batch,
-    const std::unordered_set<ledger::Token>& active_tokens,
+    const std::unordered_set<TenantId>& active_tokens,
     int                 max_tile_latent = 128,     // latent cap (128 = 1024 px)
     bool                allow_whole_frame = true); // false ⇒ never untiled (encode safety)
 

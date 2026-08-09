@@ -104,7 +104,7 @@ protected:
 
         DeviceCopy copy(loaded, footprint);
         if (g.has_ledger()) {
-            ledger::Entry re;
+            ComponentTenancy re;
             re.family  = "bgremover";
             re.subkind = "birefnet";
             re.label   = label_;

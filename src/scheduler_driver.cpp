@@ -1,3 +1,4 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/scheduler_driver.hpp"
 
 #include "foxburrow/demand_tracker.hpp"
@@ -12,7 +13,6 @@
 #include "foxburrow/lora_bake.hpp"       // set_bake_thread_budget (bounded CPU bake lane)
 #include "foxburrow/stage_bus.hpp"       // stage load-context + publish_stage_timing (run_prep_on_cpu)
 #include "foxburrow/broker.hpp"          // §7.10 speculation pre-warm decision
-#include "foxburrow/vram_ledger.hpp"   // per-GPU residency for the prewarm tick
 #include "foxburrow/ready_pool.hpp"      // §7.2.1 shared-pool vs local stage policy
 #include "foxburrow/tail_drain.hpp"      // §7.8.2.2 tail component-group drains
 

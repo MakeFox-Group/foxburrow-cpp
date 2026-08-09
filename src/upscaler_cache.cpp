@@ -1,8 +1,8 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
 #include "foxburrow/module_bytes.hpp"
@@ -129,7 +129,7 @@ protected:
         // stamp the token onto the copy -- that is what the callers' keep-sets
         // read. Residency is per-card, so the token belongs to the copy.
         if (g.has_ledger()) {
-            ledger::Entry re;
+            ComponentTenancy re;
             re.family  = "upscaler";
             re.subkind = "rrdbnet";
             re.label   = label_;

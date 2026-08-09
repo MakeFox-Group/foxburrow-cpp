@@ -5,6 +5,7 @@
 // residency, and a generate() that runs the same DAG-ready stages used
 // from flux2_stages.cpp.
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/flux2_pipeline.hpp"
 
 #include "foxburrow/flux2_dit.hpp"
@@ -21,7 +22,6 @@
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/cost_model.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -145,10 +145,10 @@ struct Flux2Pipeline::Impl {
 
     Qwen3Model       qwen{nullptr};
     bool             qwen_loaded = false;
-    ledger::Token tok_qwen = ledger::kInvalidToken;
+    TenantId tok_qwen = kNoTenant;
     Flux2DiT         dit{nullptr};
     bool             dit_loaded = false;
-    ledger::Token tok_dit = ledger::kInvalidToken;
+    TenantId tok_dit = kNoTenant;
     // STREAMED-FORWARD GUARD — identical reasoning to Z-Image's. The Flux2 DiT
     // block-streams in place on a copy keyed by physical cuda ordinal, so two
     // lanes of one card share the module and its single BlockPrefetcher. The
@@ -165,7 +165,7 @@ struct Flux2Pipeline::Impl {
     std::shared_ptr<std::shared_mutex> vae_mu;
     Flux2VAE         vae{nullptr};
     bool             vae_loaded = false;
-    ledger::Token tok_vae = ledger::kInvalidToken;
+    TenantId tok_vae = kNoTenant;
 
     // (dit_file removed in 3c: the DiT's block-streaming source now lives ON the
     // Flux2DiT module — its raw SafetensorsFile* is kept alive by the cache's
@@ -219,7 +219,7 @@ struct Flux2Pipeline::Impl {
             // registry); the cache's eviction hook reclaims the GPU copy once the
             // last holder (use_count) releases. reg->forget here would yank the
             // cache's entry.
-            tok_qwen = ledger::kInvalidToken;
+            tok_qwen = kNoTenant;
             qwen = Qwen3Model(nullptr); qwen_loaded = false; empty_cache();
         }
     }
@@ -229,7 +229,7 @@ struct Flux2Pipeline::Impl {
             // Flux2 DiT is now content-shared in flux2_dit_cache(): the registry token
             // + entry belong to the CACHE, not this pipeline (3c). Drop our holder ref
             // only; the cache's eviction hook reclaims the GPU copy once use_count falls.
-            tok_dit = ledger::kInvalidToken;
+            tok_dit = kNoTenant;
             dit = Flux2DiT(nullptr); dit_loaded = false; empty_cache();
         }
     }
@@ -241,7 +241,7 @@ struct Flux2Pipeline::Impl {
             // (and forget our token reference WITHOUT touching the registry) — the
             // cache's eviction hook reclaims the GPU copy once the last holder
             // (use_count) releases. reg->forget here would yank the cache's entry.
-            tok_vae = ledger::kInvalidToken;
+            tok_vae = kNoTenant;
             vae = Flux2VAE(nullptr); vae_loaded = false; empty_cache();
         }
     }
@@ -915,17 +915,17 @@ const Pipeline::Bundle& Flux2Pipeline::current_bundle() const { return impl_->bu
 Qwen3Model& Flux2Pipeline::load_qwen() { return impl_->load_qwen(); }
 void Flux2Pipeline::unload_qwen()      { impl_->unload_qwen_inner(); }
 bool Flux2Pipeline::qwen_loaded() const { return impl_->qwen_loaded; }
-ledger::Token Flux2Pipeline::qwen_token() const { return impl_->tok_qwen; }
+TenantId Flux2Pipeline::qwen_token() const { return impl_->tok_qwen; }
 
 Flux2DiT& Flux2Pipeline::load_dit() { return impl_->load_dit(); }
 void Flux2Pipeline::unload_dit()    { impl_->unload_dit_inner(); }
 bool Flux2Pipeline::dit_loaded() const { return impl_->dit_loaded; }
-ledger::Token Flux2Pipeline::dit_token() const { return impl_->tok_dit; }
+TenantId Flux2Pipeline::dit_token() const { return impl_->tok_dit; }
 
 Flux2VAE& Flux2Pipeline::load_vae() { return impl_->load_vae(); }
 void Flux2Pipeline::unload_vae()    { impl_->unload_vae_inner(); }
 bool Flux2Pipeline::vae_loaded() const { return impl_->vae_loaded; }
-ledger::Token Flux2Pipeline::vae_token() const { return impl_->tok_vae; }
+TenantId Flux2Pipeline::vae_token() const { return impl_->tok_vae; }
 
 VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
                                           const std::set<Component>& keep)

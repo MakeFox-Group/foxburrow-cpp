@@ -1,20 +1,18 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/sdxl_helpers.hpp"
 
 #include "foxburrow/esrgan_common.hpp"
 
 #include "foxburrow/cost_model.hpp"
-#include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/stage_bus.hpp"        // set_stage_kind — the VAE decode reports VAE_DECODE_TILED at runtime
-#include "foxburrow/stage_peak_meter.hpp"
 #include "foxburrow/tiled_vae.hpp"
 #include "foxburrow/upscale_op.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/vae_tile_selector.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
@@ -79,7 +77,7 @@ torch::Tensor sdxl_vae_decode_to_image(
     //
     // Skip the selector when the caller passed an explicit non-zero
     // tile_size — they know what they want, don't override.
-    std::vector<ledger::Token> pre_evict_tokens;
+    std::vector<TenantId> pre_evict_tokens;
     std::size_t selector_peak_bytes = 0;
     if (tile_size <= 0 && mgr.device().is_cuda()) {
         auto choice = pick_vae_tile_decode(
@@ -215,7 +213,7 @@ torch::Tensor sdxl_vae_decode_to_image(
                                     hash_shape({cur_T, cur_B})});
             auto result = with_oom_recovery(
                 mgr.device(), mgr.card(),
-                std::unordered_set<ledger::Token>{mgr.token_vae()},
+                std::unordered_set<TenantId>{mgr.token_vae()},
                 [&]{
                     return tiled_vae_decode(vae_ref, z_for_vae,
                                             cur_T, tile_overlap, cur_B);
@@ -315,7 +313,7 @@ torch::Tensor sdxl_vae_decode_to_image(
             // safe).
             img = with_oom_recovery(
                 decode_device, aux_card,
-                std::unordered_set<ledger::Token>{handle.token},
+                std::unordered_set<TenantId>{handle.token},
                 [&]{
                     return tiled_vae_decode(handle.model, z_for_vae,
                                              sdxl_tile_size,
@@ -488,7 +486,7 @@ EsrganResult sdxl_esrgan_upscale(
     // OTHER (stale) models and never the gen components this hires denoise still needs.
     // (esrgan_tiled_upscale adds the upscaler's own token.) SDXL reads its budget
     // directly and does NOT evict — that policy stays here, per-caller.
-    std::unordered_set<ledger::Token> keep;
+    std::unordered_set<TenantId> keep;
     if (esrgan_ledger && esrgan_dev.is_cuda())
         for (const auto& e : esrgan_card.residency_snapshot())
             if (e.family == "sdxl") keep.insert(e.token);
@@ -552,7 +550,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
     // The hires-fix encode path explicitly passes tile_size=64 (latent units,
     // == 512 px tiles) to keep peak memory bounded; the txt2img-img2img path
     // passes 0 → selector. tile_size is LATENT throughout (matches decode).
-    std::vector<ledger::Token> pre_evict_tokens;
+    std::vector<TenantId> pre_evict_tokens;
     std::size_t selector_peak_bytes = 0;
     if (sdxl_tile_size <= 0 && encode_dev.is_cuda() && encode_dev == mgr.device()) {
         const int in_h = static_cast<int>(img01.size(2));

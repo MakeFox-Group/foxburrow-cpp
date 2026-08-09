@@ -1,14 +1,13 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/scheduler.hpp"
 
 #include "foxburrow/sdxl_component_owner.hpp"   // ComponentSizes::unet_bytes
 #include "foxburrow/cost_model.hpp"          // vram_coeff::kSdxlUnetGateBpp
-#include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/eviction_tier.hpp"   // §S.1.13 tiered eviction ladder
 #include "foxburrow/forced_ladder.hpp"   // § forcing: argmin-externality forced target
 #include "foxburrow/broker.hpp"   // spec §7.9 keeper-lease protection
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
-#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/work_queue.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -395,7 +394,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // fleet-wide lock (see the accepted-by-design race note below), and now
     // every consumer within one decision reasons about the same instant for a
     // given card instead of three different ones.
-    using VramSnapVec = std::vector<ledger::EntrySnapshot>;
+    using VramSnapVec = std::vector<ResidentComponent>;
     std::vector<VramSnapVec> snap_cache(gpus.lane_count());
     std::vector<char>        snap_taken(gpus.lane_count(), 0);
     auto gpu_snapshot = [&](std::size_t idx) -> const VramSnapVec& {

@@ -1,3 +1,4 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/wan_pipeline.hpp"
 
 #include "foxburrow/progress.hpp"   // report_step: per-step progress + cancel poll
@@ -15,7 +16,6 @@
 #include "foxburrow/t5_tokenizer.hpp"
 #include "foxburrow/umt5.hpp"
 #include "foxburrow/video_encoder.hpp"
-#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/wan_vae.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
@@ -351,11 +351,11 @@ struct WanPipeline::Impl {
     Bundle             bundle;
 
     UmT5Encoder         umt5{nullptr};
-    ledger::Token umt5_token = ledger::kInvalidToken;
+    TenantId umt5_token = kNoTenant;
     bool                umt5_ready = false;
 
     WanDiT              dit{nullptr};
-    ledger::Token dit_token = ledger::kInvalidToken;
+    TenantId dit_token = kNoTenant;
     std::string         dit_lora_sig;
     bool                dit_ready = false;
     // Wan captured no mutex for any component — the last family with none. Same
@@ -364,7 +364,7 @@ struct WanPipeline::Impl {
     std::shared_ptr<std::shared_mutex> vae_mu;
 
     WanVAE              vae{nullptr};
-    ledger::Token vae_token = ledger::kInvalidToken;
+    TenantId vae_token = kNoTenant;
     bool                vae_ready = false;
 
     Impl(torch::Device d, c10::ScalarType dt, const T5Tokenizer& t)
@@ -553,7 +553,7 @@ UmT5Encoder& WanPipeline::load_umt5() {
 }
 void WanPipeline::unload_umt5() {
     impl_->umt5 = UmT5Encoder{nullptr};
-    impl_->umt5_token = ledger::kInvalidToken;
+    impl_->umt5_token = kNoTenant;
     impl_->umt5_ready = false;
 }
 bool WanPipeline::umt5_loaded() const { return impl_->umt5_ready; }
@@ -679,7 +679,7 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
 }
 void WanPipeline::unload_dit() {
     impl_->dit = WanDiT{nullptr};
-    impl_->dit_token = ledger::kInvalidToken;
+    impl_->dit_token = kNoTenant;
     impl_->dit_lora_sig.clear();
     impl_->dit_ready = false;
 }
@@ -728,7 +728,7 @@ WanVAE& WanPipeline::load_vae() {
 }
 void WanPipeline::unload_vae() {
     impl_->vae = WanVAE{nullptr};
-    impl_->vae_token = ledger::kInvalidToken;
+    impl_->vae_token = kNoTenant;
     impl_->vae_ready = false;
 }
 bool WanPipeline::vae_loaded() const { return impl_->vae_ready; }
@@ -754,7 +754,7 @@ WanPipeline::TextCond WanPipeline::stage_text_encode(const GenerateParams& req) 
     // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
     // for this family (shared master, label frozen at first requester), which
     // leaves the component unpinned mid-forward. See stage_keep_with.
-    const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->umt5_token});
+    const std::unordered_set<TenantId> active = stage_keep_with({impl_->umt5_token});
     stage_hold = reserve_stage_run(impl_->device, "wan", "text_encode", 512ull * kWanMiB, active, kWanChurnFloorBytes);
 
     const int64_t text_len = UmT5Config{}.text_len;
@@ -804,7 +804,7 @@ torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
     // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
     // for this family (shared master, label frozen at first requester), which
     // leaves the component unpinned mid-forward. See stage_keep_with.
-    const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->vae_token});
+    const std::unordered_set<TenantId> active = stage_keep_with({impl_->vae_token});
     stage_hold = reserve_stage_run(impl_->device, "wan", "image_encode", act, active, kWanChurnFloorBytes);
 
     auto img = wan_decode_init_image(req.init_image, g.width, g.height);
@@ -892,7 +892,7 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
     // for this family (shared master, label frozen at first requester), which
     // leaves the component unpinned mid-forward. See stage_keep_with.
-    const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->dit_token});
+    const std::unordered_set<TenantId> active = stage_keep_with({impl_->dit_token});
     stage_hold = reserve_stage_run(impl_->device, "wan", "dit_sample", act, active, kWanChurnFloorBytes);
 
     // THE DiT IS THE SOLE AUTHORITY ON DTYPE, and it must cast everything it is
@@ -1029,7 +1029,7 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
     // for this family (shared master, label frozen at first requester), which
     // leaves the component unpinned mid-forward. See stage_keep_with.
-    const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->vae_token});
+    const std::unordered_set<TenantId> active = stage_keep_with({impl_->vae_token});
 
     // Now pick the tiling against the VRAM that is genuinely free with the VAE
     // resident, and reserve exactly that. choose_tiling PREDICTS; it never

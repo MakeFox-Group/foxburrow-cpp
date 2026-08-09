@@ -1,3 +1,4 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 
 #include <memory>
@@ -13,7 +14,6 @@
 #include "foxburrow/flux_vae.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
-#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/s3_dit.hpp"
 #include "foxburrow/shared_module_guard.hpp"
@@ -203,10 +203,10 @@ struct ZImagePipeline::Impl {
     // Components live as long as they're loaded; null when evicted.
     Qwen3Model       qwen{nullptr};
     bool             qwen_loaded = false;
-    ledger::Token tok_qwen = ledger::kInvalidToken;
+    TenantId tok_qwen = kNoTenant;
     S3DiT            dit{nullptr};
     bool             dit_loaded = false;
-    ledger::Token tok_dit = ledger::kInvalidToken;
+    TenantId tok_dit = kNoTenant;
     // STREAMED-FORWARD GUARD for the shared DiT copy.
     //
     // forward_streamed does not merely read these weights — stream_unload_block
@@ -242,7 +242,7 @@ struct ZImagePipeline::Impl {
     std::shared_ptr<std::shared_mutex> vae_mu;
     FluxAutoencoderKL vae{nullptr};
     bool             vae_loaded = false;
-    ledger::Token tok_vae = ledger::kInvalidToken;
+    TenantId tok_vae = kNoTenant;
 
     // (The `Life` liveness guard that used to sit here is DELETED. It described
     // hooks that capture a shared_ptr<Life> by value and check `alive` before
@@ -303,7 +303,7 @@ struct ZImagePipeline::Impl {
             // (clear our token reference WITHOUT touching the registry) — the cache's
             // own eviction hook reclaims the GPU copy once the last holder (use_count)
             // releases. Calling reg->forget here would yank the cache's entry.
-            tok_qwen = ledger::kInvalidToken;
+            tok_qwen = kNoTenant;
             qwen = Qwen3Model(nullptr); qwen_loaded = false; empty_cache();
         }
     }
@@ -313,7 +313,7 @@ struct ZImagePipeline::Impl {
             // S3-DiT is now content-shared in zimage_dit_cache(): the registry token +
             // entry belong to the CACHE, not this pipeline. Drop our holder ref only;
             // the cache's eviction hook reclaims the GPU copy once use_count falls.
-            tok_dit = ledger::kInvalidToken;
+            tok_dit = kNoTenant;
             dit = S3DiT(nullptr); dit_loaded = false; empty_cache();
         }
     }
@@ -326,7 +326,7 @@ struct ZImagePipeline::Impl {
             // registry) — the cache's own eviction hook reclaims the GPU copy once
             // the last holder (use_count) releases. Calling reg->forget here would
             // yank the cache's entry out from under it.
-            tok_vae = ledger::kInvalidToken;
+            tok_vae = kNoTenant;
             vae = FluxAutoencoderKL(nullptr); vae_loaded = false; empty_cache();
         }
     }
@@ -813,17 +813,17 @@ const ZImagePipeline::Bundle& ZImagePipeline::current_bundle() const {
 Qwen3Model& ZImagePipeline::load_qwen()        { return impl_->load_qwen(); }
 void        ZImagePipeline::unload_qwen()      { impl_->unload_qwen(); }
 bool        ZImagePipeline::qwen_loaded() const { return impl_->qwen_loaded; }
-ledger::Token ZImagePipeline::qwen_token() const { return impl_->tok_qwen; }
+TenantId ZImagePipeline::qwen_token() const { return impl_->tok_qwen; }
 
 S3DiT&      ZImagePipeline::load_dit()         { return impl_->load_dit(); }
 void        ZImagePipeline::unload_dit()       { impl_->unload_dit(); }
 bool        ZImagePipeline::dit_loaded()  const { return impl_->dit_loaded; }
-ledger::Token ZImagePipeline::dit_token()  const { return impl_->tok_dit; }
+TenantId ZImagePipeline::dit_token()  const { return impl_->tok_dit; }
 
 FluxAutoencoderKL& ZImagePipeline::load_vae()  { return impl_->load_vae(); }
 void               ZImagePipeline::unload_vae(){ impl_->unload_vae(); }
 bool               ZImagePipeline::vae_loaded() const { return impl_->vae_loaded; }
-ledger::Token ZImagePipeline::vae_token() const { return impl_->tok_vae; }
+TenantId ZImagePipeline::vae_token() const { return impl_->tok_vae; }
 
 // Two-tier eviction front-end for Z-Image. Mirrors
 // SdxlComponentOwner::ensure_vram_for_stage — hard_active is the set of

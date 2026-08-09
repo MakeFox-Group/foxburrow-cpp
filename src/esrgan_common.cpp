@@ -1,6 +1,6 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/esrgan_common.hpp"
 
-#include "foxburrow/oom_recovery.hpp"
 
 #include <algorithm>
 
@@ -11,7 +11,7 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
                                        const UpscalerSlot& slot,
                                        RRDBNet& net,
                                        const torch::Tensor& img01,
-                                       const std::unordered_set<ledger::Token>& keep,
+                                       const std::unordered_set<TenantId>& keep,
                                        std::size_t budget,
                                        int tile_batch,
                                        int tile_pad,
@@ -42,8 +42,8 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
     // Backstop: pick_rrdbnet_tile_size can fall back to a tile that still won't fit, so
     // guard the forward. The upscaler's own token joins `keep` so an OOM retry can never
     // evict the weights this forward is running on.
-    std::unordered_set<ledger::Token> keep_all = keep;
-    if (slot.registry_token != ledger::kInvalidToken)
+    std::unordered_set<TenantId> keep_all = keep;
+    if (slot.registry_token != kNoTenant)
         keep_all.insert(slot.registry_token);
 
     if (card && dev.is_cuda()) {

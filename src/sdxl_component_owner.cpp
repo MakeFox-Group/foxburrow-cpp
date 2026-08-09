@@ -1,3 +1,4 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/stage_bus.hpp"                // notify_component_load (loading <component> events)
 
@@ -9,7 +10,6 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/module_bytes.hpp"
-#include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/pipeline.hpp"   // baked_label
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
@@ -146,7 +146,7 @@ void SDXLPipeline::set_vae_override(std::shared_ptr<SafetensorsFile> vae) {
     // may still want it (multiple SDXL checkpoints can share an override
     // VAE file). The cache's LRU evictor handles cleanup.
     vae_override_ = std::move(vae);
-    tok_vae_ = ledger::kInvalidToken;
+    tok_vae_ = kNoTenant;
     real_sizes_[static_cast<std::size_t>(ComponentKind::VAE)] = 0;
 }
 
@@ -155,8 +155,8 @@ void SDXLPipeline::set_label(std::string label) {
 }
 
 bool SDXLPipeline::any_component_pinned() {
-    auto p = [this](ledger::Token t) {
-        return t != ledger::kInvalidToken && card().model_pinned(t);
+    auto p = [this](TenantId t) {
+        return t != kNoTenant && card().model_pinned(t);
     };
     return p(tok_clip_l_) || p(tok_clip_g_) || p(tok_unet_)
         || p(tok_vae_)    || p(tok_lora_);
@@ -167,7 +167,7 @@ void SDXLPipeline::invalidate_components() {
     if (clip_l_loaded_) unload_clip_l();
     if (clip_g_loaded_) unload_clip_g();
     if (unet_loaded_)   unload_unet();
-    if (tok_vae_ != ledger::kInvalidToken) unload_vae();
+    if (tok_vae_ != kNoTenant) unload_vae();
     if (device_.is_cuda()) {
         c10::cuda::CUDAGuard guard(device_);
         c10::cuda::CUDACachingAllocator::emptyCache();
@@ -201,9 +201,9 @@ void SDXLPipeline::clear_loras_all() {
     // that is all it touches. The factors themselves belong to the copy and are
     // governed by its sig: the next requester's LoraScope clears and re-applies
     // under an exclusive guard whenever the stack differs.
-    if (tok_lora_ != ledger::kInvalidToken) {
+    if (tok_lora_ != kNoTenant) {
         card().forget_model(tok_lora_);
-        tok_lora_ = ledger::kInvalidToken;
+        tok_lora_ = kNoTenant;
     }
     lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
 }
@@ -219,10 +219,10 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
     lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
     const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
 
-    if (tok_lora_ != ledger::kInvalidToken) {
+    if (tok_lora_ != kNoTenant) {
         if (total == 0) {                    // nothing attached anywhere
             card().forget_model(tok_lora_);
-            tok_lora_ = ledger::kInvalidToken;
+            tok_lora_ = kNoTenant;
             return;
         }
         // RESIZE IN PLACE — never forget+re-register a live entry here.
@@ -238,10 +238,10 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
         // remaining sampler step would silently run on a CLEAN UNet and the
         // job would report success with the LoRA missing from the output.
         if (card().set_model_bytes(tok_lora_, total)) return;
-        tok_lora_ = ledger::kInvalidToken;   // evicted under us → re-register
+        tok_lora_ = kNoTenant;   // evicted under us → re-register
     }
     if (total == 0) return;   // nothing attached anywhere → no entry
-    ledger::Entry e;
+    ComponentTenancy e;
     e.family         = "lora";
     e.subkind        = "at_output";
     e.label          = label_;     // the checkpoint these LoRAs decorate
@@ -316,7 +316,7 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
         clear_one(clip_g_, clip_g_loaded_, clip_has_factors, clip_g_mu_, clip_g_sig_);
         clear_one(unet_,   unet_loaded_,   unet_has_factors, unet_mu_,   unet_sig_);
         if (!all_cleared) return false;   // bytes still resident — do not lie
-        tok_lora_ = ledger::kInvalidToken;
+        tok_lora_ = kNoTenant;
         // Factors are gone from every component; a later apply starts fresh.
         lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
         return true;
@@ -643,7 +643,7 @@ void SDXLPipeline::unload_clip_l() {
     const auto tok = tok_clip_l_;
     clip_l_        = CLIPLEncoder(nullptr);
     clip_l_loaded_ = false;
-    tok_clip_l_    = ledger::kInvalidToken;
+    tok_clip_l_    = kNoTenant;
     if (tok) card().unload_model(tok);
 }
 void SDXLPipeline::unload_clip_g() {
@@ -651,7 +651,7 @@ void SDXLPipeline::unload_clip_g() {
     const auto tok = tok_clip_g_;
     clip_g_        = CLIPGEncoder(nullptr);
     clip_g_loaded_ = false;
-    tok_clip_g_    = ledger::kInvalidToken;
+    tok_clip_g_    = kNoTenant;
     if (tok) card().unload_model(tok);
 }
 void SDXLPipeline::unload_unet() {
@@ -674,7 +674,7 @@ void SDXLPipeline::unload_unet() {
     // longer carried.)
     release_unet_handle();
     const auto tok = tok_unet_;
-    tok_unet_       = ledger::kInvalidToken;
+    tok_unet_       = kNoTenant;
     unet_baked_sig_.clear();
     if (tok) card().unload_model(tok);
 }
@@ -689,7 +689,7 @@ void SDXLPipeline::unload_vae() {
     } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {
         global_vae_cache().drop(sdxl_ckpt_->vae.get(), "embedded", device_);
     }
-    tok_vae_ = ledger::kInvalidToken;
+    tok_vae_ = kNoTenant;
 }
 
 std::size_t SDXLPipeline::free_vram() const {
@@ -771,8 +771,8 @@ AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
     // via its eviction hook.) Tokens are monotonic and never recycled, so a missing entry means
     // definitively gone. One re-sync here heals every downstream consumer consistently, and
     // mirrors the lazy validation bytes_of() already does against its snapshot.
-    if (tok_vae_ != ledger::kInvalidToken && !card().model_resident(tok_vae_)) {
-        tok_vae_ = ledger::kInvalidToken;
+    if (tok_vae_ != kNoTenant && !card().model_resident(tok_vae_)) {
+        tok_vae_ = kNoTenant;
     }
 
     // Components in `keep` that are NOT YET LOADED need cleared room NOW —
@@ -780,7 +780,7 @@ AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
     // loaded keep components are tracked by the registry (resident_bytes_), so
     // the ledger's available_bytes() already accounts for them; don't add them.
     std::size_t unloaded_keep_bytes = 0;
-    auto bytes_if_unloaded = [&](ComponentKind k, ledger::Token t) {
+    auto bytes_if_unloaded = [&](ComponentKind k, TenantId t) {
         if (keep.count(k) == 0) return;
         // A NON-NULL TOKEN IS NOT PROOF OF RESIDENCY.
         //
@@ -789,7 +789,7 @@ AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
         // them, and unet_baked_sig_ records which variant was last resolved),
         // and the entry may have been evicted since. Treating the token as
         // "resident" charged 0 for a component that then loaded ~5 GiB.
-        if (t != ledger::kInvalidToken && card().model_resident(t)) return;
+        if (t != kNoTenant && card().model_resident(t)) return;
         unloaded_keep_bytes += real_size_for(k);
     };
     bytes_if_unloaded(ComponentKind::CLIP_L, tok_clip_l_);
@@ -808,7 +808,7 @@ AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
     const bool unet_variant_changing = (pending_bake_sig_ != unet_baked_sig_);
     if (keep.count(ComponentKind::UNet) != 0 &&
         (unet_variant_changing ||
-         tok_unet_ == ledger::kInvalidToken ||
+         tok_unet_ == kNoTenant ||
          !card().model_resident(tok_unet_))) {
         unloaded_keep_bytes += real_size_for(ComponentKind::UNet);
     }
@@ -818,13 +818,13 @@ AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
     //   soft_active = OTHER LOADED same-model components — evict only after
     //                 all stale (other-model) entries are exhausted.
     // Other models' components are neither set → evicted first.
-    std::unordered_set<ledger::Token> hard_active;
-    std::unordered_set<ledger::Token> soft_active;
-    auto add_hard = [&](ComponentKind k, ledger::Token t) {
-        if (keep.count(k) && t != ledger::kInvalidToken) hard_active.insert(t);
+    std::unordered_set<TenantId> hard_active;
+    std::unordered_set<TenantId> soft_active;
+    auto add_hard = [&](ComponentKind k, TenantId t) {
+        if (keep.count(k) && t != kNoTenant) hard_active.insert(t);
     };
-    auto add_soft = [&](ComponentKind k, ledger::Token t) {
-        if (!keep.count(k) && t != ledger::kInvalidToken) soft_active.insert(t);
+    auto add_soft = [&](ComponentKind k, TenantId t) {
+        if (!keep.count(k) && t != kNoTenant) soft_active.insert(t);
     };
     add_hard(ComponentKind::CLIP_L, tok_clip_l_);
     add_hard(ComponentKind::CLIP_G, tok_clip_g_);
@@ -870,9 +870,9 @@ AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
     // The pins are released by the returned reservation's RAII (VRAMReservation::
     // release -> pin(false)) when the stage finishes; on a non-admit, immediately.
     // (UNet/LoRA tokens start unpinned + one task per GPU, so the boolean pin is balanced.)
-    std::vector<ledger::Token> stage_pins;
+    std::vector<TenantId> stage_pins;
     for (auto t : hard_active) stage_pins.push_back(t);
-    if (tok_lora_ != ledger::kInvalidToken) stage_pins.push_back(tok_lora_);
+    if (tok_lora_ != kNoTenant) stage_pins.push_back(tok_lora_);
 
     // Exception-safe pin window. Admission runs a wide CUDA path (reserve_for →
     // per-victim unload hooks → CUDACachingAllocator::emptyCache /
@@ -929,8 +929,8 @@ std::size_t SDXLPipeline::available_for_activations(
     // `bytes` (constant across these calls within one ensure), so a single
     // snapshot is byte-identical to four.
     const auto reg_snap = card().residency_snapshot();
-    auto bytes_of = [&](ComponentKind k, ledger::Token t) -> std::size_t {
-        if (t != ledger::kInvalidToken) {
+    auto bytes_of = [&](ComponentKind k, TenantId t) -> std::size_t {
+        if (t != kNoTenant) {
             // Loaded — its measured bytes are in the registry entry.
             for (const auto& e : reg_snap) {
                 if (e.token == t) return e.bytes;

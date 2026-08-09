@@ -39,10 +39,10 @@
 // per-device tagger MemPool and the upscaler graceful-fallback resolve() stay in
 // their own caches — they are orthogonal to this bookkeeping.
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
-#include "foxburrow/vram_ledger.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -81,7 +81,7 @@ public:
     // The caller fills the registry Entry's identity/accounting fields (family,
     // subkind, label, pinned, evict_priority). bytes + the unload hook are filled
     // in by get() — the caller must NOT set them.
-    using RegisterMeta = std::function<ledger::Entry()>;
+    using RegisterMeta = std::function<ComponentTenancy()>;
 
     // Build the Value on `device`. Throwing is safe: the load lock is released
     // and no half-entry is published. `footprint` is the caller's exact resident
@@ -203,9 +203,9 @@ public:
         const std::size_t delta_bytes = (after > before) ? (after - before) : 0;
         const std::size_t measured    = std::max(delta_bytes, footprint);
 
-        ledger::Token token = ledger::kInvalidToken;
+        TenantId token = kNoTenant;
         if (auto* g = ledger_card(device)) {
-            ledger::Entry re = meta();
+            ComponentTenancy re = meta();
             re.bytes  = measured;
             re.unload = [this, key, device, in_use]() -> bool {
                 // Registry-driven unload/eviction. Returns true iff we physically
@@ -242,7 +242,7 @@ public:
             token = g->register_model(std::move(re));
         }
 
-        ledger::Token displaced = ledger::kInvalidToken;
+        TenantId displaced = kNoTenant;
         {
             std::unique_lock wl(mu_);
             // A row already here means a concurrent load for this key won the
@@ -262,7 +262,7 @@ public:
             load_locks_.erase(key);
         }
         load_published = true;
-        if (displaced != ledger::kInvalidToken && displaced != token) {
+        if (displaced != kNoTenant && displaced != token) {
             if (auto* g = ledger_card(device)) g->unload_model(displaced);
         }
 
@@ -274,7 +274,7 @@ public:
     // still keeps stays resident; otherwise the module frees and emptyCache
     // returns blocks to the driver. No-op if absent.
     void drop(const Key& key, torch::Device device) {
-        ledger::Token tok = ledger::kInvalidToken;
+        TenantId tok = kNoTenant;
         bool have = false;
         {
             std::shared_lock rl(mu_);
@@ -282,7 +282,7 @@ public:
             if (it != by_key_.end()) { tok = it->second.token; have = true; }
         }
         if (!have) return;
-        if (tok != ledger::kInvalidToken) {
+        if (tok != kNoTenant) {
             if (auto* g = ledger_card(device)) g->unload_model(tok);
         } else {
             std::unique_lock wl(mu_);
@@ -297,10 +297,10 @@ public:
     }
 
     // The registry token for `key`, or kInvalidToken if absent.
-    ledger::Token token_of(const Key& key) const {
+    TenantId token_of(const Key& key) const {
         std::shared_lock rl(mu_);
         auto it = by_key_.find(key);
-        return it != by_key_.end() ? it->second.token : ledger::kInvalidToken;
+        return it != by_key_.end() ? it->second.token : kNoTenant;
     }
 
     // ---- Predicate scans for multi-key match (VAE across-dtype) --------------
@@ -329,12 +329,12 @@ public:
     // pre-template VAECache::drop two-list collect.
     template <class KeyPred>
     void collect_matching(KeyPred&& pred,
-                          std::vector<ledger::Token>& tokens,
+                          std::vector<TenantId>& tokens,
                           std::vector<Key>& tokenless) const {
         std::shared_lock rl(mu_);
         for (const auto& [k, ent] : by_key_) {
             if (!pred(k)) continue;
-            if (ent.token != ledger::kInvalidToken) tokens.push_back(ent.token);
+            if (ent.token != kNoTenant) tokens.push_back(ent.token);
             else tokenless.push_back(k);
         }
     }
@@ -369,7 +369,7 @@ public:
 private:
     struct Entry {
         ValuePtr            value;
-        ledger::Token token = ledger::kInvalidToken;
+        TenantId token = kNoTenant;
         torch::Device       device{torch::kCPU};
     };
 

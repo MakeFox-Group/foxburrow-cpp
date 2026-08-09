@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -34,13 +35,11 @@
 #include <cuda_runtime.h>
 #include <torch/torch.h>
 
-#include "foxburrow/vram_ledger.hpp"    // Token / Entry / VRAMReservation /
                                         // AdmissionResult — the vocabulary.
                                         // The IMPLEMENTATION (GpuLedger) is
                                         // forward-declared below and included
                                         // only by gpu.cpp: it is the card's
                                         // private ledger, not part of its API.
-#include "foxburrow/stage_peak_meter.hpp"  // StagePeakMeter* peaks()
 #include <c10/cuda/CUDAStream.h>
 
 namespace foxburrow {
@@ -263,7 +262,7 @@ public:
     // Residency list for this card, warmth-ordered. ≡ the old
     // vram_registry_for(dev)->snapshot(); /vram and the placement scorer both
     // read it.
-    std::vector<ledger::EntrySnapshot> residency_snapshot() const;
+    std::vector<ResidentComponent> residency_snapshot() const;
 
     // Retire every residency entry naming `tenant`, because something outside
     // the ledger physically reclaimed it. The weight-slot refill path is the
@@ -274,23 +273,20 @@ public:
     void        reclaim_pool_if_tight(std::size_t need);
     // Per-card measured stage activation peaks. Null only on a ledger-less
     // card, which is why callers still have to check.
-    StagePeakMeter* peaks();
+
 
     // ------- eviction, through the card -------
     // Frees at least `bytes_needed` by evicting non-active entries, hard_active
     // first-protected and soft_active only as a last resort. Returns bytes
     // actually freed -- MEASURED, never predicted, because a shared payload's
     // last holder is the only release that yields anything.
-    std::size_t evict_for(std::size_t bytes_needed,
-                          const std::unordered_set<ledger::Token>& hard_active,
-                          const std::unordered_set<ledger::Token>& soft_active = {},
-                          bool allow_soft = true);
+
     // OOM recovery ladder. recover_one_oom returning 0 is CORRECT when
     // everything resident is pinned by the running stage -- it means "nothing
     // eligible", not "this tier is dead weight".
-    std::size_t recover_one_oom(const std::unordered_set<ledger::Token>& active);
-    bool        has_evictable(const std::unordered_set<ledger::Token>& active) const;
-    std::size_t hard_teardown(const std::unordered_set<ledger::Token>& active);
+
+
+
     void log_breakdown(std::string_view label);
     // Held EXCLUSIVELY around a defrag teardown so no foreign forward (tagger on
     // the asio pool, http_server) is mid-flight. On a ledger-less card this
@@ -330,13 +326,10 @@ public:
     };
 
     // What eviction COULD free, without doing it. Used by feasibility probes.
-    ledger::EvictionEstimate estimate_eviction(
-        std::size_t bytes_needed,
-        const std::unordered_set<ledger::Token>& hard_active,
-        const std::unordered_set<ledger::Token>& soft_active) const;
 
-    ledger::Token register_model(ledger::Entry e);
-    void        forget_model(ledger::Token t);
+
+    TenantId register_model(ComponentTenancy e);
+    void        forget_model(TenantId t);
     // The last three the ledger exposed that Gpu did not. With these,
     // SdxlComponentOwner needs no GpuLedger* of its own — the card is the
     // whole residency surface.
@@ -344,15 +337,15 @@ public:
     // as a REAL active keep-set: it runs on a foreign thread concurrent with
     // the winner's own runner, and an empty set would let eviction take that
     // runner's in-flight components (audit HIGH).
-    std::unordered_set<ledger::Token> pinned_model_tokens() const;
-    bool        model_resident(ledger::Token t) const;
-    bool        model_pinned(ledger::Token t) const;
+    std::unordered_set<TenantId> pinned_model_tokens() const;
+    bool        model_resident(TenantId t) const;
+    bool        model_pinned(TenantId t) const;
     // Correct a registered entry's byte count after the fact (a loader that
     // learns its true resident footprint only once the weights are up).
-    bool        set_model_bytes(ledger::Token t, std::size_t bytes);
-    std::size_t pinned_workspace_bytes() const;
+    bool        set_model_bytes(TenantId t, std::size_t bytes);
+
     // Tagger/VLM workspace the ledger must treat as permanently spoken for.
-    void        reserve_pinned_workspace(std::size_t bytes);
+
     // ---- Content-keyed residency (plan §7 / §8) --------------------------
     //
     // Answer "what of this set is resident HERE" by CONTENT, not by label.
@@ -369,9 +362,9 @@ public:
     // (family, subkind, label) when it does not. See the definition in gpu.cpp
     // for why both forms exist and which caller wants which.
     [[nodiscard]] static bool key_matches_entry(const ContentKey& k,
-                                                const ledger::EntrySnapshot& e) noexcept;
+                                                const ResidentComponent& e) noexcept;
 
-    [[nodiscard]] std::vector<ledger::Token> tokens_for(
+    [[nodiscard]] std::vector<TenantId> tokens_for(
         const std::vector<ContentKey>& keys) const;
     [[nodiscard]] std::size_t warm_bytes(const std::vector<ContentKey>& keys) const;
 
@@ -413,9 +406,9 @@ public:
     std::size_t ledger_total_vram() const;   // registry's cudaMemGetInfo total,
                                              // 0 on query failure -- NOT the same
                                              // as total_vram_bytes()'s device prop
-    void        touch_model(ledger::Token t);
-    void        pin_model(ledger::Token t, bool pinned);
-    std::size_t unload_model(ledger::Token t);
+    void        touch_model(TenantId t);
+    void        pin_model(TenantId t, bool pinned);
+    std::size_t unload_model(TenantId t);
 
     // ------- admission (step 4) -------
     //
@@ -435,9 +428,9 @@ public:
 
     [[nodiscard]] Hold reserve(
         std::size_t room_needed, std::size_t transient_bytes,
-        const std::unordered_set<ledger::Token>& keep_hard,
-        const std::unordered_set<ledger::Token>& keep_soft,
-        const std::vector<ledger::Token>& stage_pins);
+        const std::unordered_set<TenantId>& keep_hard,
+        const std::unordered_set<TenantId>& keep_soft,
+        const std::vector<TenantId>& stage_pins);
 
     // A Hold that owns ONLY pins, no bytes -- for families whose byte
     // accounting is done by evict_for() rather than by admission. Acquires
@@ -451,12 +444,12 @@ public:
     // keeps a pin_count and e.pinned is a derived view of it, so a blanket release
     // decremented pins the Hold was about to release again during unwinding, and
     // decremented tokens that were never pinned at all.
-    [[nodiscard]] Hold pin_hold(const std::unordered_set<ledger::Token>& tokens);
+    [[nodiscard]] Hold pin_hold(const std::unordered_set<TenantId>& tokens);
 
     // Off-ledger consumers (cross-GPU ESRGAN / VAE, tagger) that need bytes
     // without going through stage admission.
     [[nodiscard]] Hold reserve_aux(std::size_t bytes,
-                                   const std::unordered_set<ledger::Token>& keep);
+                                   const std::unordered_set<TenantId>& keep);
 
     // Tri-state variant. Rejected is STRUCTURAL (the caller throws
     // AdmissionRejected and the job reroutes); Deferred is transient
@@ -464,9 +457,9 @@ public:
     // vocabulary that 950412a and 5356a88 both consume.
     [[nodiscard]] AdmissionResult try_reserve(
         std::size_t room_needed, std::size_t transient_bytes,
-        const std::unordered_set<ledger::Token>& keep_hard,
-        const std::unordered_set<ledger::Token>& keep_soft,
-        const std::vector<ledger::Token>& stage_pins,
+        const std::unordered_set<TenantId>& keep_hard,
+        const std::unordered_set<TenantId>& keep_soft,
+        const std::vector<TenantId>& stage_pins,
         std::size_t unloaded_keep_bytes, bool last_resort, unsigned defer_count);
 
     // ------- NUMA -------
@@ -628,7 +621,7 @@ public:
 // needed 6+ GiB free — spurious evictions on every generate, then a cold reload
 // on the next one.
 struct StageComponent {
-    ledger::Token token          = ledger::kInvalidToken;
+    TenantId token          = kNoTenant;
     bool          resident       = false;
     std::size_t   expected_bytes = 0;   // charged only when in_keep && !resident
     bool          in_keep        = false;
@@ -645,7 +638,7 @@ struct StageComponent {
 // family retains its measured value.
 [[nodiscard]] VRAMReservation reserve_stage_run(
     torch::Device dev, const char* family, const char* stage, std::size_t need,
-    const std::unordered_set<ledger::Token>& keep, std::size_t churn_floor);
+    const std::unordered_set<TenantId>& keep, std::size_t churn_floor);
 
 [[nodiscard]] VRAMReservation reserve_for_stage(
     Gpu& card, const char* family, const std::string& keep_summary,

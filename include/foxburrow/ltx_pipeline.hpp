@@ -17,6 +17,7 @@
 // a reshape rather than a fold — the 4x pixel patching already happened inside
 // the TAE.
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/job_params.hpp"
 #include "foxburrow/ltx_dit.hpp"
@@ -26,7 +27,6 @@
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/shared_module_guard.hpp"
-#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/pipeline.hpp"
 
 #include <torch/torch.h>
@@ -273,7 +273,7 @@ private:
     // FIRST bad line names the stage that broke — which is the diagnostic every
     // hunt so far has had to do without, inferring from stage durations instead.
     void fingerprint(const char* stage, const torch::Tensor& t,
-                     ledger::Token tok = ledger::kInvalidToken) const;
+                     TenantId tok = kNoTenant) const;
 
     // A MUTEX ALONE DOES NOT SERIALISE THE GPU.
     //
@@ -320,13 +320,13 @@ private:
     std::shared_ptr<std::shared_mutex> text_mu_;
     // Registry tokens: what makes this residency VISIBLE to the ledger, so it
     // can be evicted for another family and counted against admission.
-    ledger::Token text_token_ = ledger::kInvalidToken;
-    ledger::Token conn_token_ = ledger::kInvalidToken;
+    TenantId text_token_ = kNoTenant;
+    TenantId conn_token_ = kNoTenant;
     LtxConnector        aconn_{nullptr};
-    ledger::Token aconn_token_ = ledger::kInvalidToken;
-    ledger::Token dit_token_  = ledger::kInvalidToken;
-    ledger::Token tae_token_  = ledger::kInvalidToken;
-    ledger::Token ups_token_  = ledger::kInvalidToken;
+    TenantId aconn_token_ = kNoTenant;
+    TenantId dit_token_  = kNoTenant;
+    TenantId tae_token_  = kNoTenant;
+    TenantId ups_token_  = kNoTenant;
 };
 
 }  // namespace foxburrow

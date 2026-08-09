@@ -337,8 +337,8 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
             "' (checked " + std::to_string(dirs_snapshot.size()) + " dir(s))");
     }
 
-    auto meta = [&]() -> ledger::Entry {
-        ledger::Entry re;
+    auto meta = [&]() -> ComponentTenancy {
+        ComponentTenancy re;
         re.family  = "tagger";
         re.subkind = resolved.kind;   // "pilot2" or "jtp3"
         re.label   = name;
@@ -393,8 +393,8 @@ void TaggerCache::pin_model(const std::string& name, torch::Device device) {
         std::unique_lock wl(meta_mu_);
         pinned_.insert(k);
     }
-    ledger::Token token = cache_.token_of(k);
-    if (token != ledger::kInvalidToken) {
+    TenantId token = cache_.token_of(k);
+    if (token != kNoTenant) {
         if (device.is_cuda()) {
             Gpu& g = Gpus::instance().card(device.index());
             if (g.has_ledger()) g.pin_model(token, true);

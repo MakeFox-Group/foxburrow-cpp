@@ -188,7 +188,6 @@ add_library(foxburrow_core STATIC
     src/dtype.cpp
     src/esrgan_common.cpp
     src/event_bus.cpp
-    src/eviction_planner.cpp
     src/content_key.cpp
     src/family_traits.cpp
     src/gpu.cpp
@@ -244,15 +243,14 @@ add_library(foxburrow_core STATIC
     src/progress.cpp
     src/sdxl_helpers.cpp
     src/stage.cpp                       # StageBus (legacy filename → stage_bus.hpp pair)
-    src/stage_peak_meter.cpp
     src/traffic_stats.cpp
     src/upscale_op.cpp
     src/sdxl_components.cpp
     src/vae_cache.cpp
     src/cuda_arena.cpp
+    src/residency.cpp
     src/cuda_allocator.cpp
     src/size_class.cpp
-    src/gpu_ledger.cpp
     src/config.cpp
     src/png_writer.cpp
     src/pth_loader.cpp

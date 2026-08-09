@@ -1,0 +1,142 @@
+// residency.hpp — what is on the card, answered by the allocator.
+//
+// This REPLACES GpuLedger/VramLedger. The difference is not where the code
+// lives, it is that there is no longer a record ABOUT memory kept alongside the
+// memory: a weight slot is occupied or it is not, and that IS residency. The
+// two can no longer disagree, because there is only one of them.
+//
+// The old arrangement could and did disagree. A slot refill physically
+// overwrote its previous tenant while the ledger, which never saw an eviction,
+// went on reporting that checkpoint as resident -- so the next job skipped the
+// load and ran against another model's bytes. It rendered black, and because it
+// was deterministic it hashed identically on every run and an md5 comparison
+// passed it.
+//
+// TenantId is retained as the handle type because ~280 call sites speak it, but it
+// now names a slot tenancy rather than a row in a side table.
+
+#pragma once
+
+#include "foxburrow/cuda_arena.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace foxburrow {
+
+// A handle to one resident tenant. Monotonic and never recycled: reusing a
+// token would let a stale pin from a finished stage unpin a live one, which is
+// why the old ledger recorded the same rule.
+using TenantId = std::uint64_t;
+inline constexpr TenantId kNoTenant = 0;
+
+// What a caller declares when it puts something on the card.
+struct ComponentTenancy {
+    std::string           label;       // "<checkpoint>.<component>"
+    std::string           family;
+    std::string           subkind;
+    std::size_t           bytes = 0;
+    double                evict_priority = 1.0;
+    // Called when this tenancy is displaced, so the owner drops its module and
+    // releases the tensors. MUST run BEFORE the slot's bytes are reused --
+    // overwriting first and unloading after is the use-after-free above.
+    std::function<void()> unload;
+};
+
+// A read-only view of one resident tenant.
+struct ResidentComponent {
+    TenantId       token = kNoTenant;
+    std::string family;
+    std::string subkind;
+    std::string label;
+    std::size_t bytes  = 0;
+    double      age_s  = 0.0;
+    double      idle_s = 0.0;
+    bool        pinned = false;
+};
+
+// What displacing a tenant would cost. There is no search behind this any
+// more: with fixed per-layout slots the victim can only be the occupant of the
+// slot being claimed, so this is a lookup rather than a plan.
+struct EvictionCost {
+    std::size_t bytes_freed  = 0;
+    std::size_t reload_bytes = 0;
+    bool        feasible     = true;
+};
+
+// The per-device residency view. Backed entirely by the arena's slot table.
+class CardResidency {
+public:
+    explicit CardResidency(int device) noexcept : device_(device) {}
+
+    [[nodiscard]] int device() const noexcept { return device_; }
+
+    // Announce a tenancy. Returns kInvalidTenantId when the arena has no slot for
+    // it, which the caller must treat as "not resident" -- never as an error.
+    TenantId adopt(ComponentTenancy e);
+
+    // Retire a tenancy and run its unload hook. This is the ONLY eviction
+    // primitive: with fixed slots there is nothing to choose between.
+    bool  forget(TenantId t);
+    bool  forget_label(const std::string& label);
+
+    [[nodiscard]] bool        is_resident(TenantId t) const;
+    [[nodiscard]] bool        is_resident_label(const std::string& label) const;
+    [[nodiscard]] std::size_t bytes_resident() const;
+    [[nodiscard]] std::size_t resident_bytes_for(const std::string& family,
+                                                 const std::string& subkind) const;
+    [[nodiscard]] std::vector<ResidentComponent> snapshot() const;
+    [[nodiscard]] std::vector<TenantId> tokens_for(
+        const std::vector<std::string>& labels) const;
+
+    // Pins keep a tenancy alive across a stage. A pinned slot refuses refill,
+    // which is what makes "evict then fill" safe rather than hopeful.
+    void pin(TenantId t);
+    void unpin(TenantId t);
+    [[nodiscard]] bool is_pinned(TenantId t) const;
+    [[nodiscard]] std::vector<TenantId> pinned_tokens() const;
+
+    [[nodiscard]] EvictionCost estimate_eviction(std::size_t want) const;
+
+    // Physical truth, exact rather than sampled: we handed out every byte.
+    [[nodiscard]] std::size_t available_bytes() const;
+
+private:
+    int device_ = -1;
+};
+
+// One per CUDA device, created on first use.
+CardResidency& residency_of(int device);
+
+// ---------------------------------------------------------------------------
+// What is deliberately ABSENT
+// ---------------------------------------------------------------------------
+//
+// VRAMReservation / Hold / AdmissionResult / with_oom_recovery / StagePeakMeter
+// are NOT re-provided here, under any spelling. They are not names that moved;
+// they are concepts the design removes, and every call site loses them rather
+// than being pointed at a replacement:
+//
+//   * A RESERVATION held bytes hostage for the length of a stage because the
+//     allocator could not make room on demand. It can now, so a reservation
+//     reserves nothing and asking for one is asking the wrong question.
+//
+//   * An ADMISSION LADDER (drain -> evict -> teardown -> retry) existed for the
+//     same reason. The arena evicts when a request needs room; there is no
+//     "try again with less" state left for a wrapper to drive.
+//
+//   * with_oom_recovery wrapped that ladder. Recovery is INSIDE the allocator
+//     now, so a wrapper around a call site is a wrapper around nothing.
+//
+//   * StagePeakMeter forecast a stage's peak so it could be reserved up front.
+//     Nothing forecasts any more: a request arrives, we make room, we serve it.
+//     Its measured branch never even ran -- init() had no caller.
+//
+// A call site that wants one of these wants to know "will this fit", and the
+// honest answer is CardResidency::available_bytes(), which is EXACT because we
+// handed out every byte it counts.
+
+}  // namespace foxburrow

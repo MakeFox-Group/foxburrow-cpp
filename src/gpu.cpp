@@ -1,10 +1,10 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/gpu.hpp"
 
 #include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
 #include "foxburrow/model.hpp"          // to_string(ModelSubkind) for key_matches_entry
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
-#include "foxburrow/gpu_ledger.hpp"
 #include "foxburrow/gpus.hpp"      // Gpus::instance() for reserve_stage_run
 
 #include <cuda_runtime.h>
@@ -188,30 +188,30 @@ std::size_t Gpu::budget_bytes() const {
     return reg ? reg->budget_bytes() : 0;
 }
 
-std::vector<ledger::EntrySnapshot> Gpu::residency_snapshot() const {
+std::vector<ResidentComponent> Gpu::residency_snapshot() const {
     auto* reg = ledger();
-    return reg ? reg->snapshot() : std::vector<ledger::EntrySnapshot>{};
+    return reg ? reg->snapshot() : std::vector<ResidentComponent>{};
 }
 
 std::size_t Gpu::evict_for(std::size_t bytes_needed,
-                           const std::unordered_set<ledger::Token>& hard_active,
-                           const std::unordered_set<ledger::Token>& soft_active,
+                           const std::unordered_set<TenantId>& hard_active,
+                           const std::unordered_set<TenantId>& soft_active,
                            bool allow_soft) {
     auto* reg = ledger();
     return reg ? reg->reserve_for(bytes_needed, hard_active, soft_active, allow_soft) : 0;
 }
 
-std::size_t Gpu::recover_one_oom(const std::unordered_set<ledger::Token>& active) {
+std::size_t Gpu::recover_one_oom(const std::unordered_set<TenantId>& active) {
     auto* reg = ledger();
     return reg ? reg->recover_one_oom(active) : 0;
 }
 
-bool Gpu::has_evictable(const std::unordered_set<ledger::Token>& active) const {
+bool Gpu::has_evictable(const std::unordered_set<TenantId>& active) const {
     auto* reg = ledger();
     return reg && reg->has_evictable(active);
 }
 
-std::size_t Gpu::hard_teardown(const std::unordered_set<ledger::Token>& active) {
+std::size_t Gpu::hard_teardown(const std::unordered_set<TenantId>& active) {
     auto* reg = ledger();
     return reg ? reg->hard_teardown(active) : 0;
 }
@@ -267,21 +267,21 @@ std::shared_mutex& Gpu::quiesce_mu() {
     return s_dummy;
 }
 
-ledger::EvictionEstimate Gpu::estimate_eviction(
+EvictionCost Gpu::estimate_eviction(
     std::size_t bytes_needed,
-    const std::unordered_set<ledger::Token>& hard_active,
-    const std::unordered_set<ledger::Token>& soft_active) const {
+    const std::unordered_set<TenantId>& hard_active,
+    const std::unordered_set<TenantId>& soft_active) const {
     auto* reg = ledger();
     return reg ? reg->estimate_eviction(bytes_needed, hard_active, soft_active)
-               : ledger::EvictionEstimate{};
+               : EvictionCost{};
 }
 
-ledger::Token Gpu::register_model(ledger::Entry e) {
+TenantId Gpu::register_model(ComponentTenancy e) {
     auto* reg = ledger();
-    return reg ? reg->register_entry(std::move(e)) : ledger::kInvalidToken;
+    return reg ? reg->register_entry(std::move(e)) : kNoTenant;
 }
 
-void Gpu::forget_model(ledger::Token t) {
+void Gpu::forget_model(TenantId t) {
     if (auto* reg = ledger()) reg->forget(t);
 }
 
@@ -313,7 +313,7 @@ std::shared_ptr<GpuLedger> Gpu::ledger_handle() const {
 
 VRAMReservation reserve_stage_run(torch::Device dev, const char* family,
                                   const char* stage, std::size_t need,
-                                  const std::unordered_set<ledger::Token>& keep,
+                                  const std::unordered_set<TenantId>& keep,
                                   std::size_t churn_floor)
 {
     if (need == 0) return {};
@@ -364,12 +364,12 @@ VRAMReservation reserve_for_stage(Gpu& card, const char* family,
     // here would silently under-reserve for one family only.
     constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
 
-    std::unordered_set<ledger::Token> hard_active;
-    std::unordered_set<ledger::Token> soft_active;
+    std::unordered_set<TenantId> hard_active;
+    std::unordered_set<TenantId> soft_active;
     std::size_t unloaded_keep_bytes = 0;
     for (const auto& c : comps) {
         if (c.in_keep && !c.resident) unloaded_keep_bytes += c.expected_bytes;
-        if (c.token == ledger::kInvalidToken) continue;
+        if (c.token == kNoTenant) continue;
         if (c.in_keep) hard_active.insert(c.token);
         else           soft_active.insert(c.token);
     }
@@ -387,7 +387,7 @@ VRAMReservation reserve_for_stage(Gpu& card, const char* family,
                  card.available_bytes() / (1024.0 * 1024.0));
 
     // Pin the hard set for the whole forward, not just across admission.
-    const std::vector<ledger::Token> stage_pins(hard_active.begin(), hard_active.end());
+    const std::vector<TenantId> stage_pins(hard_active.begin(), hard_active.end());
     return card.reserve(room, hold, hard_active, soft_active, stage_pins);
 }
 
@@ -407,8 +407,8 @@ void Gpu::set_fence_floor(std::size_t bytes) {
 // hash is invalid (a component whose payload has never been computed, e.g. a
 // checkpoint this daemon has not loaded yet) matches nothing, which is correct:
 // it cannot be resident if we have never read it.
-std::vector<ledger::Token> Gpu::tokens_for(const std::vector<ContentKey>& keys) const {
-    std::vector<ledger::Token> out;
+std::vector<TenantId> Gpu::tokens_for(const std::vector<ContentKey>& keys) const {
+    std::vector<TenantId> out;
     if (keys.empty()) return out;
     for (const auto& e : residency_snapshot()) {
         for (const auto& k : keys) {
@@ -440,7 +440,7 @@ std::vector<ledger::Token> Gpu::tokens_for(const std::vector<ContentKey>& keys) 
 // content -- which is why 39 of 43 keep_set() bodies were empty stubs and the
 // keep_set -> tokens_for -> reserve chain was built at both ends and joined
 // nowhere. It was not joinable, and this is the missing half.
-bool Gpu::key_matches_entry(const ContentKey& k, const ledger::EntrySnapshot& e) noexcept {
+bool Gpu::key_matches_entry(const ContentKey& k, const ResidentComponent& e) noexcept {
     if (k.hash.valid()) return e.payload.valid() && k.hash == e.payload;
     if (k.ref.label.empty() || e.label != k.ref.label) return false;
     const std::string_view fam = family_to_string(k.ref.family);
@@ -497,17 +497,17 @@ std::size_t Gpu::warm_bytes(const std::vector<ContentKey>& keys) const {
     return n;
 }
 
-std::unordered_set<ledger::Token> Gpu::pinned_model_tokens() const {
+std::unordered_set<TenantId> Gpu::pinned_model_tokens() const {
     auto* reg = ledger();
-    return reg ? reg->pinned_tokens() : std::unordered_set<ledger::Token>{};
+    return reg ? reg->pinned_tokens() : std::unordered_set<TenantId>{};
 }
 
-bool Gpu::model_resident(ledger::Token t) const {
+bool Gpu::model_resident(TenantId t) const {
     auto* reg = ledger();
     return reg && reg->is_resident(t);
 }
 
-bool Gpu::model_pinned(ledger::Token t) const {
+bool Gpu::model_pinned(TenantId t) const {
     auto* reg = ledger();
     return reg && reg->is_pinned(t);
 }
@@ -583,7 +583,7 @@ std::size_t Gpu::committed_bytes(std::string_view except_job) const {
     return n;
 }
 
-bool Gpu::set_model_bytes(ledger::Token t, std::size_t bytes) {
+bool Gpu::set_model_bytes(TenantId t, std::size_t bytes) {
     auto* reg = ledger();
     return reg && reg->set_bytes(t, bytes);
 }
@@ -653,20 +653,20 @@ void Gpu::reclaim_pool_if_tight(std::size_t need) {
     if (auto* reg = ledger()) reg->reclaim_pool_if_tight(need);
 }
 
-void Gpu::touch_model(ledger::Token t) {
+void Gpu::touch_model(TenantId t) {
     if (auto* reg = ledger()) reg->touch(t);
 }
 
-void Gpu::pin_model(ledger::Token t, bool pinned) {
+void Gpu::pin_model(TenantId t, bool pinned) {
     if (auto* reg = ledger()) reg->pin(t, pinned);
 }
 
-std::size_t Gpu::unload_model(ledger::Token t) {
+std::size_t Gpu::unload_model(TenantId t) {
     auto* reg = ledger();
     return reg ? reg->unload(t) : 0;
 }
 
-Gpu::Hold Gpu::pin_hold(const std::unordered_set<ledger::Token>& tokens) {
+Gpu::Hold Gpu::pin_hold(const std::unordered_set<TenantId>& tokens) {
     auto* reg = ledger();
     if (!reg) return Hold{};
     Hold hold(reg, 0);
@@ -687,16 +687,16 @@ Gpu::Hold Gpu::pin_hold(const std::unordered_set<ledger::Token>& tokens) {
 }
 
 Gpu::Hold Gpu::reserve_aux(std::size_t bytes,
-                           const std::unordered_set<ledger::Token>& keep) {
+                           const std::unordered_set<TenantId>& keep) {
     auto* reg = ledger();
     return reg ? reg->reserve_aux(bytes, keep) : Hold{};
 }
 
 Gpu::Hold Gpu::reserve(
     std::size_t room_needed, std::size_t transient_bytes,
-    const std::unordered_set<ledger::Token>& keep_hard,
-    const std::unordered_set<ledger::Token>& keep_soft,
-    const std::vector<ledger::Token>& stage_pins)
+    const std::unordered_set<TenantId>& keep_hard,
+    const std::unordered_set<TenantId>& keep_soft,
+    const std::vector<TenantId>& stage_pins)
 {
     // last_resort=true => never Rejected/Deferred, so the Hold is always the
     // answer. Callers that need the reroute vocabulary use try_reserve.
@@ -707,9 +707,9 @@ Gpu::Hold Gpu::reserve(
 
 AdmissionResult Gpu::try_reserve(
     std::size_t room_needed, std::size_t transient_bytes,
-    const std::unordered_set<ledger::Token>& keep_hard,
-    const std::unordered_set<ledger::Token>& keep_soft,
-    const std::vector<ledger::Token>& stage_pins,
+    const std::unordered_set<TenantId>& keep_hard,
+    const std::unordered_set<TenantId>& keep_soft,
+    const std::vector<TenantId>& stage_pins,
     std::size_t unloaded_keep_bytes, bool last_resort, unsigned defer_count)
 {
     auto* reg = ledger();

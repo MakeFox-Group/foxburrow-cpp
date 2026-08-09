@@ -165,7 +165,7 @@ protected:
         // load line and a different one on /vram for the same entry.
         DeviceCopy copy(model, measured);
         if (g.has_ledger()) {
-            ledger::Entry re;
+            ComponentTenancy re;
             re.family  = "vae";
             re.subkind = subkind_;
             re.label   = label_;

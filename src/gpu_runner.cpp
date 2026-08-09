@@ -1,13 +1,12 @@
+#include "foxburrow/residency.hpp"
 #include "foxburrow/gpu_runner.hpp"
 
 #include "foxburrow/progress.hpp"   // ThreadStageHooks: per-stage progress + cancel
 
 #include "foxburrow/runtime_tuning.hpp"   // INI test_fault_inject (was FOXBURROW_TEST_INJECT)
 #include "foxburrow/numa.hpp"
-#include "foxburrow/oom_recovery.hpp"   // detail::drop_all_pipelines (terminal OOM backstop)
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
-#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
 
@@ -630,10 +629,10 @@ void GpuRunner::loop() {
                     // subkind, label) when it does not, so it cannot be defeated
                     // by a family that names its components differently from the
                     // model the request asked for.
-                    std::unordered_set<ledger::Token> keep;
+                    std::unordered_set<TenantId> keep;
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                         for (auto t : lane_.card().tokens_for((*sp)->keep_set(lane_.card())))
-                            if (t != ledger::kInvalidToken) keep.insert(t);
+                            if (t != kNoTenant) keep.insert(t);
                     }
                     // UNION with the label sweep, never a replacement.
                     //

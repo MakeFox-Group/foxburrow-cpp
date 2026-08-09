@@ -1,7 +1,7 @@
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/realesrgan.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include <torch/torch.h>
 
@@ -23,7 +23,7 @@ namespace foxburrow {
 // against one shared net are safe — no per-slot mutex needed.
 struct UpscalerSlot {
     RRDBNet net{nullptr};                       // libtorch model
-    ledger::Token registry_token = ledger::kInvalidToken;
+    TenantId registry_token = kNoTenant;
 };
 
 // Process-wide cache of loaded RRDBNet upscalers, indexed by stem-name

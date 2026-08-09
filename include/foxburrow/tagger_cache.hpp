@@ -1,9 +1,9 @@
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/device_module_cache.hpp"
 #include "foxburrow/jtp3.hpp"
 #include "foxburrow/tagger.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 #include <torch/torch.h>
 

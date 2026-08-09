@@ -14,9 +14,9 @@
 
 #pragma once
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/model_family.hpp"
-#include "foxburrow/stage_peak_meter.hpp"
 
 #include <c10/core/ScalarType.h>
 

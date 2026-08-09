@@ -17,6 +17,7 @@
 // exactly the bug the SDXL VAE port shipped; see 4ef8dd1.) All 17 existing
 // call sites were audited and already capture owning shared_ptrs by value.
 
+#include "foxburrow/residency.hpp"
 #include "foxburrow/safetensors.hpp"   // capture_file_to_host
 
 #include <chrono>
@@ -37,7 +38,6 @@
 #include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"
-#include "foxburrow/vram_ledger.hpp"
 
 namespace foxburrow {
 
@@ -422,7 +422,7 @@ protected:
                                     : DeviceCopy::Form::Full,
                         stream_total_bytes_);
         if (g.has_ledger()) {
-            ledger::Entry re;
+            ComponentTenancy re;
             re.family         = family_;
             re.subkind        = subkind_;
             re.label          = label_;
@@ -590,7 +590,7 @@ public:
 
     struct Loaded {
         HolderT             model{nullptr};
-        ledger::Token token = ledger::kInvalidToken;
+        TenantId token = kNoTenant;
         // The SHARED copy's mutation guard and applied-stack signature.
         //
         // These copies are keyed by physical cuda ordinal, never by lane — and

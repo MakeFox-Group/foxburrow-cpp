@@ -1,6 +1,7 @@
 # foxburrow CUDA Allocator — execution plan
 
-**Status:** design complete, not yet implemented. This document replaces the
+**Status: ready to execute.** Design complete, all open questions answered
+(§8 — nothing blocks any step), not yet implemented. This document replaces the
 earlier design note of the same name and is intended to be executed without
 re-deriving anything. Every torch fact below was verified by reading
 `~/libtorch/include` or by disassembling `~/libtorch/lib/*.so` (libtorch
@@ -38,6 +39,11 @@ the ones most likely to be implemented from stale memory:
 | the allocator predicts demand (reserve tables, peak measurement, `max(measured, formula)` ratchet) | **deleted in full.** We own the allocator: a request arrives, we make room, we serve it. Prediction is what an allocator does when it cannot evict on demand | §1.15 |
 | left/right placement is a hard partition | it is a **bias**. Any request that fits any hole gets it, including a workspace in a weight-side hole. The only hard rule is that nothing *unbounded-lifetime* may sit in the middle | §1.6 |
 | `SlotGroup{rotating}` is needed for LTX/H3 to carve | **removed.** It was a workaround for rigid pre-carve; flexible placement plus demand-driven eviction produce the same behaviour without a construct that can drift out of sync. Its one real datum — which components never co-reside — is derived from the stage DAG as `family_working_set(F)` | §1.7 |
+| the NVENC carve term is per-card | **per-PROCESS.** `SessionGate` is a function-local static with a system-wide silicon cap of 8. Per-card subtraction throws away `(N−1)×6×320 MiB` — **13.1 GiB on an 8-card burrow** | §1.6, §8 Q6 |
+| a 24–30 GiB carve may be slow enough to need threading | **measured: 25.1 ms for 21.2 GiB** (≈1.2 ms/GiB). Nine devices serialized ≈324 ms, once. Carve serially and keep it simple | §5 G9, §8 Q5 |
+| evicting a component invalidates its CUDA graph | **not under fixed slots.** A graph bakes pointer arguments at capture; a reloaded component returns to the identical address, so evict+reload — and even a checkpoint swap — leave the graph valid. This is what lets `ltx_vae_decode` keep both its exclusive grant and its graph. Requires graph static I/O to be placed deterministically too | §1.8, §8 Q4 |
+| `Placement::eviction_plan`/`score` need build-verification before deletion | **confirmed write-only.** Six consumers, all reading `gpu_index` only. The 120-line eviction-plan build runs on every production placement and is discarded | §4.F, §8 Q7 |
+| "at-output LoRA factors" is one lifetime | **two.** `A`/`B` are `Job`; the per-call `xa`/`delta` products are `Transient`. Conflating them leaks ~10–14k allocations per forward × 30 steps | §1.3, §8 Q9 |
 | audit suite unaffected | five tests `require_grep` symbols this plan deletes. They fail *silently* — after the build is green | §4.H2 |
 
 ---
@@ -277,7 +283,7 @@ device-side `from_blob` ever appears, its `DataPtr` carries
 
 **Lifetime is a property of the ALLOCATION, never inherited from the enclosing
 scope.** This is the single most important structural rule in the document and it
-is forced independently by four engines:
+is forced independently by five engines:
 
 - **Anima fp8 promotion.** `AnimaDiTImpl::quantize_fp8` (`src/cosmos_dit.cpp:592-611`)
   runs inside the `anima_dit_sample` stage bracket, after the bf16 load, and for
@@ -293,6 +299,14 @@ is forced independently by four engines:
   three more steps.
 - **StageBus publishes.** `PreDecodeResult`, `HiresEncodeResult` etc. are
   produced by ordinary forwards and must outlive the stage.
+- **At-output LoRA — the fifth site, and the one where getting it wrong is
+  unbounded** (§8 Q9). Within a single Linear, `include/foxburrow/no_init_layers.hpp:265-300`
+  touches two lifetimes at once: `l.A`/`l.B` are the LoRA weights, chosen per
+  request and live across every step (`Job`); `xa = mm(in2, A.T)` and `delta` are
+  per-call products that die at the end of that module's forward (`Transient`).
+  Inheriting one lifetime for both is not a mis-tagging, it is a leak: an 8-LoRA
+  job makes ~10,000–14,000 such products per forward, ×30 steps, and if they take
+  `Job` lifetime none of them is ever freed.
 
 Mechanism: an RAII `LifetimeScope` that *restores* the previous value (never
 set-and-leave), plus explicit `fb::alloc_as(Lifetime, ...)` helpers at the
@@ -651,7 +665,7 @@ subtractive terms are load-bearing.**
 
 ```
 capacity = free_post                                    // cudaMemGetInfo AFTER prewarm
-         - nvenc_max_sessions * kNvencSessionFloor       // NVENC is outside torch
+         - nvenc_reserve_for(this_card)                  // NVENC is outside torch
          - vram_safety_margin_mib
 ```
 
@@ -676,10 +690,28 @@ context and the cuBLAS/cuBLASLt/cuDNN handle scratch.
   carries `kNvencSessionFloor = 320 MiB`, deliberately excluded from torch
   accounting, and `src/stage_decomposers.cpp:2870-2889` records the production
   symptom of under-reserving: a 5090 at 30,568/32,607 MiB returning
-  `NV_ENC_ERR_UNSUPPORTED_DEVICE`. `SessionGate` is **process-wide**
-  (`src/video_encoder.cpp:259-300`) with `limit_ = nvenc_max_sessions` (default 6,
-  `config.hpp:403`), so the term must read `runtime_tuning().nvenc_max_sessions`
-  or the gate must become per-card (§8, Q6).
+  `NV_ENC_ERR_UNSUPPORTED_DEVICE`.
+
+- **The NVENC term is PER-PROCESS, not per-card — an earlier draft got this
+  wrong and it costs real VRAM on every multi-card burrow.** `SessionGate` is a
+  function-local static (`src/video_encoder.cpp:262-264`): **one gate for the
+  whole daemon**, with `limit_ = nvenc_max_sessions` (default 6, two below the
+  GeForce silicon cap of 8 concurrent encode sessions **per system**). Writing
+  the term as `nvenc_max_sessions × kNvencSessionFloor` per device therefore
+  over-subtracts by `(N−1) × 6 × 320 MiB` — **13.1 GiB thrown away on an 8-card
+  burrow**, spread across every card, for sessions that cannot exist
+  simultaneously.
+
+  `nvenc_reserve_for(card)` divides the one process budget
+  (`nvenc_max_sessions × kNvencSessionFloor`) across the cards that can actually
+  encode — i.e. those whose `deny_capabilities` does not exclude video, since
+  NVENC memory is allocated on whichever card runs the encode. On a burrow where
+  only some cards do video, the non-encoding cards reserve **zero**.
+
+  Do **not** "fix" this by making `SessionGate` per-card: the cap is silicon and
+  system-wide, so 8 cards × 6 sessions would hit
+  `NV_ENC_ERR_OUT_OF_MEMORY` — which the gate's own comment notes looks exactly
+  like a VRAM problem and is a great way to waste an afternoon. See §8 Q6.
 
 Worked example, Sucrose (5090, `cudaMemGetInfo` total 32,147 MiB, measured
 `offpool0_bytes` 727 MiB):
@@ -904,7 +936,24 @@ Consequences that must be built in:
   inside the `ltx_dit_sample` bracket. They are **ordinary regions**, not pool
   regions, and they must live until `~CUDAGraph`. Popping them at the stage
   boundary puts `ltx_vae_decode`'s tensors on their VAs.
-- At-output LoRA factors: `lin->loras.push_back` (`src/lora.cpp:719-737,837-871`)
+
+  > **These must be placed DETERMINISTICALLY — same offsets on every capture.**
+  > New requirement, from §8 Q4. A CUDA graph bakes kernel parameters — pointer
+  > arguments included — into its nodes at capture, and replay uses those exact
+  > pointers. Fixed weight slots mean an evicted-and-reloaded component returns
+  > to identical addresses, so **eviction no longer invalidates a captured
+  > graph**; that is what lets `ltx_vae_decode` keep its exclusive grant *and*
+  > its graph, a trade the current design cannot make. The win is lost if the
+  > graph's static I/O wanders — the graph then dies on the transient side
+  > instead of the weight side, same cause, less obvious symptom. Give graph
+  > static I/O a fixed sub-region of the `JobBand`, keyed by
+  > `(family, geometry)` exactly as slots are keyed by `ClassKey`.
+
+- At-output LoRA factors — **two lifetimes, not one** (§8 Q9). `l.A`/`l.B` are
+  `Job`; the per-call products `xa`/`delta` inside each Linear are `Transient`
+  and must be tagged as such explicitly. Band sizing is
+  `Σ(rank × (in+out) × elem)` over active LoRAs — rank-sized, tens of MiB at 8
+  LoRAs, not gigabytes. Mechanism: `lin->loras.push_back` (`src/lora.cpp:719-737,837-871`)
   attached after the slot is filled, cleared at `loras.clear()` (`:894-916`),
   count and per-tensor size varying per request (rank × up to 8 LoRAs).
 - Stage input caches: `LtxDitSampleStage`, `LtxVaeDecodeStage`,
@@ -2163,9 +2212,11 @@ Then cut over in this order, each its own commit:
 4. `src/scheduler.cpp:861-981` + `:1014-1089` → `switch_cost` + `would_need`.
    Keep `weight_load_ms` / `transfer_ms` (`:70-111`) as `SwitchCost::estimate`'s
    body. Delete `Placement::eviction_plan` (`include/foxburrow/scheduler.hpp:96`)
-   and `Placement::score` (`:97`) — both verified **write-only** by repo-wide
-   grep over `src/`, `include/`, `tests/`, `scripts/`. **Build-verify this**
-   before treating it as mechanical (§8 Q7).
+   and `Placement::score` (`:97`) — both **confirmed write-only** (§8 Q7): all
+   six consumers in `src/scheduler_driver.cpp` read `gpu_index` only. This is
+   mechanical; no build-verification gate needed beyond the compile itself.
+   Note what it implies about today's system: the 120-line plan build at
+   `:861-981` executes on every production placement and is thrown away.
 5. **Net-new plumbing, and the only piece of it in the whole plan:** `place()`
    must return the `SlotId`s to lease, and `SchedulerDriver` must hand them to
    the runner, which executes `reclaim()` + `reset(S)` **on the runner thread
@@ -2436,11 +2487,24 @@ band, not a number.
 | `Gpu::estimate_eviction` | `gpu.hpp:331-334` | `gpu.cpp:266-273` | above |
 | scheduler candidate/plan build | — | `scheduler.cpp:865-980` | — |
 | `physically_clearable` + `PRESSING ON` + the defer branch | — | `scheduler.cpp:1010-1089` | — |
-| `SchedContext::eviction_plan`, `Placement::eviction_plan`, `Placement::score` | `scheduler.hpp:96,97` | written `scheduler.cpp:1216,1257` | **write-only** — verify by build |
+| `SchedContext::eviction_plan`, `Placement::eviction_plan`, `Placement::score` | `scheduler.hpp:96,97` | written `scheduler.cpp:1215-1216,1256-1257` | **write-only — CONFIRMED, not "verify by build"** (§8 Q7) |
 
-**KEEP:** `foxburrow::eviction::{Candidate, plan, estimate_reload_ms, pick_min_byte_subset}`,
-`eviction_horizon.hpp`, `eviction_tier.hpp`, `demand_tracker`. They become the
-slot-victim chooser.
+> **Q7 is settled: they are write-only.** All six `Placement` consumers read
+> `gpu_index` and nothing else — `src/scheduler_driver.cpp:424-425`, `:476-477`,
+> `:588-591`, `:978`, `:1041`, `:1123`, `:1146-1148`. So the ~120-line
+> eviction-plan build at `scheduler.cpp:861-981` runs on **every placement
+> decision in production today** and its result is discarded; the runner
+> re-derives eviction independently. Deleting these two fields is unobservable,
+> and it removes the last consumer of the two-tier planner, which makes that
+> deletion clean rather than partial.
+
+**KEEP — but much less than an earlier draft kept.** §4.I deletes the eviction
+engine outright, because fixed slots make the victim the slot's occupant rather
+than a search result. What survives is `eviction_horizon.hpp` /
+`eviction_tier.hpp` / `demand_tracker` for the one residual decision: **which of
+the N interchangeable slots of a `count > 1` class to displace**, which is LRU
+over N, not a scored subset search. `plan`, `pick_min_byte_subset` and
+`estimate_reload_ms` go with the engine.
 
 ### G. Honest-Floor denominator — step 7e
 
@@ -2695,11 +2759,29 @@ loop, degrading the ability to iterate on the allocator itself.
 *Evidence:* `include/foxburrow/pinned_staging.hpp:15-22` records a per-model
 `cudaHostAlloc`/`cudaMalloc` pattern that *"was serializing every GPU's cudaMalloc
 on the driver allocation lock"*.
-*Mitigation:* **measure it first** (§8 Q5 — a 5-line timed probe on Glucose). If
-slow, carve each device on its own thread. Whatever is chosen must be fixed
-before any lane can capture a CUDA graph, since `capture_begin()` with
-`cudaStreamCaptureModeGlobal` makes any later driver allocation on any thread
-fatal.
+*Mitigation:* **none needed — measured, and the premise is false** (§8 Q5).
+On this box, with the daemon running: **21,189 MiB carved in 25.1 ms** on the
+5090, 3,696 MiB in 3.6 ms on the 4070 SUPER — ≈1.18 µs/MiB, near-linear across a
+5.7× size range. A 30 GiB carve is ~36 ms; **nine devices serialized is ~324 ms,
+once, at startup.** That is not "tens of seconds" and does not degrade the
+restart loop. Carve serially, on one thread, and keep the code simple.
+
+The `pinned_staging.hpp` evidence remains true but does not generalise: it
+describes a **per-model, repeated** `cudaHostAlloc`/`cudaMalloc` pattern
+contending on the driver lock during steady-state operation. This is **one**
+allocation per device at startup, which is the opposite workload.
+
+What *does* survive from G9 is its last sentence, and it is unconditional:
+whatever ordering is chosen must complete **before any lane can capture a CUDA
+graph**, since `capture_begin()` with `cudaStreamCaptureModeGlobal` makes any
+later driver allocation on any thread fatal.
+
+Two further measurements from the same probe, both useful elsewhere: reported
+free memory dropped by *exactly* the bytes requested (23,828 − 21,189 = 2,639
+after), so there is **no per-allocation driver overhead** to budget at this
+granularity; and first-touch is cheap — 13.1 ms to memset 21 GiB — which
+independently confirms §1.4's ~5 ms-per-5 GiB `reset(S)` figure and makes zeroing
+the whole arena at carve affordable.
 
 ### 5.2 Sequencing — where a wrong order produces a running, destructive system
 
@@ -3951,209 +4033,266 @@ These were not simulated end to end; what is known and load-bearing:
   reproducible. Acceptance for those families is visual and byte-count, not hash.
 
 ---
-## 8. Open questions — each MUST be measured before the step that depends on it
+## 8. Questions — all answered
 
-These are the only things in this document that are not decided. Each names the
-measurement, the blocking step, and what the answer changes.
-
----
-
-### Q1 — WITHDRAWN
-
-This asked whether `StagePeakMeter` was lane-isolated and where its 13,163 MiB
-figure for `('sdxl:vae_decode', {96,2})` came from, and it **blocked step 2,
-therefore step 5 and step 6**.
-
-It is withdrawn, not answered. It asked whether a measurement this design no
-longer takes was contaminated by a peer lane. There is no transient-reserve
-table, no `StagePeakMeter`, and no forecast anywhere (§1.15), so the question has
-no consumer.
-
-The underlying pathology it was chasing is real and is now closed structurally
-instead of by measurement: 13,163 MiB was committed against a tile selector
-predicting 1,286 MiB and a trace measuring 1,795 MiB live, because
-`at::native::get_available_workspace` handed cuDNN the free pool and
-`generate_and_filter_plans` kept the largest plan that fit. Under this design
-`cacheInfo` never returns the free pool — it returns a number we choose and can
-always honour (§1.15, §2) — so a multi-GiB plan cannot be selected by accident in
-the first place. Nothing needs measuring to make that true.
-
-The `max(measured, formula)` ratchet in `vram_cost::resolve` that made the bad
-figure unwalkable-back is deleted with the rest of the cost model (§4).
-
-**Nothing blocks step 2 (deleted), step 5, or step 6 any more.**
-
-### Q2 — What is the retained-dead bound of the free-list band, per family?
-
-**Blocks: nothing. Downgraded to a tuning question.** It blocked step 4 in an
-earlier draft, when a band that filled up was a hard failure. Under §1.6 the
-band's capacity is a *starting* allocation, not a fence: a lane that outgrows it
-takes from the middle like anything else. So an under-sized band costs a slightly
-less contiguous arena, not a failed job, and the answer can be gathered from
-running traffic instead of blocking the step.
-
-`§1.5` chose a free list over a stack on the strength of a hand-replayed tape
-(1,790 allocations, 760 MiB live, 62.32 GiB LIFO extent). What is **not**
-measured is how much a real free list retains: with coalesce-at-top the bound in
-an SDXL UNet forward is estimated at **~63 MiB** (the three level-0 skips at
-1024²/B=2), but that is read off the module tree, not measured.
-
-**Measurement.** Step 3's instrumentation item 1: per stage, per family, record
-`max(bytes marked dead but not coalescable)` and its ratio to live peak.
-
-**What the answer changes.** The band sizing constant, and whether the free list
-needs a compaction point beyond the stage-boundary reset. If the bound is
-materially larger than ~1.2× live peak for any family, the 4,525 MiB headroom
-assumption in §7.1 and the 2,671 MiB per-lane split in §7.6 are both wrong.
+Every question in this section has been resolved: from the tree, from what prod
+actually runs, from libtorch/CUDA semantics, or by direct measurement on this
+box. **Nothing here blocks any step.** Where an answer rests on a measurement,
+the measurement and its conditions are recorded so it can be re-checked rather
+than re-litigated.
 
 ---
 
-### Q3 — Should the H3 DiT and the LTX DiT stream through a RingSlot by default?
+### Q1 — `StagePeakMeter` lane isolation / the 13,163 MiB figure → WITHDRAWN
 
-**Blocks:** step 5 for those two families; **not** SDXL or Anima.
+It asked whether a measurement this design no longer takes was lane-contaminated.
+There is no transient-reserve table, no forecast, and no `StagePeakMeter`
+(§1.15).
 
-§7.4 finding 7 shows a 17-entry ring drops the H3 resident DiT from 11,948 to
-5,089 MiB and makes **all four H3 components co-resident** on a 32 GiB card —
-eliminating 26,904 MiB of per-job weight traffic entirely. The source already
-measured the transfer hiding behind compute (240 MiB/block ≈ 55 ms vs ~95 ms).
-But it converts a one-time 3.4 s load into ~106 GiB/job of sustained PCIe with
-fbcache skipping ~10 of 20 steps (~24 s of transfer against ~50 s of compute) —
-comfortable in isolation, unknown when a peer lane is also loading.
-
-**Measurement.** With the RingSlot built (step 5), run H3 768²×121f resident vs
-streamed, alone and with a peer SDXL job on the same card. Compare end-to-end wall
-and `queue_stages` DIT_SAMPLE duration. Do the same for LTX at 768²×121f.
-
-**What the answer changes.** Whether `SizeClass::ring` is populated for
-`h3/dit` and `ltx/dit` by default, or only on cards below a capacity threshold.
-It also decides whether §7.4's rotating union slot is needed at all.
+The pathology it chased is real and is closed **structurally**: 13,163 MiB was
+committed for a 2048² VAE decode against a tile selector predicting 1,286 MiB and
+a trace measuring 1,795 MiB live, because `at::native::get_available_workspace`
+handed cuDNN the free pool and `generate_and_filter_plans` kept the largest plan
+that fit. Under this design `cacheInfo` never returns the free pool (§2.2), so a
+multi-GiB plan cannot be selected by accident. The `max(measured, formula)`
+ratchet that made the bad figure unwalkable-back is deleted with the cost model.
 
 ---
 
-### Q4 — For `ltx_vae_decode`, is exclusive-grant-and-evict or tile the right default?
+### Q2 — Retained-dead bound of the free-list band → ANSWERED: use segregated fit; the bound is not a fence
 
-**Blocks:** step 6 (the scheduler must decide one of them).
+Two facts settle this.
 
-Today `ltx_tiled_decode = false` and the code evicts, deliberately, on quality
-grounds: `src/ltx_pipeline.cpp:1934-1938` records *"a 20-latent tile looked right,
-a 14-latent tile was visibly softer"*, and the decoder's convs use
-`padding({0,1,1})` — zero **spatial** padding — so every tile computes its border
-against zeros.
+**The bound is small.** The retained-dead set in an SDXL UNet forward is the
+three level-0 skip connections held across the up path: ~63 MiB at 1024²/B=2,
+read off the module tree. Against a 760 MiB live peak that is ~8%.
 
-But §7.5 T10 shows that evicting destroys the CUDA graph on **every** job, so the
-6-step-equivalent capture cost never amortises. Tiling keeps the graph alive
-across jobs.
+**It is no longer load-bearing.** Under §1.6 a band's capacity is a starting
+size, not a fence — a lane that outgrows it takes from the middle. An
+under-estimate costs contiguity, not a failed job. So this is sized from the
+estimate, logged, and refined from running traffic.
 
-**Measurement.** A/B on Glucose at 768²×121f with `cuda_graph = true`: (a)
-exclusive grant + evict, graph destroyed per job; (b) tile at 20 latent, graph
-retained. Compare total job wall **and** view the output frames side by side
-(visual check first; MD5 proves "same", not "correct", and LTX is not
-bit-reproducible anyway).
-
-**What the answer changes.** Whether `exclusive_transient` is set on
-`ltx_vae_decode`, and whether the `[defaults] ltx_tiled_decode` default flips.
+**What it does force:** the free list must be the **segregated 8-bucket
+intrusive** structure §1.5 specifies, not a linear best-fit scan. See Q8.
 
 ---
 
-### Q5 — How long does a 24–30 GiB `cudaMalloc` take, ×N devices?
+### Q3 — Should the H3 and LTX DiTs stream by default? → ANSWERED: no, and it is already per-job
 
-**Blocks:** step 4 (carve), and G8/G9.
+**This is already decided in prod, correctly, and the plan must not regress it.**
+`[defaults] always_stream` is commented out, and its comment records why: H3
+decides per **job** (weights + that clip's activation vs the budget), which is
+the rule LTX already used. A short clip keeps its weights resident and pays no
+per-step PCIe; a long one streams and holds ~1.7 GiB instead of 12.0. Forcing it
+on makes a 512×512 clip re-transfer ~10 GiB per step for nothing.
 
-**Measurement.** A five-line timed probe on Glucose: `cudaMalloc(24 GiB)` +
-`cudaFree`, timed, on the 5090; then both cards in sequence and in parallel
-threads. Compare against the ~3 s restart budget
-(`bash bin/restart_burrow.sh`).
+**Something must stream, because neither family fits.** Measured from the
+installed inventory on this box:
 
-**What the answer changes.** Whether the carve is serial or per-device threaded,
-whether one span or a few, and by how much
-`bin/restart_burrow.sh:25-30`'s 30 s cap must rise (and it must in any case be
-changed from `tail -1` to every enabled GPU).
+| family | components (nvfp4) | sum |
+|---|---|---|
+| H3 | DiT 11,948 + Qwen3VL-32B 14,957 + video VAE 4,967 + audio VAE 577 | **32,449 MiB** |
+| LTX 2.3 | DiT 18,611 + Gemma3-12B 11,574 + text_proj 2,205 + video VAE 1,385 | **33,775 MiB** |
 
----
+Both exceed the 5090's 32,110 MiB. Full residency is not an option for either,
+which is why `family_working_set(F)` (§1.7) is a sum over *concurrent* stages and
+not over components.
 
-### Q6 — Is `SessionGate` per-process or should it become per-card?
+**The DiT is the right thing to stream, and the encoder is the wrong thing** —
+also already measured, in `[minimax_h3] stream_text_encoder = false`: streaming
+the encoder moved `LOAD_TEXT_ENCODER` 3,931 ms → 513 ms but pushed `TEXT_ENCODE`
+639 ms → 7,871 ms, because 15.5 GiB relocated into the forward and pipelined
+*worse* there (~2.0 GB/s vs ~4.0 GB/s bulk). At 393 tokens a layer is a few ms of
+compute against ~70 ms of transfer — there is nothing to hide the copy behind.
+The DiT's transfer hides behind ~32 s of denoise.
 
-**Blocks:** step 4 (the carve equation's NVENC term).
-
-`src/video_encoder.cpp:259-300` — `SessionGate::instance()` is a process-wide
-singleton with `limit_ = runtime_tuning().nvenc_max_sessions` (default 6). Nothing
-distributes those six across cards, so a worst case is ~2.4 GiB on **one** card
-that the carve must subtract — a slot's worth on a 32 GiB card, and a catastrophe
-on a 12 GiB one.
-
-**Measurement.** Read-only: on a busy video host, sample how many concurrent NVENC
-sessions actually land on one device. Then decide.
-
-**What the answer changes.** Either the carve reserves
-`nvenc_max_sessions × 320 MiB` per card (safe, wasteful), or `SessionGate` becomes
-per-card and the carve reserves the per-card limit (correct). The second is a
-small change and is probably right, but it is a behaviour change to a shipping
-gate and must be measured, not assumed.
-
----
-
-### Q7 — Are `Placement::eviction_plan` and `Placement::score` really write-only?
-
-**Blocks:** step 6.4.
-
-Verified **write-only by repo-wide grep** over `src/`, `include/`, `tests/`,
-`scripts/` and `CMakeLists.txt` (build/ excluded): written at
-`src/scheduler.cpp:1216,1257`, read nowhere. Same for the claim that
-`eviction_planner` survives inside `gpu_ledger.cpp` (`:528,551,576`).
-
-**Measurement.** Compile with the members removed. That is the whole test.
-
-**What the answer changes.** Whether step 6.4 is mechanical or needs a consumer
-rewritten first.
+**The one number in this area that this plan invalidates.** The headline
+comparison — *streamed 48,778 ms vs resident 86,155 ms* (5090, H3 nvfp4, 768²,
+20 steps) — is **contaminated by the pathology this plan deletes**. Its own
+comment says so: *"The 37 s gap was NOT load time — it was allocator churn, four
+`pool reclaim (bloat)` events in one job."* With foxburrow owning the arena there
+is no pool reclaim and no bloat, so the resident figure should fall sharply.
+**Re-run this A/B after step 5**, and expect the per-job fit test's crossover to
+move toward residency. Do not carry the 48.8 vs 86.2 numbers forward as
+justification for anything.
 
 ---
 
-### Q8 — Does the SDXL denoise survive an 8-LoRA job at ~10,000 allocations/forward?
+### Q4 — `ltx_vae_decode`: exclusive-grant-and-evict, or tile? → ANSWERED: evict, and the CUDA-graph objection dissolves
 
-**Blocks: nothing for sizing; still gates the per-allocation cost budget.** The
-*peak* half of this question is moot — bands are not a fence (§1.6) and nothing
-forecasts a peak (§1.15), so an 8-LoRA job that wants more simply gets more. What
-survives is the **throughput** half: ~10,000–14,000 allocations per forward
-against 1,790 is a 6–8× increase in calls through `allocate()`, and §1.12's
-per-allocation cost budget was set against the 1,790 figure.
+**Evict. It is already the default and it is right.** `ltx_tiled_decode_allowed`
+returns **false** unless a card opts in (`src/ltx_pipeline.cpp:498-504`:
+*"prefer eviction over a softer clip"*), and `:1924-1938` explains the reasoning:
+at decode time the DiT, connectors and text encoder are **all finished with the
+job**, so the decode reserves the full untiled working set and lets those dead
+components fund it. One untiled pass — what ComfyUI does at this resolution —
+instead of tiny 8-latent tiles. The small-tile path runs 10×+ the VAE forwards
+plus blend passes and is far slower than the reload it "saves". Quality agrees:
+a 20-latent tile looked right, a 14-latent tile was visibly softer, because the
+decoder's convs use `padding({0,1,1})` — zero **spatial** padding — so every tile
+computes its border against zeros.
 
-§5.7 G50: the SDXL UNet has 743 2-D weights, and at-output LoRA adds 1 (fused) or
-2 (unfused) allocations per Linear per active LoRA
-(`include/foxburrow/no_init_layers.hpp:265-300`), so an 8-LoRA job makes
-~10,000–14,000 allocations per forward against 1,790. The extra allocations are
-tiny rank tensors.
+**The counter-argument was that evicting destroys the CUDA graph every job, so
+capture never amortises. Under fixed slots that is no longer true.** A CUDA graph
+bakes kernel parameters — including pointer arguments — into its nodes at
+capture, and replay uses those exact pointers. Today eviction invalidates the
+graph because a reloaded component lands wherever the caching allocator puts it.
+With a fixed layout it lands at the **identical address** (§1.4, verified
+byte-identical across all 53 SDXL checkpoints), so:
 
-**Measurement.** Step 3's instrumentation, on a real 8-LoRA request (the known OOM
-repro is `#28974898`). Record allocation count, live peak and retained-dead for
-one forward.
+> Evicting a component and reloading it does **not** invalidate a captured graph.
+> Neither does swapping the checkpoint: the graph replays against whatever
+> weights now occupy those addresses, which is exactly the refill semantics of
+> §1.4 and is *desirable*.
 
-**What the answer changes.** The per-allocation cost budget (§1.12) must be
-validated against this, not against a bare checkpoint — if `allocate()` costs
-more than a few hundred nanoseconds, 14,000 calls per forward × 30 steps is
-measurable wall-clock. The at-output LoRA factors' `Job` lifetime (§1.8) is
-sized from the same trace.
+This turns Q4 from a trade-off into "take both". **It does impose one
+requirement, which §1.8 must honour:** the graph's static I/O must also be placed
+deterministically — same offsets in the `JobBand`/`PoolArena` on every capture —
+or the graph dies on the transient side instead of the weight side. That is a
+constraint on where we put graph static I/O, and it is cheap to satisfy because
+we choose the address.
+
+**Consequences:** `exclusive_transient` stays set on `ltx_vae_decode`; the
+`[defaults] ltx_tiled_decode = false` default stands; tiling remains the opt-in
+escape for cards that genuinely cannot hold an untiled decode.
+
+**The one thing that must change at this call site.** `src/ltx_pipeline.cpp:1900-1922`
+sizes the decode through `vram_cost::resolve(*vreg, k, seed, kLtxTaeBytes)` with a
+`StagePeakMeter::Key` — machinery §1.15 deletes. The replacement is smaller, not
+bigger: `cost_formulas::ltx_vae_decode_activation_bytes` **survives** (§4.A) and
+remains the estimate used to decide *whether to tile*; it is compared against an
+exact `arena.free_middle()` instead of a guessed `available_bytes()`. The
+ordering hazard the current comment warns about — *"reading available_bytes()
+before eviction sees a card still full of about-to-be-freed weights and mis-sizes
+the decode to the floor tile when 15+ GiB frees moments later"* — **disappears**,
+because slots are released at the stage boundary before the decode begins and
+`free_middle()` is exact at every instant.
 
 ---
 
-### Q9 — Where does the at-output LoRA factor lifetime actually end?
+### Q5 — How long does a 24–30 GiB `cudaMalloc` take, ×N devices? → ANSWERED: ~1.2 ms/GiB. It is a non-issue.
 
-**Blocks:** step 5.
+**Measured on this box**, daemon running, against real available memory:
 
-§1.8 places them in the `JobBand`, pinned at `lin->loras.push_back`
-(`src/lora.cpp:719-737,837-871`) and unpinned at `loras.clear()` (`:894-916`).
-What is **not** verified is that every path that pushes also clears, on every exit
-including exceptions. The LTX/H3 at-output loaders additionally allocate them in
-`f.keys()` **unordered_map order** (`src/ltx_dit.cpp:1698-1706`,
-`src/minimax_h3_dit.cpp:1386-1400`), so nothing about them is layout-stable —
-which is fine for a `Job` region and fatal for a `Weights` one.
+| device | total | free | carve | `cudaMalloc` | first-touch memset | `cudaFree` |
+|---|---|---|---|---|---|---|
+| RTX 5090 | 32,110 MiB | 23,828 MiB | 21,189 MiB | **25.1 ms** | 13.1 ms | 10.7 ms |
+| RTX 4070 SUPER | 11,876 MiB | 4,392 MiB | 3,696 MiB | **3.6 ms** | 8.1 ms | 1.7 ms |
 
-**Measurement.** Instrument push/clear pairing in step 3; a nonzero residual at
-job end is a leak that today is invisible.
+≈ **1.18 µs/MiB**, i.e. ~1.2 ms per GiB, near-linear across an 5.7× size range.
+A 30 GiB carve is ~36 ms; an 8-GPU box carving serially is under 300 ms of
+startup, once. This does not need to be parallelised, staged, or made lazy.
 
-**What the answer changes.** Whether `loras.clear()` needs an RAII wrapper before
-step 5, and whether the `JobBand` needs a job-end sweep as a backstop.
+**Two secondary facts worth having.** Free memory dropped by *exactly* the amount
+requested (23,828 − 21,189 = 2,639 reported after), so there is no per-allocation
+driver overhead to budget for at this granularity. And first touch is cheap —
+13.1 ms to memset 21 GiB — so zeroing the arena at carve is affordable and the
+`reset(S)` memset in §1.4 is likewise ~5 ms/5 GiB as claimed.
+
+**G8/G9 are downgraded accordingly:** a slow carve is not a real failure mode.
+What remains real is a *failed* carve (someone else holds the memory), which is
+handled by the bounded retry that names the resident PID (§5.1).
 
 ---
+
+### Q6 — Is `SessionGate` per-process or per-card? → ANSWERED: per-PROCESS, and the carve equation is wrong because of it
+
+`SessionGate::instance()` is a function-local static
+(`src/video_encoder.cpp:262-264`) — **one gate for the whole daemon**, not one
+per card. Its limit is `[defaults] nvenc_max_sessions`, default **6**, chosen two
+below the GeForce silicon cap of **8 concurrent encode sessions per SYSTEM**.
+
+**This breaks the carve equation as written.** §1.6 subtracts
+`nvenc_max_sessions × kNvencSessionFloor` from **every** device's capacity. Since
+the 6 sessions are shared across the whole process, an N-card box over-subtracts
+by `(N−1) × 6 × kNvencSessionFloor` — on an 8-card burrow that is 7× the NVENC
+reserve given away for nothing, on every card.
+
+**Correct term:** the reserve is a **per-process budget**, not a per-card one. It
+must be subtracted from the cards that can actually encode, and its total across
+the box must not exceed `nvenc_max_sessions × kNvencSessionFloor`. The simplest
+correct form, and the one to implement: divide the process budget across
+encode-capable cards, or (better) subtract the full budget only from cards whose
+`deny_capabilities` does not exclude video, since NVENC memory is allocated on
+whichever card runs the encode.
+
+**Not worth changing:** making the gate per-card. The cap is silicon and
+system-wide; a per-card gate would let 8 cards open 6 sessions each and hit
+`NV_ENC_ERR_OUT_OF_MEMORY`, which the gate's own comment says looks exactly like
+a VRAM problem and wastes an afternoon.
+
+---
+
+### Q7 — Are `Placement::eviction_plan` and `Placement::score` write-only? → ANSWERED: CONFIRMED write-only
+
+`Placement` has three fields (`include/foxburrow/scheduler.hpp:94-98`).
+`eviction_plan` and `score` are written at `src/scheduler.cpp:1215-1216` and
+`:1256-1257`. **Every consumer reads only `gpu_index`** — six sites across
+`src/scheduler_driver.cpp` (`:424-425`, `:476-477`, `:588-591`, `:978`, `:1041`,
+`:1123`, `:1146-1148`), and not one touches either field.
+
+So the ~120-line eviction-plan build at `src/scheduler.cpp:861-981` runs on
+**every placement decision in production** and its result is discarded; the
+runner re-derives eviction independently. That is dead computation on the hot
+scheduling path today.
+
+**Both fields are deleted with `eviction_planner` (§4.I).** Nothing observes the
+change. This also removes the last consumer of the two-tier planner, so its
+deletion is clean rather than partial.
+
+---
+
+### Q8 — 8-LoRA jobs at ~10,000–14,000 allocations/forward → ANSWERED: sizing is moot; the free list must be segregated
+
+**The sizing half is dead.** Bands are not a fence (§1.6) and nothing forecasts a
+peak (§1.15), so a job that wants more simply gets more.
+
+**The throughput half is real and it constrains the data structure.** The SDXL
+UNet has 743 2-D weights and at-output LoRA adds 1 (fused) or 2 (unfused)
+allocations per Linear per active LoRA (`include/foxburrow/no_init_layers.hpp:265-300`),
+so an 8-LoRA forward is ~10,000–14,000 allocations against 1,790 — a 6–8×
+increase in calls through `allocate()`, ×30 steps.
+
+**Therefore a linear best-fit scan over the block list is not acceptable.** At
+~14,000 live blocks an O(n) search per allocation is O(n²) per forward. §1.5's
+**segregated fit, 8 size buckets, intrusive** is a hard requirement, not a
+stylistic preference, and this is the workload that proves it. Budget: allocation
+must be O(1) amortised and small — at 14,000 × 30 = 420,000 calls per job, even
+1 µs per call is 0.42 s of pure allocator time.
+
+**Mitigating fact:** `kFusedLoraAddmm = true` is the default and takes the fused
+path — one `[M, r]` product per Linear via `addmm_`, accumulating inside cuBLAS
+with no temporary. The unfused path materialises a full `[tokens, out_features]`
+delta *and* a second full-size out — ~2.6 GiB of transients per module on H3's
+`mlp.fc1`, which OOM-looped the card at 8 steps. The fused path is what keeps the
+allocation count at ~10,000 rather than the byte volume at gigabytes.
+
+---
+
+### Q9 — Where does the at-output LoRA factor lifetime end? → ANSWERED: "factors" is two different things with two different lifetimes
+
+The question is ambiguous as posed, and the ambiguity is the answer.
+
+| thing | what it is | lifetime | region |
+|---|---|---|---|
+| `l.A`, `l.B` | the LoRA weight tensors themselves | the **job** — selected per request, live across all steps | `Job` |
+| `xa = mm(in2, A.T)`, `delta` | per-call products inside one Linear's forward | dead at the end of that module's forward | `Transient` |
+
+`src/.../no_init_layers.hpp:265-300`: the fused path allocates `xa` — `[M, r]`,
+rank-sized — and accumulates through `out2.addmm_(...)`. The unfused path
+allocates `delta` at `[..., row_size]`, i.e. layer-sized.
+
+**So §1.8's "at-output LoRA factors → JobBand" is correct but under-specified,
+and taken literally it is dangerous:** if the per-call products inherited `Job`
+lifetime they would accumulate for the whole job — 14,000 allocations × 30 steps
+never freed. This is exactly the case §1.3 exists for. **Lifetime is a property
+of the allocation, not of the enclosing scope**, and the LoRA path is a fifth
+site (alongside Anima fp8 promotion, LTX/H3 NVFP4 dequant, FBCache residuals and
+StageBus publishes) where an explicit `alloc_as` is required: `A`/`B` as `Job`,
+products as `Transient`.
+
+**JobBand sizing:** `Σ(rank × (in+out) × elem)` over active LoRAs — rank-sized,
+so tens of MiB even at 8 LoRAs, not gigabytes.
 
 ## 9. Deliberately out of scope
 

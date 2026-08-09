@@ -837,7 +837,7 @@ TenancyPins ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
     auto* d = impl_.get();
     if (!d->device.is_cuda()) return {};
     Gpu& card = Gpus::instance().card(d->device.index());
-    if (!card.has_ledger()) return {};
+    if (!card.has_residency()) return {};
 
     // For each Z-Image component in `keep` that's NOT currently loaded,
     // account for its bytes too — we'll need that headroom for the load
@@ -1019,12 +1019,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     // an end probe can't capture it — the pessimistic seed is the authority.
     const std::size_t dit_seed = static_cast<std::size_t>(
         vram_coeff::kZImageDitSeedBpp * double(req.width) * double(req.height));
-    const    TenancyPins dit_hold;
-    if (auto* pk = Gpus::instance().card(device.index()).peaks()) {
-        const std::size_t dit_act =
-            vram_cost::resolve(*pk, dit_key, dit_seed, 0).transient_bytes;
-        dit_hold = ensure_vram_for_stage(dit_act, {Component::DiT});
-    }
+    TenancyPins dit_hold = ensure_vram_for_stage(dit_seed, {Component::DiT});
 
     // ---- 3) Flow-match Euler sampling ----
     auto& dit = impl_->load_dit();
@@ -1206,14 +1201,13 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
             c10::cuda::CUDAGuard g(device);
             c10::cuda::CUDACachingAllocator::emptyCache();
         }
-        // Deterministic ledger free (budget − resident − reserved), NOT a
-        // cudaMemGetInfo poll. The ledger never counts the caching pool as
-        // used, so it reports the true ~8 GiB logical free directly — the
-        // exact pollution the emptyCache above was working around for the old
-        // poll. Fall back to a live read only if the ledger is unconfigured.
+        // The arena's own free figure, not a cudaMemGetInfo poll. The poll was
+        // polluted by the caching pool -- which is what the emptyCache above was
+        // working around -- and there is no such pool now. Fall back to a live
+        // read only on a card we are not the allocator for.
         std::size_t free_b = 0;
         if (Gpu& card = Gpus::instance().card(device.index());
-            card.has_ledger() && card.available_bytes() != SIZE_MAX) {
+            card.has_residency() && card.available_bytes() != SIZE_MAX) {
             free_b = card.available_bytes();
         } else {
             std::size_t total_b = 0;
@@ -1261,17 +1255,7 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
         : static_cast<std::size_t>(8 * Hl) * static_cast<std::size_t>(8 * Wl);
     const std::size_t vae_seed =
         static_cast<std::size_t>(kFluxVAEBytesPerImagePixel * static_cast<double>(dec_px));
-    const    auto* pk = Gpus::instance().card(device.index()).peaks();
-    TenancyPins vae_hold;
-    if (pk) {
-        const std::size_t vae_act = vram_cost::resolve(
-            *pk, vae_key, vae_seed, impl_->expected_vae_bytes).transient_bytes;
-        vae_hold = ensure_vram_for_stage(vae_act, {Component::VAE});
-    }
-
-    // Probe the decode peak (optional — only when a registry exists). The Flux
-    // VAE accumulator is held to end-of-decode so the probe captures the peak.
-    if (pk) probe.emplace(*pk, vae_key);
+    TenancyPins vae_hold = ensure_vram_for_stage(vae_seed, {Component::VAE});
 
     torch::Tensor img;
     // Honour the VAE_DECODE_TILED contract stage.cpp documents. `will_tile` is
@@ -1298,7 +1282,6 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
     }
-    if (probe) probe->sample();
     // Let go of this pipeline's handle so the component becomes EVICTABLE
     // (use_count -> 1 in the content-addressed cache). Same fix as
     // SdxlComponentOwner::release_clip_handles (c91222d) and Anima (ab63bf3),

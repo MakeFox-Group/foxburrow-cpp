@@ -621,7 +621,7 @@ AnimaDiT& AnimaPipeline::load_dit(
                 // BAKE_LORA (merge) queue_stages rows so the LoRA work is visible.
                 LoraBakeScope bake_scope(lora_named);
                 std::size_t budget = 0;
-                if (Gpus::instance().card(dev.index()).has_ledger()) {
+                if (Gpus::instance().card(dev.index()).has_residency()) {
                     const std::size_t kMargin = 512ull * 1024 * 1024;
                     const std::size_t avail =
                         Gpus::instance().card(dev.index()).available_bytes();
@@ -1349,13 +1349,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // is only the cold-start FLOOR for a never-seen shape (a guaranteed over-estimate: measured
         // ~264-348 B/px, seed 512). So the ledger's min-subset reserve_for evicts exactly the REAL
         // working set, self-correcting per shape instead of trusting one hardcoded number forever.
-        const std::size_t seed = static_cast<std::size_t>(
+        const std::size_t act = static_cast<std::size_t>(
             vram_coeff::kAnimaDitGateBpp * static_cast<double>(act_w) * static_cast<double>(act_h));
-        std::size_t act = seed;
-        if (auto* pk = Gpus::instance().card(impl_->device.index()).peaks())
-            act = vram_cost::resolve(*pk,
-                      {"anima:dit_sample", hash_shape({act_w, act_h})}, seed, /*weight_bytes=*/0)
-                  .transient_bytes;
         stage_hold = reserve_stage_run(impl_->device, "anima", "dit_sample", act, active, kStageChurnFloorBytes);
     }
 
@@ -1508,11 +1503,6 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
 
     // Flow-match-native samplers (their eps-convention counterparts blow up on a
     // flow-match model); the deterministic samplers reuse the shared dispatcher.
-    // counter on construction and commits (peak − baseline) as the measured activation
-    // for this (stage, shape) on destruction (any return path) — the ratchet the reserve
-    // above reads on the next run of the same shape.
-    if (auto* pk = Gpus::instance().card(impl_->device.index()).peaks())
-        probe.emplace(*pk,
     // Regional attn active for the whole denoise: the DiT cross-attn reads this thread-local
     // each forward, and the denoise lambda toggles rstate.active per cond/uncond half.
     foxburrow::RegionalScope rscope(regional ? &rstate : nullptr);
@@ -1561,25 +1551,25 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     auto slot = global_upscaler_cache().get_slot(up_name, dev);
     auto& net = slot.net;
 
-    // Tile size: evict-before-size then HOLD the freed room through the forward (mirrors
-    // upscale_op) so the first tile mallocs against room we own and the adaptive tiler
-    // never OOMs. The upscaler slot stays resident via its registry token.
+    // Tile budget: what the card could give this upscale after displacing
+    // everything it may, with the upscaler itself pinned so it cannot be
+    // sacrificed to fund its own tiles.
+    //
+    // This used to compute (available + evictable) * 0.90 by summing residency
+    // entries by hand and then call reserve_aux to hold that room through the
+    // forward -- evict-before-size, because the tiler had to malloc against
+    // space nobody could take back mid-run. max_available_bytes IS that sum,
+    // computed from bytes we handed out rather than from entries that could
+    // under-count, and the pin is what actually protects the upscaler.
     TenancyPins aux_resv;
     std::size_t budget = SIZE_MAX;
-    if (dev.is_cuda() && Gpus::instance().card(dev.index()).has_ledger()) {
+    if (dev.is_cuda() && Gpus::instance().card(dev.index()).has_residency()) {
         Gpu& card = Gpus::instance().card(dev.index());
-        std::size_t evictable = 0;
-        for (const auto& e : card.residency_snapshot()) {
-            if (e.pinned || e.token == slot.registry_token) continue;
-            evictable += e.bytes;
-        }
-        const std::size_t avail0 = card.available_bytes();
-        if (avail0 != SIZE_MAX) {
-            budget = static_cast<std::size_t>(double(avail0 + evictable) * 0.90);
-            std::unordered_set<TenantId> keep;
-            if (slot.registry_token != kNoTenant) keep.insert(slot.registry_token);
-            aux_resv = card.reserve_aux(budget, keep);
-        }
+        if (slot.registry_token != kNoTenant)
+            aux_resv = card.pin(std::vector<TenantId>{slot.registry_token});
+        const std::size_t ceiling = card.max_available_bytes();
+        if (ceiling > 0)
+            budget = static_cast<std::size_t>(double(ceiling) * 0.90);
     }
     // Anima keeps nothing but the upscaler (esrgan_tiled_upscale adds its token), and its
     // (avail+evictable)*0.90 budget + reserve_aux hold stay above — deliberately unlike

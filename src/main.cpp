@@ -1512,6 +1512,34 @@ int main(int argc, char** argv) {
 
         fb::FbCudaAllocator::set_serve_weights(ini.defaults.fb_arena_weights);
         fb::FbCudaAllocator::set_use_slots(ini.defaults.fb_arena_slots);
+
+        // Keep slot tenancy and ledger residency ONE fact.
+        //
+        // A slot refill physically overwrites its previous tenant, but the
+        // ledger owns residency and never saw an eviction -- so without this it
+        // keeps reporting the displaced checkpoint as resident, skips its next
+        // load, and runs the job on whatever now occupies those bytes. That is
+        // a fully black render, and it is byte-identical every time, so an md5
+        // check passes it.
+        //
+        // A function pointer rather than a std::function so cuda_arena.cpp stays
+        // free of foxburrow and libtorch types. This whole bridge disappears
+        // when the ledger does: then the slot IS residency.
+        fb::set_slot_evict_hook([](int device, const std::string& tenant) {
+            if (!foxburrow::Gpus::initialised()) return;
+            auto& gpus = foxburrow::Gpus::instance();
+            for (std::size_t i = 0; i < gpus.card_count(); ++i) {
+                auto& card = gpus.card(static_cast<int>(i));
+                if (card.cuda_index() != device) continue;
+                const std::size_t n = card.retire_tenant(tenant);
+                if (n > 0) {
+                    spdlog::debug("[fb-slot] dev={} retired {} ledger entr{} for "
+                                  "displaced tenant {}",
+                                  device, n, n == 1 ? "y" : "ies", tenant);
+                }
+                return;
+            }
+        });
         const auto outcomes = fb::FbCudaAllocator::carve_all(req, devs);
         for (const auto& oc : outcomes) {
             if (!oc.ok) {

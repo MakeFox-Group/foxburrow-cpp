@@ -522,22 +522,20 @@ struct DefaultsConfig {
     // this on with step 6.
     bool fb_arena_weights = false;
 
-    // [defaults] fb_arena_slots — fixed per-layout weight SLOTS with byte-
-    // identical refill. OFF: it produces CORRUPT OUTPUT.
+    // [defaults] fb_arena_slots — fixed per-layout weight SLOTS with
+    // byte-identical refill. A 4,898 MiB UNet swap becomes a memcpy over live
+    // bytes: no cudaMalloc, no cudaFree, no second copy resident while the
+    // first is still referenced, and a captured CUDA graph survives because the
+    // addresses do not move.
     //
-    // The mechanism itself works -- a 4,898 MiB UNet swap is logged as
-    // "REFILL <a>.unet -> <b>.unet (no allocation)" at a byte-identical base,
-    // which is exactly what the design promises. What is NOT yet true is that
-    // everything else agrees the swap happened: GpuLedger still owns residency
-    // and never saw an eviction, so it can believe checkpoint A is resident
-    // while A's slot now holds B's bytes. The next A job then skips the load
-    // and runs against the wrong weights.
-    //
-    // Symptom: a fully black 1024x1024 render. Note it was byte-identical
-    // across runs -- deterministically wrong -- so an MD5 comparison PASSED it.
-    // Slot tenancy and ledger residency have to be one fact before this can be
-    // turned on, which is what the ledger removal is for.
-    bool fb_arena_slots = false;
+    // This first shipped broken. A refill overwrites the previous tenant, but
+    // GpuLedger owns residency and never saw an eviction, so it kept reporting
+    // the displaced checkpoint as resident, skipped its next load, and ran the
+    // job on the wrong weights -- a fully black render that was byte-identical
+    // across runs, so an md5 comparison passed it. The fix is the slot-evict
+    // hook in main: a displaced tenant is retired from the ledger at the moment
+    // it is displaced, so the two views cannot drift.
+    bool fb_arena_slots = true;
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

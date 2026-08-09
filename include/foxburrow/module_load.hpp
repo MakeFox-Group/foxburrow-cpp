@@ -59,11 +59,25 @@ inline void allocate_storage_on(torch::nn::Module& m,
             if (auto rep = arena->begin_fill(lay.hash, lay.bytes,
                                              lay.tensor_count, tenant)) {
                 _fb_fill.a = arena;
-                spdlog::info("[fb-slot] dev={} key=0x{:x} base=+0x{:x} cap={}MiB "
-                             "n={} tenant={}{}",
-                             dev.index(), rep->key, rep->base, rep->slot_bytes >> 20,
-                             lay.tensor_count, tenant,
-                             rep->same_tenant ? " (already resident)" : "");
+                spdlog::debug("[fb-slot] dev={} key=0x{:x} base=+0x{:x} cap={}MiB "
+                              "n={} tenant={}{}",
+                              dev.index(), rep->key, rep->base, rep->slot_bytes >> 20,
+                              lay.tensor_count, tenant,
+                              rep->same_tenant ? " (already resident)" : "");
+
+                // MAKE THE LEDGER AGREE. A slot refill physically overwrites the
+                // previous tenant, but GpuLedger owns residency and never saw an
+                // eviction -- so it would keep reporting the displaced checkpoint
+                // as resident, skip its next load, and run the job against
+                // whatever now occupies those bytes. That is a fully black
+                // render, and it hashes identically every time.
+                //
+                // Retiring the displaced label here is the bridge that keeps the
+                // two views one fact. It goes away entirely when the ledger does:
+                // then the slot IS residency and there is nothing to reconcile.
+                if (!rep->evicted.empty()) {
+                    fb::notify_slot_evicted(dev.index(), rep->evicted);
+                }
                 if (rep->refill) {
                     spdlog::info("[fb-slot] dev={} key=0x{:x} REFILL {} -> {} "
                                   "({} MiB, no allocation)",

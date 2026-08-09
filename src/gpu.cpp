@@ -216,6 +216,24 @@ std::size_t Gpu::hard_teardown(const std::unordered_set<ledger::Token>& active) 
     return reg ? reg->hard_teardown(active) : 0;
 }
 
+std::size_t Gpu::retire_tenant(const std::string& tenant) {
+    auto* reg = ledger();
+    if (reg == nullptr || tenant.empty()) return 0;
+    std::size_t n = 0;
+    // The slot tenant is "<checkpoint>.<component>"; ledger entries may carry
+    // either that or the bare checkpoint, so retire when either names the other.
+    for (const auto& e : reg->snapshot()) {
+        if (e.label.empty()) continue;
+        if (e.label == tenant
+            || tenant.rfind(e.label + ".", 0) == 0
+            || e.label.rfind(tenant + ".", 0) == 0) {
+            reg->forget(e.token);
+            ++n;
+        }
+    }
+    return n;
+}
+
 void Gpu::log_breakdown(std::string_view label) {
     if (auto* reg = ledger())
         reg->log_vram_breakdown(std::string(label));

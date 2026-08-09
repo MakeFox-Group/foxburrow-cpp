@@ -264,6 +264,13 @@ public:
     // vram_registry_for(dev)->snapshot(); /vram and the placement scorer both
     // read it.
     std::vector<ledger::EntrySnapshot> residency_snapshot() const;
+
+    // Retire every residency entry naming `tenant`, because something outside
+    // the ledger physically reclaimed it. The weight-slot refill path is the
+    // caller: a slot overwrite is an eviction the ledger cannot observe, and
+    // left unreported it keeps handing out a checkpoint whose bytes are gone.
+    // Returns how many entries were retired.
+    std::size_t retire_tenant(const std::string& tenant);
     void        reclaim_pool_if_tight(std::size_t need);
     // Per-card measured stage activation peaks. Null only on a ledger-less
     // card, which is why callers still have to check.

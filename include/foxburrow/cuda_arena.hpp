@@ -108,6 +108,12 @@ private:
     std::string prev_;
 };
 
+// Called when a slot refill displaces a tenant, so whoever else tracks
+// residency can retire it. Installed by main so cuda_arena stays free of
+// libtorch and foxburrow types.
+void set_slot_evict_hook(void (*fn)(int device, const std::string& tenant)) noexcept;
+void notify_slot_evicted(int device, const std::string& tenant) noexcept;
+
 void          set_lane(std::uint32_t lane) noexcept;
 std::uint32_t current_lane() noexcept;
 
@@ -337,10 +343,30 @@ public:
     // tenant of that same slot if there is one -- which is the ONLY eviction
     // decision fixed slots leave to make. There is no search and no scoring:
     // the victim is the occupant.
-    [[nodiscard]] std::optional<FillReport> begin_fill(LayoutKey key,
-                                                       std::size_t bytes,
-                                                       std::size_t tensor_count,
-                                                       const std::string& tenant);
+    // PLAN then COMMIT, and the split is load-bearing.
+    //
+    // A refill overwrites the slot's bytes. If the displaced tenant's module is
+    // still alive its tensors point into those bytes, so overwriting first and
+    // evicting afterwards corrupts them -- and the corruption is deterministic,
+    // which means it hashes identically and an md5 check waves it through. A
+    // fully black render is what that looks like.
+    //
+    // plan_fill mutates NOTHING. It names who must go. The caller evicts for
+    // real -- dropping the module, releasing the tensors -- and only then calls
+    // commit_fill, which resets the cursor so the walk reproduces the layout.
+    struct FillPlan {
+        int         slot     = -1;
+        bool        refill   = false;
+        bool        resident = false;   // this exact tenant already occupies it
+        std::string must_evict;
+        std::size_t slot_bytes = 0;
+        std::uintptr_t base    = 0;
+        LayoutKey   key        = 0;
+    };
+    [[nodiscard]] std::optional<FillPlan> plan_fill(LayoutKey key,
+                                                    std::size_t bytes,
+                                                    const std::string& tenant);
+    void commit_fill(const FillPlan& plan, const std::string& tenant) noexcept;
     void end_fill() noexcept;
 
     [[nodiscard]] bool        evict_tenant(const std::string& tenant) noexcept;

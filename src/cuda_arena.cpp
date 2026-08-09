@@ -52,6 +52,17 @@ WeightTenantScope::WeightTenantScope(std::string tenant) noexcept
 WeightTenantScope::~WeightTenantScope() { t_tenant = std::move(prev_); }
 const std::string& WeightTenantScope::current() noexcept { return t_tenant; }
 
+namespace {
+void (*g_evict_hook)(int, const std::string&) = nullptr;
+}  // namespace
+
+void set_slot_evict_hook(void (*fn)(int, const std::string&)) noexcept {
+    g_evict_hook = fn;
+}
+void notify_slot_evicted(int device, const std::string& tenant) noexcept {
+    if (g_evict_hook != nullptr) g_evict_hook(device, tenant);
+}
+
 void          set_lane(std::uint32_t lane) noexcept { t_lane = lane; }
 std::uint32_t current_lane() noexcept { return t_lane; }
 
@@ -544,29 +555,22 @@ bool WeightSlot::release() noexcept {
 // Arena — weight slots
 // ---------------------------------------------------------------------------
 
-std::optional<FillReport> Arena::begin_fill(LayoutKey key, std::size_t bytes,
-                                            std::size_t tensor_count,
-                                            const std::string& tenant) {
-    (void)tensor_count;
+std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes,
+                                                const std::string& tenant) {
     if (!carved()) return std::nullopt;
     std::lock_guard<std::mutex> lk(mu_);
 
-    FillReport rep;
-    rep.key = key;
+    FillPlan p;
+    p.key = key;
 
-    // An existing slot for this layout is THE slot. There is no search across
-    // unlike candidates and no scoring, because the victim can only ever be
-    // this slot's own occupant -- which is the entire simplification fixed
-    // slots buy over a general eviction planner.
+    // An existing slot for this layout IS the slot. No search across unlike
+    // candidates, no scoring: the only possible victim is this slot's own
+    // occupant. That is the entire simplification fixed slots buy.
     int idx = -1;
-    for (std::size_t i = 0; i < slots_.size(); ++i) {
+    for (std::size_t i = 0; i < slots_.size(); ++i)
         if (slots_[i].key() == key) { idx = static_cast<int>(i); break; }
-    }
 
     if (idx < 0) {
-        // First time we have seen this layout: carve a slot for it. Slot bases
-        // are aligned harder than allocations so a slot's internal layout is
-        // reproducible regardless of what preceded it.
         const std::size_t want = align_up(bytes, kSlotAlign);
         auto span = weights_.alloc(want);
         if (!span) span = middle_.alloc(want);   // bias, not fence
@@ -575,27 +579,25 @@ std::optional<FillReport> Arena::begin_fill(LayoutKey key, std::size_t bytes,
         idx = static_cast<int>(slots_.size()) - 1;
     }
 
-    WeightSlot& sl = slots_[static_cast<std::size_t>(idx)];
-    if (sl.occupied() && sl.tenant() == tenant) {
-        rep.same_tenant = true;
-        rep.slot_bytes  = sl.capacity();
-        rep.base        = sl.span().base;
-        filling_        = idx;
-        (void)sl.begin_fill(tenant);
-        return rep;
-    }
-    // A pinned slot is in use by a live stage. Refusing here is not caution,
-    // it is the difference between a swap and a use-after-free: handing the
-    // same addresses to a new tenant while the old tensors still reference
-    // them corrupts them silently and reproducibly.
-    if (sl.pins() > 0) return std::nullopt;
+    const WeightSlot& sl = slots_[static_cast<std::size_t>(idx)];
+    // Pinned means a live stage is using these bytes. Refusing is the
+    // difference between a swap and a use-after-free.
+    if (sl.pins() > 0 && sl.occupied() && sl.tenant() != tenant) return std::nullopt;
 
-    rep.evicted    = sl.tenant();
-    rep.refill     = sl.begin_fill(tenant);
-    rep.slot_bytes = sl.capacity();
-    rep.base       = sl.span().base;
-    filling_       = idx;
-    return rep;
+    p.slot       = idx;
+    p.slot_bytes = sl.capacity();
+    p.base       = sl.span().base;
+    p.resident   = sl.occupied() && sl.tenant() == tenant;
+    p.refill     = sl.occupied() && sl.tenant() != tenant;
+    if (p.refill) p.must_evict = sl.tenant();
+    return p;
+}
+
+void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (plan.slot < 0 || plan.slot >= static_cast<int>(slots_.size())) return;
+    (void)slots_[static_cast<std::size_t>(plan.slot)].begin_fill(tenant);
+    filling_ = plan.slot;
 }
 
 void Arena::end_fill() noexcept {

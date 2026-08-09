@@ -425,47 +425,34 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
                      const std::unordered_set<TenantId>& soft_active = {}) {
     if (need == 0) return;
     Gpu& card = Gpus::instance().card(dev.index());
-    if (!card.has_ledger()) return;
-    // soft_active entries are evicted only as a LAST resort (phase-2), after all
-    // stale entries — so a small model we'll want back next stage (the VAE)
-    // survives on a roomy card yet still yields on a tight one rather than OOM.
+    if (!card.has_residency()) return;
+    (void)active; (void)soft_active;
+
+    // Three interlocking workarounds lived here, and the middle one names its
+    // own root cause exactly:
     //
-    // Evict only the SHORTFALL. reserve_for(bytes_needed) evicts bytes_needed
-    // UNCONDITIONALLY — it never checks free room — so passing the full `need`
-    // evicted a whole component's worth EVERY stage even with tens of GiB free,
-    // thrashing the LTX pipeline (every component cold-reloaded every job:
-    // ~11s/job of avoidable LOAD_* on a 32 GB card). available_bytes() is the
-    // honest-floor free (credits our reusable cached pool), so if `need` already
-    // fits, evict nothing; otherwise free only need−avail. (Admission already
-    // passes a deficit; the family pipelines wrongly passed the full need.)
-    // TIGHT-CARD EXCEPTION. Evicting only the shortfall is right on a roomy card (it
-    // keeps components warm), but it wedges a card whose working set nearly fills it:
-    // registry entries UNDER-count their true footprint (the LTX DiT registers ~7.0 GiB
-    // for ~9.8 GiB of resident blocks), so once big components are left resident the
-    // eviction planner adds up entry.bytes, concludes it cannot reach `need`, and
-    // scheduler.cpp's silent "can't fit + evictable insufficient" branch DEFERS the stage
-    // forever on an idle, healthy card. Physically clearing the card would free far more
-    // than the ledger believes. So when this stage needs a large fraction of the budget,
-    // fall back to the old behaviour and reserve the FULL need — which drops the stale
-    // components and starts from a clean card. Roomy cards (need well under the budget)
-    // keep the shortfall-only fast path and stay warm.
-    const std::size_t avail0 = card.available_bytes();
-    const std::size_t budget = card.budget_bytes();
-    const bool tight = budget > 0 && need * 10 >= budget * 6;   // need >= 60% of budget
-    std::size_t freed = 0;
-    if (tight) {
-        freed = card.evict_for(need, active, soft_active);
-    } else if (need > avail0) {
-        freed = card.evict_for(need - avail0, active, soft_active);
-    }
-    card.reclaim_pool_if_tight(need);
-    const std::size_t avail = card.available_bytes();
-    if (avail < need)
+    //   "registry entries UNDER-count their true footprint (the LTX DiT
+    //    registers ~7.0 GiB for ~9.8 GiB of resident blocks), so the eviction
+    //    planner adds up entry.bytes, concludes it cannot reach `need`, and the
+    //    scheduler DEFERS the stage forever on an idle, healthy card."
+    //
+    // That is a bookkeeping record disagreeing with physical memory, which is
+    // the failure this rewrite removes by not keeping a second record at all.
+    // The tight-card exception existed to paper over it by clearing the WHOLE
+    // card above 60% of budget; the shortfall-only fast path existed because
+    // doing that always was itself ruinous, cold-reloading every component every
+    // job (~11s of avoidable LOAD_* on a 32 GB card); and reclaim_pool_if_tight
+    // swept up afterwards.
+    //
+    // None of it is needed. The arena's figures ARE the memory, so nothing can
+    // under-count, and the deficit-sized eviction it performs is always enough.
+    if (card.available_bytes() < need)
         throw std::runtime_error(
-            std::string("CUDA out of memory: ltx ") + stage + " working set ("
+            std::string("ALLOCATOR FAILED — ltx ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
-            + ": eviction freed " + std::to_string(freed >> 20)
-            + " MiB, only " + std::to_string(avail >> 20) + " MiB available");
+            + ": only " + std::to_string(card.available_bytes() >> 20)
+            + " MiB available. Making room is the arena's entire job, so reaching "
+              "here means it did not do it.");
 }
 
 void set_ltx_dir(const std::filesystem::path& p) { if (!p.empty()) g_ltx_dir = p; }
@@ -1094,25 +1081,23 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 const std::size_t block_bytes = ltx_block_resident_bytes(*df);
                 const std::size_t need = block_bytes + job_act_bytes;
                 bool resident = false;
-                if (Gpu& card = Gpus::instance().card(dev.index()); card.has_ledger()) {
-                    // Actually free the space first: text/conn/tae were only
-                    // refcount-dropped above and stay cache-resident until
-                    // evicted, so available_bytes() must be read AFTER a
-                    // reserve_for or it understates what resident could use.
-                    // keep_vae is soft-held so the small VAE survives here when
-                    // the card has room (evicted only as a last resort on a tight
-                    // 16 GiB card). This callback only runs on a COLD DiT load,
-                    // so there is no warm DiT to protect.
-                    // Evict only the SHORTFALL (see ltx_ensure_vram): passing the full
-                    // `need` cleared text/conn/tae every job even when the DiT fit
-                    // alongside them on a 32 GB card — forcing their cold reload next
-                    // job. The resident decision below is unchanged (still resident iff
-                    // `need` fits); we just stop evicting components that already fit.
-                    const std::size_t avail_pre = card.available_bytes();
-                    if (need > avail_pre)
-                        card.evict_for(need - avail_pre, {}, {keep_vae});
-                    card.reclaim_pool_if_tight(need);
-                    resident = card.available_bytes() >= need;
+                if (Gpu& card = Gpus::instance().card(dev.index()); card.has_residency()) {
+                    // RESIDENT-OR-STREAM, decided against the ceiling.
+                    //
+                    // This used to evict first and then measure, because
+                    // available_bytes() understated the truth: text/conn/tae had
+                    // been refcount-dropped but stayed cache-resident until
+                    // something actually evicted them, so reading free space
+                    // before an eviction saw memory that was already logically
+                    // free as still taken.
+                    //
+                    // can_ever_fit answers without disturbing anything. Deciding
+                    // by SIDE EFFECT was the real hazard here: the measurement
+                    // evicted components the DiT would have fit alongside, and
+                    // the answer was then read off a card the question itself
+                    // had emptied.
+                    (void)keep_vae;
+                    resident = card.can_ever_fit(need);
                 }
                 cfg.stream_blocks = !resident;
                 // Publish the true resident footprint so the registry entry cannot
@@ -1361,14 +1346,12 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     // loaded so they are not evicted to fund their own activation. Best-effort
     // by design: the decode path degrades to spatial tiling when the full clip
     // will not fit, so a shortfall here must not throw the way the weights do.
-    if (activation_bytes) {
-        if (Gpu& card = Gpus::instance().card(device_.index()); card.has_ledger()) {
-            const std::size_t avail = card.available_bytes();   // evict only the shortfall
-            if (activation_bytes > avail)
-                card.evict_for(activation_bytes - avail, {tae_token_});
-            card.reclaim_pool_if_tight(activation_bytes);
-        }
-    }
+    // Nothing to do: the decode's activations are served when it asks for them,
+    // and the TAE weights it must not sacrifice are protected by being pinned
+    // rather than by pre-clearing space around them. Pre-evicting here was the
+    // best-effort half of a pair -- shortfall-sized so it would not thrash --
+    // and both halves are now the allocator's own behaviour.
+    (void)activation_bytes;
     return tae_;
 }
 void LtxPipeline::unload_tae() { tae_token_ = kNoTenant; tae_ = LtxVideoVAE{nullptr}; }

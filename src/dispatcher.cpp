@@ -241,56 +241,21 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // loading on some thread could find the device's ledger; every one of those
     // callers now goes through Gpus::instance().card(idx), which owns it.
 
-    // TERMINAL OOM recovery hook. with_oom_recovery's phase-4 calls this when an OOM is otherwise
-    // unrecoverable: it frees the ACTIVE model — the worker's cached pipeline, which the registry's
-    // teardown deliberately PROTECTS and so can never reclaim — guaranteeing the recovery probe can
-    // bring the card back and the daemon can NEVER wedge. invalidate_loaded() unloads UNet/CLIP/VAE/
-    // LoRA + drops their cache entries + emptyCaches + unregisters from the registry; the pipeline
-    // shells stay so the next job reloads into them. Runs on the device's own runner thread (where
-    // phase-4 executes) — the only thread allowed to touch sdxl_pipelines / pipelines.
-    detail::drop_all_pipelines_hook() = [this](torch::Device dev, int logical_lane) -> std::size_t {
-        if (!dev.is_cuda()) return 0;
-        // EVERY lane on this physical card holds pipelines pinning VRAM — dropping only
-        // the first (the old `break`) freed nothing when a later lane was the OOM victim,
-        // and the card wedged forever. Collect them all.
-        std::vector<Worker*> lanes;
-        for (auto& wp : workers_)
-            if (wp->device.is_cuda() && wp->device.index() == dev.index())
-                lanes.push_back(wp.get());
-        if (lanes.empty()) return 0;
-        // Which lanes may we touch HERE? Only the calling one: a peer lane's pipeline
-        // maps are owned by its own runner thread and may be mid-forward. With a single
-        // lane (no split) this hook is by construction on that lane's thread, so it is
-        // the caller — unchanged behaviour. With several lanes we need the caller's id;
-        // peers get a marker they act on themselves at their next ensure_pipeline.
-        Worker* self = nullptr;
-        if (lanes.size() == 1) {
-            self = lanes.front();
-        } else if (logical_lane >= 0) {
-            for (auto* l : lanes) if (l->index == logical_lane) { self = l; break; }
-        }
-        for (auto* l : lanes) {
-            if (l == self) continue;
-            l->pending_drop_all.store(true, std::memory_order_release);
-            spdlog::warn("dispatcher: terminal OOM on {} — lane {} marked to drop its "
-                         "pipelines on its own runner thread", dev.str(), l->index);
-        }
-        if (!self) return 0;   // caller unknown: everything deferred, nothing freed inline
-        Worker* w = self;
-        std::size_t free_before = 0, total = 0, free_after = 0;
-        {
-            c10::cuda::CUDAGuard g(dev);
-            cudaMemGetInfo(&free_before, &total);
-        }
-        for (auto& [label, p] : w->sdxl_pipelines) if (p) p->invalidate_loaded();
-        for (auto& [fam, p]   : w->pipelines)      if (p) p->invalidate_loaded();
-        {
-            c10::cuda::CUDAGuard g(dev);
-            c10::cuda::CUDACachingAllocator::emptyCache();
-            cudaMemGetInfo(&free_after, &total);
-        }
-        return (free_after > free_before) ? (free_after - free_before) : 0;
-    };
+    // THE TERMINAL OOM HOOK IS GONE. It was phase 4 of a ladder that no longer
+    // has phases 1-3.
+    //
+    // Its job was to free the ACTIVE model -- the worker's cached pipeline,
+    // which the ledger's own teardown deliberately protected and therefore
+    // could never reclaim. That protection is exactly why a last-resort hook
+    // outside the ledger had to exist: the one thing holding the card down was
+    // the one thing the ledger refused to touch, so without an escape hatch a
+    // card could wedge permanently.
+    //
+    // The arena has no such blind spot. A pinned slot is untouchable while a
+    // stage is reading it and available the instant that stage ends, so the
+    // "protected forever" state the hook existed to escape cannot arise. And
+    // the ladder above it is gone: allocation makes room or reports an exact
+    // shortfall, rather than failing and escalating through recovery phases.
 
 
     // Legacy worker_loop / async_loop / tagger_worker_loop /
@@ -375,11 +340,18 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                         const std::size_t phys_held = (free_before > free_after) ? (free_before - free_after) : 0;
                         const std::size_t resv_delta = (resv_after > resv_before) ? (resv_after - resv_before) : 0;
                         const std::size_t pool_bytes = std::max(phys_held, resv_delta);
-                        if (card_for_device(w->device).has_ledger() && pool_bytes > 0)
-                            card_for_device(w->device).reserve_pinned_workspace(pool_bytes);
+                        // The tagger's retained MemPool no longer needs declaring
+                        // to anyone. It used to be measured here as a delta and
+                        // handed to reserve_pinned_workspace so generation
+                        // admission would subtract it -- a measurement that was
+                        // fragile by construction, since it inferred a size from
+                        // two before/after polls taken around a load.
+                        //
+                        // The pool is a region the arena carves, so it is
+                        // already outside the admission figure rather than
+                        // something to notify a separate accountant about.
                         spdlog::info("dispatcher: tagger '{}' on {} — pinned workspace pool "
-                                     "{:.1f} MiB held resident (reused per tag, excluded "
-                                     "from generation admission)",
+                                     "{:.1f} MiB held resident (reused per tag)",
                                      m, w->device.str(), pool_bytes / MB);
                     }
                     w->tagger_models_loaded.insert(m);

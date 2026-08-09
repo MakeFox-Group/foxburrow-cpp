@@ -22,6 +22,10 @@
 
 #pragma once
 
+// cudaStream_t / cudaEvent_t only — this header stays free of libtorch types so
+// cuda_arena.cpp can be built and reasoned about without them.
+#include <cuda_runtime.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fb {
@@ -204,6 +209,10 @@ public:
     [[nodiscard]] bool                owns(std::uintptr_t p) const noexcept {
         return span_.contains(p);
     }
+    // Size of the live block at `base`, or 0 if this band did not hand it out.
+    // Only for accounting a deferred free -- the block itself stays live until
+    // its events retire.
+    [[nodiscard]] std::size_t block_bytes(std::uintptr_t base) const noexcept;
 
     struct DrainReport {
         std::size_t   residual_bytes  = 0;
@@ -374,6 +383,31 @@ public:
                                                std::uint32_t lane) noexcept;
     bool                              deallocate(std::uintptr_t base) noexcept;
 
+    // STREAM-ORDERED REUSE. Without this the arena is only correct for
+    // single-stream work.
+    //
+    // A block allocated on one stream and then used by another -- an async H2D
+    // on a copy stream, which is exactly what block streaming does -- must not
+    // be handed to the next allocation the instant it is freed. The freeing
+    // thread only knows the CPU is done with it; the copy stream may still be
+    // reading or writing it. Reuse it and the next tensor is written over an
+    // in-flight transfer.
+    //
+    // That is not theoretical: Z-Image streams its DiT blocks H2D on a separate
+    // stream, and with immediate reuse its sampler produced an all-NaN latent
+    // and a black frame at HTTP 200. The same model renders correctly with
+    // fb_allocator=off, because stock's allocator implements exactly this.
+    //
+    // record_use marks a block as touched by a stream; deallocate then defers it
+    // behind a CUDA event per recorded stream, and allocate reclaims deferred
+    // blocks once their events retire.
+    void record_use(std::uintptr_t base, cudaStream_t stream) noexcept;
+
+    // Deferred blocks whose events have not yet retired, and their bytes. For
+    // the occupancy line: memory that is free in intent but not yet reusable
+    // looks exactly like a leak otherwise.
+    [[nodiscard]] std::size_t pending_free_bytes() const noexcept;
+
     Band::DrainReport drain_lane(std::uint32_t lane) noexcept;
 
     [[nodiscard]] std::size_t free_middle() const noexcept;
@@ -511,6 +545,25 @@ private:
     }
     std::size_t reap_free_slots_locked_() noexcept;
     void        recompute_slot_bounds_locked_() noexcept;
+
+    // ---- stream-ordered free ------------------------------------------------
+    // Streams that have touched a live block, keyed by its base. Only blocks
+    // that were actually recorded appear here, so single-stream traffic -- the
+    // overwhelming majority -- pays one hash lookup on free and nothing else.
+    std::unordered_map<std::uintptr_t, std::vector<cudaStream_t>> stream_uses_;
+    struct PendingFree {
+        std::uintptr_t           base  = 0;
+        std::size_t              bytes = 0;
+        std::vector<cudaEvent_t> events;
+    };
+    std::vector<PendingFree> pending_;
+    std::size_t              pending_bytes_ = 0;
+    // Events are recycled: creating and destroying one per deferred free is a
+    // driver round trip on the hot path.
+    std::vector<cudaEvent_t> event_pool_;
+    [[nodiscard]] cudaEvent_t take_event_locked_() noexcept;
+    void        release_immediate_locked_(std::uintptr_t base) noexcept;
+    std::size_t drain_pending_locked_(bool block) noexcept;
 
     // Bounding interval over every slot span, so the free path can skip the
     // slot scan with two comparisons. Frees are the hot path -- a stage does

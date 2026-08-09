@@ -10,6 +10,7 @@
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
 #include "foxburrow/flow_match_sampler.hpp"
 #include "foxburrow/module_bytes.hpp"
+#include "foxburrow/module_load.hpp"   // THE allocate_storage_on — see the note below
 #include "foxburrow/noise_blend.hpp"
 #include "foxburrow/flux_vae.hpp"
 #include "foxburrow/progress.hpp"
@@ -35,27 +36,21 @@ namespace foxburrow {
 
 namespace {
 
-// Swap each param/buffer of a module to a freshly-allocated GPU tensor.
-// Same pattern as SdxlComponentOwner::allocate_storage_on — see component_manager.cpp.
-void allocate_storage_on(torch::nn::Module& m, torch::Device dev,
-                         c10::ScalarType float_dtype)
-{
-    torch::NoGradGuard no_grad;
-    for (auto& kv : m.named_parameters(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        auto tdt = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(dev).dtype(tdt)));
-    }
-    for (auto& kv : m.named_buffers(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        auto tdt = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(dev).dtype(tdt)));
-    }
-}
+// Z-Image's private copy of allocate_storage_on is DELETED. It used
+// foxburrow::allocate_storage_on from module_load.hpp instead, and the
+// difference was not stylistic.
+//
+// The copy walked the module and called at::empty exactly like the original --
+// and opened neither of the two scopes the original exists to open. Without
+// LifetimeScope(Weights) every Z-Image parameter inherited the enclosing
+// stage's lifetime, which is Transient, so its weights were served from the
+// lane's transient band and RESET WHOLESALE at the next stage boundary while
+// the module was still pointing at them. Without WeightTenantScope they claimed
+// no slot and could not be named, pinned, or refilled.
+//
+// The result was a fully black Z-Image render that came back HTTP 200. The
+// same family renders correctly with fb_allocator=off, which is what makes this
+// the arena's problem to fix rather than the model's.
 
 // Build a mapper for the S3-DiT comfy format → our module naming.
 std::function<std::optional<std::string>(const std::string&)> make_dit_key_mapper() {
@@ -125,6 +120,13 @@ void load_with_mapper(ModuleT& m, SafetensorsFile& w,
         }
     };
     auto t0 = std::chrono::steady_clock::now();
+    // NAME the occupant, exactly as load_module_from_weights does: the tenant is
+    // the identity a slot's occupancy is about, and an unnamed fill is refused a
+    // slot outright. `who` is the component label ("S3-DiT", "Qwen3", "VAE"),
+    // and the file's stem is the model, so this composes the same
+    // "<model>.<component>" the residency row carries.
+    fb::WeightTenantScope _fb_tenant(
+        component_tenant(w.path().stem().string(), who != nullptr ? who : ""));
     allocate_storage_on(*m, device, dtype);
     sync_device();
     auto t1 = std::chrono::steady_clock::now();
@@ -1281,6 +1283,19 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
+    }
+    // The same two probes SDXL logs around its decode, and for the same reason:
+    // a black frame is either a dead latent or a dead decoder, and without
+    // numbers on both sides of this call there is no way to tell which.
+    {
+        auto zs = z_for_vae.flatten().to(torch::kFloat32);
+        auto is = img.flatten().to(torch::kFloat32);
+        spdlog::info("zimage latent: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                     zs.mean().item<double>(), zs.std().item<double>(),
+                     zs.min().item<double>(), zs.max().item<double>());
+        spdlog::info("zimage img: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                     is.mean().item<double>(), is.std().item<double>(),
+                     is.min().item<double>(), is.max().item<double>());
     }
     // Let go of this pipeline's handle so the component becomes EVICTABLE
     // (use_count -> 1 in the content-addressed cache). Same fix as

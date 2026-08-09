@@ -44,14 +44,40 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
     // refinement; this uses the full reclaimable as the admission denominator. Replaces the
     // op-deny-only stub so the whole-DAG ACCEPT pins to a GPU that actually FITS and rejects
     // a job too large for any card (cold_infeasible).
+    // SAY WHICH RULE REFUSED.
+    //
+    // Every path out of here used to be a bare `false`, and the caller reports
+    // all of them as cold_infeasible -- so a stage denied by allow_ops/
+    // deny_capabilities, a stage on a quarantined card, and a stage that
+    // genuinely does not fit are indistinguishable to whoever is reading. On a
+    // burrow whose INI denies a family outright, every request for it comes back
+    // "too large for any GPU", which sends someone hunting a VRAM problem that
+    // does not exist. Rate-limited: this runs per candidate GPU per stage.
+    static void refuse(const char* why, const foxburrow::Stage& s, int gpu_index,
+                       std::size_t cost = 0) {
+        static std::atomic<std::uint64_t> n{0};
+        const auto k = n.fetch_add(1, std::memory_order_relaxed);
+        if (k < 32 || (k & 0xFFFu) == 0) {
+            spdlog::debug("[accept] gpu={} stage={} REFUSED: {}{}",
+                          gpu_index, s.op_tag(), why,
+                          cost ? fmt::format(" (needs {} MiB)", cost >> 20) : "");
+        }
+    }
+
     bool stage_feasible_at_D(const foxburrow::Stage& s, int gpu_index, int /*D*/) const override {
-        if (!foxburrow::gpu_op_allowed(gpu_index, std::string(s.op_tag()))) return false;
+        if (!foxburrow::gpu_op_allowed(gpu_index, std::string(s.op_tag()))) {
+            refuse("op not permitted on this card (allow_ops/deny_capabilities)", s, gpu_index);
+            return false;
+        }
         if (!foxburrow::Gpus::initialised()
             || gpu_index < 0
             || gpu_index >= static_cast<int>(foxburrow::Gpus::instance().lane_count())) return false;
         auto& g = foxburrow::Gpus::instance().lane(gpu_index).card();
-        if (g.power_status() != foxburrow::Gpu::Power::Online) return false;
-        if (g.defragging()) return false;
+        if (g.power_status() != foxburrow::Gpu::Power::Online) {
+            refuse("card is not online", s, gpu_index);
+            return false;
+        }
+        if (g.defragging()) { refuse("card is defragmenting", s, gpu_index); return false; }
         if (g.has_residency()) {
             const std::size_t cost = s.expected_vram_cost(g);
             // STRUCTURAL feasibility ONLY: reject cold_infeasible when the stage
@@ -74,7 +100,10 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
             // is the one thing that genuinely cannot be given up. Everything
             // else -- unpinned tenants, lane bands, the reclaimable workspace --
             // counts toward the ceiling, because all of it can be had by asking.
-            if (cost > 0 && !g.can_ever_fit(cost)) return false;
+            if (cost > 0 && !g.can_ever_fit(cost)) {
+                refuse("does not fit even with the card emptied", s, gpu_index, cost);
+                return false;
+            }
         }
         return true;
     }

@@ -2,6 +2,7 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream / getDefaultCUDAStream
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -120,6 +121,31 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 if (auto sp = a->allocate(n, lt, current_lane())) {
                     Tracer::instance().on_alloc(dev, current_lane(), lt,
                                                 sp->base, n);
+                    // THE ALLOCATING STREAM MATTERS, not just later uses.
+                    //
+                    // Stock's allocator records which stream a block was
+                    // allocated on and will not hand it to a different stream
+                    // without synchronising. We had no such notion: any free
+                    // block went to any stream, so a block allocated on a copy
+                    // stream, freed, and immediately reused by the compute
+                    // stream could be written over while the copy was still in
+                    // flight.
+                    //
+                    // BlockPrefetcher does exactly that -- it allocates each
+                    // block's weights under a CUDAStreamGuard on a pool stream,
+                    // copies on that stream, and lets compute wait on an event.
+                    // Z-Image's DiT sampled an all-NaN latent and rendered
+                    // black, at HTTP 200, because of it.
+                    //
+                    // Only NON-default streams are recorded. Same-stream reuse
+                    // is already ordered by the stream itself, so the common
+                    // path -- tens of thousands of allocations per stage on the
+                    // compute stream -- keeps costing nothing.
+                    const auto cur = at::cuda::getCurrentCUDAStream(
+                        static_cast<c10::DeviceIndex>(dev));
+                    const auto def = at::cuda::getDefaultCUDAStream(
+                        static_cast<c10::DeviceIndex>(dev));
+                    if (cur != def) a->record_use(sp->base, cur.stream());
                     return c10::DataPtr(sp->ptr(), sp->ptr(),
                                         &FbCudaAllocator::release_arena,
                                         c10::Device(c10::DeviceType::CUDA,
@@ -348,6 +374,24 @@ void FbCudaAllocator::recordStream(const c10::DataPtr& ptr, c10::Stream stream) 
     recordStream(ptr, c10::cuda::CUDAStream(stream));
 }
 void FbCudaAllocator::recordStream(const c10::DataPtr& ptr, c10::cuda::CUDAStream stream) {
+    // ROUTE BY ADDRESS, exactly like the free path, and for the same reason:
+    // this pointer may be ours or stock's, and stock cannot answer for a block
+    // it never allocated.
+    //
+    // Forwarding everything to stock was the bug. torch calls recordStream to
+    // say "another stream is using these bytes, do not reuse them until it is
+    // done" -- and for an arena pointer stock had nothing to record it against,
+    // so the instruction was dropped on the floor. Our free path then returned
+    // the block to its band immediately and the next allocation landed on top of
+    // an in-flight async H2D. Z-Image streams its DiT blocks that way and
+    // sampled an all-NaN latent; the render was black and the HTTP status 200.
+    if (ptr.get() != nullptr) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr.get());
+        if (Arena* a = instance().table_.owner(addr)) {
+            a->record_use(addr, stream.stream());
+            return;
+        }
+    }
     if (fallback_ != nullptr) fallback_->recordStream(ptr, stream);
 }
 c10::CachingDeviceAllocator::DeviceStats

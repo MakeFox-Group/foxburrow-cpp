@@ -422,6 +422,13 @@ std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
     return out;
 }
 
+std::size_t Band::block_bytes(std::uintptr_t base) const noexcept {
+    auto it = by_addr_.find(base);
+    if (it == by_addr_.end()) return 0;
+    const auto idx = static_cast<std::size_t>(it->second);
+    return blocks_[idx].freed ? 0 : blocks_[idx].bytes;
+}
+
 bool Band::free(std::uintptr_t base) noexcept {
     auto it = by_addr_.find(base);
     if (it == by_addr_.end()) return false;
@@ -905,6 +912,10 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     if (!carved()) return std::nullopt;
     std::lock_guard<std::mutex> lk(mu_);
 
+    // 0. Reclaim deferred blocks whose streams have retired. Non-blocking: a
+    //    cudaEventQuery per pending block, and only when there are any.
+    if (!pending_.empty()) (void)drain_pending_locked_(/*block=*/false);
+
     // 1. Preferred band for this lifetime.
     Band* first = nullptr;
     switch (lt) {
@@ -968,7 +979,7 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     //    holding it against a request the card cannot otherwise serve is the
     //    fragmentation this design exists to delete. No unload hooks run here --
     //    every slot reaped is already empty -- so it is safe under the lock.
-    if (reap_free_slots_locked_() > 0) {
+    auto retry = [&]() -> std::optional<Span> {
         if (first != nullptr) { if (auto s = first->alloc(bytes, grow)) return s; }
         if (lt != Lifetime::Pool) {
             if (auto s = middle_.alloc(bytes, grow)) return s;
@@ -976,8 +987,96 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                 if (auto s = weights_.alloc(bytes, Band::Grow::High)) return s;
             }
         }
+        return std::nullopt;
+    };
+
+    if (reap_free_slots_locked_() > 0) {
+        if (auto s = retry()) return s;
+    }
+
+    // 4. WAIT for the deferred blocks rather than concede.
+    //
+    // These bytes are ours and already released in intent -- only a stream event
+    // stands between us and reusing them. Falling through to stock here would
+    // hand the request to an allocator holding whatever fraction of the card we
+    // did not take, while our own memory sat idle waiting on a copy that is
+    // about to finish anyway. Blocking is the cheaper failure by a wide margin.
+    if (!pending_.empty() && drain_pending_locked_(/*block=*/true) > 0) {
+        if (auto s = retry()) return s;
     }
     return std::nullopt;
+}
+
+void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
+    if (!carved() || stream == nullptr) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    // Slot bytes are never handed back block-by-block, so a stream recorded
+    // against one has nothing to defer -- the slot's whole span is reclaimed at
+    // once, under a pin that already forbids doing so mid-use.
+    if (in_slot_region_(base)) return;
+    auto& v = stream_uses_[base];
+    if (std::find(v.begin(), v.end(), stream) == v.end()) v.push_back(stream);
+}
+
+cudaEvent_t Arena::take_event_locked_() noexcept {
+    if (!event_pool_.empty()) {
+        cudaEvent_t e = event_pool_.back();
+        event_pool_.pop_back();
+        return e;
+    }
+    cudaEvent_t e = nullptr;
+    // Disable timing: we only ever query completion, and a timing event costs a
+    // driver-side timestamp on every record.
+    if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    return e;
+}
+
+void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
+    if (weights_.owns(base))   { (void)weights_.free(base);   return; }
+    for (auto& l : lanes_) if (l.owns(base)) { (void)l.free(base); return; }
+    if (workspace_.owns(base)) { (void)workspace_.free(base); return; }
+    if (job_.owns(base))       { (void)job_.free(base);       return; }
+    if (pool_.owns(base))      { (void)pool_.free(base);      return; }
+    if (middle_.owns(base))    { (void)middle_.free(base);    return; }
+}
+
+std::size_t Arena::drain_pending_locked_(bool block) noexcept {
+    if (pending_.empty()) return 0;
+    std::size_t freed = 0;
+    std::size_t w = 0;
+    for (std::size_t i = 0; i < pending_.size(); ++i) {
+        auto& p = pending_[i];
+        bool ready = true;
+        for (cudaEvent_t e : p.events) {
+            if (e == nullptr) continue;
+            cudaError_t st = block ? cudaEventSynchronize(e) : cudaEventQuery(e);
+            if (st == cudaErrorNotReady) { ready = false; break; }
+            // Any other error means the event is not going to tell us anything
+            // useful. Treat it as retired rather than leaking the block forever;
+            // a genuinely broken context will fail loudly elsewhere.
+            if (st != cudaSuccess) cudaGetLastError();
+        }
+        if (!ready) {
+            if (w != i) pending_[w] = std::move(pending_[i]);
+            ++w;
+            continue;
+        }
+        for (cudaEvent_t e : p.events) if (e != nullptr) event_pool_.push_back(e);
+        release_immediate_locked_(p.base);
+        freed += p.bytes;
+        pending_bytes_ -= std::min(pending_bytes_, p.bytes);
+    }
+    pending_.resize(w);
+    return freed;
+}
+
+std::size_t Arena::pending_free_bytes() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    return pending_bytes_;
 }
 
 bool Arena::deallocate(std::uintptr_t base) noexcept {
@@ -1003,6 +1102,52 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
             const auto lo = sl.span().base;
             if (base >= lo && base < lo + sl.span().bytes) return true;
         }
+    }
+
+    // DEFER if another stream has touched these bytes. The CPU being done with
+    // a block says nothing about the copy stream that is still reading it.
+    if (auto it = stream_uses_.find(base); it != stream_uses_.end()) {
+        std::vector<cudaStream_t> streams = std::move(it->second);
+        stream_uses_.erase(it);
+
+        std::size_t bytes = 0;
+        if (weights_.owns(base))        bytes = weights_.block_bytes(base);
+        else if (middle_.owns(base))    bytes = middle_.block_bytes(base);
+        else if (workspace_.owns(base)) bytes = workspace_.block_bytes(base);
+        else if (job_.owns(base))       bytes = job_.block_bytes(base);
+        else if (pool_.owns(base))      bytes = pool_.block_bytes(base);
+        else for (auto& l : lanes_) if (l.owns(base)) { bytes = l.block_bytes(base); break; }
+
+        PendingFree pf;
+        pf.base  = base;
+        pf.bytes = bytes;
+        // Record on the OWNING device. cudaEventRecord requires the current
+        // device to match the stream's, and free runs on whatever thread let go
+        // of the tensor -- which on a multi-GPU process is regularly the wrong
+        // one. That mismatch is precisely why the free path cannot consult the
+        // current device for anything.
+        int prev = -1;
+        if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
+        if (prev != device_ && cudaSetDevice(device_) != cudaSuccess) cudaGetLastError();
+        for (cudaStream_t s : streams) {
+            cudaEvent_t e = take_event_locked_();
+            if (e == nullptr) continue;
+            if (cudaEventRecord(e, s) != cudaSuccess) {
+                cudaGetLastError();
+                event_pool_.push_back(e);
+                continue;
+            }
+            pf.events.push_back(e);
+        }
+        if (prev >= 0 && prev != device_ && cudaSetDevice(prev) != cudaSuccess) cudaGetLastError();
+
+        if (pf.events.empty()) {           // nothing to wait on after all
+            release_immediate_locked_(base);
+            return true;
+        }
+        pending_bytes_ += bytes;
+        pending_.push_back(std::move(pf));
+        return true;
     }
 
     if (weights_.owns(base)) return weights_.free(base);

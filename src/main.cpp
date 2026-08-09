@@ -1408,18 +1408,37 @@ int main(int argc, char** argv) {
                 cudaGetLastError();
             }
             if (smallest_free == SIZE_MAX) smallest_free = std::size_t(4) << 30;
-            // The right fraction depends on WHAT we serve. Holding weights
-            // too, the arena should take most of the card. Serving scratch
-            // only, stock still needs room for every checkpoint -- and taking
-            // 85% there starves it exactly as a fixed 8 GiB carve did, which
-            // is what turned a 24-job churn into 24 failures.
-            const int pct = ini.defaults.fb_arena_weights
-                                ? std::clamp(ini.defaults.fb_arena_pct, 5, 90)
-                                : 30;
-            arena_bytes = (smallest_free / 100) * static_cast<std::size_t>(pct);
-            arena_bytes &= ~((std::size_t(256) << 20) - 1);   // round down to 256 MiB
-            spdlog::info("[fb-carve] auto-size: smallest free {} MiB x {}% => {} MiB/card",
-                         smallest_free >> 20, pct, arena_bytes >> 20);
+            // What we leave behind depends on WHAT we serve.
+            //
+            // Serving scratch only, stock still has to hold every checkpoint's
+            // weights, so it needs most of the card -- taking 85% there starves
+            // it exactly as a fixed 8 GiB carve did, which turned a 24-job churn
+            // into 24 failures. That case stays a fraction.
+            //
+            // Holding weights too, the arena is the only thing placing memory,
+            // and what must remain outside it is a roughly CONSTANT set (CUDA
+            // context, warmed cuBLAS/cuDNN handles, NVENC sessions) -- so the
+            // reserve is an amount, not a fraction. The fraction stranded 15%
+            // of every card: 1.9 GiB here, 7.2 GiB on a 48 GiB card, for the
+            // same few hundred MiB of real need. Stranded bytes are not free
+            // either -- they come straight off the honest pixel ceiling, so the
+            // burrow rejects work the card could have run.
+            if (ini.defaults.fb_arena_weights) {
+                const std::size_t reserve =
+                    static_cast<std::size_t>(std::max(0, ini.defaults.fb_arena_reserve_mib)) << 20;
+                arena_bytes = smallest_free > reserve ? smallest_free - reserve : 0;
+                arena_bytes &= ~((std::size_t(256) << 20) - 1);
+                spdlog::info("[fb-carve] auto-size: smallest free {} MiB - {} MiB "
+                             "reserve => {} MiB/card",
+                             smallest_free >> 20, reserve >> 20, arena_bytes >> 20);
+            } else {
+                const int pct = 30;
+                arena_bytes = (smallest_free / 100) * static_cast<std::size_t>(pct);
+                arena_bytes &= ~((std::size_t(256) << 20) - 1);
+                spdlog::info("[fb-carve] auto-size: smallest free {} MiB x {}% => {} MiB/card "
+                             "(scratch-only; stock still holds the weights)",
+                             smallest_free >> 20, pct, arena_bytes >> 20);
+            }
         }
         if (arena_bytes < (std::size_t(512) << 20)) arena_bytes = std::size_t(512) << 20;
 
@@ -1499,20 +1518,24 @@ int main(int argc, char** argv) {
         // A function pointer rather than a std::function so cuda_arena.cpp stays
         // free of foxburrow and libtorch types. This whole bridge disappears
         // when the ledger does: then the slot IS residency.
-        fb::set_slot_evict_hook([](int device, const std::string& tenant) {
-            if (!foxburrow::Gpus::initialised()) return;
+        fb::set_slot_evict_hook([](int device, const std::string& tenant) -> bool {
+            if (!foxburrow::Gpus::initialised()) return false;
             auto& gpus = foxburrow::Gpus::instance();
             for (std::size_t i = 0; i < gpus.card_count(); ++i) {
                 auto& card = gpus.card(static_cast<int>(i));
                 if (card.cuda_index() != device) continue;
+                // Zero means the owner declined (still being forwarded through)
+                // or there was no such tenancy. Either way the bytes are not
+                // ours, and the caller must not reuse the slot.
                 const std::size_t n = card.retire_tenant(tenant);
                 if (n > 0) {
-                    spdlog::debug("[fb-slot] dev={} retired {} ledger entr{} for "
+                    spdlog::debug("[fb-slot] dev={} retired {} residency entr{} for "
                                   "displaced tenant {}",
                                   device, n, n == 1 ? "y" : "ies", tenant);
                 }
-                return;
+                return n > 0;
             }
+            return false;
         });
         const auto outcomes = fb::FbCudaAllocator::carve_all(req, devs);
         for (const auto& oc : outcomes) {

@@ -111,8 +111,11 @@ private:
 // Called when a slot refill displaces a tenant, so whoever else tracks
 // residency can retire it. Installed by main so cuda_arena stays free of
 // libtorch and foxburrow types.
-void set_slot_evict_hook(void (*fn)(int device, const std::string& tenant)) noexcept;
-void notify_slot_evicted(int device, const std::string& tenant) noexcept;
+// The hook returns TRUE only if the tenant's bytes are genuinely released. A
+// false is the owner declining because something is still forwarding through
+// that module, and it must be honoured -- see ComponentTenancy::unload.
+void set_slot_evict_hook(bool (*fn)(int device, const std::string& tenant)) noexcept;
+[[nodiscard]] bool notify_slot_evicted(int device, const std::string& tenant) noexcept;
 
 void          set_lane(std::uint32_t lane) noexcept;
 std::uint32_t current_lane() noexcept;
@@ -242,9 +245,17 @@ using LayoutKey = std::uint64_t;
 
 class WeightSlot {
 public:
-    WeightSlot() = default;
-    WeightSlot(LayoutKey key, Span span) noexcept : key_(key), span_(span) {}
+    // Which band this slot's span was carved from, so reaping the slot can put
+    // the span back where it came from. Without this a reaped slot's bytes are
+    // simply lost: the arena would know the region is unused and still be
+    // unable to say which free list may hand it out again.
+    enum class Home : std::uint8_t { Weights, Middle };
 
+    WeightSlot() = default;
+    WeightSlot(LayoutKey key, Span span, Home home) noexcept
+        : key_(key), span_(span), home_(home) {}
+
+    [[nodiscard]] Home        home() const noexcept { return home_; }
     [[nodiscard]] LayoutKey   key() const noexcept { return key_; }
     [[nodiscard]] Span        span() const noexcept { return span_; }
     [[nodiscard]] std::size_t capacity() const noexcept { return span_.bytes; }
@@ -273,6 +284,7 @@ private:
     std::size_t   bump_ = 0;
     std::string   tenant_;
     std::uint32_t pins_ = 0;
+    Home          home_ = Home::Weights;
 };
 
 // What a weight load reports back, for the acceptance criteria in §6.
@@ -396,6 +408,45 @@ public:
     void commit_fill(const FillPlan& plan, const std::string& tenant) noexcept;
     void end_fill() noexcept;
 
+    // ---- reclaim: making room instead of refusing ------------------------
+    //
+    // "If libtorch needs a workspace, it asks us for what it wants, we evict
+    // until we have it available and hand it over." Without this, allocate()
+    // refuses and the request falls through to stock -- which on a card where
+    // the arena holds 85% of the VRAM is not a safety net but a cliff. Measured
+    // before this existed: a 1,154 MiB VAE tile activation was refused by the
+    // arena and then failed in stock against 1,093 MiB of free driver memory,
+    // 34 OOM throws in one burst, on a card with 2.5 GiB free INSIDE the arena.
+    //
+    // Two steps, because only the first is safe to do under the arena lock.
+
+    // Step 1: reap slots that are already EMPTY. A released slot keeps its span
+    // reserved -- that is what makes a refill free -- so a card whose slots have
+    // all been released still has no room for scratch until someone hands those
+    // spans back. No unload hooks are involved, so this runs inline.
+    // Returns bytes returned to the bands.
+    std::size_t reap_free_slots() noexcept;
+
+    // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,
+    // largest first (fewest tenants displaced for the room). Pinned slots are
+    // never named: a pin means a live stage is reading those bytes. The caller
+    // must run the unload hooks OUTSIDE the arena lock -- a hook drops modules
+    // and frees tensors, which re-enters deallocate -- and then call
+    // reap_free_slots() and retry.
+    [[nodiscard]] std::vector<std::string> plan_reclaim(std::size_t bytes) const;
+
+    // Pin/unpin a slot by its occupant. A pinned slot refuses refill and is
+    // never named by plan_reclaim -- which is what makes "evict, then fill" safe
+    // rather than hopeful.
+    //
+    // These MUST be driven from wherever stage pins are taken. They were not:
+    // pins lived only on the residency row, so WeightSlot::pins() was always
+    // zero, the refill guard in plan_fill could never fire, and the first
+    // caller to ask the arena for room mid-stage evicted the UNet out from under
+    // a running denoise. It rendered black.
+    void pin_tenant(const std::string& tenant) noexcept;
+    void unpin_tenant(const std::string& tenant) noexcept;
+
     [[nodiscard]] bool        evict_tenant(const std::string& tenant) noexcept;
     [[nodiscard]] bool        is_resident(const std::string& tenant) const noexcept;
     [[nodiscard]] std::size_t slot_bytes_for(LayoutKey key) const noexcept;
@@ -409,7 +460,18 @@ private:
     Span               span_{};
     std::vector<Band>      lanes_;
     std::vector<WeightSlot> slots_;    // LEFT edge, fixed, one per layout
-    int                    filling_ = -1;   // slot index currently being filled
+    // The layout being filled, by KEY rather than by index. Reaping empty slots
+    // erases vector elements and shifts every index after them, so an index here
+    // would silently start pointing at a different slot -- the same class of bug
+    // as the two records that could disagree, just spelled in integers.
+    LayoutKey              filling_key_ = 0;
+    [[nodiscard]] int      slot_index_(LayoutKey k) const noexcept {
+        for (std::size_t i = 0; i < slots_.size(); ++i)
+            if (slots_[i].key() == k) return static_cast<int>(i);
+        return -1;
+    }
+    std::size_t reap_free_slots_locked_() noexcept;
+    void        recompute_slot_bounds_locked_() noexcept;
 
     // Bounding interval over every slot span, so the free path can skip the
     // slot scan with two comparisons. Frees are the hot path -- a stage does

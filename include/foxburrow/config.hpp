@@ -497,10 +497,28 @@ struct DefaultsConfig {
     // measurably doubled cold loads -- 12 UNet loads per 6-checkpoint cycle
     // against stock's 6 -- while adding 100 OOM throws stock did not have.
     //
-    // Not 100%: the CUDA context, cuBLAS/cuDNN handle scratch and NVENC live
-    // outside any torch allocator, and the prewarm has already created the
-    // handle scratch by the time we measure. 85% leaves that headroom.
+    // Not 100%: some things live outside any torch allocator -- NVENC session
+    // buffers, cuBLAS/cuDNN scratch for algorithms the prewarm did not touch.
+    //
+    // Used ONLY when the arena does not serve weights. When it does, the
+    // reserve below replaces it, because what has to stay outside the arena is
+    // roughly a constant per process and a percentage of it is not: 15% is
+    // 1.9 GiB on a 12 GiB card and 7.2 GiB on a 48 GiB one, for the same
+    // handful of allocations.
     int fb_arena_pct = 85;
+
+    // [defaults] fb_arena_reserve_mib — absolute bytes left OUTSIDE the arena.
+    //
+    // arena = free-at-carve - reserve. An amount, not a fraction, because the
+    // thing being reserved for does not scale with the card.
+    //
+    // Measured on Glucose with the daemon up and idle: 786 MiB held outside the
+    // arena on a card that had carved but run nothing (CUDA context + warmed
+    // cuBLAS/cuDNN handles). 1024 leaves headroom over that without stranding
+    // memory the arena could be placing weights in -- and every byte stranded
+    // here is a byte off the honest pixel ceiling, so it rejects work the card
+    // could have run.
+    int fb_arena_reserve_mib = 1024;
 
     // [defaults] fb_arena_weights — let the arena serve WEIGHTS, not just
     // scratch. OFF by default, and the measurement is why.

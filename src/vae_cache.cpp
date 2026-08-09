@@ -131,6 +131,13 @@ protected:
         auto model = std::make_shared<AutoencoderKL>(/*include_encoder=*/true);
         const auto t0_load = std::chrono::steady_clock::now();
         const auto before = allocated_bytes_on(dev);
+        // NAME THE OCCUPANT. This path calls allocate_storage_on directly rather
+        // than going through load_module_from_weights, so nothing else opens the
+        // scope -- and an unnamed fill is refused a slot entirely (see
+        // Arena::plan_fill), which would leave the VAE on the slow band path
+        // forever. The same composition as the residency row, so the slot and
+        // the row agree on who is in there.
+        fb::WeightTenantScope _fb_tenant(component_tenant(label_, subkind_));
         allocate_storage_on(**model, dev, dtype_);
         if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); torch::cuda::synchronize(dev.index()); }
         auto stats = loader_(*model, dev, dtype_);

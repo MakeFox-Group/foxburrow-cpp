@@ -125,14 +125,65 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                                         c10::Device(c10::DeviceType::CUDA,
                                                     static_cast<c10::DeviceIndex>(dev)));
                 }
-                // Did not fit the band OR the middle. Fall through to stock.
+                // Nothing free anywhere in the arena. MAKE room rather than
+                // hand the request to stock.
                 //
-                // This is the DESIGNED net for step 4, not an error: weights
-                // still come from stock here, and any loader that does not route
+                // Falling through to stock reads like a safety net and is the
+                // opposite: the arena holds ~85% of the card, so what stock has
+                // left is the 15% we did not take. Measured before this existed:
+                // a 1,154 MiB VAE tile activation missed the arena and then
+                // failed in stock against 1,093 MiB free, 34 OOM throws in one
+                // 8 ms burst -- while 2.5 GiB sat free INSIDE the arena in bands
+                // this request could not reach.
+                //
+                // So: name the unpinned slot tenants whose eviction covers the
+                // ask, retire them (which runs their unload hooks and releases
+                // the tensors), reap the now-empty slots back into their bands,
+                // and try again.
+                //
+                // NOT under the arena lock, and NOT re-entrant. A hook drops
+                // modules, which frees tensors, which re-enters this allocator's
+                // free path -- and the caches those hooks touch take their own
+                // mutexes, so a reclaim triggered from inside a reclaim is a
+                // plausible deadlock rather than a theoretical one.
+                static thread_local bool in_reclaim = false;
+                if (!in_reclaim) {
+                    in_reclaim = true;
+                    struct Guard { bool& f; ~Guard() { f = false; } } _g{in_reclaim};
+
+                    const auto victims = a->plan_reclaim(n);
+                    std::size_t retired = 0;
+                    for (const auto& v : victims) {
+                        // Only release the slot when the owner CONFIRMS its
+                        // bytes are gone. A decline means a module is still
+                        // being forwarded through and its tensors still point
+                        // here; taking the slot anyway is the black render.
+                        if (notify_slot_evicted(dev, v) && a->evict_tenant(v)) ++retired;
+                    }
+                    const std::size_t reaped = a->reap_free_slots();
+                    if (retired > 0 || reaped > 0) {
+                        spdlog::info("[fb-alloc] dev={} reclaimed for {} MiB: "
+                                     "{} tenant(s) evicted, {} MiB of slot span "
+                                     "returned to the bands",
+                                     dev, n >> 20, retired, reaped >> 20);
+                        if (auto sp = a->allocate(n, lt, current_lane())) {
+                            Tracer::instance().on_alloc(dev, current_lane(), lt,
+                                                        sp->base, n);
+                            return c10::DataPtr(
+                                sp->ptr(), sp->ptr(), &FbCudaAllocator::release_arena,
+                                c10::Device(c10::DeviceType::CUDA,
+                                            static_cast<c10::DeviceIndex>(dev)));
+                        }
+                    }
+                }
+
+                // Still nothing. Fall through to stock.
+                //
+                // This remains the designed net for loaders that do not route
                 // through allocate_storage_on (H3 and LTX build their device
-                // tensors in put_lin / load_block instead) has its weights
-                // tagged Transient by the stage bracket. A 15 GiB text encoder
-                // asking a 499 MiB lane band is then expected to miss.
+                // tensors in put_lin / load_block instead) and so have their
+                // weights tagged Transient by the stage bracket. A 15 GiB text
+                // encoder asking a 499 MiB lane band is expected to miss.
                 //
                 // Rate-limited because it is per-allocation: unthrottled it
                 // emitted 261,928 lines in one H3 job and buried everything

@@ -84,7 +84,15 @@ struct ComponentTenancy {
     // Called when this tenancy is displaced, so the owner drops its module and
     // releases the tensors. MUST run BEFORE the slot's bytes are reused --
     // overwriting first and unloading after is the use-after-free above.
-    std::function<void()> unload;
+    //
+    // RETURNS TRUE ONLY IF THE BYTES ARE ACTUALLY GONE. Every owner already
+    // implements this decline (the holders_on refcount test: a module someone
+    // is still forwarding through cannot be dropped), but the field used to be
+    // std::function<void()>, which accepts a bool-returning lambda and throws
+    // the result away. So a decline compiled, ran, and was invisible: the row
+    // was retired, the slot handed back to its band, and scratch was allocated
+    // over a module a live stage was still reading. Black renders.
+    std::function<bool()> unload;
 };
 
 // A read-only view of one resident tenant.
@@ -124,6 +132,12 @@ public:
     // primitive: with fixed slots there is nothing to choose between.
     bool  forget(TenantId t);
     bool  forget_label(const std::string& label);
+
+    // Does a row claim these bytes at all? forget_label answers false for both
+    // "the owner declined" and "there was nothing to forget", and a caller about
+    // to overwrite a slot must not treat those alike: the first means someone is
+    // still reading it, the second means nobody ever was.
+    [[nodiscard]] bool has_tenancy(const std::string& tenant) const;
 
     // Correct a tenancy's size after the fact. Loaders declare an expected
     // figure before the walk and know the true one after it, and the two differ

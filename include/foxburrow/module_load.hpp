@@ -67,16 +67,39 @@ inline void allocate_storage_on(torch::nn::Module& m,
                 //    unload hook, which drops the owner's module and releases
                 //    the tensors referencing this slot. Only after that is the
                 //    memory genuinely ours to overwrite.
+                bool may_fill = true;
                 if (!plan->must_evict.empty()) {
-                    residency_of(dev.index()).forget_label(plan->must_evict);
-                    spdlog::info("[fb-slot] dev={} key=0x{:x} REFILL {} -> {} "
-                                 "({} MiB, no allocation)",
-                                 dev.index(), plan->key, plan->must_evict, tenant,
-                                 plan->slot_bytes >> 20);
+                    // The hook DECLINES when someone is still forwarding through
+                    // the displaced module. Honour it: committing anyway resets
+                    // the cursor and the walk below writes this checkpoint's
+                    // weights over tensors the other one is still reading.
+                    auto& res = residency_of(dev.index());
+                    // No row at all means nobody claims these bytes -- an
+                    // occupant whose owner never registered a tenancy. That is
+                    // safe to overwrite; a DECLINE is not, and conflating the
+                    // two would either corrupt or wedge the slot forever.
+                    may_fill = !res.has_tenancy(plan->must_evict)
+                            || res.forget_label(plan->must_evict);
+                    if (may_fill) {
+                        spdlog::info("[fb-slot] dev={} key=0x{:x} REFILL {} -> {} "
+                                     "({} MiB, no allocation)",
+                                     dev.index(), plan->key, plan->must_evict, tenant,
+                                     plan->slot_bytes >> 20);
+                    } else {
+                        // Fall back to a normal band allocation for this load.
+                        // Slower and it costs real memory, but it is memory
+                        // nobody else is using -- which is the whole difference.
+                        spdlog::warn("[fb-slot] dev={} key=0x{:x} {} DECLINED "
+                                     "eviction (still in use) -- {} loads outside "
+                                     "the slot",
+                                     dev.index(), plan->key, plan->must_evict, tenant);
+                    }
                 }
                 // 2. COMMIT. Resets the cursor so the walk reproduces the layout.
-                arena->commit_fill(*plan, tenant);
-                _fb_fill.a = arena;
+                if (may_fill) {
+                    arena->commit_fill(*plan, tenant);
+                    _fb_fill.a = arena;
+                }
                 spdlog::debug("[fb-slot] dev={} key=0x{:x} base=+0x{:x} cap={}MiB "
                               "n={} tenant={}{}",
                               dev.index(), plan->key, plan->base,

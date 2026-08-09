@@ -53,14 +53,18 @@ WeightTenantScope::~WeightTenantScope() { t_tenant = std::move(prev_); }
 const std::string& WeightTenantScope::current() noexcept { return t_tenant; }
 
 namespace {
-void (*g_evict_hook)(int, const std::string&) = nullptr;
+bool (*g_evict_hook)(int, const std::string&) = nullptr;
 }  // namespace
 
-void set_slot_evict_hook(void (*fn)(int, const std::string&)) noexcept {
+void set_slot_evict_hook(bool (*fn)(int, const std::string&)) noexcept {
     g_evict_hook = fn;
 }
-void notify_slot_evicted(int device, const std::string& tenant) noexcept {
-    if (g_evict_hook != nullptr) g_evict_hook(device, tenant);
+// Returns whether the bytes are actually free now. False means the owner
+// declined -- something is still forwarding through that module -- and the
+// caller must leave the slot alone. With no hook installed nothing can have
+// been released, so the honest answer is false rather than a hopeful true.
+bool notify_slot_evicted(int device, const std::string& tenant) noexcept {
+    return g_evict_hook != nullptr && g_evict_hook(device, tenant);
 }
 
 void          set_lane(std::uint32_t lane) noexcept { t_lane = lane; }
@@ -558,6 +562,36 @@ bool WeightSlot::release() noexcept {
 std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes,
                                                 const std::string& tenant) {
     if (!carved()) return std::nullopt;
+
+    // AN UNNAMED OCCUPANT GETS NO SLOT.
+    //
+    // Occupancy is a name: occupied() is "tenant_ is non-empty". Fill a slot
+    // under an empty tenant and it reads as permanently EMPTY -- nothing can pin
+    // it, no refill can recognise it as resident, and reap_free_slots hands its
+    // span back to the band while every tensor in it is still live. Scratch then
+    // lands on top of a loaded model.
+    //
+    // That is not hypothetical: the VAE reached allocate_storage_on through
+    // VAECache::materialise, which called it directly instead of through
+    // load_module_from_weights and so never opened a WeightTenantScope. Its
+    // weights were served from an anonymous slot, reaped underneath it, and the
+    // decode produced NaN -- a black frame at HTTP 200, on the very first job.
+    //
+    // Refusing here is the safe direction: the caller falls back to ordinary
+    // band allocations, which cost real memory but belong to nobody else.
+    if (tenant.empty()) {
+        static std::atomic<std::uint64_t> anon{0};
+        const auto k = anon.fetch_add(1, std::memory_order_relaxed);
+        if (k < 4 || (k & 0x3FFu) == 0) {
+            spdlog::warn("[fb-slot] dev={} key=0x{:x} refused a slot for an "
+                         "UNNAMED tenant ({} MiB) -- the loader did not open a "
+                         "WeightTenantScope; serving from the bands instead "
+                         "(occurrence {})",
+                         device_, key, bytes >> 20, k + 1);
+        }
+        return std::nullopt;
+    }
+
     std::lock_guard<std::mutex> lk(mu_);
 
     FillPlan p;
@@ -572,18 +606,24 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
 
     if (idx < 0) {
         const std::size_t want = align_up(bytes, kSlotAlign);
+        auto home = WeightSlot::Home::Weights;
         auto span = weights_.alloc(want);
-        if (!span) span = middle_.alloc(want);   // bias, not fence
+        if (!span) { span = middle_.alloc(want); home = WeightSlot::Home::Middle; }
+        if (!span) {
+            // No room for a new slot. Reap the empty ones and try once more --
+            // a card that has cycled through several layouts can be holding
+            // spans no tenant wants any more.
+            reap_free_slots_locked_();
+            home = WeightSlot::Home::Weights;
+            span = weights_.alloc(want);
+            if (!span) { span = middle_.alloc(want); home = WeightSlot::Home::Middle; }
+        }
         if (!span) return std::nullopt;
-        slots_.emplace_back(key, *span);
+        slots_.emplace_back(key, *span, home);
         idx = static_cast<int>(slots_.size()) - 1;
         // Widen the bound the free path tests against. A slot's bytes belong to
         // the SLOT from here on, never to the band they were carved from.
-        if (slot_hi_ == 0) { slot_lo_ = span->base; slot_hi_ = span->base + span->bytes; }
-        else {
-            slot_lo_ = std::min(slot_lo_, span->base);
-            slot_hi_ = std::max(slot_hi_, span->base + span->bytes);
-        }
+        recompute_slot_bounds_locked_();
     }
 
     const WeightSlot& sl = slots_[static_cast<std::size_t>(idx)];
@@ -602,14 +642,111 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
 
 void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    if (plan.slot < 0 || plan.slot >= static_cast<int>(slots_.size())) return;
-    (void)slots_[static_cast<std::size_t>(plan.slot)].begin_fill(tenant);
-    filling_ = plan.slot;
+    const int idx = slot_index_(plan.key);
+    if (idx < 0) return;
+    (void)slots_[static_cast<std::size_t>(idx)].begin_fill(tenant);
+    filling_key_ = plan.key;
 }
 
 void Arena::end_fill() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    filling_ = -1;
+    filling_key_ = 0;
+}
+
+void Arena::recompute_slot_bounds_locked_() noexcept {
+    slot_lo_ = 0;
+    slot_hi_ = 0;
+    for (const auto& sl : slots_) {
+        const auto lo = sl.span().base;
+        const auto hi = lo + sl.span().bytes;
+        if (slot_hi_ == 0) { slot_lo_ = lo; slot_hi_ = hi; }
+        else { slot_lo_ = std::min(slot_lo_, lo); slot_hi_ = std::max(slot_hi_, hi); }
+    }
+}
+
+std::size_t Arena::reap_free_slots_locked_() noexcept {
+    std::size_t freed = 0;
+    std::size_t w = 0;
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        auto& sl = slots_[i];
+        // Keep anything a tenant still occupies, anything a live stage has
+        // pinned, and the slot currently being filled -- that one has no tenant
+        // recorded yet at the moment its first tensor is allocated.
+        const bool keep = sl.occupied() || sl.pins() > 0 || sl.key() == filling_key_;
+        if (keep) {
+            if (w != i) slots_[w] = std::move(slots_[i]);
+            ++w;
+            continue;
+        }
+        const Span sp = sl.span();
+        // Back to the band it came from, which is why the slot records its home.
+        const bool ok = (sl.home() == WeightSlot::Home::Weights)
+                            ? weights_.free(sp.base)
+                            : middle_.free(sp.base);
+        if (!ok) {
+            // The band no longer recognises this block. Dropping the slot anyway
+            // would lose the region for the process's life, so keep the slot --
+            // it is still a usable slot, just not reclaimable.
+            if (w != i) slots_[w] = std::move(slots_[i]);
+            ++w;
+            continue;
+        }
+        freed += sp.bytes;
+    }
+    slots_.resize(w);
+    if (freed > 0) recompute_slot_bounds_locked_();
+    return freed;
+}
+
+std::size_t Arena::reap_free_slots() noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    return reap_free_slots_locked_();
+}
+
+std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
+    std::vector<std::string> out;
+    if (!carved()) return out;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    // Largest slot first: the fewest tenants displaced for the room asked for.
+    // Recency would be the better tie-break, but the arena does not carry it --
+    // residency does, and routing this through residency to sort by idle time
+    // would put a second decision-maker back in the eviction path.
+    std::vector<const WeightSlot*> cand;
+    for (const auto& sl : slots_)
+        if (sl.occupied() && sl.pins() == 0 && sl.key() != filling_key_)
+            cand.push_back(&sl);
+    std::sort(cand.begin(), cand.end(),
+              [](const WeightSlot* a, const WeightSlot* b) {
+                  return a->capacity() > b->capacity();
+              });
+
+    std::size_t got = 0;
+    for (const auto* sl : cand) {
+        if (got >= bytes) break;
+        got += sl->capacity();
+        out.push_back(sl->tenant());
+    }
+    // Short of the ask even after naming everything: say so by returning what
+    // there is. The caller retries the allocation regardless -- a partial
+    // reclaim can still succeed when the deficit was in one band rather than in
+    // the arena as a whole.
+    return out;
+}
+
+void Arena::pin_tenant(const std::string& tenant) noexcept {
+    if (!carved() || tenant.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& sl : slots_)
+        if (sl.occupied() && sl.tenant() == tenant) { sl.pin(); return; }
+}
+
+void Arena::unpin_tenant(const std::string& tenant) noexcept {
+    if (!carved() || tenant.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& sl : slots_)
+        if (sl.occupied() && sl.tenant() == tenant) { sl.unpin(); return; }
 }
 
 bool Arena::evict_tenant(const std::string& tenant) noexcept {
@@ -742,10 +879,12 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         case Lifetime::Ring:
             // Inside a fill, weights come from THE SLOT, so the walk reproduces
             // the previous layout exactly and a swap costs no allocation.
-            if (filling_ >= 0
-                && filling_ < static_cast<int>(slots_.size())) {
-                if (auto s = slots_[static_cast<std::size_t>(filling_)].bump(bytes))
-                    return s;
+            if (filling_key_ != 0) {
+                const int fi = slot_index_(filling_key_);
+                if (fi >= 0) {
+                    if (auto s = slots_[static_cast<std::size_t>(fi)].bump(bytes))
+                        return s;
+                }
                 // Slot too small for this member of its own class: fall through
                 // rather than fail, and let the report say the layout grew.
             }
@@ -774,6 +913,21 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         // behaviour this design exists to delete.
         if (lt != Lifetime::Weights && lt != Lifetime::Ring) {
             if (auto s = weights_.alloc(bytes)) return s;
+        }
+    }
+
+    // 3. Reap slots nobody occupies and try the whole ladder again. A released
+    //    slot keeps its span so that a refill of the same layout stays free, but
+    //    holding it against a request the card cannot otherwise serve is the
+    //    fragmentation this design exists to delete. No unload hooks run here --
+    //    every slot reaped is already empty -- so it is safe under the lock.
+    if (reap_free_slots_locked_() > 0) {
+        if (first != nullptr) { if (auto s = first->alloc(bytes)) return s; }
+        if (lt != Lifetime::Pool) {
+            if (auto s = middle_.alloc(bytes)) return s;
+            if (lt != Lifetime::Weights && lt != Lifetime::Ring) {
+                if (auto s = weights_.alloc(bytes)) return s;
+            }
         }
     }
     return std::nullopt;

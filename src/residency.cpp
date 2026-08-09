@@ -23,6 +23,11 @@ struct Record {
     Clock::time_point used  = Clock::now();
     std::uint32_t     pins  = 0;
     bool              live  = true;
+    // A retirement is in flight: the hook has been handed out and is running
+    // outside the lock. Without this two threads racing to evict the same
+    // tenancy both run the unload hook, and the second runs it against a module
+    // the first has already dropped.
+    bool              retiring = false;
 };
 
 struct DeviceState {
@@ -69,49 +74,82 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
     // Derive the matching key once, here, so no caller can compose it
     // differently from the loader that named the slot.
     if (e.tenant.empty()) e.tenant = component_tenant(e.label, e.subkind);
-    DeviceState& s = state(device_);
-    std::lock_guard<std::mutex> lk(s.mu);
+    const std::string tenant = e.tenant;
+    const bool policy_pin = e.pinned_by_policy;
+    bool fresh = false;
+    TenantId out = kNoTenant;
+    {
+        DeviceState& s = state(device_);
+        std::lock_guard<std::mutex> lk(s.mu);
 
-    // Re-registering the same TENANT replaces the row rather than adding a
-    // second one: two rows for one set of bytes is exactly the duplicate
-    // bookkeeping this file exists to remove. Keyed on tenant, not label --
-    // an SDXL checkpoint has three components sharing one label, and matching
-    // on the label collapsed them into a single row.
-    for (auto& [t, r] : s.rows) {
-        if (r.live && r.e.tenant == e.tenant) {
-            r.e   = std::move(e);
-            r.used = Clock::now();
-            return t;
+        // Re-registering the same TENANT replaces the row rather than adding a
+        // second one: two rows for one set of bytes is exactly the duplicate
+        // bookkeeping this file exists to remove. Keyed on tenant, not label --
+        // an SDXL checkpoint has three components sharing one label, and
+        // matching on the label collapsed them into a single row.
+        for (auto& [t, r] : s.rows) {
+            if (r.live && r.e.tenant == e.tenant) {
+                r.e    = std::move(e);
+                r.used = Clock::now();
+                return t;   // already counted; re-pinning here would leak a pin
+            }
         }
+        out   = s.next++;
+        fresh = true;
+        const std::uint32_t pins0 = policy_pin ? 1u : 0u;
+        s.rows.emplace(out, Record{std::move(e), Clock::now(), Clock::now(), pins0, true});
     }
-    const TenantId t = s.next++;
-    const std::uint32_t pins0 = e.pinned_by_policy ? 1u : 0u;
-    s.rows.emplace(t, Record{std::move(e), Clock::now(), Clock::now(), pins0, true});
-    return t;
+    // The policy pin has to reach the slot as well, or a config-pinned tagger is
+    // protected from forget() and evictable by reclaim in the same breath.
+    // Outside the row lock, for the ordering reason above pin().
+    if (fresh && policy_pin) {
+        if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->pin_tenant(tenant);
+    }
+    return out;
 }
 
 bool CardResidency::forget(TenantId t) {
-    std::function<void()> unload;
+    std::function<bool()> unload;
     {
         DeviceState& s = state(device_);
         std::lock_guard<std::mutex> lk(s.mu);
         auto it = s.rows.find(t);
         if (it == s.rows.end() || !it->second.live) return false;
         if (it->second.pins > 0) return false;      // in use by a live stage
+        if (it->second.retiring) return false;      // another thread is on it
         unload = it->second.e.unload;
-        s.rows.erase(it);
+        // Claim it, do NOT erase it. Erasing first and asking afterwards was the
+        // bug: it reported the bytes gone before the owner had agreed to let
+        // them go, so a declining hook still lost its row.
+        it->second.retiring = true;
     }
+
     // OUTSIDE the lock, and BEFORE the bytes can be reused: the hook drops the
     // owner's module, which is what actually releases the tensors pointing into
     // the slot. Running it after a refill would be a use-after-free.
+    bool released = true;
     if (unload) {
-        try { unload(); }
+        try { released = unload(); }
         catch (const std::exception& ex) {
+            released = false;
             spdlog::error("[residency] dev={} unload hook threw: {}", device_, ex.what());
         } catch (...) {
+            released = false;
             spdlog::error("[residency] dev={} unload hook threw (unknown)", device_);
         }
     }
+
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    if (it == s.rows.end()) return released;
+    it->second.retiring = false;
+    // A DECLINE IS AUTHORITATIVE. The owner is saying someone is still
+    // forwarding through this module, so its tensors still point into these
+    // bytes. Retiring the row anyway hands the slot back to its band and lets
+    // scratch land on top of a live UNet.
+    if (!released) return false;
+    s.rows.erase(it);
     return true;
 }
 
@@ -134,6 +172,16 @@ bool CardResidency::forget_label(const std::string& label) {
         }
     }
     return t != kNoTenant && forget(t);
+}
+
+bool CardResidency::has_tenancy(const std::string& tenant) const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (const auto& [t, r] : s.rows) {
+        (void)t;
+        if (r.live && r.e.tenant == tenant) return true;
+    }
+    return false;
 }
 
 void CardResidency::touch(TenantId t) {
@@ -243,21 +291,42 @@ std::vector<TenantId> CardResidency::tokens_for(const std::vector<std::string>& 
     return out;
 }
 
+// A pin has to reach the ARENA, not just this row. The row's count is what
+// stops forget() retiring a tenancy mid-stage; the SLOT's count is what stops a
+// refill or a reclaim overwriting the bytes underneath a running forward. Only
+// arming the first left the second permanently at zero, so the guards in
+// plan_fill and plan_reclaim read correctly and could never fire -- and the
+// first caller to ask the arena for room mid-stage took the UNet out from under
+// a live denoise. It rendered black.
+//
+// The arena call is made OUTSIDE the row lock. It takes the arena mutex, which
+// the free path also takes; holding two locks in one order here and the reverse
+// order there is how this deadlocks.
 void CardResidency::pin(TenantId t) {
-    DeviceState& s = state(device_);
-    std::lock_guard<std::mutex> lk(s.mu);
-    auto it = s.rows.find(t);
-    if (it == s.rows.end()) return;
-    ++it->second.pins;
-    it->second.used = Clock::now();
+    std::string tenant;
+    {
+        DeviceState& s = state(device_);
+        std::lock_guard<std::mutex> lk(s.mu);
+        auto it = s.rows.find(t);
+        if (it == s.rows.end()) return;
+        ++it->second.pins;
+        it->second.used = Clock::now();
+        tenant = it->second.e.tenant;
+    }
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->pin_tenant(tenant);
 }
 
 void CardResidency::unpin(TenantId t) {
-    DeviceState& s = state(device_);
-    std::lock_guard<std::mutex> lk(s.mu);
-    auto it = s.rows.find(t);
-    if (it == s.rows.end() || it->second.pins == 0) return;
-    --it->second.pins;
+    std::string tenant;
+    {
+        DeviceState& s = state(device_);
+        std::lock_guard<std::mutex> lk(s.mu);
+        auto it = s.rows.find(t);
+        if (it == s.rows.end() || it->second.pins == 0) return;
+        --it->second.pins;
+        tenant = it->second.e.tenant;
+    }
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->unpin_tenant(tenant);
 }
 
 bool CardResidency::is_pinned(TenantId t) const {

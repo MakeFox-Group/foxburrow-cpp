@@ -1242,7 +1242,36 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                 for (auto& r : rings_) {
                     if (r.key() != t_ring_filling || !r.filling()) continue;
                     if (auto s = r.bump(bytes)) return s;
-                    break;   // entry undersized: fall through to the bands
+                    // ENTRY EXHAUSTED MID-BLOCK. Falling through to the bands
+                    // here is not graceful degradation, it is a corruption
+                    // trap, and it must be audible.
+                    //
+                    // By this point PART of the block is already in the ring
+                    // entry. The remainder lands in a lane band with a
+                    // different lifetime, so on the next cycle the ring half is
+                    // overwritten in place while the band half persists, and
+                    // the forward runs on a block assembled from two different
+                    // cycles. That is nan at step 0 and a fully black image
+                    // returned at HTTP 200 -- silent, deterministic, and it
+                    // survives an md5 comparison.
+                    //
+                    // It only happens when the entry was sized by a different
+                    // measurement than the walk consumes, which is a bug in the
+                    // caller every time. Say so, with both numbers, rather than
+                    // letting it present as a rendering fault three layers up.
+                    static std::atomic<std::uint64_t> spills{0};
+                    const auto n = spills.fetch_add(1, std::memory_order_relaxed);
+                    if (n < 8 || (n & 0xFFu) == 0) {
+                        spdlog::error("[fb-ring] dev={} key=0x{:x} ENTRY EXHAUSTED "
+                                      "mid-block: wanted {} MiB, entry is {} MiB. "
+                                      "The block is now SPLIT between its ring and "
+                                      "the bands and will read torn weights next "
+                                      "cycle. The ring was sized by a different "
+                                      "measurement than the loader walks.",
+                                      device_, r.key(), bytes >> 20,
+                                      r.entry_bytes() >> 20);
+                    }
+                    break;
                 }
             }
             // Inside a fill, weights come from THE SLOT, so the walk reproduces
@@ -1324,17 +1353,32 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         if (auto s = retry()) return s;
     }
 
-    // 3b. Rings nobody is filling. A standing depth x max_block_bytes
-    //     reservation is exactly the kind of idle memory section 0.3 says is
-    //     fair game -- three Z-Image rings came to 5,262 MiB and starved every
-    //     other engine on a 12 GiB card. Released here, re-claimed on the next
-    //     block, because ensure_ring is idempotent.
-    {
+    // 3b. RINGS ARE NOT RECLAIMED. This step used to free any ring nobody was
+    //     FILLING, on the reasoning that a standing depth x entry reservation is
+    //     idle memory and section 0.3 makes idle memory fair game -- three
+    //     Z-Image rings came to 5,262 MiB and starved every other engine on a
+    //     12 GiB card, which is a real problem and was a real motivation.
+    //
+    //     It is still wrong, because "nobody is FILLING it" is not "nobody is
+    //     USING it". A ring's entries hold the live weights of a module that
+    //     stays cached between jobs: the S3-DiT sits in the component store with
+    //     its block tensors pointing into ring memory, and filling() is only
+    //     true during the brief walk that writes a block. Free the span here and
+    //     another family allocates over weights the next job will sample
+    //     through.
+    //
+    //     MEASURED: Z-Image bf16 1024x1024 run alone, twice -- clean. The same
+    //     job interleaved with SDXL 1536 and Anima -- nan partway down the step
+    //     ladder and a 3,129-byte black PNG at HTTP 200, 3 times in 4. The
+    //     interleave is what makes reclaim run; that is the whole difference.
+    //
+    //     A ring becomes reclaimable again once it carries a TENANT the way a
+    //     slot does, so this path can ask residency whether anyone still holds
+    //     it. Until then the reservation stands.
+    if (false) {
         std::size_t freed = 0, w = 0;
         for (std::size_t i = 0; i < rings_.size(); ++i) {
             auto& r = rings_[i];
-            // r.filling() only -- see release_unused_rings for why the
-            // per-thread key must not be consulted from a reclaiming thread.
             if (r.filling()) {
                 if (w != i) rings_[w] = std::move(rings_[i]);
                 ++w;

@@ -138,7 +138,36 @@ std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
             take(name);
         }
     }
-    const std::size_t reaped = a->reap_free_slots() + a->release_unused_rings();
+    // RINGS ARE NOT RECLAIMED HERE. See the note below -- this is a correctness
+    // hold, not a tuning choice.
+    //
+    // release_unused_rings() frees any ring no thread is currently FILLING, on
+    // the plan's stated reasoning that "releasing costs a re-carve rather than
+    // correctness, because ensure_ring is idempotent and the loader re-claims on
+    // the next block". That reasoning is wrong, and the failure it produces is a
+    // silent one.
+    //
+    // A ring's entries hold the live weights of a module that stays CACHED
+    // between jobs. "Nobody is filling it" is not "nobody is using it": the
+    // S3-DiT sits in the component store with its block tensors pointing into
+    // ring memory. Reclaim hands those bytes to another family, that family
+    // writes over them, and the next Z-Image job samples through blocks that
+    // alias somebody else's weights.
+    //
+    // MEASURED: Z-Image bf16 1024x1024 ALONE, twice in a row -- passes, no nan.
+    // The same job interleaved with SDXL 1536 and Anima -- fails 3 of 4, nan
+    // partway down the step ladder, and a 3,129-byte fully black PNG at HTTP
+    // 200. The trigger is another family loading in between, which is exactly
+    // what makes reclaim run.
+    //
+    // Holding the rings costs the standing reservation the plan wanted back
+    // (depth x entry, ~1-2 GiB for Z-Image's two shapes). That is a real cost
+    // and it is the right one to pay until the reclaim path can prove the
+    // module is not referencing the span -- which needs the ring to know its
+    // TENANT, the way slots do, so residency can be asked whether anyone still
+    // holds it. Section 0.3 still applies; the ring just is not evictable
+    // without that back-reference.
+    const std::size_t reaped = a->reap_free_slots();
     if (retired > 0 || reaped > 0) {
         spdlog::debug("[fb-alloc] dev={} make_room({} MiB): {} tenant(s) evicted, "
                       "{} MiB of slot/ring span returned; admissible now {} MiB",

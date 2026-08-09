@@ -66,8 +66,28 @@ gen() {
 
 pass=0; fail=0
 note() { printf '  %-58s %s\n' "$1" "$2"; }
-check() { if [ "$2" = "$3" ] || [ "${4:-}" = "ge" ] && [ "$2" -ge "$3" ] 2>/dev/null; then
-            pass=$((pass+1)); note "$1" "PASS ($2)"; else fail=$((fail+1)); note "$1" "FAIL ($2, want $3)"; fi; }
+# check <label> <got> <want> [ge]
+#
+# Two modes, kept apart on purpose. This was one expression --
+#   [ a = b ] || [ mode = ge ] && [ a -ge b ]
+# -- and `||` and `&&` bind equally and associate LEFT in shell, so it read as
+#   ( equal OR ge-mode ) AND numeric-ge
+# The numeric test then ran on every comparison, including ones whose operands
+# are not numbers. Two identical md5 hashes therefore reported
+#   FAIL (a86092ed..., want a86092ed...)
+# which is the worst thing a test harness can do: contradict itself and send
+# someone hunting a daemon bug that is not there. It only stayed hidden because
+# every earlier caller happened to compare integers.
+check() {
+    local label=$1 got=$2 want=$3 mode=${4:-eq} ok=0
+    if [ "$mode" = "ge" ]; then
+        [ "$got" -ge "$want" ] 2>/dev/null && ok=1
+    else
+        [ "$got" = "$want" ] && ok=1
+    fi
+    if [ "$ok" = "1" ]; then pass=$((pass+1)); note "$label" "PASS ($got)"
+    else fail=$((fail+1)); note "$label" "FAIL ($got, want $want)"; fi
+}
 
 echo "== foxburrow allocator stress =="
 echo "models=${#MODELS[@]} gpu=$GPU"
@@ -194,6 +214,111 @@ MARK P6
 for i in 1 2 3; do gen "p6_$i" "${MODELS[0]}" 1024 1024 12 31337 > /dev/null; done
 uniq_n=$(md5sum "$OUT"/p6_*.png | awk '{print $1}' | sort -u | wc -l)
 check "identical seed+prompt renders byte-identically" "$uniq_n" "1"
+
+# ---------------------------------------------------------------- phase 7
+#
+# THE OTHER OPERATIONS. Phases 1-6 are all plain txt2img, which is one shape of
+# allocation out of several -- and every bug found by widening past it was real:
+# the LoRA bake sized its staging from a driver poll that reports the slice we
+# did NOT carve, and the resident bake left the UNet slot answering to the clean
+# checkpoint name while residency answered to "<model>#bake=<sig>", so the UNet
+# a LoRA job denoises through was never pinned.
+#
+# Each check is "does the operation still produce a plausible image", not a hash:
+# a fixed hash would break on any legitimate kernel-selection change, and the
+# failure mode that matters here is a blank or NaN frame returning HTTP 200.
+echo
+echo "-- phase 7: operation coverage (hires / LoRA / upscale / bgremove / img2img) --"
+MARK P7
+
+# stats <file> -> "w h mean std", or "FAIL" when it is not a decodable image.
+stats() {
+    python3 - "$1" <<'PY' 2>/dev/null || echo "FAIL"
+import sys
+from PIL import Image
+import numpy as np
+im = Image.open(sys.argv[1]).convert("RGB")
+a  = np.asarray(im).astype(float)
+print("%d %d %.2f %.2f" % (im.width, im.height, a.mean(), a.std()))
+PY
+}
+
+# A frame is "alive" if it decodes AND has real variation. std <= 1 catches the
+# whole family this suite exists to catch: all-black, all-grey, all-NaN-to-zero.
+alive() {
+    local tag=$1 f=$2 want_w=${3:-0}
+    local s; s=$(stats "$f")
+    if [ "$s" = "FAIL" ]; then fail=$((fail+1)); note "$tag" "FAIL (not an image)"; return; fi
+    local w h m sd; read -r w h m sd <<<"$s"
+    local flat; flat=$(awk -v x="$sd" 'BEGIN{print (x<=1.0)?1:0}')
+    if [ "$flat" = "1" ]; then
+        fail=$((fail+1)); note "$tag" "FAIL (blank: ${w}x${h} mean=$m std=$sd)"
+    elif [ "$want_w" != "0" ] && [ "$w" != "$want_w" ]; then
+        fail=$((fail+1)); note "$tag" "FAIL (${w}x${h}, want width $want_w)"
+    else
+        pass=$((pass+1)); note "$tag" "PASS (${w}x${h} mean=$m std=$sd)"
+    fi
+}
+
+# 7a hires — a second denoise at a larger geometry, so the transient peak lands
+#    well above the base pass.
+curl -s -o "$OUT/p7_hires.png" -X POST "$BASE/jobs/generate?wait_timeout=900000&gpu=$GPU&model=${MODELS[0]}&prompt=stress&width=1024&height=1024&steps=8&seed=7&hires_upscale=1.5" >/dev/null
+alive "hires 1.5x renders" "$OUT/p7_hires.png" 1536
+
+# 7b LoRA stack — the resident bake, which is the path that rewrites a slot's
+#    contents in place and must rename its occupant to match.
+mapfile -t SDXL_LORAS < <(curl -s "$BASE/loras" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+rows=d.get('loras',d) if isinstance(d,dict) else d
+print('\n'.join(l['name'] for l in rows if l.get('arch')=='sdxl')[:4096])" 2>/dev/null | head -8)
+if [ ${#SDXL_LORAS[@]} -ge 2 ]; then
+    tags=""; for n in "${SDXL_LORAS[@]}"; do tags="$tags <lora:$n:0.4>"; done
+    enc=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "$tags")
+    curl -s -o "$OUT/p7_lora.png" -X POST "$BASE/jobs/generate?wait_timeout=1800000&gpu=$GPU&model=${MODELS[0]}&prompt=stress$enc&width=1024&height=1024&steps=8&seed=7" >/dev/null
+    alive "${#SDXL_LORAS[@]}-LoRA stack renders" "$OUT/p7_lora.png" 1024
+    # Twice: the second run takes the warm baked master, which is where a slot
+    # whose occupant is misnamed reports "already resident" and skips a refill
+    # it needed.
+    curl -s -o "$OUT/p7_lora2.png" -X POST "$BASE/jobs/generate?wait_timeout=1800000&gpu=$GPU&model=${MODELS[0]}&prompt=stress$enc&width=1024&height=1024&steps=8&seed=7" >/dev/null
+    a1=$(md5sum "$OUT/p7_lora.png"  | awk '{print $1}')
+    a2=$(md5sum "$OUT/p7_lora2.png" | awk '{print $1}')
+    check "LoRA stack reproduces on the warm bake" "$a1" "$a2"
+else
+    note "LoRA stack" "SKIP (need >=2 sdxl loras, found ${#SDXL_LORAS[@]})"
+fi
+
+# 7c upscale / 7d bgremove / 7e img2img all take the image as the request BODY.
+if [ -s "$OUT/p7_hires.png" ]; then
+    curl -s -o "$OUT/p7_upscale.png" -X POST --data-binary "@$OUT/p7_hires.png" \
+        -H "Content-Type: image/png" "$BASE/jobs/upscale?wait_timeout=900000&gpu=$GPU" >/dev/null
+    alive "ESRGAN upscale renders" "$OUT/p7_upscale.png"
+
+    curl -s -o "$OUT/p7_bgremove.png" -X POST --data-binary "@$OUT/p7_hires.png" \
+        -H "Content-Type: image/png" "$BASE/jobs/bgremove?wait_timeout=900000&gpu=$GPU" >/dev/null
+    # Judged on the ALPHA channel: an RGB-plausible frame with a uniformly
+    # opaque alpha is a bgremove that did nothing.
+    bg_a=$(python3 - "$OUT/p7_bgremove.png" <<'PY' 2>/dev/null || echo "FAIL"
+import sys
+from PIL import Image
+import numpy as np
+a = np.asarray(Image.open(sys.argv[1]).convert("RGBA")).astype(float)[..., 3]
+print("%.2f" % a.std())
+PY
+)
+    if [ "$bg_a" = "FAIL" ]; then fail=$((fail+1)); note "bgremove produces an alpha channel" "FAIL"
+    elif awk -v x="$bg_a" 'BEGIN{exit !(x>1.0)}'; then
+        pass=$((pass+1)); note "bgremove produces an alpha channel" "PASS (alpha std=$bg_a)"
+    else fail=$((fail+1)); note "bgremove produces an alpha channel" "FAIL (flat alpha std=$bg_a)"; fi
+
+    # img2img exercises the VAE ENCODE, which no other phase touches.
+    curl -s -o "$OUT/p7_img2img.png" -X POST --data-binary "@$OUT/p7_hires.png" \
+        -H "Content-Type: image/png" \
+        "$BASE/jobs/generate?wait_timeout=900000&gpu=$GPU&model=${MODELS[0]}&prompt=stress&width=1024&height=1024&steps=8&seed=7&denoise=0.6" >/dev/null
+    alive "img2img (VAE encode) renders" "$OUT/p7_img2img.png" 1024
+else
+    note "upscale / bgremove / img2img" "SKIP (no source frame from 7a)"
+fi
 
 # ---------------------------------------------------------------- allocator health
 echo

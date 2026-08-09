@@ -535,6 +535,14 @@ void Gpu::release_job(const std::string& job) {
     commits_.erase(job);
 }
 
+std::vector<std::string> Gpu::committed_jobs() const {
+    std::lock_guard lk(commit_mu_);
+    std::vector<std::string> out;
+    out.reserve(commits_.size());
+    for (const auto& [id, c] : commits_) { (void)c; out.push_back(id); }
+    return out;
+}
+
 std::size_t Gpu::committed_bytes(std::string_view except_job) const {
     std::lock_guard lk(commit_mu_);
     std::size_t n = 0;

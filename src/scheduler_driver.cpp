@@ -789,40 +789,6 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     for (auto st : {JobState::Done, JobState::Failed, JobState::Cancelled}) {
         for (auto& pj : wq.list_jobs(st)) {
             if (!pj) continue;
-            // CO-RESIDENCY COMMIT: RELEASE ON EVERY CARD, UNCONDITIONALLY.
-            //
-            // The commit is taken per CARD at admission (co_resident_admit),
-            // but the two release sites below reach only ONE card each -- the
-            // job's home lane, and the lane whose active_job_ slot holds it.
-            // Neither is guaranteed to be the card the commit was taken on:
-            // take_card() moves a mobile stage and releases the PREVIOUS card's
-            // active-job hold, so a job admitted on cuda:1, moved, and finished
-            // elsewhere goes terminal with cuda:1's commit still in the map.
-            //
-            // At one lane per card that was invisible, because a job stayed
-            // where it was admitted. MEASURED the first time SDXL ran 4-wide on
-            // a card that also served another card's family: four leaked
-            // commits, then "sdxl at its per-type limit (4 running,
-            // max_parallel 4)" every 5 s for five minutes on a card running
-            // NOTHING, until the stall watchdog force-failed the job. The cap
-            // is operator policy, so a leak in its counter does not degrade
-            // gracefully -- it closes the card permanently.
-            //
-            // release_job is an erase-by-id under the card's own mutex, so
-            // calling it on every card is idempotent and costs a hash lookup
-            // per card per terminal job. That is the right shape for a
-            // commitment whose owner cannot be reconstructed after the fact.
-            //
-            // Iterated over LANES, not card_count(): Gpus::card() is keyed by
-            // CUDA INDEX, not by an ordinal, so `for c in 0..card_count()` is
-            // only correct while the visible devices happen to be numbered from
-            // zero. Several lanes resolving to the same card is harmless here --
-            // release is an idempotent erase.
-            if (foxburrow::Gpus::initialised()) {
-                auto& gpus = foxburrow::Gpus::instance();
-                for (std::size_t l = 0; l < gpus.lane_count(); ++l)
-                    gpus.lane(static_cast<int>(l)).card().release_job(pj->id());
-            }
             const int h = pj->home_gpu();
             if (h < 0) continue;   // already released (pooled sweep, or a prior tick of this sweep)
             if (!pj->pin_firmed() && h < static_cast<int>(accept_pins_.size()))
@@ -859,6 +825,47 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             active_job_[g].clear();
         }
     }
+    // ---- RECONCILE the co-residency commitments against the queue ---------
+    //
+    // The per-type cap (`max_parallel = sdxl:4`) counts commitments, and a
+    // commitment that outlives its job does not degrade gracefully: it closes
+    // the card for that type PERMANENTLY. Measured twice while getting this
+    // right -- both GPUs at 0% utilisation, nothing running, and "sdxl at its
+    // per-type limit (4 running, max_parallel 4)" every 5 s forever.
+    //
+    // Releasing on each job's terminal transition cannot be made airtight, and
+    // the second measurement is what proved it. The release has to fire on the
+    // card the job was ADMITTED to, but a mobile stage moves the job and
+    // take_card() hands the previous card's hold back, so by the time the job
+    // is terminal nothing remembers where its commitment lives. Widening the
+    // release to every card fixed that and still left a hole: the sweeps can
+    // only see jobs the workqueue still HOLDS, and a job reaped between two
+    // driver ticks is terminal in a queue that has already forgotten it.
+    //
+    // So stop chasing the moment a job dies and ask the opposite question: is
+    // this commitment's job still alive? A commit whose id is not a live job is
+    // dead by definition, whatever path it took to get there. That makes the
+    // counter DERIVED from the queue rather than maintained alongside it --
+    // the same discipline the arena applies to residency, for the same reason:
+    // two records that must be kept in step eventually are not.
+    //
+    // Cost is one hash lookup per commitment per tick, and a card holds at most
+    // a handful.
+    if (foxburrow::Gpus::initialised()) {
+        auto& gpus = foxburrow::Gpus::instance();
+        for (std::size_t l = 0; l < gpus.lane_count(); ++l) {
+            auto& card = gpus.lane(static_cast<int>(l)).card();
+            for (const auto& jid : card.committed_jobs()) {
+                auto pj = wq.get_job(jid);
+                const bool dead = !pj
+                    || pj->state() == JobState::Done
+                    || pj->state() == JobState::Failed
+                    || pj->state() == JobState::Cancelled;
+                if (dead) card.release_job(jid);
+            }
+        }
+    }
+
     // Terminal jobs must also leave host limbo, or a job that died while parked
     // would suppress a slot for the life of the process.
     {

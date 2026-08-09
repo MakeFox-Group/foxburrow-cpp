@@ -233,6 +233,19 @@ public:
                            const std::string& family = {},
                            const std::string& model = {});
     void        release_job(const std::string& job);
+    // Every job id currently holding a commitment on this card.
+    //
+    // For RECONCILIATION, and that is a different discipline from the release
+    // calls above rather than a convenience on top of them. Releasing on each
+    // job's terminal transition is a bet that every path out of a job passes
+    // through a place that knows which card it was admitted on -- and the bet
+    // keeps losing, because a mobile stage moves the job and the workqueue reaps
+    // it on its own schedule. A commit whose job is gone from the queue is dead
+    // by definition, so the driver sweeps for that instead of trying to catch
+    // the moment it died. The counter becomes DERIVED from the queue rather than
+    // maintained alongside it, which is the same principle the arena applies to
+    // residency: one record, not two that must be kept in step.
+    [[nodiscard]] std::vector<std::string> committed_jobs() const;
     // Is any OTHER job of this family already holding the card? If so its shared
     // working set is already paid for and must not be charged again.
     [[nodiscard]] bool family_committed(const std::string& family,

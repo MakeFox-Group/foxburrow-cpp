@@ -249,6 +249,7 @@ add_library(foxburrow_core STATIC
     src/upscale_op.cpp
     src/sdxl_components.cpp
     src/vae_cache.cpp
+    src/size_class.cpp
     src/gpu_ledger.cpp
     src/config.cpp
     src/png_writer.cpp
@@ -375,6 +376,20 @@ target_link_libraries(foxburrowd PRIVATE
     Threads::Threads
 )
 target_compile_options(foxburrowd PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
+# layout_check — step-1 acceptance for the weight-slot layout table. READ-ONLY:
+# walks module skeletons, opens no file, creates no CUDA context, runs no
+# generation. Built as part of the default target ON PURPOSE, so it cannot rot
+# silently the way the old test_* targets did.
+add_executable(layout_check tools/layout_check.cpp)
+target_link_libraries(layout_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(layout_check PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 

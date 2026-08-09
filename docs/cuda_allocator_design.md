@@ -382,11 +382,29 @@ with **zero** shape-differing keys, and the embedded VAE is exactly 248 tensors 
 319.1 MiB. Reconstructing the `named_parameters()` order from `src/unet.cpp` and
 bump-laying it out for `novaFurryXL_V160`, `yiffymix_v52XL` and
 `bananaSplitzXL_v6` gives identical 1,680 offsets:
-`model.diffusion_model.input_blocks.0.0.weight` at `slot_base+0x000DEAC00` in all
-three, final `out.2.weight` at `+0x132114200`, total `4897.101 MiB` at 512-byte
-alignment. File-level variance is real (2,513–2,518 total tensors, F16/BF16/F32
-mixes) and is entirely absorbed, because `allocate_storage_on` takes shapes from
-the module and normalises every floating tensor to `inference_dtype`.
+total `4897.101 MiB` at 512-byte alignment. File-level variance is real
+(2,513–2,518 total tensors, F16/BF16/F32 mixes) and is entirely absorbed, because
+`allocate_storage_on` takes shapes from the module and normalises every floating
+tensor to `inference_dtype`.
+
+> **VERIFIED IN CODE, and one detail here was wrong.** `tools/layout_check.cpp`
+> (built by default, run it any time) walks the real `SDXLUNetImpl` and confirms
+> **1,680 tensors / 4,897.101 MiB** — the total matches this paragraph exactly,
+> which is the claim that matters. But the *offsets* cited by an earlier draft
+> were **file-order**, not module-order: it named
+> `model.diffusion_model.input_blocks.0.0.weight` at `+0x000DEAC00` and
+> `out.2.weight` at `+0x132114200`. The actual `named_parameters()` walk — the
+> one `allocate_storage_on` performs and therefore the one that defines the
+> layout — starts at **`time_embed.0.weight` @ +0x0** and ends at
+> **`out.2.bias` @ +0x132119a00**. Use those. The discrepancy is precisely the
+> file-order-vs-module-order distinction this section exists to insist on, so
+> quoting file offsets for a module-ordered layout was self-undermining.
+>
+> The other figures from the same run, at fp16: `clip_g` 389 tensors /
+> 1,324.958 MiB, `clip_l` 196 / 234.719 MiB, `vae` (with encoder) 248 /
+> 159.569 MiB. The 248-tensor count matches; the **319.1 MiB** quoted above for
+> the VAE is its **fp32** size (159.569 × 2), so it is a file-dtype figure rather
+> than a device figure at `inference_dtype`.
 
 **Where it does NOT hold, and why `Family` alone is the wrong key.** Two LTX 2.3
 NVFP4 checkpoints in `models/ltx23` — `sulphur-2-ltx-2.3-distill-nvfp4` (8,635
@@ -3274,7 +3292,7 @@ nothing is tabulated, and nothing downstream waits on it.
 
 ### Step 5 — own weights
 - **Pass, and this is the headline test:** load checkpoint A into slot S, log
-  `fb-slot-layout dev=N slot=S key=sdxl/unet hash=<h> n=1680 first=+0x000DEAC00 last=+0x132114200 bump=4897.101MiB`;
+  `fb-slot-layout dev=N slot=S key=sdxl/unet hash=<h> n=1680 first=time_embed.0.weight@+0x0 last=out.2.bias@+0x132119a00 bump=4897.101MiB`;
   evict; load checkpoint B; the **identical** line, byte for byte, for all 53
   installed SDXL checkpoints.
 - **Pass:** `fb-slot-reset dev=N slot=S reclaimed=<n>/<n> bytes=<B> zeroed=<B>` —

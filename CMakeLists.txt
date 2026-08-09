@@ -282,9 +282,6 @@ add_library(foxburrow_core STATIC
     src/unet.cpp
     src/upscaler_cache.cpp
     src/vae.cpp
-    src/wan_dit.cpp
-    src/wan_vae.cpp
-    src/wan_pipeline.cpp
     src/gemma3_tokenizer.cpp
     src/gemma3_encoder.cpp
     src/ltx_text.cpp

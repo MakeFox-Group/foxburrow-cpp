@@ -412,7 +412,6 @@ ModelRef GenerateJob::primary_model() const {
         case ModelFamily::ZImage: sk = ModelSubkind::ZImageS3Dit; break;
         case ModelFamily::Flux2:  sk = ModelSubkind::Flux2Dit;    break;
         case ModelFamily::Anima:  sk = ModelSubkind::AnimaDit;    break;
-        case ModelFamily::Wan:    sk = ModelSubkind::WanDit;      break;
         case ModelFamily::LTX:    sk = ModelSubkind::LtxDit;      break;
         case ModelFamily::MinimaxH3: sk = ModelSubkind::H3Dit;   break;
         default:                  sk = ModelSubkind::Unknown;     break;
@@ -440,7 +439,6 @@ std::size_t GenerateJob::expected_vram_cost(const Gpu& g) const {
             case ModelFamily::ZImage: return 6ull  * 1024 * 1024 * 1024;
             case ModelFamily::Flux2:  return 14ull * 1024 * 1024 * 1024;
             // Wan: the fp16 DiT alone is 9.6 GiB and the decode peaks past 15.
-            case ModelFamily::Wan:    return 15ull * 1024 * 1024 * 1024;
             // LTX: the DiT alone is 13.9 GiB resident and 720p peaks 15.32.
             case ModelFamily::LTX:    return 16ull * 1024 * 1024 * 1024;
             // H3: the DiT is 11.9 GiB packed and the text encoder's streaming
@@ -485,7 +483,6 @@ bool GenerateJob::decomposes() const {
         case ModelFamily::ZImage:
         case ModelFamily::Flux2:
         case ModelFamily::Anima:  return true;   // Anima decomposes into the same stage DAG (AnimaStageDecomposer)
-        case ModelFamily::Wan:    return true;   // Wan video decomposes into WanStageDecomposer's six-stage DAG
         case ModelFamily::LTX:    return true;   // LTX video decomposes into LtxStageDecomposer's five-stage DAG
         // H3 has no atomic path at all: its generate() throws, because video and
         // audio decode are siblings in the DAG rather than a chain.

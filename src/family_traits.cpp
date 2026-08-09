@@ -145,16 +145,10 @@ void register_builtin_families(FamilyRegistry& r) {
                        + vram_coeff::kH3AudioVaeBytes;
         }});
 
-    // ---- Wan -------------------------------------------------------------
-    r.register_family({
-        ModelFamily::Wan, "wan_dit_sample", {"wan"},
-        {S::WanDit, S::WanUmT5, S::WanVae},
-        [](const GpuClass& gc) {
-            const std::size_t dit = gc.fp8_tensorcores
-                ? vram_coeff::kWanDitBytesFp8
-                : vram_coeff::kWanDitBytesFp16;
-            return dit + vram_coeff::kWanUmT5Bytes;
-        }});
+    // Wan is NOT registered (plan section 0.7). Registration is what advertises
+    // a capability and what makes a family discoverable, so leaving the row here
+    // would offer work the burrow can no longer do: the pipeline, the stages and
+    // the decomposer are all gone.
 }
 
 FamilyRegistry::FamilyRegistry() { register_builtin_families(*this); }

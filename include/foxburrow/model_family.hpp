@@ -16,7 +16,9 @@ enum class ModelFamily {
     ZImage,
     Flux2,        // FLUX.2-klein (9B and 4B), rectified-flow DiT + BFL AE + Qwen3
     Anima,        // NVIDIA Cosmos-Predict2-2B DiT + llm_adapter + Qwen3-0.6B + Qwen-Image VAE
-    Wan,          // Wan 2.2 TI2V-5B video: umT5-XXL + Wan DiT + Wan 2.2 3D VAE + NVENC
+    // Wan is REMOVED (plan section 0.7). Not a gap in the numbering to fill:
+    // the family has no pipeline, no stages, no decomposer and no registration,
+    // so there is nothing for the label to name.
     LTX,          // LTX-2.3 22B video: Gemma 3 12B + connector + LTX DiT + TAEHV + NVENC
     MinimaxH3,    // MiniMax-H3 fl2va: Qwen3-VL-32B + packed audio+video DiT + two VAEs
 };
@@ -28,7 +30,6 @@ inline std::string_view family_to_string(ModelFamily f) {
         case ModelFamily::ZImage: return "zimage";
         case ModelFamily::Flux2:  return "flux2";
         case ModelFamily::Anima:  return "anima";
-        case ModelFamily::Wan:    return "wan";
         case ModelFamily::LTX:    return "ltx";
         case ModelFamily::MinimaxH3: return "h3";
         case ModelFamily::Unknown:
@@ -42,7 +43,6 @@ inline ModelFamily family_from_string(std::string_view s) {
     if (s == "zimage") return ModelFamily::ZImage;
     if (s == "flux2")  return ModelFamily::Flux2;
     if (s == "anima")  return ModelFamily::Anima;
-    if (s == "wan")    return ModelFamily::Wan;
     if (s == "ltx")    return ModelFamily::LTX;
     if (s == "h3")     return ModelFamily::MinimaxH3;
     return ModelFamily::Unknown;

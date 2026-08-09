@@ -22,24 +22,16 @@ struct AnimaTuning {
     int   fbcache_taylor_order  = 1;       // FBCache TaylorSeer forecast order (0=freeze,1=linear,2=quad)
 };
 
-// Wan 2.2 (TI2V-5B video) family knobs — INI [wan] section.
-// How to choose fp8 for the Wan DiT. Auto is the default and the right answer
-// for a mixed fleet: fp8 is a FITTING decision, not a speed one — it is measurably
-// SLOWER (5080, 1280x704x121f: 4.6 s/step fp16 vs 6.4 s/step fp8) and exists only
-// because 9.6 GiB of fp16 weights plus a ~5.2 GiB activation does not fit a 12 GiB
-// card. A single fleet-wide flag is therefore wrong for one card or the other by
-// construction.
-enum class WanFp8Mode { Auto, On, Off };
-
-struct WanTuning {
-    // Auto: fp16 where it fits on that card, fp8 where it does not. On/Off force
-    // it. See WanPipeline::fp8_enabled for the budget arithmetic.
-    WanFp8Mode fp8_mode = WanFp8Mode::Auto;
-};
+// WanTuning / WanFp8Mode are GONE with the Wan family (plan section 0.7).
+//
+// Worth keeping the finding they encoded, because it generalises: fp8 for that
+// DiT was a FITTING decision, not a speed one — measurably SLOWER (5080,
+// 1280x704x121f: 4.6 s/step fp16 vs 6.4 s/step fp8) and worth it only because
+// 9.6 GiB of fp16 weights plus a ~5.2 GiB activation did not fit a 12 GiB card.
+// Any future "just use fp8, it is faster" should be met with a measurement.
 
 struct RuntimeTuning {
     AnimaTuning anima;
-    WanTuning   wan;
     int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead
     // [defaults] block_probe: log the first parameter of the first few streamed
     // DiT blocks right after the prefetcher's load event retires. Off by

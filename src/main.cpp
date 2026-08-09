@@ -498,15 +498,6 @@ int main(int argc, char** argv) {
             rt.anima.fbcache_warmup         = ini.anima.fbcache_warmup;
             rt.anima.fbcache_max_consec_skips = ini.anima.fbcache_max_consec_skips;
             rt.anima.fbcache_taylor_order   = ini.anima.fbcache_taylor_order;
-            {   // "auto" (default) decides per card; on/off force it fleet-wide.
-                std::string v = ini.wan.fp8;
-                std::transform(v.begin(), v.end(), v.begin(),
-                               [](unsigned char ch) { return std::tolower(ch); });
-                rt.wan.fp8_mode =
-                    (v == "on"  || v == "true"  || v == "1") ? foxburrow::WanFp8Mode::On  :
-                    (v == "off" || v == "false" || v == "0") ? foxburrow::WanFp8Mode::Off :
-                                                               foxburrow::WanFp8Mode::Auto;
-            }
             rt.prefetch_depth_override      = ini.defaults.prefetch_depth_override;
             rt.block_probe                  = ini.defaults.block_probe;
             rt.arena_verify                 = ini.defaults.arena_verify;

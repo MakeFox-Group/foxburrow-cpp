@@ -34,7 +34,6 @@
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
-#include "foxburrow/wan_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/t5_tokenizer.hpp"
@@ -1156,14 +1155,9 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 p = std::move(ap);
                 break;
             }
-            case ModelFamily::Wan: {
-                if (!umt5_tok) throw std::runtime_error("Wan requested but umT5 tokenizer not loaded");
-                // Resident-load, one component at a time: umT5 (6.2 GiB), the DiT
-                // (9.6/5.2 GiB) and the VAE (1.35 GiB) do NOT co-fit, so the stage
-                // DAG + the VRAM ledger sequence them (see wan_pipeline.hpp).
-                p = std::make_unique<WanPipeline>(w->device, c10::kBFloat16, *umt5_tok);
-                break;
-            }
+            // ModelFamily::Wan is REMOVED (plan section 0.7) -- no pipeline, no
+            // case. A request naming a Wan model now falls through to the
+            // default below and is rejected by name rather than half-served.
             case ModelFamily::MinimaxH3: {
                 // Same resident-one-at-a-time story as LTX, inverted: here the
                 // TEXT ENCODER streams (25B params would be ~50 GiB dequantised)
@@ -1640,7 +1634,6 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         (family == ModelFamily::ZImage) ? "zimage"
       : (family == ModelFamily::Flux2)  ? "flux2"
       : (family == ModelFamily::Anima)  ? "anima"
-      : (family == ModelFamily::Wan)    ? "wan"
       : (family == ModelFamily::LTX)    ? "ltx"
       : (family == ModelFamily::MinimaxH3) ? "h3"
       : "sdxl";
@@ -1713,14 +1706,6 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         auto te_e  = registry_->first_anima_text_encoder();
         if (!vae_e) throw std::runtime_error("Anima: no Qwen-Image VAE file in registry");
         if (!te_e)  throw std::runtime_error("Anima: no Qwen3-0.6B text encoder in registry");
-        bundle.vae          = SafetensorsFile::open(vae_e->path);
-        bundle.text_encoder = SafetensorsFile::open(te_e->path);
-    } else if (family == ModelFamily::Wan) {
-        bundle.primary = SafetensorsFile::open(entry->path);
-        auto vae_e = registry_->first_wan_vae();
-        auto te_e  = registry_->first_wan_text_encoder();
-        if (!vae_e) throw std::runtime_error("Wan: no Wan 2.2 VAE file in registry");
-        if (!te_e)  throw std::runtime_error("Wan: no umT5-XXL text encoder in registry");
         bundle.vae          = SafetensorsFile::open(vae_e->path);
         bundle.text_encoder = SafetensorsFile::open(te_e->path);
     } else if (family == ModelFamily::MinimaxH3) {

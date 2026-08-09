@@ -149,7 +149,7 @@ struct ModelType {
     [[nodiscard]] static std::vector<ModelType> all() {
         static constexpr ModelFamily kFamilies[] = {
             ModelFamily::SDXL,  ModelFamily::SD15,  ModelFamily::ZImage,
-            ModelFamily::Flux2, ModelFamily::Anima, ModelFamily::Wan,
+            ModelFamily::Flux2, ModelFamily::Anima,
             ModelFamily::LTX,   ModelFamily::MinimaxH3,
         };
         static constexpr ModelRole kRoles[] = {

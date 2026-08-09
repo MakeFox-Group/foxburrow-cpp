@@ -139,9 +139,6 @@ inline ModelFamily family_of(ModelKind k) {
         case ModelKind::AnimaDiT:
         case ModelKind::AnimaVAE:
         case ModelKind::AnimaTextEncoder:  return ModelFamily::Anima;
-        case ModelKind::WanDiT:
-        case ModelKind::WanVAE:
-        case ModelKind::WanTextEncoder:    return ModelFamily::Wan;
         case ModelKind::LtxDiT:
         case ModelKind::LtxTAE:
         case ModelKind::LtxTextEncoder:

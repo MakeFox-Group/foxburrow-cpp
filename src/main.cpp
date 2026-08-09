@@ -1520,6 +1520,26 @@ int main(int argc, char** argv) {
         // A function pointer rather than a std::function so cuda_arena.cpp stays
         // free of foxburrow and libtorch types. This whole bridge disappears
         // when the ledger does: then the slot IS residency.
+        // Everything resident and unpinned, so the allocator can evict by NEED
+        // rather than by which loader happened to give a component a slot.
+        // Policy pins (a config-pinned tagger) are excluded because nothing
+        // releases them; a stage pin is excluded because a live forward is
+        // reading those bytes right now. Nothing else is protected -- not the
+        // family, not the engine, not which cache is holding it.
+        fb::set_evictable_lister([](int device,
+                                    std::vector<std::pair<std::string, std::size_t>>& out) {
+            if (!foxburrow::Gpus::initialised()) return;
+            auto& gpus = foxburrow::Gpus::instance();
+            for (std::size_t i = 0; i < gpus.card_count(); ++i) {
+                auto& card = gpus.card(static_cast<int>(i));
+                if (card.cuda_index() != device) continue;
+                for (const auto& e : card.residency_snapshot()) {
+                    if (e.pinned || e.policy_pinned) continue;
+                    out.emplace_back(e.label, e.bytes);
+                }
+                return;
+            }
+        });
         fb::set_arena_verify(ini.defaults.arena_verify);
         if (ini.defaults.arena_verify)
             spdlog::warn("[fb-arena] arena_verify is ON — every allocation is "

@@ -12,6 +12,104 @@ by reading the tree at `~/dev/foxburrow-cpp`. Line numbers are given for both.
 library policy remains — not because we disable it, but because the algorithms it
 parameterises are ones we no longer run.
 
+---
+## §0 NON-NEGOTIABLES — read before touching anything
+
+These are requirements, not preferences. Each one is here because it was
+violated during execution and cost real debugging time. If an implementation
+choice contradicts anything in this section, the implementation is wrong.
+
+### §0.1 ONE loading path. Every engine. No exceptions.
+
+There is exactly **one** function that gives a module its device storage, and
+every engine calls it. Not "SDXL's version and Z-Image's version". Not "a
+special one for the streamer". One.
+
+This was violated and it generated bugs directly:
+
+- `zimage_pipeline.cpp` had a private copy of `allocate_storage_on` that opened
+  neither `LifetimeScope(Weights)` nor `WeightTenantScope`. Its weights inherited
+  the enclosing stage's Transient lifetime and were reset at the next stage
+  boundary while the module still pointed at them, and its slot could not be
+  named, pinned, or refilled. Black frames.
+- `VAECache::materialise` called the shared function but opened no tenant scope,
+  so the VAE occupied an ANONYMOUS slot — unpinnable, unrecognisable on refill,
+  and reaped underneath live tensors. Black frames.
+- `BlockPrefetcher::allocate_storage_` is a third copy.
+
+A per-family loader is not a shortcut; it is a guarantee that the next invariant
+added to the shared path silently does not apply to that family.
+
+### §0.2 Streaming is a property of the ALLOCATOR, not of an engine
+
+Any component of any engine can be streamed: an SDXL UNet, an LTX DiT, a text
+encoder, **a VAE**. On a 2 GB card SDXL streams its UNet, and nothing about that
+is an SDXL feature — it is the allocator answering "this does not fit resident"
+the same way it would for any other module.
+
+Consequences, all mandatory:
+
+- `RingSlot` (§1.13) is the single streaming mechanism, reachable from the shared
+  loading path, keyed by layout — not by family, not by component kind.
+- Resident-vs-streamed is decided **by fit**, from the arena's own capacity
+  figures. It is never hardcoded per engine and never inferred from the model's
+  name. `always_stream` remains only as a debugging override.
+- No engine implements block windows, prefetch depth, or per-block allocation
+  itself. Depth is a `SizeClass` property; the window is a ring.
+
+### §0.3 Eviction is type-agnostic. Evict until it fits.
+
+We control the entire VRAM space. **The type of the object is never a factor.**
+A model that no live stage is using is evictable — whatever engine it belongs
+to, whichever loader created it, whichever cache is holding it, resident or
+streamed, same family or different.
+
+The only things that protect bytes:
+
+1. a **stage pin** — a live forward is reading them right now;
+2. a **policy pin** — configuration says keep this resident and nothing releases
+   it.
+
+Nothing else. Not "it is a different family", not "a cache still references it",
+not "the pipeline has not been shed". If a request does not fit, evict — largest
+first, repeatedly — until it does, and only then report failure.
+
+This was violated: `plan_reclaim` named **slot occupants only**, which in
+practice meant SDXL only, because the block-streamed families are band-backed.
+Z-Image, Anima and Flux2 were invisible to reclaim, accumulated until the card
+was full, and a job OOMed with gigabytes of idle models resident.
+
+### §0.4 Configuration is INI. Always.
+
+No environment variables — not for tunables, not for diagnostics, not
+temporarily during a bisect. No command-line test flags. No "test modes" built
+into the binary. `[defaults]` in the INI, or it does not exist.
+
+### §0.5 Testing is over the WS API, as the bot drives it
+
+The daemon is exercised the way production exercises it: a WS client submitting
+jobs. Not a REST-only harness, not a CLI entry point, not a self-test binary.
+Diagnostics needed by a test are passed through the API or read from the log.
+
+And test the REAL configurations, which are multi-lane. A 5090 runs four
+parallel lanes — e.g. `sdxl:4 anima:2 ltx:1 h3:1`. Single-job, single-lane
+testing does not exercise the arena the way production does: concurrent stages
+on one card are what make pins, reclaim and lane bands load-bearing.
+
+### §0.6 A diagnostic that syncs is not a diagnostic
+
+Probes that read tensor values call `.item()`, which synchronises — and a
+race does not survive a sync. Value-reading probes reported healthy weights and
+healthy activations at every point of a corrupted Z-Image forward, and sent the
+investigation downstream three times: to the block stack, to the DiT return, to
+the stage bus, to the sampler. Every one of those conclusions was an artifact of
+the measurement.
+
+Diagnostics inside a suspected race must be **device-side**: OR a flag into a
+tensor and read it once, after the work, where a sync happens anyway.
+
+---
+
 **What changed from the first draft, and why.** Four recon passes over libtorch
 and the tree, and six per-engine simulations against production data, invalidated
 five load-bearing claims in the original note. They are corrected in place below
@@ -1316,6 +1414,13 @@ with each block's own compute transients. On a lane band the frees arrive out of
 order by construction (block *k+2* is allocated before block *k* is freed) and on
 the wrong stream. In a bump slot the slot must be sized for the whole model,
 defeating streaming entirely.
+
+**This is the ONLY streaming mechanism in the tree** (§0.2), and it is not
+specific to the four families in the table above. Those are merely the ones that
+stream *today*. The ring is keyed by layout and reachable from the shared
+loading path, so an SDXL UNet on a 2 GB card streams through exactly this, as
+does a text encoder, as does a VAE. Any engine that grows its own block window
+is a bug.
 
 **Decision: a `RingSlot` of `lookahead+1` fixed sub-slots**, sized at the largest
 block's device footprint, indexed `(block_index % ring_depth)`, with the block's

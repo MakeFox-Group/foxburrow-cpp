@@ -63,6 +63,18 @@ bool (*g_evict_hook)(int, const std::string&) = nullptr;
 bool g_arena_verify = false;
 void set_arena_verify(bool on) noexcept { g_arena_verify = on; }
 
+namespace {
+EvictableLister g_evictable_lister = nullptr;
+}  // namespace
+
+void set_evictable_lister(EvictableLister fn) noexcept { g_evictable_lister = fn; }
+
+void list_evictable(int device,
+                    std::vector<std::pair<std::string, std::size_t>>& out) noexcept {
+    out.clear();
+    if (g_evictable_lister != nullptr) g_evictable_lister(device, out);
+}
+
 void set_slot_evict_hook(bool (*fn)(int, const std::string&)) noexcept {
     g_evict_hook = fn;
 }
@@ -589,6 +601,16 @@ Band::DrainReport Band::drain() noexcept {
 // WeightSlot
 // ---------------------------------------------------------------------------
 
+std::optional<Span> RingSlot::bump(std::size_t bytes) noexcept {
+    if (active_ == kNoEntry || depth_ == 0) return std::nullopt;
+    const std::size_t need = align_up(bytes);
+    std::size_t& cur = bump_[active_];
+    if (need > entry_bytes_ - cur) return std::nullopt;   // entry undersized
+    Span out{span_.base + static_cast<std::size_t>(active_) * entry_bytes_ + cur, need};
+    cur += need;
+    return out;
+}
+
 std::optional<Span> WeightSlot::bump(std::size_t bytes) noexcept {
     const std::size_t need = align_up(bytes);
     if (need > span_.bytes - bump_) return std::nullopt;
@@ -708,6 +730,47 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     p.refill     = sl.occupied() && sl.tenant() != tenant;
     if (p.refill) p.must_evict = sl.tenant();
     return p;
+}
+
+bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes) {
+    if (!carved() || depth == 0 || entry_bytes == 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& r : rings_) if (r.key() == key) return true;
+
+    const std::size_t want = align_up(entry_bytes, kSlotAlign) * depth;
+    auto span = weights_.alloc(want, Band::Grow::Low);
+    if (!span) span = middle_.alloc(want, Band::Grow::Low);
+    if (!span) {
+        reap_free_slots_locked_();
+        span = weights_.alloc(want, Band::Grow::Low);
+        if (!span) span = middle_.alloc(want, Band::Grow::Low);
+    }
+    if (!span) return false;
+    rings_.emplace_back(key, *span, depth, align_up(entry_bytes, kSlotAlign));
+    spdlog::info("[fb-ring] dev={} key=0x{:x} depth={} entry={} MiB total={} MiB",
+                 device_, key, depth, entry_bytes >> 20, span->bytes >> 20);
+    return true;
+}
+
+void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index) noexcept {
+    if (!carved()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& r : rings_)
+        if (r.key() == key) { r.begin_block(block_index); ring_filling_ = key; return; }
+}
+
+void Arena::end_ring_block() noexcept {
+    if (!carved()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& r : rings_) if (r.key() == ring_filling_) r.end_block();
+    ring_filling_ = 0;
+}
+
+std::size_t Arena::ring_bytes_for(LayoutKey key) const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& r : rings_) if (r.key() == key) return r.capacity();
+    return 0;
 }
 
 void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
@@ -972,6 +1035,16 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             break;
         case Lifetime::Weights:
         case Lifetime::Ring:
+            // Inside a streamed block, weights come from THE RING ENTRY for that
+            // block index. Same index, same bytes, every cycle -- which is what
+            // turns a streamed forward's ~283,000 alloc/free pairs into zero.
+            if (ring_filling_ != 0) {
+                for (auto& r : rings_) {
+                    if (r.key() != ring_filling_ || !r.filling()) continue;
+                    if (auto s = r.bump(bytes)) return s;
+                    break;   // entry undersized: fall through to the bands
+                }
+            }
             // Inside a fill, weights come from THE SLOT, so the walk reproduces
             // the previous layout exactly and a swap costs no allocation.
             if (filling_key_ != 0) {
@@ -1180,6 +1253,11 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
             if (base >= lo && base < lo + sl.span().bytes) return true;
         }
     }
+    // Ring bytes are reclaimed the same way slot bytes are: wholesale, by the
+    // next begin_block resetting that entry's cursor. An individual free inside
+    // a ring entry has nothing to do -- and routing it to a band would hand the
+    // band a block it never issued.
+    for (const auto& r : rings_) if (r.owns(base)) return true;
 
     // DEFER if another stream has touched these bytes. The CPU being done with
     // a block says nothing about the copy stream that is still reading it.

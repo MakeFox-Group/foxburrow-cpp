@@ -203,14 +203,40 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     in_reclaim = true;
                     struct Guard { bool& f; ~Guard() { f = false; } } _g{in_reclaim};
 
-                    const auto victims = a->plan_reclaim(n);
-                    std::size_t retired = 0;
-                    for (const auto& v : victims) {
-                        // Only release the slot when the owner CONFIRMS its
-                        // bytes are gone. A decline means a module is still
-                        // being forwarded through and its tensors still point
-                        // here; taking the slot anyway is the black render.
-                        if (notify_slot_evicted(dev, v) && a->evict_tenant(v)) ++retired;
+                    // EVICT UNTIL IT FITS, and do not care what the bytes are.
+                    //
+                    // This used to name SLOT occupants only, which quietly meant
+                    // "SDXL only": a slot is what a component gets when it loads
+                    // through allocate_storage_on, and the families that stream
+                    // their blocks or load through load_into are band-backed. So
+                    // reclaim could not see Z-Image, Anima or Flux2 at all, never
+                    // evicted them, and they accumulated until a job that needed
+                    // room OOMed with gigabytes of idle models resident.
+                    //
+                    // The type of the object was never the question. We own the
+                    // whole VRAM space; a model no live stage has pinned is
+                    // evictable, whatever loaded it and whichever engine it
+                    // belongs to. Slots first only because a slot eviction is
+                    // cheaper to undo (a refill costs no allocation), then every
+                    // other resident tenant, largest first, until the ask is
+                    // covered.
+                    std::size_t retired = 0, freed_est = 0;
+                    auto take = [&](const std::string& v, std::size_t bytes) {
+                        if (!notify_slot_evicted(dev, v)) return;   // owner declined
+                        (void)a->evict_tenant(v);                   // no-op if band-backed
+                        ++retired;
+                        freed_est += bytes;
+                    };
+                    for (const auto& v : a->plan_reclaim(n)) take(v, 0);
+                    if (freed_est < n) {
+                        std::vector<std::pair<std::string, std::size_t>> rest;
+                        list_evictable(dev, rest);
+                        std::sort(rest.begin(), rest.end(),
+                                  [](const auto& x, const auto& y) { return x.second > y.second; });
+                        for (const auto& [name, bytes] : rest) {
+                            if (freed_est >= n) break;
+                            take(name, bytes);
+                        }
                     }
                     const std::size_t reaped = a->reap_free_slots();
                     if (retired > 0 || reaped > 0) {

@@ -119,6 +119,26 @@ private:
 // The hook returns TRUE only if the tenant's bytes are genuinely released. A
 // false is the owner declining because something is still forwarding through
 // that module, and it must be honoured -- see ComponentTenancy::unload.
+// EVERY RESIDENT TENANT IS A CANDIDATE, not just the ones holding a slot.
+//
+// plan_reclaim can only see the slot table, and a slot is what a component gets
+// when it loads through allocate_storage_on. Families that build their device
+// tensors another way -- Z-Image, Anima and Flux2 stream their blocks, the VAEs
+// load through load_into -- are BAND-backed, so reclaim could not name them and
+// therefore never evicted them. They accumulated until the card was full, and a
+// job that needed room got an OOM while gigabytes of models nothing was running
+// sat resident.
+//
+// Family is not the question and never was: a model no live stage is using is
+// evictable, whatever loaded it and whatever engine it belongs to. This hook
+// lets the allocator ask residency for that list -- unpinned tenants, largest
+// first -- without cuda_arena.cpp learning any foxburrow types.
+using EvictableLister = void (*)(int device,
+                                 std::vector<std::pair<std::string, std::size_t>>& out);
+void set_evictable_lister(EvictableLister fn) noexcept;
+void list_evictable(int device,
+                    std::vector<std::pair<std::string, std::size_t>>& out) noexcept;
+
 // Arm the overlap assertion (see Band::verify_no_overlap_). Startup only.
 extern bool g_arena_verify;
 void set_arena_verify(bool on) noexcept;
@@ -277,6 +297,73 @@ private:
 // the hash IS the structural identity, and it is computed from the module the
 // loader is about to fill, so nothing has to be plumbed down to reach it.
 using LayoutKey = std::uint64_t;
+
+// ---------------------------------------------------------------------------
+// RingSlot — block streaming, for ANY component of ANY engine
+// ---------------------------------------------------------------------------
+//
+// A streamed component cycles a small window of blocks through VRAM while the
+// rest of it lives on the host. Done with ordinary allocations that is the worst
+// traffic the arena sees: a streaming LTX forward is 5,664 weight allocations
+// and 5,664 frees, ~283,000 alloc/free pairs per job, freed OUT OF ORDER by
+// construction (block k+2 is allocated before block k is freed) and on a
+// different stream from the one that reads them.
+//
+// The ring makes that traffic disappear. `depth` fixed sub-slots, each sized at
+// the largest block's footprint, indexed by (block_index % depth), with a
+// block's parameters bump-allocated inside its entry in named_parameters()
+// order. Same block index always lands on the same bytes, so a streamed forward
+// costs ZERO allocations after the first cycle and the streamed footprint is
+// exactly depth x max_block_bytes -- a number you can put in an admission
+// decision, which a bump cursor can never give you.
+//
+// Deliberately NOT tied to an engine or a component kind. The arena owns the
+// whole VRAM space and does not care what is in it: a UNet, a DiT, a text
+// encoder and a VAE are all "a module made of blocks", and any of them can be
+// streamed when the card cannot hold it resident. That is the difference
+// between an allocator that supports streaming and four engines that each
+// implement it.
+class RingSlot {
+public:
+    RingSlot() = default;
+    RingSlot(LayoutKey key, Span span, std::uint32_t depth, std::size_t entry_bytes) noexcept
+        : key_(key), span_(span), depth_(depth), entry_bytes_(entry_bytes),
+          bump_(depth, 0) {}
+
+    [[nodiscard]] LayoutKey     key()   const noexcept { return key_; }
+    [[nodiscard]] Span          span()  const noexcept { return span_; }
+    [[nodiscard]] std::uint32_t depth() const noexcept { return depth_; }
+    [[nodiscard]] std::size_t   entry_bytes() const noexcept { return entry_bytes_; }
+    [[nodiscard]] std::size_t   capacity()    const noexcept { return span_.bytes; }
+    [[nodiscard]] bool          owns(std::uintptr_t p) const noexcept {
+        return span_.contains(p);
+    }
+
+    // Begin filling the entry for `block_index`. Resets that entry's cursor so
+    // the walk reproduces the same offsets it used last cycle.
+    void begin_block(std::uint64_t block_index) noexcept {
+        if (depth_ == 0) return;
+        active_ = static_cast<std::uint32_t>(block_index % depth_);
+        bump_[active_] = 0;
+    }
+    void end_block() noexcept { active_ = kNoEntry; }
+    [[nodiscard]] bool filling() const noexcept { return active_ != kNoEntry; }
+
+    // Hand out the next region inside the ACTIVE entry. Returns nullopt when the
+    // block does not fit its entry, which is a sizing error rather than an
+    // out-of-memory: the caller falls back to a band and the report says the
+    // entry was undersized.
+    [[nodiscard]] std::optional<Span> bump(std::size_t bytes) noexcept;
+
+private:
+    static constexpr std::uint32_t kNoEntry = 0xFFFFFFFFu;
+    LayoutKey                key_ = 0;
+    Span                     span_{};
+    std::uint32_t            depth_ = 0;
+    std::size_t              entry_bytes_ = 0;
+    std::vector<std::size_t> bump_;
+    std::uint32_t            active_ = kNoEntry;
+};
 
 class WeightSlot {
 public:
@@ -497,6 +584,22 @@ public:
     void commit_fill(const FillPlan& plan, const std::string& tenant) noexcept;
     void end_fill() noexcept;
 
+    // ---- block streaming, for any component -------------------------------
+    //
+    // Claim (or reuse) a ring for `key`, sized depth x entry_bytes. Idempotent:
+    // asking twice for the same layout returns the existing ring, so a streamed
+    // component costs its ring ONCE for the life of the process rather than per
+    // job. Returns false when the arena cannot find the span, and the caller
+    // falls back to ordinary band allocations -- slower, but correct.
+    bool ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes);
+
+    // Bracket one block's fill. Between these, Weights/Ring allocations on this
+    // thread come from the ring entry for `block_index` and cost nothing.
+    void begin_ring_block(LayoutKey key, std::uint64_t block_index) noexcept;
+    void end_ring_block() noexcept;
+
+    [[nodiscard]] std::size_t ring_bytes_for(LayoutKey key) const noexcept;
+
     // ---- reclaim: making room instead of refusing ------------------------
     //
     // "If libtorch needs a workspace, it asks us for what it wants, we evict
@@ -569,6 +672,10 @@ private:
     Span               span_{};
     std::vector<Band>      lanes_;
     std::vector<WeightSlot> slots_;    // LEFT edge, fixed, one per layout
+    // Streaming windows, one per streamed layout. Same left-edge reasoning as
+    // slots: long-lived, so they must not sit between two transient regions.
+    std::vector<RingSlot>   rings_;
+    LayoutKey               ring_filling_ = 0;
     // The layout being filled, by KEY rather than by index. Reaping empty slots
     // erases vector elements and shifts every index after them, so an index here
     // would silently start pointing at a different slot -- the same class of bug

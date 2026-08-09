@@ -24,6 +24,19 @@ and called out here so nobody implements the old version from memory:
 | three lifetimes (Weights / Transient / Foreign) | **seven** are needed; four of them (Workspace, Pool, Job, Retained) have real, measured, unavoidable users in this tree | §1.3 |
 | unimplemented slots throw a named error | slots 30/31/32/33/34 are called unconditionally by `at::cuda::MemPool`, which `src/tagger_cache.cpp:75` constructs per tagger-capable device. Throwing there is a **first-tag hard failure on every card** that passes a quiet smoke test | §2 |
 
+**Second correction pass — six more, all verified against the tree.** These were
+introduced by the expansion itself, so they are *not* in the table above and are
+the ones most likely to be implemented from stale memory:
+
+| claim as written | reality | where |
+|---|---|---|
+| cuBLAS workspaces are "immortal" | `clearCublasWorkspaces()` / `clearCublasWorkspacesForStream()` are public (`ATen/cuda/CUDAContextLight.h:90-91`) and both workspace maps are directly reachable (`:97-98`). The band is a **legitimate eviction target**. The word is also reserved in this tree for describing leaks | §1.3 |
+| `scalar_type_size` is dead, delete at step 0 | 4 live callers in `cost_model.cpp`, inside four `cost_formulas::*` functions that have **9 live call sites** across `pipeline.cpp`, `sdxl_helpers.cpp`, `ltx_pipeline.cpp`. Deleting it breaks the build at step 0 in three TUs | §4.A |
+| `setAllocatorSettings` "configures nothing", remove at step 4 | it calls `parseArgs` → stores `max_split_size_` (`AllocatorConfig.h:342`, read at `:180-181`) plus a device hook. It tunes stock's block splitting — and step 4's own text says **weights still come from stock**. Moves to step 5 | §4.B2 |
+| fragmentation subsystem removed at step 5 | G10 arms at the **carve** (step 4), not the weight swap: one partially-allocated arena segment inverts `PoolTruth` (`gpu_ledger.cpp:955-961`) regardless of weights. Moves *earlier*, to step 4 | §5 G10, §4.C |
+| Q1 measured on Glucose with `parallel_stages = 2` | unrunnable as configured: the 4070S is 12,282 MiB (< the 13,163 MiB under investigation) and denies `anima`; the 5090 denies `sdxl` **and** `anima` and runs `parallel_stages = 1`. A single-lane run answers the question anyway | §8 Q1 |
+| audit suite unaffected | five tests `require_grep` symbols this plan deletes. They fail *silently* — after the build is green | §4.H2 |
+
 ---
 
 ## 0. What this replaces, and why the win is not the one we first claimed
@@ -1510,7 +1523,7 @@ New files (all steps): `include/foxburrow/cuda_allocator.hpp`,
 
 ---
 
-### Step 0 — free deletions and the four ghosts (no allocator code)
+### Step 0 — free deletions (no allocator code)
 
 **Add:** nothing.
 
@@ -1682,17 +1695,50 @@ Weights still come from stock in this step: `Lifetime::Weights` allocations fall
 through to the forwarded path. That keeps the step small and keeps a working
 oracle (§5.2).
 
-**Remove, in the SAME commit — the four ghosts that keep succeeding while doing
+**Remove, in the SAME commit — the ghosts that keep succeeding while doing
 nothing:**
+
+> **`setAllocatorSettings` and `cuda_alloc_conf` are NOT in this list.** An
+> earlier draft removed them here on the rationale *"free function on a config
+> singleton we do not read; configures nothing."* That rationale is false, and
+> the step contradicts itself two paragraphs above: **weights still come from
+> stock in step 4.** `setAllocatorSettings`
+> (`~/libtorch/include/c10/core/AllocatorConfig.h:372`) calls
+> `AcceleratorAllocatorConfig::instance().parseArgs(env)`, which stores
+> `max_split_size_` (`:342`), read back through the accessor at `:180-181`, and
+> then fires `callDeviceConfigParserHook(env)` into the CUDA-specific parser. Our
+> `main.cpp:169` sets `max_split_size_mb:512`, which is precisely what governs
+> how stock splits blocks — for the 12 GiB of weight allocations still flowing
+> through it at this step. Deleting it here silently re-tunes the stock allocator
+> during the single riskiest window of the migration, and does so invisibly,
+> because the symptom would be fragmentation attributed to our new arena.
+> **These move to step 5**, in the same commit that takes weights off stock —
+> which is the first moment the word "ghost" is actually true.
 
 | what | where | why now |
 |---|---|---|
-| `setAllocatorSettings` ×2 + the `cuda_alloc_conf` INI key | `src/main.cpp:169`, `src/main.cpp:445`, `include/foxburrow/config.hpp:456`, `src/config.cpp:1116` | free function on a config singleton we do not read; keeps succeeding, configures nothing, and `src/main.cpp:107-150` is a long, carefully-reasoned comment that becomes a lie |
 | `attachOutOfMemoryObserver` body text | `src/main.cpp:1010-1019` | it promises *"runner backstop will hard-evict + retry"*; that ladder is deleted in step 7. Keep the registration (slot 46 must not throw), rewrite the message. |
 | `attachOomRejectionObserver` body text | `src/main.cpp:1030-1039` | same; note the arg order differs from slot 46 and `:1020-1029` documents a past bug from assuming they matched |
-| the `cudaMallocAsync` ban rationale | `src/main.cpp:118-120` | moot once we are the allocator |
 
-**Test / acceptance:** §6, step 4.
+**Remove, in the SAME commit — the entire fragmentation subsystem (§4 group C).**
+This is the hardest ordering constraint in the plan and it belongs *here*, at the
+carve, not at the weight swap. The instant `arena_carve_all()` runs and our
+`snapshot()` reports the arena, `PoolTruth`'s walk
+(`src/gpu_ledger.cpp:955-961`) sees one permanently-partially-allocated segment,
+reports `trapped` = the whole free arena and `releasable` = 0 forever, pins
+`fragmentation_ratio` at ~1.0, and fires `AllocatorFragmented` continuously into
+the escalation at `src/gpu_runner.cpp:816` — a `hard_teardown` at every job
+boundary on a perfectly healthy card. It does **not** wait for weights. See §5,
+G10, including the per-region-`snapshot()` alternative if group C ever has to
+survive this step.
+
+Note this also removes the uncommitted `PoolTruth` work currently in the tree
+(`src/gpu_ledger.cpp`); it is superseded, not merged.
+
+**Test / acceptance:** §6, step 4. Add explicitly: run one full job cycle and
+assert **zero** `AllocatorFragmented` events and zero `hard_teardown`
+schedules — this is the signal G10 predicts, and it is silent in a build that
+merely compiles.
 
 **Revert:** INI flag; restart. Note the arena's `cudaMalloc` is not returned on
 revert — see the "revertible" rule above.
@@ -1724,9 +1770,29 @@ revert — see the "revertible" rule above.
   that will now never arrive, so it retries forever. Both must be rewritten to
   **ask the arena for the pool's slot size**.
 
-**Remove:** in the **same commit**, the fragmentation subsystem — see §5.2. This
-is the one place in the whole plan where wrong sequencing produces an actively
-destructive running system rather than a compile break.
+**Remove — the stock-allocator tuning, which becomes a ghost only now** (moved
+from step 4; see the note there for why removing it earlier is a live behaviour
+change). The fragmentation subsystem is **not** removed here — it moved *earlier*,
+to step 4, because G10 arms at the carve and not at the weight swap (§5, G10):
+
+| what | where |
+|---|---|
+| `setAllocatorSettings` ×2 | `src/main.cpp:169`, `src/main.cpp:445` |
+| `[defaults] cuda_alloc_conf` | `include/foxburrow/config.hpp:456`, `src/config.cpp:1116` |
+| the rationale comment block, incl. the `cudaMallocAsync` ban | `src/main.cpp:107-150`, `:118-120` |
+
+Order within the commit matters: weights must be served from slots *before* the
+`max_split_size_mb:512` setting is dropped, otherwise there is a window — however
+brief, and it spans process startup — where stock serves weights untuned. Since
+both land in one commit this is a code-ordering constraint inside `main.cpp`, not
+a scheduling one: the removal sits after `arena_carve_all()` and after the slot
+table is live.
+
+**Config compatibility:** deleting the INI key is a hard-fail for any deployment
+that still sets it — this is exactly the class of break that took prod down when
+`checkpoint_gib` was retired. `cuda_alloc_conf` must be **accepted and ignored
+with a warning** for one release, not removed from the parser. Grep every
+deployed `foxburrow.ini` (Maltose, Sucrose, Glucose) before this step, not after.
 
 **Test / acceptance:** §6, step 5.
 
@@ -1897,19 +1963,48 @@ Each entry: symbol, `file:line` for declaration and definition, callers, and
 | `GpuLedger::available_reuse` | `gpu_ledger.hpp:564` | `gpu_ledger.cpp:1573-1584` | none |
 | `GpuLedger::reserve_activation` | `gpu_ledger.hpp:583-586` | `gpu_ledger.cpp:2023-2035` | none |
 | `honest_floor::PollGeneration`, `poll_generation()` | `honest_floor.hpp:56-77` | bump at `gpu_ledger.cpp:1511` | none |
-| `MeasurementStore`, `CostKey`, `CostKeyHash`, `resolve_activation_bytes`, `scalar_type_size`, `canonical_shape_hash` | `cost_model.hpp:369-419,491-493` | `cost_model.cpp:70-236` | none — `init()` has no caller |
+| `MeasurementStore`, `CostKey`, `CostKeyHash`, `canonical_shape_hash`, `resolve_activation_bytes` | `cost_model.hpp:369-419` | `cost_model.cpp:70-236` | none — `init()` has no caller, and no reference to any of these exists outside `cost_model.*` |
+
+**`scalar_type_size` does NOT go with them.** An earlier draft folded it into the
+row above on the strength of `MeasurementStore::init()` being uncalled. It is a
+leaf helper of a layer that *survives this entire plan*: 4 live callers at
+`cost_model.cpp:253,275,292,304`, one in each of the four `cost_formulas::*`
+activation-bytes formulas — and those formulas have 9 live call sites outside
+the file:
+
+| formula | live callers |
+|---|---|
+| `sdxl_unet_activation_bytes` | `pipeline.cpp:188` |
+| `sdxl_vae_decode_activation_bytes` | `sdxl_helpers.cpp:111,583`; `pipeline.cpp:1746,1751,2643` |
+| `ltx_vae_decode_activation_bytes` | `ltx_pipeline.cpp:1914` |
+| `clip_text_encode_activation_bytes` | `pipeline.cpp:204,205` |
+
+Deleting the row as written breaks the build at step 0 in three translation
+units. `scalar_type_size` and the whole `cost_formulas` namespace
+(`cost_model.hpp:427-445`) are **retained, unmodified, for the life of this
+plan** — they compute *seed* activation estimates for the scheduler, which is
+upstream of allocation and orthogonal to who owns the arena. The general lesson,
+which applies to every row in this section: a symbol's liveness must be
+established for *that symbol*, not inherited from the cluster it was listed with.
 | `StagePeakMeter::predicted` | `stage_peak_meter.hpp:21` | `stage_peak_meter.cpp:48-59` | none |
 
-### B. The four ghosts — remove with the swap (step 4)
+### B. The ghosts — two different steps, and the split is load-bearing
 
-| symbol | site | why it is a ghost |
+**B1 — remove at step 4 (transient swap):**
+
+| symbol | site | why it is a ghost at step 4 |
 |---|---|---|
-| `CUDACachingAllocator::setAllocatorSettings` | `src/main.cpp:169`, `:445` | free function on `CUDAAllocatorConfig`, a singleton we never read; keeps succeeding |
-| `[defaults] cuda_alloc_conf` | `config.hpp:456`, `src/config.cpp:1116`, doc block `src/main.cpp:107-150` | parameterises a dead allocator |
 | OOM-observer message text | `src/main.cpp:1010-1019`, `:1030-1039` | names a ladder that step 7a deletes. Registration stays (slots 46/47 must not throw). |
-| `cudaMallocAsync` ban rationale | `src/main.cpp:118-120` | moot |
 
-### C. Fragmentation subsystem — remove with step 5, as ONE unit
+**B2 — remove at step 5 (weight swap), NOT step 4:**
+
+| symbol | site | why it is a ghost only at step 5 |
+|---|---|---|
+| `CUDACachingAllocator::setAllocatorSettings` | `src/main.cpp:169`, `:445` | it is **not** a no-op: `AllocatorConfig.h:372` → `parseArgs` stores `max_split_size_` (`:342`), read at `:180-181`, plus a device parser hook. It tunes stock's block splitting, and stock still serves weights until step 5. |
+| `[defaults] cuda_alloc_conf` | `config.hpp:456`, `src/config.cpp:1116`, doc block `src/main.cpp:107-150` | same — it parameterises the allocator that is still live for weights at step 4. Keep the key **parsed-and-ignored with a warning** for one release; do not delete it from the parser. |
+| `cudaMallocAsync` ban rationale | `src/main.cpp:118-120` | moot only once nothing reaches stock |
+
+### C. Fragmentation subsystem — remove with step 4, as ONE unit
 
 Its pieces are mutually referential and the ordering is load-bearing (§5.2).
 
@@ -2043,6 +2138,36 @@ only to survive an allocator we no longer run);
 `gpu_ledger.cpp:220-226`, `src/main.cpp:1463`) and
 `BlockPrefetcher::configure_lookahead`'s net-benefit scan
 (`src/block_prefetcher.cpp:108-190`) — the prefetch window becomes a RingSlot.
+
+### H2. The audit suite — five tests fail, and they fail SILENTLY
+
+The plan deletes symbols that `scripts/audit/tests/` asserts the *presence* of.
+These are `require_grep` assertions, so they do not break the build — they break
+the audit run, after the fact, and an earlier draft did not mention them at all.
+Each must be updated **in the same commit as the deletion it tracks**, never as
+follow-up cleanup:
+
+| test | asserts | dies at | becomes |
+|---|---|---|---|
+| `test_4_4_producers.sh:13` | `AllocatorFragmented` has a producer | step 4 | drop the event from the producer list |
+| `test_4_3_event_catalog.sh:14` | `AllocatorFragmented` is in the catalog | step 4 | drop from catalog list |
+| `test_4_5_ws_forwarders.sh:11` | a WS forwarder exists for it | step 4 | drop; see wire note below |
+| `test_3_3_oom_recovery_layers.sh:10` | `require_grep "hard_teardown"` in `oom_recovery.hpp` | step 7a | the 3-layer ladder is gone; the test must assert the *new* contract — that admission cannot fail — or be deleted with the ladder |
+| `test_3_1_lazy_eviction.sh` | eviction is demand-driven, via `ensure_vram_for_stage` | step 7d | rewrite against the arena's own admission path |
+
+**Wire note.** `AllocatorFragmented` is published (`src/gpu_ledger.cpp:1045`),
+declared (`include/foxburrow/events.hpp:419`), and forwarded to WS
+(`src/http_server.cpp:5881`) — but **no consumer exists in the bot** (verified by
+grep over `~/dev/bot/src`). Removing it is therefore a wire-schema removal with
+zero subscribers, not a protocol break, and needs no bot-side coordination. This
+is the one deletion in the plan that looked like a compatibility problem and is
+not; do not let that generalise to `cuda_alloc_conf` (§4.B2), which is
+config-facing and *does* need a deprecation release.
+
+**Standing rule.** Before every deletion commit, run
+`grep -rl "<symbol>" scripts/audit/ tests/` alongside the `src/ include/` grep.
+Section §6's per-step "Pass" greps only cover `src include`, which is exactly why
+this class of breakage survived two drafts.
 
 ### I. What SURVIVES, moving into the Arena
 
@@ -2208,10 +2333,26 @@ always-partially-allocated arena segment therefore reports `trapped` = the entir
 free arena and `releasable` = 0 **permanently**, pinning `fragmentation_ratio`
 near 1.0, firing `AllocatorFragmented` (`include/foxburrow/events.hpp:420`)
 continuously, and triggering the escalation at `src/gpu_runner.cpp:816`.
-*Mitigation:* **the fragmentation subsystem (§4 group C) must be deleted in the
-same commit as the weight arena lands (step 5), or before it. Never after.** This
-is the single hardest ordering constraint in the plan, and the first draft got it
-wrong — it put the estimator deletion in step 4, after the weight arena in step 3.
+*When it fires:* **step 4, not step 5.** Two drafts have now mis-dated this, in
+opposite directions, so state the trigger precisely: G10 fires the first moment
+*our* `snapshot()` (slot 40) reports the carve as a segment. That is step 4 —
+`arena_carve_all()` runs there, and from step 4 the transient path is ours, so
+what `PoolTruth` walks is our segment list. It is **not** gated on weights: an
+arena holding nothing but lane bands still satisfies
+`0 < allocated_size < total_size` on essentially every sample, which is the
+inverting condition. Step 3 is safe only because shadow mode forwards `snapshot()`
+straight through to stock and the arena does not exist yet.
+
+*Mitigation:* **the fragmentation subsystem (§4 group C) must be deleted no later
+than the same commit that carves the arena — step 4. Never after.** This is the
+single hardest ordering constraint in the plan. Note this pulls group C one step
+earlier than §4.C's own heading says; §4.C is corrected to match. If for any
+reason group C must outlive step 4, the only safe alternative is for our
+`snapshot()` to report **per-region** segments (one per slot, per lane band, per
+pool) rather than one arena-wide segment — in which case the walk stays honest
+and G10 never arms. That is a real option, and it is cheaper than it sounds
+because the region table already exists; it is not the default only because it
+commits us to keeping a subsystem the plan otherwise deletes.
 
 **G11 — the shadow-mode oracle disappears exactly when it is needed.**
 *Symptom:* step 5's comparison is against `snapshot()`, but after step 4 the code
@@ -2605,6 +2746,7 @@ looks like.
 
 ### Step 0 — free deletions
 - **Pass:** build green; `grep -rn "available_reuse\|reserve_activation\|PollGeneration\|MeasurementStore\|StagePeakMeter::predicted\b" src include` returns nothing; SDXL + Anima + LTX smoke on Glucose produce visually correct output (view the images — MD5 proves "same", not "correct").
+- **Pass, inverted — these must still be PRESENT:** `grep -rn "scalar_type_size\|cost_formulas::" src include` returns its full pre-existing set (4 internal callers + 9 external call sites). `scalar_type_size` was wrongly listed for deletion in an earlier draft; it is a live leaf of the surviving formula layer (§4.A).
 - **Fail:** any compile error means the grep-based dead-code claim was wrong; re-verify before proceeding.
 
 ### Step 1 — SizeClass table
@@ -2660,6 +2802,16 @@ looks like.
   30/31/32/33/34 (G35).
 - **Pass:** LTX with `[ltx] cuda_graph = true` captures, verifies and replays:
   `[ltx-dit] CUDA graph captured + verified (max|delta|=…)`.
+- **Pass:** the fragmentation subsystem is gone **in this commit** (moved here
+  from step 5 — G10 arms at the carve, not at the weight swap):
+  `grep -rn "PoolTruth\|sample_fragmentation\|trapped_bytes\|AllocatorFragmented" src include scripts/audit` returns nothing.
+  Note `scripts/audit` in that grep — three audit tests assert this event's
+  *presence* and must be updated in the same commit (§4.H2).
+- **Pass:** one full job cycle emits **zero** `AllocatorFragmented` events and
+  schedules **zero** `hard_teardown`s on a healthy card.
+- **Fail loudly:** `hard_teardown` scheduled at every job boundary ⇒ G10; the
+  fragmentation subsystem outlived the carve. This is the failure mode that
+  produces a destructive running system rather than a compile break.
 - **Fail:** `no engine config found` from any conv ⇒ `cacheInfo` returned zero.
   `CUBLAS_STATUS_ALLOC_FAILED` ⇒ the carve took the handle scratch.
   `NV_ENC_ERR_OUT_OF_MEMORY` ⇒ the NVENC term is wrong or `SessionGate` is
@@ -2674,14 +2826,15 @@ looks like.
   the per-byte verification of §1.9. Any `reclaimed < expected` is a Declined or a
   leaked holder and must be named.
 - **Pass:** `fb-ring dev=N model=ltx/dit depth=17 entry_bytes=<B> allocations_per_forward=0`.
-- **Pass:** the fragmentation subsystem is gone in the same commit —
-  `grep -rn "PoolTruth\|sample_fragmentation\|trapped_bytes\|AllocatorFragmented" src include` returns nothing.
 - **Pass:** tagger pinned-workspace reservation is made from the slot size, not a
   delta: `fb-aux-slot dev=N bytes=<B> source=size_class` (not `source=measured`).
 - **Fail:** differing `first=`/`last=` offsets between two checkpoints of one
   `ClassKey` ⇒ the loader took a `keys()` path or hit a missing/shape-mismatched
-  param. **Fail loudly:** `hard_teardown` scheduled at every job boundary ⇒ G10,
-  the fragmentation subsystem was not deleted with this commit.
+  param.
+- **Pass:** `grep -rn "setAllocatorSettings\|cuda_alloc_conf" src include` returns
+  nothing **except** the deprecation shim that accepts-and-warns on the INI key
+  (§4.B2). A clean zero here means the key was deleted outright and the next
+  deployment with that key set will hard-fail at startup.
 
 ### Step 6 — scheduler queries
 - **Pass:** one release of shadow rows,
@@ -3445,13 +3598,38 @@ and §2.2's discipline is unachievable as stated;
 (b) peer-lane contamination — which would mean the measurement that seeds
 `transient_reserve` is contaminated on every split card.
 
-**Measurement.** On Glucose, `parallel_stages = 2`, run one SDXL 2048² decode
-alone and one concurrent with an Anima denoise on the peer lane. Log
-`allocated_bytes[0].peak` deltas per lane *and* the arena's own per-band peak once
-step 4 exists. If (a): instrument `get_available_workspace`'s return value
-directly. Also cross-check the ratio: **7.5× over-declaration** cannot be pulled
-back down, because `vram_cost::resolve` is `max(measured, formula)` and it
-ratchets.
+**Measurement — the originally-specified one does not run on this box.** An
+earlier draft said *"On Glucose, `parallel_stages = 2`, run one SDXL 2048² decode
+alone and one concurrent with an Anima denoise on the peer lane."* Checked
+against `foxburrow.ini` as configured, that is blocked three separate ways:
+
+| blocker | evidence |
+|---|---|
+| the 4070S cannot **hold** the allocation under investigation | 12,282 MiB total < the 13,163 MiB figure |
+| the 4070S denies `anima`, so the peer half of the pair cannot run there | `[GPU-521d36e6…]` `deny_capabilities` |
+| the 5090 denies `sdxl` **and** `anima`, and runs `parallel_stages = 1` | `[GPU-c741bb0b…]` `deny_capabilities`, `parallel_stages = 1` |
+
+No card on this box currently admits both families, and the one card large enough
+to host the decode admits neither.
+
+**Run this instead — and note the concurrency was never needed to discriminate
+(a) from (b):**
+
+1. **Single-lane, no peer, no config change.** `parallel_stages = 1` is already
+   set. Run the 2048² decode alone and read the committed peak. With no peer lane
+   in existence, contamination is impossible by construction: a peak of ~13,163
+   MiB proves **(a)** outright, and a peak near the 1,795 MiB measured-live figure
+   proves **(b)**. One run, one bit, no rebuild. Do this first; it is likely to
+   end the question.
+2. Only if step 1 is ambiguous, make the pair runnable: on the 5090 (32,607 MiB
+   — ample for a 13 GiB decode beside an Anima denoise) drop `sdxl` and `anima`
+   from `deny_capabilities` and set `parallel_stages = 2`. This is a dev box;
+   the edit is safe and revertible. Do **not** attempt it on the 4070S.
+3. If (a): instrument `at::native::get_available_workspace`'s return value
+   directly.
+
+Cross-check the ratio either way: **7.5× over-declaration** cannot be pulled back
+down, because `vram_cost::resolve` is `max(measured, formula)` and it ratchets.
 
 **What the answer changes.** If (b), fix the meter (or delete it and take the
 per-band high-water from step 4's arena, which is correct by construction — the

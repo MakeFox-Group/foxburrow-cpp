@@ -246,15 +246,16 @@ public:
     [[nodiscard]] TenancyPins ensure_vram_for_stage(
         std::size_t activation_bytes, const std::set<ComponentKind>& keep);
 
-    // Reject/defer-aware admission (Honest-Floor). Returns AdmissionResult:
-    // Rejected (structural — won't fit even idle; caller throws AdmissionRejected
-    // to reroute the job), Deferred (transient — caller falls back to best-effort
-    // since a mid-run stage can't re-queue), or Admitted. own_weights is derived
-    // from the unloaded keep components. ensure_vram_for_stage above is the
-    // last_resort=true wrapper of this.
-    [[nodiscard]] AdmissionResult ensure_vram_for_stage_adm(
-        std::size_t activation_bytes, const std::set<ComponentKind>& keep,
-        bool last_resort = false, unsigned defer_count = 0);
+    // ensure_vram_for_stage_adm is GONE. It was the tri-state form -- Rejected
+    // (structural, caller reroutes), Deferred (transient, caller falls back to
+    // best-effort), Admitted -- and the whole distinction belonged to a ladder
+    // that no longer runs.
+    //
+    // Where the tri-state genuinely mattered was placement, and it is answered
+    // there now and only there: Gpu::can_ever_fit rejects a card that could
+    // never run the job, so the reroute happens BEFORE the job is accepted
+    // rather than partway through a stage. A mid-run stage never needed to
+    // decide this; it needed the scheduler to have decided it already.
 
     // Bytes available for activations IF only the components in `keep` were
     // resident on this device. Used by the pipeline to decide whether a

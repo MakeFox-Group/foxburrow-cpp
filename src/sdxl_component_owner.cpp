@@ -247,10 +247,11 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
     e.subkind        = "at_output";
     e.label          = label_;     // the checkpoint these LoRAs decorate
     e.bytes          = total;
-    e.loaded_at      = std::chrono::steady_clock::now();
-    e.last_used      = e.loaded_at;
-    e.access_count   = 1;          // non-zero so the score reflects evict_priority
-    e.pinned         = false;
+    // loaded_at / last_used / access_count / pinned are no longer declared by
+    // the caller. They are the residency's own bookkeeping, stamped when it
+    // adopts the tenancy and updated on touch() and pin() -- a caller that set
+    // them was asserting facts about a record it did not own, and could get
+    // them wrong without anything noticing.
     e.evict_priority = kLoraEvictPriority;
     // On eviction the registry calls this; drop the at-output factors so the
     // decorated components revert to clean base (no reload — the weights were
@@ -754,11 +755,10 @@ std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
     return cached;
 }
 
-AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
-    std::size_t activation_bytes, const std::set<ComponentKind>& keep,
-    bool last_resort, unsigned defer_count)
+TenancyPins SDXLPipeline::ensure_vram_for_stage(
+    std::size_t activation_bytes, const std::set<ComponentKind>& keep)
 {
-    if (!device_.is_cuda()) return {AdmissionStatus::Admitted, {}, 0};
+    if (!device_.is_cuda()) return {};
 
     // Re-sync a STALE tok_vae_ before anything below reads it. Unlike CLIP/UNet, this
     // SDXLPipeline holds NO strong ref to its VAE — get_vae() returns by value and the
@@ -892,23 +892,21 @@ AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
     // never pinned here and double-decrement ones the unwinding reservation is
     // about to release, dropping a pin another holder still owns.
     // Admission goes through Gpu::try_reserve -- the card, not the ledger object.
-    // The pin window lives one level down, so every family shares one
-    // implementation of it, and nothing outside Gpu names the registry's
-    // admission method. That is what lets vram_registry become an
-    // implementation detail of Gpu in step 7.
-    return Gpus::instance().card(device_.index())
-               .try_reserve(room, hold, hard_active, soft_active, stage_pins,
-                            unloaded_keep_bytes, last_resort, defer_count);
-}
-
-TenancyPins SDXLPipeline::ensure_vram_for_stage(
-    std::size_t activation_bytes, const std::set<ComponentKind>& keep)
-{
-    // Legacy best-effort wrapper (last_resort=true ⇒ never Rejected/Deferred ⇒
-    // byte-identical). The SDXL base/hires path uses this; Z-Image/Flux2 use the
-    // _adm overload to act on reject/defer.
-    return ensure_vram_for_stage_adm(activation_bytes, keep, /*last_resort=*/true,
-                                     /*defer_count=*/0).reservation;
+    // PIN what the stage needs; the arena finds the room when it is asked for.
+    //
+    // The byte arithmetic above (room, hold, unloaded_keep_bytes) computed how
+    // much to reserve AHEAD of the forward. Nothing reserves ahead now, so it
+    // survives only as the log line that says what the stage expects -- useful
+    // for reading a trace, load-bearing for nothing.
+    //
+    // hard_active and soft_active collapse into one pin set for the same reason
+    // the scheduler's did: the split fed a planner choosing which to sacrifice,
+    // and a slot refill displaces exactly its own occupant.
+    (void)room; (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
+    std::vector<TenantId> pins = stage_pins;
+    for (const TenantId t : soft_active)
+        if (t != kNoTenant) pins.push_back(t);
+    return Gpus::instance().card(device_.index()).pin(pins);
 }
 
 std::size_t SDXLPipeline::available_for_activations(

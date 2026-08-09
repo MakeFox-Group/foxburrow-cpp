@@ -119,15 +119,36 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& loaded_block, int r
     if (!device_.is_cuda() || largest_block_bytes_ == 0) return;
     auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
     if (arena == nullptr) return;
+    // ONE RING PER BLOCK SHAPE, not one remembered key per prefetcher.
+    //
+    // configure_lookahead is called once per shape -- Z-Image's S3-DiT has two,
+    // context_refiner and noise_refiner -- and this used to assign a single
+    // ring_key_, so the SECOND call silently replaced the first. Every block
+    // then went into whichever ring won, at entry slots indexed by a shared
+    // block_seq_: two different shapes writing over each other's weights, one
+    // cycle apart.
+    //
+    // That is the second half of the black-frame bug and it is NOT the half the
+    // Lifetime::Ring guard fixed. The guard stopped a block claiming a weight
+    // SLOT; this stops two shapes sharing one RING. Measured on Z-Image bf16 at
+    // four lanes: "step=0 v mean=nan", a decode of nan, and a 3,129-byte black
+    // 1024x1024 PNG returned at HTTP 200.
+    //
+    // Each shape is now sized by ITS OWN footprint too. largest_block_bytes_ is
+    // the max across shapes and is right for the depth formula (it prices the
+    // worst case) but wrong for the entry: it made the smaller shape's ring
+    // twice the size it needed, which on an 11 GiB card is memory taken from
+    // the thing that was about to need it.
     const auto lay = foxburrow::module_layout(loaded_block, dtype_);
     const auto depth = static_cast<std::uint32_t>(lookahead_ + 1);
-    if (arena->ensure_ring(lay.hash, depth, largest_block_bytes_)) {
-        ring_key_ = lay.hash;
+    const std::size_t entry = std::max<std::size_t>(lay.bytes, 1);
+    if (arena->ensure_ring(lay.hash, depth, entry)) {
+        ring_bytes_[lay.hash] = entry;
     } else {
-        ring_key_ = 0;
+        ring_bytes_.erase(lay.hash);
         spdlog::warn("BlockPrefetcher[{}]: no ring for layout 0x{:x} "
                      "({} x {} MiB) — streaming from the bands instead",
-                     device_.str(), lay.hash, depth, largest_block_bytes_ >> 20);
+                     device_.str(), lay.hash, depth, entry >> 20);
     }
 }
 
@@ -277,18 +298,25 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
         ~RingScope() { if (a != nullptr) a->end_ring_block(); }
     } _ring;
     fb::LifetimeScope _lt(fb::Lifetime::Ring);
-    if (ring_key_ != 0 && device_.is_cuda()) {
+    if (device_.is_cuda()) {
         if (auto* arena = fb::FbCudaAllocator::instance().arena(device_.index())) {
-            // RE-CLAIM, every block. The ring can be released underneath us --
-            // it is idle memory between jobs and the reclaim ladder is entitled
-            // to take it (plan section 0.3) -- so asking again is what makes
-            // that safe. ensure_ring is idempotent: when the ring is still
-            // there this is a lock and a scan over a handful of entries.
-            (void)arena->ensure_ring(ring_key_,
-                                     static_cast<std::uint32_t>(lookahead_ + 1),
-                                     largest_block_bytes_);
-            arena->begin_ring_block(ring_key_, block_seq_);
-            _ring.a = arena;
+            // THIS BLOCK'S OWN LAYOUT decides the ring, computed here rather
+            // than remembered. A prefetcher serves every shape its component
+            // has, and a single remembered key sent two shapes into one ring.
+            const auto lay = foxburrow::module_layout(block, dtype_);
+            auto it = ring_bytes_.find(lay.hash);
+            if (it != ring_bytes_.end()) {
+                // RE-CLAIM, every block. The ring can be released underneath us
+                // -- it is idle memory between jobs and the reclaim ladder is
+                // entitled to take it (plan section 0.3) -- so asking again is
+                // what makes that safe. ensure_ring is idempotent: when the ring
+                // is still there this is a lock and a scan over a few entries.
+                (void)arena->ensure_ring(lay.hash,
+                                         static_cast<std::uint32_t>(lookahead_ + 1),
+                                         it->second);
+                arena->begin_ring_block(lay.hash, block_seq_);
+                _ring.a = arena;
+            }
         }
     }
     ++block_seq_;

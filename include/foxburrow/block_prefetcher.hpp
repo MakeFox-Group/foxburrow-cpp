@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <unordered_map>
 #include <functional>
 #include <optional>
 #include <string>
@@ -169,12 +170,23 @@ private:
     // the first cycle and gives the streamed footprint an exact figure that
     // admission can use.
     //
-    // ring_key_ is the LAYOUT hash of a block, so it is stable across cycles and
-    // shared by every block of the same shape. 0 = no ring (the arena could not
-    // place one), and the loader falls back to ordinary band allocations.
-    std::uint64_t      ring_key_  = 0;   // fb::LayoutKey; kept as the underlying
-                                         // type so this header pulls in no
-                                         // allocator dependency
+    // ONE ENTRY PER BLOCK SHAPE: layout hash -> that shape's entry bytes.
+    //
+    // This was a single ring_key_, which was wrong for any component with more
+    // than one block shape -- Z-Image's S3-DiT has two (context_refiner and
+    // noise_refiner), configure_lookahead is called once per shape, and the
+    // second call overwrote the first. Both shapes then streamed into ONE ring,
+    // at entry indices from a shared counter, overwriting each other's weights
+    // one cycle apart. It rendered a fully black image at HTTP 200.
+    //
+    // A layout hash is stable across cycles and shared by every block of the
+    // same shape, so it is the right key; there just has to be one per shape.
+    // Absent from the map = no ring for that shape (the arena could not place
+    // one), and the loader falls back to ordinary band allocations.
+    //
+    // Keyed as the underlying integer type so this header pulls in no allocator
+    // dependency.
+    std::unordered_map<std::uint64_t, std::size_t> ring_bytes_;
     std::uint64_t      block_seq_ = 0;
     std::optional<at::cuda::CUDAStream> copy_stream_;  // lazy: needs a CUDA context
     std::deque<at::cuda::CUDAEvent> events_;  // FIFO of in-flight loads

@@ -1,0 +1,152 @@
+#!/bin/bash
+# stress_allocator.sh — adversarial load for the foxburrow CUDA allocator.
+#
+# Four phases, each targeting a way the arena could fail that a smoke test
+# cannot reach:
+#
+#   1 PRESSURE     escalating resolution until the card is genuinely short.
+#                  Proves a real shortfall degrades (tiles / evicts / errors
+#                  cleanly) instead of taking the daemon or the card down.
+#   2 CONTENTION   small and large jobs interleaved and concurrent, so a big
+#                  allocation has to succeed while a small one holds the band
+#                  fragmented mid-flight.
+#   3 EVICTION     cycle N distinct checkpoints so every job forces a swap.
+#                  Counts cold loads, which is the H2D bill: re-running the
+#                  SAME cycle must not cost more than the first pass, or
+#                  eviction is picking victims it is about to need again.
+#   4 CHURN        sustained mixed-size traffic. Fragmentation shows up as
+#                  degradation over time, so the pass criterion is that late
+#                  jobs are no slower and no less successful than early ones.
+#
+# Read-only with respect to config: it drives the REST API and reads the log.
+set -u
+
+BASE=${BASE:-localhost:15888/api/v1}
+LOG=${LOG:-/home/makefoxbot/dev/tmp/h3run.log}
+OUT=${OUT:-/home/makefoxbot/dev/tmp/stress}
+GPU=${GPU:-0}
+mkdir -p "$OUT"
+
+mapfile -t MODELS < <(curl -s "$BASE/models" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+print('\n'.join(c['name'] for c in d['checkpoints'] if c.get('kind')=='sdxl'))")
+[ ${#MODELS[@]} -ge 4 ] || { echo "need >=4 sdxl checkpoints, found ${#MODELS[@]}"; exit 1; }
+
+MARK() { echo "===FBSTRESS $1 $(date +%s%N)===" >> "$LOG"; }
+since_mark() { awk -v m="===FBSTRESS $1 " '$0 ~ m {found=NR} END{print found+0}' "$LOG"; }
+
+# gen <tag> <model> <w> <h> <steps> <seed> -> prints "code ms"
+gen() {
+    local tag=$1 m=$2 w=$3 h=$4 st=$5 sd=$6
+    local t0 t1 code
+    t0=$(date +%s%3N)
+    code=$(curl -s -o "$OUT/$tag.png" -w "%{http_code}" -X POST \
+        "$BASE/jobs/generate?wait_timeout=600000&gpu=$GPU&model=$m&prompt=stress&width=$w&height=$h&steps=$st&seed=$sd")
+    t1=$(date +%s%3N)
+    echo "$code $((t1-t0))"
+}
+
+pass=0; fail=0
+note() { printf '  %-58s %s\n' "$1" "$2"; }
+check() { if [ "$2" = "$3" ] || [ "${4:-}" = "ge" ] && [ "$2" -ge "$3" ] 2>/dev/null; then
+            pass=$((pass+1)); note "$1" "PASS ($2)"; else fail=$((fail+1)); note "$1" "FAIL ($2, want $3)"; fi; }
+
+echo "== foxburrow allocator stress =="
+echo "models=${#MODELS[@]} gpu=$GPU"
+
+# ---------------------------------------------------------------- phase 1
+echo
+echo "-- phase 1: memory pressure (escalating resolution) --"
+MARK P1
+p1_ok=0; p1_err=0
+for dim in 768 1024 1280 1536 1792 2048; do
+    read -r code ms < <(gen "p1_$dim" "${MODELS[0]}" $dim $dim 8 4242)
+    if [ "$code" = "200" ]; then p1_ok=$((p1_ok+1)); note "${dim}x${dim}" "ok ${ms}ms"
+    else p1_err=$((p1_err+1)); note "${dim}x${dim}" "HTTP $code (${ms}ms)"; fi
+done
+alive=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/gpus")
+check "daemon alive after pressure sweep" "$alive" "200"
+online=$(curl -s "$BASE/gpus" | python3 -c "import sys,json;print(sum(1 for g in json.load(sys.stdin) if g['online']))")
+check "all GPUs still online" "$online" "2"
+
+# ---------------------------------------------------------------- phase 2
+echo
+echo "-- phase 2: small/large contention --"
+MARK P2
+pids=(); i=0
+for round in 1 2 3; do
+    ( gen "p2_s$round" "${MODELS[0]}" 512 512 6 $((100+round)) > "$OUT/p2_s$round.res" ) & pids+=($!)
+    ( gen "p2_l$round" "${MODELS[0]}" 1536 1536 6 $((200+round)) > "$OUT/p2_l$round.res" ) & pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p"; done
+p2_ok=$(cat "$OUT"/p2_*.res | awk '$1==200' | wc -l)
+check "concurrent small+large all succeeded" "$p2_ok" "6"
+
+# ---------------------------------------------------------------- phase 3
+echo
+echo "-- phase 3: eviction + H2D cost --"
+N=6
+MARK P3A
+for k in $(seq 0 $((N-1))); do
+    read -r code ms < <(gen "p3a_$k" "${MODELS[$k]}" 768 768 6 7)
+    note "pass A ${MODELS[$k]:0:28}" "$code ${ms}ms"
+done
+a_line=$(since_mark P3A)
+loads_a=$(tail -n +$a_line "$LOG" | grep -c "loaded UNet")
+MARK P3B
+for k in $(seq 0 $((N-1))); do
+    read -r code ms < <(gen "p3b_$k" "${MODELS[$k]}" 768 768 6 7)
+    note "pass B ${MODELS[$k]:0:28}" "$code ${ms}ms"
+done
+b_line=$(since_mark P3B)
+loads_b=$(tail -n +$b_line "$LOG" | grep -c "loaded UNet")
+note "UNet cold loads: pass A=$loads_a pass B=$loads_b" ""
+# Re-running an identical cycle must not cost MORE H2D than the first pass.
+if [ "$loads_b" -le "$loads_a" ]; then pass=$((pass+1)); note "H2D does not grow on repeat cycle" "PASS"
+else fail=$((fail+1)); note "H2D does not grow on repeat cycle" "FAIL (A=$loads_a B=$loads_b)"; fi
+
+# ---------------------------------------------------------------- phase 4
+echo
+echo "-- phase 4: sustained mixed churn (fragmentation) --"
+MARK P4
+early_ms=0; late_ms=0; early_n=0; late_n=0; churn_fail=0
+for k in $(seq 1 24); do
+    m=${MODELS[$(( k % 4 ))]}
+    case $((k % 4)) in
+        0) w=512;  h=512  ;;
+        1) w=1024; h=1024 ;;
+        2) w=768;  h=1024 ;;
+        3) w=1280; h=768  ;;
+    esac
+    read -r code ms < <(gen "p4_$k" "$m" $w $h 6 $((900+k)))
+    [ "$code" = "200" ] || churn_fail=$((churn_fail+1))
+    if [ $k -le 8 ]; then early_ms=$((early_ms+ms)); early_n=$((early_n+1));
+    elif [ $k -gt 16 ]; then late_ms=$((late_ms+ms)); late_n=$((late_n+1)); fi
+done
+check "no churn failures" "$churn_fail" "0"
+ea=$((early_ms/early_n)); la=$((late_ms/late_n))
+note "avg wall: first 8 = ${ea}ms, last 8 = ${la}ms" ""
+# Degradation over a fixed workload is the fragmentation signature.
+if [ "$la" -le $(( ea * 130 / 100 )) ]; then pass=$((pass+1)); note "no slowdown over sustained churn" "PASS"
+else fail=$((fail+1)); note "no slowdown over sustained churn" "FAIL (${ea}ms -> ${la}ms)"; fi
+
+# ---------------------------------------------------------------- allocator health
+echo
+echo "-- allocator health over the whole run --"
+p1_line=$(since_mark P1)
+tail -n +$p1_line "$LOG" > "$OUT/run.log"
+ooms=$(grep -c "ALLOCATOR OOM" "$OUT/run.log")
+dirty=$(grep -c "did NOT drain" "$OUT/run.log")
+teardowns=$(grep -c "defrag teardown" "$OUT/run.log")
+offline=$(grep -c "going offline" "$OUT/run.log")
+note "allocator OOM throws" "$ooms"
+note "dirty band drains"    "$dirty"
+note "defrag teardowns"     "$teardowns"
+note "cards taken offline"  "$offline"
+check "no card went offline" "$offline" "0"
+check "no defrag teardowns"  "$teardowns" "0"
+
+echo
+echo "== $pass passed, $fail failed =="
+exit $(( fail > 0 ? 1 : 0 ))

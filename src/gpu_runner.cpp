@@ -415,12 +415,21 @@ void GpuRunner::loop() {
                         // than silently leaked.
                         if (auto* a = fb::FbCudaAllocator::instance().arena(dev)) {
                             const auto r = a->drain_lane(lane);
-                            if (!r.clean()) {
-                                spdlog::warn("[fb-band] dev={} lane={} did NOT drain: "
-                                             "{} blocks / {} MiB still live at the stage "
-                                             "boundary (peak {} MiB)",
-                                             dev, lane, r.residual_blocks,
-                                             r.residual_bytes >> 20, r.peak_bytes >> 20);
+                            // A small residual is normal and is COMPACTED, not
+                            // leaked: a couple of sub-MiB blocks legitimately
+                            // cross a stage boundary (a StageBus payload not yet
+                            // retagged Job), and drain() keeps exactly those,
+                            // reclaims everything else, and pulls the bump
+                            // cursor back. Only a LARGE residual means something
+                            // took a Transient lifetime it had no right to --
+                            // that is the signal worth a line in the log.
+                            constexpr std::size_t kResidualWarnBytes = 16ull << 20;
+                            if (r.residual_bytes > kResidualWarnBytes) {
+                                spdlog::warn("[fb-band] dev={} lane={} left {} MiB in "
+                                             "{} blocks at the stage boundary (peak {} MiB) "
+                                             "— something is Transient that should not be",
+                                             dev, lane, r.residual_bytes >> 20,
+                                             r.residual_blocks, r.peak_bytes >> 20);
                             }
                         }
                     }

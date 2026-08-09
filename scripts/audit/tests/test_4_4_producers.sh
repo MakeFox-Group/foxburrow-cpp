@@ -10,7 +10,7 @@ events=(GpuOnline GpuOffline GpuBusy GpuReady GpuThrottle
         ModelLoaded ModelEvicted ModelDiscovered ModelRemoved
         DemandUpdated LookaheadUpdated ResultReleased
         PinnedMirrorAdded PinnedMirrorEvicted PinnedHostPressure PinnedSlotReturned
-        ConfigReloaded AllocatorFragmented TransferDone)
+        ConfigReloaded TransferDone)
 # by design, no producer expected:
 reserved=(JobTimeout)
 

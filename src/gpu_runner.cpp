@@ -848,84 +848,28 @@ void GpuRunner::loop() {
         // the crash handlers attributing a later death to a finished stage.
         foxburrow::crash::clear(lane_.index());
 
-        // Fragmentation control (introspect-detect + teardown-rebuild). At this
-        // job boundary the GPU is still Busy (set_ready is the last line below),
-        // so the scheduler already routes new work to an idle card while we work.
-        // sample_fragmentation walks the DEFAULT pool (filtering out the tagger
-        // private pool that the aggregate stat would fold in), publishes
-        // AllocatorFragmented on a high ratio, runs the CHEAP proactive emptyCache,
-        // and only RECOMMENDS a full teardown when a real contiguity wall survives
-        // that cheap path. We cache the ratio for the scheduler's placement signal
-        // and, if a teardown is recommended, escalate under hard safety gates.
-        if (lane_.card().has_ledger()) {
-            const auto fs = lane_.card().sample_fragmentation();
-            lane_.card().set_frag_ratio(fs.ratio_default);
-            if (fs.defrag_recommended) {
-                // UAF-safe escalation. Take the quiesce lock EXCLUSIVELY (try) so
-                // no foreign tagger forward (asio pool, http_server) is mid-flight
-                // under the teardown; require zero in-flight stages (generation +
-                // cross-GPU aux gate via inflight_) and zero foreign aux (tagger);
-                // honor the per-card anti-thrash interval. A contended boundary
-                // just defers the non-urgent teardown to the next one.
-                std::unique_lock<std::shared_mutex> ql(lane_.card().quiesce_mu(),
-                                                       std::try_to_lock);
-                if (ql.owns_lock() && lane_.card().inflight_stages() == 0
-                    && lane_.card().foreign_aux_inflight() == 0
-                    && lane_.card().teardown_interval_elapsed()) {
-                    // Keep THIS work's own model resident so the teardown never
-                    // forces a PCIe reload of the in-flight job's weights.
-                    //
-                    // Declaration first, for the same reason as the OOM backstop
-                    // above: a label sweep compares the REQUEST model name against
-                    // ledger entries a family may register under literal component
-                    // labels, so for LTX it matched nothing and kept nothing.
-                    std::unordered_set<ledger::Token> keep;
-                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
-                        for (auto t : lane_.card().tokens_for((*sp)->keep_set(lane_.card())))
-                            if (t != ledger::kInvalidToken) keep.insert(t);
-                    }
-                    // Union, not replacement — see the OOM backstop above for why
-                    // narrowing this set would hand every other engine the bug
-                    // it is fixing for LTX.
-                    {
-                        std::string cur;
-                        if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
-                            cur = (*sp)->model_ref().label;
-                        else if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
-                            cur = (*jp)->primary_model().label;
-                        if (!cur.empty())
-                            for (const auto& s : lane_.card().residency_snapshot())
-                                if (s.label == cur) keep.insert(s.token);
-                    }
-                    // Take the card OUT of placement for the teardown (healthy
-                    // transient — NOT go_offline, which is a fault). The scheduler
-                    // routes incoming work to other cards instead of letting a job
-                    // wait on this card's teardown; we clear it the instant the card
-                    // is clean again (rebuild is lazy — the next job cold-loads
-                    // normally). Cleared on every path so a throw can't strand the
-                    // card out of rotation.
-                    lane_.card().set_defragging(true);
-                    std::size_t freed = 0;
-                    try {
-                        freed = lane_.card().hard_teardown(keep);
-                    } catch (const std::exception& e) {
-                        spdlog::error("[gpu-{}] defrag teardown threw: {}",
-                                      lane_.index(), e.what());
-                    } catch (...) {
-                        spdlog::error("[gpu-{}] defrag teardown threw (unknown)",
-                                      lane_.index());
-                    }
-                    lane_.card().record_nuke();
-                    lane_.card().set_defragging(false);
-                    spdlog::warn("[gpu-{}] defrag teardown — card was taken offline, "
-                                 "returned {:.0f} MiB to the driver, back online; "
-                                 "rebuilds lazily (kept {} component(s) of the "
-                                 "in-flight stage)",
-                                 lane_.index(), freed / (1024.0 * 1024.0),
-                                 keep.size());
-                }
-            }
-        }
+        // FRAGMENTATION CONTROL REMOVED (allocator rewrite, G10).
+        //
+        // This block used to walk the default pool at every job boundary,
+        // publish AllocatorFragmented on a high trapped-vs-releasable ratio,
+        // and escalate to a full hard_teardown of the card. All three rest on a
+        // premise that stops being true the moment foxburrow owns the arena:
+        // that memory we cannot get back is evidence of fragmentation.
+        //
+        // Under one carved arena the walk INVERTS. A segment with
+        // 0 < allocated < total contributes its whole remainder to `trapped`
+        // and only a fully-free segment counts as `releasable`, so a single
+        // always-partially-allocated arena reports trapped = the entire free
+        // arena and releasable = 0 permanently. That pins the ratio near 1.0
+        // and schedules a hard_teardown at EVERY job boundary on a perfectly
+        // healthy card -- a destructive running system rather than a compile
+        // break, which is why this deletion is sequenced with the carve and not
+        // after it.
+        //
+        // Nothing replaces it. Fragmentation is now handled by construction:
+        // one driver allocation that is never returned (no segments to strand),
+        // scratch and weights that cannot interleave, and lane bands reset to
+        // empty at every stage boundary so nothing accumulates across stages.
         lane_.clear_active_model();
         clear_stage_load_context();
         lane_.set_ready();

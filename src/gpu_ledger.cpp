@@ -806,7 +806,6 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
         // reclaim was measured against is stale-high. Re-measure before anyone
         // reads available_bytes() again — the whole point of the emptyCache is
         // to make that number bigger.
-        refresh_trapped_bytes();
     }
 
     auto join = [](const std::vector<std::string>& v) {
@@ -912,234 +911,12 @@ std::size_t GpuLedger::recover_one_oom(const std::unordered_set<Token>& active) 
                  device_.str(), freed / (1024.0 * 1024.0));
     return freed;
 }
+// Fragmentation sampling, trapped-bytes tracking and teardown pacing were
+// REMOVED with the allocator rewrite (G10): under one carved arena the
+// default-pool walk they share reports the entire free arena as trapped and
+// nothing as releasable, permanently, which would schedule a hard_teardown
+// at every job boundary on a healthy card.
 
-// Walk the DEFAULT pool ({0,0}) ONLY. The per-device aggregate getDeviceStats
-// folds in private pools (the retained tagger MemPool), whose inactive-split
-// emptyCache({0,0}) cannot release — counting it would trip a phantom
-// teardown that frees nothing. snapshot() + an explicit owner_private_pool_id
-// filter is the only pool-correct read (no per-pool getDeviceStats exists).
-// include_traces=false skips the heavy per-block stack-trace serialization.
-void GpuLedger::walk_default_pool(std::size_t& reserved, std::size_t& inactive,
-                                  std::size_t& largest_free) const {
-    namespace cca = c10::cuda::CUDACachingAllocator;
-    const c10::DeviceIndex didx = static_cast<c10::DeviceIndex>(device_.index());
-    reserved = inactive = largest_free = 0;
-    if (!device_.is_cuda()) return;
-    cca::SnapshotInfo snap;
-    try {
-        snap = cca::snapshot(/*mempool_id=*/{0, 0}, /*include_traces=*/false);
-    } catch (const std::exception& e) {
-        spdlog::debug("[{}] vram-registry: frag snapshot skipped — {}",
-                      device_.str(), e.what());
-        return;
-    }
-    for (const auto& seg : snap.segments) {
-        if (seg.device != didx) continue;
-        if (seg.owner_private_pool_id.first != 0 ||
-            seg.owner_private_pool_id.second != 0) continue;  // default pool only
-        if (seg.is_expandable) continue;
-        reserved += seg.total_size;
-        // A partially-allocated segment cannot be returned to the driver; its
-        // free remainder is trapped inactive-split. A fully-free segment is
-        // returnable (emptyCache reclaims it) and is NOT counted here.
-        if (seg.allocated_size > 0 && seg.allocated_size < seg.total_size)
-            inactive += (seg.total_size - seg.allocated_size);
-        // Largest contiguous run of free blocks within this segment.
-        if (seg.blocks.empty()) {
-            if (seg.allocated_size == 0 && seg.total_size > largest_free)
-                largest_free = seg.total_size;
-        } else {
-            std::size_t run = 0;
-            for (const auto& b : seg.blocks) {
-                if (b.allocated) { run = 0; continue; }
-                run += b.size;
-                if (run > largest_free) largest_free = run;
-            }
-        }
-    }
-}
-
-// Re-measure the trapped figure after an emptyCache that could have handed
-// whole segments back to the driver.
-//
-// available_bytes() subtracts trapped_bytes_ ADDITIVELY, and the only writers
-// used to be sample_fragmentation (a per-work-item job boundary) and
-// hard_teardown. Every emptyCache in reserve_for and the admission ladder left
-// the figure stale-HIGH: once a formerly-partial segment goes back to the
-// driver, `pool` and `phys_used` drop together so off_ledger is unchanged, and
-// the cached trapped term becomes pure phantom. The card then stays
-// under-promised for the rest of the admission — capacity_if_idle does NOT
-// subtract trapped, so the inflated deficit drives STEP 3 into repeated
-// Deferred, then soft eviction of the very components the stage is about to
-// use, and can Reject on a shortfall that does not exist.
-//
-// Re-measured rather than zeroed: emptyCache returns only FULLY-free segments,
-// so the remainder trapped inside segments that still hold live blocks is
-// genuinely still trapped. Zeroing would over-credit by exactly that much.
-// A snapshot walk is far cheaper than the emptyCache that precedes it.
-void GpuLedger::refresh_trapped_bytes() {
-    if (!device_.is_cuda()) return;
-    std::size_t reserved = 0, inactive = 0, largest = 0;
-    walk_default_pool(reserved, inactive, largest);
-    trapped_bytes_.store(reserved == 0 ? 0 : inactive, std::memory_order_relaxed);
-}
-
-GpuLedger::FragSample GpuLedger::sample_fragmentation() {
-    FragSample fs;
-    if (!device_.is_cuda()) return fs;
-    namespace cca = c10::cuda::CUDACachingAllocator;
-    const c10::DeviceIndex didx = static_cast<c10::DeviceIndex>(device_.index());
-
-    walk_default_pool(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
-    if (fs.reserved_default == 0) {
-        trapped_bytes_.store(0, std::memory_order_relaxed);
-        return fs;
-    }
-    fs.ratio_default = static_cast<double>(fs.inactive_default)
-                     / static_cast<double>(fs.reserved_default);
-    // Feed admission. `inactive_default` counts ONLY the free remainder of segments
-    // that still hold live blocks — fully-free segments are excluded above because
-    // emptyCache CAN return those. So this is exactly the free-but-unusable figure
-    // available_bytes() must stop crediting as headroom. Published on every path
-    // (including the early returns below) so the number never goes stale while a
-    // card is fragmented but under the escalation thresholds.
-    trapped_bytes_.store(fs.inactive_default, std::memory_order_relaxed);
-
-    const double thr = g_defrag_frag_threshold.load(std::memory_order_relaxed);
-
-    // Telemetry: publish on a high ratio so the /vram health line / operators see
-    // the pressure even when it does not escalate to a teardown.
-    if (thr > 0.0 && fs.ratio_default >= thr) {
-        EventBus* bus = nullptr;
-        { std::lock_guard lk2(g_vram_event_bus_mu); bus = g_vram_event_bus; }
-        if (bus) {
-            bus->publish(AllocatorFragmented{
-                static_cast<int>(didx), fs.ratio_default,
-                fs.inactive_default, fs.largest_free_default});
-        }
-    }
-
-    // C1 (ratio) ∧ C2 (absolute inactive floor) ∧ master-enable — escalation candidate.
-    //
-    // ...OR C3: the trapped free is a large fraction of the CARD, whatever
-    // fraction of `reserved` it happens to be.
-    //
-    // Ratio alone is the wrong sole predicate. Measured during a 47.5 s
-    // DENOISE_BASE (job 30895713) on a 31.3 GiB card:
-    //
-    //     reserved 24644  live 10510  ->  inactive 14134  ->  ratio 0.57
-    //
-    // 14 GiB trapped, the allocator failing 595 MiB and 1.1 GiB requests over
-    // and over — and defrag declined to escalate because 0.57 missed the 0.60
-    // threshold. The ratio says "how much of what we reserved is idle"; what
-    // actually hurts is "how much of the CARD is unusable", and at 45% of the
-    // card that is pathological no matter what the denominator is.
-    //
-    // Scaled to card size rather than a constant so it means the same thing on
-    // a 16 GiB card as on a 32 GiB one.
-    const bool enabled = g_frag_enabled.load(std::memory_order_relaxed);
-    const std::size_t min_inactive = g_frag_min_inactive.load(std::memory_order_relaxed);
-    const double card_frac = g_frag_card_fraction.load(std::memory_order_relaxed);
-    const std::size_t card_floor =
-        card_frac > 0.0 && fs.reserved_default > 0
-            ? static_cast<std::size_t>(static_cast<double>(card_total_bytes()) * card_frac)
-            : std::numeric_limits<std::size_t>::max();
-    const bool by_ratio = thr > 0.0 && fs.ratio_default >= thr
-                          && fs.inactive_default >= min_inactive;
-    const bool by_card  = fs.inactive_default >= card_floor;
-    if (!(enabled && (by_ratio || by_card))) return fs;
-    if (by_card && !by_ratio) {
-        spdlog::info("[{}] fragmentation: {:.0f} MiB trapped = {:.0f}% of the card "
-                     "(ratio {:.2f} under the {:.2f} gate) — escalating anyway",
-                     device_.str(), fs.inactive_default / (1024.0 * 1024.0),
-                     100.0 * static_cast<double>(fs.inactive_default)
-                           / static_cast<double>(std::max<std::size_t>(1, card_total_bytes())),
-                     fs.ratio_default, thr);
-    }
-
-    // Contiguity wall — the REAL OOM predicate is "largest contiguous free run <
-    // the next big contiguous demand". Proxy that demand with the largest single
-    // resident weight (UNet/DiT dominates). cacheInfo() is the purpose-built
-    // largest-block query but is pool-aggregated (upper bound), so min() it with
-    // the exact default-pool run — the result is never fooled high by the tagger
-    // pool's free blocks.
-    {
-        std::shared_lock lk(mu_);
-        for (const auto& [tok, ie] : entries_)
-            fs.expected_next_large = std::max(fs.expected_next_large, ie.e.bytes);
-    }
-    auto wall = [&](std::size_t run) -> std::size_t {
-        std::size_t cinfo = 0;
-        try { c10::cuda::CUDAGuard g(device_); cca::cacheInfo(didx, &cinfo); }
-        catch (...) { cinfo = 0; }
-        return cinfo > 0 ? std::min(run, cinfo) : run;
-    };
-    if (wall(fs.largest_free_default) >= fs.expected_next_large)
-        return fs;   // a big-enough hole still exists — no real wall
-
-    // The cheap fix FIRST: return the default pool's fully-free segments to the
-    // driver, then RE-SAMPLE. Only escalate to a full teardown if the wall
-    // SURVIVES — i.e. the trapped free is pinned behind LIVE resident weights,
-    // which only an evict-all can release. We reach here ONLY past a real wall
-    // (largest free run < largest resident weight), so defrag even under inflight:
-    // emptyCache returns only fully-free segments (a sibling's live tensors are
-    // untouched), and resolving a genuine contiguity wall outweighs a sibling's
-    // cheap driver re-alloc — the old inflight==0 skip let a real wall persist and
-    // OOM the very next big allocation mid-contention.
-    {
-        // GUARDED. Both CUDAGuard's ctor (C10_CUDA_CHECK(cudaSetDevice)) and
-        // emptyCache (ending in cudaFree) THROW c10::Error once the device
-        // context is in a sticky error state — an async Xid/ECC/IMA from an
-        // earlier kernel surfaces at the next checked call, which is often this
-        // one. sample_fragmentation is called from GpuRunner::loop at a point
-        // OUTSIDE that loop's try/catch, so the throw escaped the runner's thread
-        // entry and hit std::terminate with nothing logged: the stage had already
-        // finished and crash::clear() had already emptied the in-flight black box.
-        // Fragmentation sampling is advisory — failing to sample must never be
-        // fatal.
-        try {
-            c10::cuda::CUDAGuard g(device_);
-            cca::emptyCache();
-        } catch (const std::exception& e) {
-            spdlog::error("[{}] fragmentation emptyCache failed (device may be in a "
-                          "sticky error state): {}", device_.str(), e.what());
-        }
-    }
-    walk_default_pool(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
-    if (fs.reserved_default > 0)
-        fs.ratio_default = static_cast<double>(fs.inactive_default)
-                         / static_cast<double>(fs.reserved_default);
-    // Re-publish post-emptyCache: this is the figure that actually survived the cheap
-    // reclaim, so it is what admission should be held to.
-    trapped_bytes_.store(fs.inactive_default, std::memory_order_relaxed);
-    fs.defrag_recommended = wall(fs.largest_free_default) < fs.expected_next_large;
-    if (fs.defrag_recommended) {
-        spdlog::warn("[{}] vram-registry: fragmentation wall survives emptyCache — "
-                     "largest free {:.0f} MiB < next weight {:.0f} MiB (inactive "
-                     "{:.0f} MiB, ratio {:.2f}); recommending full teardown",
-                     device_.str(),
-                     fs.largest_free_default / (1024.0 * 1024.0),
-                     fs.expected_next_large / (1024.0 * 1024.0),
-                     fs.inactive_default / (1024.0 * 1024.0), fs.ratio_default);
-    }
-    return fs;
-}
-
-void GpuLedger::record_nuke() {
-    last_nuke_ns_.store(
-        std::chrono::steady_clock::now().time_since_epoch().count(),
-        std::memory_order_relaxed);
-}
-
-bool GpuLedger::teardown_interval_elapsed() const {
-    const std::int64_t last = last_nuke_ns_.load(std::memory_order_relaxed);
-    if (last == 0) return true;   // never torn down by the defrag controller
-    const double min_s =
-        g_frag_min_teardown_interval_s.load(std::memory_order_relaxed);
-    const std::int64_t now =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    return (now - last) >= static_cast<std::int64_t>(min_s * 1e9);
-}
 
 std::size_t GpuLedger::hard_teardown(const std::unordered_set<Token>& active) {
     // Collect all evictable tokens first; unload outside the shared_lock so
@@ -1192,7 +969,6 @@ std::size_t GpuLedger::hard_teardown(const std::unordered_set<Token>& active) {
     // here. Zero it rather than let a pre-teardown value keep suppressing admission
     // until the next sample_fragmentation — that would leave the card artificially
     // small for exactly as long as it is actually empty.
-    trapped_bytes_.store(0, std::memory_order_relaxed);
     spdlog::warn("[{}] vram-registry: hard_teardown freed {:.1f} MiB across "
                  "{}/{} entries (declined {}, pinned {}, raced/gone {}); "
                  "caching allocator emptied",
@@ -1491,7 +1267,7 @@ std::size_t GpuLedger::available_bytes() const {
     // double-subtract and under-promise the card.
     std::size_t trapped = 0;
     if (drv_free > 0 && card_total_ > 0) {
-        trapped = trapped_bytes_.load(std::memory_order_relaxed);
+        trapped = 0;   // fragmentation tracking removed (G10)
         const std::size_t phys_used = (card_total_ > drv_free)
                                     ? (card_total_ - drv_free) : 0;
         // ALL off-pool bytes count, with no startup offset. budget is now
@@ -1563,7 +1339,7 @@ std::size_t GpuLedger::cached_available_bytes() const {
     // MORE headroom than the fresh call on any fragmented card.
     std::size_t trapped = 0;
     if (drv_free > 0 && card_total_ > 0) {
-        trapped = trapped_bytes_.load(std::memory_order_relaxed);
+        trapped = 0;   // fragmentation tracking removed (G10)
         const std::size_t phys_used = (card_total_ > drv_free) ? (card_total_ - drv_free) : 0;
         // Mirror of available_bytes(): no startup offset, no clamp.
         const std::size_t off_ledger = (phys_used > pool) ? (phys_used - pool) : 0;
@@ -1683,7 +1459,6 @@ void GpuLedger::reclaim_pool_if_tight(std::size_t need) {
         c10::cuda::CUDACachingAllocator::emptyCache();     // fully-free segments → back to driver
     }
     const std::size_t after = refresh_drv_free_();
-    refresh_trapped_bytes();   // segments returned → the cached trapped figure is stale-high
     const char* why = tight ? "tight" : (bloated ? "bloat" : "low-driver");
     spdlog::info("[{}] pool reclaim ({}): driver-free {:.0f}->{:.0f} MiB; returned ~{:.0f} MiB "
                  "(reserved {:.0f} / live {:.0f}); need {:.0f}",
@@ -1796,7 +1571,6 @@ AdmissionResult GpuLedger::admit_activation(
                 // invalidated it — without this the re-read below still subtracts the
                 // pre-reclaim trapped figure and the STEP-1 reclaim under-reports its
                 // own gain.
-                refresh_trapped_bytes();
                 avail = available_bytes();
             }
         }
@@ -1891,7 +1665,6 @@ AdmissionResult GpuLedger::admit_activation(
                     c10::cuda::CUDAGuard g(device_);
                     c10::cuda::CUDACachingAllocator::emptyCache();
                     refresh_drv_free_();
-                    refresh_trapped_bytes();
                 }
             }
         }

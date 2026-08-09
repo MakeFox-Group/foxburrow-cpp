@@ -5878,13 +5878,6 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["bytes"]           = ev.bytes;
         WSManager::get().broadcast({"gpus", "status"}, f);
     });
-    bus.subscribe<AllocatorFragmented>([](const AllocatorFragmented& ev) {
-        nlohmann::json f;
-        f["type"]                = "allocator_fragmented";
-        f["gpu_index"]           = ev.gpu_index;
-        f["fragmentation_ratio"] = ev.fragmentation_ratio;
-        WSManager::get().broadcast({"gpus", "status"}, f);
-    });
 
     // 1 Hz heartbeat. The bot detects a dead daemon by missing 3
     // consecutive ticks (≥5 s) and re-queues every in-flight job

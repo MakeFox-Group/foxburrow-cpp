@@ -11,7 +11,7 @@ for ev in GpuOnline GpuOffline GpuBusy GpuReady GpuThrottle \
           ModelLoaded ModelEvicted ModelDiscovered ModelRemoved \
           DemandUpdated LookaheadUpdated ResultReleased \
           PinnedMirrorAdded PinnedMirrorEvicted PinnedHostPressure PinnedSlotReturned \
-          ConfigReloaded AllocatorFragmented TransferDone JobTimeout; do
+          ConfigReloaded TransferDone JobTimeout; do
     grep -qE "^struct ${ev}\\b" "$E" || missing+=("$ev")
 done
 [ "${#missing[@]}" -eq 0 ] || flunk "missing event structs: ${missing[*]}"

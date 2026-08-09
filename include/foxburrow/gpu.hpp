@@ -138,8 +138,6 @@ public:
     // job-boundary probe (sample_fragmentation). The scheduler reads it lock-free
     // for the fragmentation_penalty placement term — NO allocator syscall on the
     // hot path. 0.0 = perfectly packed.
-    double              frag_ratio_cached() const { return frag_ratio_.load(std::memory_order_relaxed); }
-    void                set_frag_ratio(double r) { frag_ratio_.store(r, std::memory_order_relaxed); }
 
     // HEALTHY transient unavailability for a fragmentation teardown+rebuild.
     // Distinct from go_offline (which is a FAULT: it bumps error_count + emits
@@ -286,7 +284,6 @@ public:
     std::size_t recover_one_oom(const std::unordered_set<ledger::Token>& active);
     bool        has_evictable(const std::unordered_set<ledger::Token>& active) const;
     std::size_t hard_teardown(const std::unordered_set<ledger::Token>& active);
-    ledger::FragSample sample_fragmentation();
     void log_breakdown(std::string_view label);
     // Held EXCLUSIVELY around a defrag teardown so no foreign forward (tagger on
     // the asio pool, http_server) is mid-flight. On a ledger-less card this
@@ -304,8 +301,6 @@ public:
     // allocating on this card. Also must be 0 before a teardown.
     int foreign_aux_inflight() const;
     // Rate-limit on defrag teardowns; false means one ran too recently.
-    bool teardown_interval_elapsed() const;
-    void record_nuke();   // stamp a teardown, arming the interval above
 
     // RAII marker for an OFF-LEDGER forward on this card (tagger, VLM,
     // cross-GPU ESRGAN). Takes the quiesce lock shared and bumps
@@ -396,7 +391,6 @@ public:
     // Reserved-but-unallocatable: segments the allocator cannot return because
     // each still holds a live block. Admission must net this out of the budget,
     // or it plans against memory the card cannot actually hand out.
-    std::size_t   trapped_bytes()     const;
     std::size_t   offpool_bytes()     const;
     std::size_t   card_total_bytes()  const;
     double        fence_fraction()    const;
@@ -553,7 +547,6 @@ private:
     std::atomic<std::size_t> cudnn_ws_bytes_{0};
     std::atomic<std::size_t> cuda_ctx_bytes_{0};
     std::atomic<int>    max_output_edge_{0};   // 0 = unset → policy gate off
-    std::atomic<double> frag_ratio_{0.0};   // default-pool frag ratio (scheduler signal)
     std::atomic<bool>   defragging_{false}; // healthy transient: out of placement for a teardown
     std::atomic<bool>   nvml_stop_{false};
     // Thermal margins to the card's own limits (degrees remaining), -1 = unavailable.

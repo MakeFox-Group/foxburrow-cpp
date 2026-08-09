@@ -216,11 +216,6 @@ std::size_t Gpu::hard_teardown(const std::unordered_set<ledger::Token>& active) 
     return reg ? reg->hard_teardown(active) : 0;
 }
 
-ledger::FragSample Gpu::sample_fragmentation() {
-    auto* reg = ledger();
-    return reg ? reg->sample_fragmentation() : ledger::FragSample{};
-}
-
 void Gpu::log_breakdown(std::string_view label) {
     if (auto* reg = ledger())
         reg->log_vram_breakdown(std::string(label));
@@ -239,15 +234,6 @@ std::int64_t Gpu::contended_ms() const {
 int Gpu::foreign_aux_inflight() const {
     auto* reg = ledger();
     return reg ? reg->foreign_aux_inflight() : 0;
-}
-
-bool Gpu::teardown_interval_elapsed() const {
-    auto* reg = ledger();
-    return reg && reg->teardown_interval_elapsed();
-}
-
-void Gpu::record_nuke() {
-    if (auto* reg = ledger()) reg->record_nuke();
 }
 
 Gpu::ForeignScope::ForeignScope(Gpu& g) {
@@ -592,11 +578,6 @@ std::uint64_t Gpu::residency_store_id() const {
 std::size_t Gpu::reclaimable_bytes() const {
     auto* reg = ledger();
     return reg ? reg->reclaimable_bytes() : 0;
-}
-
-std::size_t Gpu::trapped_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->trapped_bytes() : 0;
 }
 
 std::size_t Gpu::reserved_bytes() const {

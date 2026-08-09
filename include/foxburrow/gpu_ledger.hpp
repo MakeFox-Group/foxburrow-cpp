@@ -252,41 +252,10 @@ public:
     std::size_t hard_teardown(const std::unordered_set<Token>& active);
 
 
-    // Result of sample_fragmentation(): the default-pool-scoped fragmentation
-    // picture + the teardown recommendation. All byte figures are DEFAULT-POOL
-    // ONLY (the per-device aggregate getDeviceStats folds in private pools — the
-    // retained tagger MemPool — which emptyCache({0,0}) cannot release, so the
-    // aggregate ratio reports phantom fragmentation; we scope to {0,0}).
-    using FragSample = ledger::FragSample;
-
-    // Allocator-fragmentation probe (EXPECTATIONS §4 / events.hpp::
-    // AllocatorFragmented). Walks the DEFAULT-pool segments via
-    // CUDACachingAllocator::snapshot({0,0}, include_traces=false) to compute the
-    // inactive-split ratio and the largest contiguous free run (private pools,
-    // i.e. the tagger MemPool, are filtered out so they can't trip a phantom
-    // teardown). Publishes AllocatorFragmented on a high ratio. When the ratio
-    // AND the absolute inactive floor are both crossed, confirms a REAL
-    // contiguity wall (largest free run < largest resident weight) via the
-    // purpose-built cacheInfo() cross-check, runs the cheap proactive
-    // emptyCache, re-samples, and only sets defrag_recommended if the wall
-    // SURVIVES the cheap path. The caller (GpuRunner, at a job boundary) applies
-    // the inflight/quiesce/interval gates before escalating to hard_teardown.
-    FragSample sample_fragmentation();
-
-    // Re-measure trapped_bytes_ (see its declaration). Call after any emptyCache
-    // that can hand whole segments back to the driver — otherwise available_bytes()
-    // keeps subtracting bytes the card no longer has trapped. Re-measures rather
-    // than zeroing: emptyCache returns only FULLY-free segments, so the remainder
-    // inside segments that still hold live blocks is genuinely still trapped.
-    void refresh_trapped_bytes();
-    // Reserved-but-UNALLOCATABLE bytes: cache the allocator holds in segments it
-    // cannot hand back because each still has a live block in it. Already netted
-    // out of available_bytes(); exposed so ADMISSION can net it out of the
-    // budget too — a static ceiling that ignores fragmentation over-admits
-    // exactly as this member's own comment describes.
-    [[nodiscard]] std::size_t trapped_bytes() const {
-        return trapped_bytes_.load(std::memory_order_relaxed);
-    }
+    // FRAGMENTATION SAMPLING REMOVED (allocator rewrite, G10). Walking the
+    // default pool to derive a trapped-vs-releasable ratio inverts under one
+    // carved arena: a permanently-partially-allocated segment reports the
+    // whole free arena as trapped and nothing as releasable, forever.
 
     // --- Fragmentation-teardown quiescence -----------------------------------
     // A full-card teardown frees modules; if a foreign thread (the WS tagger on
@@ -350,8 +319,6 @@ public:
 
     // Anti-thrash: record a completed teardown / check the per-card minimum
     // interval (g_frag_min_teardown_interval_s) has elapsed since the last one.
-    void record_nuke();
-    bool teardown_interval_elapsed() const;
 
     // Current resident-byte total (sum of all entries on this device).
     std::size_t bytes_resident() const;
@@ -615,8 +582,6 @@ private:
     // free remainder trapped in partially-allocated segments, and the largest
     // contiguous free run. Shared by sample_fragmentation() and
     // refresh_trapped_bytes(); takes no registry lock (it reads the allocator).
-    void walk_default_pool(std::size_t& reserved, std::size_t& inactive,
-                           std::size_t& largest_free) const;
 
     // LRU ordering — we keep a list-like vector for O(1) at-front move via
     // generation counters; the snapshot reads them sorted by `last_used`.
@@ -690,7 +655,6 @@ private:
     // admission: a returned segment drops `pool` and `phys_used` together, so
     // off_ledger is unchanged and the cached term becomes phantom bytes subtracted
     // from a card that actually has them.
-    std::atomic<std::size_t> trapped_bytes_{0};
     std::size_t     safety_margin_bytes_ = 0;   // reported; budget = card_total - this
     BudgetState     budget_state_ = BudgetState::Unset;
     bool            fence_armed_ = false;   // the fence is set ONCE, at startup
@@ -735,7 +699,6 @@ private:
     std::atomic<int>          foreign_aux_inflight_{0};
     // steady_clock ns of the last hard_teardown driven by sample_fragmentation;
     // gates the per-card anti-thrash interval. 0 = never torn down.
-    std::atomic<std::int64_t> last_nuke_ns_{0};
     // Fresh cudaMemGetInfo.free under CUDAGuard; refreshes the telemetry cache
     // as a side effect. Takes NEITHER mu_ NOR admission_mu_ (only CUDAGuard) —
     // the deadlock-safety cornerstone. const so available_bytes() can call it.

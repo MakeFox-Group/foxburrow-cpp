@@ -413,16 +413,12 @@ struct ConfigReloaded {
 };
 
 // --- Allocator health -------------------------------------------------------
-// Allocator fragmentation crossed configured threshold on a device. The
-// runner reacts by scheduling a hard_teardown at the next safe point
-// (no in-flight stages on the device).
-struct AllocatorFragmented {
-    int          gpu_index;
-    double       fragmentation_ratio;   // 0.0 = perfectly packed, 1.0 = worst
-    // Default-pool-scoped detail (operator telemetry; default 0 for back-compat).
-    std::size_t  inactive_bytes     = 0; // trapped free bytes in split default-pool segments
-    std::size_t  largest_free_bytes = 0; // largest contiguous free run in the default pool
-};
+// AllocatorFragmented was REMOVED with the allocator rewrite (G10). It reported
+// a trapped-vs-releasable ratio derived from walking the caching allocator's
+// segments, and drove a hard_teardown escalation. Under one carved arena that
+// walk inverts permanently, and there are no segments to strand in the first
+// place. It had a WS forwarder but no consumer in the bot, so removing it is a
+// wire-schema removal with zero subscribers rather than a protocol break.
 
 // --- Transfer (StageBus handoff) -------------------------------------------
 // Cross-GPU tensor transfer completed. Published by StageBus::take()

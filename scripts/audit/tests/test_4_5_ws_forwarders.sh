@@ -8,7 +8,7 @@ required_subscribers=(JobSubmitted JobAssigned JobDone JobFailed JobCancelled
                       GpuOffline GpuOnline GpuThrottle
                       PinnedMirrorAdded PinnedMirrorEvicted
                       ConfigReloaded ModelDiscovered ModelRemoved
-                      TransferDone AllocatorFragmented)
+                      TransferDone)
 missing=()
 for ev in "${required_subscribers[@]}"; do
     grep -qE "subscribe<${ev}>" "$H" || missing+=("$ev")

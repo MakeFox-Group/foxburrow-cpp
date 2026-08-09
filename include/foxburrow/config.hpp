@@ -397,6 +397,11 @@ struct DefaultsConfig {
 
     // Migrated from env vars (all daemon tunables live in the INI, never env):
     int prefetch_depth_override = 0;   // FOXBURROW_PREFETCH_DEPTH → 0 = net-benefit formula, >0 = force
+    // [defaults] block_probe — log a streamed DiT block's first parameter right
+    // after its load event retires. Diagnostic; off in normal operation.
+    bool block_probe = false;
+    // [defaults] arena_verify — assert arena spans never overlap a live block.
+    bool arena_verify = false;
     int test_fault_inject       = 0;   // FOXBURROW_TEST_INJECT → FOX_DEBUG-only fault injection (0 = off)
     // Concurrent NVENC encode sessions. GeForce caps at 8; default 6 leaves room for
     // other processes. Runtime-configurable via the INI (never an env var).

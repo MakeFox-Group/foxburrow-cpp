@@ -404,6 +404,31 @@ void GpuRunner::loop() {
                     }
                     ~TraceBracket() {
                         fb::Tracer::instance().stage_end(dev, lane);
+                        // SYNCHRONISE BEFORE RECLAIMING. The drain below decides
+                        // what is dead from CPU-side liveness -- refcounts --
+                        // and a refcount says nothing about whether the GPU has
+                        // finished with the bytes. A stage's kernels are still
+                        // in flight when its last C++ handle goes out of scope,
+                        // so reclaiming here handed live-on-device memory to the
+                        // next stage, which wrote its own activations over work
+                        // that had not landed yet.
+                        //
+                        // Z-Image is where it showed: the DiT sample logs a
+                        // healthy x_final (std 0.80, no NaN), the block stack is
+                        // clean across 288 probes, the arena never hands out
+                        // overlapping spans -- and the very next stage reads that
+                        // same latent as all-NaN. It is a Heisenbug by nature:
+                        // adding a probe that calls .item<>() between the two
+                        // stages inserts a sync and the frame comes out correct.
+                        //
+                        // One sync per stage boundary, on the lane's own stream.
+                        // Stages already end with a device sync on every path
+                        // that times itself, so this is nearly free where it is
+                        // redundant and load-bearing where it is not.
+                        if (dev >= 0) {
+                            c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
+                            torch::cuda::synchronize(dev);
+                        }
                         // Reset the lane's transient band to empty. This is what
                         // stops fragmentation accumulating ACROSS stages: the
                         // band ceases to exist and is re-created, so whatever

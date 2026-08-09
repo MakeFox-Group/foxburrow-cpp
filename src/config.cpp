@@ -1110,6 +1110,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.overprovision_resident = get_or<int>(*s, "overprovision_resident", c.defaults.overprovision_resident);
         c.defaults.overprovision_cold    = get_or<int>(*s, "overprovision_cold",    c.defaults.overprovision_cold);
         c.defaults.prefetch_depth_override = get_or<int>(*s, "prefetch_depth_override", c.defaults.prefetch_depth_override);
+        c.defaults.block_probe             = get_or<bool>(*s, "block_probe", c.defaults.block_probe);
+        c.defaults.arena_verify            = get_or<bool>(*s, "arena_verify", c.defaults.arena_verify);
         c.defaults.test_fault_inject     = get_or<int>(*s, "test_fault_inject",     c.defaults.test_fault_inject);
         c.defaults.nvenc_max_sessions    = get_or<int>(*s, "nvenc_max_sessions",    c.defaults.nvenc_max_sessions);
         c.defaults.thermal_trace         = get_or<std::string>(*s, "thermal_trace", c.defaults.thermal_trace);

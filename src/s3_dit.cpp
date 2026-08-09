@@ -1,4 +1,5 @@
 #include "foxburrow/s3_dit.hpp"
+#include "foxburrow/runtime_tuning.hpp"   // block_probe diagnostic gate
 
 #include "foxburrow/dit_common.hpp"
 
@@ -1016,6 +1017,30 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
             // queue is always the oldest outstanding prefetch (= block i).
             prefetcher_->wait_for_next();
 
+            // Are the weights we just waited for actually THERE?
+            //
+            // The sampler produces an all-NaN latent under fb_allocator=own and
+            // a correct one under off/shadow, and every elimination so far says
+            // the arena serves these bytes correctly. This probe splits the
+            // remaining question in two: garbage HERE means the H2D landed in
+            // the wrong place or was overwritten before the event retired;
+            // healthy here means the block is fine at hand-off and something
+            // downstream corrupts it. First few blocks only.
+            if (foxburrow::runtime_tuning().block_probe && i < 3) {
+                for (auto& kv : group[i]->named_parameters(true)) {
+                    auto& t = kv.value();
+                    if (!t.defined() || t.numel() == 0 || !t.is_cuda()) continue;
+                    auto f = t.flatten().to(torch::kFloat32);
+                    spdlog::info("[blk-probe] {}{} {} mean={:.5f} std={:.5f} "
+                                 "min={:.4f} max={:.4f} nan={}",
+                                 prefix_kind, i, kv.key(),
+                                 f.mean().item<double>(), f.std().item<double>(),
+                                 f.min().item<double>(), f.max().item<double>(),
+                                 static_cast<int>(f.isnan().any().item<bool>()));
+                    break;   // one parameter per block is enough to tell
+                }
+            }
+
             // LoRAs need just-loaded weights present; apply on compute
             // stream after the event has been waited on. On the fp8
             // path this is just vector pushes (no GPU work).
@@ -1044,6 +1069,22 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
         prefetcher_->synchronize();
     };
 
+    // Where does the NaN enter? The weights arrive healthy at hand-off (see the
+    // per-block probe above) and both stage inputs are healthy, so whatever goes
+    // wrong happens inside the forward. Probing between the block GROUPS is what
+    // narrows that from "the DiT" to one group.
+    auto act_probe = [&](const char* what, const torch::Tensor& t) {
+        if (!runtime_tuning().block_probe || !t.defined() || t.numel() == 0) return;
+        auto f = t.flatten().to(torch::kFloat32);
+        spdlog::info("[act-probe] {} mean={:.5f} std={:.5f} min={:.4f} max={:.4f} nan={}",
+                     what, f.mean().item<double>(), f.std().item<double>(),
+                     f.min().item<double>(), f.max().item<double>(),
+                     static_cast<int>(f.isnan().any().item<bool>()));
+    };
+    act_probe("pre.cap_tok", cap_tok);
+    act_probe("pre.x_tok",   x_tok);
+    act_probe("pre.adaln",   adaln);
+
     // ---- 7) Refine context (modulation=false, no adaln).
     torch::Tensor empty_adaln;
     run_block_group(context_refiner, "context_refiner.",
@@ -1051,6 +1092,7 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
             cap_tok = blk.as<ZBlockImpl>()->forward(
                 cap_tok, cap_cos, cap_sin, empty_adaln, cap_mask);
         });
+    act_probe("post.context_refiner.cap_tok", cap_tok);
 
     // ---- 8) Refine noise (modulation=true).
     run_block_group(noise_refiner, "noise_refiner.",
@@ -1058,6 +1100,7 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
             x_tok = blk.as<ZBlockImpl>()->forward(
                 x_tok, img_cos, img_sin, adaln, img_mask);
         });
+    act_probe("post.noise_refiner.x_tok", x_tok);
 
     // ---- 9) Concat into unified sequence.  Basic mode is [x | cap] per the
     // DiffSynth reference (`_build_unified_sequence`).  Get the order wrong
@@ -1072,7 +1115,9 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
         [&](torch::nn::Module& blk) {
             unified = blk.as<ZBlockImpl>()->forward(
                 unified, u_cos, u_sin, adaln, u_mask);
+            act_probe("layers.step", unified);
         });
+    act_probe("post.layers.unified", unified);
 
     // ---- 11) Final layer + unpatchify (image tokens only).
     // Unpatchify reverses the channel-innermost layout:
@@ -1105,6 +1150,12 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     auto img_view = img_out.view({B, H_p, W_p, p, p, C});                  // [B, H_p, W_p, pH, pW, C]
     auto img_perm = img_view.permute({0, 5, 1, 3, 2, 4});                  // [B, C, H_p, pH, W_p, pW]
     auto v = img_perm.contiguous().view({B, C, H, W});
+    // The block stack is clean at every step (288 probes, zero NaN) and the
+    // sampler's x_final is NaN, so the tail -- final_layer, the slice, and this
+    // permute+contiguous -- is the remaining span. Probe what the DiT actually
+    // hands back.
+    act_probe("ret.final_layer", unified);
+    act_probe("ret.v",           v);
     return v;
 }
 

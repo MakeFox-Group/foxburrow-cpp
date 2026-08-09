@@ -41,6 +41,26 @@ struct RuntimeTuning {
     AnimaTuning anima;
     WanTuning   wan;
     int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead
+    // [defaults] block_probe: log the first parameter of the first few streamed
+    // DiT blocks right after the prefetcher's load event retires. Off by
+    // default -- it costs a device sync per block and a log line.
+    //
+    // For the one question a streamed family raises when its sampler produces
+    // garbage: were the weights ever THERE? Everything else (which stream, which
+    // band, which lifetime) is downstream of that answer, and without it the
+    // search space is the whole allocator.
+    bool block_probe = false;
+    // [defaults] arena_verify: check on every arena allocation that the span
+    // handed out does not intersect a live block of the same band.
+    //
+    // The invariant an allocator cannot be allowed to break. Handing the same
+    // bytes to two tensors is invisible in the allocator's own accounting --
+    // every counter stays consistent -- and shows up only as one tensor's write
+    // landing in another's read. In bf16 that reads back as NaN, which is
+    // exactly the shape of the streamed-DiT failure. O(log n) per allocation
+    // via the address index, but still off by default: it is a diagnostic, and
+    // an assertion that costs nothing to state is one nobody checks.
+    bool arena_verify = false;
     int test_fault_inject       = 0;   // [defaults] test_fault_inject: FOX_DEBUG-only fault injection (0 = off)
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions: concurrent NVENC encode sessions
     std::string thermal_trace_path;    // [defaults] thermal_trace: per-GPU thermal CSV ('' = off)

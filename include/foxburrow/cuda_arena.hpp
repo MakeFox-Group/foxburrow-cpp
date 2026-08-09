@@ -119,6 +119,10 @@ private:
 // The hook returns TRUE only if the tenant's bytes are genuinely released. A
 // false is the owner declining because something is still forwarding through
 // that module, and it must be honoured -- see ComponentTenancy::unload.
+// Arm the overlap assertion (see Band::verify_no_overlap_). Startup only.
+extern bool g_arena_verify;
+void set_arena_verify(bool on) noexcept;
+
 void set_slot_evict_hook(bool (*fn)(int device, const std::string& tenant)) noexcept;
 [[nodiscard]] bool notify_slot_evicted(int device, const std::string& tenant) noexcept;
 
@@ -237,6 +241,7 @@ private:
     // progressive fragmentation with extra steps: the band hands out ever
     // smaller pieces and never puts them back together.
     void rebuild_index_() noexcept;
+    void verify_no_overlap_(Span out) const noexcept;
 
     Span               span_{};
     const char*        name_ = "";

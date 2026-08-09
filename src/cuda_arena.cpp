@@ -56,6 +56,13 @@ namespace {
 bool (*g_evict_hook)(int, const std::string&) = nullptr;
 }  // namespace
 
+// Diagnostic gate for the overlap assertion, set once at startup from
+// [defaults] arena_verify. A plain bool rather than a runtime_tuning() call
+// because this is read on the allocation hot path, and cuda_arena.cpp stays
+// free of the config and libtorch headers by design.
+bool g_arena_verify = false;
+void set_arena_verify(bool on) noexcept { g_arena_verify = on; }
+
 void set_slot_evict_hook(bool (*fn)(int, const std::string&)) noexcept {
     g_evict_hook = fn;
 }
@@ -400,7 +407,9 @@ std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
         }
         live_ += blocks_[bi].bytes;
         peak_  = std::max(peak_, live_);
-        return Span{blocks_[bi].base, blocks_[bi].bytes};
+        const Span reused{blocks_[bi].base, blocks_[bi].bytes};
+        if (g_arena_verify) verify_no_overlap_(reused);
+        return reused;
     }
 
     // Virgin space, taken from the end this lifetime belongs to. The two
@@ -419,7 +428,35 @@ std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
     by_addr_[out.base] = static_cast<int>(blocks_.size() - 1);
     live_ += need;
     peak_  = std::max(peak_, live_);
+    if (g_arena_verify) verify_no_overlap_(out);
     return out;
+}
+
+// Does `out` intersect any LIVE block other than itself? Address-indexed, so it
+// is two map lookups rather than a scan.
+//
+// This is the invariant an allocator may not break, and the one its own
+// accounting cannot see: hand the same bytes to two tensors and every counter
+// stays consistent while one tensor's write lands in another's read. Read back
+// as bf16 that is NaN, which is the exact shape of the streamed-DiT failure.
+void Band::verify_no_overlap_(Span out) const noexcept {
+    const std::uintptr_t lo = out.base, hi = out.base + out.bytes;
+    auto report = [&](const Block& b) {
+        spdlog::error("[fb-arena] OVERLAP in band '{}': handing out [{:#x},{:#x}) "
+                      "which intersects LIVE block [{:#x},{:#x}) -- two tensors "
+                      "would share these bytes",
+                      name_, lo, hi, b.base, b.base + b.bytes);
+    };
+    auto it = by_addr_.lower_bound(lo);
+    if (it != by_addr_.end()) {
+        const auto& b = blocks_[static_cast<std::size_t>(it->second)];
+        if (b.base != lo && !b.freed && b.bytes > 0 && b.base < hi) { report(b); return; }
+    }
+    if (it != by_addr_.begin()) {
+        --it;
+        const auto& b = blocks_[static_cast<std::size_t>(it->second)];
+        if (b.base != lo && !b.freed && b.bytes > 0 && b.base + b.bytes > lo) report(b);
+    }
 }
 
 std::size_t Band::block_bytes(std::uintptr_t base) const noexcept {

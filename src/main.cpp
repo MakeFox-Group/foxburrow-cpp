@@ -508,6 +508,8 @@ int main(int argc, char** argv) {
                                                                foxburrow::WanFp8Mode::Auto;
             }
             rt.prefetch_depth_override      = ini.defaults.prefetch_depth_override;
+            rt.block_probe                  = ini.defaults.block_probe;
+            rt.arena_verify                 = ini.defaults.arena_verify;
             rt.test_fault_inject            = ini.defaults.test_fault_inject;
             rt.nvenc_max_sessions           = ini.defaults.nvenc_max_sessions;
             rt.thermal_trace_path           = ini.defaults.thermal_trace;
@@ -1518,6 +1520,11 @@ int main(int argc, char** argv) {
         // A function pointer rather than a std::function so cuda_arena.cpp stays
         // free of foxburrow and libtorch types. This whole bridge disappears
         // when the ledger does: then the slot IS residency.
+        fb::set_arena_verify(ini.defaults.arena_verify);
+        if (ini.defaults.arena_verify)
+            spdlog::warn("[fb-arena] arena_verify is ON — every allocation is "
+                         "checked against the band's live blocks. Diagnostic; "
+                         "leave it off in normal operation.");
         fb::set_slot_evict_hook([](int device, const std::string& tenant) -> bool {
             if (!foxburrow::Gpus::initialised()) return false;
             auto& gpus = foxburrow::Gpus::instance();

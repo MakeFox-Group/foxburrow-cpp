@@ -145,12 +145,17 @@ process
       ├── ArenaTable           immutable after carve: sorted [base,end) → Arena*
       │                        (≤16 entries, lock-free binary search)
       └── std::array<Arena, kMaxDevices>
-           ├── SlotTable       low end: weight slots, one per SizeClass
-           ├── RingTable       block-streaming rings (live inside their slot)
-           ├── WorkspaceBand   cuBLAS/cuBLASLt/cuDNN — pre-placed, reclaimable
-           ├── PoolTable       graph pools + tagger MemPools (sub-arenas)
+           │  LEFT edge, ascending — long-lived:
+           ├── SlotTable       weight slots, one per SizeClass
+           ├── RingTable       block-streaming rings (live INSIDE their slot)
+           │
+           │  ...... MIDDLE: free. Owned by nobody. Both sides grow into it .....
+           │
+           │  RIGHT edge, descending — short-lived:
+           ├── PoolArena       graph pools + tagger MemPools (sub-arenas)
            ├── JobBand         StageBus payloads, graph static I/O, LoRA factors
-           └── LaneBand[N]     one transient band per lane
+           ├── LaneBand[N]     one transient band per lane
+           └── WorkspaceBand   cuBLAS/cuBLASLt/cuDNN — outermost, reclaimable
 Gpu                            holds a NON-OWNING Arena* — never a member object
 ```
 
@@ -161,9 +166,13 @@ and the deleter frozen into every `DataPtr` is a bare `void(*)(void*)`
 pointers we minted keep calling our free function forever — including from static
 destructors. See §5.1.
 
-`GpuLedger` does not disappear; its **residency** half moves inside the Arena,
-where allocation and ownership become one fact instead of two records that must
-agree. The estimation half is deleted (§4).
+`GpuLedger` and `VramLedger` are **deleted as subsystems** (§4.I). Residency
+stops being a *record about* memory and becomes the memory itself: a slot is
+occupied or it is not. Allocation and ownership collapse into one fact instead of
+two records that have to be kept in agreement — and the entire class of bug where
+they disagree (the ledger says 6.8 GiB live, the driver says 8.7 GiB reserved,
+neither is wrong) stops existing. The estimation half, the eviction engine, and
+the fragmentation sampler are deleted outright, not ported (§4.C, §4.I).
 
 ### 1.2 The address table and free routing
 
@@ -406,6 +415,48 @@ become **fatal** for weight-slot loads (they are logged today at
 fix — they `continue`/`return` *before* allocating, so a missing param shifts
 every subsequent VA in the slot rather than just corrupting its own contents.
 
+**Refill: a weight swap allocates NOTHING.** This is the point of fixed slots and
+an earlier draft never stated it, describing only evict → memset → reload. Two
+checkpoints of the same `ClassKey` produce byte-identical offsets (measured above:
+1,680 tensors, `input_blocks.0.0.weight` at `+0x000DEAC00`, `out.2.weight` at
+`+0x132114200`, identical across `novaFurryXL_V160`, `yiffymix_v52XL`,
+`bananaSplitzXL_v6`). Therefore swapping A for B is:
+
+```
+for each region r in slot.regions:          // already address-ordered
+    cudaMemcpyAsync(r.addr, host(B, r.name), r.bytes, H2D, stream)
+```
+
+and that is the entire operation. No `cudaMalloc`. No `cudaFree`. No bump reset.
+No `at::empty`. No new `Storage`. The `regions` vector is **reused as-is** — it
+is a property of the ClassKey, not of the tenant. Only `Slot::tenant` and
+`Slot::token` change.
+
+Three consequences, all of which are the reason to do this at all:
+
+1. **There is no 2× peak during a model swap.** Under the caching allocator,
+   loading B while A is still referenced needs both resident simultaneously —
+   4,897 MiB × 2 for an SDXL UNet — which is a first-order cause of the OOMs
+   this work started from. Here B's bytes land on A's bytes. Peak occupancy
+   during a swap equals steady-state occupancy.
+2. **No memset on the same-class path.** §1.4's `cudaMemsetAsync` over
+   `capacity` (~5 ms per 5 GiB) defends against a *missing* parameter exposing
+   the previous tenant's bytes at that offset. But this plan also makes
+   `stats.missing` / `stats.shape_mismatches` **fatal** for weight-slot loads —
+   and a load that cannot miss overwrites every byte by definition. The memset is
+   therefore required only when a slot **changes ClassKey** (a layout change,
+   §1.7), never on a refill. Keeping it on the hot path is ~5 ms of pure waste per
+   swap on the busiest cards in the fleet.
+3. **Content addressing skips regions, not just files.** `ComponentPayloadHash`
+   already lets a slot decide "B's CLIP-L is byte-identical to A's, do not
+   re-transfer" (§4.I). With a fixed layout that decision is per-**region**: the
+   memcpy loop skips any region whose payload hash matches, so a swap between two
+   merges that share a text encoder moves only the tensors that actually differ.
+
+The cost of a swap becomes exactly `sum(bytes of differing regions) / PCIe
+bandwidth`, with no allocator involvement at all. That number is knowable before
+the swap starts, which is what makes it schedulable (§1.12).
+
 ### 1.5 The transient band — the biggest correction in this document
 
 The first draft asserted transients are perfectly LIFO. **They are not, and it is
@@ -498,21 +549,65 @@ without it.
 
 ### 1.6 `Arena` — the full layout, and the carve equation
 
+**The geometry is the whole design. Two ends, nothing in the middle.**
+
+```
+ base                                                                    end
+  |                                                                       |
+  | WEIGHTS ->                     <- FREE ->                 <- SCRATCH  |
+  |                                                                       |
+  [ slot 0 | slot 1 | ... | slot N ]......................[ pools | job | lanes | ws ]
+  ^                              ^                        ^                       ^
+  base                    weight_high                 scratch_low               end
+        grows RIGHT, long-lived                          grows LEFT, short-lived
+```
+
 ```cpp
 class Arena {
     void*        base;            // ONE cudaMalloc'd span
     std::size_t  capacity;
-    // low end, ascending, FIXED for the life of the layout:
+
+    // ---- LEFT edge, ascending. Long-lived. Never moves within a layout. ----
     SlotTable    slots;           // weight slots (rings live inside their slot)
-    WorkspaceBand workspace;      // cuBLAS/cuBLASLt/cuDNN — pre-placed at carve
-    // high end:
-    JobBand      job;             // StageBus, graph static I/O, LoRA factors
-    LaneBand     lanes[kMaxLanes];
-    // middle:
-    PoolArena    pools;           // graph pools + tagger MemPools, refcounted
-    std::size_t  weight_high;     // end of the last slot
+    std::size_t  weight_high;     // end of the last slot == left frontier
+
+    // ---- RIGHT edge, descending. Short-lived. Reset at stage boundaries. ----
+    WorkspaceBand workspace;      // cuBLAS/cuBLASLt/cuDNN — outermost right
+    LaneBand      lanes[kMaxLanes];
+    JobBand       job;            // outlives a stage, dies with the job
+    PoolArena     pools;          // graph pools + tagger MemPools, refcounted
+    std::size_t   scratch_low;    // lowest byte the right side has claimed
+
+    // ---- MIDDLE: free. Owned by nobody. The only place either side grows. ----
+    std::size_t free_middle() const { return scratch_low - weight_high; }
 };
 ```
+
+**Why this exact arrangement, and why an earlier draft's was wrong.** That draft
+put `WorkspaceBand` on the **low** end adjacent to the weights, and `PoolArena`
+in the **middle**. Both are defects, and the second is the serious one:
+
+- **A pool in the middle is the wedge this design exists to eliminate.** A graph
+  pool or tagger MemPool is refcounted and outlives individual stages — it is
+  precisely an immovable object of unpredictable lifetime. Placed mid-arena it
+  pins the two frontiers apart: the weight side cannot grow past it even when
+  every lane band is empty, and the scratch side cannot descend past it even when
+  every slot is free. That is the *same* failure the production log shows —
+  1.9 GiB free to the allocator, zero returned, because every hole sat behind a
+  live block — reproduced by construction in our own arena. Nothing whose
+  lifetime is not bounded by a stage may ever be placed in the middle.
+- **Workspace belongs at the far right, not the left.** It is scratch. Putting it
+  beside the weights means the weight frontier can never advance past it, so a
+  layout change or a larger checkpoint is blocked by cuBLAS handle scratch that
+  has nothing to do with weights. At the right edge, and outermost, it is behind
+  everything else that might want to grow left — and since it is reclaimable
+  (`clearCublasWorkspacesForStream`, §1.3) it is also the first thing to give
+  back when the middle runs thin.
+
+**The invariant, stated once:** `weight_high <= scratch_low` at all times. Every
+allocation either raises `weight_high` or lowers `scratch_low`; the middle is the
+only slack and both sides consume it. There is no third region and nothing is
+ever placed in the middle, because anything in the middle is a wedge.
 
 The carve equation. **This is missing from the first draft and three of its four
 subtractive terms are load-bearing.**
@@ -580,7 +675,39 @@ Mitigation, executed at carve time and **before any stage runs**: call
 matches the workspace size arriving outside carve is **logged loudly** — it means
 a stream escaped the prewarm.
 
-### 1.7 Layout, and the hole problem
+### 1.7 Fragmentation — every class, and which ones survive the geometry
+
+Fragmentation is the reason this project exists, so it gets enumerated rather
+than asserted. There are six ways a VRAM allocator can fragment. The two-ended
+geometry (§1.6) eliminates five of them **by construction** — not by policy, not
+by a sweeper, not by a heuristic — and the sixth is a deliberate trade whose cost
+is known at carve time.
+
+| # | class | status | why |
+|---|---|---|---|
+| 1 | **Driver/segment fragmentation** | eliminated | One `cudaMalloc` for the life of the process. There are no segments to strand, nothing is ever returned to the driver, so `cudaMalloc` can never fail after the carve. The production symptom — *1.9 GiB free to the allocator, 0 returned, every hole behind a live block* — has no analogue here because there is no second allocator between us and the driver. |
+| 2 | **Weights interleaved with transients** | eliminated | The single largest cause today. Nothing short-lived is ever placed left of `scratch_low`, and nothing long-lived right of `weight_high`. A transient physically cannot land between two weight tensors. |
+| 3 | **Immovable objects mid-arena** | eliminated by rule | Graph pools, tagger MemPools and Job regions have lifetimes that outlive a stage, so they go on the **right**, never the middle. The middle is free space owned by nobody. Placing anything there re-creates the wedge (§1.6). |
+| 4 | **Intra-band, across stages** | eliminated | Every lane band is `reset_to_empty()` at the stage boundary: `bump = 0`, free list cleared. Fragmentation cannot accumulate past a stage because the band ceases to exist and is re-created. |
+| 5 | **Intra-band, within a stage** | bounded, measured | Interior frees are the norm (`h = f(h)` — 1,790 allocations, 760 MiB live against a 62.32 GiB LIFO extent, zero edge retreats), so the free list is doing real work. But the band is a fixed capacity sized from measurement, and the failure mode is a clean "band full" at a known point, not a slow degradation. |
+| 6 | **Weight-side holes** | **REMAINS** | The only one. Detailed below. |
+
+**Why the middle is the whole trick.** Both frontiers consume one shared pool of
+slack. A card that is running SDXL all day pushes `weight_high` right and leaves
+the lanes a large middle; a card doing 2048² decodes pushes `scratch_low` left
+and leaves less. Neither side has to be sized correctly in advance, because
+neither side has a private reserve that the other cannot reach. This is the
+property that a per-region partition — the arrangement an earlier draft
+described — destroys: four fixed regions means four separate ways to be full
+while the card as a whole has room.
+
+**What the middle costs.** `free_middle()` is exact, always, with no sampling and
+no driver query. It is the number every admission decision is made against, and
+it is a subtraction of two integers we wrote ourselves. There is no
+`cudaMemGetInfo`, no snapshot walk, no reconciliation, and therefore no
+possibility of the ledger and the driver disagreeing.
+
+#### The one that remains: holes on the weight side
 
 Slot bases are fixed **for the life of a layout**. That is what preserves the
 same-VA property. But a released slot at a low base leaves a **hole**, not more
@@ -605,6 +732,31 @@ transient bands at the high end cannot reach.
    current member's `ContentKey`. This is what makes LTX and H3 carve at all
    (§7.4, §7.5) — and the design must be honest that a rotating slot is a bump
    pointer with a name, not a layout win.
+
+**Is a hole actually fragmentation?** Mostly no, and the distinction matters.
+A hole is a region reserved for one `ClassKey`, sitting empty. When the next
+SDXL job arrives it is *exactly* the right size — that is the point of fixed
+slots, and the refill costs no allocation at all (§1.4). It only becomes real
+waste when the workload **mix** shifts: a card laid out for SDXL that spends an
+hour serving LTX is holding 5,056 MiB it cannot use for anything.
+
+So the cost is bounded by, and only by, layout-vs-workload mismatch — which is a
+**scheduling** problem, not an allocator problem, and it is answered where
+scheduling problems belong (§1.11 layout affinity: keep a card on the family it
+is laid out for; make switching expensive; let cards drift toward the engines
+that are busiest). The allocator's job is to make the cost *visible and exact* —
+`free_middle()` and per-slot occupancy are both precise — so the scheduler can
+act on a number instead of a guess.
+
+Two things this explicitly does **not** do, and both are deliberate:
+
+- **No compaction.** Never. Moving a live weight tensor means every `Storage`
+  pointing at it is stale, and we do not control every reference torch holds.
+  The layout re-carve in (2) is the only relayout, it requires a quiesced card,
+  and it is honest about invalidating warmth.
+- **No background defragmenter.** There is nothing to defragment. A sweeper is
+  what you build when you cannot predict your own layout; this design's whole
+  claim is that we can.
 
 ### 1.8 Pools and the Job band
 
@@ -2169,7 +2321,47 @@ config-facing and *does* need a deprecation release.
 Section §6's per-step "Pass" greps only cover `src include`, which is exactly why
 this class of breakage survived two drafts.
 
-### I. What SURVIVES, moving into the Arena
+### I. The ledger and the eviction engine come OUT
+
+The stated goal is that foxburrow does all of this **directly with the
+allocator**. An earlier draft under-delivered on that: it wrote *"`GpuLedger`
+does not disappear"* and then listed most of the eviction subsystem as
+surviving. That is backwards. State it plainly:
+
+**`GpuLedger` and `VramLedger` are deleted as subsystems.** There is no separate
+object tracking residency, because the Arena *is* residency — a slot is occupied
+or it is not, and that is not an estimate, a sample, or a reconciliation against
+the driver. Every "how much is on this card" question is answered by walking a
+fixed table we wrote ourselves.
+
+**The eviction engine is deleted outright.** `eviction_planner`, `score_entry`,
+`recency_factor`, `frequency_factor`, `reload_cost_factor`, the whole
+cost-resolver and min-subset machinery: gone. Not ported, not re-expressed. The
+reason is structural, and it is the single largest simplification the slot model
+buys:
+
+> With fixed per-`ClassKey` slots, **the eviction decision no longer exists.**
+> Admitting ClassKey K does not search the card for a cheapest-subset of victims
+> across heterogeneous tenants. It looks at the slots of class K. If one is free,
+> nothing is evicted. If none is free, the victim *is* the occupant — there is no
+> choice to make and therefore no policy to compute. `Arena::admit()` returns the
+> answer by table lookup, in constant time, with no scoring.
+
+What is left of "policy" is one narrow case: a `SizeClass` with `count > 1` holds
+N interchangeable tenants of the same class, so something must pick which of the
+N to displace. That is **LRU over N slots** — a timestamp compare, not a scored
+search over the card. `Entry::access_count` and a `last_used` stamp are the only
+survivors of the scoring code, and they exist to order N same-class slots,
+nothing more.
+
+**Also deleted, because the questions stop being asked:** the Honest-Floor
+denominator, the admission ladder, the retry-and-shrink ladder, the OOM recovery
+cascade, `sample_fragmentation` / `PoolTruth` / `trapped_bytes` (§4.C), and every
+`cudaMemGetInfo`-derived headroom estimate. An allocator that owns the whole span
+does not estimate its own headroom; `free_middle()` is exact.
+
+**What genuinely moves into the Arena** — this is a much shorter list than the
+draft's, and every item is a data structure, not a policy:
 
 - **Entry table:** `ledger::Entry` (`vram_ledger.hpp:34-66`),
   `GpuLedger::InternalEntry` (`gpu_ledger.hpp:659-682`) → `Slot::tenant` +
@@ -2184,9 +2376,12 @@ this class of breakage survived two drafts.
 - **Unload:** `Entry::unload` hook, `GpuLedger::unload`, `UnloadOutcome`
   (`vram_ledger.hpp:141-149`) → `Slot::reclaim`, strengthened by per-byte
   verification.
-- **Scoring:** `recency_factor`, `frequency_factor`, `reload_cost_factor`,
-  `score_entry` (`gpu_ledger.cpp:51-68`), `Entry::evict_priority`,
-  `access_count`, all of `eviction_planner`.
+- **Scoring — almost none of it.** `Entry::access_count` and a `last_used` stamp
+  survive, and ONLY to order the N interchangeable slots of a `count > 1`
+  SizeClass. `recency_factor`, `frequency_factor`, `reload_cost_factor`,
+  `score_entry` (`gpu_ledger.cpp:51-68`), `Entry::evict_priority` and all of
+  `eviction_planner` are **deleted** — they answer a question (which subset of
+  unlike tenants is cheapest to drop) that fixed slots make unaskable.
 - **Content addressing:** `ComponentPayloadHash`, `Entry::payload`,
   `Gpu::key_matches_entry`, `tokens_for`, `warm_bytes` — this is how a slot
   decides "the next checkpoint's CLIP-L is byte-identical, do not re-transfer",

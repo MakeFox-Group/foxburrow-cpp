@@ -902,6 +902,22 @@ std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
     return out;
 }
 
+// NOT EVERY TENANT HAS A SLOT, and that is by design.
+//
+// A slot is what a component gets when it loads through allocate_storage_on.
+// The families that hand-place their tensors -- LTX and H3, whose checkpoints
+// are mixed fp8/NVFP4/bf16 and cannot be laid out by a uniform walk -- are
+// BAND-backed instead. Their bytes are still weights, still named, and still
+// protected: the pin lives on the residency row, and the evictable lister that
+// feeds reclaim skips anything residency reports as pinned.
+//
+// So a pin on a band-backed tenant is not a lost pin. It is recorded here so
+// the pin/unpin pair stays symmetric and the warning below can mean what it
+// says -- previously EVERY LTX and H3 component logged "a pin taken under this
+// name cannot be released" on the way out, which was false, and it was the
+// loudest line in a video run. A diagnostic that cries wolf on the normal path
+// costs more than no diagnostic: it sends the next person hunting a leak that
+// is not there, past the real problem.
 void Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
     if (!carved() || tenant.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
@@ -911,6 +927,9 @@ void Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
             spdlog::debug("[fb-pin] dev={} PIN {} -> {}", device_, tenant, sl.pins());
             return;
         }
+    ++band_pins_[tenant];
+    spdlog::debug("[fb-pin] dev={} PIN {} (band-backed) -> {}",
+                  device_, tenant, band_pins_[tenant]);
 }
 
 void Arena::unpin_tenant(const std::string& tenant, bool policy) noexcept {
@@ -922,11 +941,18 @@ void Arena::unpin_tenant(const std::string& tenant, bool policy) noexcept {
             spdlog::debug("[fb-pin] dev={} UNPIN {} -> {}", device_, tenant, sl.pins());
             return;
         }
-    // No slot answered to that name. A pin that cannot be released is a slot
-    // that can never be reclaimed again, so this is worth saying out loud
-    // rather than returning quietly.
-    spdlog::warn("[fb-slot] dev={} unpin found NO slot for tenant '{}' -- "
-                 "a pin taken under this name cannot be released", device_, tenant);
+    if (auto it = band_pins_.find(tenant); it != band_pins_.end()) {
+        if (--it->second == 0) band_pins_.erase(it);
+        return;
+    }
+    // Neither a slot NOR a band pin answered to that name, which means the pin
+    // and the unpin disagree about the tenant -- the mismatch that made
+    // WeightSlot::pins() permanently zero and let a refill land on a UNet a
+    // denoise was still reading. Worth saying out loud; now it only says it
+    // when it is true.
+    spdlog::warn("[fb-slot] dev={} unpin found NO slot and NO band pin for "
+                 "tenant '{}' -- pin and unpin disagree about the name",
+                 device_, tenant);
 }
 
 bool Arena::rename_tenant(const std::string& from, const std::string& to) noexcept {

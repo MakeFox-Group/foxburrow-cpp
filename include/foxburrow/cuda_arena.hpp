@@ -796,6 +796,11 @@ private:
     [[nodiscard]] bool in_slot_region_(std::uintptr_t p) const noexcept {
         return p >= slot_lo_ && p < slot_hi_;
     }
+    // Pins held on tenants that have NO slot -- the band-backed components (LTX,
+    // H3) whose loaders hand-place tensors instead of walking a module. Kept so
+    // pin/unpin stay symmetric; the protection itself lives on the residency
+    // row, which is what the evictable lister consults.
+    std::unordered_map<std::string, std::uint32_t> band_pins_;
     Band               weights_;   // LEFT edge fallback for unslotted weights.
     Band               job_;
     Band               pool_;

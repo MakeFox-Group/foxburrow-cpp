@@ -428,25 +428,22 @@ std::size_t GenerateJob::expected_vram_cost(const Gpu& g) const {
     // stage_decomposers.cpp for the activation-bytes calculations.
     auto pipe = StageDecomposerRegistry::instance().for_family(family_);
     if (!pipe) {
-        // No decomposer registered — fall back to a conservative
-        // family-keyed estimate so the scheduler at least gets a
-        // plausible upper bound. The plan's §2 contract is that any
-        // estimate is replaced once the model is resident (real
-        // measurement supersedes prediction).
-        switch (family_) {
-            case ModelFamily::SDXL:   return 7ull  * 1024 * 1024 * 1024;
-            case ModelFamily::SD15:   return 3ull  * 1024 * 1024 * 1024;
-            case ModelFamily::ZImage: return 6ull  * 1024 * 1024 * 1024;
-            case ModelFamily::Flux2:  return 14ull * 1024 * 1024 * 1024;
-            // Wan: the fp16 DiT alone is 9.6 GiB and the decode peaks past 15.
-            // LTX: the DiT alone is 13.9 GiB resident and 720p peaks 15.32.
-            case ModelFamily::LTX:    return 16ull * 1024 * 1024 * 1024;
-            // H3: the DiT is 11.9 GiB packed and the text encoder's streaming
-            // window is another 4.2, so a card under 24 cannot sequence the DAG
-            // without thrashing even though no single stage exceeds it.
-            case ModelFamily::MinimaxH3: return 24ull * 1024 * 1024 * 1024;
-            default:                  return 4ull  * 1024 * 1024 * 1024;
-        }
+        // NO GUESS. The eight-literal family table that used to sit here is
+        // deleted (plan step 8).
+        //
+        // It could only ever run for a family with NO decomposer registered --
+        // and decompose(), thirty lines below, THROWS for exactly that family.
+        // So the table's whole effect was to hand the scheduler a plausible
+        // upper bound for work the daemon was about to refuse: the job placed,
+        // occupied a card, and failed at decomposition instead of failing at
+        // admission where the reason is legible.
+        //
+        // Zero rather than SIZE_MAX, deliberately. SIZE_MAX makes can_ever_fit
+        // false on every card, so the job DEFERS forever -- an unregistered
+        // family would look like a capacity problem on a fleet with plenty of
+        // room. Zero lets it place and fail immediately with decompose()'s own
+        // message, which names the missing family.
+        return 0;
     }
     StageDecomposerCtx ctx{id(), sched_class()};
     // decompose() is purely combinatorial — no I/O, no kernel.

@@ -314,4 +314,253 @@ std::string Tracer::report() const {
     return os.str();
 }
 
+
+// ---------------------------------------------------------------------------
+// Band — bump + segregated free list
+// ---------------------------------------------------------------------------
+
+int Band::bucket_of(std::size_t bytes) noexcept {
+    // 4 KiB, 32 KiB, 256 KiB, 2 MiB, 16 MiB, 128 MiB, 1 GiB, everything else.
+    if (bytes <=        4096ULL) return 0;
+    if (bytes <=       32768ULL) return 1;
+    if (bytes <=      262144ULL) return 2;
+    if (bytes <=     2097152ULL) return 3;
+    if (bytes <=    16777216ULL) return 4;
+    if (bytes <=   134217728ULL) return 5;
+    if (bytes <=  1073741824ULL) return 6;
+    return 7;
+}
+
+std::optional<Span> Band::alloc(std::size_t bytes) noexcept {
+    if (span_.bytes == 0) return std::nullopt;
+    const std::size_t need = align_up(bytes);
+
+    // Reuse first. 84.7% of frees are interior, so without this a band would
+    // need its whole bump extent rather than its live set.
+    for (int b = bucket_of(need); b < kBuckets; ++b) {
+        int  prev = -1;
+        int  i    = free_head_[b];
+        int  best = -1, best_prev = -1;
+        std::size_t best_slack = SIZE_MAX;
+        while (i >= 0) {
+            if (blocks_[static_cast<std::size_t>(i)].bytes >= need) {
+                const std::size_t slack =
+                    blocks_[static_cast<std::size_t>(i)].bytes - need;
+                if (slack < best_slack) { best_slack = slack; best = i; best_prev = prev; }
+                if (slack == 0) break;
+            }
+            prev = i;
+            i    = blocks_[static_cast<std::size_t>(i)].next;
+        }
+        if (best < 0) continue;
+        const auto bi  = static_cast<std::size_t>(best);
+        if (best_prev < 0) free_head_[b] = blocks_[bi].next;
+        else blocks_[static_cast<std::size_t>(best_prev)].next = blocks_[bi].next;
+        blocks_[bi].next  = -1;
+        blocks_[bi].freed = false;
+
+        // SPLIT the remainder back into the free list. Without this a 1 MiB
+        // request that reuses a 128 MiB block consumes all 128 MiB, and with
+        // thousands of distinct sizes the band's bump cursor climbs until it is
+        // full while most of it is dead slack. Measured before the split: 255k
+        // fallbacks to stock and "middle 2 MiB free" on a 1,530 MiB middle.
+        const std::size_t have = blocks_[bi].bytes;
+        if (have >= need + kAlign * 2) {
+            const std::size_t rem_bytes  = have - need;
+            const std::uintptr_t rem_base = blocks_[bi].base + need;
+            blocks_[bi].bytes = need;
+            const int rb = bucket_of(rem_bytes);
+            blocks_.push_back(Block{rem_base, rem_bytes, true, free_head_[rb]});
+            free_head_[rb] = static_cast<int>(blocks_.size() - 1);
+        }
+        live_ += blocks_[bi].bytes;
+        peak_  = std::max(peak_, live_);
+        return Span{blocks_[bi].base, blocks_[bi].bytes};
+    }
+
+    if (need > span_.bytes - bump_) return std::nullopt;
+    Span out{span_.base + bump_, need};
+    bump_ += need;
+    blocks_.push_back(Block{out.base, need, false, -1});
+    live_ += need;
+    peak_  = std::max(peak_, live_);
+    return out;
+}
+
+bool Band::free(std::uintptr_t base) noexcept {
+    // Linear over blocks_ only on the free path and only within this band; the
+    // hot path is alloc. A map keyed by address would be faster but adds a
+    // second structure to keep coherent for no measured win at these counts.
+    for (std::size_t i = 0; i < blocks_.size(); ++i) {
+        Block& b = blocks_[i];
+        if (b.base != base) continue;
+        if (b.freed) return false;              // double free
+        b.freed = true;
+        live_  -= std::min(live_, b.bytes);
+        const int bk = bucket_of(b.bytes);
+        b.next = free_head_[bk];
+        free_head_[bk] = static_cast<int>(i);
+        return true;
+    }
+    return false;
+}
+
+Band::DrainReport Band::drain() noexcept {
+    DrainReport r;
+    r.peak_bytes = peak_;
+    for (const auto& b : blocks_) {
+        if (b.freed) continue;
+        r.residual_bytes += b.bytes;
+        ++r.residual_blocks;
+    }
+    if (r.clean()) {
+        blocks_.clear();
+        for (int i = 0; i < kBuckets; ++i) free_head_[i] = -1;
+        bump_ = 0;
+        live_ = 0;
+    }
+    peak_ = 0;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Arena
+// ---------------------------------------------------------------------------
+
+Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
+    std::lock_guard<std::mutex> lk(mu_);
+    CarveReport rep;
+    if (carved_.load(std::memory_order_acquire)) {
+        rep.error = "arena already carved";
+        return rep;
+    }
+    span_ = driver_span;
+
+    std::uintptr_t lo = align_up(driver_span.base);
+    std::uintptr_t hi = driver_span.end() & ~(kAlign - 1);
+
+    auto take_high = [&](std::size_t bytes, const char* what) -> Span {
+        const std::size_t sz = align_up(bytes);
+        if (sz == 0) return Span{hi, 0};
+        if (hi < lo + sz) { rep.error = std::string("no room for ") + what; return {}; }
+        hi -= sz;
+        return Span{hi, sz};
+    };
+
+    // RIGHT edge, descending, outermost first. Workspace goes furthest right
+    // because it is scratch AND reclaimable, so it is the first thing to give
+    // back when the middle runs thin.
+    Span ws = take_high(req.workspace, "workspace band");
+    if (!rep.error.empty()) return rep;
+    workspace_ = Band(ws, "workspace");
+
+    lanes_.clear();
+    for (std::uint32_t l = 0; l < req.lanes; ++l) {
+        Span s = take_high(req.lane_band, "lane band");
+        if (!rep.error.empty()) return rep;
+        lanes_.emplace_back(s, "lane");
+        rep.transient_bytes += s.bytes;
+    }
+
+    Span jb = take_high(req.job_band, "job band");
+    if (!rep.error.empty()) return rep;
+    job_ = Band(jb, "job");
+
+    Span pb = take_high(req.pool_reserve, "pool reserve");
+    if (!rep.error.empty()) return rep;
+    pool_ = Band(pb, "pool");
+
+    // Everything between the (currently empty) weight side and the scratch side
+    // is the middle: free, owned by nobody, and available to ANY bounded-
+    // lifetime request that overflows its preferred band.
+    middle_ = Band(Span{lo, hi - lo}, "middle");
+
+    rep.workspace_bytes = ws.bytes;
+    rep.job_bytes       = jb.bytes;
+    rep.pool_bytes      = pb.bytes;
+    rep.middle_bytes    = hi - lo;
+    rep.arena           = driver_span;
+    rep.ok              = true;
+    carved_.store(true, std::memory_order_release);
+    return rep;
+}
+
+std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
+                                    std::uint32_t lane) noexcept {
+    if (!carved()) return std::nullopt;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    // 1. Preferred band for this lifetime.
+    Band* first = nullptr;
+    switch (lt) {
+        case Lifetime::Workspace: first = &workspace_; break;
+        case Lifetime::Job:       first = &job_;       break;
+        case Lifetime::Pool:      first = &pool_;      break;
+        case Lifetime::Transient:
+            if (lane < lanes_.size()) first = &lanes_[lane];
+            break;
+        default: break;   // Weights/Ring/Bootstrap are not ours in this step
+    }
+    if (first == nullptr) return std::nullopt;
+    if (auto s = first->alloc(bytes)) return s;
+
+    // 2. The middle. Bias, not fence: a band that fills does not fail while the
+    //    card still has room. Only bounded-lifetime things get here -- Pool is
+    //    deliberately excluded, because an unbounded-lifetime allocation parked
+    //    mid-arena is the wedge that pins both frontiers apart.
+    if (lt != Lifetime::Pool) {
+        if (auto s = middle_.alloc(bytes)) return s;
+    }
+    return std::nullopt;
+}
+
+bool Arena::deallocate(std::uintptr_t base) noexcept {
+    if (!carved()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& l : lanes_) if (l.owns(base)) return l.free(base);
+    if (workspace_.owns(base)) return workspace_.free(base);
+    if (job_.owns(base))       return job_.free(base);
+    if (pool_.owns(base))      return pool_.free(base);
+    if (middle_.owns(base))    return middle_.free(base);
+    return false;
+}
+
+Band::DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
+    if (!carved()) return {};
+    std::lock_guard<std::mutex> lk(mu_);
+    if (lane >= lanes_.size()) return {};
+    return lanes_[lane].drain();
+}
+
+std::size_t Arena::free_middle() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    return middle_.capacity() - middle_.live();
+}
+
+std::size_t Arena::headroom_bytes() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    std::size_t n = middle_.capacity() - middle_.live();
+    for (const auto& l : lanes_) n += l.capacity() - l.live();
+    n += workspace_.capacity() - workspace_.live();
+    n += job_.capacity()       - job_.live();
+    n += pool_.capacity()      - pool_.live();
+    return n;
+}
+
+std::string Arena::describe() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::ostringstream os;
+    os << "dev=" << device_ << " base=0x" << std::hex << span_.base << std::dec
+       << " capacity=" << (span_.bytes >> 20) << "MiB"
+       << " middle=" << (middle_.capacity() >> 20) << "MiB"
+       << " ws=" << (workspace_.capacity() >> 20) << "MiB"
+       << " job=" << (job_.capacity() >> 20) << "MiB"
+       << " pool=" << (pool_.capacity() >> 20) << "MiB"
+       << " lanes=" << lanes_.size();
+    if (!lanes_.empty()) os << "x" << (lanes_.front().capacity() >> 20) << "MiB";
+    return os.str();
+}
+
 }  // namespace fb

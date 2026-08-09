@@ -1115,6 +1115,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.thermal_trace         = get_or<std::string>(*s, "thermal_trace", c.defaults.thermal_trace);
         c.defaults.cuda_alloc_conf       = get_or<std::string>(*s, "cuda_alloc_conf", c.defaults.cuda_alloc_conf);
         c.defaults.fb_allocator          = get_or<std::string>(*s, "fb_allocator", c.defaults.fb_allocator);
+        c.defaults.fb_arena_mib          = get_or<int>(*s, "fb_arena_mib", c.defaults.fb_arena_mib);
+        c.defaults.fb_arena_pct          = get_or<int>(*s, "fb_arena_pct", c.defaults.fb_arena_pct);
         for (const auto& m : split_csv(get_or<std::string>(*s, "always_stream", "")))
             c.defaults.always_stream.insert(m);
     }

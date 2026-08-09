@@ -6,6 +6,8 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
+
 namespace fb {
 
 namespace {
@@ -65,9 +67,9 @@ void FbCudaAllocator::install(AllocatorMode mode) {
     c10::SetAllocator(c10::DeviceType::CUDA, &self);
 
     g_mode = mode;
-    Tracer::instance().set_enabled(mode == AllocatorMode::Shadow);
+    Tracer::instance().set_enabled(true);
     spdlog::info("[fb-alloc] installed in {} mode, forwarding to '{}'",
-                 mode == AllocatorMode::Shadow ? "shadow" : "?",
+                 mode == AllocatorMode::Shadow ? "shadow" : "own",
                  self.fallback_->name());
 }
 
@@ -90,6 +92,49 @@ std::size_t FbCudaAllocator::workspace_grant(int device) const noexcept {
 
 c10::DataPtr FbCudaAllocator::allocate(size_t n) {
     TORCH_CHECK(fallback_ != nullptr, "fb: allocate() with no fallback allocator");
+
+    // Serve from the arena when we own this lifetime on this device. Weights
+    // and Ring still fall through to stock in this step; the arena covers
+    // Transient / Job / Workspace / Pool.
+    if (g_mode == AllocatorMode::Own && n > 0) {
+        const int dev = current_device();
+        if (Arena* a = arena(dev)) {
+            const Lifetime lt = LifetimeScope::current();
+            if (lt == Lifetime::Transient || lt == Lifetime::Job ||
+                lt == Lifetime::Workspace || lt == Lifetime::Pool) {
+                if (auto sp = a->allocate(n, lt, current_lane())) {
+                    Tracer::instance().on_alloc(dev, current_lane(), lt,
+                                                sp->base, n);
+                    return c10::DataPtr(sp->ptr(), sp->ptr(),
+                                        &FbCudaAllocator::release_arena,
+                                        c10::Device(c10::DeviceType::CUDA,
+                                                    static_cast<c10::DeviceIndex>(dev)));
+                }
+                // Did not fit the band OR the middle. Fall through to stock.
+                //
+                // This is the DESIGNED net for step 4, not an error: weights
+                // still come from stock here, and any loader that does not route
+                // through allocate_storage_on (H3 and LTX build their device
+                // tensors in put_lin / load_block instead) has its weights
+                // tagged Transient by the stage bracket. A 15 GiB text encoder
+                // asking a 499 MiB lane band is then expected to miss.
+                //
+                // Rate-limited because it is per-allocation: unthrottled it
+                // emitted 261,928 lines in one H3 job and buried everything
+                // else. Step 5 gives those loaders a Weights lifetime, at which
+                // point a miss here becomes genuinely interesting again.
+                static std::atomic<std::uint64_t> misses{0};
+                const auto k = misses.fetch_add(1, std::memory_order_relaxed);
+                if (k < 8 || (k & 0xFFFFu) == 0) {
+                    spdlog::debug("[fb-alloc] dev={} lane={} lifetime={} {} MiB did not "
+                                  "fit the arena (middle {} MiB free, miss #{}) -- stock",
+                                  dev, current_lane(), lifetime_name(lt), n >> 20,
+                                  a->free_middle() >> 20, k + 1);
+                }
+            }
+        }
+    }
+
     c10::DataPtr d = fallback_->allocate(n);
 
     if (!Tracer::instance().enabled() || d.get() == nullptr) return d;
@@ -107,6 +152,21 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
     Tracer::instance().on_alloc(dev, current_lane(), LifetimeScope::current(),
                                 reinterpret_cast<std::uintptr_t>(p), n);
     return c10::DataPtr(p, w, &FbCudaAllocator::release, device);
+}
+
+// Free path for pointers WE minted. Resolves by ADDRESS through the frozen
+// table -- never by current device, because a DataPtr minted on device 1 is
+// routinely freed while device 0 is current.
+void FbCudaAllocator::release_arena(void* p) {
+    if (p == nullptr) return;
+    FbCudaAllocator& self = instance();
+    const auto addr = reinterpret_cast<std::uintptr_t>(p);
+    if (Arena* a = self.table_.owner(addr)) {
+        Tracer::instance().on_free(a->device(), addr);
+        a->deallocate(addr);
+        return;
+    }
+    spdlog::error("[fb-alloc] arena free of {} but no arena owns it -- LEAKED", p);
 }
 
 void FbCudaAllocator::release(void* ctx) {
@@ -359,6 +419,72 @@ FbCudaAllocator::setCheckpointPoolState(c10::DeviceIndex device,
 c10::DataPtr FbCudaAllocator::allocateWithAddress(size_t size, void* addr) {
     if (fallback_ != nullptr) return fallback_->allocateWithAddress(size, addr);
     TORCH_CHECK(false, "fb: allocateWithAddress with no fallback");
+}
+
+std::vector<CarveOutcome> FbCudaAllocator::carve_all(
+    const Arena::CarveRequest& per_device, const std::vector<int>& devices)
+{
+    std::vector<CarveOutcome> out;
+    FbCudaAllocator& self = instance();
+
+    for (const int dev : devices) {
+        CarveOutcome oc;
+        oc.device = dev;
+        if (dev < 0 || dev >= kMaxDevices) {
+            oc.detail = "device index out of range";
+            out.push_back(oc);
+            continue;
+        }
+
+        void* base = nullptr;
+        cudaError_t err = cudaSuccess;
+        // Bounded retry. A carve that fails because a previous process still
+        // holds the card is the difference between a routine restart and a
+        // manual recovery, so the failure NAMES what is resident rather than
+        // surfacing a bare "cudaMalloc: out of memory".
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
+            err = cudaMalloc(&base, per_device.capacity);
+            if (err == cudaSuccess) break;
+            cudaGetLastError();
+            if (attempt < 2) std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+        if (err != cudaSuccess) {
+            std::size_t fr = 0, tot = 0;
+            { c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
+              cudaMemGetInfo(&fr, &tot); cudaGetLastError(); }
+            oc.detail = "cudaMalloc(" + std::to_string(per_device.capacity >> 20) +
+                        " MiB) failed: " + cudaGetErrorString(err) +
+                        "; driver free " + std::to_string(fr >> 20) + " of " +
+                        std::to_string(tot >> 20) + " MiB";
+            spdlog::error("[fb-carve] dev={} {}", dev, oc.detail);
+            out.push_back(oc);
+            continue;
+        }
+
+        auto rep = self.arenas_[dev].carve(
+            per_device, Span{reinterpret_cast<std::uintptr_t>(base),
+                             per_device.capacity});
+        if (!rep.ok) {
+            c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
+            cudaFree(base);
+            oc.detail = rep.error;
+            spdlog::error("[fb-carve] dev={} layout failed: {}", dev, rep.error);
+            out.push_back(oc);
+            continue;
+        }
+        oc.ok     = true;
+        oc.detail = self.arenas_[dev].describe();
+        spdlog::info("[fb-carve] {}", oc.detail);
+        out.push_back(oc);
+    }
+
+    // Freeze the address table once, after every carve, so the free path is a
+    // lock-free binary search from here on.
+    Arena* ptrs[kMaxDevices];
+    for (int i = 0; i < kMaxDevices; ++i) ptrs[i] = &self.arenas_[i];
+    self.table_.freeze(ptrs, kMaxDevices);
+    return out;
 }
 
 std::string FbCudaAllocator::name() { return "foxburrow"; }

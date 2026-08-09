@@ -26,6 +26,9 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 
 #include <array>
+#include <chrono>
+#include <thread>
+#include <vector>
 #include <string>
 
 #include "foxburrow/cuda_arena.hpp"
@@ -37,6 +40,9 @@ namespace tc = c10::cuda::CUDACachingAllocator;
 enum class AllocatorMode {
     Off,     // never installed; stock torch owns everything
     Shadow,  // installed, every slot forwards to stock, traffic is traced
+    Own,     // we carve an arena and serve Transient/Job/Workspace/Pool from
+             // it. WEIGHTS STILL COME FROM STOCK in this step, which is what
+             // keeps it small and keeps a working oracle to compare against.
 };
 
 class FbCudaAllocator final : public tc::CUDAAllocator {
@@ -50,6 +56,13 @@ public:
     [[nodiscard]] static AllocatorMode mode() noexcept;
 
     [[nodiscard]] Arena* arena(int device) noexcept;
+
+    // Carve every enabled device. Must run AFTER the model inventory is known
+    // (so band sizing is informed) and BEFORE any lane can capture a CUDA
+    // graph: capture_begin with cudaStreamCaptureModeGlobal makes any later
+    // driver allocation on any thread fatal.
+    static std::vector<CarveOutcome> carve_all(const Arena::CarveRequest& per_device,
+                                               const std::vector<int>& devices);
 
     // --- c10::Allocator ---------------------------------------------------
     c10::DataPtr      allocate(size_t n) override;
@@ -158,6 +171,7 @@ private:
     // Free path. Static so its address is stable for the process lifetime and
     // safe to freeze into a DataPtr that outlives main().
     static void release(void* ctx);
+    static void release_arena(void* p);
 
     [[nodiscard]] tc::CUDAAllocator* stock() const noexcept { return fallback_; }
 

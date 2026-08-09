@@ -25,7 +25,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace fb {
 
@@ -127,6 +130,62 @@ inline constexpr int kMaxDevices = 16;
 // never carved, so owner() finds nothing and every free forwards to stock.
 // ---------------------------------------------------------------------------
 
+// A bump allocator with a segregated free list. The free list is NOT optional:
+// measured on real SDXL traffic, 84.7% of frees in a denoise are INTERIOR (the
+// block is dead but trapped behind a live one), because every eager op is
+// h = f(h) -- the input dies while the output lives. Without reuse a band would
+// need its full bump extent (310,875 MiB measured at 1024^2) instead of its live
+// set (6,789 MiB): a 45.8x difference.
+//
+// 8 size buckets, best-fit within a bucket. A linear scan over all blocks would
+// be O(n) per allocation, and an 8-LoRA job makes ~14,000 allocations per
+// forward -- quadratic is not acceptable there.
+class Band {
+public:
+    Band() = default;
+    Band(Span span, const char* name) noexcept : span_(span), name_(name) {}
+
+    [[nodiscard]] Span        span() const noexcept { return span_; }
+    [[nodiscard]] const char* name() const noexcept { return name_; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return span_.bytes; }
+    [[nodiscard]] std::size_t live() const noexcept { return live_; }
+    [[nodiscard]] std::size_t peak() const noexcept { return peak_; }
+    [[nodiscard]] std::size_t bump() const noexcept { return bump_; }
+    [[nodiscard]] std::size_t headroom() const noexcept { return span_.bytes - bump_; }
+
+    [[nodiscard]] std::optional<Span> alloc(std::size_t bytes) noexcept;
+    bool                              free(std::uintptr_t base) noexcept;
+    [[nodiscard]] bool                owns(std::uintptr_t p) const noexcept {
+        return span_.contains(p);
+    }
+
+    struct DrainReport {
+        std::size_t   residual_bytes  = 0;
+        std::uint32_t residual_blocks = 0;
+        std::size_t   peak_bytes      = 0;
+        [[nodiscard]] bool clean() const noexcept { return residual_blocks == 0; }
+    };
+    DrainReport drain() noexcept;
+
+private:
+    static constexpr int kBuckets = 8;
+    struct Block {
+        std::uintptr_t base  = 0;
+        std::size_t    bytes = 0;
+        bool           freed = false;
+        int            next  = -1;   // intrusive free-list link
+    };
+    [[nodiscard]] static int bucket_of(std::size_t bytes) noexcept;
+
+    Span               span_{};
+    const char*        name_ = "";
+    std::size_t        bump_ = 0;
+    std::size_t        live_ = 0;
+    std::size_t        peak_ = 0;
+    std::vector<Block> blocks_;
+    int                free_head_[kBuckets]{-1, -1, -1, -1, -1, -1, -1, -1};
+};
+
 class Arena {
 public:
     Arena() = default;
@@ -141,11 +200,62 @@ public:
 
     void bind_device(int d) noexcept { device_ = d; }
 
+    struct CarveRequest {
+        std::size_t   capacity     = 0;   // driver bytes to take
+        std::uint32_t lanes        = 1;
+        std::size_t   lane_band    = 0;   // per-lane transient reserve
+        std::size_t   job_band     = 0;
+        std::size_t   pool_reserve = 0;
+        std::size_t   workspace    = 0;
+    };
+    struct CarveReport {
+        bool        ok = false;
+        std::string error;
+        Span        arena{};
+        std::size_t transient_bytes = 0;
+        std::size_t job_bytes       = 0;
+        std::size_t pool_bytes      = 0;
+        std::size_t workspace_bytes = 0;
+        std::size_t middle_bytes    = 0;
+    };
+    CarveReport carve(const CarveRequest& req, Span driver_span);
+
+    // Placement is a BIAS, not a fence: try the preferred band, then the
+    // middle, then any other band with room. Refusing a request that fits
+    // somewhere is the behaviour this design exists to delete.
+    [[nodiscard]] std::optional<Span> allocate(std::size_t bytes, Lifetime lt,
+                                               std::uint32_t lane) noexcept;
+    bool                              deallocate(std::uintptr_t base) noexcept;
+
+    Band::DrainReport drain_lane(std::uint32_t lane) noexcept;
+
+    [[nodiscard]] std::size_t free_middle() const noexcept;
+    [[nodiscard]] std::size_t headroom_bytes() const noexcept;
+    [[nodiscard]] std::string describe() const;
+
 private:
-    std::atomic<bool> carved_{false};
-    int               device_ = -1;
-    Span              span_{};
+    std::atomic<bool>  carved_{false};
+    int                device_ = -1;
+    Span               span_{};
+    std::vector<Band>  lanes_;
+    Band               job_;
+    Band               pool_;
+    Band               workspace_;
+    Band               middle_;
+    mutable std::mutex mu_;
 };
+
+// Carve every enabled device. Bounded retry that NAMES the still-resident PID
+// on failure, because "cudaMalloc: out of memory" at startup with no other
+// context is exactly the message that turns a routine restart into a manual
+// recovery.
+struct CarveOutcome {
+    int         device = -1;
+    bool        ok     = false;
+    std::string detail;
+};
+std::vector<CarveOutcome> arena_carve_all(const Arena::CarveRequest& per_device,
+                                          const std::vector<int>& devices);
 
 // ---------------------------------------------------------------------------
 // ArenaTable — address -> Arena, for the free path.

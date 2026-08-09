@@ -19,6 +19,7 @@
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
+#include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
 #include <torch/torch.h>
 
@@ -403,7 +404,26 @@ void GpuRunner::loop() {
                         fb::LifetimeScope::current();   // no-op; documents the default
                         fb::Tracer::instance().stage_begin(d, l, tag);
                     }
-                    ~TraceBracket() { fb::Tracer::instance().stage_end(dev, lane); }
+                    ~TraceBracket() {
+                        fb::Tracer::instance().stage_end(dev, lane);
+                        // Reset the lane's transient band to empty. This is what
+                        // stops fragmentation accumulating ACROSS stages: the
+                        // band ceases to exist and is re-created, so whatever
+                        // interior holes a stage left cannot outlive it. A
+                        // non-empty residual means something took a Transient
+                        // lifetime it had no right to, and is reported rather
+                        // than silently leaked.
+                        if (auto* a = fb::FbCudaAllocator::instance().arena(dev)) {
+                            const auto r = a->drain_lane(lane);
+                            if (!r.clean()) {
+                                spdlog::warn("[fb-band] dev={} lane={} did NOT drain: "
+                                             "{} blocks / {} MiB still live at the stage "
+                                             "boundary (peak {} MiB)",
+                                             dev, lane, r.residual_blocks,
+                                             r.residual_bytes >> 20, r.peak_bytes >> 20);
+                            }
+                        }
+                    }
                 } _fb_trace(lane_.card().device().index(),
                             static_cast<std::uint32_t>(lane_.split_slot()),
                             stage.op_tag());

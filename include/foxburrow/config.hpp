@@ -471,6 +471,30 @@ struct DefaultsConfig {
     // a mid-run swap would strand allocations stock still believes it owns, so
     // reverting is a restart with this set to off rather than a live toggle.
     std::string fb_allocator = "off";
+
+    // [defaults] fb_arena_mib — bytes to carve per card when fb_allocator=own.
+    //
+    // In this step the arena serves Transient/Job/Workspace/Pool while WEIGHTS
+    // STILL COME FROM STOCK, so the carve must NOT take the whole card: it
+    // takes the scratch side and leaves the rest to stock for weights. Sized
+    // from the shadow trace -- SDXL 1024^2 measured a 333 MiB denoise transient
+    // peak and a 2,916 MiB VAE-decode peak -- with headroom for 1536^2 and up.
+    // 0 = AUTO: a fraction of what the card has free at carve time.
+    //
+    // Auto is the default because the right number is card-dependent and
+    // getting it wrong is not subtle. Carving a fixed 8192 MiB on an 11.6 GiB
+    // 4070S left stock with ~3.5 GiB while SDXL's weights alone need 6.6 GiB,
+    // and the first denoise died with "CUDA out of memory ... 15.19 MiB is
+    // free". Until step 5 moves weights into the arena too, the arena's ceiling
+    // is (card - weights), not (card).
+    int fb_arena_mib = 0;
+
+    // [defaults] fb_arena_pct — auto-size fraction of free-at-carve, percent.
+    // 30% leaves roughly two thirds for stock to hold weights in. Measured
+    // scratch demand for SDXL 1024^2 is a 333 MiB denoise peak and a 2,916 MiB
+    // VAE-decode peak, so 30% of a 12 GiB card (~3.4 GiB) covers it with the
+    // middle absorbing spikes.
+    int fb_arena_pct = 30;
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

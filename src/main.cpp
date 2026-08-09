@@ -27,6 +27,7 @@
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
+#include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/lora_bake.hpp"
@@ -462,9 +463,11 @@ int main(int argc, char** argv) {
                 fb::FbCudaAllocator::install(fb::AllocatorMode::Off);
             } else if (m == "shadow") {
                 fb::FbCudaAllocator::install(fb::AllocatorMode::Shadow);
+            } else if (m == "own") {
+                fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
             } else {
                 spdlog::error("[defaults] fb_allocator = '{}' is not a known mode "
-                              "(off | shadow) — refusing to start rather than "
+                              "(off | shadow | own) — refusing to start rather than "
                               "silently running a different allocator than asked", m);
                 return 2;
             }
@@ -1393,6 +1396,88 @@ int main(int argc, char** argv) {
                          grp > 1 ? " — SHARED, this uplink splits under concurrent load" : "");
         }
     }
+    // Carve the VRAM arena, if we own allocation. This must run:
+    //   AFTER  Gpus::init, so we know which cards are enabled and how many
+    //          lanes each carries;
+    //   BEFORE the GpuRunners start, because capture_begin() with
+    //          cudaStreamCaptureModeGlobal makes ANY later driver allocation on
+    //          ANY thread fatal, and a lane can capture as soon as it runs.
+    //
+    // In this step the arena serves scratch only -- Transient/Job/Workspace/Pool
+    // -- while weights still come from stock. So the carve deliberately does NOT
+    // take the whole card: it takes fb_arena_mib and leaves the rest to stock,
+    // which keeps a working oracle to compare against and means a sizing mistake
+    // degrades to stock rather than failing the job.
+    if (fb::FbCudaAllocator::mode() == fb::AllocatorMode::Own) {
+        std::vector<int> devs;
+        const auto ncards = foxburrow::Gpus::instance().card_count();
+        for (std::size_t i = 0; i < ncards; ++i) {
+            devs.push_back(foxburrow::Gpus::instance().card(static_cast<int>(i)).cuda_index());
+        }
+        std::sort(devs.begin(), devs.end());
+        devs.erase(std::unique(devs.begin(), devs.end()), devs.end());
+
+        // Auto-size per card. Weights still come from stock in this step, so
+        // the arena must leave room for them: it is a fraction of what is free
+        // NOW, not a fraction of the card. An explicit fb_arena_mib overrides.
+        std::size_t arena_bytes = 0;
+        if (ini.defaults.fb_arena_mib > 0) {
+            arena_bytes = static_cast<std::size_t>(ini.defaults.fb_arena_mib) << 20;
+        } else {
+            std::size_t smallest_free = SIZE_MAX;
+            for (const int d : devs) {
+                std::size_t fr = 0, tot = 0;
+                c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(d));
+                if (cudaMemGetInfo(&fr, &tot) == cudaSuccess)
+                    smallest_free = std::min(smallest_free, fr);
+                cudaGetLastError();
+            }
+            if (smallest_free == SIZE_MAX) smallest_free = std::size_t(4) << 30;
+            const int pct = std::clamp(ini.defaults.fb_arena_pct, 5, 80);
+            arena_bytes = (smallest_free / 100) * static_cast<std::size_t>(pct);
+            arena_bytes &= ~((std::size_t(256) << 20) - 1);   // round down to 256 MiB
+            spdlog::info("[fb-carve] auto-size: smallest free {} MiB x {}% => {} MiB/card",
+                         smallest_free >> 20, pct, arena_bytes >> 20);
+        }
+        if (arena_bytes < (std::size_t(512) << 20)) arena_bytes = std::size_t(512) << 20;
+
+        fb::Arena::CarveRequest req;
+        req.capacity = arena_bytes;
+        // Lanes get the bulk: the transient band is what a running stage draws
+        // from. The remainder is MIDDLE -- free space either side can grow into,
+        // which is what makes an under-sized band cost contiguity rather than a
+        // failed job.
+        req.lanes        = 2;
+        req.lane_band    = (arena_bytes * 30) / 100 / req.lanes;
+        req.job_band     = (arena_bytes * 12) / 100;
+        req.pool_reserve = (arena_bytes *  6) / 100;
+        req.workspace    = (arena_bytes *  6) / 100;
+
+        // Pin cacheInfo to a CONSTANT before the first conv runs.
+        //
+        // cuDNN reads cacheInfo as a budget grant and keeps the largest plan
+        // that fits, caching the choice for the process lifetime. Forwarding it
+        // to stock means the answer is stock's free pool -- so carving the arena
+        // shrinks that pool, cuDNN picks a smaller-workspace algorithm, and the
+        // SAME prompt+seed renders slightly different pixels. Observed exactly
+        // that: identical composition, differing IDAT, purely because the free
+        // pool moved. A constant makes the plan choice independent of arena
+        // size, of peer lanes, and of anything else happening on the card.
+        for (const int d : devs) {
+            const int ws_mib = ini.defaults.cudnn_workspace_mib;
+            fb::FbCudaAllocator::instance().set_workspace_grant(
+                d, static_cast<std::size_t>(std::max(1, ws_mib)) << 20);
+        }
+
+        const auto outcomes = fb::FbCudaAllocator::carve_all(req, devs);
+        for (const auto& oc : outcomes) {
+            if (!oc.ok) {
+                spdlog::error("[fb-carve] device {} FAILED: {} — continuing with "
+                              "stock allocation on that card", oc.device, oc.detail);
+            }
+        }
+    }
+
     // Preallocate the per-GPU pinned staging rings — each on its GPU's NUMA
     // node — now that Gpus are initialised (nodes known) and before the
     // SchedulerDriver starts the GpuRunners. These fixed buffers are the only

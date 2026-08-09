@@ -96,6 +96,58 @@ std::size_t FbCudaAllocator::workspace_grant(int device) const noexcept {
 // Allocation
 // ---------------------------------------------------------------------------
 
+std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
+    // EVICT AT JOB START, not at the allocation that misses.
+    //
+    // Reclaim used to run only from the miss path, and under load that is too
+    // late by construction: by the time a stage's allocation fails, every other
+    // in-flight stage has pinned what it needs, so plan_reclaim correctly finds
+    // nothing and concedes. Measured with 22 concurrent mixed jobs on two cards
+    // -- every job succeeded, but 58 allocator OOM throws and 116 stock OOMs
+    // were absorbed by the retry paths. Nothing reached the user; the allocator
+    // still failed 58 times.
+    //
+    // A stage knows its working set BEFORE it pins anything. Running the ladder
+    // then is the difference between "make room while the card is still
+    // negotiable" and "ask for room once everyone has dug in".
+    Arena* a = instance().arena(dev);
+    if (a == nullptr || bytes == 0) return 0;
+    if (a->admissible_bytes() >= bytes) return 0;   // already fits
+
+    static thread_local bool in_reclaim = false;
+    if (in_reclaim) return 0;
+    in_reclaim = true;
+    struct Guard { bool& f; ~Guard() { f = false; } } _g{in_reclaim};
+
+    std::size_t retired = 0;
+    auto take = [&](const std::string& v) {
+        if (notify_slot_evicted(dev, v)) { (void)a->evict_tenant(v); ++retired; }
+    };
+    for (const auto& v : a->plan_reclaim(bytes)) {
+        if (a->admissible_bytes() >= bytes) break;
+        take(v);
+    }
+    if (a->admissible_bytes() < bytes) {
+        std::vector<std::pair<std::string, std::size_t>> rest;
+        list_evictable(dev, rest);
+        std::sort(rest.begin(), rest.end(),
+                  [](const auto& x, const auto& y) { return x.second > y.second; });
+        for (const auto& [name, sz] : rest) {
+            (void)sz;
+            if (a->admissible_bytes() >= bytes) break;
+            take(name);
+        }
+    }
+    const std::size_t reaped = a->reap_free_slots() + a->release_unused_rings();
+    if (retired > 0 || reaped > 0) {
+        spdlog::debug("[fb-alloc] dev={} make_room({} MiB): {} tenant(s) evicted, "
+                      "{} MiB of slot/ring span returned; admissible now {} MiB",
+                      dev, bytes >> 20, retired, reaped >> 20,
+                      a->admissible_bytes() >> 20);
+    }
+    return retired;
+}
+
 c10::DataPtr FbCudaAllocator::allocate(size_t n) {
     TORCH_CHECK(fallback_ != nullptr, "fb: allocate() with no fallback allocator");
 

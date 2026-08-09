@@ -64,6 +64,11 @@ public:
     // (so band sizing is informed) and BEFORE any lane can capture a CUDA
     // graph: capture_begin with cudaStreamCaptureModeGlobal makes any later
     // driver allocation on any thread fatal.
+    // Make room for `bytes` on `dev` BEFORE anything pins. Returns how many
+    // tenants were evicted. Safe to call when it already fits (no-op) and not
+    // re-entrant. See the definition for why the miss path alone is too late.
+    static std::size_t make_room(int dev, std::size_t bytes);
+
     static std::vector<CarveOutcome> carve_all(const Arena::CarveRequest& per_device,
                                                const std::vector<int>& devices);
 

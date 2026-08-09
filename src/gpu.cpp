@@ -325,6 +325,19 @@ TenancyPins reserve_for_stage(Gpu& card, const char* family,
         keep.insert(c.token);
     }
 
+    // MAKE ROOM FIRST, THEN PIN. A stage knows its working set before it pins
+    // anything, and that is the only moment the card is still negotiable: once
+    // every concurrent stage has pinned what it needs, a later reclaim finds
+    // nothing and the allocation falls through to stock. Charged for the
+    // activation plus the keep-set components that are not resident yet.
+    {
+        std::size_t need = activation_bytes;
+        for (const auto& c : comps)
+            if (c.in_keep && !c.resident) need += c.expected_bytes;
+        if (need > 0 && card.device().is_cuda())
+            (void)fb::FbCudaAllocator::make_room(card.device().index(), need);
+    }
+
     spdlog::info("[{}] stage pins ({}): keep={{{}}} act={:.0f} MiB "
                  "available={:.0f} MiB (exact)",
                  card.device().str(), family, keep_summary,

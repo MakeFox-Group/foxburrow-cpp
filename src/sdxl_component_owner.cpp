@@ -920,8 +920,17 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // the ordering soft_active was invented to express, and the arena expresses
     // it structurally -- a refill displaces its own slot's occupant and nothing
     // else -- so the set has no work left to do here.
-    (void)room; (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
     (void)soft_active;
+
+    // MAKE ROOM FIRST, THEN PIN -- see reserve_for_stage in gpu.cpp for why the
+    // miss path alone is too late. `room` is exactly the figure this function
+    // has always computed (the stage's transient hold plus the keep-set
+    // components not resident yet); it stopped being load-bearing when
+    // reservations died, and this is the one honest use left for it.
+    if (device_.is_cuda() && room > 0)
+        (void)fb::FbCudaAllocator::make_room(device_.index(), room);
+
+    (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
     return Gpus::instance().card(device_.index()).pin(stage_pins);
 }
 

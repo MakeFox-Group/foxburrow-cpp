@@ -605,6 +605,10 @@ public:
     void end_ring_block() noexcept;
 
     [[nodiscard]] std::size_t ring_bytes_for(LayoutKey key) const noexcept;
+    // Is a ring entry open on this arena right now? The shared loading path asks
+    // so it can stand its slot claim down: a streamed block must come from its
+    // ring entry and nowhere else.
+    [[nodiscard]] bool ring_filling() const noexcept;
 
     // Give back every ring nothing is currently filling. Returns bytes freed.
     //

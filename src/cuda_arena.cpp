@@ -794,6 +794,12 @@ std::size_t Arena::release_unused_rings() noexcept {
     return freed;
 }
 
+bool Arena::ring_filling() const noexcept {
+    if (!carved()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    return ring_filling_ != 0;
+}
+
 std::size_t Arena::ring_bytes_for(LayoutKey key) const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);

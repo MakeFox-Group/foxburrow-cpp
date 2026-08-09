@@ -24,9 +24,18 @@ namespace foxburrow {
 // Point every parameter/buffer at freshly-allocated device storage of the
 // target dtype. Integral tensors keep their own dtype -- only floating-point
 // storage is converted.
+// THE loading path. Every engine, every component, resident or streamed.
+//
+// `convert_buffers` is the one honest difference between callers, and it is a
+// parameter rather than a second function because that is exactly how the
+// duplicates started. The block-streaming path leaves buffers at their own
+// dtype (a RoPE cache built in fp32 stays fp32); the resident path converts
+// floating buffers to the model dtype. Unifying those silently would change
+// streamed numerics, so it is named and passed instead.
 inline void allocate_storage_on(torch::nn::Module& m,
                                 torch::Device dev,
-                                c10::ScalarType float_dtype)
+                                c10::ScalarType float_dtype,
+                                bool convert_buffers = true)
 {
     torch::NoGradGuard no_grad;
 
@@ -58,7 +67,16 @@ inline void allocate_storage_on(torch::nn::Module& m,
         ~FillScope() { if (a != nullptr) a->end_fill(); }
     } _fb_fill;
 
-    if (dev.is_cuda() && fb::FbCudaAllocator::use_slots()) {
+    // A RING FILL OWNS THE WALK. When the caller has opened a ring entry for a
+    // streamed block, the storage below must come from that entry -- claiming a
+    // slot as well would give the block a second home and defeat the point of
+    // the ring, which is that block k always lands on the same bytes.
+    const bool ring_active =
+        dev.is_cuda()
+        && fb::FbCudaAllocator::instance().arena(dev.index()) != nullptr
+        && fb::FbCudaAllocator::instance().arena(dev.index())->ring_filling();
+
+    if (dev.is_cuda() && !ring_active && fb::FbCudaAllocator::use_slots()) {
         if (auto* arena = fb::FbCudaAllocator::instance().arena(dev.index())) {
             const auto lay = module_layout(m, float_dtype);
             const auto& tenant = fb::WeightTenantScope::current();
@@ -119,7 +137,8 @@ inline void allocate_storage_on(torch::nn::Module& m,
     for (auto& kv : m.named_buffers(/*recurse=*/true)) {
         auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
-        auto target_dtype = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
+        auto target_dtype = (convert_buffers && at::isFloatingType(t.scalar_type()))
+                                ? float_dtype : t.scalar_type();
         t.set_data(at::empty(t.sizes(),
                              at::TensorOptions().device(dev).dtype(target_dtype)));
     }

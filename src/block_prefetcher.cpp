@@ -3,6 +3,7 @@
 
 #include "foxburrow/runtime_tuning.hpp"   // INI prefetch_depth_override (was FOXBURROW_PREFETCH_DEPTH)
 #include "foxburrow/cuda_allocator.hpp"   // the arena that owns the ring
+#include "foxburrow/module_load.hpp"   // THE shared allocate_storage_on
 #include "foxburrow/size_class.hpp"       // module_layout — the ring's key
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -282,20 +283,19 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
     }
     ++block_seq_;
 
-    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        const auto tdt = at::isFloatingType(t.scalar_type()) ? dtype_ : t.scalar_type();
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(device_).dtype(tdt)));
-    }
-    // Buffers (e.g. RoPE caches) — handled the same way.
-    for (auto& kv : block.named_buffers(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(device_).dtype(t.scalar_type())));
-    }
+    // THE shared loading path -- this walk used to be a third copy of it.
+    //
+    // Per-family loaders are how the two black-render bugs happened: Z-Image's
+    // private copy opened neither scope, and VAECache opened no tenant scope, so
+    // each missed an invariant the shared path had. This one differed only in
+    // leaving BUFFER dtypes alone (a RoPE cache built in fp32 stays fp32), which
+    // is now the convert_buffers=false argument rather than a reason to keep a
+    // separate function.
+    //
+    // The ring entry opened above is what the storage comes from:
+    // allocate_storage_on sees a live ring fill and stands its slot claim down.
+    foxburrow::allocate_storage_on(block, device_, dtype_,
+                                   /*convert_buffers=*/false);
 }
 
 void BlockPrefetcher::issue_copies_(torch::nn::Module& block,

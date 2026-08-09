@@ -957,8 +957,20 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     const bool is_weighty = (lt == Lifetime::Weights || lt == Lifetime::Ring);
     const auto grow = is_weighty ? Band::Grow::Low : Band::Grow::High;
 
-    if (first == nullptr) return std::nullopt;
-    if (auto s = first->alloc(bytes, grow)) return s;
+    // NO PREFERRED BAND IS NOT A REFUSAL. This used to `return std::nullopt`
+    // here, which conceded the request without ever looking at the middle --
+    // the exact "refuse something that fits somewhere" behaviour the placement
+    // ladder below exists to delete. Caught with the middle holding 7,896 MiB
+    // of VIRGIN space and a 741 MiB transient failing against it.
+    //
+    // Reachable whenever a lifetime has no band of its own: a Transient whose
+    // lane index is past the configured lane count (a thread that never had
+    // set_lane called for it), or any lifetime added later that nobody
+    // remembers to give a case here. Falling through is the safe default in
+    // both cases; refusing is silent capacity loss.
+    if (first != nullptr) {
+        if (auto s = first->alloc(bytes, grow)) return s;
+    }
 
     // 2. The middle. Bias, not fence: a band that fills does not fail while the
     //    card still has room. Only bounded-lifetime things get here -- Pool is
@@ -1013,7 +1025,19 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
     // Slot bytes are never handed back block-by-block, so a stream recorded
     // against one has nothing to defer -- the slot's whole span is reclaimed at
     // once, under a pin that already forbids doing so mid-use.
-    if (in_slot_region_(base)) return;
+    //
+    // Test the SLOTS, not just the bounding interval. in_slot_region_ is a
+    // two-comparison filter over the union of every slot span, so it is also
+    // true of the gaps BETWEEN slots -- and scratch does land there, because a
+    // large request that misses its band takes the weight side as a last
+    // resort. Skipping on the interval alone silently exempted those blocks
+    // from deferral, which is the one thing this function exists to arrange.
+    if (in_slot_region_(base)) {
+        for (const auto& sl : slots_) {
+            const auto lo = sl.span().base;
+            if (base >= lo && base < lo + sl.span().bytes) return;
+        }
+    }
     auto& v = stream_uses_[base];
     if (std::find(v.begin(), v.end(), stream) == v.end()) v.push_back(stream);
 }

@@ -355,7 +355,7 @@ int Band::bucket_of(std::size_t bytes) noexcept {
     return 7;
 }
 
-std::optional<Span> Band::alloc(std::size_t bytes) noexcept {
+std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
     if (span_.bytes == 0) return std::nullopt;
     const std::size_t need = align_up(bytes);
 
@@ -403,9 +403,18 @@ std::optional<Span> Band::alloc(std::size_t bytes) noexcept {
         return Span{blocks_[bi].base, blocks_[bi].bytes};
     }
 
-    if (need > span_.bytes - bump_) return std::nullopt;
-    Span out{span_.base + bump_, need};
-    bump_ += need;
+    // Virgin space, taken from the end this lifetime belongs to. The two
+    // frontiers close on each other; when they meet the band is full and the
+    // caller falls through to the next band in its ladder.
+    if (need > bump_hi_ - bump_lo_) return std::nullopt;
+    Span out{};
+    if (grow == Grow::Low) {
+        out = Span{span_.base + bump_lo_, need};
+        bump_lo_ += need;
+    } else {
+        bump_hi_ -= need;
+        out = Span{span_.base + bump_hi_, need};
+    }
     blocks_.push_back(Block{out.base, need, false, -1});
     by_addr_[out.base] = static_cast<int>(blocks_.size() - 1);
     live_ += need;
@@ -501,7 +510,13 @@ Band::DrainReport Band::drain() noexcept {
     by_addr_.clear();
     for (int i = 0; i < kBuckets; ++i) free_head_[i] = -1;
     live_ = r.residual_bytes;
-    bump_ = high - span_.base;
+    // Virgin space restarts above the highest survivor. Anything BELOW it that
+    // is no longer live becomes a free block in the loop just below rather than
+    // virgin space -- including any region a high-side allocation had taken.
+    // Capacity is not lost either way; it just lives in the free list, which is
+    // address-agnostic and coalesces.
+    bump_lo_ = high - span_.base;
+    bump_hi_ = span_.bytes;
 
     // Any gap between a survivor and the one below it is free space we still
     // own; hand it back to the free list rather than stranding it.
@@ -606,9 +621,17 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
 
     if (idx < 0) {
         const std::size_t want = align_up(bytes, kSlotAlign);
+        // Grow::Low into the middle: weights extend RIGHTWARD from the left
+        // edge, so a weight band that is too small for the family simply
+        // continues into the middle instead of scattering through it. On this
+        // fleet that is the normal case, not the exception -- SDXL's 6,456 MiB
+        // of components against a 1,164 MiB weight band.
         auto home = WeightSlot::Home::Weights;
         auto span = weights_.alloc(want);
-        if (!span) { span = middle_.alloc(want); home = WeightSlot::Home::Middle; }
+        if (!span) {
+            span = middle_.alloc(want, Band::Grow::Low);
+            home = WeightSlot::Home::Middle;
+        }
         if (!span) {
             // No room for a new slot. Reap the empty ones and try once more --
             // a card that has cycled through several layouts can be holding
@@ -616,7 +639,10 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             reap_free_slots_locked_();
             home = WeightSlot::Home::Weights;
             span = weights_.alloc(want);
-            if (!span) { span = middle_.alloc(want); home = WeightSlot::Home::Middle; }
+            if (!span) {
+                span = middle_.alloc(want, Band::Grow::Low);
+                home = WeightSlot::Home::Middle;
+            }
         }
         if (!span) return std::nullopt;
         slots_.emplace_back(key, *span, home);
@@ -739,14 +765,27 @@ void Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
     if (!carved() || tenant.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& sl : slots_)
-        if (sl.occupied() && sl.tenant() == tenant) { sl.pin(policy); return; }
+        if (sl.occupied() && sl.tenant() == tenant) {
+            sl.pin(policy);
+            spdlog::debug("[fb-pin] dev={} PIN {} -> {}", device_, tenant, sl.pins());
+            return;
+        }
 }
 
 void Arena::unpin_tenant(const std::string& tenant, bool policy) noexcept {
     if (!carved() || tenant.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& sl : slots_)
-        if (sl.occupied() && sl.tenant() == tenant) { sl.unpin(policy); return; }
+        if (sl.occupied() && sl.tenant() == tenant) {
+            sl.unpin(policy);
+            spdlog::debug("[fb-pin] dev={} UNPIN {} -> {}", device_, tenant, sl.pins());
+            return;
+        }
+    // No slot answered to that name. A pin that cannot be released is a slot
+    // that can never be reclaimed again, so this is worth saying out loud
+    // rather than returning quietly.
+    spdlog::warn("[fb-slot] dev={} unpin found NO slot for tenant '{}' -- "
+                 "a pin taken under this name cannot be released", device_, tenant);
 }
 
 bool Arena::evict_tenant(const std::string& tenant) noexcept {
@@ -899,20 +938,28 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             break;
         default: break;
     }
+    // Which END of the middle this lifetime extends from. Weights ascend from
+    // the left so they stay packed against the weight band; everything else
+    // descends from the right. The untouched gap is what remains between them,
+    // which is what lets a single large scratch request find contiguous room
+    // even after gigabytes of weights have landed in the same band.
+    const bool is_weighty = (lt == Lifetime::Weights || lt == Lifetime::Ring);
+    const auto grow = is_weighty ? Band::Grow::Low : Band::Grow::High;
+
     if (first == nullptr) return std::nullopt;
-    if (auto s = first->alloc(bytes)) return s;
+    if (auto s = first->alloc(bytes, grow)) return s;
 
     // 2. The middle. Bias, not fence: a band that fills does not fail while the
     //    card still has room. Only bounded-lifetime things get here -- Pool is
     //    deliberately excluded, because an unbounded-lifetime allocation parked
     //    mid-arena is the wedge that pins both frontiers apart.
     if (lt != Lifetime::Pool) {
-        if (auto s = middle_.alloc(bytes)) return s;
+        if (auto s = middle_.alloc(bytes, grow)) return s;
         // Last resort for scratch: the weight side. Bias, not fence -- a hole
         // on the weight side is real memory and refusing to use it is the
         // behaviour this design exists to delete.
-        if (lt != Lifetime::Weights && lt != Lifetime::Ring) {
-            if (auto s = weights_.alloc(bytes)) return s;
+        if (!is_weighty) {
+            if (auto s = weights_.alloc(bytes, Band::Grow::High)) return s;
         }
     }
 
@@ -922,11 +969,11 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     //    fragmentation this design exists to delete. No unload hooks run here --
     //    every slot reaped is already empty -- so it is safe under the lock.
     if (reap_free_slots_locked_() > 0) {
-        if (first != nullptr) { if (auto s = first->alloc(bytes)) return s; }
+        if (first != nullptr) { if (auto s = first->alloc(bytes, grow)) return s; }
         if (lt != Lifetime::Pool) {
-            if (auto s = middle_.alloc(bytes)) return s;
-            if (lt != Lifetime::Weights && lt != Lifetime::Ring) {
-                if (auto s = weights_.alloc(bytes)) return s;
+            if (auto s = middle_.alloc(bytes, grow)) return s;
+            if (!is_weighty) {
+                if (auto s = weights_.alloc(bytes, Band::Grow::High)) return s;
             }
         }
     }
@@ -1060,6 +1107,36 @@ std::size_t Arena::headroom_bytes() const noexcept {
     n += job_.capacity()       - job_.live();
     n += pool_.capacity()      - pool_.live();
     return n;
+}
+
+std::string Arena::occupancy() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto band = [](const Band& b) {
+        std::ostringstream o;
+        o << (b.live() >> 20) << "/" << (b.capacity() >> 20)
+          << "MiB live, virgin " << (b.headroom() >> 20) << "MiB";
+        return o.str();
+    };
+    std::ostringstream os;
+    os << "weights[" << band(weights_) << "] middle[" << band(middle_)
+       << "] ws[" << band(workspace_) << "] job[" << band(job_)
+       << "] pool[" << band(pool_) << "]";
+    for (std::size_t i = 0; i < lanes_.size(); ++i)
+        os << " lane" << i << "[" << band(lanes_[i]) << "]";
+    std::size_t slot_bytes = 0, slot_pinned = 0;
+    for (const auto& sl : slots_) {
+        slot_bytes += sl.capacity();
+        if (sl.pins() > 0) slot_pinned += sl.capacity();
+    }
+    os << " slots=" << slots_.size() << " (" << (slot_bytes >> 20) << "MiB, "
+       << (slot_pinned >> 20) << "MiB pinned)";
+    // NAME the pinned occupants. "6,460 MiB pinned" says a reclaim found nothing
+    // to take; only the names say whether that was correct.
+    for (const auto& sl : slots_)
+        if (sl.pins() > 0)
+            os << " PIN{" << sl.tenant() << " x" << sl.pins()
+               << (sl.policy_pins() > 0 ? " policy" : "") << "}";
+    return os.str();
 }
 
 std::string Arena::describe() const {

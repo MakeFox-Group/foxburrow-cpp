@@ -191,7 +191,19 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // point a miss here becomes genuinely interesting again.
                 static std::atomic<std::uint64_t> misses{0};
                 const auto k = misses.fetch_add(1, std::memory_order_relaxed);
-                if (k < 8 || (k & 0xFFFFu) == 0) {
+                // A LARGE miss is reported at warn, because on a card where the
+                // arena holds most of the VRAM it is the direct cause of a stock
+                // OOM -- and the only question worth answering is where the
+                // arena's memory actually was. Small misses stay at debug: they
+                // are the expected case for loaders that never claimed a
+                // lifetime, and unthrottled they emitted 261,928 lines in one
+                // H3 job.
+                if (n >= (std::size_t(64) << 20) && (k < 32 || (k & 0x3FFu) == 0)) {
+                    spdlog::warn("[fb-alloc] dev={} lane={} lifetime={} {} MiB did NOT "
+                                 "fit the arena (miss #{}) -- falling through to stock. {}",
+                                 dev, current_lane(), lifetime_name(lt), n >> 20,
+                                 k + 1, a->occupancy());
+                } else if (k < 8 || (k & 0xFFFFu) == 0) {
                     spdlog::debug("[fb-alloc] dev={} lane={} lifetime={} {} MiB did not "
                                   "fit the arena (middle {} MiB free, miss #{}) -- stock",
                                   dev, current_lane(), lifetime_name(lt), n >> 20,

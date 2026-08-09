@@ -171,17 +171,35 @@ inline constexpr int kMaxDevices = 16;
 class Band {
 public:
     Band() = default;
-    Band(Span span, const char* name) noexcept : span_(span), name_(name) {}
+    Band(Span span, const char* name) noexcept
+        : span_(span), name_(name), bump_hi_(span.bytes) {}
 
     [[nodiscard]] Span        span() const noexcept { return span_; }
     [[nodiscard]] const char* name() const noexcept { return name_; }
     [[nodiscard]] std::size_t capacity() const noexcept { return span_.bytes; }
     [[nodiscard]] std::size_t live() const noexcept { return live_; }
     [[nodiscard]] std::size_t peak() const noexcept { return peak_; }
-    [[nodiscard]] std::size_t bump() const noexcept { return bump_; }
-    [[nodiscard]] std::size_t headroom() const noexcept { return span_.bytes - bump_; }
+    [[nodiscard]] std::size_t bump() const noexcept { return bump_lo_; }
+    [[nodiscard]] std::size_t headroom() const noexcept { return bump_hi_ - bump_lo_; }
 
-    [[nodiscard]] std::optional<Span> alloc(std::size_t bytes) noexcept;
+    // WHICH END VIRGIN SPACE COMES FROM.
+    //
+    // This is the two-ended geometry the design is built around: weights ascend
+    // from the left, scratch descends from the right, and the untouched gap sits
+    // between them. One cursor cannot express that -- with a single left-to-
+    // right bump, a 6.4 GiB set of weight slots overflowing into the middle
+    // landed interleaved with transients, and afterwards no single 1,154 MiB
+    // VAE tile activation could find contiguous room in an 8 GiB band. That was
+    // 33 allocator OOM throws per stress run, every one of them on a card with
+    // gigabytes free.
+    //
+    // It stays a BIAS, not a fence: the free-list reuse pass above this runs
+    // first and is address-agnostic, so a hole left on the weight side is served
+    // to scratch without hesitation. Only genuinely untouched space is directed.
+    enum class Grow { Low, High };
+
+    [[nodiscard]] std::optional<Span> alloc(std::size_t bytes,
+                                            Grow grow = Grow::Low) noexcept;
     bool                              free(std::uintptr_t base) noexcept;
     [[nodiscard]] bool                owns(std::uintptr_t p) const noexcept {
         return span_.contains(p);
@@ -213,7 +231,10 @@ private:
 
     Span               span_{};
     const char*        name_ = "";
-    std::size_t        bump_ = 0;
+    // The two frontiers. Virgin space is [bump_lo_, bump_hi_); they meet when
+    // the band is exhausted. bump_hi_ is initialised to span_.bytes by init_().
+    std::size_t        bump_lo_ = 0;
+    std::size_t        bump_hi_ = 0;
     std::size_t        live_ = 0;
     std::size_t        peak_ = 0;
     std::vector<Block> blocks_;
@@ -468,6 +489,9 @@ public:
     [[nodiscard]] std::string slot_report() const;
     [[nodiscard]] std::size_t headroom_bytes() const noexcept;
     [[nodiscard]] std::string describe() const;
+    // Per-band live/capacity/virgin plus the slot table, for the one question a
+    // fallthrough to stock always raises: the arena had how much, where?
+    [[nodiscard]] std::string occupancy() const;
 
 private:
     std::atomic<bool>  carved_{false};

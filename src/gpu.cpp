@@ -304,11 +304,24 @@ TenancyPins reserve_for_stage(Gpu& card, const char* family,
     std::unordered_set<TenantId> keep;
     for (const auto& c : comps) {
         if (c.token == kNoTenant) continue;
-        // Everything the stage names is pinned. The old code split these into
-        // hard and soft sets so the eviction planner could weigh which to
-        // sacrifice; with fixed slots there is no such choice to make -- a
-        // refill displaces exactly its own slot's occupant -- so the
-        // distinction had nothing left to influence.
+        // ONLY what the stage actually declared. in_keep exists for exactly this
+        // and was being ignored: every component the family listed got pinned,
+        // including the ones the stage had just finished with.
+        //
+        // The justification for pinning them all was that hard/soft only ever
+        // fed an eviction planner that no longer exists. That is true of the
+        // ORDERING and false of the pin: a pin is an absolute refusal, so
+        // extending it to components outside the keep set means a stage cannot
+        // reclaim the memory of the stage before it. On SDXL that left 6,460 MiB
+        // of finished UNet and CLIP pinned through the VAE decode, and the
+        // decode's tile activation fell through to stock on a card covered in
+        // evictable weights.
+        //
+        // Unpinned is not evicted. A component stays resident until something
+        // needs its slot, which is the preference "soft" was trying to express;
+        // the arena expresses it structurally, because a refill displaces its
+        // own slot's occupant and nothing else.
+        if (!c.in_keep) continue;
         keep.insert(c.token);
     }
 

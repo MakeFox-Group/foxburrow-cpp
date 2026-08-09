@@ -898,14 +898,31 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // survives only as the log line that says what the stage expects -- useful
     // for reading a trace, load-bearing for nothing.
     //
-    // hard_active and soft_active collapse into one pin set for the same reason
-    // the scheduler's did: the split fed a planner choosing which to sacrifice,
-    // and a slot refill displaces exactly its own occupant.
+    // ONLY hard_active IS PINNED. soft_active is not, and collapsing the two was
+    // a real regression rather than a simplification.
+    //
+    // soft_active is BY CONSTRUCTION the components NOT in this stage's keep set
+    // (see add_soft above). Under the ledger it expressed an eviction ORDER --
+    // "take other models' components first, these second" -- which is a
+    // preference. A pin is not a preference; it is an absolute refusal, and
+    // handing one to every component the stage explicitly said it does not need
+    // makes the stage's own declaration meaningless.
+    //
+    // Measured on a 1792x1792 SDXL job: at the VAE decode, keep={VAE}, and the
+    // UNet plus both CLIP encoders -- 6,460 MiB the stage had just finished with
+    // -- were pinned anyway. Reclaim correctly refuses pinned slots, so it found
+    // nothing to take, and the decode's 1,153 MiB tile activation fell through
+    // to stock on a card with gigabytes of evictable weights sitting on it. That
+    // was every one of the 33 allocator OOM throws in a stress run.
+    //
+    // Unpinned does not mean discarded: a soft component is still resident, and
+    // it is only displaced if something actually needs its slot. That is exactly
+    // the ordering soft_active was invented to express, and the arena expresses
+    // it structurally -- a refill displaces its own slot's occupant and nothing
+    // else -- so the set has no work left to do here.
     (void)room; (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
-    std::vector<TenantId> pins = stage_pins;
-    for (const TenantId t : soft_active)
-        if (t != kNoTenant) pins.push_back(t);
-    return Gpus::instance().card(device_.index()).pin(pins);
+    (void)soft_active;
+    return Gpus::instance().card(device_.index()).pin(stage_pins);
 }
 
 std::size_t SDXLPipeline::available_for_activations(

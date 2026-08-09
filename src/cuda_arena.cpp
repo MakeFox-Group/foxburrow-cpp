@@ -735,18 +735,18 @@ std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
     return out;
 }
 
-void Arena::pin_tenant(const std::string& tenant) noexcept {
+void Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
     if (!carved() || tenant.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& sl : slots_)
-        if (sl.occupied() && sl.tenant() == tenant) { sl.pin(); return; }
+        if (sl.occupied() && sl.tenant() == tenant) { sl.pin(policy); return; }
 }
 
-void Arena::unpin_tenant(const std::string& tenant) noexcept {
+void Arena::unpin_tenant(const std::string& tenant, bool policy) noexcept {
     if (!carved() || tenant.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& sl : slots_)
-        if (sl.occupied() && sl.tenant() == tenant) { sl.unpin(); return; }
+        if (sl.occupied() && sl.tenant() == tenant) { sl.unpin(policy); return; }
 }
 
 bool Arena::evict_tenant(const std::string& tenant) noexcept {
@@ -1005,10 +1005,23 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
 
     // Start from the whole arena and subtract only what genuinely cannot move.
     //
-    // A PINNED slot is memory a running stage is reading right now; giving it
-    // up is a use-after-free, not an eviction. Everything else is negotiable:
-    // an unpinned tenant can be displaced, a lane band drains at the stage
-    // boundary, the workspace band is reclaimable via
+    // This is the CEILING -- "could this card ever run the job, once idle" --
+    // not "is there room this instant". So it subtracts POLICY pins only.
+    //
+    // Subtracting stage pins too was the bug: with two lanes on a card, a peer
+    // running a 1536² job had its weights stage-pinned, the ceiling dropped
+    // below the next identical job, and admission answered cold_infeasible for
+    // work that fits perfectly well the moment the peer finishes. The gate's own
+    // comment already said "fits but not right NOW is a transient wait, NOT
+    // infeasibility" -- the denominator just did not agree with it.
+    //
+    // The "right now" question has its own answer downstream: co-residency
+    // admission charges each accepted job's peak against the physical card, and
+    // reclaim refuses ANY pinned slot. Those two enforce the instant; this one
+    // is only allowed to reject what is permanently impossible.
+    //
+    // Everything else is negotiable: an unpinned tenant can be displaced, a lane
+    // band drains at the stage boundary, the workspace band is reclaimable via
     // clearCublasWorkspacesForStream, and the middle is free by definition.
     //
     // Pool regions are NOT subtracted even though they are refcounted: a graph
@@ -1017,7 +1030,7 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
     // ceiling and reject jobs that would in fact fit.
     std::size_t immovable = 0;
     for (const auto& sl : slots_)
-        if (sl.pins() > 0) immovable += sl.capacity();
+        if (sl.policy_pins() > 0) immovable += sl.capacity();
 
     return span_.bytes > immovable ? span_.bytes - immovable : 0;
 }

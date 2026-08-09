@@ -273,8 +273,22 @@ public:
     // that costs no allocation at all.
     bool begin_fill(std::string tenant) noexcept;
 
-    void  pin() noexcept { ++pins_; }
-    void  unpin() noexcept { if (pins_ > 0) --pins_; }
+    // TWO KINDS OF PIN, and the difference is the difference between "not right
+    // now" and "never".
+    //
+    // A STAGE pin is held for the duration of one forward and released when it
+    // ends. A POLICY pin comes from configuration -- keep this tagger resident --
+    // and nothing releases it. Both forbid displacing the slot at this instant,
+    // so both count for reclaim and refill. Only the policy pin is permanent, so
+    // only it may be subtracted from the admission CEILING: charging a peer
+    // lane's stage pin against "could this card ever run the job" answers never
+    // for something that becomes true the moment that stage finishes.
+    void  pin(bool policy = false) noexcept { ++pins_; if (policy) ++policy_pins_; }
+    void  unpin(bool policy = false) noexcept {
+        if (pins_ > 0) --pins_;
+        if (policy && policy_pins_ > 0) --policy_pins_;
+    }
+    [[nodiscard]] std::uint32_t policy_pins() const noexcept { return policy_pins_; }
     bool  release() noexcept;          // drop the tenant; refuses while pinned
     [[nodiscard]] bool owns(std::uintptr_t p) const noexcept { return span_.contains(p); }
 
@@ -284,6 +298,7 @@ private:
     std::size_t   bump_ = 0;
     std::string   tenant_;
     std::uint32_t pins_ = 0;
+    std::uint32_t policy_pins_ = 0;
     Home          home_ = Home::Weights;
 };
 
@@ -444,8 +459,8 @@ public:
     // zero, the refill guard in plan_fill could never fire, and the first
     // caller to ask the arena for room mid-stage evicted the UNet out from under
     // a running denoise. It rendered black.
-    void pin_tenant(const std::string& tenant) noexcept;
-    void unpin_tenant(const std::string& tenant) noexcept;
+    void pin_tenant(const std::string& tenant, bool policy = false) noexcept;
+    void unpin_tenant(const std::string& tenant, bool policy = false) noexcept;
 
     [[nodiscard]] bool        evict_tenant(const std::string& tenant) noexcept;
     [[nodiscard]] bool        is_resident(const std::string& tenant) const noexcept;

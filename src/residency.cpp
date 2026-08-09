@@ -103,7 +103,8 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
     // protected from forget() and evictable by reclaim in the same breath.
     // Outside the row lock, for the ordering reason above pin().
     if (fresh && policy_pin) {
-        if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->pin_tenant(tenant);
+        if (auto* a = fb::FbCudaAllocator::instance().arena(device_))
+            a->pin_tenant(tenant, /*policy=*/true);
     }
     return out;
 }

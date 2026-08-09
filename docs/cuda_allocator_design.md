@@ -1,7 +1,11 @@
 # foxburrow CUDA Allocator — execution plan
 
-**Status: ready to execute.** Design complete, all open questions answered
-(§8 — nothing blocks any step), not yet implemented. This document replaces the
+**Status: executed, with two named exceptions.** See §0.8 for exactly what is
+done, what is not, and why. The original status line follows, kept because the
+rest of the document is still written as instructions to someone about to start.
+
+**Status (original): ready to execute.** Design complete, all open questions
+answered (§8 — nothing blocks any step), not yet implemented. This document replaces the
 earlier design note of the same name and is intended to be executed without
 re-deriving anything. Every torch fact below was verified by reading
 `~/libtorch/include` or by disassembling `~/libtorch/lib/*.so` (libtorch
@@ -211,6 +215,61 @@ the ones most likely to be implemented from stale memory:
 | `Placement::eviction_plan`/`score` need build-verification before deletion | **confirmed write-only.** Six consumers, all reading `gpu_index` only. The 120-line eviction-plan build runs on every production placement and is discarded | §4.F, §8 Q7 |
 | "at-output LoRA factors" is one lifetime | **two.** `A`/`B` are `Job`; the per-call `xa`/`delta` products are `Transient`. Conflating them leaks ~10–14k allocations per forward × 30 steps | §1.3, §8 Q9 |
 | audit suite unaffected | five tests `require_grep` symbols this plan deletes. They fail *silently* — after the build is green | §4.H2 |
+
+---
+
+### §0.8 What is actually done — and the two things that are not
+
+Written at the end of execution so the next person does not have to reconstruct
+it from `git log`. Everything below was verified over the WS API against the
+real daemon on Glucose, not by reading the code.
+
+**Done.**
+
+- **§0.1** One loading path. `allocate_storage_on` serves every family that can
+  be laid out by a uniform module walk. The two that cannot — LTX and H3, whose
+  checkpoints are mixed fp8/NVFP4/bf16 — keep their own loops, which is correct,
+  but no longer keep their own *lifetime and naming*: `ComponentStore::
+  materialise` opens the `Weights` lifetime and the `WeightTenantScope` for
+  every family, on both the cold-load and the host-master-restore path.
+- **§0.2** Resident-vs-streamed is one function, `stream_component()`, asked of
+  the arena against the ceiling. SDXL is deliberately not wired to it.
+- **§0.3** Eviction is type-agnostic. `plan_reclaim` names slot occupants;
+  `set_evictable_lister` covers band-backed tenants; neither asks what family.
+- **§0.7** Wan is gone, including `ModelFamily::Wan`, the three `ModelKind`
+  rows, umT5, the `[wan]` section and the `wan` capability. The classifier still
+  RECOGNISES all three file types and returns `Unknown` — deleting the detectors
+  would make a Wan VAE classify as an Anima one.
+- **Step 6** All seven queries exist. `can_host` is `Gpu::host_pixels` +
+  `can_ever_fit`; `slot_tenant` / `slot_for` / `switch_cost` / `would_need` /
+  `all_pinned` are on `Arena`, exposed via `Gpu::arena()`.
+- **Step 7** The ladders are gone: OOM recovery, the admission ladder,
+  eviction-to-make-room, `estimate_eviction`, `honest_floor`, and the
+  budget/fence/offpool accessors. `/vram` prints the arena's own map.
+- **Step 8** Layout affinity is in the ranker, with both guards: a hysteresis
+  dwell sized against the ASYMMETRY (the cost of undoing the rotation, not of
+  making it) and a starvation term keyed to `Schedulable::wait_ms`.
+
+**NOT done — 1: `Stage::expected_vram_cost` is not rewritten.**
+
+Step 8 asks for every one of the ~60 overrides to become "which `ClassKey` does
+this stage need" instead of `weights + bpp × pixels`. That needs a populated
+`LayoutPlan` to look the `ClassKey` up in, and **nothing in the tree calls
+`build_layout_plan`** — the size-class machinery from step 1 exists and has no
+runtime producer. Writing the overrides against an empty table would make every
+one of them return zero, which is worse than the formula: the gate would admit
+everything. The prerequisite is a real observer that records each component's
+layout as it loads. `GenerateJob`'s eight-literal fallback table IS deleted.
+
+**NOT done — 2: `deny_capabilities` is still a scheduling gate.**
+
+Step 8 says to retire it to meaning physical incapability only. Deliberately not
+done, because the code contains a measured counter-example added AFTER this plan
+was written (`src/config.cpp`, the capability-fence comment): a 4070S configured
+`deny_capabilities = anima` ran `anima_dit_sample` twice anyway, because the
+deny only stopped the card being *advertised* and all-stage mobility placed the
+stage there regardless. Retiring the gate reinstates exactly that. If it is to
+go, the replacement has to be a physical fence, not the absence of one.
 
 ---
 

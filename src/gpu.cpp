@@ -551,48 +551,45 @@ std::size_t Gpu::resident_bytes() const {
 
 std::size_t Gpu::resident_bytes_for(const std::string& family,
                                     const std::string& label) const {
-    auto* reg = ledger();
-    return reg ? reg->resident_bytes_for(family, label) : 0;
+    return residency_of(device().index()).resident_bytes_for(family, label);
 }
 
-std::size_t Gpu::ledger_free_vram() const {
-    auto* reg = ledger();
-    return reg ? reg->free_vram() : 0;
-}
+// These were named ledger_* to distinguish "what the ledger believes" from
+// "what the driver reports", back when those could differ. They cannot now:
+// the arena is the only thing handing out VRAM on this card, so its own
+// accounting IS the free/total figure.
+std::size_t Gpu::arena_free_vram() const  { return available_bytes(); }
+std::size_t Gpu::arena_total_vram() const { return budget_bytes(); }
 
-std::size_t Gpu::ledger_total_vram() const {
-    auto* reg = ledger();
-    return reg ? reg->total_vram() : 0;
-}
-
-    auto* reg = ledger();
-    return reg ? &reg->peaks() : nullptr;
-}
-
-void Gpu::reclaim_pool_if_tight(std::size_t need) {
-    if (auto* reg = ledger()) reg->reclaim_pool_if_tight(need);
-}
+// reclaim_pool_if_tight is GONE. It existed to hand fully-free caching-pool
+// segments back to the driver because the pool bloated and fragmented across
+// stages -- the "OOM on a roomy card" with 11.5 GB reserved against 5.7 GB
+// live. The arena never returns memory to the driver and coalesces its own
+// free blocks, so there is no bloat to reclaim and no fragmentation to chase.
 
 void Gpu::touch_model(TenantId t) {
-    if (auto* reg = ledger()) reg->touch(t);
+    residency_of(device().index()).touch(t);
 }
 
 void Gpu::pin_model(TenantId t, bool pinned) {
-    if (auto* reg = ledger()) reg->pin(t, pinned);
+    auto& r = residency_of(device().index());
+    if (pinned) r.pin(t); else r.unpin(t);
 }
 
 std::size_t Gpu::unload_model(TenantId t) {
-    auto* reg = ledger();
-    return reg ? reg->unload(t) : 0;
+    // forget() runs the tenancy's unload hook, which is what actually drops the
+    // owner's module and releases the tensors. That ordering is load-bearing:
+    // the bytes must not be reused until the module referencing them is gone.
+    auto& r = residency_of(device().index());
+    const auto snap = r.snapshot();
+    std::size_t bytes = 0;
+    for (const auto& e : snap) if (e.token == t) { bytes = e.bytes; break; }
+    return r.forget(t) ? bytes : 0;
 }
 
 
-
-
-
 std::size_t Gpu::resident_model_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->bytes_resident() : 0;
+    return residency_of(device().index()).bytes_resident();
 }
 
 void Gpu::go_offline(std::string reason, bool announce) {

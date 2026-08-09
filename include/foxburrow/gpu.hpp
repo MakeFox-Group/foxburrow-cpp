@@ -267,15 +267,16 @@ public:
     // read it.
     std::vector<ResidentComponent> residency_snapshot() const;
 
-    // Retire every residency entry naming `tenant`, because something outside
-    // the ledger physically reclaimed it. The weight-slot refill path is the
-    // caller: a slot overwrite is an eviction the ledger cannot observe, and
-    // left unreported it keeps handing out a checkpoint whose bytes are gone.
-    // Returns how many entries were retired.
+    // Retire the residency entry naming `tenant`. Returns how many were retired.
     std::size_t retire_tenant(const std::string& tenant);
-    void        reclaim_pool_if_tight(std::size_t need);
-    // Per-card measured stage activation peaks. Null only on a ledger-less
-    // card, which is why callers still have to check.
+
+    // reclaim_pool_if_tight and peaks() are GONE. The first handed fully-free
+    // caching-pool segments back to the driver, because that pool bloated and
+    // fragmented across stages -- the "OOM on a roomy card" with 11.5 GB
+    // reserved against 5.7 GB live. The arena never returns memory to the
+    // driver and coalesces its own free blocks, so there is neither bloat to
+    // reclaim nor fragmentation to chase. The second measured stage activation
+    // peaks so they could be reserved ahead; nothing forecasts any more.
 
 
     // ------- eviction, through the card -------
@@ -407,10 +408,13 @@ public:
     // SDXL checkpoint has four -- so treat it as a presence probe, not a total.
     std::size_t resident_bytes_for(const std::string& family,
                                    const std::string& label) const;
-    std::size_t ledger_free_vram() const;    // registry's cudaMemGetInfo free
-    std::size_t ledger_total_vram() const;   // registry's cudaMemGetInfo total,
-                                             // 0 on query failure -- NOT the same
-                                             // as total_vram_bytes()'s device prop
+    // Were ledger_free_vram / ledger_total_vram. The names distinguished "what
+    // the ledger believes" from "what the driver reports", back when the two
+    // could differ and the ledger's figure could be 0 on a failed query. They
+    // cannot differ now: the arena is the only thing handing out VRAM on this
+    // card, so its accounting IS the answer, and it is exact rather than polled.
+    std::size_t arena_free_vram() const;
+    std::size_t arena_total_vram() const;
     void        touch_model(TenantId t);
     void        pin_model(TenantId t, bool pinned);
     std::size_t unload_model(TenantId t);

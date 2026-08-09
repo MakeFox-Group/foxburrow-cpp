@@ -25,9 +25,11 @@ struct Record {
 };
 
 struct DeviceState {
-    mutable std::mutex                     mu;
-    std::unordered_map<Token, Record>      rows;
-    TenantId                                  next = 1;   // 0 is kNoTenant
+    mutable std::mutex                    mu;
+    std::unordered_map<TenantId, Record>  rows;
+    // Monotonic and never recycled. Reusing an id would let a stale pin from a
+    // finished stage unpin a live one.
+    TenantId                              next = 1;   // 0 is kNoTenant
 };
 
 DeviceState& state(int device) {
@@ -113,7 +115,14 @@ bool CardResidency::forget_label(const std::string& label) {
                 || r.e.label.rfind(label + ".", 0) == 0) { t = tok; break; }
         }
     }
-    return t != kInvalidTenantId && forget(t);
+    return t != kNoTenant && forget(t);
+}
+
+void CardResidency::touch(TenantId t) {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    if (it != s.rows.end()) it->second.used = Clock::now();
 }
 
 bool CardResidency::set_bytes(TenantId t, std::size_t bytes) {

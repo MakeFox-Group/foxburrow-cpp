@@ -1622,31 +1622,24 @@ int main(int argc, char** argv) {
     foxburrow::DemandTracker::instance().attach(bus);
 
     foxburrow::WorkQueue::instance().attach(bus);
-    // Wire every GpuLedger to publish ModelLoaded / ModelEvicted on
-    // residency transitions (ARCHITECTURE.md §1.9).
+    // Residency events (ModelLoaded / ModelEvicted) still publish; the object
+    // that raises them is the arena's slot table rather than a ledger.
     foxburrow::set_vram_event_bus(&bus);
-    // One residency policy: proactive defrag threshold, the teardown-escalation
-    // knobs, the emptyCache gate, the prefetch headroom and the admission mode.
-    // Built once here and re-applied verbatim on SIGHUP, so the startup and
-    // reload paths cannot diverge in which knobs they honour.
-    const auto residency_policy_from = [](const foxburrow::Config& c) {
-        foxburrow::ResidencyPolicy p;
-        p.defrag_fragmentation_threshold = c.defaults.defrag_fragmentation_threshold;
-        p.frag_enabled                   = c.defaults.frag_enabled;
-        p.frag_min_inactive_bytes =
-            static_cast<std::size_t>(c.defaults.frag_min_inactive_mib) << 20;
-        p.frag_min_teardown_interval_s   = c.defaults.frag_min_teardown_interval_s;
-        p.emptycache_min_reclaim_bytes =
-            static_cast<std::size_t>(c.defaults.vram_emptycache_min_reclaim_mib) << 20;
-        p.prefetch_reserve_bytes =
-            static_cast<std::size_t>(c.defaults.vram_prefetch_reserve_mib) << 20;
-        p.admission_reject     = c.defaults.vram_admission_reject;
-        p.admission_defer      = c.defaults.vram_admission_defer;
-        p.admission_max_defers = static_cast<unsigned>(c.defaults.vram_max_defers);
-        p.admission_physical   = c.defaults.vram_admission_mode == "physical";
-        return p;
-    };
-    foxburrow::apply_residency_policy(residency_policy_from(ini));
+
+    // THE RESIDENCY POLICY BLOCK IS GONE, and with it eleven INI knobs.
+    //
+    // Every one of them tuned a subsystem that no longer exists:
+    // defrag_fragmentation_threshold / frag_enabled / frag_min_inactive_mib /
+    // frag_min_teardown_interval_s drove the teardown escalation;
+    // vram_emptycache_min_reclaim_mib gated a pool reclaim that has nothing to
+    // reclaim; vram_prefetch_reserve_mib held back headroom for a prefetch that
+    // now allocates from a band; and vram_admission_reject / _defer /
+    // _max_defers / _mode configured the admission ladder.
+    //
+    // They are not being carried forward as accepted-and-ignored, because a
+    // knob that silently does nothing is worse than one that is gone: the
+    // operator who sets it believes it took effect. The config parser reports
+    // them as unknown, which is the honest outcome.
     // Scheduler deny_ops enforcement (auto-route + pin): map atomic-job kinds to
     // their op tag (stage op_tags pass through), then consult per-card gpu_allows_op.
     foxburrow::install_gpu_op_allowed([&dispatcher](int idx, const std::string& op) -> bool {
@@ -1779,22 +1772,15 @@ int main(int argc, char** argv) {
     // can echo them; publishes ConfigReloaded with the same list.
     {
         const std::string ini_path = config_path;
-        foxburrow::register_reload_handler([ini_path, &driver, residency_policy_from]() {
+        foxburrow::register_reload_handler([ini_path, &driver]() {
             std::vector<std::string> applied;
             try {
                 auto new_ini = foxburrow::load_config_from_ini(ini_path);
-                // Fragmentation teardown-escalation knobs (runtime-safe).
-                // runtime_safe_only: the frag knobs are read per job boundary and
-                // are safe to change under load. The admission mode and the
-                // emptyCache/prefetch gates are NOT re-applied here -- flipping
-                // admission mid-flight would account in-flight reservations under
-                // one policy and release them under another.
-                foxburrow::apply_residency_policy(residency_policy_from(new_ini),
-                                                  /*runtime_safe_only=*/true);
-                applied.push_back("defaults.defrag_fragmentation_threshold");
-                applied.push_back("defaults.frag_enabled");
-                applied.push_back("defaults.frag_min_inactive_mib");
-                applied.push_back("defaults.frag_min_teardown_interval_s");
+                // The four fragmentation knobs that used to be re-applied here
+                // are gone with the subsystem they tuned. Nothing about the
+                // arena is runtime-tunable by design: its geometry is fixed at
+                // carve, and a mid-flight change to a frontier would move
+                // addresses that live tensors are already using.
                 spdlog::info("config reload from '{}': {} key(s) applied",
                              ini_path, applied.size());
             } catch (const std::exception& e) {

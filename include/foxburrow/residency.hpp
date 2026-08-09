@@ -97,6 +97,12 @@ public:
     // whenever a file's dtypes are mixed.
     bool set_bytes(TenantId t, std::size_t bytes);
 
+    // Mark a tenancy as just-used. This is the ONLY input left to eviction
+    // policy: with fixed per-layout slots the victim is always the occupant of
+    // the slot being claimed, so recency only breaks ties between the N
+    // interchangeable slots of a class that holds more than one.
+    void touch(TenantId t);
+
     [[nodiscard]] bool        is_resident(TenantId t) const;
     [[nodiscard]] bool        is_resident_label(const std::string& label) const;
     [[nodiscard]] std::size_t bytes_resident() const;

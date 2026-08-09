@@ -2546,7 +2546,11 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     // Reserve one resident SDXL UNet out of the budget. Use the REAL largest
     // resident SDXL UNet bytes when present; else the header-fallback constant.
     std::size_t unet_reserve = 0;
-    std::size_t pinned_reserve = card_for_device(w.device).pinned_workspace_bytes();
+    // The pinned-workspace term is 0 now: cuBLAS/cuDNN scratch lives in a band
+    // the arena carves, so it is already outside arena_total_vram rather than
+    // something to subtract from it. Keeping the variable makes the arithmetic
+    // below read unchanged.
+    std::size_t pinned_reserve = 0;
     for (const auto& e : card_for_device(w.device).residency_snapshot()) {
         if (e.family == "sdxl" && e.subkind == "unet")
             unet_reserve = std::max(unet_reserve, e.bytes);

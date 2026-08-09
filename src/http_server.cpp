@@ -4869,11 +4869,19 @@ void handle_one_request(
                     j["cached_available_bytes"] = card.cached_available_bytes();
                     j["reclaimable_bytes"]      = card.reclaimable_bytes();
                     j["reserved_bytes"]         = card.reserved_bytes();
-                    j["pinned_workspace_bytes"] = card.pinned_workspace_bytes();
+                    // pinned_workspace / offpool / fence are structurally zero
+                    // now and reported so rather than dropped, because an
+                    // operator dashboard reading a missing key as 0 and reading
+                    // an explicit 0 should not have to tell those apart.
+                    // Workspace is a carved band, nothing lives off-pool, and
+                    // the fence was a fraction the ledger refused to cross
+                    // because it could not see past its own accounting.
+                    j["pinned_workspace_bytes"] = 0;
                     j["offpool0_bytes"]         = card.offpool_bytes();
                     j["card_total_bytes"]       = card.card_total_bytes();
                     j["fence_fraction"]         = card.fence_fraction();
                     j["fence_set_unix_s"]       = card.fence_set_unix_s();
+                    j["max_available_bytes"]    = card.max_available_bytes();
 
                     // Capability class. Quantization is a per-card fork of one
                     // master and the forks are large enough to flip
@@ -4910,20 +4918,23 @@ void handle_one_request(
                     for (const auto& e : snap) {
                         const std::string pay =
                             e.payload.valid() ? e.payload.digest.hex() : std::string{};
-                        ents.push_back({
-                            {"token",             e.token},
-                            {"family",            e.family},
-                            {"subkind",           e.subkind},
-                            {"label",             e.label},
-                            {"bytes",             e.bytes},
-                            {"age_s",             e.age_s},
-                            {"idle_s",            e.idle_s},
-                            {"access_count",      e.access_count},
-                            {"score",             e.score},
-                            {"pinned",            e.pinned},
-                            {"payload",           pay},
-                            {"payload_shared_by", pay.empty() ? 1 : holders[pay]},
-                        });
+                        // access_count and score are gone. Both fed the eviction
+                        // scorer -- how often a component was used and what that
+                        // made it worth keeping -- and with fixed per-layout
+                        // slots there is no scored comparison left to make: the
+                        // victim is the occupant of the slot being claimed.
+                        nlohmann::json ent;
+                        ent["token"]             = e.token;
+                        ent["family"]            = e.family;
+                        ent["subkind"]           = e.subkind;
+                        ent["label"]             = e.label;
+                        ent["bytes"]             = e.bytes;
+                        ent["age_s"]             = e.age_s;
+                        ent["idle_s"]            = e.idle_s;
+                        ent["pinned"]            = e.pinned;
+                        ent["payload"]           = pay;
+                        ent["payload_shared_by"] = pay.empty() ? 1 : holders[pay];
+                        ents.push_back(std::move(ent));
                     }
                     j["entries"] = std::move(ents);
                     arr.push_back(std::move(j));

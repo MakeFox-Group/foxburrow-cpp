@@ -1055,7 +1055,7 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     }
 
     auto& te = load_text();
-    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+    const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({text_token_}));
 
     // fl2va: the keyframes go THROUGH the text encoder's vision tower as well as
@@ -1100,7 +1100,7 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
     if (req.init_image.empty() && req.end_image.empty()) return {};
 
     auto& vae = load_vvae();
-    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+    const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({vvae_token_}));
 
     // The FIRST frame is the geometry anchor and is plain-stretched to the
@@ -1151,17 +1151,17 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     torch::NoGradGuard ng;
     set_stage_model(h3_dit_path().filename().string());
     auto& dit = load_dit(req);
-    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+    const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({dit_token_}));
 
     // MEASURE the real activation peak for this geometry. The probe resets the
     // allocator's peak counter now and commits the delta on scope exit, which is
     // what lets load_dit's fit test stop trusting a compiled constant. Without
     // this the meter never learns and resolve() falls back to the seed forever.
-    if (device_.is_cuda()) {
-        if (auto* pk = Gpus::instance().card(device_.index()).peaks())
-            peak_probe.emplace(*pk, h3_dit_peak_key(geo));
-    }
+    // The peak probe is gone with the meter. Its purpose was to let load_dit's
+    // fit test stop trusting a compiled constant by learning the real peak --
+    // but that fit test now asks can_ever_fit, which needs no learning because
+    // it reads the arena's own ceiling.
 
     const auto& cfg = dit->config();
     const int64_t frame_rows = geo.frame_rows();
@@ -1471,7 +1471,7 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
                             static_cast<std::size_t>(geo.height) *
                             static_cast<std::size_t>(geo.frames) * 12ull;
     auto& vae = load_vvae(act);
-    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+    const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({vvae_token_}));
     const SharedModuleGuard _lk(vvae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*vae, device_);
@@ -1490,7 +1490,7 @@ torch::Tensor MinimaxH3Pipeline::stage_audio_decode(const GenerateParams&,
     torch::NoGradGuard ng;
     set_stage_model(h3_audio_vae_path().filename().string());
     auto& vae = load_avae();
-    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+    const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({avae_token_}));
     const SharedModuleGuard _lk(avae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*vae, device_);

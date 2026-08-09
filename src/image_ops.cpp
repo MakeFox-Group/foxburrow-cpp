@@ -134,7 +134,10 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
             { c10::cuda::CUDAGuard g(device); cca::emptyCache(); }
             probs = tag_body();   // one retry after drain; propagate if it OOMs again
         } catch (const c10::Error& e) {
-            if (!is_cuda_oom(e)) throw;
+            // Not every c10::Error is an OOM; retrying an unrelated fault after
+            // an emptyCache would mask it as a memory problem.
+            const std::string what = e.what();
+            if (what.find("out of memory") == std::string::npos) throw;
             { c10::cuda::CUDAGuard g(device); cca::emptyCache(); }
             probs = tag_body();
         }
@@ -173,7 +176,12 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
                                  "concurrent work and NOT freezing the reservation",
                                  device.str(), raw / (1024.0 * 1024.0));
                 } else {
-                    Gpus::instance().card(device.index()).reserve_pinned_workspace(raw);
+                    // Nothing to declare. The tagger's retained MemPool is a
+                    // region the arena carves, so it is already outside the
+                    // admission figure -- where this used to infer a size from
+                    // before/after polls taken around a load and hand it to a
+                    // separate accountant, which is exactly the measurement the
+                    // branch above exists to distrust.
                     ds->ws_set.store(true, std::memory_order_relaxed);
                 }
             }
@@ -300,10 +308,14 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     const bool reg = vlm_card.has_residency();
     TenancyPins cap_resv;
     if (reg) {
-        std::unordered_set<TenantId> keep;
+        // PIN the VLM for the caption, rather than reserving 9 GiB against it.
+        // The reserve was holding bytes so the caption's own allocations could
+        // not be beaten to them; the arena serves those when they are asked
+        // for, and what actually needed protecting was the VLM itself.
+        std::vector<TenantId> keep;
         for (const auto& e : vlm_card.residency_snapshot())
-            if (e.family == "vlm") keep.insert(e.token);
-        cap_resv = vlm_card.reserve_aux(std::size_t{9} << 30, keep);
+            if (e.family == "vlm") keep.push_back(e.token);
+        cap_resv = vlm_card.pin(keep);
     }
 
     // Resolve through the [cache-3] forever pool. The shared_ptr<const VLMModel>

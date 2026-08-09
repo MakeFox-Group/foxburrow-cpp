@@ -1288,7 +1288,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     //
     // Checking residency but keeping the old token was half a fix. tae_token_ is
     // what stage_image_encode / stage_vae_decode pin with
-    // (pin_hold(ltx_active({tae_token_}))), and the store can evict and
+    // (pin(ltx_active({tae_token_}))), and the store can evict and
     // re-materialise a copy between jobs -- the new copy carries a NEW ledger
     // token. Reusing the warm handle with the stale token pins something that no
     // longer identifies the live entry, so the pin protects nothing and the
@@ -1411,7 +1411,7 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     //
     // pin_hold is refcounted and released by the destructor, so this is a scope,
     // not a leak. Invalid tokens are skipped by pin_hold itself.
-    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+    const auto _pin = Gpus::instance().card(device_.index()).pin(
         ltx_active({text_token_}));
 
     // The hidden stack is threaded EXPLICITLY from encode() into encode_audio()
@@ -1478,7 +1478,7 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     auto conn  = load_conn();   // strong ref for the stage — see stage_dit_sample
     auto& aconn = load_audio_conn();
     const auto _pin = Gpus::instance().card(device_.index())
-                          .pin_hold(ltx_active({conn_token_, aconn_token_}));
+                          .pin(ltx_active({conn_token_, aconn_token_}));
     // EXCLUSIVE across both connector forwards — shared per-card copies.
     // Always conn THEN aconn, on every path, so two lanes cannot deadlock by
     // taking the pair in opposite orders.
@@ -1563,7 +1563,7 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     // job returns a corrupt guide latent that the sampler then propagates into every
     // frame. No error, no crash -- just noise. Wan's identically-shaped stage has
     // held this pin all along.
-    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+    const auto _pin = Gpus::instance().card(device_.index()).pin(
         ltx_active({tae_token_}));
 
     // Only the HALF-RES guide is produced. A full-resolution encode used to be packed
@@ -1651,7 +1651,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // first half was an empty active set, this half is that there was never
         // a pin window at all.
         const auto _pin = Gpus::instance().card(device_.index())
-                              .pin_hold(ltx_active({dit_token_}));
+                              .pin(ltx_active({dit_token_}));
         // NO LOCK ON THE ORDINARY PATH — THIS IS WHY LANES DENOISE CONCURRENTLY.
         //
         // The DiT copy is SHARED by every lane on this card, and a resident
@@ -1868,7 +1868,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // tae_token_ is only assigned by load_tae(), which this stage does not call
     // until the cost model below has sized the decode. On a COLD VAE the token
     // is still kInvalidToken at this point, ltx_active() drops invalid tokens,
-    // and pin_hold() therefore received an EMPTY SET for the entire decode --
+    // and pin() therefore received an EMPTY SET for the entire decode --
     // precisely the failure the comment above cites from job 30886666. Even on a
     // warm VAE the token could name a copy the store had since re-materialised.
     //
@@ -1918,11 +1918,12 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // NOW pin, with the token load_tae() just made authoritative, and hold the
     // shared-copy guard for the whole decode (tiled or not, including the
     // OOM-retry loop below, which re-runs the forward at a smaller tile).
-    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+    const auto _pin = Gpus::instance().card(device_.index()).pin(
         ltx_active({tae_token_}));
     const SharedModuleGuard _tae_lk(tae_mu_, device_);
     record_module_stream(*vae, device_);
 
+    const bool vreg = vcard.has_residency();
     const std::size_t avail = vreg ? vcard.available_bytes() : 0;
 
     // TILING IS OPT-IN PER CARD ([GPU-...] ltx_tiled_decode, default false).
@@ -1969,10 +1970,10 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
                      "evicting {:.1f} GiB (tiling disabled for cuda:{})",
                      full_cost / 1073741824.0, avail / 1073741824.0,
                      deficit / 1073741824.0, device_.index());
-        // Keep ONLY the VAE we are about to decode with; everything else on this
-        // card is fair game.
-        vcard.evict_for(deficit, ltx_active({tae_token_}));
-        vcard.reclaim_pool_if_tight(full_cost);
+        // Keep ONLY the VAE we are about to decode with; everything else on
+        // this card is fair game -- and it already is, because the TAE is
+        // pinned above and everything else is not. The explicit evict is what
+        // the decode's own allocations now do on their way in.
     }
     const std::size_t avail_after = (vreg && !may_tile) ? vcard.available_bytes() : avail;
 
@@ -2023,7 +2024,8 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
                 px = vae->decode_tiled(z, tile, overlap);
                 break;
             } catch (const std::exception& e) {
-                if (tile <= 2 || !foxburrow::is_cuda_oom(e)) throw;
+                const std::string what = e.what();
+                if (tile <= 2 || what.find("out of memory") == std::string::npos) throw;
                 // Floor at 2: an odd tile (e.g. 3) would integer-halve to 1, and
                 // decode_tiled(1) trips a TORCH_CHECK on the tile lattice — masking the
                 // OOM as a non-retryable error. Dropping to 2 then throwing the real OOM
@@ -2036,8 +2038,6 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
             }
         }
     } else {
-        if (vreg)
-            probe.emplace(*vreg,
         px = vae->decode(z);                             // [1, 8T-7, 3, H, W] in [0,1]
     }
     {   auto _fp = px.squeeze(0).clamp(0.0f, 1.0f).contiguous();

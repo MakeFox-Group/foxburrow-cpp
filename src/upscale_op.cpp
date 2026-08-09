@@ -98,39 +98,37 @@ UpscaleResult run_upscale(const UpscaleParams& params,
                 std::to_string(lim));
     }
 
-    // aux_resv must outlive the tile-sizing block — it holds the evicted room
-    // THROUGH the ESRGAN forward below. (Bug fix: it was declared inside the
-    // if-block, so its destructor released the room before the forward, reopening
-    // the re-fill window the evict-before-size was meant to close.)
+    // The pin must outlive the tile-sizing block — it protects the upscaler
+    // THROUGH the ESRGAN forward below. (It was once declared inside the
+    // if-block, so it lapsed before the forward, reopening the very window it
+    // existed to close.)
     TenancyPins aux_resv;
     int tile_size = params.tile_size_override;
     if (tile_size == 0) {
         std::size_t budget = SIZE_MAX;
         Gpu& card = Gpus::instance().card(device.index());
         const bool reg = device.is_cuda() && card.has_residency();
-        // EVICT-BEFORE-SIZE (Blocker 2): the old budget = (avail+evictable)*0.90
-        // sized the first tile for a near-empty card, then allocated it on a FULL
-        // card → first tile malloc failed → the pre-throw OOM observer fired
-        // (these were the /upscale-x4 throws). Instead free + HOLD the room up
-        // front via reserve_aux (pinned-safe — never evicts JTP-3 / the upscaler),
-        // then size the first tile against the room we now own.
+        // SIZE AGAINST THE CEILING, DON'T EVICT AHEAD OF IT.
+        //
+        // The old shape summed the evictable tenants by hand, then called
+        // reserve_aux to free them up front and HOLD the room, because tiles
+        // allocated later would otherwise land on a card that had refilled --
+        // the first tile malloc failed and threw (the /upscale-x4 crashes).
+        //
+        // Both halves are now the allocator's job. max_available_bytes() IS that
+        // hand-rolled sum, computed from slot truth instead of a snapshot walk,
+        // and the arena displaces on demand at allocation time, so freeing early
+        // buys nothing except a window for someone else to take the room. What
+        // still needs saying out loud is that the upscaler must survive its own
+        // forward: pinning it makes its slot refuse refill, which the byte
+        // reservation only ever approximated.
         if (reg) {
-            std::size_t evictable = 0;
-            for (const auto& e : card.residency_snapshot()) {
-                if (e.pinned) continue;
-                if (e.token == slot.registry_token) continue;
-                evictable += e.bytes;
-            }
-            const std::size_t avail0 = card.available_bytes();
-            if (avail0 == SIZE_MAX) {
-                budget = SIZE_MAX;   // ledger unconfigured → no tiling cap
-            } else {
-                budget = static_cast<std::size_t>(double(avail0 + evictable) * 0.90);
-                std::unordered_set<TenantId> keep;
-                if (slot.registry_token != kNoTenant)
-                    keep.insert(slot.registry_token);
-                aux_resv = card.reserve_aux(budget, keep);   // evicts now + holds the room
-            }
+            if (slot.registry_token != kNoTenant)
+                aux_resv.adopt(card.cuda_index(), slot.registry_token);
+            const std::size_t ceiling = card.max_available_bytes();
+            budget = ceiling == SIZE_MAX
+                ? SIZE_MAX                                    // unconfigured → no tiling cap
+                : static_cast<std::size_t>(double(ceiling) * 0.90);
         } else if (device.is_cuda()) {
             // No registry (shouldn't happen on a configured worker) — last
             // resort: a conservative live read so we still pick *some* tiling.

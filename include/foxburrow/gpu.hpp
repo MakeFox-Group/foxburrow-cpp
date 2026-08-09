@@ -377,15 +377,15 @@ public:
     // Identity of the residency store backing this card. Two lanes of a split
     // card MUST report the same value; /vram exposes it so a per-lane
     // regression fails loudly at boot rather than as an OOM at 1/N.
-    // STARTUP ONLY, and the sole route to the allocator fence. offpool is the
-    // measured CUDA-context + warmed-handle constant; safety is the INI margin.
-    // Merged into one call because the old two-step had an ordering dependency
-    // (set_offpool_constant BEFORE set_budget) that lived only in a comment.
-    // Idempotent: with GPU-split it is called once per lane with identical
-    // values, and the fence arms exactly once per CARD regardless.
-    void set_ceiling(std::size_t offpool_bytes, std::size_t safety_bytes);
-    void set_fence_floor(std::size_t bytes);
-
+    // set_ceiling / set_fence_floor are GONE.
+    //
+    // They armed the caching allocator's fence at a budget derived from a
+    // measured off-pool constant plus an INI safety margin -- a guess at how
+    // much of the card someone ELSE was holding, used to keep torch from
+    // over-reserving into it. The arena does not need to be told: it takes a
+    // real span from the driver at startup and every byte it hands out after
+    // that is one it owns. There is no fraction to set and no margin to tune,
+    // so the two calls have no replacement rather than a new spelling.
     std::uint64_t residency_store_id() const;
     // The rest of the ledger's diagnostic surface, forwarded so /vram reads the
     // CARD rather than reaching past it into the registry. These are the fields
@@ -592,11 +592,6 @@ private:
     static GpuArch arch_from_cc(int major, int minor);
     static int     read_numa_node(int cuda_index);
 
-public:
-    // The card's ledger as a shared owner, for the few holders that outlive a
-    // single call (Worker). Prefer the Gpu methods; this exists so the ledger
-    // has exactly ONE owner even where a long-lived holder needs a handle.
-    std::shared_ptr<GpuLedger> ledger_handle() const;
 };
 
 // ---------------------------------------------------------------------------

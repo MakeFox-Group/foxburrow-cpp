@@ -165,41 +165,40 @@ std::string baked_label(const std::string& stem, const std::string& sig) {
 
 namespace {
 
-// ── Stage VRAM reservations via the ONE authority (vram_cost::resolve) ──────
-// Each returns the TRANSIENT activation bytes to reserve = max(measured_max,
-// pessimistic formula seed). Weight bytes are handled separately by
-// ensure_vram_for_stage (the component is in its keep set, sized via
-// real_size_for). No inline byte guesses.
+// ── Stage activation figures ────────────────────────────────────────────────
+// Each returns the TRANSIENT activation bytes for a stage. Weight bytes are
+// separate: the component is in ensure_vram_for_stage's keep set and sized via
+// real_size_for. No inline byte guesses.
 //
-// NOTE on probes: UNet denoise / CLIP encode are NOT probed. Their activation
-// peak occurs MID-forward and is freed by the time the call returns, so an
-// ignores 0) — it cannot capture the peak. So the pessimistic formula seed IS
-// the authority here, and it is sound: the seed fits physically (verified at
-// base/batch res), over-reservation at hires is phantom (released at stage
-// end) and harmless with one runner per GPU. VAE decode/encode ARE probed —
-// their accumulator is held to end-of-decode, so the peak is captured. (A
-// the UNet mid-loop peak too; not needed for the never-OOM contract.)
+// These used to be max(measured_max, formula_seed) through vram_cost::resolve.
+// The measured half is gone with the peak meter, and for these two stages it was
+// never doing anything anyway: the UNet's and CLIP's activation peak occurs
+// MID-forward and is freed by the time the call returns, so a before/after probe
+// sees ~0 and the max() always fell through to the seed. The formulas are the
+// authority now, which is what they already were in practice.
+//
+// The seeds are pessimistic on purpose and that is affordable: they fit
+// physically at base and batch resolution, and the over-estimate at hires costs
+// nothing real -- with one runner per GPU there is no second job those bytes
+// could have gone to, and the arena hands them back at stage end regardless.
 
 std::size_t sdxl_unet_activation_reservation(SDXLPipeline& mgr,
                                              int width, int height,
                                              int batch, bool hires) {
-    const std::size_t seed = cost_formulas::sdxl_unet_activation_bytes(
+    return cost_formulas::sdxl_unet_activation_bytes(
         batch, height, width, mgr.inference_dtype(), hires);
-    const    return vram_cost::resolve(*mgr.card().peaks(), key, seed,
-                              mgr.real_size_for(ComponentKind::UNet)).transient_bytes;
 }
 
 std::size_t sdxl_clip_activation_reservation(SDXLPipeline& mgr, int batch) {
-    // Conservative seq seed (77×8 ≈ 8 chunks) covers typical prompts; the
-    // measured max ratchets above it for longer prompts after first run. The
+    // Conservative seq seed (77×8 ≈ 8 chunks) covers typical prompts. The
     // formula sums CLIP-L + CLIP-G (both encoders run) and over-counts layers
-    // (not all coexist), so it's a safe upper bound — replaces the old flat
-    // 128 MiB which actually UNDER-sized long multi-chunk prompts.
+    // (not all coexist), so it's a safe upper bound — and it replaced a flat
+    // 128 MiB that actually UNDER-sized long multi-chunk prompts.
     constexpr int kSeedSeq = 77 * 8;
-    const std::size_t seed =
-        cost_formulas::clip_text_encode_activation_bytes(batch, kSeedSeq, mgr.inference_dtype(), false)
-      + cost_formulas::clip_text_encode_activation_bytes(batch, kSeedSeq, mgr.inference_dtype(), true);
-    const    return vram_cost::resolve(*mgr.card().peaks(), key, seed, 0).transient_bytes;
+    return cost_formulas::clip_text_encode_activation_bytes(
+               batch, kSeedSeq, mgr.inference_dtype(), false)
+         + cost_formulas::clip_text_encode_activation_bytes(
+               batch, kSeedSeq, mgr.inference_dtype(), true);
 }
 
 // Convert a vector<int32_t> of token ids into a [1, T] int64 tensor on device.
@@ -2617,16 +2616,12 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // ---------- Stage 3: batched VAE decode ----------
     const int sdxl_tile_size = reqs[0].vae_tile_size > 0 ? reqs[0].vae_tile_size : 64;
     const int sdxl_tile_batch = std::max(1, reqs[0].vae_tile_batch);
-    const    {
-        // ONE authority: max(measured_max, formula seed). N images in flight →
-        // effective tile_batch = N × per-image tile_batch.
-        const std::size_t seed = cost_formulas::sdxl_vae_decode_activation_bytes(
+    {
+        // N images in flight → effective tile_batch = N × per-image tile_batch.
+        const std::size_t act = cost_formulas::sdxl_vae_decode_activation_bytes(
             reqs[0].height / 8, reqs[0].width / 8, sdxl_tile_size,
             N * sdxl_tile_batch, c10::kHalf);
-        const auto cost = vram_cost::resolve(
-            *mgr.card().peaks(), batch_vae_key, seed,
-            mgr.real_size_for(ComponentKind::VAE));
-        vram_hold = mgr.ensure_vram_for_stage(cost.transient_bytes, {ComponentKind::VAE});
+        vram_hold = mgr.ensure_vram_for_stage(act, {ComponentKind::VAE});
     }
     auto z_for_vae = x_final.to(torch::kFloat32) / kSDXLScalingFactor;
     auto vae = mgr.get_vae();
@@ -2634,9 +2629,6 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     auto t_vae0 = std::chrono::steady_clock::now();
     torch::Tensor img;
     {
-        // Probe the real batch-decode peak so the reservation ratchets to
-        // measured reality next time (key matches the predict key above —
-        // fixes the old "predict a key no probe ever commits" dead path).
         img = tiled_vae_decode(vae, z_for_vae, sdxl_tile_size, reqs[0].vae_tile_overlap, sdxl_tile_batch);  // [N, 3, H, W]
         sync_unet_dev();
     }

@@ -59,12 +59,11 @@ const Qwen3Tokenizer& h3_tokenizer() {
     return tok;
 }
 
-// Is this request a large enough slice of the card that the allocator's held
-// pool is worth returning to the driver before doing anything else?
-bool budget_fraction_is_large(Gpu& card, std::size_t need) {
-    const std::size_t budget = card.budget_bytes();
-    return budget == 0 || need * 4 >= budget;   // >= 25% of the card
-}
+// budget_fraction_is_large() is deleted. It gated "is this ask a big enough
+// slice of the card (>=25%) to be worth dumping the allocator's held pool
+// first?" -- a question that only exists when freeing memory is expensive and
+// coarse. The arena frees at the granularity of the thing being freed, so
+// there is no pool to dump and no threshold at which dumping it pays.
 
 std::unordered_set<TenantId> h3_active(std::initializer_list<TenantId> ts) {
     std::unordered_set<TenantId> s;
@@ -818,9 +817,12 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 const std::size_t fit_need = file_b + job_act_bytes;
                 std::size_t avail = budget;
                 if (dev.is_cuda()) {
-                    Gpu& c = Gpus::instance().card(dev.index());
-                    c.reclaim_pool_if_tight(fit_need);   // defrag BEFORE measuring
-                    const std::size_t a = c.available_bytes();
+                    // The CEILING, not the current free figure. "Can the DiT be
+                    // resident?" is answered by what this card can give up, and
+                    // a component this job is about to drop anyway must not push
+                    // it onto the slow streaming path.
+                    const std::size_t a =
+                        Gpus::instance().card(dev.index()).max_available_bytes();
                     if (a != SIZE_MAX) avail = a;
                 }
                 dcfg.stream_blocks = budget > 0
@@ -830,22 +832,26 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                              "(computed) = {} MiB vs {} MiB free -> {}",
                              file_b >> 20, job_act_bytes >> 20, fit_need >> 20,
                              avail >> 20, dcfg.stream_blocks ? "STREAM" : "RESIDENT");
-                // DEFRAGMENT BEFORE THE BIG ALLOCATION, not after it faults.
+                // The defragmentation pass that used to live here is GONE, and
+                // it is worth recording what it was for so nobody reinvents it.
                 //
-                // Everything above is about how many bytes are needed; this is
-                // about whether they can be PLACED. The H3 DAG loads and drops
+                // Everything above is about how many bytes are needed; this was
+                // about whether they could be PLACED. The H3 DAG loads and drops
                 // three large, differently-shaped components per job (15 GiB text
-                // encoder -> DiT -> 5 GiB VAE), and each release hands its blocks
-                // to the caching allocator, not to the driver. The next component
-                // wants different sizes, cannot reuse them, and the pool ends up
-                // holding 12.8 GiB against 325 MiB live -- memory that is free
-                // but unplaceable. The allocator only returns it once an
-                // allocation has already failed, which is the reactive
-                // `pool reclaim (bloat)` storm in the log.
+                // encoder -> DiT -> 5 GiB VAE), and under the caching allocator
+                // each release handed its blocks back to the POOL, not the
+                // driver. The next component wanted different sizes, could not
+                // reuse them, and the pool ended up holding 12.8 GiB against
+                // 325 MiB live -- free but unplaceable -- which the allocator
+                // only unwound after an allocation had already failed (the
+                // reactive `pool reclaim (bloat)` storm in the log).
                 //
-                // (The defrag itself now runs ABOVE, before available_bytes() is
-                // read, so the fit test measures a card whose free pool has
-                // already been handed back rather than one that merely could be.)
+                // The arena cannot get into that state. A component of a given
+                // layout always lands in the same slot, so dropping the text
+                // encoder leaves a hole shaped exactly like the next text
+                // encoder, and scratch is a band that resets rather than a set
+                // of blocks that must happen to match. There is no bloat to
+                // reclaim, so there is nothing to time correctly.
                 if (dcfg.stream_blocks) {
                     // SAY WHICH REASON FIRED. Reporting "does not fit" for a
                     // checkpoint that fits perfectly well -- because the operator
@@ -945,18 +951,17 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
         publish_writer_fence(vvae_mu_, device_);
         vvae_token_ = loaded.token;
     }
-    // Room for the stage's own working set, PINNING the weights we just loaded so
-    // they are not evicted to fund their own activations. Best-effort: the ViT
-    // decoder chunks temporally, so a shortfall must not throw the way the
-    // weights do.
-    if (activation_bytes) {
-        if (Gpu& card = Gpus::instance().card(device_.index()); card.has_residency()) {
-            const std::size_t avail = card.available_bytes();
-            if (activation_bytes > avail)
-                card.evict_for(activation_bytes - avail, h3_active({vvae_token_}));
-            card.reclaim_pool_if_tight(activation_bytes);
-        }
-    }
+    // The eager "make room for the decode's activations, keeping the VAE alive"
+    // pass that used to sit here is gone, and deliberately so.
+    //
+    // It was best-effort by construction -- the ViT decoder chunks temporally,
+    // so activation_bytes is a worst case the decode often never reaches, and a
+    // shortfall was not allowed to throw. That made it a bet: evict real,
+    // resident components NOW against a figure that might not be needed. Under
+    // the arena it is also redundant, because a scratch allocation displaces
+    // what it needs at the moment it needs it, and the VAE's own slot cannot be
+    // taken to fund its activations while this handle holds it.
+    (void)activation_bytes;
     return vvae_;
 }
 void MinimaxH3Pipeline::release_vvae() {
@@ -1340,55 +1345,32 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     h3_probe("sampler.cond_rows", cond_rows);
     h3_probe("sampler.x_video.init", x_v);
     h3_probe("sampler.x_audio.init", x_a);
-    // START CLEAN WHEN THIS RUN WILL FILL THE CARD.
+    // NOTHING HAPPENS HERE ANY MORE, AND THAT IS THE POINT.
     //
-    // A denoise that will occupy most of the card cannot afford to inherit a
-    // fragmented pool. Measured at 44330 tokens: 21636 MiB admitted against a
-    // 32607 MiB card, the allocator grew to `reserved 30510 / live 12173`, and
-    // driver-free reached 822 MiB -- from which every large allocation crawls
-    // through the OOM-retry ladder, and a ~50 s denoise took 99 s. FBCache was
-    // skipping half the stack the whole time and the clock did not move,
-    // because the run was allocator-bound rather than compute-bound.
+    // Two mitigations used to sit between the probes above and the loop below,
+    // and both were treating the same disease. Recording them so the shape is
+    // recognisable if it ever comes back:
     //
-    // So when weights + computed activation come within 90% of the card, evict
-    // everything that is not this DiT and hand the pool back to the driver
-    // BEFORE step 0, rather than discovering the shortfall at step 14. Below
-    // that threshold there is slack for the allocator to work in and this is
-    // skipped entirely -- a 5 s clip pays nothing.
-    if (device_.is_cuda()) {
-        Gpu& card = Gpus::instance().card(device_.index());
-        const std::size_t total = card.card_total_bytes();
-        const std::size_t need  = dit_weight_bytes_ + job_activation_bytes_;
-        if (total > 0 && need * 10ull >= total * 9ull) {
-            const std::size_t freed = card.hard_teardown(h3_active({dit_token_}));
-            spdlog::info("[minimax-h3] denoise will use {} MiB of a {} MiB card "
-                         "(>=90%) — wiped the card first, freed {} MiB",
-                         need >> 20, total >> 20, freed >> 20);
-        }
-    }
-
-    // KEEP A FLOOR OF FREE VRAM ACROSS THE LOOP.
+    //   * A pre-loop card wipe when weights + activation came within 90% of the
+    //     card. Measured at 44330 tokens: 21636 MiB admitted on a 32607 MiB
+    //     card, the caching allocator grew to `reserved 30510 / live 12173`,
+    //     driver-free fell to 822 MiB, and every large allocation crawled
+    //     through the OOM-retry ladder -- a ~50 s denoise took 99 s. FBCache was
+    //     skipping half the stack throughout and the clock did not move, because
+    //     the run was allocator-bound, not compute-bound.
     //
-    // The computed activation is what the forward NEEDS; it is not what the
-    // caching allocator HOLDS. Measured on this card at 44330 tokens: 21636 MiB
-    // admitted, and the allocator grew to `reserved 30018 / live 12174` with
-    // driver-free down to 1314 MiB -- every large allocation then crawling
-    // through the OOM-retry ladder and turning a ~50 s denoise into 94 s.
+    //   * A per-step free-VRAM floor, which was TRIED AND REVERTED: it fired
+    //     three times per step, each time handing ~16 GiB back to the driver
+    //     that the next block immediately re-cudaMalloc'd. The pool rebuilt to
+    //     ~30 GiB inside a single step, trading OOM-retry stalls for allocation
+    //     stalls at ~99 s either way.
     //
-    // The pool only hands memory back once an allocation has already failed, so
-    // waiting for that is waiting for the slow path. Asking per step instead
-    // reclaims while the gap is still small: reclaim_pool_if_tight no-ops when
-    // free already exceeds the ask, so a job with headroom pays nothing, and a
-    // job without it returns free-but-unplaceable blocks BEFORE they cause a
-    // fault rather than after. `step_floor` is one block's transient, which is
-    // the largest single thing any step allocates.
-    // TRIED AND REVERTED: asking for a free floor at every step. It fired three
-    // times per step, each time handing ~16 GiB back to the driver that the very
-    // next block re-cudaMalloc'd -- the allocator rebuilt to ~30 GiB inside one
-    // step, so it traded OOM-retry stalls for allocation stalls and the denoise
-    // stayed at ~99 s. Dumping the pool mid-loop is the wrong instrument; the
-    // allocator has to be stopped from over-reserving in the FIRST place, which
-    // is what the allocator settings applied at startup do.
+    // Both existed because the allocator over-reserved and only gave memory back
+    // after a failure, so the choice was to pay early or pay late. The arena does
+    // not over-reserve: scratch is a band that resets at stage end, weights live
+    // in fixed slots, and a request that needs room displaces exactly what it
+    // needs when it needs it. There is no pool to dump and no fragmentation to
+    // pre-empt, so the denoise starts on the step it is asked to start on.
     for (std::size_t i = 0; i + 1 < sig.size(); ++i) {
         fb.step = static_cast<int>(i);
         apf.step = static_cast<int>(i);

@@ -342,7 +342,10 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
         re.family  = "tagger";
         re.subkind = resolved.kind;   // "pilot2" or "jtp3"
         re.label   = name;
-        re.pinned  = is_pinned;
+        // Config-driven "keep this tagger resident", not a stage guard — it has
+        // no scope to be released at, so it belongs on the tenancy rather than
+        // in a TenancyPins.
+        re.pinned_by_policy = is_pinned;
         return re;
     };
 

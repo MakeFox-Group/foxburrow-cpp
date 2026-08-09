@@ -133,8 +133,10 @@ protected:
             re.family  = "upscaler";
             re.subkind = "rrdbnet";
             re.label   = label_;
-            // Asked at MATERIALISE time, per card — see the ctor.
-            re.pinned  = pinned_ && pinned_(g.cuda_index());
+            // Asked at MATERIALISE time, per card — see the ctor. This is the
+            // config's "keep this upscaler resident on this card", which outlives
+            // any one stage, so it lives on the tenancy rather than in a guard.
+            re.pinned_by_policy = pinned_ && pinned_(g.cuda_index());
             re.bytes   = footprint;
             re.payload = key().hash;   // content identity, so two requests for the
                                        // same file share one entry rather than two

@@ -400,7 +400,6 @@ void GpuRunner::loop() {
                     TraceBracket(int d, std::uint32_t l, const std::string& tag)
                         : dev(d), lane(l) {
                         fb::set_lane(l);
-                        fb::LifetimeScope::current();   // no-op; documents the default
                         fb::Tracer::instance().stage_begin(d, l, tag);
                     }
                     ~TraceBracket() {

@@ -1322,49 +1322,23 @@ int main(int argc, char** argv) {
             break;
         }
 
-        // Seed the deterministic VRAM ledger budget for this device's
-        // registry. The budget is anchored to free_post — the real free VRAM
-        // measured right after our CUDA context came up on a quiescent card —
-        // NOT to (total − a-modeled-overhead). free_post already nets out the
-        // context and any foreign occupant, so admission can never over-promise
-        // VRAM that physically isn't there. Anything WE load after this
-        // (taggers, checkpoints, activations) is counted against the budget as
-        // resident/reserved, so it is not double-subtracted here. The safety
-        // margin absorbs caching-allocator fragmentation.
+        // The per-card budget seeding that used to close this loop is gone.
         //
-        // The card is `g` — the UUID-resolved Gpu for enabled_cuda_index[i],
-        // which is the card per_device_ctx_bytes[i] was MEASURED on. This used
-        // to re-resolve positionally as `Gpus::instance().lane(i).card()`, two
-        // lines after the comment above explaining why by_uuid is the correct
-        // resolution. `lane(i)` is only the same object when the lane vector and
-        // cfg.devices happen to be index-aligned; they diverge whenever a
-        // visible device is not INI-enabled (CUDA_VISIBLE_DEVICES pre-set in the
-        // environment — handled and logged above — or `--devices` with no INI).
-        // The card that then never gets set_ceiling keeps BudgetState::Unset, so
-        // available_bytes() answers SIZE_MAX, admission admits everything with a
-        // zero reservation, and its allocator fence is never armed.
-        {
-            auto& card = g;
-            const std::size_t safety_bytes =
-                static_cast<std::size_t>(ini.defaults.vram_safety_margin_mib)
-                * 1024ULL * 1024ULL;
-            // GPU-split: the registry is per PHYSICAL card and SHARED by its lanes, so
-            // the budget is the whole card's honest free_post — never free_post/N. (An
-            // earlier /N partition fenced the shared allocator at 1/N of the card, so a
-            // single lane's normal working set threw over-budget.) Split lanes on one
-            // card contend on this one ledger, which is the physical truth; per-lane
-            // fairness is an occupancy question, not a budget one. Called once per lane
-            // with identical values — idempotent.
-            // Off-pool constant = card_total − free_post (post-warm) = CUDA
-            // context + warmed cuBLAS/cuDNN handle scratch. This is exactly
-            // per_device_ctx_bytes[i]. Passed to set_ceiling so the
-            // physical-floor math has ctx_const.
-            const std::size_t offpool = (i < per_device_ctx_bytes.size())
-                ? per_device_ctx_bytes[i] : 0;
-            card.set_ceiling(offpool, safety_bytes);
-            card.set_fence_floor(
-                static_cast<std::size_t>(ini.defaults.vram_fence_floor_mib) << 20);
-        }
+        // It anchored a ledger budget to free_post (real free VRAM measured just
+        // after our context came up on a quiescent card), subtracted an INI
+        // safety margin for caching-allocator fragmentation, and armed the
+        // allocator fence at the result. Three separate footguns lived in it: a
+        // card that missed the call kept BudgetState::Unset and then admitted
+        // EVERYTHING with a zero reservation; the lookup had to be by UUID
+        // because positional `lane(i)` diverges from cfg.devices whenever a
+        // visible device is not INI-enabled; and with GPU-split the budget had
+        // to be the whole card rather than free_post/N, or one lane's ordinary
+        // working set threw over-budget against a fence set at 1/N.
+        //
+        // None of it has a successor. The arena takes its span from the driver
+        // below (see carve_all) and that span IS the budget -- measured, not
+        // modelled, per physical card by construction, and impossible to leave
+        // unset because a card with no arena serves nothing at all.
     }
     // PCIe topology, logged only now that EVERY enabled card has registered its
     // chain. switch_of()/contention_group_size() answer against the full set from

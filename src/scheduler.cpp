@@ -893,9 +893,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // the planner's byte-optimal subset happens to select. Used by the
         // physical-clearability fallback in the capacity gate below.
         std::size_t unevictable_b = 0;
-        // Why a candidate was excluded, so the DEFER warning can say which rule
-        // emptied the evictable set instead of only that it is empty.
-        std::size_t n_seen = 0, n_keeper = 0, n_same_label = 0, n_pinned = 0;
+        // What the DEFER warning reports: how many tenants this card has, and
+        // how much of that a pin puts out of reach. The keeper and same-label
+        // tallies that used to sit alongside these counted exclusions from a
+        // victim-subset search that no longer happens -- with one slot and one
+        // occupant there is no set to be emptied by a rule.
+        std::size_t n_seen = 0, n_pinned = 0;
 
         // Eviction COST (for SCORING only — prefer cards that need little or
         // no eviction / already hold the model). NOT a reject: the capacity
@@ -924,8 +927,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const auto& snap = gpu_snapshot(i);
             for (const auto& e : snap) {
                 ++n_seen;
-                if (!sch.model_ref.label.empty() && e.label == sch.model_ref.label)
-                    ++n_same_label;
                 if (e.pinned) { ++n_pinned; unevictable_b += e.bytes; }
             }
             // Bytes must come back over PCIe after being displaced, so the

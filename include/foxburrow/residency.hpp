@@ -189,6 +189,19 @@ public:
     TenancyPins(const TenancyPins&)            = delete;
     TenancyPins& operator=(const TenancyPins&) = delete;
 
+    // Pin a tenant that did not EXIST when the guard was built, and hand its
+    // release to this guard. The LoRA case is the reason: a stage's first
+    // at-output apply mints its tenancy mid-stage, so the guard could not have
+    // named it at construction, and leaving it unpinned makes the lowest-scored
+    // thing on the card evictable for the whole stage it decorates -- its unload
+    // hook strips the factors from live modules, so the sampler finishes on a
+    // clean UNet and reports success with the LoRA silently missing.
+    //
+    // Pins first, records after, exactly like the constructor. Refuses a device
+    // that disagrees with the one already held: one guard releasing against two
+    // residency tables is a lost pin, not a convenience.
+    void adopt(int device, TenantId t);
+
     void release() noexcept;
     [[nodiscard]] std::size_t count() const noexcept { return held_.size(); }
 

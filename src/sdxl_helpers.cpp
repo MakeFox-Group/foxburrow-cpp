@@ -262,13 +262,13 @@ torch::Tensor sdxl_vae_decode_to_image(
                      (x_latent.numel() * x_latent.element_size()) / 1024.0,
                      mgr.device().str(), decode_device.str(), ms_xfer);
 
-        // The card the DECODE runs on -- may differ from the manager's card
-        // (cross-GPU VAE). Falls back to the manager's own when the decode
-        // device has no carved arena.
-        Gpu& aux_card = Gpus::instance().card(decode_device.index()).has_residency()
-                            ? Gpus::instance().card(decode_device.index())
-                            : mgr.card();
-
+        // No card resolution needed here any more. This used to pick the card
+        // the DECODE runs on -- which differs from the manager's under a
+        // cross-GPU VAE -- so the reservation could be taken against the right
+        // arena. The cache::get below already loads onto decode_device, and the
+        // arena that serves those allocations is decode_device's by
+        // construction, so naming the card separately only created a second
+        // thing that could name the wrong one.
         LoadedVAE handle;
         if (mgr.current_vae_override()) {
             handle = global_vae_cache().get(
@@ -314,7 +314,10 @@ torch::Tensor sdxl_vae_decode_to_image(
             sdxl_tile_batch = aux_tile_batch;
             aux_ok = true;
         } catch (const std::exception& e) {
-            if (!is_cuda_oom(e)) throw;
+            // Not every failure here is a shortfall, and falling back to a local
+            // decode on an unrelated fault would report it as a memory problem.
+            const std::string what = e.what();
+            if (what.find("out of memory") == std::string::npos) throw;
             spdlog::warn("vae-aux: decode OOM on sibling {} — falling back to "
                          "LOCAL decode on {} (cross-GPU recovery must not evict "
                          "the sibling's in-flight modules)",
@@ -551,19 +554,16 @@ torch::Tensor sdxl_vae_encode_to_latent(
         selector_peak_bytes = choice.predicted_peak_bytes;
     }
 
-    // ONE authority: transient = max(measured_max, formula_seed). Selector's
-    // (transient-only) peak is the seed when it ran; otherwise the decode
-    // formula, which is ≥ the lighter encode peak so it's a safe upper bound.
-    // measured MAX ratchets. No 400 MiB re-derivation, no 1400 MiB heuristic.
-    const    const std::size_t enc_formula_seed = selector_peak_bytes > 0
+    // Selector's own (transient-only) peak when it ran, else the DECODE formula
+    // — which is ≥ the lighter encode peak, so it's a safe upper bound. Same
+    // shape as the decode path above, and for the same reason: the
+    // max(measured, seed) ratchet died with the peak meter, and good riddance —
+    // being one-way by construction, a single over-observation was permanent.
+    const std::size_t encode_act_bytes = selector_peak_bytes > 0
         ? selector_peak_bytes
         : cost_formulas::sdxl_vae_decode_activation_bytes(
               static_cast<int>(img01.size(2)) / 8, static_cast<int>(img01.size(3)) / 8,
               sdxl_tile_size, enc_tile_batch, c10::kHalf);
-    const std::size_t exact_vae_weights_enc = mgr.real_size_for(ComponentKind::VAE);
-    const auto enc_cost = vram_cost::resolve(
-        *mgr.card().peaks(), enc_key, enc_formula_seed, exact_vae_weights_enc);
-    const std::size_t encode_act_bytes = enc_cost.transient_bytes;
 
     auto img_pm1 = img01.mul(2.0f).sub(1.0f);
 
@@ -603,9 +603,6 @@ torch::Tensor sdxl_vae_encode_to_latent(
         bool done = false;
         while (!done) {
             try {
-                // Probe the real peak so vram_cost::resolve ratchets future
-                // encode reservations to measured reality (key matches the
-                // predict key built above on the no-reduction path).
                 z_mean = tiled_vae_encode_mean(vae_ref, img_pm1,
                                                 /*tile=*/cur_T,
                                                 /*overlap=*/tile_overlap,
@@ -622,7 +619,11 @@ torch::Tensor sdxl_vae_encode_to_latent(
                 c10::cuda::CUDAGuard g(mgr.device());
                 c10::cuda::CUDACachingAllocator::emptyCache();
             } catch (const c10::Error& e) {
-                if (!is_cuda_oom(e) || !reduce_config()) throw;
+                // Not every c10::Error is an OOM, and shrinking the tile for an
+                // unrelated fault would mask it as a memory problem.
+                const std::string what = e.what();
+                const bool oom = what.find("out of memory") != std::string::npos;
+                if (!oom || !reduce_config()) throw;
                 spdlog::warn("[{}] VAE encode OOM (c10::Error) — fallback to tile={} batch={}",
                              mgr.device().str(), cur_T, cur_B);
                 c10::cuda::CUDAGuard g(mgr.device());

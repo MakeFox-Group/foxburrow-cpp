@@ -367,23 +367,21 @@ private:
         torch::Device bake_dev);
 
     struct Worker {
-        // `reg` is the PHYSICAL card's registry. With GPU-split (parallel_stages>1)
-        // every logical lane on a cuda_index is handed the SAME registry — one ledger
-        // per card, never one per lane (a per-lane ledger split-brains residency,
-        // aliases tokens across lanes, and fences the shared allocator at 1/N).
-        Worker(int idx, torch::Device d, GpuConfig g, Dispatcher* p,
-               std::shared_ptr<GpuLedger> reg)
-            : index(idx), device(d), gpu(std::move(g)),
-              vram(std::move(reg)), parent(p) {}
+        // A worker no longer carries a residency handle. It used to take a
+        // shared_ptr to the PHYSICAL card's ledger, with a standing warning that
+        // every split lane of a cuda_index had to be handed the SAME one -- a
+        // per-lane ledger split-brained residency, aliased tokens across lanes,
+        // and fenced the shared allocator at 1/N of the card.
+        //
+        // That whole hazard is gone rather than documented: residency lives in
+        // the arena, which is per physical device by construction, and
+        // residency_of(cuda_index) is the only way to reach it. There is no
+        // handle to pass wrongly.
+        Worker(int idx, torch::Device d, GpuConfig g, Dispatcher* p)
+            : index(idx), device(d), gpu(std::move(g)), parent(p) {}
         int index;
         torch::Device device;
         GpuConfig gpu;
-
-        // A BORROWED handle to the card's ledger — the single source of truth
-        // for what is resident on it. Owned by the Gpu; every split lane of the
-        // same card borrows the same one, because they resolve through the same
-        // Gpu rather than through a map that had to be keyed correctly.
-        std::shared_ptr<GpuLedger> vram;
 
         // Z-Image / Flux2 pipelines (single-instance per worker).
         std::unordered_map<ModelFamily, std::unique_ptr<Pipeline>> pipelines;

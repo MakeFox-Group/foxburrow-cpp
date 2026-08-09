@@ -226,13 +226,11 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                      gcfg.name.empty() ? "<unnamed>" : gcfg.name,
                      [&]{ std::string s; for (auto& c : gcfg.capabilities_derived)
                           { if (!s.empty()) s += ","; s += c; } return s; }());
-        // ONE registry per PHYSICAL cuda_index, shared by all of its split lanes
-        // -- now because the Gpu that owns it IS the physical card, not because
-        // a map keyed by device index says so. Gpus::init() runs before this
-        // constructor precisely so the ledger has a real owner to come from.
-        auto w = std::make_unique<Worker>(
-            idx, dev, std::move(gcfg), this,
-            Gpus::instance().card(dev.index()).ledger_handle());
+        // No residency handle to hand over: the arena is per physical
+        // cuda_index, and every split lane of that card reaches the same one
+        // through residency_of(). The "make sure all lanes get the SAME
+        // registry" rule that used to live here is now unstateable.
+        auto w = std::make_unique<Worker>(idx, dev, std::move(gcfg), this);
         workers_.push_back(std::move(w));
         ++idx;
     }

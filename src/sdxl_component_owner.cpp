@@ -323,23 +323,22 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
         lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
         return true;
     };
-    // PIN AT CREATE when the caller has a live stage reservation.
+    // PIN AT CREATE when the caller has a live stage guard.
     //
-    // ensure_vram_for_stage_adm builds its stage_pins from the tok_lora_ it can
-    // SEE at admission, and on a stage's first at-output apply that token does
-    // not exist yet — the factors are applied, and only then does this function
-    // mint the entry. Registering it unpinned left it evictable for the whole
+    // ensure_vram_for_stage builds its pin set from the tok_lora_ it can SEE at
+    // that moment, and on a stage's first at-output apply that token does not
+    // exist yet — the factors are applied, and only then does this function mint
+    // the entry. Registering it unpinned left it evictable for the whole
     // encode/denoise it decorates, and with evict_priority 0.10 it is the
     // lowest-scored thing on the card, i.e. the first victim. Its unload hook
     // strips the factors from the live modules, so the rest of the sampler would
     // run on a CLEAN UNet and the job would report success with the LoRA missing.
     //
-    // Handing the pin to the reservation keeps it balanced: register_entry seeds
-    // pin_count=1 from e.pinned, and the reservation unpins exactly this token on
-    // release.
-    e.pinned = (hold != nullptr);
+    // adopt() is what keeps it balanced: the guard takes the pin and drops it on
+    // release, so there is exactly one owner of this pin rather than a flag on
+    // the tenancy that someone else has to remember to clear.
     tok_lora_ = card().register_model(std::move(e));
-    if (hold) hold->hold_pin(tok_lora_);
+    if (hold) hold->adopt(card().cuda_index(), tok_lora_);
 }
 
 // SDXLPipeline::register_load is DELETED — it was dead, and it did not

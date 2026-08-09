@@ -303,6 +303,18 @@ TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
     }
 }
 
+void TenancyPins::adopt(int device, TenantId t) {
+    if (t == kNoTenant || device < 0) return;
+    if (device_ >= 0 && device_ != device) {
+        throw std::logic_error(
+            "TenancyPins::adopt: tenant on device " + std::to_string(device) +
+            " handed to a guard holding device " + std::to_string(device_));
+    }
+    residency_of(device).pin(t);
+    device_ = device;
+    held_.push_back(t);
+}
+
 TenancyPins::~TenancyPins() { release(); }
 
 void TenancyPins::release() noexcept {

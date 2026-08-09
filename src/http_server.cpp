@@ -4849,28 +4849,37 @@ void handle_one_request(
                     j["free_vram_bytes"]  = card.arena_free_vram();
                     j["resident_bytes"]   = card.resident_bytes();
 
-                    // The ledger. budget is the static usable cap; available is
-                    // the physical-floor admission denominator (fresh
-                    // cudaMemGetInfo); cached_available is the scheduler's
-                    // first-pass ranking number and must not diverge far from it.
-                    j["budget_bytes"]           = card.budget_bytes();
-                    j["available_bytes"]        = card.available_bytes();
-                    j["cached_available_bytes"] = card.cached_available_bytes();
-                    j["reclaimable_bytes"]      = card.reclaimable_bytes();
-                    j["reserved_bytes"]         = card.reserved_bytes();
-                    // pinned_workspace / offpool / fence are structurally zero
-                    // now and reported so rather than dropped, because an
-                    // operator dashboard reading a missing key as 0 and reading
-                    // an explicit 0 should not have to tell those apart.
-                    // Workspace is a carved band, nothing lives off-pool, and
-                    // the fence was a fraction the ledger refused to cross
-                    // because it could not see past its own accounting.
-                    j["pinned_workspace_bytes"] = 0;
-                    j["offpool0_bytes"]         = card.offpool_bytes();
-                    j["card_total_bytes"]       = card.card_total_bytes();
-                    j["fence_fraction"]         = card.fence_fraction();
-                    j["fence_set_unix_s"]       = card.fence_set_unix_s();
-                    j["max_available_bytes"]    = card.max_available_bytes();
+                    // THE ARENA'S OWN MAP, not a ledger's account of it.
+                    //
+                    // The five fields that used to sit here -- budget,
+                    // cached_available, reclaimable, reserved, and the
+                    // offpool/card_total/fence trio -- described a bookkeeping
+                    // layer that no longer exists. Several were already
+                    // structurally zero and reported as such "so a dashboard
+                    // need not tell a missing key from an explicit 0", which is
+                    // a fair argument for keeping a zero and no argument at all
+                    // for keeping a whole accessor alive on Gpu to produce it.
+                    //
+                    // What replaces them is the thing that actually hands out
+                    // the memory: per-band live/capacity/virgin plus the slot
+                    // table, which answers the question a /vram reader is
+                    // really asking -- the arena had how much, and WHERE. A
+                    // single "available" scalar could never answer the second
+                    // half, and that is precisely the gap that let a request
+                    // fall through to stock on a card reporting gigabytes free.
+                    j["available_bytes"]     = card.available_bytes();
+                    j["max_available_bytes"] = card.max_available_bytes();
+                    if (const auto* a = card.arena(); a != nullptr) {
+                        j["occupancy"]   = a->occupancy();
+                        j["slot_report"] = a->slot_report();
+                        j["all_pinned"]  = a->all_pinned();
+                        const auto ss = a->stream_stats();
+                        j["stream"] = {
+                            {"attempted", ss.attempted},
+                            {"deferred",  ss.deferred},
+                            {"immediate", ss.immediate},
+                        };
+                    }
 
                     // Capability class. Quantization is a per-card fork of one
                     // master and the forks are large enough to flip

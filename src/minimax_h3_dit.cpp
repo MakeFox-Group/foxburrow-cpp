@@ -1,5 +1,6 @@
 #include "foxburrow/minimax_h3_dit.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/progress.hpp"   // throw_if_cancelled: per-block cancel poll
 #include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn
@@ -618,6 +619,22 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_file(SafetensorsFile& f) {
 
 void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1).
+    //
+    // This loader builds its device tensors with per-tensor .to(device) rather
+    // than through allocate_storage_on -- the checkpoint is deliberately mixed
+    // precision with NVFP4-packed triples, so a uniform walk cannot reproduce
+    // it. That is a fair reason to have its own loop and NO reason to inherit
+    // the enclosing stage's lifetime, which is what was happening: 12 GiB of
+    // DiT weights were tagged Transient, so they were served from a ~384 MiB
+    // lane band, missed, and fell through to the stock allocator on a card
+    // where the arena holds 30 GiB. The stage then OOM'd against 336 MiB of
+    // driver memory with gigabytes free INSIDE the arena.
+    //
+    // Lifetime is a property of the ALLOCATION, not of the scope that happens
+    // to enclose it. The TENANT half is opened by the caller, which is the only
+    // side that knows the checkpoint label the residency row is keyed by.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     int loaded = 0, missing = 0, quantised = 0;
 
     // Remembered so load_block() can place a streamed block exactly where the
@@ -1249,6 +1266,11 @@ MinimaxH3DiTImpl::~MinimaxH3DiTImpl() = default;
 void MinimaxH3DiTImpl::load_block(int i) {
     if (!stream_src_) return;
     torch::NoGradGuard ng;
+    // A streamed block is still WEIGHTS. Its bytes outlive the allocation that
+    // made them -- the block is read by every step until it is freed again --
+    // so inheriting the enclosing stage's Transient lifetime would put them in
+    // a lane band that resets at the stage boundary.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     auto& f = *stream_src_;
     const std::string p = "blocks." + std::to_string(i) + ".";
     auto& b = blocks_[static_cast<std::size_t>(i)];

@@ -5,6 +5,7 @@
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/module_load.hpp"   // stream_component -- the one fit decision
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/nvfp4_native.hpp"
@@ -584,19 +585,26 @@ void MinimaxH3Pipeline::unload_text() {
     if (text_payload_ != ComponentPayloadHash{})
         h3_text_cache().drop(text_payload_, device_, dtype_);
 
-    // PROVE IT CAME BACK. The ledger's available_bytes() is budget minus
-    // REGISTERED bytes, so it happily reports 30 GiB free on a card the driver
-    // says has 190 MiB — which is exactly how a component that is un-registered
-    // but still referenced hides. Only the driver's own figure settles it.
+    // PROVE IT CAME BACK -- but ask the ARENA, not the driver.
+    //
+    // This used to read cudaMemGetInfo on the grounds that "the ledger's
+    // available_bytes() is budget minus REGISTERED bytes, so it happily reports
+    // 30 GiB free on a card the driver says has 190 MiB", which is exactly how a
+    // component that is un-registered but still referenced hid. That gap was
+    // real and the driver read was the right answer to it.
+    //
+    // Both halves are now false. There is no registration to diverge from --
+    // available_bytes() counts bytes we handed out ourselves -- and the driver's
+    // figure has become useless in the opposite direction: the arena holds the
+    // whole card, so the driver reports the same small unclaimed remainder
+    // whether the text encoder came back or not. A check that cannot fail is
+    // not a check, and this one would have printed a reassuring number through
+    // exactly the leak it exists to catch.
     if (had && device_.is_cuda()) {
-        c10::cuda::CUDACachingAllocator::emptyCache();
-        std::size_t free_b = 0, total_b = 0;
-        {
-            const c10::cuda::CUDAGuard g(device_);
-            cudaMemGetInfo(&free_b, &total_b);
+        if (auto* card = Gpus::instance().card(device_.index()).arena();
+            card != nullptr) {
+            spdlog::info("[h3-text] released — arena {}", card->occupancy());
         }
-        spdlog::info("[h3-text] released — driver free {} MiB of {} MiB",
-                     free_b >> 20, total_b >> 20);
     }
 }
 
@@ -726,7 +734,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         std::size_t dit_need = file_bytes + vram_coeff::kH3DitActBytes;
         {
             const std::size_t bud = device_.is_cuda()
-                ? Gpus::instance().card(device_.index()).budget_bytes() : 0;
+                ? Gpus::instance().card(device_.index()).arena_total_vram() : 0;
             if (bud > 0 && file_bytes * 2 > bud && blocks_bytes > 0) {
                 const std::size_t per_block =
                     blocks_bytes / static_cast<std::size_t>(
@@ -756,7 +764,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // int8 wedged the card in an OOM retry loop.
                 const std::size_t file_b = df->sum_bytes_with_prefix("");
                 const std::size_t budget = dev.is_cuda()
-                    ? Gpus::instance().card(dev.index()).budget_bytes() : 0;
+                    ? Gpus::instance().card(dev.index()).arena_total_vram() : 0;
                 // HALF THE BUDGET, on the weights alone. The first cut used
                 // three quarters and included an activation estimate, and it did
                 // not fire: 21 GiB of int8 weights against a 31.8 GiB budget only
@@ -827,24 +835,13 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // streamed 10 s clips that fit with room to spare. It applies
                 // only on the first sight of a shape, and disappears the moment
                 // that shape has been measured once.
-                const std::size_t fit_need = file_b + job_act_bytes;
-                std::size_t avail = budget;
-                if (dev.is_cuda()) {
-                    // The CEILING, not the current free figure. "Can the DiT be
-                    // resident?" is answered by what this card can give up, and
-                    // a component this job is about to drop anyway must not push
-                    // it onto the slow streaming path.
-                    const std::size_t a =
-                        Gpus::instance().card(dev.index()).max_available_bytes();
-                    if (a != SIZE_MAX) avail = a;
-                }
-                dcfg.stream_blocks = budget > 0
-                    && (fit_need > avail
-                        || runtime_tuning().stream_always("h3_dit"));
-                spdlog::info("[minimax-h3] DiT fit: weights {} MiB + activation {} MiB "
-                             "(computed) = {} MiB vs {} MiB free -> {}",
-                             file_b >> 20, job_act_bytes >> 20, fit_need >> 20,
-                             avail >> 20, dcfg.stream_blocks ? "STREAM" : "RESIDENT");
+                // RESIDENT-OR-STREAM, via the ONE shared decision (section 0.2).
+                // This was the same question LTX asks, spelled differently --
+                // ceiling read through a different accessor, the always_stream
+                // override applied here and not there, and the two free to drift
+                // apart on the next fix to either. It is one call now.
+                dcfg.stream_blocks =
+                    stream_component(dev, file_b, job_act_bytes, "h3_dit");
                 // The defragmentation pass that used to live here is GONE, and
                 // it is worth recording what it was for so nobody reinvents it.
                 //
@@ -879,6 +876,11 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                                  file_b >> 20, budget >> 20);
                 }
                 m = MinimaxH3DiT(dcfg);
+                // Lifetime and tenant are opened by ComponentStore::materialise,
+                // which wraps this callback -- see the note there. Naming them
+                // here as well would work and would be the start of the next
+                // divergence: the store is on both the cold and the restore
+                // path, and this callback is only on one.
                 m->load(*df, dev, dt);
                 // NO LORA HERE, deliberately. The build must produce the plain
                 // weights and nothing else, so this entry is valid for every job

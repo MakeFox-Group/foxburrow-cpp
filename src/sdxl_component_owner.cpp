@@ -79,15 +79,10 @@ bool starts_with(const std::string& s, const char* prefix) {
     return s.size() >= n && std::memcmp(s.data(), prefix, n) == 0;
 }
 
-// Measure free VRAM on `device` (with guard so cross-thread callers land
-// on the right card). Returns 0 if not CUDA or call failed.
-std::size_t free_vram_on(torch::Device device) {
-    if (!device.is_cuda()) return SIZE_MAX;
-    c10::cuda::CUDAGuard guard(device);
-    std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
-    return free_b;
-}
+// free_vram_on() is GONE with SDXLPipeline::free_vram(), its only caller, which
+// had no callers of its own. It polled the driver, which after the carve reports
+// the unclaimed remainder rather than anything about this card's occupancy --
+// so the one thing left to do with it was mislead somebody.
 
 }  // namespace
 
@@ -693,10 +688,6 @@ void SDXLPipeline::unload_vae() {
     tok_vae_ = kNoTenant;
 }
 
-std::size_t SDXLPipeline::free_vram() const {
-    return free_vram_on(device_);
-}
-
 // Free-function: walk a SafetensorsFile and sum tensor bytes for the
 // component, applying target-dtype conversion. Shared by
 // SDXLPipeline::real_size_for and stage-builder predictions.
@@ -944,7 +935,7 @@ std::size_t SDXLPipeline::available_for_activations(
     // safety margin), no cudaMemGetInfo poll: budget − cuDNN workspace −
     // bytes_of(keep). bytes_of(keep) is the registry-measured size if loaded,
     // else the header-derived real_size_for.
-    const std::size_t budget = card().budget_bytes();
+    const std::size_t budget = card().arena_total_vram();
     if (budget == 0) return SIZE_MAX;   // ledger unconfigured → treat as unlimited
 
     std::size_t keep_bytes = 0;

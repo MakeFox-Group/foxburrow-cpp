@@ -152,6 +152,96 @@ double warm_bonus(const Gpu& g, const std::vector<ContentKey>& keys) {
     return 25.0 + gb * 1000.0 / kPcieGbps;
 }
 
+// ---- layout affinity (plan step 8 / section 1.11) --------------------------
+//
+// With fixed per-layout slots, placing a stage of family B on a card whose
+// slots hold family A does not merely cost bytes -- it ROTATES the card. The
+// byte cost is already priced (evict_ms). What is not priced is that the
+// rotation is a commitment: the displaced family has to come back over PCIe if
+// the next arrival wants it, and a scheduler that re-decides on every arrival
+// will pay that both ways, repeatedly, while making progress on neither.
+//
+// So cards are allowed to DRIFT toward whatever is busiest -- never pinned to a
+// family -- with two guards:
+//
+//   HYSTERESIS. A card that has just rotated holds its commitment for a dwell
+//   period. Sized against the ASYMMETRY, not the mean: measured on Sucrose,
+//   LTX->SDXL is 1,242 ms and SDXL->LTX is 4,629 ms, a 3.7x spread. A dwell
+//   sized on the mean is simultaneously too short to protect the expensive
+//   direction and too long for the cheap one. What matters is the cost of
+//   UNDOING the rotation we are about to make, so the dwell is the larger of
+//   the two directions.
+//
+//   STARVATION. The dwell decays with the work's queue age, reaching zero at
+//   kLayoutStarveMs. Without it a steady stream of family-A arrivals would keep
+//   re-arming the dwell and a lone family-B job would never place -- a
+//   correctness bug wearing an optimisation's clothes.
+//
+// SCOPE, honestly: this is a win on 12-16 GiB image-only cards and on >=48 GiB
+// mixed cards. On a 32 GiB card carrying SDXL and a video family the two slot
+// tables do not co-fit at all, so there is exactly one feasible layout, nothing
+// for the affinity term to choose between, and the dwell guards a flip that
+// cannot happen. It costs nothing there; it just does not help.
+constexpr double kLayoutStarveMs = 30000.0;   // queue age at which dwell is fully forgiven
+
+struct LayoutCommit {
+    ModelFamily                           fam = ModelFamily::Unknown;
+    std::chrono::steady_clock::time_point at{};
+    double                                dwell_ms = 0.0;
+};
+std::mutex                            g_layout_mu;
+std::unordered_map<int, LayoutCommit> g_layout;
+
+// Bytes on this card belonging to families OTHER than `fam` that a rotation
+// could actually displace. Pinned entries are excluded: a pin is a live stage
+// reading those bytes, so they are not what this placement would cost -- and
+// counting them would make a merely-busy card look permanently committed.
+std::size_t foreign_family_bytes(const Gpu& g, ModelFamily fam) {
+    const std::string want(family_to_string(fam));
+    std::size_t n = 0;
+    for (const auto& e : g.residency_snapshot()) {
+        if (e.pinned) continue;
+        if (e.family == want) continue;
+        // Components that belong to no family (a standalone VAE, an upscaler)
+        // are shared across every family and are not part of anyone's layout.
+        if (e.family.empty() || e.family == "vae") continue;
+        n += e.bytes;
+    }
+    return n;
+}
+
+// The remaining dwell this card owes its current commitment, in ms, already
+// decayed by queue age. 0 when the card is uncommitted, committed to this same
+// family, or has waited out its dwell.
+double layout_dwell_penalty_ms(int gpu_index, ModelFamily fam, double wait_ms) {
+    std::lock_guard<std::mutex> lk(g_layout_mu);
+    auto it = g_layout.find(gpu_index);
+    if (it == g_layout.end()) return 0.0;
+    if (it->second.fam == fam) return 0.0;       // affinity: this is where it wants to be
+    const double elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - it->second.at).count();
+    const double remaining = it->second.dwell_ms - elapsed;
+    if (remaining <= 0.0) return 0.0;
+    const double forgive = wait_ms >= kLayoutStarveMs
+                             ? 0.0
+                             : 1.0 - (wait_ms / kLayoutStarveMs);
+    return remaining * forgive;
+}
+
+// Record that this card is now committed to `fam`. Called only when the winning
+// placement actually rotates the card -- re-arming the dwell on every placement
+// of the family already resident would make the commitment unbounded.
+void note_layout_commit(int gpu_index, ModelFamily fam, double dwell_ms) {
+    std::lock_guard<std::mutex> lk(g_layout_mu);
+    auto& row = g_layout[gpu_index];
+    if (row.fam == fam) return;
+    row.fam      = fam;
+    row.at       = std::chrono::steady_clock::now();
+    row.dwell_ms = dwell_ms;
+    spdlog::debug("[sched] gpu {} layout -> {} (dwell {:.0f} ms)",
+                  gpu_index, family_to_string(fam), dwell_ms);
+}
+
 std::atomic<bool> g_use_pfm{false};   // §S.3.1 predicted_free_ms busy-pricing toggle (default OFF)
 std::atomic<double> g_imminent_free_wait_ms{0.0};   // §S.3.1 look-ahead deferral window (0 = OFF)
 
@@ -1102,11 +1192,25 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         vi.transfer_ms   = pcie + input_xfer;
         vi.spill_self_ms = lp;
         const double switch_cost_ms = -foxburrow::value_8term(vi, foxburrow::broker_instance().config().value_coeffs).total;
-        const double score = switch_cost_ms + value_heat;
+
+        // LAYOUT AFFINITY. Priced separately from the byte terms above and NOT
+        // folded into setup_ms, because it is a different kind of cost: evict
+        // is what this placement pays now, dwell is what the FLEET pays if this
+        // placement turns out to be a flip. Folding them would also hide it
+        // from the candidate log, and a term that silently moves placements is
+        // the hardest kind to diagnose.
+        const double layout_pen =
+            layout_dwell_penalty_ms(static_cast<int>(i), sch.model_ref.family,
+                                    sch.wait_ms);
+        const double score = switch_cost_ms + layout_pen + value_heat;
 
         foxburrow::ValueCandidate vc;
         vc.gpu_id         = static_cast<int>(i);
-        vc.switch_cost_ms = switch_cost_ms;
+        // The dwell rides in the candidate's switch cost so the argmax and every
+        // downstream tie-break see the same number the log prints. Carrying it
+        // only in `score` would let the argmax rank on one quantity and the
+        // bridge-spread tiebreak on another.
+        vc.switch_cost_ms = switch_cost_ms + layout_pen;
         vc.heat_bias_ms   = -value_heat;   // value_heat = −heat_bias
         vc.switch_load    = lp;
         // Fits WITHOUT eviction? effective_cost already credits this stage's
@@ -1124,9 +1228,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         vcands.push_back(vc);
 
         spdlog::debug("[sched] {} cand {} value={:.0f}ms (switch_cost={:.0f} "
-                      "heat={:.0f} load={:.0f})",
+                      "layout={:.0f} heat={:.0f} load={:.0f})",
                       sch.op_tag, lane_tag(gpus, static_cast<int>(i)),
-                      -score, switch_cost_ms, -value_heat, lp);
+                      -score, switch_cost_ms, layout_pen, -value_heat, lp);
 
         // §7.8.4 forced-path externality (harm to others = victim reload ms) + the
         // eviction plan to execute if this card wins the value() argmax / forcing.
@@ -1200,6 +1304,31 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
 
     if (best.gpu_index < 0) {
         return RejectReason{last_reason, /*transient=*/deferred_busy};
+    }
+
+    // ---- arm the layout dwell, if this placement rotates the card ---------
+    //
+    // Only on a genuine rotation. Re-arming on every placement of the family
+    // already resident would make the commitment unbounded and the starvation
+    // decay unreachable -- note_layout_commit refuses a same-family re-arm for
+    // exactly that reason, and this is the belt to its braces.
+    //
+    // The dwell is max(load-what-arrives, reload-what-we-displaced): the cost of
+    // UNDOING this rotation, not of making it. Sizing on the forward cost alone
+    // would under-protect precisely the expensive direction (SDXL->LTX measured
+    // 3.7x the reverse), which is the one worth protecting.
+    if (sch.model_ref.family != ModelFamily::Unknown &&
+        static_cast<std::size_t>(best.gpu_index) < gpus.lane_count()) {
+        const Gpu& wg = gpus.lane(best.gpu_index).card();
+        const std::size_t foreign = foreign_family_bytes(wg, sch.model_ref.family);
+        if (foreign > 0) {
+            const std::size_t arriving =
+                sch.vram_cost_for ? sch.vram_cost_for(wg) : sch.expected_vram_cost;
+            const double dwell = std::max(
+                weight_load_ms(wg, sch.model_ref, arriving),
+                weight_load_ms(wg, sch.model_ref, foreign));
+            note_layout_commit(best.gpu_index, sch.model_ref.family, dwell);
+        }
     }
 
     // ---- placement audit -------------------------------------------------

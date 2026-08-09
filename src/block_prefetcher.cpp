@@ -195,11 +195,21 @@ void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested
                 // knowing what's actually evictable.
                 eviction_ms = (deficit / (1024.0 * 1024.0));
             } else {
-                auto est = card.estimate_eviction(deficit);
-                if (!est.feasible) {
+                // ASK THE ARENA what this depth would cost.
+                //
+                // Was Gpu::estimate_eviction, which returned {feasible,
+                // reload_bytes} out of a planner that searched for a byte-
+                // optimal victim SUBSET. There is no subset now -- a slot has
+                // exactly one occupant -- so the two halves collapse into one
+                // number. would_need() is the bytes reclaim must displace,
+                // already capped at what it can physically reach; can_ever_fit
+                // answers the structural half. Two figures from one accounting
+                // instead of two accountings free to disagree, which is what
+                // let a card look unclearable while being clearable.
+                if (!card.can_ever_fit(needed)) {
                     feasible = false;
                 } else {
-                    eviction_ms = static_cast<double>(est.reload_bytes >> 20);
+                    eviction_ms = static_cast<double>(card.would_need(needed) >> 20);
                 }
             }
         }

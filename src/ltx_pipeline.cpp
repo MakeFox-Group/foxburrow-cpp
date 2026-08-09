@@ -11,6 +11,7 @@
 #include "foxburrow/nvfp4_native.hpp"   // has_nvfp4_tensorcores — packed-vs-dequant residency
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / LoraBakeScope — per-component LOAD_* timing rows
 #include "foxburrow/runtime_tuning.hpp"   // [ltx] scheduler ladder parameters
+#include "foxburrow/module_load.hpp"   // stream_component -- the one fit decision
 
 #include <unordered_set>
 #include "foxburrow/component_model.hpp"
@@ -1075,37 +1076,27 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             /*evict_priority=*/1.0, df,
             [df, loras, keep_vae, job_act_bytes, resident_floor](LtxDiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 auto cfg = LtxDiTImpl::config_from(*df);
-                // Prefer RESIDENT — load all blocks on-card and skip per-step
-                // streaming (and its per-block pinned-copy churn) — but ONLY
-                // when the packed blocks plus a bounded SDPA activation reserve
-                // measurably fit in what is free right now. text/conn/tae/ups
-                // are already unloaded above, so `available` here is close to
-                // the whole card. Going resident when it does not fit would
-                // OOM the job, so this errs toward streaming. Packed NVFP4
-                // (~9.8 GiB) clears it on a 16 GiB card; fp8 (~13 GiB) does not
-                // and keeps streaming, unchanged.
+                // RESIDENT-OR-STREAM, via the ONE shared decision (section 0.2).
+                //
+                // Prefer resident -- all blocks on-card, no per-step streaming
+                // and no per-block pinned-copy churn -- but only when the packed
+                // blocks plus a bounded SDPA activation reserve genuinely fit.
+                // Going resident when they do not would OOM the job, so the
+                // shared helper errs toward streaming. Packed NVFP4 (~9.8 GiB)
+                // clears it on a 16 GiB card; fp8 (~13 GiB) does not and keeps
+                // streaming, unchanged.
+                //
+                // text/conn/tae/ups are already unloaded above, and the helper
+                // asks against the CEILING rather than free-right-now, which is
+                // what keeps that ordering from mattering. The older code here
+                // evicted first and then measured -- deciding by SIDE EFFECT --
+                // so the measurement destroyed components the DiT would have fit
+                // alongside and the answer was read off a card the question
+                // itself had emptied.
+                (void)keep_vae;
                 const std::size_t block_bytes = ltx_block_resident_bytes(*df);
-                const std::size_t need = block_bytes + job_act_bytes;
-                bool resident = false;
-                if (Gpu& card = Gpus::instance().card(dev.index()); card.has_residency()) {
-                    // RESIDENT-OR-STREAM, decided against the ceiling.
-                    //
-                    // This used to evict first and then measure, because
-                    // available_bytes() understated the truth: text/conn/tae had
-                    // been refcount-dropped but stayed cache-resident until
-                    // something actually evicted them, so reading free space
-                    // before an eviction saw memory that was already logically
-                    // free as still taken.
-                    //
-                    // can_ever_fit answers without disturbing anything. Deciding
-                    // by SIDE EFFECT was the real hazard here: the measurement
-                    // evicted components the DiT would have fit alongside, and
-                    // the answer was then read off a card the question itself
-                    // had emptied.
-                    (void)keep_vae;
-                    resident = card.can_ever_fit(need);
-                }
-                cfg.stream_blocks = !resident;
+                cfg.stream_blocks =
+                    stream_component(dev, block_bytes, job_act_bytes, "ltx_dit");
                 // Publish the true resident footprint so the registry entry cannot
                 // under-state it (streaming keeps 0 — its resident set is just the head).
                 //
@@ -1134,15 +1125,15 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 const std::size_t window_bytes =
                     static_cast<std::size_t>(std::max(1, cfg.prefetch_depth))
                     * ltx_block_unit_bytes(*df);
-                *resident_floor = resident ? block_bytes : window_bytes;
+                *resident_floor = cfg.stream_blocks ? window_bytes : block_bytes;
                 spdlog::info("[ltx-dit] {} load: blocks {:.1f} GiB "
                              "(declared resident {:.2f} GiB) + {:.1f} GiB "
                              "job act reserve vs need {:.1f} GiB",
-                             resident ? "RESIDENT" : "STREAMING",
+                             cfg.stream_blocks ? "STREAMING" : "RESIDENT",
                              block_bytes / 1073741824.0,
                              *resident_floor / 1073741824.0,
                              job_act_bytes / 1073741824.0,
-                             need / 1073741824.0);
+                             (block_bytes + job_act_bytes) / 1073741824.0);
                 m = LtxDiT(cfg);
                 {
                     // Cold DiT disk read + H2D — its own LOAD_DIT row named by the
@@ -1960,7 +1951,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // So: honour the preference only when the decode can actually fit the
     // card's BUDGET once everything else is gone. Past that it is tile or fail,
     // and a tiled clip beats an infinite retry loop.
-    const std::size_t decode_ceiling = vcard.budget_bytes();
+    const std::size_t decode_ceiling = vcard.arena_total_vram();
     const bool untiled_impossible = decode_ceiling > 0 && full_cost > decode_ceiling;
     if (untiled_impossible && !ltx_tiled_decode_allowed(device_.index())) {
         spdlog::warn("[ltx] untiled decode needs {:.1f} GiB but cuda:{} tops out at "

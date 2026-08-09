@@ -1,6 +1,7 @@
 #include "foxburrow/ltx_dit.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/sage_attention.hpp"   // SageAttention2++ for video self-attn
@@ -891,6 +892,11 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
 // holding all 48 resident is not an option.
 void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
                             c10::ScalarType dtype) {
+    // A streamed block is still WEIGHTS -- it is read by every step until it is
+    // freed again, so it must not sit in a band that resets at the stage
+    // boundary. (The ring path brackets its own entry; this covers the blocks
+    // loaded outside one.)
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     // HOST-MASTER-FIRST source. Same lookups, RAM instead of the mmap when a
     // master exists. A miss against a present master is a REAL miss -- falling
     // back to the file would silently reintroduce the disk read the master
@@ -1221,6 +1227,14 @@ void LtxDiTImpl::free_block(int idx) {
 
 void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1). This loader builds its device
+    // tensors per-tensor rather than through allocate_storage_on -- the file is
+    // mixed fp8/NVFP4/bf16 and a uniform walk cannot reproduce it -- which is a
+    // reason for its own loop and no reason at all to inherit the enclosing
+    // stage's lifetime. Tagged Transient, ~14 GiB of DiT is served from a lane
+    // band sized in hundreds of MiB, misses, and falls through to the stock
+    // allocator on a card whose arena holds nearly all the VRAM.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     const std::string P = "model.diffusion_model.";
     int loaded = 0, missing = 0, fp8n = 0;
 

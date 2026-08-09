@@ -16,6 +16,7 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/runtime_tuning.hpp"   // stream_always, the debugging override
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/weights.hpp"
 
@@ -193,6 +194,53 @@ void load_module_from_weights(Module& m,
             spdlog::warn("    MISMATCH: {}", stats.shape_mismatches[i]);
         }
     }
+}
+
+// ---- resident-or-streamed: ONE decision, for every component ---------------
+//
+// Section 0.2: streaming is a property of the ALLOCATOR, not of an engine. Any
+// component of any engine can be streamed -- a DiT, a text encoder, a VAE, an
+// SDXL UNet on a small enough card -- and nothing about that is a feature of
+// the engine. It is the allocator answering "this does not fit resident".
+//
+// So the question is asked in ONE place, of the arena, with one set of rules:
+//
+//   * against the CEILING, not free-right-now. "Can this be resident?" is about
+//     what the card can give up, and a component this job is about to drop
+//     anyway must not push the DiT onto the slow path. Both engines learned
+//     this separately and one of them learned it the hard way: the earlier code
+//     evicted first and then measured, so the measurement destroyed components
+//     the DiT would have fit alongside and the answer was read off a card the
+//     question itself had emptied.
+//   * weights AND the job's activation, together. Weights that fit with no room
+//     left to compute are not resident, they are stuck.
+//   * `always_stream` is a DEBUGGING override and the only hardcoded input. It
+//     forces the slow path; there is deliberately no force-resident twin, since
+//     that one can only turn a slow job into a failed one.
+//
+// A card with no arena answers RESIDENT: unknown must not read as "too small",
+// or an un-instrumented card silently runs everything on the streaming path.
+[[nodiscard]] inline bool stream_component(torch::Device dev,
+                                           std::size_t weight_bytes,
+                                           std::size_t activation_bytes,
+                                           const char* tune_label)
+{
+    if (!dev.is_cuda()) return false;
+    if (tune_label != nullptr && runtime_tuning().stream_always(tune_label)) {
+        spdlog::info("[stream] {} forced to STREAM by always_stream", tune_label);
+        return true;
+    }
+    auto* a = fb::FbCudaAllocator::instance().arena(dev.index());
+    if (a == nullptr) return false;
+
+    const std::size_t need = weight_bytes + activation_bytes;
+    const auto fit = a->can_fit(need);
+    spdlog::info("[stream] {} fit: weights {} MiB + activation {} MiB = {} MiB "
+                 "vs ceiling {} MiB -> {}",
+                 tune_label != nullptr ? tune_label : "component",
+                 weight_bytes >> 20, activation_bytes >> 20, need >> 20,
+                 fit.ceiling >> 20, fit.fits_ever ? "RESIDENT" : "STREAM");
+    return !fit.fits_ever;
 }
 
 }  // namespace foxburrow

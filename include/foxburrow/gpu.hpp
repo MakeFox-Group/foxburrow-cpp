@@ -193,9 +193,9 @@ public:
     // True when this card has a carved arena. Replaces has_ledger(): residency
     // and allocation are one fact now, so there is only one thing to ask about.
     bool        has_residency()          const;
-    std::size_t available_bytes()        const;   // fresh cudaMemGetInfo truth
-    std::size_t cached_available_bytes() const;   // scheduler first-pass rank
-    std::size_t budget_bytes()           const;   // static ceiling (0 = unset)
+    // EXACT, from our own counters -- not a cudaMemGetInfo poll. What a new
+    // allocation can actually reach: the middle plus the weight side.
+    std::size_t available_bytes()        const;
 
     // ---- CO-RESIDENCY ADMISSION: whole-job commitments, per PHYSICAL card ----
     //
@@ -333,11 +333,11 @@ public:
         Gpu* card_ = nullptr;
     };
 
-    // What eviction COULD free, without doing it. With fixed slots the victim
-    // can only be the occupant of the slot being claimed, so the keep-sets the
-    // old signature took had nothing left to influence: there is no subset to
-    // search and no soft/hard distinction to weigh.
-    EvictionCost estimate_eviction(std::size_t bytes_needed) const;
+    // estimate_eviction is GONE. "What eviction could free, without doing it"
+    // is would_need() above (bytes) plus can_ever_fit() (structural). With
+    // fixed slots the victim can only be the occupant of the slot being
+    // claimed, so the keep-sets its signature took had nothing left to
+    // influence -- no subset to search, no soft/hard distinction to weigh.
 
     TenantId register_model(ComponentTenancy e);
     void        forget_model(TenantId t);
@@ -392,21 +392,13 @@ public:
     // that is one it owns. There is no fraction to set and no margin to tune,
     // so the two calls have no replacement rather than a new spelling.
     std::uint64_t residency_store_id() const;
-    // The rest of the ledger's diagnostic surface, forwarded so /vram reads the
-    // CARD rather than reaching past it into the registry. These are the fields
-    // the plan requires /vram to expose (budget, available, offpool0, fence) --
-    // the read path that made the re-anchor storm diagnosable in the first
-    // place, and with CLI entrypoints gone the only one there is.
-    std::size_t   reclaimable_bytes() const;
-    std::size_t   reserved_bytes()    const;
-    // Reserved-but-unallocatable: segments the allocator cannot return because
-    // each still holds a live block. Admission must net this out of the budget,
-    // or it plans against memory the card cannot actually hand out.
-    std::size_t   offpool_bytes()     const;
-    std::size_t   card_total_bytes()  const;
-    double        fence_fraction()    const;
-    std::int64_t  fence_set_unix_s()  const;
-    // Total bytes the ledger accounts as resident on this card.
+    // reclaimable_bytes / reserved_bytes / offpool_bytes / card_total_bytes /
+    // fence_fraction / fence_set_unix_s are GONE with the ledger they described.
+    // /vram now prints the arena's own map -- per band live/capacity/virgin plus
+    // the slot table -- which answers "how much, and WHERE". A single scalar
+    // could never answer the second half, and that gap is what let a request
+    // fall through to stock on a card reporting gigabytes free.
+    // Total bytes accounted as resident on this card.
     std::size_t resident_bytes() const;
     // Bytes resident for one (family, label). NOTE the plan's correction #5:
     // the underlying call returns the FIRST matching entry, not a sum, and an

@@ -2448,7 +2448,7 @@ public:
         // transient that would flap the declared cost job to job.
         const std::size_t act = ltx_dit_activation_bytes(geo_);
         const std::size_t resident_total = vram_coeff::kLtxDitResidentBytes + act;
-        const std::size_t budget = g.budget_bytes();
+        const std::size_t budget = g.arena_total_vram();
         if (budget == 0 || resident_total <= budget) return resident_total;
         // Too small to hold the blocks — it really will stream, and declaring
         // the resident figure here would make every LTX DAG cold_infeasible on a
@@ -2510,7 +2510,7 @@ public:
         //
         // Cap at what this card can actually give the decode: past that it
         // tiles, and the tiled working set is bounded by the tile, not the clip.
-        const std::size_t ceiling = g.budget_bytes();
+        const std::size_t ceiling = g.arena_total_vram();
         if (ceiling == 0 || untiled <= ceiling) return untiled;
         // Tiled: the TAE plus a bounded per-tile working set. Two thirds of the
         // card is a deliberate over-estimate of the tile peak — admission should
@@ -2842,7 +2842,7 @@ public:
             + static_cast<std::size_t>(geo_.width) *
               static_cast<std::size_t>(geo_.height) * 20ull * 6ull;
         const std::size_t total = window + h3_clip_bytes(geo_);
-        const std::size_t ceiling = g.budget_bytes();
+        const std::size_t ceiling = g.arena_total_vram();
         if (ceiling == 0 || total <= ceiling) return total;
         return std::min(total, vram_coeff::kH3VideoVaeBytes + (ceiling / 3) * 2);
     }

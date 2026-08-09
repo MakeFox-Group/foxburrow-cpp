@@ -229,8 +229,9 @@ public:
     void register_lora_residency(LoraSlot slot, std::size_t bytes,
                                  TenancyPins* hold = nullptr);
 
-    // Return free VRAM in bytes (or SIZE_MAX for CPU).
-    std::size_t free_vram() const;
+    // free_vram() is GONE: no callers, and it polled the driver, which after the
+    // carve describes the slice we did NOT take rather than this card's
+    // occupancy. Gpu::available_bytes() is the figure anything here wants.
 
     // Pre-stage hook: reserve room for this stage's transient peak against the
     // registry's DETERMINISTIC ledger (budget − resident − reserved), evicting

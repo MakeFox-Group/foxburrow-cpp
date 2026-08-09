@@ -345,12 +345,11 @@ std::vector<TenantId> CardResidency::pinned_tokens() const {
     return out;
 }
 
-EvictionCost CardResidency::estimate_eviction(std::size_t want) const {
-    EvictionCost est;
-    est.bytes_freed = available_bytes();
-    est.feasible    = est.bytes_freed >= want;
-    return est;
-}
+// estimate_eviction is GONE. Its last caller (BlockPrefetcher's depth chooser)
+// now asks the arena directly -- can_ever_fit for the structural half,
+// would_need for the byte cost -- and by the end this function had decayed to
+// `available_bytes() >= want` with reload_bytes never set at all, so the one
+// field the caller multiplied into its cost model was always zero.
 
 std::size_t CardResidency::available_bytes() const {
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_))

@@ -185,14 +185,10 @@ std::size_t Gpu::available_bytes() const {
     return a != nullptr ? a->admissible_bytes() : SIZE_MAX;
 }
 
-// The old cached variant existed to avoid a cudaMemGetInfo syscall on the hot
-// path. Reading our own counters costs a lock and an integer subtraction, so
-// the cache has nothing left to save.
-std::size_t Gpu::cached_available_bytes() const {
-    return available_bytes();
-}
-
-std::size_t Gpu::budget_bytes() const {
+// The carved size of this card's arena. Was budget_bytes(), a name from when a
+// "budget" was a cap the ledger set and then policed; it is now simply how big
+// the arena is, which is why the accessor that survives is the one that says so.
+std::size_t Gpu::arena_total_vram() const {
     auto* a = fb::FbCudaAllocator::instance().arena(device().index());
     return a != nullptr ? a->span().bytes : 0;
 }
@@ -274,14 +270,11 @@ Gpu::ForeignScope::~ForeignScope() {
 
 std::shared_mutex& Gpu::quiesce_mu() { return quiesce_mu_; }
 
-// estimate_eviction / register_model / forget_model now speak to the arena's
-// slot table, which IS residency. reserve_pinned_workspace and
-// pinned_workspace_bytes are gone: the workspace is a band the arena carves,
-// not bytes a caller sets aside, and cacheInfo grants it a constant.
-EvictionCost Gpu::estimate_eviction(std::size_t bytes_needed) const {
-    return residency_of(device().index()).estimate_eviction(bytes_needed);
-}
-
+// register_model / forget_model speak to the arena's slot table, which IS
+// residency. reserve_pinned_workspace and pinned_workspace_bytes are gone: the
+// workspace is a band the arena carves, not bytes a caller sets aside, and
+// cacheInfo grants it a constant. estimate_eviction is gone too -- see
+// residency.hpp; can_ever_fit and would_need answer both halves of it.
 TenantId Gpu::register_model(ComponentTenancy e) {
     return residency_of(device().index()).adopt(std::move(e));
 }
@@ -563,34 +556,21 @@ std::uint64_t Gpu::residency_store_id() const {
     return a != nullptr ? static_cast<std::uint64_t>(a->span().base) : 0;
 }
 
-// reclaimable / reserved / offpool were three different guesses at "memory that
-// is spoken for but not live", each derived by subtracting driver figures from
-// allocator figures. We own the arena, so there is one exact answer and the
-// subtraction is between two numbers we wrote ourselves.
-std::size_t Gpu::reclaimable_bytes() const {
-    auto* a = fb::FbCudaAllocator::instance().arena(device().index());
-    return a != nullptr ? a->headroom_bytes() : 0;
-}
-
-std::size_t Gpu::reserved_bytes() const {
-    auto* a = fb::FbCudaAllocator::instance().arena(device().index());
-    return a != nullptr ? a->span().bytes - a->headroom_bytes() : 0;
-}
-
-// Nothing lives off-pool any more: the arena is the pool, and the CUDA context
-// plus handle scratch sit outside the carve by construction rather than being
-// discovered after the fact.
-std::size_t Gpu::offpool_bytes() const { return 0; }
-
-std::size_t Gpu::card_total_bytes() const {
-    return total_vram_bytes();
-}
-
-// The fence was a fraction of the card the ledger refused to cross because it
-// could not see past its own accounting. There is nothing to be uncertain
-// about now, so there is no fence.
-double       Gpu::fence_fraction() const { return 0.0; }
-std::int64_t Gpu::fence_set_unix_s() const { return 0; }
+// reclaimable_bytes / reserved_bytes / offpool_bytes / card_total_bytes /
+// fence_fraction / fence_set_unix_s / cached_available_bytes are GONE.
+//
+// Each was a different guess at "memory that is spoken for but not live",
+// derived by subtracting driver figures from allocator figures, and the guesses
+// existed only because no single component knew the truth. Their last surviving
+// caller was the /vram JSON, which now prints the arena's own map instead: per
+// band, live vs capacity vs virgin, plus the slot table. Three of them had
+// already decayed to `return 0` and were kept so a dashboard need not tell a
+// missing key from an explicit zero -- which is a reason to emit a zero, not to
+// keep a method on Gpu that computes one.
+//
+// cached_available_bytes had become a verbatim forward to available_bytes():
+// the cache existed to avoid a cudaMemGetInfo syscall, and reading our own
+// counters costs a lock and a subtraction.
 
 std::size_t Gpu::resident_bytes() const {
     return residency_of(device().index()).bytes_resident();
@@ -601,12 +581,11 @@ std::size_t Gpu::resident_bytes_for(const std::string& family,
     return residency_of(device().index()).resident_bytes_for(family, label);
 }
 
-// These were named ledger_* to distinguish "what the ledger believes" from
-// "what the driver reports", back when those could differ. They cannot now:
-// the arena is the only thing handing out VRAM on this card, so its own
-// accounting IS the free/total figure.
-std::size_t Gpu::arena_free_vram() const  { return available_bytes(); }
-std::size_t Gpu::arena_total_vram() const { return budget_bytes(); }
+// Was ledger_free_vram, to distinguish "what the ledger believes" from "what
+// the driver reports", back when those could differ. They cannot now: the arena
+// is the only thing handing out VRAM on this card, so its own accounting IS the
+// free figure.
+std::size_t Gpu::arena_free_vram() const { return available_bytes(); }
 
 std::size_t Gpu::host_pixels(double bpp, std::size_t keep_reserve,
                              std::size_t fallback, bool assume_idle) const {

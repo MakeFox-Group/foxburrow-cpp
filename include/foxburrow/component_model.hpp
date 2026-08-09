@@ -17,6 +17,7 @@
 // exactly the bug the SDXL VAE port shipped; see 4ef8dd1.) All 17 existing
 // call sites were audited and already capture owning shared_ptrs by value.
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"
 #include "foxburrow/safetensors.hpp"   // capture_file_to_host
 
@@ -235,6 +236,37 @@ protected:
         // PER-CARD latch, so two cards both saw no master, both built one, and
         // both assigned -- freeing the loser's Weights while `master().get()`
         // below had already handed the raw pointer to the family loader.
+        // ---- LIFETIME AND TENANT, FOR EVERY FAMILY, AT ONE PLACE ----------
+        //
+        // Section 0.1: one loading path, every engine, no exceptions. Families
+        // that route through allocate_storage_on got both of these for free;
+        // the ones that build their device tensors themselves -- H3 and LTX
+        // hand-place mixed fp8/NVFP4/bf16 triples, which no uniform walk can
+        // reproduce -- got neither, and nothing about their loop needed to be
+        // different for that to be true. This store is the one thing on BOTH
+        // paths, and it is the only place that knows the label, so it is where
+        // the two scopes belong.
+        //
+        // WITHOUT THE LIFETIME, a family loader inherits whatever the enclosing
+        // stage set, which is Transient. That is not a tidiness point: measured
+        // on Glucose, ~12 GiB of H3 DiT tagged Transient was served out of a
+        // ~384 MiB lane band, missed, and fell through to the stock allocator on
+        // a card whose arena holds 30 GiB. The stage then OOM'd against 336 MiB
+        // of driver memory, twice, before a third attempt happened to fit.
+        //
+        // WITHOUT THE TENANT, the bytes are anonymous while residency files them
+        // under component_tenant(label, subkind), so pin_tenant finds nothing.
+        // Every H3 component logged "unpin found NO slot for tenant" on the way
+        // out -- the visible half. The invisible half is that the DiT a denoise
+        // was reading was never protected from reclaim.
+        //
+        // Both cover the restore path too: restore_module_from_host allocates
+        // exactly the same weights, and a component that is Weights when cold
+        // and Transient when restored is worse than one that is consistently
+        // wrong, because only one of the two reproduces.
+        fb::LifetimeScope     _fb_weights(fb::Lifetime::Weights);
+        fb::WeightTenantScope _fb_tenant(component_tenant(label_, subkind_));
+
         if (host_fn_) {
             const bool had = static_cast<bool>(this->master());
             const auto installed = this->install_master_once([&] {

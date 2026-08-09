@@ -121,14 +121,11 @@ struct ResidentComponent {
     bool                 policy_pinned = false;
 };
 
-// What displacing a tenant would cost. There is no search behind this any
-// more: with fixed per-layout slots the victim can only be the occupant of the
-// slot being claimed, so this is a lookup rather than a plan.
-struct EvictionCost {
-    std::size_t bytes_freed  = 0;
-    std::size_t reload_bytes = 0;
-    bool        feasible     = true;
-};
+// EvictionCost / estimate_eviction are GONE. "What would displacing a tenant
+// cost" has no search behind it once slots are fixed per layout -- the victim
+// can only be the occupant of the slot being claimed -- and the two questions
+// the callers actually had are answered by the arena directly:
+// Arena::can_ever_fit (structural) and Arena::would_need (bytes).
 
 // The per-device residency view. Backed entirely by the arena's slot table.
 class CardResidency {
@@ -178,8 +175,6 @@ public:
     void unpin(TenantId t);
     [[nodiscard]] bool is_pinned(TenantId t) const;
     [[nodiscard]] std::vector<TenantId> pinned_tokens() const;
-
-    [[nodiscard]] EvictionCost estimate_eviction(std::size_t want) const;
 
     // Physical truth, exact rather than sampled: we handed out every byte.
     [[nodiscard]] std::size_t available_bytes() const;

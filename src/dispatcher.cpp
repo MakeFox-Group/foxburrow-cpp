@@ -484,8 +484,22 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         if (!d.is_cuda()) return SIZE_MAX;
         const int di = d.index();
         if (auto it = free_cache.find(di); it != free_cache.end()) return it->second;
-        std::size_t free_b = 0, total_b = 0;
-        {
+        // THE ARENA'S FREE, not the driver's.
+        //
+        // This ranked aux candidates by cudaMemGetInfo, which was the right
+        // question right up until we started carving the whole card at startup.
+        // After the carve the driver reports the same small unclaimed remainder
+        // on EVERY card whatever is loaded on it, so the ranking degenerated to
+        // noise -- a silent orphan (section 5.3): still running, still returning
+        // a plausible number, no longer measuring what its caller believes.
+        //
+        // The driver poll survives only for a card we are not the allocator for.
+        std::size_t free_b = 0;
+        auto& card = foxburrow::Gpus::instance().card(di);
+        if (card.has_residency() && card.available_bytes() != SIZE_MAX) {
+            free_b = card.available_bytes();
+        } else {
+            std::size_t total_b = 0;
             c10::cuda::CUDAGuard guard(d);
             if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) free_b = 0;
         }

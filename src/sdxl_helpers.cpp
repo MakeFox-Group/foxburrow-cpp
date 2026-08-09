@@ -1,4 +1,5 @@
 #include "foxburrow/residency.hpp"
+#include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
 #include "foxburrow/sdxl_helpers.hpp"
 
 #include "foxburrow/esrgan_common.hpp"
@@ -80,11 +81,14 @@ torch::Tensor sdxl_vae_decode_to_image(
     std::size_t selector_peak_bytes = 0;
     if (tile_size <= 0 && mgr.device().is_cuda()) {
         auto choice = pick_vae_tile_decode(
-            Gpus::instance().card(mgr.device().index()),
-            Gpus::instance().card(mgr.device().index()).ledger_free_vram(),
-                                                 // DRIVER truth (cudaMemGetInfo): what a fresh
-                                                 // cudaMalloc can actually get contiguously, so a
-                                                 // fragmented reserved-but-free pool can't over-credit
+            mgr.card(),
+            // The arena's own figure, not a driver poll. cudaMemGetInfo used to
+            // be the right answer here precisely because the caching allocator's
+            // reserved-but-free pool could over-credit a fragmented card -- what
+            // a fresh cudaMalloc could contiguously get was the only honest
+            // number. Neither hazard exists now: there is no second pool, and
+            // the arena coalesces, so its free figure IS what a request can have.
+            mgr.card().arena_free_vram(),
             out_h, out_w,
             sdxl_tile_batch,
             /*active_tokens=*/{mgr.token_vae()});
@@ -94,21 +98,15 @@ torch::Tensor sdxl_vae_decode_to_image(
         selector_peak_bytes = choice.predicted_peak_bytes;
     }
 
-    // ONE authority for the transient activation reservation:
-    //   transient = max(measured_max, formula_seed).
-    // The selector's peak (transient-only now — it no longer folds in weights)
-    // is the most shape-accurate first-run seed; when the selector didn't run
-    // measured MAX ratchets the reservation above either if a real peak ever
-    // exceeds the seed. No 400 MiB re-derivation, no 1400 MiB heuristic.
-    const    const std::size_t vae_formula_seed = selector_peak_bytes > 0
+    // The selector's own peak when it ran (most shape-accurate), else the
+    // formula. The max(measured, seed) ratchet that used to wrap this is gone
+    // with the peak meter -- and it was one-way by construction, so a single
+    // over-observation became permanent: the 2048 decode that committed
+    // 13,163 MiB against a 1,795 MiB live set could never walk back down.
+    const std::size_t predicted_vae_activations = selector_peak_bytes > 0
         ? selector_peak_bytes
         : cost_formulas::sdxl_vae_decode_activation_bytes(
               out_h / 8, out_w / 8, sdxl_tile_size, sdxl_tile_batch, c10::kHalf);
-    // EXACT VAE weight bytes (header-derived, cached) — replaces the 320 MiB guess.
-    const std::size_t exact_vae_weights = mgr.real_size_for(ComponentKind::VAE);
-    const auto vae_cost = vram_cost::resolve(
-        *mgr.card().peaks(), vae_key, vae_formula_seed, exact_vae_weights);
-    const std::size_t predicted_vae_activations = vae_cost.transient_bytes;
     // Placement footprint must count the SAME cuDNN workspace the reservation
     // will hold. ensure_vram_for_stage() adds the CM's cudnn_workspace_bytes()
     // on top of the activation peak internally, so we mirror that exact value
@@ -118,6 +116,8 @@ torch::Tensor sdxl_vae_decode_to_image(
     // actual ledger hold disagree. Reservation hold = activations + workspace;
     // placement footprint = that + weights (weights must be resident on the
     // decode card).
+    // EXACT VAE weight bytes (header-derived, cached) — never a guess.
+    const std::size_t exact_vae_weights   = mgr.real_size_for(ComponentKind::VAE);
     const std::size_t vae_cudnn_workspace = mgr.cudnn_workspace_bytes();
     const std::size_t predicted_vae_bytes =
         predicted_vae_activations + vae_cudnn_workspace + exact_vae_weights;
@@ -232,7 +232,11 @@ torch::Tensor sdxl_vae_decode_to_image(
                 c10::cuda::CUDAGuard g(mgr.device());
                 c10::cuda::CUDACachingAllocator::emptyCache();
             } catch (const c10::Error& e) {
-                if (!is_cuda_oom(e) || !reduce_config()) throw;
+                // Not every c10::Error is an OOM, and shrinking the tile for an
+                // unrelated fault would mask it as a memory problem.
+                const std::string what = e.what();
+                const bool oom = what.find("out of memory") != std::string::npos;
+                if (!oom || !reduce_config()) throw;
                 spdlog::warn("[{}] VAE decode OOM (c10::Error) — fallback to tile={} batch={}",
                              mgr.device().str(), cur_T, cur_B);
                 c10::cuda::CUDAGuard g(mgr.device());
@@ -259,16 +263,11 @@ torch::Tensor sdxl_vae_decode_to_image(
                      mgr.device().str(), decode_device.str(), ms_xfer);
 
         // The card the DECODE runs on -- may differ from the manager's card
-        // (cross-GPU VAE). Falls back to the manager's own card when the decode
-        // device has no ledger, exactly as before.
-        Gpu& aux_card = Gpus::instance().card(decode_device.index()).has_ledger()
+        // (cross-GPU VAE). Falls back to the manager's own when the decode
+        // device has no carved arena.
+        Gpu& aux_card = Gpus::instance().card(decode_device.index()).has_residency()
                             ? Gpus::instance().card(decode_device.index())
                             : mgr.card();
-        // Peak meter of the card the DECODE runs on -- may differ from the
-        // manager's (cross-GPU VAE). Falls back to the manager's own card when
-        // the decode device has no ledger, exactly as the registry form did.
-        auto* aux_peaks = aux_card.peaks();
-        if (!aux_peaks) aux_peaks = mgr.card().peaks();
 
         LoadedVAE handle;
         if (mgr.current_vae_override()) {
@@ -288,14 +287,21 @@ torch::Tensor sdxl_vae_decode_to_image(
 
         bool aux_ok = false;
         try {
-            // allow_eviction=false: this runs on mgr's runner thread but
-            // targets the SIBLING device's registry. Evicting that device's
-            // in-flight UNet/CLIP/VAE from this foreign thread is a data race /
-            // UAF on the sibling runner's live modules. So aux recovery only
-            // drains the caching allocator; on a real OOM it propagates and we
-            // fall back to a LOCAL decode (eviction under the owning thread is
-            // safe).
-            img = (/*allow_eviction=*/false)();
+            // This runs on mgr's runner thread but decodes on the SIBLING
+            // device. That asymmetry used to need an allow_eviction=false flag
+            // on the recovery wrapper: evicting the sibling's in-flight
+            // UNet/CLIP/VAE from a foreign thread is a data race and a UAF on
+            // that runner's live modules, so aux recovery was allowed to drain
+            // the caching allocator and nothing more.
+            //
+            // The flag has nothing to attach to now -- there is no recovery
+            // wrapper -- but the hazard is unchanged, and the arena honours it
+            // structurally instead: a slot pinned by the sibling's running stage
+            // refuses refill, so this thread cannot displace it however hard it
+            // asks. On a genuine shortfall the decode throws and we fall back to
+            // a LOCAL decode, where eviction runs under the owning thread.
+            img = tiled_vae_decode(handle.model, z_for_vae, sdxl_tile_size,
+                                   tile_overlap, aux_tile_batch);
             if (decode_device.is_cuda()) {
                 c10::cuda::CUDAGuard g(decode_device);
                 torch::cuda::synchronize(decode_device.index());

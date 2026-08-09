@@ -777,12 +777,7 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     // mid-loop and freed by return, so the pessimistic seed is the authority.
     const std::size_t f2_dit_seed = static_cast<std::size_t>(
         vram_coeff::kFlux2DitSeedBpp * double(req.width) * double(req.height));
-    TenancyPins dit_hold;
-    if (auto* pk = Gpus::instance().card(device.index()).peaks()) {
-        const        const std::size_t dit_act =
-            vram_cost::resolve(*pk, dit_key, f2_dit_seed, 0).transient_bytes;
-        dit_hold = ensure_vram_for_stage(dit_act, {Component::DiT});
-    }
+    TenancyPins dit_hold = ensure_vram_for_stage(f2_dit_seed, {Component::DiT});
     impl_->load_dit();
     // EXCLUSIVE for the whole sampling loop — see the Z-Image equivalent. The
     // streamed forward MUTATES this shared per-card copy (blocks are re-seated
@@ -849,14 +844,7 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
     // real peak and ratchets future reservations). One authority.
     const std::size_t f2_vae_seed = static_cast<std::size_t>(
         vram_coeff::kFlux2VaeDecodeSeedBpp * double(req.width) * double(req.height));
-    const    auto* pk = Gpus::instance().card(device.index()).peaks();
-    TenancyPins vae_hold;
-    if (pk) {
-        const std::size_t vae_act =
-            vram_cost::resolve(*pk, vae_key, f2_vae_seed, 0).transient_bytes;
-        vae_hold = ensure_vram_for_stage(vae_act, {Component::VAE});
-    }
-    if (pk) probe.emplace(*pk, vae_key);
+    TenancyPins vae_hold = ensure_vram_for_stage(f2_vae_seed, {Component::VAE});
     SharedModuleGuard vae_lk(impl_->vae_mu, device, SharedModuleGuard::Mode::Shared);
     record_module_stream(*impl_->vae, device);
     auto img = impl_->vae->decode(z);

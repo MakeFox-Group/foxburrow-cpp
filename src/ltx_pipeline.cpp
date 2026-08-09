@@ -1902,18 +1902,19 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     const int64_t lt = z.size(1), lh = z.size(3), lw = z.size(4);
     const int64_t px_frames = 8 * lt - 7;
 
-    // One authority for the requirement, same as SDXL's decode: max(measured
-    // peak for this exact shape, conservative formula seed). The formula is
-    // only the floor -- the probe below ratchets it to reality after one run.
+    // The FORMULA, directly. There is no measured peak to reconcile against any
+    // more: nothing probes stage peaks, and the max(measured, formula) ratchet
+    // that used to sit here was one-way by construction, so a single bad
+    // observation became permanent.
+    //
+    // This figure is only deciding whether to TILE, which is a pipeline choice
+    // about output quality, not an allocation gate -- the decode allocates what
+    // it allocates and the arena serves it.
     Gpu& vcard = Gpus::instance().card(device_.index());
-    auto* vreg = vcard.peaks();
     const auto cost_for = [&](int64_t h_lat, int64_t w_lat) -> std::size_t {
-        const        const std::size_t seed = cost_formulas::ltx_vae_decode_activation_bytes(
+        return cost_formulas::ltx_vae_decode_activation_bytes(
             static_cast<int>(px_frames), static_cast<int>(h_lat),
             static_cast<int>(w_lat), dtype_);
-        if (!vreg) return seed;
-        return vram_cost::resolve(*vreg, k, seed, vram_coeff::kLtxTaeBytes)
-                   .transient_bytes;
     };
     const std::size_t full_cost = cost_for(lh, lw);
 

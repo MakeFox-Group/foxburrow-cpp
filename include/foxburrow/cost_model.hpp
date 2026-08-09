@@ -390,42 +390,32 @@ std::size_t clip_text_encode_activation_bytes(int batch, int seq,
 }  // namespace cost_formulas
 
 // ============================================================================
-// VramCost — THE single authority for "how much VRAM does this stage need
-// right now". Every reservation site calls resolve(); every fit/gate site
-// reads the vram_coeff constants. Nothing computes its own activation guess.
+// StageCost — what a stage is expected to occupy.
+//
+// vram_cost::resolve() is GONE, and with it the whole measured-vs-formula
+// reconciliation. It computed transient = max(measured_max_for(key),
+// formula_upper_bound): the formula as a FLOOR so a probe that missed a peak
+// could not under-reserve, and the measurement as a RATCHET so a formula that
+// under-estimated self-corrected after one run.
+//
+// Both halves only mattered because a reservation had to be made BEFORE the
+// stage ran, from a number nobody could know. Nothing reserves ahead now -- a
+// request arrives, the arena makes room, the request is served -- so there is no
+// figure to be conservative about and nothing for a ratchet to correct.
+//
+// The ratchet was also one-way by construction, which made a single bad
+// measurement permanent: the 2048 decode that committed 13,163 MiB against a
+// 1,795 MiB live set could never walk back down, because max() only climbs.
+//
+// What survives is the SEED, used by the scheduler to answer "could this card
+// ever host this work" -- a placement question, upstream of allocation, where
+// being roughly right is the whole requirement.
 // ============================================================================
 
-// What a stage needs, split into the two kinds of VRAM the ledger tracks
-// separately: transient activation/workspace (held only during the forward)
-// and resident weights (persist, evictable).
 struct StageCost {
-    std::size_t transient_bytes  = 0;   // max(measured_max, formula seed)
+    std::size_t transient_bytes  = 0;   // formula seed, for placement only
     std::size_t weight_bytes     = 0;   // EXACT — caller supplies from header/registry
-    bool        from_measurement = false;
 };
-
-namespace vram_cost {
-
-// transient = max(measured_max_for(key), formula_upper_bound).
-//   • measured_max — worst real peak ever observed for this exact shape
-//   • formula_upper_bound — the conservative seed (cost_formulas::*), a
-//     guaranteed over-estimate. Acts as the FLOOR so a probe that misses a
-//     transient peak can't cause an under-reservation; the measured max acts
-//     as the RATCHET so a formula that under-estimates self-corrects after one
-//     run. Either way the reservation is never below a real peak → never OOM.
-// `exact_weight_bytes` is passed straight through (the authority never guesses
-// weights — callers supply real_size_for / registry-measured bytes).
-                         std::size_t formula_upper_bound,
-                         std::size_t exact_weight_bytes) {
-    const std::size_t measured = peaks.predicted_max(key);
-    StageCost c;
-    c.from_measurement = (measured > 0);
-    c.transient_bytes  = std::max(measured, formula_upper_bound);
-    c.weight_bytes     = exact_weight_bytes;
-    return c;
-}
-
-}  // namespace vram_cost
 
 // Helper shared by the formulas above. KEEP: 4 callers in cost_model.cpp, and
 // the formulas it serves have 9 live call sites across pipeline.cpp,

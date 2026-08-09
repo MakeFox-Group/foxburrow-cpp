@@ -155,6 +155,27 @@ private:
     KeyMapper          mapper_;
     int                lookahead_ = 2;
     std::size_t        largest_block_bytes_ = 0;
+
+    // THE RING (plan section 1.13). Streaming is an allocator property, not an
+    // engine feature: the window of in-flight blocks is depth x max_block_bytes
+    // of fixed sub-slots in the arena, indexed by block sequence, so the same
+    // block index always lands on the same bytes.
+    //
+    // Before this, allocate_storage_ called at::empty per parameter per block:
+    // a streaming LTX forward is 5,664 weight allocations and 5,664 frees, and
+    // over a job ~283,000 alloc/free pairs -- freed OUT OF ORDER by construction
+    // (block k+2 is allocated before block k is freed) and on a different stream
+    // from the one that reads them. The ring makes that zero allocations after
+    // the first cycle and gives the streamed footprint an exact figure that
+    // admission can use.
+    //
+    // ring_key_ is the LAYOUT hash of a block, so it is stable across cycles and
+    // shared by every block of the same shape. 0 = no ring (the arena could not
+    // place one), and the loader falls back to ordinary band allocations.
+    std::uint64_t      ring_key_  = 0;   // fb::LayoutKey; kept as the underlying
+                                         // type so this header pulls in no
+                                         // allocator dependency
+    std::uint64_t      block_seq_ = 0;
     std::optional<at::cuda::CUDAStream> copy_stream_;  // lazy: needs a CUDA context
     std::deque<at::cuda::CUDAEvent> events_;  // FIFO of in-flight loads
 };

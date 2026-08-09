@@ -766,6 +766,34 @@ void Arena::end_ring_block() noexcept {
     ring_filling_ = 0;
 }
 
+std::size_t Arena::release_unused_rings() noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    std::size_t freed = 0, w = 0;
+    for (std::size_t i = 0; i < rings_.size(); ++i) {
+        auto& r = rings_[i];
+        if (r.filling() || r.key() == ring_filling_) {
+            if (w != i) rings_[w] = std::move(rings_[i]);
+            ++w;
+            continue;
+        }
+        const Span sp = r.span();
+        // A ring is carved from weights_ or the middle, same as a slot, so try
+        // both rather than record a home: a wrong guess here would strand the
+        // span for the life of the process.
+        const bool ok = weights_.owns(sp.base) ? weights_.free(sp.base)
+                      : middle_.owns(sp.base)  ? middle_.free(sp.base)
+                                               : false;
+        if (!ok) { if (w != i) rings_[w] = std::move(rings_[i]); ++w; continue; }
+        freed += sp.bytes;
+    }
+    rings_.resize(w);
+    if (freed > 0)
+        spdlog::info("[fb-ring] dev={} released {} MiB of unused ring span",
+                     device_, freed >> 20);
+    return freed;
+}
+
 std::size_t Arena::ring_bytes_for(LayoutKey key) const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
@@ -1122,6 +1150,33 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
 
     if (reap_free_slots_locked_() > 0) {
         if (auto s = retry()) return s;
+    }
+
+    // 3b. Rings nobody is filling. A standing depth x max_block_bytes
+    //     reservation is exactly the kind of idle memory section 0.3 says is
+    //     fair game -- three Z-Image rings came to 5,262 MiB and starved every
+    //     other engine on a 12 GiB card. Released here, re-claimed on the next
+    //     block, because ensure_ring is idempotent.
+    {
+        std::size_t freed = 0, w = 0;
+        for (std::size_t i = 0; i < rings_.size(); ++i) {
+            auto& r = rings_[i];
+            if (r.filling() || r.key() == ring_filling_) {
+                if (w != i) rings_[w] = std::move(rings_[i]);
+                ++w;
+                continue;
+            }
+            const Span sp = r.span();
+            const bool ok = weights_.owns(sp.base) ? weights_.free(sp.base)
+                          : middle_.owns(sp.base)  ? middle_.free(sp.base)
+                                                   : false;
+            if (!ok) { if (w != i) rings_[w] = std::move(rings_[i]); ++w; continue; }
+            freed += sp.bytes;
+        }
+        rings_.resize(w);
+        if (freed > 0) {
+            if (auto s = retry()) return s;
+        }
     }
 
     // 4. WAIT for the deferred blocks rather than concede.

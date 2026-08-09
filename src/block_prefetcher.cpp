@@ -2,6 +2,8 @@
 #include "foxburrow/block_prefetcher.hpp"
 
 #include "foxburrow/runtime_tuning.hpp"   // INI prefetch_depth_override (was FOXBURROW_PREFETCH_DEPTH)
+#include "foxburrow/cuda_allocator.hpp"   // the arena that owns the ring
+#include "foxburrow/size_class.hpp"       // module_layout — the ring's key
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/pinned_staging.hpp"
@@ -103,6 +105,29 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& loaded_block, int r
         if (kv.value().defined())
             total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
     configure_lookahead(total, requested);
+
+    // CLAIM THE RING (plan section 1.13). Keyed by the block's LAYOUT, so it is
+    // stable across cycles and shared by every block of the same shape, and
+    // sized depth+1 x this block's footprint -- the +1 because block k+depth is
+    // prefetched while block k is still being read.
+    //
+    // Engine-agnostic on purpose: this is the prefetcher, not any one family, so
+    // whatever streams gets the ring. A failure here is not fatal -- the arena
+    // could not place the span -- and the loader falls back to ordinary band
+    // allocations, which is slower but correct.
+    if (!device_.is_cuda() || largest_block_bytes_ == 0) return;
+    auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
+    if (arena == nullptr) return;
+    const auto lay = foxburrow::module_layout(loaded_block, dtype_);
+    const auto depth = static_cast<std::uint32_t>(lookahead_ + 1);
+    if (arena->ensure_ring(lay.hash, depth, largest_block_bytes_)) {
+        ring_key_ = lay.hash;
+    } else {
+        ring_key_ = 0;
+        spdlog::warn("BlockPrefetcher[{}]: no ring for layout 0x{:x} "
+                     "({} x {} MiB) — streaming from the bands instead",
+                     device_.str(), lay.hash, depth, largest_block_bytes_ >> 20);
+    }
 }
 
 void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested)
@@ -227,6 +252,36 @@ void BlockPrefetcher::synchronize() {
 
 void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
     torch::NoGradGuard ng;
+
+    // Ring lifetime for the whole walk, and the ring ENTRY for this block's
+    // sequence number. Between begin/end, every allocation below comes out of
+    // that entry at the same offset it used last cycle, so a steady-state
+    // streamed forward performs no allocation at all.
+    //
+    // The scope is RAII because the walk can throw (a shape mismatch, a host
+    // allocator failure): leaving ring_filling_ set would send the NEXT
+    // component's weights into this component's ring entry.
+    struct RingScope {
+        fb::Arena* a = nullptr;
+        ~RingScope() { if (a != nullptr) a->end_ring_block(); }
+    } _ring;
+    fb::LifetimeScope _lt(fb::Lifetime::Ring);
+    if (ring_key_ != 0 && device_.is_cuda()) {
+        if (auto* arena = fb::FbCudaAllocator::instance().arena(device_.index())) {
+            // RE-CLAIM, every block. The ring can be released underneath us --
+            // it is idle memory between jobs and the reclaim ladder is entitled
+            // to take it (plan section 0.3) -- so asking again is what makes
+            // that safe. ensure_ring is idempotent: when the ring is still
+            // there this is a lock and a scan over a handful of entries.
+            (void)arena->ensure_ring(ring_key_,
+                                     static_cast<std::uint32_t>(lookahead_ + 1),
+                                     largest_block_bytes_);
+            arena->begin_ring_block(ring_key_, block_seq_);
+            _ring.a = arena;
+        }
+    }
+    ++block_seq_;
+
     for (auto& kv : block.named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;

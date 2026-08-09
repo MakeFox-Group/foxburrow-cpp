@@ -600,6 +600,16 @@ public:
 
     [[nodiscard]] std::size_t ring_bytes_for(LayoutKey key) const noexcept;
 
+    // Give back every ring nothing is currently filling. Returns bytes freed.
+    //
+    // A ring is a standing reservation -- depth x max_block_bytes held for the
+    // life of the component -- and three Z-Image rings came to 5,262 MiB, which
+    // starved every other engine on a 12 GiB card. Section 0.3 applies to rings
+    // exactly as it does to slots: memory no live stage is using is evictable,
+    // whatever it is. ensure_ring is idempotent and the loader re-claims on the
+    // next block, so releasing costs a re-carve rather than correctness.
+    std::size_t release_unused_rings() noexcept;
+
     // ---- reclaim: making room instead of refusing ------------------------
     //
     // "If libtorch needs a workspace, it asks us for what it wants, we evict

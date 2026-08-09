@@ -96,6 +96,29 @@ parallel lanes — e.g. `sdxl:4 anima:2 ltx:1 h3:1`. Single-job, single-lane
 testing does not exercise the arena the way production does: concurrent stages
 on one card are what make pins, reclaim and lane bands load-bearing.
 
+### §0.5.1 Video is NOT reachable from the burrow's own API
+
+Established by reading `src/http_server.cpp` after `submit_video` was rejected
+with `unknown_kind`:
+
+- REST `/jobs/<kind>` accepts `generate`, `img2img`, `upscale`, `bgremove`,
+  `caption`. No video.
+- WS `submit_<kind>` accepts the same set. **There is no `submit_video`.**
+- `job_kinds.video` appears only in the burrow's ADVERTISEMENT to the bot
+  (`http_server.cpp:2093,3842,5169`) — it says "I can do video", not "you may
+  ask me here".
+
+Video arrives through the PULL workqueue: the bot wins the assignment CAS and
+sends `{"type":"claim", …}` (`http_server.cpp:3427`), which carries the same
+params payload as a submit plus `attempt_epoch`, and the daemon runs feasibility
+and submits without the lane gate.
+
+**Consequence for testing LTX, H3 and Wan:** `wsgen.py` cannot reach them, and
+neither can curl. Exercising those engines end to end needs either the bot
+driving a real queue, or a harness that speaks the `claim` protocol. This is a
+harness gap, not an allocator gap — but it means no claim about those three
+engines under the arena can be made from anything run so far.
+
 ### §0.6 A diagnostic that syncs is not a diagnostic
 
 Probes that read tensor values call `.item()`, which synchronises — and a

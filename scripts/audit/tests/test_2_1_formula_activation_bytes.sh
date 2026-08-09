@@ -11,5 +11,8 @@ for fn in sdxl_unet_activation_bytes sdxl_vae_decode_activation_bytes \
     grep -qE "${fn}\\b" "$H" "$S" || flunk "cost-model formula '$fn' missing"
 done
 require_grep "bytes_per_pixel" "$S"
-require_grep "resolve_activation_bytes" "$H"
+# resolve_activation_bytes / MeasurementStore were removed: init() had no caller,
+# so the measured branch never ran and the formula branch was always taken. The
+# formulas themselves (asserted above) are what this test is actually about.
+require_grep "scalar_type_size" "$H"
 pass "all spec'd activation-byte formulas declared in cost_model"

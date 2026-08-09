@@ -18,7 +18,7 @@
 //   } // dtor commits the delta to the table.
 //
 //   // Predictor:
-//   const std::size_t want_bytes = mgr.peaks().predicted("sdxl:vae_decode", shape_hash);
+//   const std::size_t want_bytes = mgr.peaks().predicted_max({"sdxl:vae_decode", shape_hash});
 //   ...
 //
 // The meter is per-device because the allocator's stats are per-device; each
@@ -97,22 +97,11 @@ public:
         bool            active_ = true;
     };
 
-    // Predicted peak for a stage. Returns 0 if no observation yet — caller
-    // falls back to its own hardcoded seed. EWMA-based — DIAGNOSTIC ONLY.
-    std::size_t predicted(const Key& key) const;
-
     // Worst-case observed peak (max, not average). THE authority for sizing a
     // VRAM reservation — reserving this can never be below a peak already
     // seen for this exact shape. Returns 0 if never observed (caller uses the
     // conservative formula seed instead). See vram_cost::resolve.
     std::size_t predicted_max(const Key& key) const;
-
-    // Convenience overload — uses the string overload for ad-hoc shapes
-    // (e.g. when the caller wants the SAME prediction across small shape
-    // variations, hash to a single bucket).
-    std::size_t predicted(std::string_view stage_id, std::uint64_t shape_hash) const {
-        return predicted(Key{std::string(stage_id), shape_hash});
-    }
 
     // Mostly internal — Probe::~Probe() calls this. Public so tests can
     // inject synthetic samples.

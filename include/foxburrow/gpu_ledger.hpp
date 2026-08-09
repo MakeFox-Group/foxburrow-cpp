@@ -556,37 +556,8 @@ public:
     // unlimited.
     std::size_t available_bytes() const;
 
-    // OPTIMISTIC reuse value: budget − live − reserved − pinned_ws (byte-
-    // identical to the LEGACY available_bytes()). It is FOREIGN-BLIND (no
-    // off_ledger term) and therefore FORBIDDEN as an admission/placement gate —
-    // it is retained ONLY for sizing sites that are themselves OOM-backstopped
-    // (with_oom_recovery) and want the anti-churn optimistic number.
-    std::size_t available_reuse() const;
-
-    // Admission + reservation, atomic w.r.t. concurrent reserve_activation on
-    // this device. Evicts (two-tier, deterministic) until `room_needed` bytes
-    // are available, then holds `hold_bytes` as a transient reservation and
-    // returns the RAII handle.
-    //
-    //   • room_needed — headroom the stage needs before it runs: the transient
-    //                   activation/workspace peak PLUS any keep components not
-    //                   yet resident (they'll register as resident right after,
-    //                   so they need cleared room now).
-    //   • hold_bytes  — the transient peak to keep reserved for the stage's
-    //                   duration (activation + cuDNN workspace). NOT the keep
-    //                   components — those become resident_bytes_ when loaded.
-    //
-    // Best-effort: if eviction can't reach room_needed (everything else is
-    // pinned/active), it frees what it can and still returns a reservation —
-    // with_oom_recovery is the last-resort net for a genuinely over-subscribed
-    // card, per EXPECTATIONS §3.
-    VRAMReservation reserve_activation(
-        std::size_t room_needed, std::size_t hold_bytes,
-        const std::unordered_set<Token>& hard_active,
-        const std::unordered_set<Token>& soft_active);
-
-    // Honest-Floor admission with reject/defer (the full ladder). reserve_activation
-    // above is the LEGACY wrapper (last_resort=true → never Deferred/Rejected →
+    // Honest-Floor admission with reject/defer (the full ladder). The LEGACY
+    // reserve_activation wrapper (last_resort=true → never Deferred/Rejected →
     // byte-identical best-effort). New callers use this and act on the status:
     //   • own_weights_bytes — about-to-be-resident weights this stage will load
     //     (drives capacity_if_idle, so a structurally-too-big stage Rejects up front).

@@ -1476,10 +1476,6 @@ std::size_t GpuLedger::available_bytes() const {
     // with_oom_recovery (drain→evict→teardown) is the actual physical fence. Routing every off-ledger
     // allocator through admission_mu_ would make the ledger truly atomic at a serialization cost.
     const std::size_t drv_free = refresh_drv_free_();
-    // §R-AG: each fresh honest-floor poll advances the settle generation so a
-    // prefetch landing event recorded against an OLDER generation stays held until
-    // a poll has actually re-observed its landed bytes (closes the D1 OOM window).
-    honest_floor::poll_generation().bump();
     const PoolLive pl          = device_pool_live_bytes(device_);
     const std::size_t pool     = pl.pool;
     const std::size_t live     = pl.live;
@@ -1539,19 +1535,6 @@ std::size_t GpuLedger::available_bytes() const {
         fence_floor_bytes_ * static_cast<std::size_t>(inflight > 0 ? inflight : 1);
     const std::size_t total = committed + cushion;
     return (budget_bytes_ > total) ? (budget_bytes_ - total) : 0;
-}
-
-std::size_t GpuLedger::available_reuse() const {
-    // OPTIMISTIC LIVE value — byte-identical to the LEGACY available_bytes()
-    // (budget − live − reserved − pinned_ws). FOREIGN-BLIND (no off_ledger), so
-    // forbidden as an admission/placement gate; retained only for OOM-backstopped
-    // sizing sites that want the anti-churn optimistic number.
-    const std::size_t live = device_live_bytes(device_);
-    std::shared_lock lk(mu_);
-    if (budget_state_ != BudgetState::Value) return SIZE_MAX;
-    const std::size_t committed =
-        live + reserved_bytes_ + pinned_workspace_bytes_;
-    return (budget_bytes_ > committed) ? (budget_bytes_ - committed) : 0;
 }
 
 std::size_t GpuLedger::cached_available_bytes() const {
@@ -1928,20 +1911,6 @@ AdmissionResult GpuLedger::admit_activation(
         bump_inflight(+1);
     }
     return {AdmissionStatus::Admitted, VRAMReservation(this, hold_bytes), 0};
-}
-
-VRAMReservation GpuLedger::reserve_activation(
-    std::size_t room_needed, std::size_t hold_bytes,
-    const std::unordered_set<Token>& hard_active,
-    const std::unordered_set<Token>& soft_active)
-{
-    // LEGACY wrapper — last_resort=true ⇒ admit_activation never returns
-    // Deferred/Rejected ⇒ byte-identical best-effort behavior for existing
-    // callers (the SDXL base/hires path). New callers use admit_activation.
-    auto r = admit_activation(room_needed, hold_bytes, hard_active, soft_active,
-                              /*own_weights_bytes=*/0, /*last_resort=*/true,
-                              /*defer_count=*/0);
-    return std::move(r.reservation);
 }
 
 VRAMReservation GpuLedger::reserve_aux(

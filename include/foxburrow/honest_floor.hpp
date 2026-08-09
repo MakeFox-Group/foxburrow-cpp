@@ -1,19 +1,14 @@
 #pragma once
 
-// honest_floor.hpp — the Honest-Floor VRAM ledger primitive (§7.6 R-V + the R-AG
-// keystone weld). Two pieces:
-//   (1) off_ledger() — the physical-truth fold the admission gate uses: a FRESH
-//       cudaMemGetInfo poll nets out the CUDA context + foreign processes + our
-//       caching pool so admission can never over-promise VRAM that physically
-//       isn't there. vram_registry.cpp is the live consumer; this is the canonical
-//       formula it (and any other caller) shares.
-//   (2) PollGeneration — the R-AG settle-window hand-off that closes the D1 OOM
-//       hole: between a prefetch landing-event firing and the next honest-floor
-//       re-poll, a concurrent admission could see the just-landed bytes as BOTH
-//       free AND not-reserved. The fix is ONE monotonic counter (not a second
-//       store): a landing event's reservation stays outstanding until the event
-//       has COMPLETED *and* a fresh poll has been taken since it fired
-//       (poll-generation > event.settle_gen).
+// honest_floor.hpp — the Honest-Floor VRAM ledger primitive (§7.6 R-V).
+//
+//   off_ledger() — the physical-truth fold the admission gate uses: a FRESH
+//   cudaMemGetInfo poll nets out the CUDA context + foreign processes + our
+//   caching pool so admission can never over-promise VRAM that physically
+//   isn't there. vram_registry.cpp is the live consumer; this is the canonical
+//   formula it (and any other caller) shares.
+//
+// The R-AG PollGeneration settle-window was removed -- see the note below.
 
 #include <atomic>
 #include <cstdint>
@@ -40,40 +35,11 @@ namespace foxburrow::honest_floor {
     return budget > phys ? budget - phys : 0;
 }
 
-// §R-AG settle-window. Bumped (bump()) on every fresh honest-floor poll; a prefetch
-// landing event records current() at fire-time as its settle_gen and releases its
-// standing reservation only once settled(settle_gen) is true AND the transfer
-// completed. One counter, no second store, no free-side double-count.
-// ⚠ NOT WIRED UP. bump() is called (vram_registry.cpp, on every fresh honest-floor
-// poll), but NOTHING calls settled()/current() — the consumer half of this hand-off
-// was never implemented, so the settle-window provides NO protection today. The block
-// prefetcher instead holds a STATIC reserve (vram_prefetch_reserve_bytes(), default
-// 512 MiB) rather than a standing reservation released on settle. Treat this class as
-// design intent, not a live guarantee: do not assume a prefetch landing is gated on
-// the poll generation. Wiring it means giving the prefetcher a real standing
-// reservation and a correct release condition — release too early and you reintroduce
-// the D1 OOM this was meant to close; never release and you leak the reservation.
-class PollGeneration {
-public:
-    [[nodiscard]] std::uint64_t current() const noexcept {
-        return gen_.load(std::memory_order_acquire);
-    }
-    std::uint64_t bump() noexcept {
-        return gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    }
-    [[nodiscard]] bool settled(std::uint64_t settle_gen) const noexcept {
-        return current() > settle_gen;
-    }
-private:
-    std::atomic<std::uint64_t> gen_{0};
-};
-
-// Process-global poll generation — the admission poll bumps it; prefetch landing
-// events read it. One per process (the ledgers are per-device but the generation
-// is a monotonic clock; a global counter is conservative across devices).
-inline PollGeneration& poll_generation() {
-    static PollGeneration g;
-    return g;
-}
+// §R-AG settle-window (PollGeneration / poll_generation) was REMOVED: its
+// producer half bumped a counter on every honest-floor poll, its consumer half
+// was never written, and nothing ever called settled()/current(). The block
+// prefetcher holds a static reserve (vram_prefetch_reserve_bytes(), default
+// 512 MiB) instead. Do not resurrect it — the allocator rewrite makes prefetch
+// landings allocate from an arena region we own, which is the real fix.
 
 }  // namespace foxburrow::honest_floor

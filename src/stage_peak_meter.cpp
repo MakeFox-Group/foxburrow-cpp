@@ -45,18 +45,6 @@ void reset_peak_on(torch::Device device) {
 
 StagePeakMeter::StagePeakMeter(torch::Device device) : device_(device) {}
 
-std::size_t StagePeakMeter::predicted(const Key& key) const {
-    std::shared_lock lk(mu_);
-    auto it = samples_.find(key);
-    if (it == samples_.end()) return 0;
-    // The predictor returns the EWMA *floor* below which we'd be guessing
-    // optimistically. We add 10% headroom over the EWMA to absorb routine
-    // variance; for the worst-case max, callers can read snapshot().
-    // DIAGNOSTIC ONLY — reservations must use predicted_max (never the EWMA
-    // average, which by definition sits below ~half the observed peaks).
-    return static_cast<std::size_t>(it->second.ewma_peak_bytes * 1.10);
-}
-
 std::size_t StagePeakMeter::predicted_max(const Key& key) const {
     // Worst-case observed peak for this (stage, shape). This — not the EWMA —
     // is the authority for VRAM reservations: it is the largest real demand

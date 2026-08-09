@@ -99,7 +99,7 @@ struct AcceptDecision {
 
 // §S.2.1 latent-locality provisional pin: the whole DAG -> one home GPU; soft (revocable)
 // at ACCEPT, firmed to HARD at CLAIM (§7.2.2/§7.6.3 soft tenants are evict-eligible, firmed
-// CLAIMed denoise is hard-excluded). VRAMReservation handles are filled by the sibling
+// CLAIMed denoise is hard-excluded). TenancyPins handles are filled by the sibling
 // GpuLedger soft-mode integration; held here so firm/release are honored.
 struct ProvisionalPin {
     std::string job;

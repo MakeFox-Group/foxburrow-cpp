@@ -38,7 +38,6 @@ namespace foxburrow {
 
 // Decode an SDXL latent into a pixel image. Handles the full
 // cross-GPU handoff path (VAEAuxFinder consulted to potentially run
-// on a sibling card with the VAE warm), OOM recovery, and StagePeakMeter
 // metering. Returns the decoded image as a [1, 3, H_pix, W_pix] float
 // tensor on `mgr.device()` in the [-1, 1] range (caller does
 // 2σ+1 → [0,1] → uint8 conversion).

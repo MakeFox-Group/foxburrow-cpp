@@ -2578,7 +2578,7 @@ public:
         // DiT/VAE still resident from sampling and the session opens against
         // whatever scraps are left. keep_set() is empty here BY DESIGN -- the
         // encode needs no model weights, so eviction is free to drop all of them.
-        VRAMReservation enc_hold = reserve_stage_run(
+        TenancyPins enc_hold = reserve_stage_run(
             g.device(), "wan", "encode_video", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0);
 
@@ -2898,7 +2898,7 @@ public:
         // DiT/VAE still resident from sampling and the session opens against
         // whatever scraps are left. keep_set() is empty here BY DESIGN -- the
         // encode needs no model weights, so eviction is free to drop all of them.
-        VRAMReservation enc_hold = reserve_stage_run(
+        TenancyPins enc_hold = reserve_stage_run(
             g.device(), "ltx", "encode_video", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0);
 
@@ -3316,7 +3316,7 @@ public:
         // allocator, so without a reservation here nothing evicts the DiT/VAE
         // still resident from sampling and the session opens against scraps.
         // keep_set() is empty BY DESIGN — the encode needs no model weights.
-        VRAMReservation enc_hold = reserve_stage_run(
+        TenancyPins enc_hold = reserve_stage_run(
             g.device(), "h3", "encode_video", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0);
 

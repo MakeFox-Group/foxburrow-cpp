@@ -46,7 +46,6 @@ namespace foxburrow {
 //     file pointer so cross-checkpoint reuse works. Tile_batch is
 //     forced to 1 for the aux path so the worst-case activation peak
 //     stays well under the would-have-been-OOM-on-local case.
-//   • StagePeakMeter probes both paths so the learned activation
 //     estimate converges per-tile-shape.
 //   • Final transfer back to mgr.device() so callers see the image
 //     locally regardless of where it was decoded.
@@ -99,12 +98,9 @@ torch::Tensor sdxl_vae_decode_to_image(
     //   transient = max(measured_max, formula_seed).
     // The selector's peak (transient-only now — it no longer folds in weights)
     // is the most shape-accurate first-run seed; when the selector didn't run
-    // (explicit tile), the cost_formulas seed is used. The StagePeakMeter
     // measured MAX ratchets the reservation above either if a real peak ever
     // exceeds the seed. No 400 MiB re-derivation, no 1400 MiB heuristic.
-    const StagePeakMeter::Key vae_key{
-        "sdxl:vae_decode", hash_shape({sdxl_tile_size, sdxl_tile_batch})};
-    const std::size_t vae_formula_seed = selector_peak_bytes > 0
+    const    const std::size_t vae_formula_seed = selector_peak_bytes > 0
         ? selector_peak_bytes
         : cost_formulas::sdxl_vae_decode_activation_bytes(
               out_h / 8, out_w / 8, sdxl_tile_size, sdxl_tile_batch, c10::kHalf);
@@ -149,7 +145,7 @@ torch::Tensor sdxl_vae_decode_to_image(
     // reacting to OOM mid-decode) is the whole point — in-flight conv
     // activations can't be freed once started.
     // Held across the decode below (which runs outside this if-block).
-    VRAMReservation vram_hold;
+    TenancyPins vram_hold;
     if (decode_device == mgr.device()) {
         for (auto tok : pre_evict_tokens) {
             mgr.card().unload_model(tok);
@@ -207,22 +203,14 @@ torch::Tensor sdxl_vae_decode_to_image(
         int cur_T = sdxl_tile_size;
         int cur_B = sdxl_tile_batch;
         auto attempt = [&] {
-            StagePeakMeter::Probe probe(
-                *mgr.card().peaks(),
-                StagePeakMeter::Key{"sdxl:vae_decode",
-                                    hash_shape({cur_T, cur_B})});
-            auto result = with_oom_recovery(
-                mgr.device(), mgr.card(),
-                std::unordered_set<TenantId>{mgr.token_vae()},
-                [&]{
+            auto result = ([&]{
                     return tiled_vae_decode(vae_ref, z_for_vae,
                                             cur_T, tile_overlap, cur_B);
-                });
+                })();
             if (mgr.device().is_cuda()) {
                 c10::cuda::CUDAGuard g(mgr.device());
                 torch::cuda::synchronize(mgr.device().index());
             }
-            probe.sample();
             return result;
         };
         // Reduce (T, B) on OOM. Returns false when nothing left to try.
@@ -298,10 +286,6 @@ torch::Tensor sdxl_vae_decode_to_image(
         // chosen because it has more free VRAM, not because it's gigantic.
         const int aux_tile_batch = 1;
 
-        StagePeakMeter::Probe probe(
-            *aux_peaks,
-            StagePeakMeter::Key{"sdxl:vae_decode",
-                                hash_shape({sdxl_tile_size, aux_tile_batch})});
         bool aux_ok = false;
         try {
             // allow_eviction=false: this runs on mgr's runner thread but
@@ -311,20 +295,11 @@ torch::Tensor sdxl_vae_decode_to_image(
             // drains the caching allocator; on a real OOM it propagates and we
             // fall back to a LOCAL decode (eviction under the owning thread is
             // safe).
-            img = with_oom_recovery(
-                decode_device, aux_card,
-                std::unordered_set<TenantId>{handle.token},
-                [&]{
-                    return tiled_vae_decode(handle.model, z_for_vae,
-                                             sdxl_tile_size,
-                                             tile_overlap, aux_tile_batch);
-                },
-                /*allow_eviction=*/false);
+            img = (/*allow_eviction=*/false)();
             if (decode_device.is_cuda()) {
                 c10::cuda::CUDAGuard g(decode_device);
                 torch::cuda::synchronize(decode_device.index());
             }
-            probe.sample();
             // The cross-GPU aux path hard-codes batch 1, but only do_local_decode
             // wrote sdxl_tile_batch back — so the summary below named the
             // SELECTOR's batch for a decode that ran at 1, misleading anyone
@@ -574,9 +549,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
     // (transient-only) peak is the seed when it ran; otherwise the decode
     // formula, which is ≥ the lighter encode peak so it's a safe upper bound.
     // measured MAX ratchets. No 400 MiB re-derivation, no 1400 MiB heuristic.
-    const StagePeakMeter::Key enc_key{
-        "sdxl:vae_encode", hash_shape({sdxl_tile_size, enc_tile_batch})};
-    const std::size_t enc_formula_seed = selector_peak_bytes > 0
+    const    const std::size_t enc_formula_seed = selector_peak_bytes > 0
         ? selector_peak_bytes
         : cost_formulas::sdxl_vae_decode_activation_bytes(
               static_cast<int>(img01.size(2)) / 8, static_cast<int>(img01.size(3)) / 8,
@@ -589,7 +562,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
     auto img_pm1 = img01.mul(2.0f).sub(1.0f);
 
     // Held across the encode below (which runs outside this if-block).
-    VRAMReservation vram_hold;
+    TenancyPins vram_hold;
     if (encode_dev == mgr.device()) {
         // Pre-evict before ensure_vram so the selector's plan actually
         // takes effect (ensure_vram only frees up to a threshold).
@@ -627,10 +600,6 @@ torch::Tensor sdxl_vae_encode_to_latent(
                 // Probe the real peak so vram_cost::resolve ratchets future
                 // encode reservations to measured reality (key matches the
                 // predict key built above on the no-reduction path).
-                StagePeakMeter::Probe probe(
-                    *mgr.card().peaks(),
-                    StagePeakMeter::Key{"sdxl:vae_encode",
-                                        hash_shape({cur_T, cur_B})});
                 z_mean = tiled_vae_encode_mean(vae_ref, img_pm1,
                                                 /*tile=*/cur_T,
                                                 /*overlap=*/tile_overlap,
@@ -639,7 +608,6 @@ torch::Tensor sdxl_vae_encode_to_latent(
                     c10::cuda::CUDAGuard g(mgr.device());
                     torch::cuda::synchronize(mgr.device().index());
                 }
-                probe.sample();
                 done = true;
             } catch (const c10::OutOfMemoryError& e) {
                 if (!reduce_config()) throw;

@@ -207,7 +207,6 @@ struct Flux2Pipeline::Impl {
     // per-instance streaming-peak file-byte math is dead — the content-addressed
     // caches measure the real resident footprint (allocated_bytes delta floored
     // by resident_module_bytes) and own the registry entry + unload hook. Stage
-    // admission still uses the unchanged vram_coeff seeds / StagePeakMeter probes
     // in stage_dit_sample / stage_vae_decode.)
 
     void unload_qwen_inner() {
@@ -778,11 +777,9 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     // mid-loop and freed by return, so the pessimistic seed is the authority.
     const std::size_t f2_dit_seed = static_cast<std::size_t>(
         vram_coeff::kFlux2DitSeedBpp * double(req.width) * double(req.height));
-    VRAMReservation dit_hold;
+    TenancyPins dit_hold;
     if (auto* pk = Gpus::instance().card(device.index()).peaks()) {
-        const StagePeakMeter::Key dit_key{
-            "flux2:dit_denoise", hash_shape({req.height, req.width})};
-        const std::size_t dit_act =
+        const        const std::size_t dit_act =
             vram_cost::resolve(*pk, dit_key, f2_dit_seed, 0).transient_bytes;
         dit_hold = ensure_vram_for_stage(dit_act, {Component::DiT});
     }
@@ -852,16 +849,13 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
     // real peak and ratchets future reservations). One authority.
     const std::size_t f2_vae_seed = static_cast<std::size_t>(
         vram_coeff::kFlux2VaeDecodeSeedBpp * double(req.width) * double(req.height));
-    const StagePeakMeter::Key vae_key{
-        "flux2:vae_decode", hash_shape({req.height, req.width})};
-    auto* pk = Gpus::instance().card(device.index()).peaks();
-    VRAMReservation vae_hold;
+    const    auto* pk = Gpus::instance().card(device.index()).peaks();
+    TenancyPins vae_hold;
     if (pk) {
         const std::size_t vae_act =
             vram_cost::resolve(*pk, vae_key, f2_vae_seed, 0).transient_bytes;
         vae_hold = ensure_vram_for_stage(vae_act, {Component::VAE});
     }
-    std::optional<StagePeakMeter::Probe> probe;
     if (pk) probe.emplace(*pk, vae_key);
     SharedModuleGuard vae_lk(impl_->vae_mu, device, SharedModuleGuard::Mode::Shared);
     record_module_stream(*impl_->vae, device);
@@ -927,7 +921,7 @@ void Flux2Pipeline::unload_vae()    { impl_->unload_vae_inner(); }
 bool Flux2Pipeline::vae_loaded() const { return impl_->vae_loaded; }
 TenantId Flux2Pipeline::vae_token() const { return impl_->tok_vae; }
 
-VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
+TenancyPins Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
                                           const std::set<Component>& keep)
 {
     // Reserve the transient activation peak against the deterministic ledger

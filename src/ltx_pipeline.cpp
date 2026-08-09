@@ -1908,9 +1908,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     Gpu& vcard = Gpus::instance().card(device_.index());
     auto* vreg = vcard.peaks();
     const auto cost_for = [&](int64_t h_lat, int64_t w_lat) -> std::size_t {
-        const StagePeakMeter::Key k{"ltx:vae_decode",
-                                    hash_shape({px_frames, h_lat, w_lat})};
-        const std::size_t seed = cost_formulas::ltx_vae_decode_activation_bytes(
+        const        const std::size_t seed = cost_formulas::ltx_vae_decode_activation_bytes(
             static_cast<int>(px_frames), static_cast<int>(h_lat),
             static_cast<int>(w_lat), dtype_);
         if (!vreg) return seed;
@@ -2038,9 +2036,6 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
                          "(untiled needs {:.1f} GiB, {:.1f} GiB free)",
                          tile, overlap, full_cost / 1073741824.0, avail / 1073741824.0);
             try {
-                StagePeakMeter::Probe probe(*vreg,
-                                            StagePeakMeter::Key{"ltx:vae_decode",
-                                                                hash_shape({px_frames, tile, tile})});
                 px = vae->decode_tiled(z, tile, overlap);
                 break;
             } catch (const std::exception& e) {
@@ -2057,10 +2052,8 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
             }
         }
     } else {
-        std::optional<StagePeakMeter::Probe> probe;
         if (vreg)
             probe.emplace(*vreg,
-                          StagePeakMeter::Key{"ltx:vae_decode", hash_shape({px_frames, lh, lw})});
         px = vae->decode(z);                             // [1, 8T-7, 3, H, W] in [0,1]
     }
     {   auto _fp = px.squeeze(0).clamp(0.0f, 1.0f).contiguous();

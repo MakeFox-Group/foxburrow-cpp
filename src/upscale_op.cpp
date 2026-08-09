@@ -101,7 +101,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     // THROUGH the ESRGAN forward below. (Bug fix: it was declared inside the
     // if-block, so its destructor released the room before the forward, reopening
     // the re-fill window the evict-before-size was meant to close.)
-    VRAMReservation aux_resv;
+    TenancyPins aux_resv;
     int tile_size = params.tile_size_override;
     if (tile_size == 0) {
         std::size_t budget = SIZE_MAX;

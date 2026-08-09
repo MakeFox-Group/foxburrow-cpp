@@ -673,7 +673,7 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
                 // and is about to forward on — a TOCTOU eviction-vs-inflight
                 // UAF. pinned_tokens() is the genuinely in-use / just-claimed
                 // set: the legitimate admission path pins its keep-set (+ at-
-                // output LoRA) BEFORE reserving and the VRAMReservation RAII
+                // output LoRA) BEFORE reserving and the TenancyPins RAII
                 // unpins at stage end, so any tensor a live stage holds is
                 // pinned here and stays non-evictable. reserve_for additionally
                 // skips pinned entries, so this is belt-and-suspenders; the

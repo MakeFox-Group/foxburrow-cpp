@@ -209,7 +209,7 @@ void SDXLPipeline::clear_loras_all() {
 }
 
 void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
-                                               VRAMReservation* hold) {
+                                               TenancyPins* hold) {
     // Guarded by life_->m like the other mutators — it writes lora_slot_bytes_
     // and tok_lora_, the SAME fields the at-output unload hook writes under that
     // mutex. It was the one mutator the previous pass missed. Calls only
@@ -228,7 +228,7 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
         // RESIZE IN PLACE — never forget+re-register a live entry here.
         // ensure_vram_for_stage_adm pins the tok_lora_ it observes at
         // admission and transfers that exact token to the stage's
-        // VRAMReservation, which unpins precisely that token on release.
+        // TenancyPins, which unpins precisely that token on release.
         // Swapping in a fresh (unpinned) token afterwards would leave the
         // LoRA factors evictable for the whole denoise: an OOM inside the
         // forward runs recover_one_oom, which skips only pinned+active
@@ -347,7 +347,7 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
 // Model<Module> master (sdxl_components.cpp registers subkind="unet" now), and
 // this was left behind with ZERO call sites. Because it is a template member,
 // its body was never instantiated and therefore never type-checked — which hid
-// the fact that its `with_oom_recovery(device_, *registry_, ...)` call passes a
+// the fact that its `(...)()` call passes a
 // GpuLedger& to a parameter that became `Gpu&` during the ledger funnel. Any
 // future edit that called it would have hit a confusing type error in code it
 // did not write.
@@ -867,7 +867,7 @@ AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
     // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and
     // fire the unload hook's clear_loras(*unet_) — while this stage is mid-forward.
-    // The pins are released by the returned reservation's RAII (VRAMReservation::
+    // The pins are released by the returned reservation's RAII (TenancyPins::
     // release -> pin(false)) when the stage finishes; on a non-admit, immediately.
     // (UNet/LoRA tokens start unpinned + one task per GPU, so the boolean pin is balanced.)
     std::vector<TenantId> stage_pins;
@@ -900,7 +900,7 @@ AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
                             unloaded_keep_bytes, last_resort, defer_count);
 }
 
-VRAMReservation SDXLPipeline::ensure_vram_for_stage(
+TenancyPins SDXLPipeline::ensure_vram_for_stage(
     std::size_t activation_bytes, const std::set<ComponentKind>& keep)
 {
     // Legacy best-effort wrapper (last_resort=true ⇒ never Rejected/Deferred ⇒

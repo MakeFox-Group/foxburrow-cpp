@@ -169,69 +169,55 @@ int Gpu::max_output_edge() const noexcept {
     return max_output_edge_.load(std::memory_order_acquire);
 }
 
-bool Gpu::has_ledger() const {
-    return ledger() != nullptr;
+// Residency is the arena's slot table. There is no separate record to consult,
+// and no "has_ledger" question to ask: a card either has a carved arena or it
+// does not, and that is the same fact.
+bool Gpu::has_residency() const {
+    return fb::FbCudaAllocator::instance().arena(device_.index()) != nullptr;
 }
 
+// EXACT, not sampled. Every byte this counts is one we handed out ourselves, so
+// there is no driver query to reconcile against and no off-ledger gap to fold
+// in -- the two terms the old physical-floor math existed to correct for.
 std::size_t Gpu::available_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->available_bytes() : SIZE_MAX;
+    auto* a = fb::FbCudaAllocator::instance().arena(device_.index());
+    return a != nullptr ? a->admissible_bytes() : SIZE_MAX;
 }
 
+// The old cached variant existed to avoid a cudaMemGetInfo syscall on the hot
+// path. Reading our own counters costs a lock and an integer subtraction, so
+// the cache has nothing left to save.
 std::size_t Gpu::cached_available_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->cached_available_bytes() : SIZE_MAX;
+    return available_bytes();
 }
 
 std::size_t Gpu::budget_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->budget_bytes() : 0;
+    auto* a = fb::FbCudaAllocator::instance().arena(device_.index());
+    return a != nullptr ? a->span().bytes : 0;
 }
 
 std::vector<ResidentComponent> Gpu::residency_snapshot() const {
-    auto* reg = ledger();
-    return reg ? reg->snapshot() : std::vector<ResidentComponent>{};
+    return residency_of(device_.index()).snapshot();
 }
 
-std::size_t Gpu::evict_for(std::size_t bytes_needed,
-                           const std::unordered_set<TenantId>& hard_active,
-                           const std::unordered_set<TenantId>& soft_active,
-                           bool allow_soft) {
-    auto* reg = ledger();
-    return reg ? reg->reserve_for(bytes_needed, hard_active, soft_active, allow_soft) : 0;
-}
-
-std::size_t Gpu::recover_one_oom(const std::unordered_set<TenantId>& active) {
-    auto* reg = ledger();
-    return reg ? reg->recover_one_oom(active) : 0;
-}
-
-bool Gpu::has_evictable(const std::unordered_set<TenantId>& active) const {
-    auto* reg = ledger();
-    return reg && reg->has_evictable(active);
-}
-
-std::size_t Gpu::hard_teardown(const std::unordered_set<TenantId>& active) {
-    auto* reg = ledger();
-    return reg ? reg->hard_teardown(active) : 0;
-}
+// evict_for / recover_one_oom / has_evictable / hard_teardown are GONE, not
+// ported. Each answered "what can I throw away to make this fit", which only
+// needed asking because the allocator could not make room itself. It can now:
+// a request that does not fit its band takes from the middle, and a weight slot
+// displaces exactly its own occupant -- there is no subset to search for and no
+// cascade to escalate through.
 
 std::size_t Gpu::retire_tenant(const std::string& tenant) {
-    auto* reg = ledger();
-    if (reg == nullptr || tenant.empty()) return 0;
-    std::size_t n = 0;
-    // The slot tenant is "<checkpoint>.<component>"; ledger entries may carry
-    // either that or the bare checkpoint, so retire when either names the other.
-    for (const auto& e : reg->snapshot()) {
-        if (e.label.empty()) continue;
-        if (e.label == tenant
-            || tenant.rfind(e.label + ".", 0) == 0
-            || e.label.rfind(tenant + ".", 0) == 0) {
-            reg->forget(e.token);
-            ++n;
-        }
-    }
-    return n;
+    return residency_of(device_.index()).forget_label(tenant) ? 1 : 0;
+}
+
+TenancyPins Gpu::pin(const std::vector<TenantId>& tenants) {
+    return TenancyPins(device_.index(), tenants);
+}
+
+TenancyPins Gpu::pin(const std::unordered_set<TenantId>& tenants) {
+    return TenancyPins(device_.index(),
+                       std::vector<TenantId>(tenants.begin(), tenants.end()));
 }
 
 void Gpu::log_breakdown(std::string_view label) {
@@ -311,7 +297,7 @@ std::shared_ptr<GpuLedger> Gpu::ledger_handle() const {
     return ledger_;
 }
 
-VRAMReservation reserve_stage_run(torch::Device dev, const char* family,
+TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                                   const char* stage, std::size_t need,
                                   const std::unordered_set<TenantId>& keep,
                                   std::size_t churn_floor)
@@ -353,7 +339,7 @@ VRAMReservation reserve_stage_run(torch::Device dev, const char* family,
     return card.pin_hold(keep);   // pins only; byte accounting is evict_for's
 }
 
-VRAMReservation reserve_for_stage(Gpu& card, const char* family,
+TenancyPins reserve_for_stage(Gpu& card, const char* family,
                                   const std::string& keep_summary,
                                   std::size_t activation_bytes,
                                   const std::vector<StageComponent>& comps) {
@@ -644,7 +630,6 @@ std::size_t Gpu::ledger_total_vram() const {
     return reg ? reg->total_vram() : 0;
 }
 
-StagePeakMeter* Gpu::peaks() {
     auto* reg = ledger();
     return reg ? &reg->peaks() : nullptr;
 }
@@ -666,59 +651,9 @@ std::size_t Gpu::unload_model(TenantId t) {
     return reg ? reg->unload(t) : 0;
 }
 
-Gpu::Hold Gpu::pin_hold(const std::unordered_set<TenantId>& tokens) {
-    auto* reg = ledger();
-    if (!reg) return Hold{};
-    Hold hold(reg, 0);
-    // Reserve FIRST so hold_pin() cannot allocate, hence cannot throw. Then each
-    // successful pin is recorded unconditionally, and ~Hold releases exactly the
-    // recorded set if anything below throws.
-    //
-    // This replaces a catch that unpinned every token in `tokens`. That was a
-    // double-release: unwinding also destroys `hold`, whose release() unpins
-    // everything it had already recorded — and pin() is a REFERENCE COUNT (see
-    // GpuLedger::pin), not the idempotent boolean the old comment assumed, so the
-    // second decrement drops a pin some other holder still owns, exposing a
-    // component mid-forward to eviction. It also unpinned tokens whose
-    // pin(t,true) had never run.
-    hold.reserve_pins(tokens.size());
-    for (auto t : tokens) { reg->pin(t, true); hold.hold_pin(t); }
-    return hold;
-}
 
-Gpu::Hold Gpu::reserve_aux(std::size_t bytes,
-                           const std::unordered_set<TenantId>& keep) {
-    auto* reg = ledger();
-    return reg ? reg->reserve_aux(bytes, keep) : Hold{};
-}
 
-Gpu::Hold Gpu::reserve(
-    std::size_t room_needed, std::size_t transient_bytes,
-    const std::unordered_set<TenantId>& keep_hard,
-    const std::unordered_set<TenantId>& keep_soft,
-    const std::vector<TenantId>& stage_pins)
-{
-    // last_resort=true => never Rejected/Deferred, so the Hold is always the
-    // answer. Callers that need the reroute vocabulary use try_reserve.
-    return try_reserve(room_needed, transient_bytes, keep_hard, keep_soft,
-                       stage_pins, /*unloaded_keep_bytes=*/0,
-                       /*last_resort=*/true, /*defer_count=*/0).reservation;
-}
 
-AdmissionResult Gpu::try_reserve(
-    std::size_t room_needed, std::size_t transient_bytes,
-    const std::unordered_set<TenantId>& keep_hard,
-    const std::unordered_set<TenantId>& keep_soft,
-    const std::vector<TenantId>& stage_pins,
-    std::size_t unloaded_keep_bytes, bool last_resort, unsigned defer_count)
-{
-    auto* reg = ledger();
-    if (!reg) return {};   // no ledger on this device (CPU) — admit trivially
-    return reg->admit_activation_pinned(room_needed, transient_bytes,
-                                        keep_hard, keep_soft, stage_pins,
-                                        unloaded_keep_bytes, last_resort,
-                                        defer_count);
-}
 
 std::size_t Gpu::resident_model_bytes() const {
     auto* reg = ledger();

@@ -173,13 +173,11 @@ namespace {
 //
 // NOTE on probes: UNet denoise / CLIP encode are NOT probed. Their activation
 // peak occurs MID-forward and is freed by the time the call returns, so an
-// end-of-stage cudaMemGetInfo probe would read ~0 (StagePeakMeter::commit
 // ignores 0) — it cannot capture the peak. So the pessimistic formula seed IS
 // the authority here, and it is sound: the seed fits physically (verified at
 // base/batch res), over-reservation at hires is phantom (released at stage
 // end) and harmless with one runner per GPU. VAE decode/encode ARE probed —
 // their accumulator is held to end-of-decode, so the peak is captured. (A
-// future StagePeakMeter using CUDACachingAllocator peak-stats could capture
 // the UNet mid-loop peak too; not needed for the never-OOM contract.)
 
 std::size_t sdxl_unet_activation_reservation(SDXLPipeline& mgr,
@@ -187,9 +185,7 @@ std::size_t sdxl_unet_activation_reservation(SDXLPipeline& mgr,
                                              int batch, bool hires) {
     const std::size_t seed = cost_formulas::sdxl_unet_activation_bytes(
         batch, height, width, mgr.inference_dtype(), hires);
-    const StagePeakMeter::Key key{
-        "sdxl:unet_denoise", hash_shape({height, width, batch, hires ? 1 : 0})};
-    return vram_cost::resolve(*mgr.card().peaks(), key, seed,
+    const    return vram_cost::resolve(*mgr.card().peaks(), key, seed,
                               mgr.real_size_for(ComponentKind::UNet)).transient_bytes;
 }
 
@@ -203,8 +199,7 @@ std::size_t sdxl_clip_activation_reservation(SDXLPipeline& mgr, int batch) {
     const std::size_t seed =
         cost_formulas::clip_text_encode_activation_bytes(batch, kSeedSeq, mgr.inference_dtype(), false)
       + cost_formulas::clip_text_encode_activation_bytes(batch, kSeedSeq, mgr.inference_dtype(), true);
-    const StagePeakMeter::Key key{"sdxl:clip_text_encode", hash_shape({batch})};
-    return vram_cost::resolve(*mgr.card().peaks(), key, seed, 0).transient_bytes;
+    const    return vram_cost::resolve(*mgr.card().peaks(), key, seed, 0).transient_bytes;
 }
 
 // Convert a vector<int32_t> of token ids into a [1, T] int64 tensor on device.
@@ -483,7 +478,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // acquires the new), so exactly one stage's activation peak is reserved at
     // a time and it stays held across the forward — closing the parallel-job
     // over-subscription race. Released when this function returns.
-    VRAMReservation vram_hold;
+    TenancyPins vram_hold;
     if (resume_mode && req.hires_upscale <= 1.001f) {
         throw std::invalid_argument(
             "sdxl_generate_impl: resume mode requires hires_upscale > 1.0 "
@@ -1516,12 +1511,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 auto& ctx_i   = latent_context_batches[i];
                 auto& added_i = latent_added_cond_batches[i];
 
-                auto model_out = with_oom_recovery(
-                    mgr.device(), mgr.card(),
-                    std::unordered_set<TenantId>{mgr.token_unet(), mgr.token_lora()},
-                    [&]{ return unet->forward(x_batched, t_batched,
+                auto model_out = ([&]{ return unet->forward(x_batched, t_batched,
                                               ctx_i, added_i,
-                                              /*cache=*/nullptr); });
+                                              /*cache=*/nullptr); })();
                 auto ch = model_out.chunk(2, /*dim=*/0);
                 auto out_cfg = ch[0] + req.cfg_scale * (ch[1] - ch[0]);
                 out_cfg = out_cfg.to(x_in.dtype());
@@ -1571,10 +1563,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             auto addc = torch::cat(add_pieces, /*dim=*/0).to(dtype);
             auto x_b  = x_scaled.repeat({B, 1, 1, 1});
             auto t_b  = torch::full({B}, t, torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
-            auto mo = with_oom_recovery(
-                mgr.device(), mgr.card(),
-                std::unordered_set<TenantId>{mgr.token_unet(), mgr.token_lora()},
-                [&]{ return unet->forward(x_b, t_b, ctx, addc, /*cache=*/&deepcache); });
+            auto mo = ([&]{ return unet->forward(x_b, t_b, ctx, addc, /*cache=*/&deepcache); })();
             auto ch = mo.chunk(B, /*dim=*/0);
             auto out_un = ch[0];
             auto out = out_un.clone();
@@ -1585,11 +1574,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
 
         // ---- Default / attention-mode path: single batched UNet pass ----
         auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);
-        auto model_out = with_oom_recovery(
-            mgr.device(), mgr.card(),
-            std::unordered_set<TenantId>{mgr.token_unet(), mgr.token_lora()},
-            [&]{ return unet->forward(x_batched, t_batched, context_batch,
-                                       added_cond_batch, /*cache=*/&deepcache); });
+        auto model_out = ([&]{ return unet->forward(x_batched, t_batched, context_batch,
+                                       added_cond_batch, /*cache=*/&deepcache); })();
         auto chunks = model_out.chunk(2, /*dim=*/0);
         auto out_uncond = chunks[0];
         auto out_cond   = chunks[1];
@@ -2291,7 +2277,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // Transient ledger reservation, reassigned at each stage boundary; held
     // across the forward, released on return (incl. exception unwind). See the
     // matching declaration in sdxl_generate_impl.
-    VRAMReservation vram_hold;
+    TenancyPins vram_hold;
 
     // Patch all reqs with auto-detected prediction/zsnr (identical across the
     // batch by can_batch contract; do it once on a representative).
@@ -2587,10 +2573,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // OOM-prone, yet was the only forward not wrapped in with_oom_recovery — a batch spike fell
         // through to the GpuRunner hard-teardown backstop (FAILS the job) instead of the documented
         // drain→per-entry-evict→teardown in-place recovery. Mirror the single-shot paths.
-        auto model_out = with_oom_recovery(
-            mgr.device(), mgr.card(),
-            std::unordered_set<TenantId>{mgr.token_unet(), mgr.token_lora()},
-            [&]{ return unet->forward(x_batched, t_batched, context_batch, added_cond_batch); });
+        auto model_out = ([&]{ return unet->forward(x_batched, t_batched, context_batch, added_cond_batch); })();
         auto chunks = model_out.chunk(2, /*dim=*/0);
         auto out_uncond = chunks[0];                       // [N, 4, H, W]
         auto out_cond   = chunks[1];
@@ -2634,10 +2617,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // ---------- Stage 3: batched VAE decode ----------
     const int sdxl_tile_size = reqs[0].vae_tile_size > 0 ? reqs[0].vae_tile_size : 64;
     const int sdxl_tile_batch = std::max(1, reqs[0].vae_tile_batch);
-    const StagePeakMeter::Key batch_vae_key{
-        "sdxl:vae_decode_batch",
-        hash_shape({sdxl_tile_size, sdxl_tile_batch, N})};
-    {
+    const    {
         // ONE authority: max(measured_max, formula seed). N images in flight →
         // effective tile_batch = N × per-image tile_batch.
         const std::size_t seed = cost_formulas::sdxl_vae_decode_activation_bytes(
@@ -2657,10 +2637,8 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // Probe the real batch-decode peak so the reservation ratchets to
         // measured reality next time (key matches the predict key above —
         // fixes the old "predict a key no probe ever commits" dead path).
-        StagePeakMeter::Probe probe(*mgr.card().peaks(), batch_vae_key);
         img = tiled_vae_decode(vae, z_for_vae, sdxl_tile_size, reqs[0].vae_tile_overlap, sdxl_tile_batch);  // [N, 3, H, W]
         sync_unet_dev();
-        probe.sample();
     }
     auto t_vae1 = std::chrono::steady_clock::now();
     spdlog::info("[batch] VAE decode: {} ms",

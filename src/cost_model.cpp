@@ -28,7 +28,6 @@ std::size_t scalar_type_size(c10::ScalarType dtype) {
 //
 // Each formula is intentionally pessimistic (overshoots actual peak by
 // ~1.5-2x) so a never-before-seen (op, shape) tuple does not OOM. After
-// the first run, StagePeakMeter records the true peak and the formula's
 // pessimism is replaced by reality for that tuple.
 // ============================================================================
 

@@ -33,7 +33,6 @@ namespace foxburrow {
 //
 // TWO intentionally-different roles (NOT redundant fudge):
 //   • *_seed_bpp — RESERVATION upper-bound seed. Pessimistic on purpose; used
-//     only until a real StagePeakMeter measurement exists, then the measured
 //     max ratchets the reservation. Guarantees first-run never OOMs.
 //   • *_gate_bpp — capability/placement GATE (advertise-able resolution,
 //     scheduler cost). Steady-state, optimistic — eviction + the ledger
@@ -99,7 +98,6 @@ inline constexpr double kFluxVaeDecodeSeedBpp = 5300.0;  // Z-Image VAE, per ima
 // decode (ch=128, ch_mult=[1,2,4,4]) which MEASURED ~5090 B/px on a real
 // high-res decode; the Flux2 decoder is if anything slightly heavier (3 res
 // blocks/level vs 2). 5300 B/px = that measured value + ~4% — a guaranteed
-// over-estimate StagePeakMeter ratchets down after the first real run. This is a
 // RESERVATION-ONLY change: decode pixels are untouched (no tiling added); only
 // the reserved byte estimate now matches the real untiled footprint.
 inline constexpr double kFlux2VaeDecodeSeedBpp = 5300.0;
@@ -250,7 +248,6 @@ inline constexpr std::size_t kH3DitBytesDequant   = 48800ull * 1024 * 1024;
 // production geometry is 97x736x960 = 68.5M output pixels and decoded UNTILED,
 // repeatedly, with ~13.8 GiB available -- which caps the real cost at 211 B/px.
 // Seeded below that so the common shape is not forced into needless tiling;
-// the StagePeakMeter ratchets the reservation UP to the true peak after one
 // run, so an under-seed self-corrects while an over-seed would tile forever
 // (resolve() takes max(measured, seed) -- the seed is a floor that measurement
 // can never pull back down).
@@ -411,7 +408,6 @@ namespace vram_cost {
 
 // transient = max(measured_max_for(key), formula_upper_bound).
 //   • measured_max — worst real peak ever observed for this exact shape
-//     (StagePeakMeter::predicted_max). 0 until first run.
 //   • formula_upper_bound — the conservative seed (cost_formulas::*), a
 //     guaranteed over-estimate. Acts as the FLOOR so a probe that misses a
 //     transient peak can't cause an under-reservation; the measured max acts
@@ -419,8 +415,6 @@ namespace vram_cost {
 //     run. Either way the reservation is never below a real peak → never OOM.
 // `exact_weight_bytes` is passed straight through (the authority never guesses
 // weights — callers supply real_size_for / registry-measured bytes).
-inline StageCost resolve(const StagePeakMeter& peaks,
-                         const StagePeakMeter::Key& key,
                          std::size_t formula_upper_bound,
                          std::size_t exact_weight_bytes) {
     const std::size_t measured = peaks.predicted_max(key);

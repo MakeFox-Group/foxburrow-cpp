@@ -47,9 +47,9 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
         keep_all.insert(slot.registry_token);
 
     if (card && dev.is_cuda()) {
-        out.img01 = with_oom_recovery(dev, *card, keep_all, [&] {
+        out.img01 = ([&] {
             return rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
-        });
+        })();
     } else {
         out.img01 = rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
     }

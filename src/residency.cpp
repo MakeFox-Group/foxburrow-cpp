@@ -245,4 +245,27 @@ std::size_t CardResidency::available_bytes() const {
     return 0;
 }
 
+TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
+    : device_(device) {
+    auto& r = residency_of(device);
+    held_.reserve(tenants.size());
+    for (const TenantId t : tenants) {
+        if (t == kNoTenant) continue;
+        r.pin(t);
+        // Record AFTER the pin succeeds. Recording first and pinning after is
+        // how the old version came to release pins it never took when a throw
+        // unwound it partway through the set.
+        held_.push_back(t);
+    }
+}
+
+TenancyPins::~TenancyPins() { release(); }
+
+void TenancyPins::release() noexcept {
+    if (device_ < 0 || held_.empty()) { held_.clear(); return; }
+    auto& r = residency_of(device_);
+    for (const TenantId t : held_) r.unpin(t);
+    held_.clear();
+}
+
 }  // namespace foxburrow

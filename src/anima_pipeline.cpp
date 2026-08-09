@@ -863,7 +863,7 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
 
     // Per-stage check-and-evict for the Qwen3 forward (sequence-bounded → modest working set).
     // Held to the end of the stage: the pins die with it, not with the block.
-    VRAMReservation stage_hold;
+    TenancyPins stage_hold;
     {
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
@@ -1291,7 +1291,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // components (the swapped-in variant is active; the outgoing clean/variant DiT released above is
     // the natural LRU victim). Evicts only if it doesn't already fit; fails cleanly if it truly can't.
     // Held across the whole sampling loop: the DiT pin must outlive this block.
-    VRAMReservation stage_hold;
+    TenancyPins stage_hold;
     {
         // Keep ONLY the DiT (running) resident. The VAE and the Qwen MODEL are deliberately
         // LEFT OUT of the keep-set: neither is used by THIS forward — the DiT-sample consumes
@@ -1345,7 +1345,6 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // The STAGE declares what it keeps; this used to be rebuilt here from
 
         // impl_->*_token, one of six per-family re-inventions of one idea.
-        // CLAIRVOYANT reserve: the StagePeakMeter's measured worst-case activation for THIS exact
         // (w,h) — committed by the Probe below — RATCHETS the reservation; the kAnimaDitGateBpp formula
         // is only the cold-start FLOOR for a never-seen shape (a guaranteed over-estimate: measured
         // ~264-348 B/px, seed 512). So the ledger's min-subset reserve_for evicts exactly the REAL
@@ -1509,14 +1508,11 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
 
     // Flow-match-native samplers (their eps-convention counterparts blow up on a
     // flow-match model); the deterministic samplers reuse the shared dispatcher.
-    // Bracket the sampling in a StagePeakMeter Probe: it resets the allocator's peak
     // counter on construction and commits (peak − baseline) as the measured activation
     // for this (stage, shape) on destruction (any return path) — the ratchet the reserve
     // above reads on the next run of the same shape.
-    std::optional<StagePeakMeter::Probe> probe;
     if (auto* pk = Gpus::instance().card(impl_->device.index()).peaks())
         probe.emplace(*pk,
-                      StagePeakMeter::Key{"anima:dit_sample", hash_shape({act_w, act_h})});
     // Regional attn active for the whole denoise: the DiT cross-attn reads this thread-local
     // each forward, and the denoise lambda toggles rstate.active per cond/uncond half.
     foxburrow::RegionalScope rscope(regional ? &rstate : nullptr);
@@ -1568,7 +1564,7 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     // Tile size: evict-before-size then HOLD the freed room through the forward (mirrors
     // upscale_op) so the first tile mallocs against room we own and the adaptive tiler
     // never OOMs. The upscaler slot stays resident via its registry token.
-    VRAMReservation aux_resv;
+    TenancyPins aux_resv;
     std::size_t budget = SIZE_MAX;
     if (dev.is_cuda() && Gpus::instance().card(dev.index()).has_ledger()) {
         Gpu& card = Gpus::instance().card(dev.index());
@@ -1758,7 +1754,7 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
         tile = choice.tile_size;
         enc_tile_batch = choice.tile_batch;
     }
-    VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled encode below)
+    TenancyPins stage_hold;   // VAE pin must outlive this block (tiled encode below)
     {   // reserve the per-TILE encode activation + the latent blend accumulator only.
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
@@ -1815,7 +1811,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         tile = choice.tile_size;
         dec_tile_batch = choice.tile_batch;
     }
-    VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled decode below)
+    TenancyPins stage_hold;   // VAE pin must outlive this block (tiled decode below)
     {   // Reserve the per-TILE decode activation + the full-frame fp32 blend accumulator ONLY —
         // not the whole-frame decode, so a 2048² decode admits on a card a full-frame decode wouldn't.
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE

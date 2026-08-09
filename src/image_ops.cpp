@@ -230,7 +230,7 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
         };
         if (Gpu& card = Gpus::instance().card(device.index());
             card.has_ledger() && device.is_cuda()) {
-            logit = with_oom_recovery(device, card, /*active=*/{}, run);
+            logit = (run)();
         } else {
             logit = run();
         }
@@ -298,7 +298,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     // recovery alone can't keep "0 throws"; the with_oom_recovery wrap is residual.
     Gpu& vlm_card = Gpus::instance().card(device.index());
     const bool reg = vlm_card.has_ledger();
-    VRAMReservation cap_resv;
+    TenancyPins cap_resv;
     if (reg) {
         std::unordered_set<TenantId> keep;
         for (const auto& e : vlm_card.residency_snapshot())
@@ -329,7 +329,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
         std::unordered_set<TenantId> keep;   // VLM now resident → protect it
         for (const auto& e : card.residency_snapshot())
             if (e.family == "vlm") keep.insert(e.token);
-        caption = with_oom_recovery(device, card, keep, run);
+        caption = (run)();
     } else {
         caption = run();
     }

@@ -747,7 +747,7 @@ WanPipeline::TextCond WanPipeline::stage_text_encode(const GenerateParams& req) 
     // The first reserve runs with an EMPTY active set (nothing loaded yet), so it
     // carries no pins; the second one pins umT5 and is what must outlive this
     // scope. Move-assigning over the first is therefore lossless.
-    VRAMReservation stage_hold = reserve_stage_run(impl_->device, "wan", "text_encode",
+    TenancyPins stage_hold = reserve_stage_run(impl_->device, "wan", "text_encode",
                           vram_coeff::kWanUmT5Bytes + 512ull * kWanMiB,
                           stage_keep(), kWanChurnFloorBytes);
     auto& enc = load_umt5();
@@ -794,7 +794,7 @@ torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
                             static_cast<std::size_t>(g.height) * 300ull;
     // Only the VAE encodes here; umT5/DiT holders must not block their eviction.
     wan_release_unused(*this, /*umt5=*/false, /*dit=*/false, /*vae=*/true);
-    VRAMReservation stage_hold = reserve_stage_run(
+    TenancyPins stage_hold = reserve_stage_run(
                           impl_->device, "wan", "image_encode", vram_coeff::kWanVaeBytes + act,
                           stage_keep(), kWanChurnFloorBytes);
     auto vae = load_vae();
@@ -881,7 +881,7 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     const bool dit_reusable =
         impl_->dit_ready && impl_->dit_lora_sig == wan_lora_sig(req);
     wan_release_unused(*this, /*umt5=*/false, /*dit=*/dit_reusable, /*vae=*/false);
-    VRAMReservation stage_hold =
+    TenancyPins stage_hold =
         reserve_stage_run(impl_->device, "wan", "dit_sample", weights + act, stage_keep(), kWanChurnFloorBytes);
     // By value so the sampler holds a strong reference for the stage; Shared so
     // lanes still denoise concurrently.
@@ -1019,7 +1019,7 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     const std::size_t floor_act =
         WanVAEImpl::predict_decode_floor_bytes(g.lh, g.lw, g.lt, torch::kBFloat16)
         + clip_bytes;
-    VRAMReservation stage_hold = reserve_stage_run(
+    TenancyPins stage_hold = reserve_stage_run(
                           impl_->device, "wan", "vae_decode", vram_coeff::kWanVaeBytes + floor_act,
                           stage_keep(), kWanChurnFloorBytes);
     auto vae = load_vae();

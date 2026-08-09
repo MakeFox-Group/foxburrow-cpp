@@ -102,7 +102,7 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
 //     fit yet" already behaves.
 //
 // This is the reservation DagAcceptGate::install_pin has always claimed to make
-// ("VRAMReservation handles are filled by the sibling GpuLedger soft-mode
+// ("TenancyPins handles are filled by the sibling GpuLedger soft-mode
 // integration") while ProvisionalPin carried no such member and reserved
 // nothing.
 static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lane) {

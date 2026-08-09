@@ -831,7 +831,7 @@ TenantId ZImagePipeline::vae_token() const { return impl_->tok_vae; }
 // soft_active is the set of OTHER loaded Z-Image components (preferred-
 // keep — the next stage probably needs them, but evictable as fallback
 // once stale-tier entries can't satisfy the deficit).
-VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
+TenancyPins ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
                                            const std::set<Component>& keep)
 {
     auto* d = impl_.get();
@@ -1019,9 +1019,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     // an end probe can't capture it — the pessimistic seed is the authority.
     const std::size_t dit_seed = static_cast<std::size_t>(
         vram_coeff::kZImageDitSeedBpp * double(req.width) * double(req.height));
-    const StagePeakMeter::Key dit_key{
-        "zimage:dit_denoise", hash_shape({req.height, req.width})};
-    VRAMReservation dit_hold;
+    const    TenancyPins dit_hold;
     if (auto* pk = Gpus::instance().card(device.index()).peaks()) {
         const std::size_t dit_act =
             vram_cost::resolve(*pk, dit_key, dit_seed, 0).transient_bytes;
@@ -1263,10 +1261,8 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
         : static_cast<std::size_t>(8 * Hl) * static_cast<std::size_t>(8 * Wl);
     const std::size_t vae_seed =
         static_cast<std::size_t>(kFluxVAEBytesPerImagePixel * static_cast<double>(dec_px));
-    const StagePeakMeter::Key vae_key{
-        "zimage:vae_decode", hash_shape({tile_lat, Hl, Wl})};
-    auto* pk = Gpus::instance().card(device.index()).peaks();
-    VRAMReservation vae_hold;
+    const    auto* pk = Gpus::instance().card(device.index()).peaks();
+    TenancyPins vae_hold;
     if (pk) {
         const std::size_t vae_act = vram_cost::resolve(
             *pk, vae_key, vae_seed, impl_->expected_vae_bytes).transient_bytes;
@@ -1275,7 +1271,6 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
 
     // Probe the decode peak (optional — only when a registry exists). The Flux
     // VAE accumulator is held to end-of-decode so the probe captures the peak.
-    std::optional<StagePeakMeter::Probe> probe;
     if (pk) probe.emplace(*pk, vae_key);
 
     torch::Tensor img;

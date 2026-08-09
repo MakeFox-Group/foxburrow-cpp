@@ -399,8 +399,6 @@ void h3_text_emb_store(const std::string& key, const torch::Tensor& states,
 // Peak-meter identity for the denoise. Keyed on the geometry that actually
 // drives the activation -- latent time/height/width -- so two clips of the same
 // shape share a measurement and a different shape gets its own.
-StagePeakMeter::Key h3_dit_peak_key(const MinimaxH3Pipeline::Geometry& geo) {
-    return StagePeakMeter::Key{
         "h3:dit_sample",
         hash_shape({geo.lat_t, geo.lat_h, geo.lat_w, geo.audio_t})};
 }
@@ -669,7 +667,6 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // instead of ~50 s. Attention workspace does not scale linearly in tokens,
     // so no single bytes-per-token figure can be right at every geometry.
     //
-    // StagePeakMeter records the real allocated_bytes.peak for this exact
     // geometry (see the probe in stage_dit_sample), and resolve() takes the
     // worst observed peak over the seed once one exists. The seed still governs
     // the FIRST run at an unseen geometry -- unavoidable, since nothing has
@@ -1180,7 +1177,6 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // allocator's peak counter now and commits the delta on scope exit, which is
     // what lets load_dit's fit test stop trusting a compiled constant. Without
     // this the meter never learns and resolve() falls back to the seed forever.
-    std::optional<StagePeakMeter::Probe> peak_probe;
     if (device_.is_cuda()) {
         if (auto* pk = Gpus::instance().card(device_.index()).peaks())
             peak_probe.emplace(*pk, h3_dit_peak_key(geo));

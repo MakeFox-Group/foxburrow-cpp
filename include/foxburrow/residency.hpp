@@ -112,10 +112,47 @@ private:
 CardResidency& residency_of(int device);
 
 // ---------------------------------------------------------------------------
+// TenancyPins — the one piece of the old Hold that survives
+// ---------------------------------------------------------------------------
+//
+// The old Hold conflated two things: BYTES reserved for a stage, and PINS
+// keeping components alive for its duration. The bytes half is dead -- the
+// arena makes room on demand, so reserving ahead reserves nothing. The pin half
+// is load-bearing and gets sharper, not weaker: a pinned slot REFUSES refill,
+// which is exactly what makes "evict, then fill" safe rather than hopeful.
+// Without it a swap can overwrite bytes a running stage is still reading.
+//
+// RAII, and unwind-safe. The old version had a bug worth not repeating: it
+// pinned a set, threw partway through, and the destructor then released pins it
+// had already decremented during unwinding. This pins first, records exactly
+// what it pinned, and releases exactly that.
+class TenancyPins {
+public:
+    TenancyPins() = default;
+    TenancyPins(int device, const std::vector<TenantId>& tenants);
+    ~TenancyPins();
+    TenancyPins(TenancyPins&& o) noexcept { *this = std::move(o); }
+    TenancyPins& operator=(TenancyPins&& o) noexcept {
+        release();
+        device_ = o.device_; held_ = std::move(o.held_);
+        o.device_ = -1; o.held_.clear();
+        return *this;
+    }
+    TenancyPins(const TenancyPins&)            = delete;
+    TenancyPins& operator=(const TenancyPins&) = delete;
+
+    void release() noexcept;
+    [[nodiscard]] std::size_t count() const noexcept { return held_.size(); }
+
+private:
+    int                   device_ = -1;
+    std::vector<TenantId> held_;
+};
+
+// ---------------------------------------------------------------------------
 // What is deliberately ABSENT
 // ---------------------------------------------------------------------------
 //
-// VRAMReservation / Hold / AdmissionResult / with_oom_recovery / StagePeakMeter
 // are NOT re-provided here, under any spelling. They are not names that moved;
 // they are concepts the design removes, and every call site loses them rather
 // than being pointed at a replacement:
@@ -131,7 +168,6 @@ CardResidency& residency_of(int device);
 //   * with_oom_recovery wrapped that ladder. Recovery is INSIDE the allocator
 //     now, so a wrapper around a call site is a wrapper around nothing.
 //
-//   * StagePeakMeter forecast a stage's peak so it could be reserved up front.
 //     Nothing forecasts any more: a request arrives, we make room, we serve it.
 //     Its measured branch never even ran -- init() had no caller.
 //

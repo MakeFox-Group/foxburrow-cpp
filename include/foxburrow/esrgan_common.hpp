@@ -21,7 +21,7 @@ struct EsrganTiledResult {
 // The ESRGAN tile-select + OOM-recovered forward core, shared by every caller
 // (SDXL hires, Anima hires, and the standalone upscale op). It is ONLY the core:
 //
-//     pick tile → RrdbnetTiledOptions → with_oom_recovery(rrdbnet_tiled_forward(...).clamp(0,1))
+//     pick tile → RrdbnetTiledOptions → (rrdbnet_tiled_forward(...).clamp(0,1))()
 //
 // Everything policy-shaped stays with the caller ON PURPOSE, because the three
 // callers genuinely disagree and those differences are deliberate:

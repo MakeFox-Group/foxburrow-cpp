@@ -456,7 +456,7 @@ struct PinnedSlotReturned {
     std::size_t slot_bytes;
 };
 
-// Published by ~VRAMReservation when a stage's transient hold is released (VRAM
+// Published by ~TenancyPins when a stage's transient hold is released (VRAM
 // freed on a device). The SchedulerDriver subscribes and re-runs placement so a
 // stage that was DEFERRed for transient contention is retried immediately.
 struct ReservationReleased {

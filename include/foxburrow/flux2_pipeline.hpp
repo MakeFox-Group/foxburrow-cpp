@@ -84,7 +84,7 @@ public:
     // (content-addressed-cache subkinds qwen3 / flux2_dit / vae).
     enum class Component { Qwen3, DiT, VAE };
 
-    [[nodiscard]] VRAMReservation ensure_vram_for_stage(
+    [[nodiscard]] TenancyPins ensure_vram_for_stage(
         std::size_t activation_bytes, const std::set<Component>& keep);
 
     // Per-stage execution slices, mirroring Z-Image's stage_* layout.

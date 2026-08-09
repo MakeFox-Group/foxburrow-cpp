@@ -20,6 +20,7 @@
 #pragma once
 
 #include "foxburrow/residency.hpp"
+#include <shared_mutex>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -184,7 +185,9 @@ public:
     // False on a card with no ledger configured (CPU, or unconfigured device).
     // Callers used to spell this `vram_registry_for(dev) != nullptr`; it is a
     // property of the card, so it belongs here.
-    bool        has_ledger()             const;
+    // True when this card has a carved arena. Replaces has_ledger(): residency
+    // and allocation are one fact now, so there is only one thing to ask about.
+    bool        has_residency()          const;
     std::size_t available_bytes()        const;   // fresh cudaMemGetInfo truth
     std::size_t cached_available_bytes() const;   // scheduler first-pass rank
     std::size_t budget_bytes()           const;   // static ceiling (0 = unset)
@@ -412,55 +415,23 @@ public:
 
     // ------- admission (step 4) -------
     //
-    // THE admission entry point. Every family reaches the ledger through here
-    // rather than calling a registry method directly, so there is one place
-    // that decides whether a stage may run on this card. The per-family part
-    // that stays per-family is only the mapping from that family's component
-    // enum to tokens -- the reserve itself is shared.
+    // PINS, not reservations.
     //
-    // Hold is RAII and owns pins: `room_needed` is what must be free INCLUDING
-    // keep-set components not yet resident, `transient_bytes` is what this
-    // stage itself will occupy, and `stage_pins` stay pinned for the Hold's
-    // lifetime. THE CALLER MUST KEEP IT ALIVE ACROSS THE FORWARD -- discarding
-    // it immediately reopens the over-subscription race, and dropping the pins
-    // early reopens the eviction-unload-hook UAF (fda9864).
-    using Hold = VRAMReservation;
-
-    [[nodiscard]] Hold reserve(
-        std::size_t room_needed, std::size_t transient_bytes,
-        const std::unordered_set<TenantId>& keep_hard,
-        const std::unordered_set<TenantId>& keep_soft,
-        const std::vector<TenantId>& stage_pins);
-
-    // A Hold that owns ONLY pins, no bytes -- for families whose byte
-    // accounting is done by evict_for() rather than by admission. Acquires
-    // exception-safely: the pin list is reserved up front so recording a
-    // successful pin cannot throw, and the returned Hold releases exactly the
-    // pins it recorded. One implementation, because Anima and Wan had begun to
-    // grow their own copies of it.
+    // Every one of the five entry points that used to live here -- reserve,
+    // pin_hold, reserve_aux, try_reserve, and the tri-state AdmissionResult --
+    // existed to answer "will this stage's bytes fit, and can I hold them
+    // aside until it finishes". The allocator answers that itself now: a
+    // request arrives, the arena makes room, the request is served. Reserving
+    // ahead reserves nothing, so those are gone rather than renamed.
     //
-    // It does NOT blanket-release on throw, which is what it used to do on the
-    // stated grounds that "boolean pins are idempotent". They are not: GpuLedger::pin
-    // keeps a pin_count and e.pinned is a derived view of it, so a blanket release
-    // decremented pins the Hold was about to release again during unwinding, and
-    // decremented tokens that were never pinned at all.
-    [[nodiscard]] Hold pin_hold(const std::unordered_set<TenantId>& tokens);
-
-    // Off-ledger consumers (cross-GPU ESRGAN / VAE, tagger) that need bytes
-    // without going through stage admission.
-    [[nodiscard]] Hold reserve_aux(std::size_t bytes,
-                                   const std::unordered_set<TenantId>& keep);
-
-    // Tri-state variant. Rejected is STRUCTURAL (the caller throws
-    // AdmissionRejected and the job reroutes); Deferred is transient
-    // (best-effort). Collapsing these to a byte count loses the reroute
-    // vocabulary that 950412a and 5356a88 both consume.
-    [[nodiscard]] AdmissionResult try_reserve(
-        std::size_t room_needed, std::size_t transient_bytes,
-        const std::unordered_set<TenantId>& keep_hard,
-        const std::unordered_set<TenantId>& keep_soft,
-        const std::vector<TenantId>& stage_pins,
-        std::size_t unloaded_keep_bytes, bool last_resort, unsigned defer_count);
+    // What remains is the half that was never about bytes. Pinning keeps a
+    // component's slot from being refilled while a stage is still reading it,
+    // and a pinned slot REFUSES refill -- which is what makes evict-then-fill
+    // safe instead of hopeful. THE CALLER MUST KEEP THE GUARD ALIVE ACROSS THE
+    // FORWARD; dropping it early reopens the eviction-unload-hook UAF that
+    // fda9864 closed.
+    [[nodiscard]] TenancyPins pin(const std::vector<TenantId>& tenants);
+    [[nodiscard]] TenancyPins pin(const std::unordered_set<TenantId>& tenants);
 
     // ------- NUMA -------
     int                 cpu_numa_node()          const { return numa_node_; }
@@ -636,11 +607,11 @@ struct StageComponent {
 // eviction ladder actually freed where Anima only asserted a won't-fit. The fold
 // keeps Wan's honest diagnostic for both; the floor stays a PARAMETER so each
 // family retains its measured value.
-[[nodiscard]] VRAMReservation reserve_stage_run(
+[[nodiscard]] TenancyPins reserve_stage_run(
     torch::Device dev, const char* family, const char* stage, std::size_t need,
     const std::unordered_set<TenantId>& keep, std::size_t churn_floor);
 
-[[nodiscard]] VRAMReservation reserve_for_stage(
+[[nodiscard]] TenancyPins reserve_for_stage(
     Gpu& card, const char* family, const std::string& keep_summary,
     std::size_t activation_bytes, const std::vector<StageComponent>& comps);
 

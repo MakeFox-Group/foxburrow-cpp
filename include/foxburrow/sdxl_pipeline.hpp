@@ -167,7 +167,7 @@ public:
     // Releasing the handle leaves the module resident (the cache still holds it,
     // so the next encode is a hit) but makes it genuinely EVICTABLE, which is
     // what the lazy-eviction policy assumed all along. In-flight safety is
-    // unaffected: hold_pin on the live VRAMReservation is what protects a
+    // unaffected: hold_pin on the live TenancyPins is what protects a
     // component during a forward, and that is the correct guard.
     void release_clip_handles();
 
@@ -227,7 +227,7 @@ public:
     // With a reservation the entry is born pinned and that pin is released with
     // the reservation. Pass nullptr only where no stage reservation is in scope.
     void register_lora_residency(LoraSlot slot, std::size_t bytes,
-                                 VRAMReservation* hold = nullptr);
+                                 TenancyPins* hold = nullptr);
 
     // Return free VRAM in bytes (or SIZE_MAX for CPU).
     std::size_t free_vram() const;
@@ -238,12 +238,12 @@ public:
     // components in `keep` resident plus any already-loaded component active in
     // another stage. No cudaMemGetInfo poll — the math is exact and race-free.
     //
-    // Returns an RAII VRAMReservation that holds the transient activation +
+    // Returns an RAII TenancyPins that holds the transient activation +
     // cuDNN-workspace bytes in the ledger for the stage's duration. The CALLER
     // MUST keep it alive across the forward (e.g. `auto resv = ...;`) so a
     // concurrent stage on this device sees the in-flight peak. Discarding it
     // immediately reopens the over-subscription race this design closes.
-    [[nodiscard]] VRAMReservation ensure_vram_for_stage(
+    [[nodiscard]] TenancyPins ensure_vram_for_stage(
         std::size_t activation_bytes, const std::set<ComponentKind>& keep);
 
     // Reject/defer-aware admission (Honest-Floor). Returns AdmissionResult:

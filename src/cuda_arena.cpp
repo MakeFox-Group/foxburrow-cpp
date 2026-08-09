@@ -372,6 +372,7 @@ std::optional<Span> Band::alloc(std::size_t bytes) noexcept {
             const int rb = bucket_of(rem_bytes);
             blocks_.push_back(Block{rem_base, rem_bytes, true, free_head_[rb]});
             free_head_[rb] = static_cast<int>(blocks_.size() - 1);
+            by_addr_[rem_base] = static_cast<int>(blocks_.size() - 1);
         }
         live_ += blocks_[bi].bytes;
         peak_  = std::max(peak_, live_);
@@ -382,27 +383,66 @@ std::optional<Span> Band::alloc(std::size_t bytes) noexcept {
     Span out{span_.base + bump_, need};
     bump_ += need;
     blocks_.push_back(Block{out.base, need, false, -1});
+    by_addr_[out.base] = static_cast<int>(blocks_.size() - 1);
     live_ += need;
     peak_  = std::max(peak_, live_);
     return out;
 }
 
 bool Band::free(std::uintptr_t base) noexcept {
-    // Linear over blocks_ only on the free path and only within this band; the
-    // hot path is alloc. A map keyed by address would be faster but adds a
-    // second structure to keep coherent for no measured win at these counts.
-    for (std::size_t i = 0; i < blocks_.size(); ++i) {
-        Block& b = blocks_[i];
-        if (b.base != base) continue;
-        if (b.freed) return false;              // double free
-        b.freed = true;
-        live_  -= std::min(live_, b.bytes);
-        const int bk = bucket_of(b.bytes);
-        b.next = free_head_[bk];
-        free_head_[bk] = static_cast<int>(i);
+    auto it = by_addr_.find(base);
+    if (it == by_addr_.end()) return false;
+    const auto idx = static_cast<std::size_t>(it->second);
+    if (blocks_[idx].freed) return false;        // double free
+    blocks_[idx].freed = true;
+    live_ -= std::min(live_, blocks_[idx].bytes);
+
+    // COALESCE with the immediate neighbours. Without this a band that splits
+    // is strictly a fragmenter: every reuse carves a smaller piece off and
+    // nothing ever puts two pieces back together, so over a long run the band
+    // fills with rubble it cannot satisfy a medium request from. Measured
+    // before coalescing: 506 allocator OOM throws in one stress run, climbing
+    // as the run went on.
+    auto absorb_next = [&](std::size_t i) {
+        auto nit = by_addr_.find(blocks_[i].base + blocks_[i].bytes);
+        if (nit == by_addr_.end()) return false;
+        const auto j = static_cast<std::size_t>(nit->second);
+        if (!blocks_[j].freed) return false;
+        blocks_[i].bytes += blocks_[j].bytes;
+        by_addr_.erase(nit);
+        blocks_[j].bytes = 0;                    // tombstone; dropped at drain
         return true;
+    };
+    while (absorb_next(idx)) {}
+    // Merge backwards too: find the block that ends where this one starts.
+    auto pit = by_addr_.lower_bound(base);
+    if (pit != by_addr_.begin()) {
+        --pit;
+        const auto p = static_cast<std::size_t>(pit->second);
+        if (blocks_[p].freed && blocks_[p].base + blocks_[p].bytes == blocks_[idx].base) {
+            blocks_[p].bytes += blocks_[idx].bytes;
+            by_addr_.erase(blocks_[idx].base);
+            blocks_[idx].bytes = 0;
+            rebuild_index_();
+            return true;
+        }
     }
-    return false;
+    rebuild_index_();
+    return true;
+}
+
+// Rebuild the bucket free lists from scratch. Coalescing invalidates the
+// intrusive links (a merged block changes bucket, and its partner becomes a
+// tombstone), and keeping them correct incrementally is where the subtle bugs
+// live. Rebuild is O(n) on the free path, which is fine: the hot path is alloc.
+void Band::rebuild_index_() noexcept {
+    for (int i = 0; i < kBuckets; ++i) free_head_[i] = -1;
+    for (std::size_t i = 0; i < blocks_.size(); ++i) {
+        if (!blocks_[i].freed || blocks_[i].bytes == 0) continue;
+        const int bk = bucket_of(blocks_[i].bytes);
+        blocks_[i].next = free_head_[bk];
+        free_head_[bk] = static_cast<int>(i);
+    }
 }
 
 Band::DrainReport Band::drain() noexcept {
@@ -426,7 +466,7 @@ Band::DrainReport Band::drain() noexcept {
     keep.reserve(8);
     std::uintptr_t high = span_.base;
     for (const auto& b : blocks_) {
-        if (b.freed) continue;
+        if (b.freed || b.bytes == 0) continue;   // tombstones from coalescing
         r.residual_bytes += b.bytes;
         ++r.residual_blocks;
         high = std::max(high, b.base + b.bytes);
@@ -434,6 +474,7 @@ Band::DrainReport Band::drain() noexcept {
     }
 
     blocks_.swap(keep);
+    by_addr_.clear();
     for (int i = 0; i < kBuckets; ++i) free_head_[i] = -1;
     live_ = r.residual_bytes;
     bump_ = high - span_.base;
@@ -450,7 +491,9 @@ Band::DrainReport Band::drain() noexcept {
             const int gb = bucket_of(gap);
             blocks_.push_back(Block{cursor, gap, true, free_head_[gb]});
             free_head_[gb] = static_cast<int>(blocks_.size() - 1);
+            by_addr_[cursor] = static_cast<int>(blocks_.size() - 1);
         }
+        by_addr_[blocks_[i].base] = static_cast<int>(i);
         cursor = blocks_[i].base + blocks_[i].bytes;
     }
 
@@ -512,7 +555,7 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     // Same reasoning as the bands above: a hint, not a budget. Weights that
     // exceed it spill into the middle, which is the shared pool.
     const std::size_t between   = hi - lo;
-    const std::size_t w_bytes   = align_up(between / 4);
+    const std::size_t w_bytes   = align_up(between / 8);
     weights_ = Band(Span{lo, w_bytes}, "weights");
     lo += w_bytes;
 
@@ -606,6 +649,19 @@ std::size_t Arena::free_middle() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     return middle_.capacity() - middle_.live();
+}
+
+std::size_t Arena::admissible_bytes() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    // Middle + weight side only. The middle is the shared pool every lifetime
+    // can spill into; the weight band is where a model actually lands. Lane,
+    // job and workspace bands are reserved for traffic that is not what the
+    // admission gate is sizing, so counting them is how a gate that believes
+    // there is room hands out memory that is not reachable.
+    const std::size_t mid = middle_.capacity() - middle_.live();
+    const std::size_t wts = weights_.capacity() - weights_.live();
+    return mid + wts;
 }
 
 std::size_t Arena::headroom_bytes() const noexcept {

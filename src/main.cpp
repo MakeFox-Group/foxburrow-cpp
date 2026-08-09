@@ -1464,11 +1464,19 @@ int main(int argc, char** argv) {
         //
         // Each band is sized to the COMMON case so the hot path usually hits it
         // and stays contiguous; the tail spills to the middle and still lands.
+        // Deliberately SMALL. Every byte in a band is a byte only one kind of
+        // traffic can use; every byte in the middle is a byte anything can use.
+        // On a card that is genuinely tight -- 11.6 GiB holding 6.6 GiB of
+        // weights and a ~3 GiB 2048^2 decode -- partitioning is what turns
+        // "fits" into "OOM", and it is why stock survives loads the arena did
+        // not: stock has one pool. Bands exist to keep the COMMON case
+        // contiguous, not to reserve capacity, so they are sized for a typical
+        // stage and everything else lives in the shared middle.
         req.lanes        = 2;
-        req.lane_band    = std::min<std::size_t>(arena_bytes / 12, 768ull << 20);
-        req.job_band     = std::min<std::size_t>(arena_bytes / 16, 512ull << 20);
-        req.pool_reserve = std::min<std::size_t>(arena_bytes / 32, 256ull << 20);
-        req.workspace    = std::min<std::size_t>(arena_bytes / 32, 256ull << 20);
+        req.lane_band    = std::min<std::size_t>(arena_bytes / 24, 384ull << 20);
+        req.job_band     = std::min<std::size_t>(arena_bytes / 48, 192ull << 20);
+        req.pool_reserve = std::min<std::size_t>(arena_bytes / 96, 128ull << 20);
+        req.workspace    = std::min<std::size_t>(arena_bytes / 96, 128ull << 20);
 
         // Pin cacheInfo to a CONSTANT before the first conv runs.
         //

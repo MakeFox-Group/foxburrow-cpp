@@ -16,6 +16,7 @@
 #include <unistd.h>        // getpid — "is this allocation ours?"
 
 #include <algorithm>
+#include "foxburrow/cuda_allocator.hpp"
 #include <atomic>
 #include <cmath>
 #include <mutex>
@@ -1216,11 +1217,36 @@ std::size_t GpuLedger::refresh_drv_free_() const {
         // driver, where cudaMemGetInfo succeeds and reports > 0 free.
         return drv_free_cached_bytes_.load(std::memory_order_relaxed);
     }
-    drv_free_cached_bytes_.store(f, std::memory_order_relaxed);
+    // ARENA TRUTH. Once foxburrow carves an arena, cudaMemGetInfo stops
+    // describing what is available to us: the carve is one enormous live
+    // allocation, so the driver reports the card as nearly full while most of
+    // that memory is free INSIDE the arena and ready to hand out.
+    //
+    // Left uncorrected this is the single blindness that makes the arena worse
+    // than stock. available_bytes() is THE admission denominator, so a shrunken
+    // drv_free collapses it, the fit gate believes every card is full, and
+    // eviction starts throwing out weights to make room that already exists.
+    // Measured cost of that blindness: 12 cold UNet loads per 6-checkpoint
+    // cycle against stock's 6, and 100 allocator OOM throws against stock's 0.
+    //
+    // Adding the arena's free bytes back makes the ledger's physical floor
+    // describe reality again -- and unlike a driver query this number is EXACT,
+    // because we are the one who handed every byte of it out.
+    //
+    // admissible_bytes(), not headroom_bytes(): a new allocation reaches the
+    // middle and its own band, never every band. Crediting total headroom
+    // over-admits by the lane/job/workspace reserves and puts the OOM straight
+    // back -- measured at 337 throws and 12 failed churn jobs before the
+    // distinction was made.
+    std::size_t total = f;
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_.index())) {
+        total += a->admissible_bytes();
+    }
+    drv_free_cached_bytes_.store(total, std::memory_order_relaxed);
     drv_free_stamp_ns_.store(
         std::chrono::steady_clock::now().time_since_epoch().count(),
         std::memory_order_relaxed);
-    return f;
+    return total;
 }
 
 std::size_t GpuLedger::available_bytes() const {

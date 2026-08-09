@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -177,12 +178,19 @@ private:
     };
     [[nodiscard]] static int bucket_of(std::size_t bytes) noexcept;
 
+    // Address-ordered index of every block, so free() can find its immediate
+    // neighbours in O(log n) and MERGE with them. Splitting without merging is
+    // progressive fragmentation with extra steps: the band hands out ever
+    // smaller pieces and never puts them back together.
+    void rebuild_index_() noexcept;
+
     Span               span_{};
     const char*        name_ = "";
     std::size_t        bump_ = 0;
     std::size_t        live_ = 0;
     std::size_t        peak_ = 0;
     std::vector<Block> blocks_;
+    std::map<std::uintptr_t, int> by_addr_;
     int                free_head_[kBuckets]{-1, -1, -1, -1, -1, -1, -1, -1};
 };
 
@@ -231,6 +239,12 @@ public:
 
     [[nodiscard]] std::size_t free_middle() const noexcept;
     [[nodiscard]] std::size_t weights_live() const noexcept;
+
+    // What a NEW allocation can actually reach, which is not the same as total
+    // free space. A weight request tries the weight band then the middle; it
+    // never touches a lane/job/pool band. Reporting total headroom to the
+    // admission gate over-admits by exactly those bands and puts the OOM back.
+    [[nodiscard]] std::size_t admissible_bytes() const noexcept;
     [[nodiscard]] std::size_t headroom_bytes() const noexcept;
     [[nodiscard]] std::string describe() const;
 

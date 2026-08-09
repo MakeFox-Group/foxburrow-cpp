@@ -986,6 +986,15 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
                                              streamer_.prefetch_depth);
     }
 
+    // Device-side tally of "a streamed block's weights contained NaN at the
+    // moment the forward was about to read them". Only allocated when the
+    // diagnostic is on; read once at the end of the stack.
+    torch::Tensor blk_nan;
+    if (runtime_tuning().block_probe) {
+        blk_nan = torch::zeros({1}, torch::TensorOptions()
+                                        .dtype(torch::kFloat32).device(adaln.device()));
+    }
+
     auto run_block_group = [&](torch::nn::ModuleList& group,
                                 const std::string& prefix_kind,
                                 auto block_forward_fn)
@@ -1017,29 +1026,26 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
             // queue is always the oldest outstanding prefetch (= block i).
             prefetcher_->wait_for_next();
 
-            // Are the weights we just waited for actually THERE?
-            //
-            // The sampler produces an all-NaN latent under fb_allocator=own and
-            // a correct one under off/shadow, and every elimination so far says
-            // the arena serves these bytes correctly. This probe splits the
-            // remaining question in two: garbage HERE means the H2D landed in
-            // the wrong place or was overwritten before the event retired;
-            // healthy here means the block is fine at hand-off and something
-            // downstream corrupts it. First few blocks only.
-            if (foxburrow::runtime_tuning().block_probe && i < 3) {
+            // NON-PERTURBING weight check. The probe below reads values and so
+            // syncs, and this fault vanishes under syncs -- so the question
+            // "were the weights ready when the forward ran?" cannot be answered
+            // by reading them. OR a flag on device instead and read it once,
+            // after the whole stack, where a sync happens anyway.
+            if (blk_nan.defined()) {
                 for (auto& kv : group[i]->named_parameters(true)) {
                     auto& t = kv.value();
                     if (!t.defined() || t.numel() == 0 || !t.is_cuda()) continue;
-                    auto f = t.flatten().to(torch::kFloat32);
-                    spdlog::info("[blk-probe] {}{} {} mean={:.5f} std={:.5f} "
-                                 "min={:.4f} max={:.4f} nan={}",
-                                 prefix_kind, i, kv.key(),
-                                 f.mean().item<double>(), f.std().item<double>(),
-                                 f.min().item<double>(), f.max().item<double>(),
-                                 static_cast<int>(f.isnan().any().item<bool>()));
-                    break;   // one parameter per block is enough to tell
+                    blk_nan[0] += torch::isnan(t).any().to(torch::kFloat32);
+                    break;
                 }
             }
+
+            // The value-reading version of this probe is DELETED, not disabled.
+            // It called .item(), which syncs, and this fault does not survive a
+            // sync -- with it on the frame came out correct and the job took
+            // 29.1 s; with it off, NaN and 20.1 s. A diagnostic that repairs the
+            // thing it is measuring is worse than none: it reported healthy
+            // weights and sent the search downstream, twice.
 
             // LoRAs need just-loaded weights present; apply on compute
             // stream after the event has been waited on. On the fp8
@@ -1073,13 +1079,14 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     // per-block probe above) and both stage inputs are healthy, so whatever goes
     // wrong happens inside the forward. Probing between the block GROUPS is what
     // narrows that from "the DiT" to one group.
-    auto act_probe = [&](const char* what, const torch::Tensor& t) {
-        if (!runtime_tuning().block_probe || !t.defined() || t.numel() == 0) return;
-        auto f = t.flatten().to(torch::kFloat32);
-        spdlog::info("[act-probe] {} mean={:.5f} std={:.5f} min={:.4f} max={:.4f} nan={}",
-                     what, f.mean().item<double>(), f.std().item<double>(),
-                     f.min().item<double>(), f.max().item<double>(),
-                     static_cast<int>(f.isnan().any().item<bool>()));
+    // DEVICE-SIDE ONLY. This used to read values and log them, which meant a
+    // .item() per call -- and a sync per call. The fault under investigation
+    // does not survive a sync, so the probe was repairing what it measured and
+    // reporting everything healthy. It now ORs a flag into blk_nan and reads
+    // nothing, so the timing it observes is the timing that actually runs.
+    auto act_probe = [&](const char* /*what*/, const torch::Tensor& t) {
+        if (!blk_nan.defined() || !t.defined() || t.numel() == 0) return;
+        blk_nan[0] += torch::isnan(t).any().to(torch::kFloat32);
     };
     act_probe("pre.cap_tok", cap_tok);
     act_probe("pre.x_tok",   x_tok);
@@ -1156,6 +1163,10 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     // hands back.
     act_probe("ret.final_layer", unified);
     act_probe("ret.v",           v);
+    if (blk_nan.defined()) {
+        spdlog::info("[blk-nan] streamed blocks whose weights held NaN at forward "
+                     "time: {}", blk_nan.to(torch::kCPU)[0].item<float>());
+    }
     return v;
 }
 

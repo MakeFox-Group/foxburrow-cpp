@@ -437,6 +437,13 @@ void GpuRunner::loop() {
                         // lifetime it had no right to, and is reported rather
                         // than silently leaked.
                         if (auto* a = fb::FbCudaAllocator::instance().arena(dev)) {
+                            if (foxburrow::runtime_tuning().block_probe) {
+                                const auto s = a->stream_stats();
+                                spdlog::info("[fb-stream] dev={} attempted={} recorded={} "
+                                             "deferred={} immediate={} pending={} MiB",
+                                             dev, s.attempted, s.recorded, s.deferred,
+                                             s.immediate, a->pending_free_bytes() >> 20);
+                            }
                             const auto r = a->drain_lane(lane);
                             // A small residual is normal and is COMPACTED, not
                             // leaked: a couple of sub-MiB blocks legitimately

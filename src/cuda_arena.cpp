@@ -1065,8 +1065,9 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
 }
 
 void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
-    if (!carved() || stream == nullptr) return;
+    if (!carved()) return;
     std::lock_guard<std::mutex> lk(mu_);
+    ++sstats_.attempted;
     // Slot bytes are never handed back block-by-block, so a stream recorded
     // against one has nothing to defer -- the slot's whole span is reclaimed at
     // once, under a pin that already forbids doing so mid-use.
@@ -1085,6 +1086,13 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
     }
     auto& v = stream_uses_[base];
     if (std::find(v.begin(), v.end(), stream) == v.end()) v.push_back(stream);
+    ++sstats_.recorded;
+}
+
+Arena::StreamStats Arena::stream_stats() const noexcept {
+    if (!carved()) return {};
+    std::lock_guard<std::mutex> lk(mu_);
+    return sstats_;
 }
 
 cudaEvent_t Arena::take_event_locked_() noexcept {
@@ -1216,9 +1224,11 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
         }
         pending_bytes_ += bytes;
         pending_.push_back(std::move(pf));
+        ++sstats_.deferred;
         return true;
     }
 
+    ++sstats_.immediate;
     if (weights_.owns(base)) return weights_.free(base);
     for (auto& l : lanes_) if (l.owns(base)) return l.free(base);
     if (workspace_.owns(base)) return workspace_.free(base);

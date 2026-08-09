@@ -152,11 +152,26 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     // the alternative -- tracking each block's allocating stream
                     // and refusing cross-stream reuse -- is the thing that has
                     // to be right rather than fast.
-                    const auto cur = at::cuda::getCurrentCUDAStream(
-                        static_cast<c10::DeviceIndex>(dev));
-                    const auto def = at::cuda::getDefaultCUDAStream(
-                        static_cast<c10::DeviceIndex>(dev));
-                    if (cur != def) a->record_use(sp->base, cur.stream());
+                    // EVERY allocation, not just the non-default ones.
+                    //
+                    // The previous filter (record only when the current stream
+                    // is not the device default) was a cost optimisation that
+                    // quietly removed the guarantee. A block whose allocating
+                    // stream is never recorded is freed straight back to its
+                    // band and handed to the next requester on ANY stream, with
+                    // nothing waiting on the work that was still running against
+                    // it. That is the invariant stock's allocator enforces by
+                    // giving every block stream affinity, and the one this arena
+                    // did not have.
+                    //
+                    // Z-Image and Flux2 are precisely the families that allocate
+                    // on a SECOND stream -- BlockPrefetcher's copy stream --
+                    // while SDXL and Anima use one stream throughout. That is
+                    // the whole of the correlation between "streams blocks" and
+                    // "renders black".
+                    a->record_use(sp->base,
+                                  at::cuda::getCurrentCUDAStream(
+                                      static_cast<c10::DeviceIndex>(dev)).stream());
                     return c10::DataPtr(sp->ptr(), sp->ptr(),
                                         &FbCudaAllocator::release_arena,
                                         c10::Device(c10::DeviceType::CUDA,

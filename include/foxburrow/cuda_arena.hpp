@@ -416,6 +416,17 @@ public:
     // looks exactly like a leak otherwise.
     [[nodiscard]] std::size_t pending_free_bytes() const noexcept;
 
+    // How often the stream machinery actually engaged. Counters, not opinions:
+    // the deferral was assumed to be covering the streamed families for three
+    // rounds of debugging while the real reach was never measured.
+    struct StreamStats {
+        std::uint64_t attempted = 0;  // record_use calls that arrived at all
+        std::uint64_t recorded = 0;   // record_use calls that stuck
+        std::uint64_t deferred = 0;   // frees parked behind an event
+        std::uint64_t immediate = 0;  // frees returned to a band at once
+    };
+    [[nodiscard]] StreamStats stream_stats() const noexcept;
+
     Band::DrainReport drain_lane(std::uint32_t lane) noexcept;
 
     [[nodiscard]] std::size_t free_middle() const noexcept;
@@ -583,6 +594,7 @@ private:
     };
     std::vector<PendingFree> pending_;
     std::size_t              pending_bytes_ = 0;
+    StreamStats              sstats_{};
     // Events are recycled: creating and destroying one per deferred free is a
     // driver round trip on the hot path.
     std::vector<cudaEvent_t> event_pool_;

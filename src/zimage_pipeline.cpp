@@ -1116,6 +1116,17 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
 
     int step_counter = 0;
     const int progress_total = static_cast<int>(schedule.sigmas.size()) - 1;
+
+    // NON-PERTURBING NaN TRACKING.
+    //
+    // Every readback is a sync, and this fault disappears under syncs -- the
+    // frame is correct with per-step probes on and NaN with them off. So the
+    // check has to stay ON DEVICE: OR a flag per input per step into a small
+    // tensor and read it ONCE, after sampling, when a sync is happening anyway.
+    // That answers "which tensor went bad first" without changing the timing
+    // that produces the fault.
+    auto nan_flags = torch::zeros({3}, torch::TensorOptions()
+                                          .dtype(torch::kFloat32).device(device));
     auto denoise = [&](const torch::Tensor& xt_f32, float t_val, double sigma) {
         report_step(step_counter, progress_total);
         auto t_b = torch::tensor({t_val},
@@ -1123,7 +1134,11 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
         // Cast input to bf16 for the model, then cast output back to fp32
         // for the Euler step. Latents themselves stay in fp32 throughout.
         auto xt_bf16 = xt_f32.to(dtype);
+        // Device-side only: no .item(), no sync, no effect on what follows.
+        nan_flags[0] += torch::isnan(xt_f32).any().to(torch::kFloat32);
+        nan_flags[1] += torch::isnan(text_hidden).any().to(torch::kFloat32);
         auto raw = dit->forward(xt_bf16, t_b, text_hidden);
+        nan_flags[2] += torch::isnan(raw).any().to(torch::kFloat32);
         // Tongyi-MAI pipeline NEGATES the model output before the Euler step
         // (`noise_pred = -noise_pred`). The DiT is trained to predict the
         // opposite direction; without this flip the schedule moves AWAY from
@@ -1147,6 +1162,13 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
 
     auto t_dn0 = std::chrono::steady_clock::now();
     auto x_final = sample_flow_match_euler(x, schedule, denoise);
+    {
+        // One readback, after the loop, where a sync happens regardless.
+        auto f = nan_flags.to(torch::kCPU);
+        spdlog::info("[{}] nan-first: xt={} text_hidden={} dit_out={} (steps with NaN)",
+                     device.str(), f[0].item<float>(), f[1].item<float>(),
+                     f[2].item<float>());
+    }
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());

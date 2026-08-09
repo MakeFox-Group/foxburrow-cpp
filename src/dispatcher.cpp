@@ -2552,9 +2552,16 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     for (const auto& e : card_for_device(w.device).residency_snapshot()) {
         if (e.family == "sdxl" && e.subkind == "unet")
             unet_reserve = std::max(unet_reserve, e.bytes);
-        // Pinned models (e.g. the JTP-3 tagger) are never evictable, so their
-        // resident weights are permanently unavailable to a generate.
-        if (e.pinned) pinned_reserve += e.bytes;
+        // POLICY-pinned models (e.g. the JTP-3 tagger) are never evictable, so
+        // their resident weights are permanently unavailable to a generate.
+        //
+        // Not e.pinned: that is true of anything a running stage is holding, and
+        // this is a STATIC capability ceiling. Counting stage pins made the
+        // advertised maximum resolution drop while the card was busy and rise
+        // when it went idle -- so the bot routed against a figure that was only
+        // ever true between two jobs, and the wont_fit gate this is supposed to
+        // agree with disagreed with it whenever anything was running.
+        if (e.policy_pinned) pinned_reserve += e.bytes;
     }
     if (unet_reserve == 0) unet_reserve = ComponentSizes::unet_bytes;
     // Subtract the pinned reservation too so this advertised limit AGREES with

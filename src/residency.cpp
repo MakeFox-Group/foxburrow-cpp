@@ -271,7 +271,7 @@ std::vector<ResidentComponent> CardResidency::snapshot() const {
         out.push_back(ResidentComponent{t, r.e.family, r.e.subkind, r.e.label,
                                         r.e.payload, r.e.bytes,
                                         secs(r.born, now), secs(r.used, now),
-                                        r.pins > 0});
+                                        r.pins > 0, r.e.pinned_by_policy});
     }
     std::sort(out.begin(), out.end(),
               [](const ResidentComponent& a, const ResidentComponent& b) {

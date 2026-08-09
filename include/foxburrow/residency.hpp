@@ -105,7 +105,15 @@ struct ResidentComponent {
     std::size_t          bytes  = 0;
     double               age_s  = 0.0;
     double               idle_s = 0.0;
+    // Pinned RIGHT NOW, by anything -- a running stage or configuration. The
+    // answer to "may I take this at this instant".
     bool                 pinned = false;
+    // Pinned by CONFIGURATION, which nothing releases. The answer to "is this
+    // permanently unavailable". A static capability ceiling must use this one:
+    // built from `pinned`, a burrow's advertised maximum resolution rises and
+    // falls with whatever happens to be mid-forward, and the bot routes against
+    // a number that was only ever true between two jobs.
+    bool                 policy_pinned = false;
 };
 
 // What displacing a tenant would cost. There is no search behind this any

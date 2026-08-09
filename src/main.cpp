@@ -27,6 +27,7 @@
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
+#include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -1467,6 +1468,22 @@ int main(int argc, char** argv) {
             const int ws_mib = ini.defaults.cudnn_workspace_mib;
             fb::FbCudaAllocator::instance().set_workspace_grant(
                 d, static_cast<std::size_t>(std::max(1, ws_mib)) << 20);
+        }
+
+        // cacheInfo pins cuDNN only. cuBLAS and cuBLASLt take their workspace
+        // from a SEPARATE pair of setters, read by getNewWorkspace() /
+        // getNewCUDABlasLtWorkspace() immediately before they allocate. Leave
+        // these unpinned and GEMM kernel choice still moves with whatever else
+        // is on the card -- which showed up as the same prompt+seed rendering
+        // bit-differently while a peer lane ran an H3 job. Both levers have to
+        // be constant for a render to be reproducible.
+        {
+            const auto ws = static_cast<std::size_t>(
+                                std::max(1, ini.defaults.cudnn_workspace_mib)) << 20;
+            at::cuda::setChosenWorkspaceSize(ws);
+            at::cuda::setCUDABlasLtWorkspaceSize(ws);
+            spdlog::info("[fb-alloc] workspace grants pinned: cuDNN/cuBLAS/cuBLASLt "
+                         "= {} MiB each (constant, not live occupancy)", ws >> 20);
         }
 
         const auto outcomes = fb::FbCudaAllocator::carve_all(req, devs);

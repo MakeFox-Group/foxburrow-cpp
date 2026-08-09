@@ -498,47 +498,50 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // EFFECTIVE pixels (width × height × latent frames), not image area — see
     // vram_coeff::kWanDitGateBpp. WanDitSampleStage::footprint_pixels() reports
     // in the same unit, so this gate and the stage agree by construction.
-    enum class GateFam { Sdxl, ZImage, Flux2, Anima, Wan, Ltx, MinimaxH3 };
-    const GateFam gate_fam =
-        (sch.op_tag.rfind("zimage_", 0) == 0) ? GateFam::ZImage
-      : (sch.op_tag.rfind("flux2_", 0)  == 0) ? GateFam::Flux2
-      : (sch.op_tag.rfind("anima_", 0)  == 0) ? GateFam::Anima
-      : (sch.op_tag.rfind("wan_", 0)    == 0) ? GateFam::Wan
-      : (sch.op_tag.rfind("ltx_", 0)    == 0) ? GateFam::Ltx
-      : (sch.op_tag.rfind("h3_", 0)     == 0) ? GateFam::MinimaxH3
-                                              : GateFam::Sdxl;
-    const char* keep_family =
-        (gate_fam == GateFam::ZImage) ? "zimage"
-      : (gate_fam == GateFam::Flux2)  ? "flux2"
-      : (gate_fam == GateFam::Anima)  ? "anima"
-      : (gate_fam == GateFam::Wan)    ? "wan"
-      : (gate_fam == GateFam::Ltx)    ? "ltx"
-      : (gate_fam == GateFam::MinimaxH3) ? "h3"
-                                      : "sdxl";
-    const char* keep_subkind =
-        (gate_fam == GateFam::ZImage) ? "s3_dit"
-      : (gate_fam == GateFam::Flux2)  ? "flux2_dit"
-      : (gate_fam == GateFam::Anima)  ? "anima_dit"
-      : (gate_fam == GateFam::Wan)    ? "wan_dit"
-      : (gate_fam == GateFam::Ltx)    ? "ltx_dit"
-      : (gate_fam == GateFam::MinimaxH3) ? "h3_dit"
-                                      : "unet";
-    const std::size_t keep_fallback =
-        (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitReserveBytes
-      : (gate_fam == GateFam::Flux2)  ? vram_coeff::kFlux2DitReserveBytes
-      : (gate_fam == GateFam::Anima)  ? vram_coeff::kAnimaStackReserveBytes
-      : (gate_fam == GateFam::Wan)    ? vram_coeff::kWanDitReserveBytes
-      : (gate_fam == GateFam::Ltx)    ? vram_coeff::kLtxDitReserveBytes
-      : (gate_fam == GateFam::MinimaxH3) ? vram_coeff::kH3DitBytesNvfp4
-                                      : vram_coeff::kSdxlUnetReserveBytes;
-    const double gate_bpp =
-        (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitGateBpp
-      : (gate_fam == GateFam::Flux2)  ? vram_coeff::kFlux2DitGateBpp
-      : (gate_fam == GateFam::Anima)  ? vram_coeff::kAnimaDitGateBpp
-      : (gate_fam == GateFam::Wan)    ? vram_coeff::kWanDitGateBpp
-      : (gate_fam == GateFam::Ltx)    ? vram_coeff::kLtxDitGateBpp
-      : (gate_fam == GateFam::MinimaxH3) ? vram_coeff::kH3DitGateBpp
-                                      : vram_coeff::kSdxlUnetGateBpp;
+    // ONE TABLE, one row per family. This was an enum plus FIVE parallel
+    // conditional chains keyed by it -- keep_family, keep_subkind,
+    // keep_fallback, gate_bpp, and the streamed test inside the capacity lambda
+    // -- so adding a family meant five edits in five places and forgetting one
+    // was silent. That is not hypothetical: anima_* had no branch and fell
+    // through to the SDXL row, taking a 5 GiB phantom-UNet reserve and SDXL's
+    // coefficient, which mis-sized the pixel ceiling and hard-skipped cards that
+    // actually fit. A missing row now costs the SDXL default too -- but there is
+    // one row to add rather than five, and the columns cannot disagree.
+    struct GateProfile {
+        const char* prefix;     // op_tag prefix; nullptr = the default row
+        const char* family;     // residency family
+        const char* subkind;    // residency subkind holding the keep-reserve
+        std::size_t fallback;   // keep-reserve when nothing is resident yet
+        double      bpp;        // bytes per output pixel
+        // Use the CONSTANT keep-reserve rather than ratcheting it up from what
+        // is resident. Only Flux2, and that is the pre-existing behaviour
+        // preserved exactly -- this table is a refactor and must not change what
+        // the gate decides.
+        //
+        // The distinction is genuinely per-family and not simply "does it
+        // stream": Z-Image, LTX and H3 stream too, but their resident window is
+        // a fair basis for the reserve, whereas Flux2's is so much smaller than
+        // its file that ratcheting from it under-reserves. Widening this flag is
+        // a real behaviour change and wants its own measurement, not a tidy-up.
+        bool        constant_reserve;
+    };
+    static constexpr GateProfile kGateProfiles[] = {
+        {"zimage_", "zimage", "s3_dit",    vram_coeff::kZImageDitReserveBytes, vram_coeff::kZImageDitGateBpp, false},
+        {"flux2_",  "flux2",  "flux2_dit", vram_coeff::kFlux2DitReserveBytes,  vram_coeff::kFlux2DitGateBpp,  true },
+        {"anima_",  "anima",  "anima_dit", vram_coeff::kAnimaStackReserveBytes,vram_coeff::kAnimaDitGateBpp,  false},
+        {"wan_",    "wan",    "wan_dit",   vram_coeff::kWanDitReserveBytes,    vram_coeff::kWanDitGateBpp,    false},
+        {"ltx_",    "ltx",    "ltx_dit",   vram_coeff::kLtxDitReserveBytes,    vram_coeff::kLtxDitGateBpp,    false},
+        {"h3_",     "h3",     "h3_dit",    vram_coeff::kH3DitBytesNvfp4,       vram_coeff::kH3DitGateBpp,     false},
+        {nullptr,   "sdxl",   "unet",      vram_coeff::kSdxlUnetReserveBytes,  vram_coeff::kSdxlUnetGateBpp,  false},
+    };
+    const GateProfile* prof = &kGateProfiles[std::size(kGateProfiles) - 1];
+    for (const auto& p : kGateProfiles) {
+        if (p.prefix != nullptr && sch.op_tag.rfind(p.prefix, 0) == 0) { prof = &p; break; }
+    }
+    const char*       keep_family   = prof->family;
+    const char*       keep_subkind  = prof->subkind;
+    const std::size_t keep_fallback = prof->fallback;
+    const double      gate_bpp      = prof->bpp;
     // `assume_idle` = ignore OTHER jobs' transient stage pins, answering "could this
     // card ever host this stage" rather than "is it free this instant".
     //
@@ -571,7 +574,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // resident window; for SDXL and Z-Image the UNet/DiT is fully resident,
         // so the measured resident bytes are the truth when present.
         std::size_t keep_reserve = 0;
-        if (gate_fam != GateFam::Flux2) {
+        if (!prof->constant_reserve) {
             for (const auto& e : gpu_snapshot(static_cast<std::size_t>(idx)))
                 if (e.family == keep_family && e.subkind == keep_subkind)
                     keep_reserve = std::max(keep_reserve, e.bytes);

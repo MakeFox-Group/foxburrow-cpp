@@ -146,6 +146,13 @@ private:
 // One per CUDA device, created on first use.
 CardResidency& residency_of(int device);
 
+// Where ModelLoaded / ModelEvicted go. Set once at startup and cleared at
+// shutdown; null means nobody is listening, which is the correct state during
+// teardown rather than a reason to skip publishing.
+class EventBus;
+void set_residency_event_bus(EventBus* bus);
+[[nodiscard]] EventBus* residency_event_bus();
+
 // ---------------------------------------------------------------------------
 // TenancyPins — the one piece of the old Hold that survives
 // ---------------------------------------------------------------------------

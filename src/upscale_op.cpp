@@ -1,4 +1,5 @@
 #include "foxburrow/residency.hpp"
+#include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
 #include "foxburrow/upscale_op.hpp"
 
 #include "foxburrow/esrgan_common.hpp"

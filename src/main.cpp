@@ -1624,7 +1624,7 @@ int main(int argc, char** argv) {
     foxburrow::WorkQueue::instance().attach(bus);
     // Residency events (ModelLoaded / ModelEvicted) still publish; the object
     // that raises them is the arena's slot table rather than a ledger.
-    foxburrow::set_vram_event_bus(&bus);
+    foxburrow::set_residency_event_bus(&bus);
 
     // THE RESIDENCY POLICY BLOCK IS GONE, and with it eleven INI knobs.
     //
@@ -1834,7 +1834,7 @@ int main(int argc, char** argv) {
     // here, with the other bus detaches.
     if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
     foxburrow::DemandTracker::instance().detach();
-    foxburrow::set_vram_event_bus(nullptr);
+    foxburrow::set_residency_event_bus(nullptr);
     foxburrow::set_stage_bus_event_bus(nullptr);
     foxburrow::WorkQueue::instance().detach_stage_bus();
     foxburrow::WorkQueue::instance().detach();

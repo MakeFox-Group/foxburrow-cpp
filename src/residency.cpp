@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 
@@ -46,6 +47,13 @@ double secs(Clock::time_point a, Clock::time_point b) {
 }
 
 }  // namespace
+
+namespace {
+std::atomic<EventBus*> g_bus{nullptr};
+}  // namespace
+
+void      set_residency_event_bus(EventBus* bus) { g_bus.store(bus, std::memory_order_release); }
+EventBus* residency_event_bus() { return g_bus.load(std::memory_order_acquire); }
 
 CardResidency& residency_of(int device) {
     static std::mutex mu;

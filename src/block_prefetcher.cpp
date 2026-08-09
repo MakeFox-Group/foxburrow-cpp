@@ -122,16 +122,21 @@ void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested
         return;
     }
 
-    // Activation + cuDNN reserve. available_bytes() is now foreign/off-pool
-    // aware (Honest-Floor), so the old static 1536 MiB pad is no longer
-    // load-bearing — default 512 MiB, tunable via [defaults] vram_prefetch_reserve_mib.
-    const std::size_t kReserveBytes = foxburrow::vram_prefetch_reserve_bytes();
+    // Headroom the prefetch must NOT consume, so a block landing early cannot
+    // take room the in-flight forward is about to need. The tunable that used
+    // to size this (vram_prefetch_reserve_mib) is gone with the ledger: it
+    // existed because prefetched blocks and stage activations came from one
+    // undifferentiated pool, so the only way to keep them apart was to hold
+    // bytes back by hand. They are separate bands now -- a ring entry lives
+    // inside its model's slot and a transient lives in the lane band -- so the
+    // reserve is a locality margin rather than a correctness fence, and a small
+    // fixed one is honest where a config knob would imply it still gates.
+    constexpr std::size_t kReserveBytes = 512ULL << 20;
     Gpu& card = Gpus::instance().card(device_.index());
-    const bool reg = card.has_ledger();
-    // Prefetch into the DETERMINISTIC ledger free, not a cudaMemGetInfo poll:
-    // available_bytes() already subtracts the in-flight stage's activation
-    // reservation, so prefetched block weights land in room the forward isn't
-    // about to claim. Falls back to a live read if the ledger is unconfigured.
+    const bool reg = card.has_residency();
+    // The arena's own free figure, not a cudaMemGetInfo poll. It is exact --
+    // every byte counted is one we handed out -- so the fallback poll below only
+    // runs on a card we are not the allocator for.
     std::size_t free_b = 0;
     if (reg && card.available_bytes() != SIZE_MAX) {
         free_b = card.available_bytes();

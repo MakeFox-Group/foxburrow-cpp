@@ -1,4 +1,5 @@
 #include "foxburrow/residency.hpp"
+#include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/stage_bus.hpp"                // notify_component_load (loading <component> events)
 

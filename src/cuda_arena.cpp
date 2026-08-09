@@ -790,6 +790,28 @@ void Arena::end_ring_block() noexcept {
     t_ring_filling = 0;
 }
 
+std::size_t Arena::release_ring(LayoutKey key) noexcept {
+    if (!carved() || key == 0) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (std::size_t i = 0; i < rings_.size(); ++i) {
+        auto& r = rings_[i];
+        if (r.key() != key) continue;
+        // Mid-write is the one moment it is genuinely unsafe to take even from
+        // the owner: the walk that is filling this entry is still running.
+        if (r.filling()) return 0;
+        const Span sp = r.span();
+        const bool ok = weights_.owns(sp.base) ? weights_.free(sp.base)
+                      : middle_.owns(sp.base)  ? middle_.free(sp.base)
+                                               : false;
+        if (!ok) return 0;
+        rings_.erase(rings_.begin() + static_cast<std::ptrdiff_t>(i));
+        spdlog::info("[fb-ring] dev={} key=0x{:x} released {} MiB (owner gone)",
+                     device_, key, sp.bytes >> 20);
+        return sp.bytes;
+    }
+    return 0;
+}
+
 std::size_t Arena::release_unused_rings() noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);

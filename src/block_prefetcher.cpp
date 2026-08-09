@@ -27,7 +27,36 @@ namespace {
 BlockPrefetcher::BlockPrefetcher(torch::Device device, c10::ScalarType inference_dtype)
     : device_(device), dtype_(inference_dtype) {}
 
-BlockPrefetcher::~BlockPrefetcher() = default;
+// GIVE THE RINGS BACK HERE, and only here.
+//
+// The prefetcher dies with the module whose blocks it streams -- it is a member
+// of the DiT/encoder impl, so the component store dropping that module destroys
+// this. At that moment, and at no earlier one, the tensors pointing into these
+// ring entries are gone.
+//
+// That is the whole difference from the reclaim this replaces. A reclaiming
+// thread could only ask "is anyone filling this ring right now", which is true
+// for the few milliseconds of a block walk and false for the rest of a job --
+// so it freed spans a CACHED module was still reading, another family allocated
+// over them, and the next job sampled through somebody else's weights. Nan down
+// the step ladder and a black PNG at HTTP 200.
+//
+// Ownership answers the question the flag could not. Without this the rings are
+// simply never returned: four of them held 3,744 MiB of an 11.8 GiB card, which
+// is what made Flux2 OOM once the unsafe reclaim was removed.
+BlockPrefetcher::~BlockPrefetcher() {
+    if (!device_.is_cuda() || ring_bytes_.empty()) return;
+    auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
+    if (arena == nullptr) return;
+    std::size_t freed = 0;
+    for (const auto& [key, bytes] : ring_bytes_) {
+        (void)bytes;
+        freed += arena->release_ring(key);
+    }
+    if (freed > 0)
+        spdlog::info("BlockPrefetcher[{}]: released {} MiB of ring span on drop",
+                     device_.str(), freed >> 20);
+}
 
 void BlockPrefetcher::configure(SafetensorsFile* file, KeyMapper mapper) {
     file_ = file;

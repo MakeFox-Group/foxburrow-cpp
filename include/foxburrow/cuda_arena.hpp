@@ -620,6 +620,20 @@ public:
     // next block, so releasing costs a re-carve rather than correctness.
     std::size_t release_unused_rings() noexcept;
 
+    // Give back ONE ring, named by its layout. Returns bytes freed.
+    //
+    // THIS is how a ring becomes reclaimable, and the caller is the only thing
+    // that can safely say so: the BlockPrefetcher that created it, from its
+    // destructor. A ring's entries hold the live weights of a module that stays
+    // cached between jobs, so the arena cannot tell from the outside whether
+    // anyone still points into the span -- filling() only means "mid-write", and
+    // reclaiming on that basis handed live weights to another family and
+    // returned black frames at HTTP 200.
+    //
+    // The prefetcher dies with the module whose blocks it streams. At that
+    // moment, and not before, the tensors referencing these entries are gone.
+    std::size_t release_ring(LayoutKey key) noexcept;
+
     // ---- reclaim: making room instead of refusing ------------------------
     //
     // "If libtorch needs a workspace, it asks us for what it wants, we evict

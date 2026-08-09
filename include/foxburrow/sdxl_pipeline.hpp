@@ -416,8 +416,12 @@ private:
     std::size_t cudnn_workspace_bytes_ = 256ULL * 1024 * 1024;
 
 public:
+    // The trailing `GpuLedger* registry` is GONE. It had been accepted and
+    // ignored since the card took ownership of residency, kept "only until the
+    // call sites drop it in the same sweep that deletes GpuLedger". This is
+    // that sweep: there was one call site and it passed nullptr.
     SDXLPipeline(torch::Device device, c10::ScalarType inference_dtype,
-                 const ClipBPE& bpe, GpuLedger* registry);
+                 const ClipBPE& bpe);
 
     ModelFamily family() const override { return ModelFamily::SDXL; }
     void set_bundle(Bundle bundle) override;

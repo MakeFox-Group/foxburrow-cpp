@@ -2664,11 +2664,8 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
 
 // ---------- SDXLPipeline class ----------
 
-// `registry` is accepted and ignored: the ledger is owned by the card now, and
-// SDXLPipeline resolves it through Gpus. Kept in the signature only until
-// the call sites drop it in the same sweep that deletes GpuLedger.
 SDXLPipeline::SDXLPipeline(torch::Device device, c10::ScalarType inference_dtype,
-                           const ClipBPE& bpe, GpuLedger* /*registry*/)
+                           const ClipBPE& bpe)
     : device_(device), inference_dtype_(inference_dtype), bpe_(bpe) {}
 
 void SDXLPipeline::set_bundle(Bundle bundle) {

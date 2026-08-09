@@ -1091,7 +1091,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
         auto sdit = w->sdxl_pipelines.find(checkpoint_label);
         if (sdit == w->sdxl_pipelines.end()) {
-            auto p = std::make_unique<SDXLPipeline>(w->device, dtype, *bpe, nullptr);
+            auto p = std::make_unique<SDXLPipeline>(w->device, dtype, *bpe);
             p->set_cudnn_workspace_bytes(cudnn_workspace_bytes);
             p->set_label(checkpoint_label);
             p->set_baked_evict_priority(baked_evict_priority);

@@ -36,11 +36,6 @@
 #include <cuda_runtime.h>
 #include <torch/torch.h>
 
-                                        // AdmissionResult — the vocabulary.
-                                        // The IMPLEMENTATION (GpuLedger) is
-                                        // forward-declared below and included
-                                        // only by gpu.cpp: it is the card's
-                                        // private ledger, not part of its API.
 #include <c10/cuda/CUDAStream.h>
 
 // Forward-declared for Gpu::arena(). Including cuda_arena.hpp here would pull
@@ -56,10 +51,10 @@ class EventBus;
 // declaration taking `const std::vector<ContentKey>&` does not need it
 // complete — gpu.cpp includes the real definition.
 struct ContentKey;
-// The card's private ledger implementation. Declared, never defined here —
-// Gpu holds it by shared_ptr and exposes residency through its own methods, so
-// no caller of gpu.hpp ever needs the type complete.
-class GpuLedger;
+// GpuLedger is GONE -- the last thing left of it was this forward declaration,
+// with no definition anywhere in the tree and no member holding one. Residency
+// is the arena's slot table plus the residency rows; there is no second record
+// of what is on the card, which was the entire point of the rewrite.
 
 // Coarse architecture family for kernel-registry dispatch.
 // (Specific compute capability is still available via Gpu::compute_capability.)

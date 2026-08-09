@@ -82,61 +82,44 @@ void h3_ensure_vram(torch::Device dev, std::size_t need,
                     const std::unordered_set<TenantId>& soft_active = {}) {
     if (need == 0) return;
     Gpu& card = Gpus::instance().card(dev.index());
-    if (!card.has_ledger()) return;
+    if (!card.has_residency()) return;
+    (void)active; (void)soft_active;
 
-    // RECLAIM THE ALLOCATOR POOL FIRST, BEFORE ASKING THE LEDGER TO EVICT.
+    // This function used to be four workarounds stacked on each other, and every
+    // one of them was compensating for the same thing: an allocator that could
+    // not make room when a request needed it. All four are gone.
     //
-    // Eviction can only free what the ledger has REGISTERED. A component that
-    // has been dropped but whose segments the caching allocator is still
-    // holding is invisible to it — the registry correctly reports "nothing to
-    // free" while the card has nothing available either.
+    //   1. Reclaim the pool BEFORE evicting, because eviction could only free
+    //      what the ledger had registered -- a dropped component whose segments
+    //      the caching allocator still held was invisible to it. Measured on a
+    //      768x768 job: 31,310 MiB reserved against 64 MiB live, every byte in
+    //      the free pool, and a 16 GiB text-encoder load hitting four allocator
+    //      OOMs because the reclaim ran after the eviction attempt instead of
+    //      before it. The arena has no separate pool to be out of step with.
     //
-    // Measured, a 768x768 job following a completed one: reserved 31310 MiB,
-    // LIVE 64 MiB. Every byte was in the allocator's free pool. h3_ensure_vram
-    // reclaimed only AFTER the eviction attempt, so the 16 GiB text-encoder load
-    // hit four allocator OOMs and failed the job; the reclaim that eventually
-    // ran returned 31246 MiB in one call.
+    //   2. Clear the WHOLE card above 40% of budget rather than shaving the
+    //      shortfall, because "evict only the deficit" left it fragmented enough
+    //      that the next big allocation failed anyway. The arena coalesces its
+    //      free blocks, so a deficit-sized eviction stays useful.
     //
-    // Ordering it first costs nothing when the pool is already tight-fitting and
-    // is the difference between a working card and a dead one when it is not.
-    const std::size_t budget = card.budget_bytes();
-    if (budget_fraction_is_large(card, need)) card.reclaim_pool_if_tight(need);
-
-    const std::size_t avail0 = card.available_bytes();
-    // A load this large relative to the card must clear it rather than shave the
-    // shortfall: at >40% of budget the "evict only the deficit" path leaves the
-    // card fragmented enough that the next big allocation fails anyway.
-    const bool tight = budget > 0 && need * 10 >= budget * 4;
-    std::size_t freed = 0;
-    if (tight)                 freed = card.evict_for(need, active, soft_active);
-    else if (need > avail0)    freed = card.evict_for(need - avail0, active, soft_active);
-
-    // SYNCHRONISE BEFORE RECLAIMING, or the freed blocks are not yet reusable.
+    //   3. Synchronise after evicting, because freed blocks sat on the deferred
+    //      list until their recorded stream events retired -- eviction would
+    //      "succeed", the ledger would report ~30 GiB available, and the next
+    //      allocation would fail with the driver at 190 MiB free, 21 ms later.
+    //      Our free path returns a block to its band immediately.
     //
-    // Every H3 stage calls record_module_stream() on its weights, which is
-    // recordStream() on each tensor — necessary, because a peer lane's GEMM may
-    // still be reading them. The cost is that when those blocks are freed the
-    // caching allocator CANNOT hand them out again until the recorded events
-    // retire; they sit on the deferred list.
+    //   4. Reclaim AGAIN afterwards, to catch what the sync released.
     //
-    // So eviction "succeeds", the ledger correctly reports ~30 GiB available,
-    // and the very next allocation fails with the driver at 190 MiB free —
-    // 21 ms after the evict, with nothing having synchronised in between. The
-    // blocks were free in the ledger's sense and unusable in the allocator's.
-    //
-    // One sync per big eviction is nothing next to reloading a 12 GiB DiT, and
-    // this only runs when something large is actually being made room for.
-    if (freed > 0 && dev.is_cuda()) {
-        const c10::cuda::CUDAGuard g(dev);
-        c10::cuda::getCurrentCUDAStream(dev.index()).synchronize();
-    }
-    card.reclaim_pool_if_tight(need);
+    // What remains is a feasibility check. It cannot be answered wrongly now:
+    // available_bytes() counts bytes we handed out ourselves.
     if (card.available_bytes() < need)
         throw std::runtime_error(
-            std::string("CUDA out of memory: h3 ") + stage + " working set ("
+            std::string("ALLOCATOR FAILED — h3 ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
-            + ": eviction freed " + std::to_string(freed >> 20) + " MiB, only "
-            + std::to_string(card.available_bytes() >> 20) + " MiB available");
+            + ": only " + std::to_string(card.available_bytes() >> 20)
+            + " MiB available. This message is an INDICTMENT of the allocator, "
+              "not a resource report: the arena's entire job is to make room "
+              "when a request needs it, so reaching here means it did not.");
 }
 
 
@@ -396,12 +379,10 @@ void h3_text_emb_store(const std::string& key, const torch::Tensor& states,
     while (static_cast<int>(g_h3_emb.size()) > cap) g_h3_emb.pop_back();
 }
 
-// Peak-meter identity for the denoise. Keyed on the geometry that actually
-// drives the activation -- latent time/height/width -- so two clips of the same
-// shape share a measurement and a different shape gets its own.
-        "h3:dit_sample",
-        hash_shape({geo.lat_t, geo.lat_h, geo.lat_w, geo.audio_t})};
-}
+// The peak-meter identity for the denoise lived here, keying a measurement on
+// the geometry that drives the activation. Nothing measures activation peaks any
+// more: the arena serves a request when it arrives instead of sizing a
+// reservation from what a previous clip of the same shape happened to need.
 
 std::size_t h3_measured_keep_bytes(bool fp4_cores) {
     static std::mutex m;

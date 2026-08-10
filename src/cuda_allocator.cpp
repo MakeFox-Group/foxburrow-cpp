@@ -13,6 +13,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 
 namespace fb {
@@ -233,17 +234,11 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
             // taking over, the Ledger can own slots — same measure-first
             // pattern as place-ab/peak-ab. Displaced name from the victim
             // rows' tenants; sampled per refill (refills are rare).
+            std::uint64_t pre_bytes = 0;
+            foxburrow::ledger::TenantId vt = 0;
             if (!in_way.empty() && in_way[0].tag.tenant != 0) {
-                const auto vt = in_way[0].tag.tenant;
-                std::uint64_t inway_bytes = 0;
-                for (const auto& row : in_way) inway_bytes += row.len;
-                const auto led_bytes = s.led->tenant_bytes(vt);
-                spdlog::info("[slot-ab] dev={} refill: displaced tenant {} "
-                             "ledger_bytes={}MiB in_way={}MiB ({})",
-                             a->device(), vt, led_bytes >> 20,
-                             inway_bytes >> 20,
-                             led_bytes == inway_bytes ? "EXACT"
-                                                      : "partial-slot");
+                vt        = in_way[0].tag.tenant;
+                pre_bytes = s.led->tenant_bytes(vt);
             }
             for (const auto& row : in_way) {
                 const std::uintptr_t victim = s.base + row.off;
@@ -259,6 +254,30 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
                 }
                 s.tombstones.emplace(victim, row.len);
                 ++s.superseded;
+            }
+            // THE ABSORPTION RESHAPE (P6 step c): the slot renames WHOLESALE,
+            // so the Ledger must too — retire every distinct displaced tenant
+            // in full, not just the extents this claim collided with. The
+            // probe measured the gap (in_way fragments of 0-120 MiB against
+            // 1324 MiB tenants); retire_tenant is the wholesale primitive,
+            // host-tested since P1. Remnant extents' late DataPtr frees hit
+            // s.live and double-free harmlessly (Ledger::free of a Free
+            // extent answers false, ignored by design).
+            {
+                std::set<foxburrow::ledger::TenantId> victims;
+                for (const auto& row : in_way)
+                    if (row.tag.tenant != 0) victims.insert(row.tag.tenant);
+                for (const auto t : victims)
+                    (void)s.led->retire_tenant(t);
+                if (vt != 0) {
+                    const auto post = s.led->tenant_bytes(vt);
+                    spdlog::info("[slot-ab] dev={} refill: tenant {} "
+                                 "pre={}MiB post={}MiB ({})",
+                                 a->device(), vt, pre_bytes >> 20,
+                                 post >> 20,
+                                 post == 0 ? "WHOLESALE-EXACT"
+                                           : "REMNANT-BUG");
+                }
             }
             e = s.led->claim(addr - s.base, bytes, tag);
         }

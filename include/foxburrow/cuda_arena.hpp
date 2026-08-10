@@ -590,6 +590,16 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         laneheap_authority_ = on;
     }
+    // Ring absorption's observability gate: {count, total bytes} of the
+    // block-streaming ring entries — the last slot-shaped machinery the
+    // Ledger doesn't own. Read by [alloc-outcomes].
+    [[nodiscard]] std::pair<std::size_t, std::size_t>
+    ring_summary() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::size_t n = 0, b = 0;
+        for (const auto& r : rings_) { ++n; b += r.capacity(); }
+        return {n, b};
+    }
 
     // How often the stream machinery actually engaged. Counters, not opinions:
     // the deferral was assumed to be covering the streamed families for three

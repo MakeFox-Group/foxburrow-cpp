@@ -10,6 +10,7 @@
 #include <chrono>
 
 #include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — per-lane sync
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
@@ -184,16 +185,29 @@ void load_module_from_weights(Module& m,
     fb::WeightTenantScope _fb_tenant(
         !weights.label().empty() ? weights.label()
                                  : std::string(name != nullptr ? name : ""));
+    // CURRENT STREAM, NOT THE DEVICE -- on both of these.
+    //
+    // These two brackets exist to make the alloc/load timings below mean
+    // something and to guarantee this load's copies have landed before the
+    // caller touches the module. Both are properties of THIS thread's stream.
+    //
+    // torch::cuda::synchronize(index) waits for every stream on the card, so on
+    // a multi-lane device every component load blocked on every other lane's
+    // in-flight work -- and this is THE loading path, so that was every load of
+    // every engine. It also poisoned the numbers it was placed here to collect:
+    // a load reported the tail of somebody else's denoise as its own H2D time.
+    // (component_model.hpp measured that directly: 0.32 GiB/s against
+    // 4.98 GiB/s for identical work, the 15x being peer waiting.)
     allocate_storage_on(*m, device, dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     auto t1 = std::chrono::steady_clock::now();
     auto stats = weights.load_into(*m, device, dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     auto t2 = std::chrono::steady_clock::now();
     auto ms = [](auto a, auto b) {

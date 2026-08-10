@@ -421,13 +421,34 @@ void GpuRunner::loop() {
                         // adding a probe that calls .item<>() between the two
                         // stages inserts a sync and the frame comes out correct.
                         //
-                        // One sync per stage boundary, on the lane's own stream.
-                        // Stages already end with a device sync on every path
-                        // that times itself, so this is nearly free where it is
-                        // redundant and load-bearing where it is not.
+                        // One sync per stage boundary, ON THE LANE'S OWN STREAM
+                        // -- which is what this comment always said and what the
+                        // code did NOT do.
+                        //
+                        // torch::cuda::synchronize(dev) waits for EVERY stream on
+                        // the card. At one lane per device that is the same
+                        // thing. At four it means a stage cannot finish until
+                        // every OTHER lane's in-flight work finishes too, and
+                        // the tail sets the pace for all of them.
+                        //
+                        // MEASURED in production: sdxl_denoise_base "done in
+                        // 119051ms" on a card where that stage's own work is
+                        // ~2700ms, sitting behind a 186-second LTX dit_sample on
+                        // another lane. Users saw 7-12s of GPU time bill out as
+                        // minutes of wall clock, on a burrow that was not
+                        // overloaded -- it was serialised by its own barrier.
+                        //
+                        // The invariant here is narrow and it is per-lane: THIS
+                        // lane's kernels must have landed before the drain below
+                        // resets THIS lane's transient band. Other lanes own
+                        // other bands and are none of our business.
+                        //
+                        // component_model.hpp already learned this ("CURRENT
+                        // STREAM, NOT THE DEVICE" -- a 15x H2D gap that was peer
+                        // waiting, not bandwidth). The runner never did.
                         if (dev >= 0) {
                             c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
-                            torch::cuda::synchronize(dev);
+                            at::cuda::getCurrentCUDAStream(dev).synchronize();
                         }
                         // Reset the lane's transient band to empty. This is what
                         // stops fragmentation accumulating ACROSS stages: the

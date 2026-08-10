@@ -93,10 +93,22 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
     if (!mu || !dev.is_cuda()) return;
     // Publish OUR completion so the next holder can order against it. Recording
     // an event is an async enqueue — no host stall.
-    auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
-    {
+    //
+    // MUST NOT THROW: this runs from ~SharedModuleGuard, and on a poisoned
+    // context (device-side assert upstream) event creation throws
+    // c10::AcceleratorError — which from a destructor is std::terminate,
+    // turning one dying card into a dead daemon (measured: the v2 crash).
+    // The abandon path owns poisoned-context recovery; here we skip the
+    // fence and say so.
+    std::shared_ptr<c10::cuda::CUDAEvent> ev;
+    try {
+        ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
         c10::cuda::CUDAGuard g(dev);
         ev->record(c10::cuda::getCurrentCUDAStream(dev.index()));
+    } catch (const std::exception& e) {
+        spdlog::error("[guard] fence_release skipped on {} (context dying?): {}",
+                      dev.str(), e.what());
+        return;
     }
     std::lock_guard lk(shared_ev_mu());
     auto& slot = slot_for(mu);

@@ -2274,15 +2274,26 @@ Band::DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     if (!carved()) return {};
     std::lock_guard<std::mutex> lk(mu_);
     if (lane >= lanes_.size()) return {};
-    // P6 binding v1: the drain IS the heap's O(1) stage-boundary reset —
-    // plus purging its live-address routing for this lane so late frees
-    // (already tombstone-class under the band too) answer handled.
+    // P6 binding v3: reset ONLY when nothing is live. v2 blanket-reset here
+    // and re-served bytes that residual cross-stream readers still held
+    // (the fb-band 'left N MiB at boundary' class the Band never
+    // force-forgets either) — a device-side assert in the next stage's
+    // decode, context poisoned, terminate. With live blocks present the
+    // heap simply keeps going: buckets still reuse interior frees, the
+    // bump tail stays monotone until a genuinely clean boundary resets it.
     if (laneheap_authority_ && lane < kMaxLanes) {
-        lane_heap_[lane].reset();
-        for (auto it = lane_heap_live_.begin();
-             it != lane_heap_live_.end();)
-            it = (it->second.first == lane) ? lane_heap_live_.erase(it)
-                                       : std::next(it);
+        if (lane_heap_[lane].live() == 0) {
+            lane_heap_[lane].reset();
+            for (auto it = lane_heap_live_.begin();
+                 it != lane_heap_live_.end();)
+                it = (it->second.first == lane)
+                         ? lane_heap_live_.erase(it)
+                         : std::next(it);
+        } else {
+            spdlog::debug("[laneheap] dev={} lane={} boundary with {} MiB "
+                          "live — reset skipped (residual readers)",
+                          device_, lane, lane_heap_[lane].live() >> 20);
+        }
     }
     return lanes_[lane].drain();
 }

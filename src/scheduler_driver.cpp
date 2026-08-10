@@ -198,6 +198,49 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         }
     }
 
+    // ---- GROUP CAP: `video:1` -------------------------------------------
+    //
+    // A per-FAMILY cap cannot bound a SUM. `ltx:1` and `h3:1` are BOTH
+    // satisfied by running one LTX job and one H3 job at the same time, and
+    // that combination does not fit any card we own: measured on Glucose,
+    // h3_text 14,956 MiB + h3_dit 12,031 MiB = ~27 GiB of a 32 GiB card, with
+    // LTX admitted alongside it. The card reached device_free=84 MiB, eviction
+    // returned 0 MiB because nothing left was unpinned, and two user jobs
+    // bounced through their whole re-queue budget and failed.
+    //
+    // ONE video generation per card, whatever engine it belongs to. The group
+    // is a property of the family (kVideoFamilies) rather than a list spelled
+    // out here, so a new video engine is bounded the day it lands instead of
+    // the day someone remembers this gate exists.
+    //
+    // A type with no `video` entry is uncapped, exactly like the per-family
+    // keys above -- this changes nothing on a burrow that does not set it.
+    if (const auto group = family_group_key(family_from_string(fam));
+        !group.empty()) {
+        const std::string gkey(group);
+        const int glim = card.max_parallel_for(gkey);
+        if (glim >= 0) {
+            std::size_t running = 0;
+            std::string breakdown;
+            for (const ModelFamily vf : kVideoFamilies) {
+                const std::string vname(family_to_string(vf));
+                const std::size_t n = card.family_job_count(vname, pj->id());
+                if (n == 0) continue;
+                running += n;
+                if (!breakdown.empty()) breakdown += "+";
+                breakdown += vname + "x" + std::to_string(n);
+            }
+            if (running >= static_cast<std::size_t>(glim)) {
+                spdlog::info("[co-residency] defer job {} on cuda:{} — {} is in "
+                             "group '{}', which is at its limit ({} running [{}], "
+                             "max_parallel {})",
+                             pj->id(), card.cuda_index(), fam, gkey, running,
+                             breakdown, glim);
+                return false;
+            }
+        }
+    }
+
     // ---- THE BYTE GATE (plan step 6, item 6) -----------------------------
     //
     // The per-type caps above bound each FAMILY and nothing bounds their SUM.

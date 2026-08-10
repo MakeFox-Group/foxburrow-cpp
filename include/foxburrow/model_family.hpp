@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string>
 #include <string_view>
 
@@ -35,6 +36,36 @@ inline std::string_view family_to_string(ModelFamily f) {
         case ModelFamily::Unknown:
         default:                  return "unknown";
     }
+}
+
+// VIDEO FAMILIES — the ones whose working set is measured in tens of GiB.
+//
+// This exists because per-FAMILY caps cannot bound a SUM. `ltx:1` and `h3:1`
+// each admit one job and are both satisfied by running an LTX job and an H3 job
+// at the same time -- which on Glucose meant h3_text (14,956 MiB) + h3_dit
+// (12,031 MiB) + LTX on one 32 GiB card, `device_free=84 MiB`, and a teardown
+// that returned 0 MiB because there was nothing unpinned left to give.
+//
+// A card runs ONE video generation at a time. Group membership is a property of
+// the family, so it lives with the family rather than being spelled out at each
+// gate -- a new video engine joins by being listed here, not by every call site
+// remembering it exists.
+// THE list, so membership and enumeration cannot disagree: a gate that asks
+// "is this video?" and a gate that asks "what video work is running?" must
+// never be able to answer from different sets.
+inline constexpr std::array<ModelFamily, 2> kVideoFamilies{
+    ModelFamily::LTX, ModelFamily::MinimaxH3};
+
+inline bool family_is_video(ModelFamily f) {
+    for (ModelFamily v : kVideoFamilies)
+        if (v == f) return true;
+    return false;
+}
+
+// The cap key a family shares with its group, or empty when it is capped only
+// under its own name. Kept next to family_is_video so the two cannot drift.
+inline std::string_view family_group_key(ModelFamily f) {
+    return family_is_video(f) ? std::string_view{"video"} : std::string_view{};
 }
 
 inline ModelFamily family_from_string(std::string_view s) {

@@ -1,5 +1,6 @@
 #include "foxburrow/minimax_h3_text.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
@@ -274,6 +275,9 @@ H3VisionOutput MinimaxH3VisionImpl::forward(const torch::Tensor& patches,
 void MinimaxH3VisionImpl::load(SafetensorsFile& f, torch::Device device,
                                c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1) -- same rule as load_llm_resident
+    // below, and the vision tower loads through the same per-tensor path.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     int loaded = 0, missing = 0;
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
@@ -444,6 +448,21 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(SafetensorsFile& f,
                                                  torch::Device device,
                                                  c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1). This is the SINGLE LARGEST resident
+    // object the fleet loads -- 14,956 MiB of Qwen3-VL text encoder -- and it
+    // builds its device tensors with per-tensor .to(device) (AWQ/NVFP4-packed
+    // triples, so the uniform allocate_storage_on walk cannot reproduce the
+    // file). That is a reason for its own loop and NO reason to inherit the
+    // enclosing stage's lifetime.
+    //
+    // Untagged it was Transient: ~15 GiB offered a ~384 MiB lane band, missing,
+    // and falling through to the STOCK allocator on a card where the arena
+    // holds 30 of 32 GiB. Measured on Glucose: device_free=84 MiB with
+    // OOM-pre-teardown and OOM-post-teardown byte-identical, because none of
+    // the memory was the arena's to return. The same workload runs fine on a
+    // burrow with no arena, where stock owns the whole card -- which is exactly
+    // the shape of "the allocator made it worse".
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     int packed = 0, plain = 0, awq = 0, missing = 0;
 
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {

@@ -1,5 +1,6 @@
 #include "foxburrow/gemma3_encoder.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
@@ -216,6 +217,16 @@ Gemma3Config Gemma3EncoderImpl::config_from(SafetensorsFile& f) {
 
 void Gemma3EncoderImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1). LTX's Gemma 3 12B text encoder, the
+    // second-largest resident object the fleet loads, built per-tensor because
+    // the file is mixed fp8/NVFP4/bf16 and the uniform allocate_storage_on walk
+    // cannot reproduce it. Its own loop is justified; inheriting the enclosing
+    // stage's Transient lifetime was not -- that sent ~12 GiB to a lane band
+    // sized in hundreds of MiB, missed, and fell through to the stock allocator
+    // on a card whose arena already holds nearly all the VRAM. Same defect as
+    // the H3 text encoder; both are why LTX and H3 OOM'd on a 32 GiB card that
+    // runs the identical workload on a burrow with no arena.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     int loaded = 0, missing = 0, fp8n = 0, nvfp4n = 0;
 
     auto put = [&](torch::Tensor dst, const std::string& key) {

@@ -69,6 +69,14 @@ public:
     // steps 1-3) — abandoning under live stages is the corruption D52 closed.
     bool abandon_device(int device) noexcept;
 
+    // Tracer→Ledger step b A/B surface: the SHADOW Ledger's view of the
+    // device rendered in the approved map vocabulary (name=size [lifetime],
+    // free_space_hole, pending_free). Served additively next to the Tracer
+    // map so the two accountants can be diffed from live data; the Tracer
+    // map stays authoritative until the diff gate passes. Empty when the
+    // shadow has not minted on the device.
+    static std::vector<std::string> shadow_map_lines(int device);
+
     // Carve every enabled device. Must run AFTER the model inventory is known
     // (so band sizing is informed) and BEFORE any lane can capture a CUDA
     // graph: capture_begin with cudaStreamCaptureModeGlobal makes any later

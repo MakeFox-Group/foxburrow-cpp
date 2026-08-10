@@ -281,6 +281,54 @@ Arena* FbCudaAllocator::arena(int device) noexcept {
     return a.carved() ? &a : nullptr;
 }
 
+std::vector<std::string> FbCudaAllocator::shadow_map_lines(int device) {
+    std::vector<std::string> out;
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) return out;
+    const auto fmt = [](std::uint64_t b) -> std::string {
+        char buf[32];
+        if (b >= (1ull << 30))
+            std::snprintf(buf, sizeof buf, "%.1fgb", b / double(1ull << 30));
+        else if (b >= (1ull << 20))
+            std::snprintf(buf, sizeof buf, "%zumb", std::size_t(b >> 20));
+        else
+            std::snprintf(buf, sizeof buf, "%zukb", std::size_t(b >> 10));
+        return buf;
+    };
+    const char* lt_name[] = {"transient", "stage", "weights", "workspace",
+                             "foreign"};
+    for (const auto& r : s.led->occupancy()) {
+        using St = foxburrow::ledger::OccRow::State;
+        std::string name;
+        if (r.state == St::Free)        name = "free_space_hole";
+        else if (r.state == St::Parked) name = "pending_free";
+        else {
+            // Live object first (the owner directive), then the tenant's
+            // registered name, then an anonymous lane tag.
+            if (auto o = s.led->tenant_owner(r.tag.tenant).lock())
+                name = o->alloc_owner_name();
+            else if (auto n = s.led->tenant_name(r.tag.tenant))
+                name = *n;
+            else
+                name = "lane" + std::to_string(r.tag.lane) + "_anon";
+        }
+        std::string line = "  " + name + "=" + fmt(r.len);
+        if (r.state == St::Live) {
+            const auto li = static_cast<std::size_t>(r.tag.lifetime);
+            line += std::string(" [") +
+                    (li < 5 ? lt_name[li] : "unknown") + "]";
+        }
+        // Coalesce same-label runs like the Tracer map does.
+        if (!out.empty() && out.back().rfind("  " + name + "=", 0) == 0 &&
+            r.state != St::Live) {
+            continue;   // adjacent free/parked already merged by the Ledger
+        }
+        out.push_back(std::move(line));
+    }
+    return out;
+}
+
 bool FbCudaAllocator::abandon_device(int device) noexcept {
     if (device < 0 || device >= kMaxDevices) return false;
     const Span s = arenas_[device].abandon();

@@ -1951,12 +1951,23 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // So: honour the preference only when the decode can actually fit the
     // card's BUDGET once everything else is gone. Past that it is tile or fail,
     // and a tiled clip beats an infinite retry loop.
-    const std::size_t decode_ceiling = vcard.arena_total_vram();
+    // ACHIEVABLE, not total. The ceiling used to be arena_total_vram(), which
+    // answers a different question — what the card holds, not what eviction can
+    // actually reach. Under 4-lane co-residency the peers' mid-stage pins and
+    // the pending-free pool keep several GiB out of reach, so "20.9 GiB needed,
+    // card holds 31" passed the total check, evicted everything unpinned, freed
+    // nothing like enough, OOMed, requeued, and did it again — the run38/run40
+    // livelock, ~140 ms per lap, holding the ltx:1 slot the whole time.
+    // max_available_bytes() IS the achievable figure (free now + everything
+    // not pinned by a running stage); past it, it is tile or fail.
+    const std::size_t decode_ceiling = vreg ? vcard.max_available_bytes()
+                                            : vcard.arena_total_vram();
     const bool untiled_impossible = decode_ceiling > 0 && full_cost > decode_ceiling;
     if (untiled_impossible && !ltx_tiled_decode_allowed(device_.index())) {
-        spdlog::warn("[ltx] untiled decode needs {:.1f} GiB but cuda:{} tops out at "
-                     "{:.1f} GiB — TILING anyway (ltx_tiled_decode=false cannot be "
-                     "honoured; eviction does not create VRAM)",
+        spdlog::warn("[ltx] untiled decode needs {:.1f} GiB but cuda:{} can reach "
+                     "at most {:.1f} GiB after full eviction — TILING anyway "
+                     "(ltx_tiled_decode=false cannot be honoured; eviction does "
+                     "not create VRAM)",
                      full_cost / 1073741824.0, device_.index(),
                      decode_ceiling / 1073741824.0);
     }

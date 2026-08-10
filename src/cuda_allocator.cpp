@@ -266,6 +266,23 @@ Arena* FbCudaAllocator::arena(int device) noexcept {
     return a.carved() ? &a : nullptr;
 }
 
+bool FbCudaAllocator::abandon_device(int device) noexcept {
+    if (device < 0 || device >= kMaxDevices) return false;
+    const Span s = arenas_[device].abandon();
+    if (s.bytes == 0) return false;   // never carved, or already abandoned
+    // Best-effort only: on a genuinely dead context this errors and the
+    // context teardown reclaims the memory; on a merely-poisoned one it may
+    // succeed and hand the VRAM back to the driver now.
+    c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(device));
+    const cudaError_t err = cudaFree(reinterpret_cast<void*>(s.base));
+    if (err != cudaSuccess) cudaGetLastError();
+    spdlog::error("[fb-alloc] dev={} abandoned carve span {} MiB: cudaFree {}",
+                  device, s.bytes >> 20,
+                  err == cudaSuccess ? "returned it to the driver"
+                                     : cudaGetErrorName(err));
+    return true;
+}
+
 void FbCudaAllocator::set_workspace_grant(int device, std::size_t bytes) noexcept {
     if (device >= 0 && device < kMaxDevices) workspace_grant_[device] = bytes;
 }

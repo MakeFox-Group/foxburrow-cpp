@@ -60,6 +60,15 @@ public:
 
     [[nodiscard]] Arena* arena(int device) noexcept;
 
+    // abandon_device, the owner's half (design step 6 + entry point): runs
+    // Arena::abandon() (events discarded unqueried, allocate refuses,
+    // deallocate answers handled-dead) then best-effort cudaFrees the carve
+    // span — errors swallowed, a dead context's teardown reclaims the memory
+    // either way. Idempotent; returns whether this call did the teardown.
+    // CALLER QUIESCES LANES FIRST (docs/redesign/ABANDON_DEVICE_QUIESCE.md
+    // steps 1-3) — abandoning under live stages is the corruption D52 closed.
+    bool abandon_device(int device) noexcept;
+
     // Carve every enabled device. Must run AFTER the model inventory is known
     // (so band sizing is informed) and BEFORE any lane can capture a CUDA
     // graph: capture_begin with cudaStreamCaptureModeGlobal makes any later

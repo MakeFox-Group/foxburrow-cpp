@@ -562,9 +562,10 @@ public:
     // not destroyed or pooled — context teardown reclaims them), forget the
     // pending flow, and mark the arena abandoned so allocate() refuses and
     // deallocate() answers handled-dead. Freeing the driver span is the
-    // OWNER's step (FbCudaAllocator), after this. Returns the span bytes the
-    // owner may now free. Idempotent; caller quiesces lanes FIRST.
-    std::size_t abandon() noexcept;
+    // OWNER's step (FbCudaAllocator::abandon_device), after this. Returns the
+    // driver span the owner may now free ({} = not carved / already
+    // abandoned). Idempotent; caller quiesces lanes FIRST.
+    Span abandon() noexcept;
     [[nodiscard]] bool abandoned() const noexcept {
         return abandoned_.load(std::memory_order_acquire);
     }

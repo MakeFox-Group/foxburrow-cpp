@@ -2046,11 +2046,11 @@ std::size_t Arena::poisoned_bytes() const noexcept {
     return poisoned_bytes_;
 }
 
-std::size_t Arena::abandon() noexcept {
+Span Arena::abandon() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (!carved_.load(std::memory_order_acquire) ||
         abandoned_.load(std::memory_order_acquire))
-        return 0;
+        return {};
     // Events are dropped, never queried, destroyed or pooled: on a poisoned
     // context a query can hang or lie, and the handles die with the context.
     std::size_t events = event_pool_.size();
@@ -2066,7 +2066,7 @@ std::size_t Arena::abandon() noexcept {
                   "unqueried, {} MiB parked bytes written off; span of {} MiB "
                   "is the owner's to free", device_, events, parked >> 20,
                   span_.bytes >> 20);
-    return span_.bytes;
+    return span_;
 }
 
 bool Arena::deallocate(std::uintptr_t base) noexcept {

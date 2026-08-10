@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/cuda_arena.hpp"      // WeightTenantScope — names the layer rings
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weights.hpp"
@@ -119,6 +120,11 @@ struct Qwen3StreamingSource {
     // Resolved by the dispatcher from the per-GPU INI `prefetch_depth`
     // and passed through ZImagePipeline at load_qwen() time.
     int prefetch_depth = 0;
+    // Component these streamed layers belong to, as residency files it. Captured
+    // in set_streaming_source (inside the ComponentStore's tenant scope), not
+    // supplied by callers -- the prefetcher is built lazily in forward() where
+    // that scope is long gone. See DiTStreamingSource::tenant.
+    std::string tenant;
     bool enabled() const { return file != nullptr; }
 };
 
@@ -200,7 +206,14 @@ struct Qwen3ModelImpl : torch::nn::Module {
 
     // If set, decoder layers stream their weights from pinned host RAM on
     // demand (one layer resident at a time, ~200 MiB instead of 7.3 GiB).
-    void set_streaming_source(Qwen3StreamingSource src) { streamer_ = std::move(src); }
+    // Tenant captured here for the same reason as the DiT's: every caller is a
+    // ComponentStore loader lambda, so the name is ambient at this point and
+    // gone by the time forward() builds the prefetcher.
+    void set_streaming_source(Qwen3StreamingSource src) {
+        streamer_ = std::move(src);
+        if (streamer_.tenant.empty())
+            streamer_.tenant = fb::WeightTenantScope::current();
+    }
     Qwen3StreamingSource streamer_;
     // Forward declared so the header doesn't drag in cuda_runtime; lives in
     // qwen3_encoder.cpp with the rest of the streaming machinery.

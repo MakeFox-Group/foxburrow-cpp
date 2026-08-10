@@ -732,10 +732,18 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     return p;
 }
 
-bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes) {
+bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes,
+                        const std::string& tenant) {
     if (!carved() || depth == 0 || entry_bytes == 0) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& r : rings_) if (r.key() == key) return true;
+    for (auto& r : rings_) {
+        if (r.key() != key) continue;
+        // Idempotent, but adopt a tenant if this call supplies one and the ring
+        // is still anonymous. The ring is claimed lazily on the first block,
+        // which can happen before the owner has a name to give.
+        if (r.tenant().empty() && !tenant.empty()) r.set_tenant(tenant);
+        return true;
+    }
 
     const std::size_t want = align_up(entry_bytes, kSlotAlign) * depth;
     auto span = weights_.alloc(want, Band::Grow::Low);
@@ -747,9 +755,21 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
     }
     if (!span) return false;
     rings_.emplace_back(key, *span, depth, align_up(entry_bytes, kSlotAlign));
-    spdlog::info("[fb-ring] dev={} key=0x{:x} depth={} entry={} MiB total={} MiB",
-                 device_, key, depth, entry_bytes >> 20, span->bytes >> 20);
+    rings_.back().set_tenant(tenant);
+    spdlog::info("[fb-ring] dev={} key=0x{:x} depth={} entry={} MiB total={} MiB "
+                 "tenant={}",
+                 device_, key, depth, entry_bytes >> 20, span->bytes >> 20,
+                 tenant.empty() ? "<unattributed>" : tenant.c_str());
     return true;
+}
+
+std::size_t Arena::ring_bytes_for_tenant(const std::string& tenant) const noexcept {
+    if (!carved() || tenant.empty()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    std::size_t n = 0;
+    for (const auto& r : rings_)
+        if (r.tenant() == tenant) n += r.capacity();
+    return n;
 }
 
 // WHICH RING THIS THREAD IS FILLING IS PER-THREAD STATE, exactly like the

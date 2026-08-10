@@ -2,6 +2,7 @@
 
 #include "foxburrow/weights.hpp"
 
+#include "foxburrow/cuda_arena.hpp"      // WeightTenantScope — names the block rings
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/qwen3_encoder.hpp"   // for RMSNorm
 #include "foxburrow/safetensors.hpp"
@@ -48,6 +49,16 @@ struct DiTStreamingSource {
     // Resolved by the dispatcher from the per-GPU INI value
     // (`[GPU-...] prefetch_depth`) falling back to `[defaults] prefetch_depth`.
     int prefetch_depth = 0;
+    // Component this DiT's streamed blocks belong to, as residency files it
+    // (component_tenant(label, subkind)). Set by the pipeline while the
+    // ComponentStore's WeightTenantScope is open -- the prefetcher itself is
+    // built lazily inside forward(), where that scope is long gone, so the name
+    // has to be carried here rather than read from the ambient scope.
+    //
+    // Attributes the block rings to the component so reclaim can price an
+    // eviction correctly: dropping this DiT returns its slot bytes AND its ring
+    // span, and those rings are gigabytes.
+    std::string tenant;
     bool enabled() const { return file != nullptr; }
 };
 
@@ -209,7 +220,18 @@ struct S3DiTImpl : torch::nn::Module {
 
     // Install a streaming source. When set, block weights are streamed in/out
     // around each block forward instead of held resident.
-    void set_streaming_source(DiTStreamingSource src) { streamer_ = std::move(src); }
+    // CAPTURE THE TENANT HERE, not in the callers.
+    //
+    // Every caller of this is a ComponentStore loader lambda, which runs inside
+    // materialise's WeightTenantScope -- so the name is ambient right now and is
+    // gone by the time forward() lazily builds the BlockPrefetcher. Reading it
+    // at this one point names the rings for every pipeline that streams a DiT,
+    // with no per-pipeline edit to forget.
+    void set_streaming_source(DiTStreamingSource src) {
+        streamer_ = std::move(src);
+        if (streamer_.tenant.empty())
+            streamer_.tenant = fb::WeightTenantScope::current();
+    }
     // Replace the LoRA list applied at each block stream-load (mutates the
     // existing streamer). Cheap — takes effect on the next forward.
     void set_streamer_loras(std::vector<ZImageLora> loras) {

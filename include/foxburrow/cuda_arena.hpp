@@ -333,6 +333,19 @@ public:
     [[nodiscard]] LayoutKey     key()   const noexcept { return key_; }
     [[nodiscard]] Span          span()  const noexcept { return span_; }
     [[nodiscard]] std::uint32_t depth() const noexcept { return depth_; }
+    // WHO THESE BYTES BELONG TO -- the same tenant string a slot carries, so
+    // ring memory can be attributed to a component instead of being an
+    // anonymous standing reservation.
+    //
+    // This does NOT make a ring directly freeable by a reclaiming thread. The
+    // entries hold the live weights of a module that stays cached between jobs,
+    // so the only safe release is still the owner's (BlockPrefetcher's
+    // destructor, when the component store drops the module). What the tenant
+    // buys is ACCOUNTING: reclaim can see that evicting this component returns
+    // its ring span too, so it stops after the right number of victims instead
+    // of under-counting by gigabytes and taking more than it needed.
+    [[nodiscard]] const std::string& tenant() const noexcept { return tenant_; }
+    void set_tenant(std::string t) noexcept { tenant_ = std::move(t); }
     [[nodiscard]] std::size_t   entry_bytes() const noexcept { return entry_bytes_; }
     [[nodiscard]] std::size_t   capacity()    const noexcept { return span_.bytes; }
     [[nodiscard]] bool          owns(std::uintptr_t p) const noexcept {
@@ -363,6 +376,7 @@ private:
     std::size_t              entry_bytes_ = 0;
     std::vector<std::size_t> bump_;
     std::uint32_t            active_ = kNoEntry;
+    std::string              tenant_;
 };
 
 class WeightSlot {
@@ -597,7 +611,21 @@ public:
     // component costs its ring ONCE for the life of the process rather than per
     // job. Returns false when the arena cannot find the span, and the caller
     // falls back to ordinary band allocations -- slower, but correct.
-    bool ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes);
+    // `tenant` names the component these entries belong to -- see
+    // RingSlot::tenant(). Empty is allowed and means "unattributed": the ring
+    // still works, it just does not show up in the per-tenant accounting, so a
+    // reclaim that evicts its owner will under-count what it got back.
+    bool ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes,
+                     const std::string& tenant = {});
+
+    // Ring bytes held on behalf of one tenant. Zero when it holds none.
+    //
+    // This is the number reclaim was missing. Evicting a component drops its
+    // module, which destroys its BlockPrefetcher, which hands back every ring
+    // it created -- so the bytes an eviction actually frees are the tenant's
+    // slot capacity PLUS this. Without it, reclaim priced a 1 GiB component at
+    // 1 GiB when taking it really returned 4, and kept evicting.
+    [[nodiscard]] std::size_t ring_bytes_for_tenant(const std::string& tenant) const noexcept;
 
     // Bracket one block's fill. Between these, Weights/Ring allocations on this
     // thread come from the ring entry for `block_index` and cost nothing.

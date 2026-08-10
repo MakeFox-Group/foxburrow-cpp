@@ -1530,7 +1530,20 @@ int main(int argc, char** argv) {
                     // only ever freed SDXL's slots, which is precisely the
                     // blindness this hook exists to remove.
                     if (e.tenant.empty()) continue;
-                    out.emplace_back(e.tenant, e.bytes);
+                    // PRICE THE RINGS TOO. Evicting a component drops its
+                    // module, which destroys its BlockPrefetcher, which hands
+                    // back every ring it claimed -- so what this eviction is
+                    // WORTH is the residency bytes plus that span, and the
+                    // rings are the larger half for a streamed DiT (measured:
+                    // 3,744 MiB across four rings on an 11.8 GiB card).
+                    //
+                    // Reported as one number because reclaim sorts victims by
+                    // it and stops once the target is met. Under-reporting made
+                    // it take several components when one would have done.
+                    std::size_t bytes = e.bytes;
+                    if (auto* a = card.arena())
+                        bytes += a->ring_bytes_for_tenant(e.tenant);
+                    out.emplace_back(e.tenant, bytes);
                 }
                 return;
             }

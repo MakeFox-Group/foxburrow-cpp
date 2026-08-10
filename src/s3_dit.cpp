@@ -972,6 +972,10 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     if (streamer_.enabled() && !prefetcher_) {
         prefetcher_ = std::make_unique<BlockPrefetcher>(
             streamer_.device, streamer_.dtype);
+        // BEFORE the first configure_lookahead: rings are claimed there, and a
+        // ring carved without a name is invisible to the per-tenant accounting
+        // until something re-claims it.
+        prefetcher_->set_tenant(streamer_.tenant);
         if (streamer_.host) prefetcher_->configure_host(streamer_.host.get(), streamer_.mapper);
         else                prefetcher_->configure(streamer_.file, streamer_.mapper);
         // Per-GPU INI value (resolved by the dispatcher into

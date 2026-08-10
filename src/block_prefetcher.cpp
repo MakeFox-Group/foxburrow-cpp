@@ -171,7 +171,7 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& loaded_block, int r
     const auto lay = foxburrow::module_layout(loaded_block, dtype_);
     const auto depth = static_cast<std::uint32_t>(lookahead_ + 1);
     const std::size_t entry = std::max<std::size_t>(lay.bytes, 1);
-    if (arena->ensure_ring(lay.hash, depth, entry)) {
+    if (arena->ensure_ring(lay.hash, depth, entry, tenant_)) {
         ring_bytes_[lay.hash] = entry;
     } else {
         ring_bytes_.erase(lay.hash);
@@ -342,7 +342,7 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
                 // is still there this is a lock and a scan over a few entries.
                 (void)arena->ensure_ring(lay.hash,
                                          static_cast<std::uint32_t>(lookahead_ + 1),
-                                         it->second);
+                                         it->second, tenant_);
                 arena->begin_ring_block(lay.hash, block_seq_);
                 _ring.a = arena;
             }

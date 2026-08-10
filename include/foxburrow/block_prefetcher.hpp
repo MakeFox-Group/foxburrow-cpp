@@ -92,6 +92,20 @@ public:
     // -- only meaningful once the weights are actually there.
     void configure_lookahead(torch::nn::Module& loaded_block, int requested = 0);
 
+    // Name the component whose blocks this prefetcher streams, so the rings it
+    // claims are attributable instead of anonymous standing reservations.
+    //
+    // Must be the SAME string residency files the component under --
+    // component_tenant(label, subkind) -- because that is what reclaim matches
+    // on when it prices a victim. Set it BEFORE the first block loads; rings are
+    // claimed lazily on the first configure_lookahead and a ring that is
+    // anonymous when carved adopts the name on the next call, but until then it
+    // is invisible to the accounting.
+    //
+    // Optional. Empty leaves the rings unattributed, which is the pre-existing
+    // behaviour and costs only accuracy in what an eviction is worth.
+    void set_tenant(std::string t) { tenant_ = std::move(t); }
+
     int  lookahead() const { return lookahead_; }
     void set_lookahead(int n);   // manual override (mostly for benching)
 
@@ -186,6 +200,7 @@ private:
     //
     // Keyed as the underlying integer type so this header pulls in no allocator
     // dependency.
+    std::string        tenant_;   // component these rings belong to; may be empty
     std::unordered_map<std::uint64_t, std::size_t> ring_bytes_;
     std::uint64_t      block_seq_ = 0;
     std::optional<at::cuda::CUDAStream> copy_stream_;  // lazy: needs a CUDA context

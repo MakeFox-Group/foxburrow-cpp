@@ -726,6 +726,8 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
             streamer_.device, streamer_.dtype);
         // No mapper needed for the callback variant — stream_load_qwen_layer
         // composes its own keys.
+        // Named BEFORE configure_lookahead, which is where the ring is claimed.
+        prefetcher_->set_tenant(streamer_.tenant);
         prefetcher_->configure(streamer_.file, /*mapper=*/{});
         prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
     }
@@ -830,6 +832,7 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
     if (streamer_.enabled() && !prefetcher_ && N > 0) {
         prefetcher_ = std::make_unique<BlockPrefetcher>(
             streamer_.device, streamer_.dtype);
+        prefetcher_->set_tenant(streamer_.tenant);
         prefetcher_->configure(streamer_.file, /*mapper=*/{});
         prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
     }
@@ -918,6 +921,7 @@ torch::Tensor Qwen3ModelImpl::encode_embeds_mrope(
 
     if (streamer_.enabled() && !prefetcher_ && N > 0) {
         prefetcher_ = std::make_unique<BlockPrefetcher>(streamer_.device, streamer_.dtype);
+        prefetcher_->set_tenant(streamer_.tenant);
         prefetcher_->configure(streamer_.file, /*mapper=*/{});
         prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
     }

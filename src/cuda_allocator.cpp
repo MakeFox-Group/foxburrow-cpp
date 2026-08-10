@@ -88,6 +88,11 @@ struct ShadowDomain {
     foxburrow::LaneHeap heap[kWmLanes];
     bool heap_sized[kWmLanes]{};
     std::uint64_t heap_served = 0, heap_escalated = 0;
+    // Region-sizing measurement (the 44-50% serve rate's follow-through):
+    // at every escalation, the live+request sum is the region size that
+    // WOULD have served it. The running max per lane is what the binding
+    // sizes regions from — measured want, not band inheritance.
+    std::uint64_t heap_want_peak[kWmLanes]{};
     // Arena address → (lane, heap offset) for served replays, so real frees
     // and lane drains reach the right shadow heap entry.
     std::unordered_map<std::uintptr_t, std::pair<std::uint32_t, std::uint64_t>>
@@ -162,6 +167,9 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
                     s.heap_by_addr[addr] = {lane, *ho};
                 } else {
                     ++s.heap_escalated;
+                    s.heap_want_peak[lane] = std::max(
+                        s.heap_want_peak[lane],
+                        s.heap[lane].live() + bytes);
                 }
             }
         }
@@ -388,6 +396,14 @@ FbCudaAllocator::shadow_heap_score(int device) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     return {s.heap_served, s.heap_escalated};
+}
+
+std::uint64_t FbCudaAllocator::shadow_heap_want_peak(int device) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::uint64_t m = 0;
+    for (const auto w : s.heap_want_peak) m = std::max(m, w);
+    return m;
 }
 
 std::uint64_t FbCudaAllocator::shadow_free_contiguous(int device) {

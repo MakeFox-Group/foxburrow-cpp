@@ -315,13 +315,14 @@ int main(int argc, char** argv) {
                             "[alloc-outcomes] dev={} stock_falls=+{} "
                             "(ledger_would_fit=+{}) stock_bytes=+{}MiB "
                             "arena_largest_free={}MiB ledger_free_contig={}MiB "
-                            "laneheap={}/{} served",
+                            "laneheap={}/{} served want_peak={}MiB",
                             d, ss.falls - prev_falls[d],
                             ss.ledger_would_fit - prev_fit[d],
                             (ss.bytes - prev_bytes[d]) >> 20,
                             a->max_contiguous_bytes() >> 20,
                             fb::FbCudaAllocator::shadow_free_contiguous(d) >> 20,
-                            hs, hs + he);
+                            hs, hs + he,
+                            fb::FbCudaAllocator::shadow_heap_want_peak(d) >> 20);
                         prev_falls[d] = ss.falls;
                         prev_bytes[d] = ss.bytes;
                         prev_fit[d]   = ss.ledger_would_fit;

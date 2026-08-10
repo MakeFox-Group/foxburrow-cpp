@@ -104,6 +104,9 @@ public:
     // escalated = the heap (at today's lane-band size) would have needed a
     // Ledger re-grant. The binding's go/no-go number.
     static std::pair<std::uint64_t, std::uint64_t> shadow_heap_score(int device);
+    // The largest region a lane WANTED (live+request at escalation, max over
+    // lanes) — what the binding sizes regions from.
+    static std::uint64_t shadow_heap_want_peak(int device);
 
     // Carve every enabled device. Must run AFTER the model inventory is known
     // (so band sizing is informed) and BEFORE any lane can capture a CUDA

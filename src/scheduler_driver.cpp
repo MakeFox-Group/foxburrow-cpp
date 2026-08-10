@@ -198,6 +198,50 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         }
     }
 
+    // ---- THE BYTE GATE (plan step 6, item 6) -----------------------------
+    //
+    // The per-type caps above bound each FAMILY and nothing bounds their SUM.
+    // Four SDXL lanes plus LTX plus Anima plus H3 is six working sets admitted
+    // onto one card, and H3 alone wants ~22 GiB of 31.
+    //
+    // MEASURED on Glucose: 21 failed user jobs in twenty minutes, all of them
+    // OOM on h3_dit_sample / h3_text_encode / ltx_vae_decode, with the arena at
+    // middle[21759/24714MiB live] and a 2209 MiB transient unable to land. No
+    // allocator behaviour makes that fit. The INI's own comment predicted it --
+    // "sharing the card with SDXL/Anima/LTX residency would make every OOM
+    // ambiguous between 'the new engine is wrong' and 'the card was full'".
+    //
+    // WHAT THIS GATE MUST NOT DO is defer work a card could run by evicting the
+    // last job's model. A single-lane card holds exactly one job's models and
+    // replaces them every time; that is correct, it costs a reload, and that
+    // card should fly. An earlier attempt at this gate used would_need() > 0,
+    // which is true on such a card ALWAYS -- it would have wedged it completely.
+    //
+    // seatable_bytes() draws the line in the right place: free, PLUS everything
+    // resident that no live stage is reading. The last job's model is unpinned
+    // and therefore seatable; a peer's mid-forward working set is pinned and
+    // therefore not. Admit when the job fits that, defer when it does not, and
+    // never charge a job for memory it can legitimately take.
+    //
+    // Deferring is cheap and self-correcting -- the job re-offers next tick and
+    // lands the moment a peer finishes. Admitting an unfittable job is not: it
+    // burns the retry budget and fails the job outright.
+    if (const auto* a = card.arena(); a != nullptr) {
+        const std::size_t cost = pj->expected_vram_cost(card);
+        const std::string model = pj->primary_model().label;
+        if (cost > 0 && !card.model_committed(model, pj->id())) {
+            const std::size_t seatable = a->seatable_bytes();
+            if (cost > seatable) {
+                spdlog::info("[co-residency] defer job {} on cuda:{} — needs {} MiB, "
+                             "card can seat {} MiB without disturbing a running "
+                             "stage ({} live peers)",
+                             pj->id(), card.cuda_index(), cost >> 20,
+                             seatable >> 20, card.inflight_stages());
+                return false;
+            }
+        }
+    }
+
     // Recorded for the per-type counting above and for /vram visibility. The
     // BYTES are nominal now: nothing refuses on them, so an inexact figure
     // costs nothing, and the model identity keeps same-checkpoint jobs from

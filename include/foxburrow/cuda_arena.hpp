@@ -587,6 +587,29 @@ public:
     // shattered middle and then fail the allocation 32 times in a second.
     [[nodiscard]] std::size_t max_contiguous_bytes() const noexcept;
 
+    // WHAT THIS CARD CAN SEAT WITHOUT DISTURBING A RUNNING STAGE.
+    //
+    // Free bytes, plus everything resident that no live stage is reading. It is
+    // the admission question, and it is none of the other three:
+    //
+    //   admissible_bytes()  free RIGHT NOW -- too strict. On a single-lane card
+    //                       the previous job's model is always resident, so
+    //                       gating on this defers every job forever. Evicting it
+    //                       is correct and free; that card should fly.
+    //   max_admissible()    the ceiling with only POLICY pins subtracted -- too
+    //                       loose for admission. It answers "could this card ever
+    //                       run this", and says yes while four peers are mid-
+    //                       forward on the memory.
+    //   would_need()        a deficit, capped at what reclaim can reach. Says how
+    //                       far short, not whether the shortfall is somebody's
+    //                       live working set.
+    //
+    // The distinction that matters is between evicting the LAST job's model
+    // (correct, cheap, what a one-lane card does every time) and evicting a
+    // CONCURRENT peer's (thrash, and on an oversubscribed card, failure). Stage
+    // pins mark the second: a pin means a live forward is reading those bytes.
+    [[nodiscard]] std::size_t seatable_bytes() const noexcept;
+
     // ---- feasibility -----------------------------------------------------
     //
     // "Could this EVER fit here, after giving up everything giveable?"

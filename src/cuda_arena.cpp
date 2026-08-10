@@ -1824,6 +1824,24 @@ std::size_t Arena::admissible_bytes() const noexcept {
     return mid + wts;
 }
 
+std::size_t Arena::seatable_bytes() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    // Free on the two bands a weight or a large activation can reach...
+    std::size_t n = (middle_.capacity() - middle_.live())
+                  + (weights_.capacity() - weights_.live());
+    // ...plus every slot no live stage is holding. A slot with pins == 0 is a
+    // model nobody is reading: displacing it costs a reload and nothing else,
+    // which is exactly what a card is supposed to do between jobs.
+    for (const auto& sl : slots_)
+        if (sl.occupied() && sl.pins() == 0) n += sl.capacity();
+    // Rings nobody is filling belong to a component that can be dropped, and
+    // dropping it returns the span (BlockPrefetcher's destructor).
+    for (const auto& r : rings_)
+        if (!r.filling()) n += r.capacity();
+    return n;
+}
+
 std::size_t Arena::max_contiguous_bytes() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);

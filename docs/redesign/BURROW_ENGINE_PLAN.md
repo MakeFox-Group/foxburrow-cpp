@@ -1214,6 +1214,22 @@ question answered with a named cause; host accounting reconciles against
 `/proc` ground truth.
 
 ### P2 — Planner + Reservations (daemon) + bot conformance (B1–B6)
+
+**Progress 2026-08-10.** The bot B-list is COMPLETE (B1 52f2544, B2
+addb7c8, B3 d96033e, B4 7eea579, B5 ea71e28; B6 verified — the free
+formula survives reservations iff the Planner reports reservation-held
+GPUs as NOT idle, now a hard obligation). Daemon-side: the refusal
+vocabulary is live (retry_after_ms on transient refusals; wont_fit_forever
+on structural — dormant against pre-B5 bots, which pre-filter pixels),
+D57 and D58 landed. Three BRIDGE mitigations restored video service on
+glucose ahead of the Planner (each is subsumed by P2/P3 proper): the LTX
+untiled ceiling now uses achievable-after-eviction, carve bands are sized
+per card (carve_all was handing Arena::carve the shared request — only
+capacity survived via the Span), and the decode tiles when eviction
+demonstrably fails to clear the untiled room instead of entering the
+OOM-requeue loop. Validated end-to-end: the 768×448×121f LTX job that
+livelocked since run38 completes, healthy output, zero shadow
+divergences.
 Admission, placement, placement-form, and tiling decisions from profiles +
 reservations; queue-derived reconciliation; Planner-derived advertisement;
 Ledger becomes authoritative for allocation (stock fallback off, per card).

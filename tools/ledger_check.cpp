@@ -6,6 +6,7 @@
 // Built as part of the default target ON PURPOSE so it cannot rot silently.
 
 #include "foxburrow/eviction_market.hpp"
+#include "foxburrow/lane_heap.hpp"
 #include "foxburrow/ledger.hpp"
 #include "foxburrow/profile_store.hpp"
 #include "foxburrow/reservation.hpp"
@@ -244,6 +245,47 @@ void test_max_feasible_pixels() {
     row("sdxl", "sdxl_text_encode", 0, 60ull << 30);
     check(ps.max_feasible_pixels("sdxl", 30ull << 30) >= 1048576,
           "bucket-0 stages do not veto");
+}
+
+// LaneHeap (P6 §5.5): reuse-first, bump fallback, O(1) reset.
+void test_lane_heap() {
+    foxburrow::LaneHeap h(8 * MiB);
+    auto a = h.alloc(1 * MiB);
+    auto b = h.alloc(2 * MiB);
+    check(a && *a == 0 && b && *b == 1 * MiB, "bump allocates in order");
+    check(h.live() == 3 * MiB && h.extent() == 3 * MiB, "live and extent track");
+    check(h.free(*a), "free known offset");
+    check(!h.free(*a), "double free refused");
+    check(!h.free(12345), "unknown offset refused");
+    // Reuse: a 1 MiB request finds the freed 1 MiB block, not the bump tail.
+    auto c = h.alloc(1 * MiB);
+    check(c && *c == 0 && h.extent() == 3 * MiB, "interior reuse costs no extent");
+    // Split: free the 2 MiB block, take 512 KiB from it — remainder reusable.
+    check(h.free(*b), "free b");
+    auto d = h.alloc(512 * 1024);
+    check(d && *d == 1 * MiB, "split serves from the freed block's base");
+    auto e = h.alloc(512 * 1024);
+    check(e && *e < 3 * MiB, "split remainder is reusable (no extent growth)");
+    check(h.extent() == 3 * MiB, "still no bump growth after splits");
+    // Peak is high-water live.
+    check(h.peak() >= 3 * MiB, "peak recorded the high water");
+    // Bucket boundary: a 768 KiB free block must satisfy smaller requests.
+    auto f = h.alloc(768 * 1024);
+    check(f.has_value(), "768KiB allocates");
+    check(h.free(*f), "free 768KiB");
+    auto g = h.alloc(512 * 1024);
+    check(g.has_value(), "smaller request can reuse an odd-size block");
+    // Reset forgets everything in O(1); capacity survives.
+    h.reset();
+    check(h.live() == 0 && h.extent() == 0 && h.peak() == 0, "reset zeroes");
+    auto i = h.alloc(4 * MiB);
+    check(i && *i == 0, "post-reset bump starts at the base");
+    // Exhaustion answers nullopt (escalation is the caller's move).
+    check(!h.alloc(8 * MiB).has_value(), "oversize refused");
+    // Region re-grant.
+    h.reset_region(16 * MiB);
+    check(h.capacity() == 16 * MiB && h.alloc(12 * MiB).has_value(),
+          "re-grant grows the region");
 }
 
 // Placement probes (P6): peek forms answer WITHOUT mutating, and agree with
@@ -515,6 +557,7 @@ int main() {
     test_max_feasible_pixels();
     test_tenant_owner();
     test_peek_alloc();
+    test_lane_heap();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

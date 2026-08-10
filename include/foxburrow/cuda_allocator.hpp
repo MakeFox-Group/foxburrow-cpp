@@ -100,6 +100,10 @@ public:
                     std::memory_order_relaxed)};
     }
     static std::uint64_t shadow_free_contiguous(int device);
+    // P6 §5.5 LaneHeap shadow score: {served, escalated} transient replays —
+    // escalated = the heap (at today's lane-band size) would have needed a
+    // Ledger re-grant. The binding's go/no-go number.
+    static std::pair<std::uint64_t, std::uint64_t> shadow_heap_score(int device);
 
     // Carve every enabled device. Must run AFTER the model inventory is known
     // (so band sizing is informed) and BEFORE any lane can capture a CUDA

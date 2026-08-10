@@ -2,6 +2,7 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 
+#include "foxburrow/lane_heap.hpp"   // P6 §5.5 shadow replay
 #include "foxburrow/ledger.hpp"   // P1 shadow: every arena mint/free mirrored
 
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream / getDefaultCUDAStream
@@ -79,6 +80,18 @@ struct ShadowDomain {
     std::uint64_t lane_peak[kWmLanes]{};
     // P6 step a placement-parity counters (see shadow_mint).
     std::uint64_t place_agree = 0, place_diverge = 0;
+    // P6 §5.5 LaneHeap SHADOW: one heap per lane, sized from the arena's
+    // own lane band, replaying every transient mint/free and reset at the
+    // lane drain — scoring the heap's fit-rate against real traffic BEFORE
+    // any binding exists. served/escalated are the numbers the binding's
+    // go/no-go reads (escalated = would have needed a Ledger re-grant).
+    foxburrow::LaneHeap heap[kWmLanes];
+    bool heap_sized[kWmLanes]{};
+    std::uint64_t heap_served = 0, heap_escalated = 0;
+    // Arena address → (lane, heap offset) for served replays, so real frees
+    // and lane drains reach the right shadow heap entry.
+    std::unordered_map<std::uintptr_t, std::pair<std::uint32_t, std::uint64_t>>
+        heap_by_addr;
     // Addresses whose extents the shadow force-released to mirror an in-place
     // slot refill (see shadow_mint). The superseded module's DataPtr frees
     // arrive AFTER the refill by design; a tombstoned free is expected and
@@ -133,6 +146,25 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
     if (lane < ShadowDomain::kWmLanes) {
         s.lane_live[lane] += bytes;
         s.lane_peak[lane] = std::max(s.lane_peak[lane], s.lane_live[lane]);
+        // LaneHeap shadow: replay every transient through the heap that
+        // would own it under §5.5, sized from the arena's own lane band.
+        if (lt == Lifetime::Transient) {
+            if (!s.heap_sized[lane]) {
+                const Span band = a->preferred_band_span(lt, lane);
+                if (band.bytes > 0) {
+                    s.heap[lane].reset_region(band.bytes);
+                    s.heap_sized[lane] = true;
+                }
+            }
+            if (s.heap_sized[lane]) {
+                if (const auto ho = s.heap[lane].alloc(bytes)) {
+                    ++s.heap_served;
+                    s.heap_by_addr[addr] = {lane, *ho};
+                } else {
+                    ++s.heap_escalated;
+                }
+            }
+        }
     }
     // P6 step a — placement parity probe: where would the Ledger's OWN
     // best-fit have put this, versus where the arena actually did? Counted,
@@ -243,6 +275,14 @@ void shadow_lane_drain(int device, std::uint32_t lane) {
             ++it;
         }
     }
+    // LaneHeap shadow: the drain IS the stage-boundary reset — O(1) forget,
+    // plus purging this lane's replay mappings.
+    if (lane < ShadowDomain::kWmLanes && s.heap_sized[lane]) {
+        s.heap[lane].reset();
+        for (auto hb = s.heap_by_addr.begin(); hb != s.heap_by_addr.end();)
+            hb = (hb->second.first == lane) ? s.heap_by_addr.erase(hb)
+                                            : std::next(hb);
+    }
 }
 
 }  // namespace
@@ -275,6 +315,10 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
         ln < ShadowDomain::kWmLanes)
         s.lane_live[ln] -= std::min<std::uint64_t>(s.lane_live[ln],
                                                    it->second.ext.len);
+    if (auto hb = s.heap_by_addr.find(addr); hb != s.heap_by_addr.end()) {
+        (void)s.heap[hb->second.first].free(hb->second.second);
+        s.heap_by_addr.erase(hb);
+    }
     s.live.erase(it);
     // Heartbeat: enough to prove the shadow is alive and reconciling, rare
     // enough to be free.
@@ -337,6 +381,13 @@ Arena* FbCudaAllocator::arena(int device) noexcept {
     if (device < 0 || device >= kMaxDevices) return nullptr;
     Arena& a = arenas_[device];
     return a.carved() ? &a : nullptr;
+}
+
+std::pair<std::uint64_t, std::uint64_t>
+FbCudaAllocator::shadow_heap_score(int device) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    return {s.heap_served, s.heap_escalated};
 }
 
 std::uint64_t FbCudaAllocator::shadow_free_contiguous(int device) {

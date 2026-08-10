@@ -289,15 +289,19 @@ int main(int argc, char** argv) {
                             prev_falls{}, prev_bytes{}, prev_fit{};
                         const auto ss =
                             fb::FbCudaAllocator::instance().stock_stats(d);
+                        const auto [hs, he] =
+                            fb::FbCudaAllocator::shadow_heap_score(d);
                         spdlog::info(
                             "[alloc-outcomes] dev={} stock_falls=+{} "
                             "(ledger_would_fit=+{}) stock_bytes=+{}MiB "
-                            "arena_largest_free={}MiB ledger_free_contig={}MiB",
+                            "arena_largest_free={}MiB ledger_free_contig={}MiB "
+                            "laneheap={}/{} served",
                             d, ss.falls - prev_falls[d],
                             ss.ledger_would_fit - prev_fit[d],
                             (ss.bytes - prev_bytes[d]) >> 20,
                             a->max_contiguous_bytes() >> 20,
-                            fb::FbCudaAllocator::shadow_free_contiguous(d) >> 20);
+                            fb::FbCudaAllocator::shadow_free_contiguous(d) >> 20,
+                            hs, hs + he);
                         prev_falls[d] = ss.falls;
                         prev_bytes[d] = ss.bytes;
                         prev_fit[d]   = ss.ledger_would_fit;

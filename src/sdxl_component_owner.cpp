@@ -484,7 +484,16 @@ SDXLUNet& SDXLPipeline::get_unet() {
         unet_baked_sig_ = pending_bake_sig_;
         unet_loaded_    = true;
     }
-    if (tok_unet_) card().touch_model(tok_unet_);
+    if (tok_unet_) {
+        card().touch_model(tok_unet_);
+        // Pin handoff: hold the freshly-loaded UNet until a stage's own pin
+        // lands (released in ensure_vram_for_stage). Taken OUTSIDE life_->m —
+        // pinning takes the residency lock, and an evictor holding it may be
+        // about to take life_->m in the unload hook. Move-assign releases any
+        // prior load pin on this lane.
+        load_pin_ = Gpus::instance().card(device_.index()).pin(
+            std::vector<TenantId>{tok_unet_});
+    }
     return unet_;
 }
 
@@ -549,6 +558,11 @@ AutoencoderKL SDXLPipeline::get_vae() {
 // enabled. Closing it needs the OOM path to escalate the guard, which cannot be
 // done while the impl holds it.
 void SDXLPipeline::release_unet_handle() {
+    // Pin handoff: the handle is going away, so the load-time hold goes
+    // first — released BEFORE life_->m for the same lock-order reason it
+    // was taken outside it (unpin takes the residency lock an evictor may
+    // hold while waiting on life_->m).
+    load_pin_ = TenancyPins{};
     // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
     // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
     // lane's hard_teardown) and reads these exact fields — the holders, their
@@ -1025,6 +1039,10 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     displaced(ComponentKind::CLIP_L, tok_clip_l_, "clip_l", "CLIP_L", false);
     displaced(ComponentKind::CLIP_G, tok_clip_g_, "clip_g", "CLIP_G", false);
     displaced(ComponentKind::VAE,    tok_vae_,    "vae",    "VAE",    false);
+    // Pin handoff complete: the stage's own pin has landed (and survived the
+    // displaced checks), so the load-time hold retires. Releasing while the
+    // stage guard holds the same token is a refcount decrement, not an unpin.
+    load_pin_ = TenancyPins{};
     if (shadow_verdict.id != 0)
         stage_guard.adopt_shadow_reservation(device_.index(), shadow_verdict.id);
     return stage_guard;

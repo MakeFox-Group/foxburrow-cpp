@@ -407,6 +407,14 @@ private:
     TenantId tok_clip_l_ = kNoTenant;
     TenantId tok_clip_g_ = kNoTenant;
     TenantId tok_unet_   = kNoTenant;
+    // PIN HANDOFF (the run121 incident's preventive half): taken at UNet
+    // load-complete, released when a stage's own pin lands in
+    // ensure_vram_for_stage — closing the 22 ms window where a freshly
+    // loaded UNet was unpinned prey for a concurrent same-layout refill.
+    // RAII move-assign bounds every leak: a failed job leaves the pin only
+    // until this lane's next load or ensure replaces it (mild retention,
+    // never the wedge class — nothing here survives the manager).
+    TenancyPins load_pin_;
     TenantId tok_vae_    = kNoTenant;
     TenantId tok_lora_   = kNoTenant;
     // At-output LoRA factor bytes currently attached, per LoraSlot. The

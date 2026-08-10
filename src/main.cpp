@@ -1506,7 +1506,15 @@ int main(int argc, char** argv) {
             }
             req.lanes = max_splits;
         }
-        req.lane_band    = std::min<std::size_t>(arena_bytes / 24, 384ull << 20);
+        // Lane band cap raised 384 → 1536 MiB. The 384 cap made video decode
+        // structurally impossible on the big card: tiled LTX decode allocates
+        // 300–1200 MiB per tile, the 5090's four 384 MiB bands could never
+        // hold one, every tile fell through to the ~600 MiB stock remainder
+        // and OOMed against a carve that had room. arena/24 self-scales
+        // (5090 → ~1.3 GiB per lane, 4070S → ~460 MiB); the cap only bounds
+        // pathological cards. The Ledger's elastic regions (P3) replace this
+        // static split outright.
+        req.lane_band    = std::min<std::size_t>(arena_bytes / 24, 1536ull << 20);
         req.job_band     = std::min<std::size_t>(arena_bytes / 48, 192ull << 20);
         req.pool_reserve = std::min<std::size_t>(arena_bytes / 96, 128ull << 20);
         req.workspace    = std::min<std::size_t>(arena_bytes / 96, 128ull << 20);

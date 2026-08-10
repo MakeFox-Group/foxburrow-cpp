@@ -9,6 +9,8 @@
 #include "foxburrow/gpus.hpp"      // Gpus::instance() for reserve_stage_run
 #include "foxburrow/planner_shadow.hpp"
 #include "foxburrow/stage.hpp"     // dyncast in the vram map (stage progress)
+#include "foxburrow/demand_tracker.hpp"   // heat for the eviction market
+#include "foxburrow/eviction_market.hpp"
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -21,6 +23,7 @@
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <cstdlib>
@@ -485,61 +488,80 @@ std::vector<std::string> vram_map_lines(int device) {
 // band stayed 21 GiB live with the PREVIOUS stages' encoders, and the DiT's
 // own forward transients starved. This is the admitted-stage half of the
 // D67 fix: the reserve path can now displace anything residency holds
-// unpinned — cheapest-cover order, same policy as the arena's slot reclaim —
-// while the keep set (about to be pinned, not yet) is never named a victim.
+// unpinned — market-priced order (bytes × heat, see below) — while the keep
+// set (about to be pinned, not yet) is never named a victim.
 static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
                                       const std::unordered_set<TenantId>& keep) {
     std::size_t freed = 0;
     if (card.available_bytes() >= need) return freed;
 
     auto snap = card.residency_snapshot();
-    // THE MARKET'S FIRST TERM (P3 §5.3, seeded): cold before hot. idle_s is
-    // the demand signal residency already carries; evicting a tenant nothing
-    // has touched in a minute costs a probable-never reload, while evicting
-    // one used seconds ago is a guaranteed re-buy over PCIe 3.0. Within each
-    // temperature class, cheapest-cover by bytes (reload cost proxy): the
-    // smallest single tenant that plugs the deficit, else largest-first
-    // accumulation (fewest displacements). The full scorer (reload_ms × heat
-    // + churn penalty over Ledger proofs) replaces this in P3 proper.
-    constexpr double kColdIdleS = 30.0;
-    std::sort(snap.begin(), snap.end(),
-              [](const ResidentComponent& a, const ResidentComponent& b) {
-                  const bool ca = a.idle_s > kColdIdleS, cb = b.idle_s > kColdIdleS;
-                  if (ca != cb) return ca;          // cold first
-                  return a.bytes > b.bytes;         // then largest-first
-              });
-    const std::size_t deficit0 =
-        need - std::min(need, card.available_bytes());
-    const ResidentComponent* single = nullptr;
+    // THE MARKET (P3 §5.3, wired): price = bytes × heat, selection by
+    // market::price_cover — the same brain Ledger::price_eviction uses, so
+    // the daemon and the Ledger can never disagree about whom to displace.
+    //
+    // Heat is the measured demand signal, not a comment's guess:
+    //   demand  — DemandTracker's decay-weighted request rate for the
+    //             tenant's LABEL (local submits + bot-side hints; the demand
+    //             key and ResidentComponent::label are both the model stem).
+    //   recency — exp2(-idle_s / 60): a tenant touched seconds ago is a
+    //             guaranteed re-buy over the link (half-life 60 s), one idle
+    //             for five minutes is a probable-never reload (~3%). This
+    //             generalises the old cold-before-hot cliff: 31 s idle and
+    //             300 s idle used to price identically; now they don't.
+    // The 0.1 base keeps zero-demand tenants ordered by size×recency rather
+    // than collapsing to free; the 1e-3 floor keeps prices comparable.
+    auto& dt = DemandTracker::instance();
+    std::vector<const ResidentComponent*> elig;
+    std::vector<market::Cand>             cands;
     for (const auto& s : snap) {
         if (s.pinned || keep.count(s.token) != 0) continue;
-        const bool cold = s.idle_s > kColdIdleS;
-        // A COLD single cover always beats a hot one; among equals, smallest.
-        if (s.bytes >= deficit0 &&
-            (single == nullptr ||
-             (cold && single->idle_s <= kColdIdleS) ||
-             (cold == (single->idle_s > kColdIdleS) &&
-              s.bytes < single->bytes))) {
-            single = &s;
-        }
+        const double demand  = s.label.empty() ? 0.0 : dt.demand(s.label);
+        const double recency = std::exp2(-s.idle_s / 60.0);
+        elig.push_back(&s);
+        cands.push_back({s.bytes,
+                         std::max(1e-3, (0.1 + demand) * recency)});
     }
-    auto try_unload = [&](const ResidentComponent& s) {
+    const std::size_t deficit =
+        need - std::min(need, card.available_bytes());
+    const market::Quote quote = market::price_cover(deficit, cands);
+    if (!quote.picks.empty()) {
+        spdlog::info("[{}] eviction market: ask={:.0f} MiB quoted {} tenant(s) "
+                     "covers={:.0f} MiB price={:.1f}",
+                     card.device().str(), deficit / (1024.0 * 1024.0),
+                     quote.picks.size(), quote.covers / (1024.0 * 1024.0),
+                     quote.price / (1024.0 * 1024.0));
+    }
+    auto try_unload = [&](const ResidentComponent& s, double heat) {
         const std::size_t got = card.unload_model(s.token);
         freed += got;
         if (got > 0) {
-            spdlog::info("[{}] reserve evict: dropped {} ({:.0f} MiB) for the "
-                         "stage's working set", card.device().str(), s.tenant,
-                         got / (1024.0 * 1024.0));
+            spdlog::info("[{}] reserve evict: dropped {} ({:.0f} MiB, "
+                         "heat={:.3f}) for the stage's working set",
+                         card.device().str(), s.tenant,
+                         got / (1024.0 * 1024.0), heat);
         }
     };
-    if (single != nullptr) {
-        try_unload(*single);
-    }
-    for (const auto& s : snap) {
+    std::vector<char> quoted(cands.size(), 0);
+    for (const std::size_t i : quote.picks) {
         if (card.available_bytes() >= need) break;
-        if (s.pinned || keep.count(s.token) != 0) continue;
-        if (single != nullptr && s.token == single->token) continue;
-        try_unload(s);
+        quoted[i] = 1;
+        try_unload(*elig[i], cands[i].heat);
+    }
+    // Backstop beyond the quote: a quoted victim may DECLINE (holders_on — a
+    // live forward still reads it) and an unload's measured frees can
+    // undershoot the snapshot's bytes. Walk the remaining pool cheapest-heat
+    // first until the need is met; an empty quote (structural) lands here too
+    // and evicts best-effort, exactly like the pre-market code did.
+    std::vector<std::size_t> rest;
+    for (std::size_t i = 0; i < cands.size(); ++i)
+        if (quoted[i] == 0) rest.push_back(i);
+    std::sort(rest.begin(), rest.end(), [&](std::size_t a, std::size_t b) {
+        return cands[a].heat < cands[b].heat;
+    });
+    for (const std::size_t i : rest) {
+        if (card.available_bytes() >= need) break;
+        try_unload(*elig[i], cands[i].heat);
     }
     return freed;
 }

@@ -2,6 +2,8 @@
 
 #include "foxburrow/ledger.hpp"
 
+#include "foxburrow/eviction_market.hpp"
+
 #include <algorithm>
 
 namespace foxburrow::ledger {
@@ -380,38 +382,22 @@ Ledger::EvictionQuote Ledger::price_eviction(
     Bytes bytes, const std::unordered_map<TenantId, double>& heat) const {
     EvictionQuote q;
     if (bytes == 0) return q;
-    struct Cand { TenantId t; Bytes b; double price; };
-    std::vector<Cand> cands;
+    // Selection policy lives in market::price_cover — the SAME brain the
+    // daemon's residency eviction consults, so "whom do I displace" has one
+    // answer everywhere. This wrapper only maps tenant rows to candidates.
+    std::vector<TenantId>     ids;
+    std::vector<market::Cand> cands;
     for (const auto& [t, row] : tenants_) {
         if (row.pin_total > 0 || row.bytes == 0) continue;
         auto h = heat.find(t);
         const double w = h == heat.end() ? 1.0 : std::max(0.0, h->second);
-        cands.push_back({t, row.bytes, static_cast<double>(row.bytes) * w});
+        ids.push_back(t);
+        cands.push_back({row.bytes, w});
     }
-    // Cheapest single cover wins outright (one displacement, minimal
-    // re-buy). Otherwise: greedy ascending by price-per-byte until covered —
-    // the set that buys the most room per unit of re-buy cost.
-    const Cand* single = nullptr;
-    for (const auto& c : cands)
-        if (c.b >= bytes && (single == nullptr || c.price < single->price))
-            single = &c;
-    if (single != nullptr) {
-        q.tenants = {single->t};
-        q.price   = single->price;
-        q.covers  = single->b;
-        return q;
-    }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        return a.price / static_cast<double>(a.b) <
-               b.price / static_cast<double>(b.b);
-    });
-    for (const auto& c : cands) {
-        if (q.covers >= bytes) break;
-        q.tenants.push_back(c.t);
-        q.price  += c.price;
-        q.covers += c.b;
-    }
-    if (q.covers < bytes) q.tenants.clear();   // structurally impossible
+    const market::Quote mq = market::price_cover(bytes, cands);
+    for (const std::size_t i : mq.picks) q.tenants.push_back(ids[i]);
+    q.price  = mq.price;
+    q.covers = mq.covers;
     return q;
 }
 

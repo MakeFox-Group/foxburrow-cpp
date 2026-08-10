@@ -5,6 +5,7 @@
 // exactly why it can be proven here before it ever shadows a real card.
 // Built as part of the default target ON PURPOSE so it cannot rot silently.
 
+#include "foxburrow/eviction_market.hpp"
 #include "foxburrow/ledger.hpp"
 #include "foxburrow/profile_store.hpp"
 #include "foxburrow/reservation.hpp"
@@ -190,6 +191,46 @@ void test_price_eviction() {
     auto q4 = l.price_eviction(60 * MiB, {});
     check(q4.tenants.empty(), "impossible ask returns empty set");
     check(l.unpin(cold, "stage"), "unpin");
+}
+
+// The extracted brain both Ledger::price_eviction and the daemon's
+// evict_unpinned_for consult — tested bare, since the daemon path has no
+// host harness of its own.
+void test_price_cover() {
+    using foxburrow::market::Cand;
+    using foxburrow::market::price_cover;
+    // Single cover: cheapest covering candidate wins even when a cheaper
+    // NON-covering one exists.
+    {
+        auto q = price_cover(10 * MiB, {{20 * MiB, 1.0},     // covers, price 20
+                                        {4 * MiB, 0.01},     // cheap, can't cover
+                                        {12 * MiB, 0.5}});   // covers, price 6
+        check(q.picks == std::vector<std::size_t>{2} && q.covers == 12 * MiB,
+              "cheapest covering single wins over cheaper non-cover");
+    }
+    // Accumulation: no single cover → ascending heat until covered.
+    {
+        auto q = price_cover(30 * MiB, {{20 * MiB, 5.0},
+                                        {16 * MiB, 0.2},
+                                        {16 * MiB, 0.1}});
+        check((q.picks == std::vector<std::size_t>{2, 1}) &&
+                  q.covers == 32 * MiB,
+              "greedy accumulates coldest-first until covered");
+    }
+    // Structural: pool cannot cover → empty picks, zeroed quote.
+    {
+        auto q = price_cover(64 * MiB, {{8 * MiB, 1.0}, {8 * MiB, 1.0}});
+        check(q.picks.empty() && q.covers == 0 && q.price == 0.0,
+              "uncoverable ask yields empty zeroed quote");
+    }
+    // Zero ask and zero-byte candidates are inert.
+    {
+        auto q = price_cover(0, {{8 * MiB, 1.0}});
+        check(q.picks.empty(), "zero ask quotes nothing");
+        auto q2 = price_cover(4 * MiB, {{0, 0.001}, {8 * MiB, 1.0}});
+        check(q2.picks == std::vector<std::size_t>{1},
+              "zero-byte candidate never picked");
+    }
 }
 
 void test_churn() {
@@ -389,6 +430,7 @@ int main() {
     test_reservations();
     test_profile_store();
     test_price_eviction();
+    test_price_cover();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

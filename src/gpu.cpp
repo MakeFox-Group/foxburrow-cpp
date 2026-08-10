@@ -493,19 +493,35 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     if (card.available_bytes() >= need) return freed;
 
     auto snap = card.residency_snapshot();
-    // Cheapest cover: smallest single tenant that plugs the deficit, else
-    // largest-first accumulation (fewest displacements).
+    // THE MARKET'S FIRST TERM (P3 §5.3, seeded): cold before hot. idle_s is
+    // the demand signal residency already carries; evicting a tenant nothing
+    // has touched in a minute costs a probable-never reload, while evicting
+    // one used seconds ago is a guaranteed re-buy over PCIe 3.0. Within each
+    // temperature class, cheapest-cover by bytes (reload cost proxy): the
+    // smallest single tenant that plugs the deficit, else largest-first
+    // accumulation (fewest displacements). The full scorer (reload_ms × heat
+    // + churn penalty over Ledger proofs) replaces this in P3 proper.
+    constexpr double kColdIdleS = 30.0;
     std::sort(snap.begin(), snap.end(),
               [](const ResidentComponent& a, const ResidentComponent& b) {
-                  return a.bytes > b.bytes;
+                  const bool ca = a.idle_s > kColdIdleS, cb = b.idle_s > kColdIdleS;
+                  if (ca != cb) return ca;          // cold first
+                  return a.bytes > b.bytes;         // then largest-first
               });
     const std::size_t deficit0 =
         need - std::min(need, card.available_bytes());
     const ResidentComponent* single = nullptr;
     for (const auto& s : snap) {
         if (s.pinned || keep.count(s.token) != 0) continue;
+        const bool cold = s.idle_s > kColdIdleS;
+        // A COLD single cover always beats a hot one; among equals, smallest.
         if (s.bytes >= deficit0 &&
-            (single == nullptr || s.bytes < single->bytes)) single = &s;
+            (single == nullptr ||
+             (cold && single->idle_s <= kColdIdleS) ||
+             (cold == (single->idle_s > kColdIdleS) &&
+              s.bytes < single->bytes))) {
+            single = &s;
+        }
     }
     auto try_unload = [&](const ResidentComponent& s) {
         const std::size_t got = card.unload_model(s.token);

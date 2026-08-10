@@ -23,6 +23,10 @@ namespace foxburrow {
 namespace {
 std::mutex& shared_ev_mu() { static std::mutex m; return m; }
 struct SharedModuleEvents {
+    // Identity of the mutex this slot serves (D56): the map key is a raw
+    // address, and addresses get reused. Expired/different owner = dead
+    // tenant's slot; its events must never be inherited.
+    std::weak_ptr<std::shared_mutex> owner;
     std::shared_ptr<c10::cuda::CUDAEvent> writer_ev;
     std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> reader_evs;
     int active = 0;   // holders right now — reported via concurrent()
@@ -30,6 +34,34 @@ struct SharedModuleEvents {
 std::unordered_map<void*, SharedModuleEvents>& shared_ev_map() {
     static std::unordered_map<void*, SharedModuleEvents> m;
     return m;
+}
+
+// The ONE way into the map (D56). The raw-pointer key alone had two
+// diseases: entries were never erased (one leaked CUDA event per evicted
+// component, unbounded growth), and a freed mutex's address could be
+// re-allocated to a NEW component, which then inherited the dead tenant's
+// writer fence and active count (the ABA). The weak owner is the identity
+// check — expired-or-different means the slot's events belong to storage
+// that no longer exists, so they are dropped, never inherited. The sweep
+// keeps the map proportional to LIVE components; active>0 slots are never
+// swept (a guard holds its mutex alive, so a live guard's owner cannot be
+// expired — the test is belt and braces). Caller holds shared_ev_mu().
+SharedModuleEvents& slot_for(const std::shared_ptr<std::shared_mutex>& mu) {
+    auto& m = shared_ev_map();
+    if (m.size() > 64) {
+        for (auto it = m.begin(); it != m.end(); ) {
+            if (it->second.owner.expired() && it->second.active == 0)
+                it = m.erase(it);
+            else
+                ++it;
+        }
+    }
+    auto& slot = m[mu.get()];
+    if (slot.owner.lock() != mu) {
+        slot = SharedModuleEvents{};
+        slot.owner = mu;
+    }
+    return slot;
 }
 }  // namespace
 
@@ -43,13 +75,11 @@ void fence_acquire(const std::shared_ptr<std::shared_mutex>& mu,
     std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> wait_on;
     {
         std::lock_guard lk(shared_ev_mu());
-        auto it = shared_ev_map().find(mu.get());
-        if (it != shared_ev_map().end()) {
-            if (it->second.writer_ev) wait_on.push_back(it->second.writer_ev);
-            if (exclusive) {
-                for (auto& e : it->second.reader_evs) wait_on.push_back(e);
-                it->second.reader_evs.clear();   // consumed by this fence
-            }
+        auto& slot = slot_for(mu);
+        if (slot.writer_ev) wait_on.push_back(slot.writer_ev);
+        if (exclusive) {
+            for (auto& e : slot.reader_evs) wait_on.push_back(e);
+            slot.reader_evs.clear();   // consumed by this fence
         }
     }
     if (wait_on.empty()) return;
@@ -69,7 +99,7 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
         ev->record(c10::cuda::getCurrentCUDAStream(dev.index()));
     }
     std::lock_guard lk(shared_ev_mu());
-    auto& slot = shared_ev_map()[mu.get()];
+    auto& slot = slot_for(mu);
     if (exclusive) {
         // A completed write supersedes every reader that preceded it: they were
         // already waited on when the fence was acquired.
@@ -108,7 +138,7 @@ SharedModuleGuard::SharedModuleGuard(const std::shared_ptr<std::shared_mutex>& m
     key_   = mu.get();
     {
         std::lock_guard lk(shared_ev_mu());
-        observed_ = ++shared_ev_map()[key_].active;
+        observed_ = ++slot_for(mu).active;
     }
     fence_acquire(mu_, dev_, mode_ == Mode::Exclusive);
 }
@@ -117,7 +147,7 @@ SharedModuleGuard::~SharedModuleGuard() {
     if (!armed_) return;
     fence_release(mu_, dev_, mode_ == Mode::Exclusive);
     std::lock_guard lk(shared_ev_mu());
-    --shared_ev_map()[key_].active;
+    --slot_for(mu_).active;
 }
 
 void publish_writer_fence(const std::shared_ptr<std::shared_mutex>& mu,
@@ -134,7 +164,7 @@ void publish_writer_fence(const std::shared_ptr<std::shared_mutex>& mu,
     // still be in flight, and this cannot tell the two apart. Keeping a stale
     // reader event costs a future writer one block() on an already-complete
     // event; dropping a live one costs correctness.
-    shared_ev_map()[mu.get()].writer_ev = std::move(ev);
+    slot_for(mu).writer_ev = std::move(ev);
 }
 
 void record_module_stream(const torch::nn::Module& m, torch::Device dev) {

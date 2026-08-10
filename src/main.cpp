@@ -215,6 +215,23 @@ int main(int argc, char** argv) {
                 if (auto* a = fb::FbCudaAllocator::instance().arena(d);
                     a != nullptr && a->carved()) {
                     (void)a->settle_pending();
+                    // D51 wire: quarantined deferred frees (D52) are the one
+                    // unambiguous device-is-dying signal — a deferred-free
+                    // event on this context errored, so bytes are already
+                    // being withheld from reuse. Announce the death through
+                    // the existing offline authority so clients stop being
+                    // routed at a poisoned card. Guarded on power so the
+                    // 250 ms cadence cannot spam error_count with cascades.
+                    if (a->poisoned_bytes() > 0) {
+                        auto& card = foxburrow::Gpus::instance().card(d);
+                        if (card.power_status() == foxburrow::Gpu::Power::Online) {
+                            card.go_offline(
+                                "poisoned context: deferred-free event errored, " +
+                                    std::to_string(a->poisoned_bytes() >> 20) +
+                                    " MiB quarantined (D52)",
+                                /*announce=*/true);
+                        }
+                    }
                 }
             }
         }

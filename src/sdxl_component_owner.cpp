@@ -489,6 +489,10 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // to the copy_on return itself.
         load_pin_unet_ = Gpus::instance().card(device_.index()).pin(
             std::vector<TenantId>{copy.token()});
+        if (load_pin_unet_.count() == 0)
+            spdlog::warn("[{}] UNet load pin did NOT land on token {} — the "
+                         "row was already retiring at copy_on return",
+                         device_.str(), copy.token());
         // Publish under life_->m — the LoRA unload hook reads these exact
         // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
         // across the load above, so an evictor is not blocked for seconds.
@@ -1045,9 +1049,12 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
                       .token_for_tenant(component_tenant(label_, subkind));
         if (by_name != kNoTenant && stage_guard.holds(by_name)) return;
         spdlog::error("[{}] ensure_vram: {} '{}' DISPLACED between load and "
-                      "pin (token {} retired, by-name row {}) — {}",
+                      "pin (token {} retired, by-name row {}, load_pin held "
+                      "{}) — {}",
                       device_.str(), kname, label_, tok,
                       by_name == kNoTenant ? "gone" : "unpinnable",
+                      k == ComponentKind::UNet ? load_pin_unet_.count()
+                                               : std::size_t{0},
                       fatal ? "failing the stage honestly instead of running "
                               "on foreign bytes"
                             : "clearing the stale token so the stage's reload "

@@ -1055,10 +1055,11 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
                       by_name == kNoTenant ? "gone" : "unpinnable",
                       k == ComponentKind::UNet ? load_pin_unet_.count()
                                                : std::size_t{0},
-                      fatal ? "failing the stage honestly instead of running "
-                              "on foreign bytes"
-                            : "clearing the stale token so the stage's reload "
-                              "path re-materialises instead of aliasing");
+                      fatal && by_name != kNoTenant
+                          ? "failing the stage honestly instead of running "
+                            "on foreign bytes"
+                          : "clearing the stale handle so the stage reloads "
+                            "cold instead of aliasing");
         tok = kNoTenant;   // the token names nothing we own any more
         if (fatal) {
             if (by_name == kNoTenant) {

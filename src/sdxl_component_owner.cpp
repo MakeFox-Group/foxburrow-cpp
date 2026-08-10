@@ -980,19 +980,51 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // by-name row's landed, the weights are gone — fail honestly and let the
     // retry reload. Cold loads (no remembered token, nothing by name) pass
     // through untouched: the stage loads as always.
-    if (keep.count(ComponentKind::UNet) != 0 && !unet_variant_changing &&
-        tok_unet_ != kNoTenant && !stage_guard.holds(tok_unet_) &&
-        (unet_by_name == kNoTenant || !stage_guard.holds(unet_by_name))) {
-        spdlog::error("[{}] ensure_vram: UNet '{}' DISPLACED between load and "
-                      "pin (token {} retired, by-name row {}) — failing the "
-                      "stage honestly instead of sampling foreign bytes",
-                      device_.str(), label_, tok_unet_,
-                      unet_by_name == kNoTenant ? "gone" : "unpinnable");
-        tok_unet_ = kNoTenant;   // the token names nothing we own any more
-        throw std::runtime_error(
-            "UNet weights displaced during admission (slot refilled by a "
-            "concurrent load) — retriable, reload on retry");
-    }
+    // The same run121 incident refilled the CLIP_G slot too: a displaced
+    // text encoder samples WRONG CONDITIONING and ships a valid-looking
+    // wrong image — no NaN, no tripwire, pure silent substitution. Same
+    // guard, same rule, all keep-declared components with remembered
+    // tokens: believed-loaded + pin didn't land + by-name row unpinnable
+    // ⇒ the weights are someone else's now ⇒ fail honestly, reload on
+    // retry. (VAE deliberately included: a displaced VAE decodes to a
+    // wrong-but-plausible image the tripwire cannot see either.)
+    const auto displaced = [&](ComponentKind k, TenantId& tok,
+                               const char* subkind, const char* kname,
+                               bool fatal) {
+        if (keep.count(k) == 0 || tok == kNoTenant) return;
+        if (k == ComponentKind::UNet && unet_variant_changing) return;
+        if (stage_guard.holds(tok)) return;
+        const TenantId by_name =
+            (k == ComponentKind::UNet && unet_by_name != kNoTenant)
+                ? unet_by_name
+                : residency_of(device_.index())
+                      .token_for_tenant(component_tenant(label_, subkind));
+        if (by_name != kNoTenant && stage_guard.holds(by_name)) return;
+        spdlog::error("[{}] ensure_vram: {} '{}' DISPLACED between load and "
+                      "pin (token {} retired, by-name row {}) — {}",
+                      device_.str(), kname, label_, tok,
+                      by_name == kNoTenant ? "gone" : "unpinnable",
+                      fatal ? "failing the stage honestly instead of running "
+                              "on foreign bytes"
+                            : "clearing the stale token so the stage's reload "
+                              "path re-materialises instead of aliasing");
+        tok = kNoTenant;   // the token names nothing we own any more
+        if (fatal)
+            throw std::runtime_error(
+                std::string(kname) +
+                " weights displaced during admission (slot refilled by a "
+                "concurrent load) — retriable, reload on retry");
+    };
+    // UNet: throw — the denoise holds a module handle aliasing the refilled
+    // slot and would sample foreign bytes (run121, validated fix). CLIP/VAE:
+    // clear-and-warn — a remembered token that pinned nothing may also be a
+    // LEGITIMATE eviction (VAE dropped between denoise and decode is normal),
+    // where the stage's own reload path is the correct continuation; clearing
+    // the stale token forces that path instead of a false-positive failure.
+    displaced(ComponentKind::UNet,   tok_unet_,   "unet",   "UNet",   true);
+    displaced(ComponentKind::CLIP_L, tok_clip_l_, "clip_l", "CLIP_L", false);
+    displaced(ComponentKind::CLIP_G, tok_clip_g_, "clip_g", "CLIP_G", false);
+    displaced(ComponentKind::VAE,    tok_vae_,    "vae",    "VAE",    false);
     if (shadow_verdict.id != 0)
         stage_guard.adopt_shadow_reservation(device_.index(), shadow_verdict.id);
     return stage_guard;

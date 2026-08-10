@@ -1260,6 +1260,15 @@ one dispatch sweep, not 180 s of silence; **zero watchdog reaps of
 reservation-queued jobs**.
 
 ### P3 — Eviction market + TransferEngine
+
+**Authoritative churn baseline (queue_stages, 7 days to 2026-08-10):**
+650,132 EVICT stages fleet-wide — ~3,870 evictions/hour, avg 94 ms each —
+against 509,853 DENOISE_BASE. Roughly one eviction per denoise: the fleet
+re-buys its working set continuously. This is the number the ≥5× exit
+criterion is measured against. Same window: hires = 29% of denoises
+(146,204/509,853), BAKE_LORA rides 29% of jobs (145,982), tiled decode
+outnumbers untiled 7:1 (611,897 vs 85,706), video DIT_SAMPLE = 44,039
+(~260/hour).
 Priced minimal-cover eviction on card and host pools; per-lane copy streams;
 coalesced uploads; staging leases; bandwidth admission (wire the demand
 half); universal calibration.

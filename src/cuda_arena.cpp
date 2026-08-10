@@ -1079,6 +1079,24 @@ std::size_t Arena::settle_pending() noexcept {
     return drain_pending_locked_(/*block=*/false);
 }
 
+std::size_t Arena::settle_wait() noexcept {
+    if (!carved()) return 0;
+    std::unique_lock<std::mutex> lk(mu_);
+    if (pending_blocks_.empty()) return 0;
+    std::vector<cudaEvent_t> heads;
+    heads.reserve(pending_events_.size());
+    for (const auto& kv : pending_events_)
+        if (!kv.second.empty() && kv.second.front().first != nullptr)
+            heads.push_back(kv.second.front().first);
+    if (!heads.empty()) {
+        lk.unlock();
+        for (cudaEvent_t e : heads)
+            if (cudaEventSynchronize(e) != cudaSuccess) cudaGetLastError();
+        lk.lock();
+    }
+    return drain_pending_locked_(/*block=*/false);
+}
+
 std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
     std::vector<std::string> out;
     if (!carved()) return out;

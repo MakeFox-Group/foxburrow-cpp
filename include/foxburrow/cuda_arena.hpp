@@ -767,6 +767,16 @@ public:
     // a few hundred microseconds is throwing away work that is about to fit.
     std::size_t settle_pending() noexcept;
 
+    // Settle deferred frees by WAITING for their events — step 4's pattern
+    // (snapshot the per-stream head events, drop mu_, synchronize, retake,
+    // drain non-blocking), packaged for the unload boundary. A big band-backed
+    // release right before heavy stream work parks its bytes behind that
+    // work's events; measured on H3: 14,988 MiB pending at the DiT load, so
+    // the card filled TWICE — once with corpses, once with the DiT — and the
+    // forward starved. Called where the lane stream is quiet (right after the
+    // unloads, before the next load enqueues), the waits are near-free.
+    std::size_t settle_wait() noexcept;
+
     // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,
     // largest first (fewest tenants displaced for the room). Pinned slots are
     // never named: a pin means a live stage is reading those bytes. The caller

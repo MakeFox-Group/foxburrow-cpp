@@ -1189,6 +1189,18 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // host master — ~1 s of pure H2D hidden against a ~30 s sample.
     unload_vvae();
     unload_avae();
+    // SETTLE the releases before the load. Their frees are deferred behind
+    // lane-stream events; unsettled, the DiT cannot reuse the space and the
+    // card fills twice (measured: 14,988 MiB pending at this exact point).
+    // The stream is quiet here — the waits are near-free.
+    if (device_.is_cuda()) {
+        if (auto* card = Gpus::instance().card(device_.index()).arena();
+            card != nullptr) {
+            const auto settled = card->settle_wait();
+            spdlog::info("[h3-dit] pre-sample releases settled ({} MiB) — arena {}",
+                         settled >> 20, card->occupancy());
+        }
+    }
     auto& dit = load_dit(req);
     const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({dit_token_}));

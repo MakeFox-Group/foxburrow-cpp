@@ -267,6 +267,27 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
                 std::set<foxburrow::ledger::TenantId> victims;
                 for (const auto& row : in_way)
                     if (row.tag.tenant != 0) victims.insert(row.tag.tenant);
+                // TOMBSTONE EVERY EXTENT of every victim BEFORE the retire —
+                // not just the colliding rows. A remnant's late DataPtr free
+                // otherwise lands after the space is re-claimed and frees
+                // the NEW occupant (measured: 20 divergences on the first
+                // wholesale soak). occupancy() names them all.
+                for (const auto& r : s.led->occupancy()) {
+                    using St = foxburrow::ledger::OccRow::State;
+                    if (r.state != St::Live ||
+                        victims.count(r.tag.tenant) == 0)
+                        continue;
+                    const std::uintptr_t va = s.base + r.off;
+                    if (auto lv = s.live.find(va); lv != s.live.end()) {
+                        const auto ln =
+                            static_cast<std::size_t>(lv->second.lane);
+                        if (ln < ShadowDomain::kWmLanes)
+                            s.lane_live[ln] -= std::min<std::uint64_t>(
+                                s.lane_live[ln], lv->second.ext.len);
+                        s.live.erase(lv);
+                    }
+                    s.tombstones.emplace(va, r.len);
+                }
                 for (const auto t : victims)
                     (void)s.led->retire_tenant(t);
                 if (vt != 0) {

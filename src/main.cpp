@@ -249,10 +249,10 @@ int main(int argc, char** argv) {
                                     bool busy = false;
                                     for (std::size_t l = 0;
                                          l < gpus.lane_count(); ++l) {
-                                        auto& lg = gpus.lane(
-                                            static_cast<int>(l)).card();
-                                        if (lg.device().index() == d &&
-                                            lg.busy_status() ==
+                                        auto& ln = gpus.lane(
+                                            static_cast<int>(l));
+                                        if (ln.card().device().index() == d &&
+                                            ln.busy_status() ==
                                                 foxburrow::Gpu::Busy::Busy) {
                                             busy = true;
                                             break;

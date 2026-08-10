@@ -53,3 +53,34 @@ d. **Arena file deletion**; Tracer already gone (step d). cuda_allocator
 - Stream-event park/settle discipline for every cross-stream free.
 - The A/B gate pattern itself: every authority transfer ships shadow-first
   with a measurable agreement window before the flip.
+
+## Lane transient heap — build blueprint (§5.5, sized by this session's data)
+
+The measured facts that shape it: Band::alloc is free-list-first (84.7%
+interior frees) with bump fallback; per-lane bands cost contiguity the
+Ledger view doesn't pay (ledger free_contig exceeded arena max_contiguous
+by 1.3-3GB under load); stock falls are pressure-peak small-fry that no
+placer eliminates (ledger_would_fit=0 measured).
+
+Shape:
+- One `LaneHeap` per (device, lane): a Ledger-granted REGION (Weights-band
+  arithmetic does NOT apply — the region is a Stage-lifetime tenant in the
+  Ledger, so the map shows `lane<N>_heap=<size>` with the lane's live
+  detail one level down).
+- Inside the region: thread-local operation, zero shared locks (I6) —
+  bucketed free lists (the measured 84.7% interior-reuse says buckets pay),
+  bump tail, whole-region reset at the stage boundary the runner already
+  brackets (TraceBracket dtor → today's drain path).
+- Region size: start from the carve's current lane-band sizing (per-card
+  block), grow by Ledger re-grant when a stage's transients exceed it
+  (replaces today's middle-spill), shrink at reset when the profiler's
+  p95 for the lane's traffic says so.
+- Cross-stream frees: park on the region tenant's events (park_free), the
+  reaper settles — same discipline, one authority.
+- Migration: LaneHeap shadows first (per this doc's pattern), scored by
+  the SAME outcome metrics ([alloc-outcomes]); flip per-lane behind
+  fb_alloc_source once fit/fragmentation don't regress.
+
+What this deletes when done: Band (both free-list and bump halves), the
+per-lane band carve arithmetic, middle-spill routing, and the last
+device-lock on the transient hot path (D18's remaining cousin).

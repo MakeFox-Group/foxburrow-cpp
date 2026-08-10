@@ -191,6 +191,31 @@ void Tracer::on_alloc(int device, std::uint32_t lane, Lifetime lt,
                                         s.t.by_lifetime_live[i]);
 }
 
+std::vector<Tracer::LiveRollup> Tracer::live_breakdown(int device) {
+    std::vector<LiveRollup> out;
+    if (!enabled()) return out;
+    DeviceState& s = state(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    // (lane, lifetime) → rollup, small fixed key space.
+    LiveRollup grid[kMaxLanes][kLifetimeCount];
+    for (const auto& [addr, b] : s.live) {
+        (void)addr;
+        auto& g  = grid[b.lane][static_cast<int>(b.lt)];
+        g.lane   = b.lane;
+        g.lt     = b.lt;
+        g.blocks += 1;
+        g.bytes  += b.bytes;
+    }
+    for (auto& row : grid)
+        for (auto& g : row)
+            if (g.blocks > 0) out.push_back(g);
+    std::sort(out.begin(), out.end(),
+              [](const LiveRollup& a, const LiveRollup& b) {
+                  return a.bytes > b.bytes;
+              });
+    return out;
+}
+
 void Tracer::on_free(int device, std::uintptr_t p) noexcept {
     if (!enabled() || p == 0) return;
     DeviceState& s = state(device);

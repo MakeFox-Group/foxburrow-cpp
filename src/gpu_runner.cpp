@@ -815,6 +815,13 @@ void GpuRunner::loop() {
             // pressing cancel into a spurious job error.
             bool cancelled_in_retry = false;
             if (is_oom(e)) {
+                // THE INVENTORY (owner-requested): every OOM prints what is
+                // actually on the card — named components with sizes, the
+                // unnamed rollup, arena bands, stock, driver — so "that VAE
+                // was 30 GB?!" is readable at the failure, not reconstructed
+                // afterwards. Rate-limited inside.
+                foxburrow::log_vram_inventory(lane_.card().device().index(),
+                                              "stage OOM");
                 // VIDEO PREEMPTION. A video stage that OOM'd does not get to
                 // lose: only one card in the fleet runs H3 and only two run LTX,
                 // so this job is not re-routed if we fail it -- it is lost, and

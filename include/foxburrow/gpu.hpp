@@ -695,6 +695,16 @@ struct StageComponent {
     torch::Device dev, const char* family, const char* stage, std::size_t need,
     const std::unordered_set<TenantId>& keep, std::size_t churn_floor);
 
+// THE VRAM INVENTORY (owner-requested, 2026-08-10). Logged on EVERY wont_fit
+// and OOM for the relevant device: one line per named resident component
+// (registry view, largest first), a rollup of unnamed live allocations by
+// (lane, lifetime) from the tracer, the arena band occupancy, and the
+// stock/driver figures. The point is that "that VAE was 30 GB?!" or "why are
+// there 391 workspaces?!" is readable directly in the log at the failure,
+// with no forensics session. Rate-limited per device (2 s) so an OOM storm
+// prints the picture, not a flood.
+void log_vram_inventory(int device, const char* why);
+
 [[nodiscard]] TenancyPins reserve_for_stage(
     Gpu& card, const char* family, const std::string& keep_summary,
     std::size_t activation_bytes, const std::vector<StageComponent>& comps);

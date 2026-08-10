@@ -299,6 +299,69 @@ void Gpu::forget_model(TenantId t) {
 // slot refuses refill, so a component cannot be swapped out from under a stage
 // that is still reading it.
 
+void log_vram_inventory(int device, const char* why) {
+    // Rate limit: an OOM storm should print the picture once, not 260 times.
+    static std::mutex mu;
+    static std::chrono::steady_clock::time_point last[16];
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        const auto now = std::chrono::steady_clock::now();
+        const int d = (device >= 0 && device < 16) ? device : 0;
+        if (now - last[d] < std::chrono::seconds(2)) return;
+        last[d] = now;
+    }
+
+    Gpu& card = Gpus::instance().card(device);
+    auto snap  = card.residency_snapshot();
+    std::sort(snap.begin(), snap.end(),
+              [](const ResidentComponent& a, const ResidentComponent& b) {
+                  return a.bytes > b.bytes;
+              });
+
+    std::size_t named = 0;
+    spdlog::warn("[vram-inventory] dev={} ({}) — {} named resident component(s):",
+                 device, why, snap.size());
+    for (const auto& s : snap) {
+        named += s.bytes;
+        spdlog::warn("[vram-inventory]   {:>8.0f} MiB  {}{}{} idle={:.0f}s",
+                     s.bytes / (1024.0 * 1024.0), s.tenant,
+                     s.pinned ? "  [PINNED]" : "",
+                     s.policy_pinned ? " [policy]" : "", s.idle_s);
+    }
+
+    std::size_t unnamed = 0;
+    for (const auto& r : fb::Tracer::instance().live_breakdown(device)) {
+        unnamed += r.bytes;
+        spdlog::warn("[vram-inventory]   {:>8.0f} MiB  <unnamed> lane={} "
+                     "lifetime={} blocks={}",
+                     r.bytes / (1024.0 * 1024.0), r.lane,
+                     fb::lifetime_name(r.lt), r.blocks);
+    }
+
+    std::size_t stock_alloc = 0, stock_resv = 0;
+    if (auto* fa = fb::FbCudaAllocator::instance().stock()) {
+        const auto st = fa->getDeviceStats(static_cast<c10::DeviceIndex>(device));
+        stock_alloc = static_cast<std::size_t>(st.allocated_bytes[0].current);
+        stock_resv  = static_cast<std::size_t>(st.reserved_bytes[0].current);
+    }
+    std::size_t free_b = 0, total_b = 0;
+    {
+        c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(device));
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            free_b = total_b = 0;
+            cudaGetLastError();
+        }
+    }
+    const char* occ = "";
+    std::string occ_s;
+    if (auto* a = card.arena()) { occ_s = a->occupancy(); occ = occ_s.c_str(); }
+    spdlog::warn("[vram-inventory]   totals: named={} MiB, unnamed-live={} MiB, "
+                 "stock alloc={}/resv={} MiB, driver free={}/{} MiB",
+                 named >> 20, unnamed >> 20, stock_alloc >> 20,
+                 stock_resv >> 20, free_b >> 20, total_b >> 20);
+    spdlog::warn("[vram-inventory]   arena: {}", occ);
+}
+
 // Evict unpinned BAND-BACKED tenants until the card can serve `need`.
 //
 // make_room's reclaim ladder walks the arena's SLOT table only, and the

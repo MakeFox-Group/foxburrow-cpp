@@ -1561,6 +1561,14 @@ void ws_handle_claim(WSSession& session,
         // and per-burrow cooldown from it instead of a flat default. Bots that
         // predate the field ignore it.
         if (retry_after_ms > 0) e["retry_after_ms"] = retry_after_ms;
+        // THE INVENTORY (owner-requested): every capacity refusal prints what
+        // each candidate card is actually holding, so the refusal's cause is
+        // in the log next to the refusal. Rate-limited per device inside.
+        if (code.rfind("wont_fit", 0) == 0 && foxburrow::Gpus::initialised()) {
+            const auto n = foxburrow::Gpus::instance().card_count();
+            for (std::size_t d = 0; d < n; ++d)
+                foxburrow::log_vram_inventory(static_cast<int>(d), code.c_str());
+        }
         session.push_json(e);
     };
 

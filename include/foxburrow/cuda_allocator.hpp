@@ -74,6 +74,10 @@ public:
     // runner's stage bracket right after Arena::drain_lane.
     static void shadow_note_lane_drain(int device, std::uint32_t lane);
 
+    // The stock fallback allocator (null before install). Read-only access for
+    // diagnostics — the OOM inventory prints its allocated/reserved figures.
+    [[nodiscard]] tc::CUDAAllocator* stock() const noexcept { return fallback_; }
+
     static std::vector<CarveOutcome> carve_all(const Arena::CarveRequest& per_device,
                                                const std::vector<int>& devices);
 
@@ -185,8 +189,6 @@ private:
     // safe to freeze into a DataPtr that outlives main().
     static void release(void* ctx);
     static void release_arena(void* p);
-
-    [[nodiscard]] tc::CUDAAllocator* stock() const noexcept { return fallback_; }
 
     std::array<Arena, kMaxDevices>       arenas_{};
     ArenaTable                           table_;

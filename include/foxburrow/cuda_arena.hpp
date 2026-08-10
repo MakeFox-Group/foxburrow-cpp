@@ -1091,6 +1091,18 @@ public:
         return enabled_.load(std::memory_order_relaxed);
     }
 
+    // One row of the live-allocation rollup the OOM inventory prints: how many
+    // UNNAMED (non-registry) live blocks each (lane, lifetime) pair holds and
+    // their byte sum — the "why are there 391 workspaces still allocated?!"
+    // half of the picture, next to residency's named components.
+    struct LiveRollup {
+        std::uint32_t lane   = 0;
+        Lifetime      lt     = Lifetime::Bootstrap;
+        std::uint64_t blocks = 0;
+        std::size_t   bytes  = 0;
+    };
+    [[nodiscard]] std::vector<LiveRollup> live_breakdown(int device);
+
     void on_alloc(int device, std::uint32_t lane, Lifetime lt,
                   std::uintptr_t p, std::size_t bytes) noexcept;
     void on_free(int device, std::uintptr_t p) noexcept;

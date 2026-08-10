@@ -124,6 +124,7 @@ public:
 
 protected:
     DeviceCopy materialise(Gpu& g) override {
+        fb::AllocOwnerScope _own(alloc_owner_ref());
         const torch::Device dev = g.device();
         spdlog::info("VAE: loading on {} subkind={} label='{}'", dev.str(), subkind_, label_);
         ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or(label_));

@@ -1268,6 +1268,7 @@ public:
 
 protected:
     DeviceCopy materialise(Gpu& g) override {
+        fb::AllocOwnerScope _own(alloc_owner_ref());
         const torch::Device device = g.device();
         ComponentLoadScope load_scope(StageKind::LOAD_VLM, stage_model_or(name_));
         spdlog::info("vlm: loading {} on {}", name_, device.str());

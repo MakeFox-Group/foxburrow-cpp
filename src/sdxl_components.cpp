@@ -41,6 +41,7 @@ ClipModel<Encoder>::ClipModel(ContentKey key, std::string label, c10::ScalarType
 template <class Encoder>
 DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
 {
+    fb::AllocOwnerScope _own(this->alloc_owner_ref());
     constexpr bool kIsL = std::is_same_v<Encoder, CLIPLEncoder>;
     constexpr const char* kName  = kIsL ? "CLIP-L" : "CLIP-G";
     const StageKind       kStage = kIsL ? StageKind::LOAD_CLIP_L : StageKind::LOAD_CLIP_G;
@@ -199,6 +200,7 @@ UnetModel::UnetModel(ContentKey key, std::string label, c10::ScalarType dtype,
 
 DeviceCopy UnetModel::materialise(Gpu& g)
 {
+    fb::AllocOwnerScope _own(this->alloc_owner_ref());
     const torch::Device dev = g.device();
     const auto t0 = std::chrono::steady_clock::now();
     spdlog::info("[{}] loading UNet ({})", dev.str(), label_);

@@ -8,6 +8,7 @@
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"      // Gpus::instance() for reserve_stage_run
 #include "foxburrow/planner_shadow.hpp"
+#include "foxburrow/stage.hpp"     // dyncast in the vram map (stage progress)
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -360,6 +361,98 @@ void log_vram_inventory(int device, const char* why) {
                  named >> 20, unnamed >> 20, stock_alloc >> 20,
                  stock_resv >> 20, free_b >> 20, total_b >> 20);
     spdlog::warn("[vram-inventory]   arena: {}", occ);
+
+    // THE MAP — VRAM left to right, every extent NAMED. Owners are the real
+    // objects (model.name read live; a Stage prints its progress), free holes
+    // and event-parked frees are labeled as themselves, and "unknown" is an
+    // attribution BUG to fix, not an acceptable answer.
+    for (const auto& line : vram_map_lines(device))
+        spdlog::warn("[vram-map] {}", line);
+}
+
+std::vector<std::string> vram_map_lines(int device) {
+    std::vector<std::string> out;
+    Gpu& card = Gpus::instance().card(device);
+    auto* arena = card.arena();
+    if (arena == nullptr || !arena->carved()) {
+        out.push_back("(no arena on this device)");
+        return out;
+    }
+    const fb::Span carve = arena->span();
+    auto blocks  = fb::Tracer::instance().address_map(device);
+    auto pending = arena->pending_spans();
+    std::sort(pending.begin(), pending.end(),
+              [](const fb::Span& a, const fb::Span& b) { return a.base < b.base; });
+
+    out.push_back("VRAM dev=" + std::to_string(device) + " (left to right, carve " +
+                  std::to_string(carve.bytes >> 20) + " MiB) is holding:");
+
+    auto emit = [&](const std::string& name, std::size_t bytes,
+                    const std::string& extra = {}) {
+        if (bytes == 0) return;
+        char buf[64];
+        if (bytes >= (1u << 30))
+            std::snprintf(buf, sizeof buf, "%.1fgb", bytes / 1073741824.0);
+        else
+            std::snprintf(buf, sizeof buf, "%zumb", bytes >> 20);
+        // Sub-MiB slivers still print (as 0mb) only when they carry a name
+        // worth seeing; pure padding was coalesced upstream.
+        out.push_back("  " + name + "=" + buf + extra);
+    };
+
+    // Walk the carve; consume tracer extents and pending spans in address
+    // order; gaps between them are free holes.
+    std::size_t bi = 0, pi = 0;
+    std::uintptr_t cur = carve.base;
+    const std::uintptr_t end = carve.end();
+    while (cur < end) {
+        // Skip pending spans that ended before cur (overlap consumed).
+        while (pi < pending.size() && pending[pi].end() <= cur) ++pi;
+        while (bi < blocks.size() && blocks[bi].off + blocks[bi].bytes <= cur) ++bi;
+        const std::uintptr_t next_b =
+            bi < blocks.size() ? blocks[bi].off : end;
+        const std::uintptr_t next_p =
+            pi < pending.size() ? pending[pi].base : end;
+        if (cur < next_b && cur < next_p) {
+            // A hole until whichever comes first.
+            const std::uintptr_t stop = std::min({next_b, next_p, end});
+            emit("free_space_hole", stop - cur);
+            cur = stop;
+            continue;
+        }
+        if (next_p <= next_b && pi < pending.size()) {
+            const auto& p = pending[pi];
+            const std::uintptr_t stop = std::min<std::uintptr_t>(p.end(), end);
+            emit("pending_free", stop - std::max(cur, p.base));
+            cur = stop;
+            ++pi;
+            continue;
+        }
+        const auto& b = blocks[bi];
+        std::string extra;
+        if (auto o = b.obj.lock()) {
+            // The REAL object: a Stage shows its progress so eviction policy
+            // (and the operator) can see "almost done — wait, don't kill".
+            if (auto* st = dynamic_cast<const Stage*>(o.get())) {
+                char pb[32];
+                std::snprintf(pb, sizeof pb, " (progress %.0f%%)",
+                              st->progress_pct());
+                extra = pb;
+            }
+        }
+        extra += std::string(" [") + fb::lifetime_name(b.lt) + "]";
+        const std::uintptr_t stop =
+            std::min<std::uintptr_t>(b.off + b.bytes, end);
+        emit(b.owner, stop - std::max(cur, b.off), extra);
+        cur = stop;
+        ++bi;
+        if (out.size() > 220) {
+            out.push_back("  ... (+" + std::to_string(blocks.size() - bi) +
+                          " more extents)");
+            break;
+        }
+    }
+    return out;
 }
 
 // Evict unpinned BAND-BACKED tenants until the card can serve `need`.

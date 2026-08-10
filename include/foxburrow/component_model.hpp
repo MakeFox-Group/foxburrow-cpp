@@ -194,6 +194,7 @@ public:
 
 protected:
     DeviceCopy materialise(Gpu& g) override {
+        fb::AllocOwnerScope _own(this->alloc_owner_ref());
         const torch::Device device = g.device();
 
         auto model = std::make_shared<HolderT>();

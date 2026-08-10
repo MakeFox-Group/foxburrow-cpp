@@ -398,6 +398,8 @@ void GpuRunner::loop() {
             c10::cuda::CUDAStreamGuard fox_stream_guard(lane_.stream());
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 auto& job = **jp;
+                // Non-sharable scratch names its job in the memory map.
+                fb::AllocOwnerScope _fb_owner(std::string("job ") + job.id());
                 job.run(lane_);
                 WorkQueue::instance().on_job_complete(
                     job.id(), JobResult{job.result()});
@@ -607,13 +609,25 @@ void GpuRunner::loop() {
                     }
                 } _fb_trace(lane_.card().device().index(),
                             static_cast<std::uint32_t>(lane_.split_slot()),
-                            stage.op_tag());
+                            // Job id rides the lane's stage tag so anything
+                            // NON-SHARABLE (scratch attributed by fallback
+                            // when no owner object is in scope) still names
+                            // the job it belongs to in the memory map.
+                            std::string(stage.op_tag()) + "[job " +
+                                stage.job_id() + "]");
 
                 // Transient is the default for everything a stage allocates.
                 // Sites that outlive the stage (StageBus publishes, graph static
                 // I/O, LoRA A/B factors) override per allocation, never by
                 // nesting a scope -- see cuda_arena.hpp.
                 fb::LifetimeScope _fb_lt(fb::Lifetime::Transient);
+
+                // OWNER OBJECT: scratch minted while this stage runs points
+                // back at the STAGE, so the memory map names it and eviction
+                // policy can dyncast to Stage and read progress. Component
+                // loads override with their own master object deeper in.
+                fb::AllocOwnerScope _fb_owner(
+                    std::weak_ptr<const fb::AllocOwner>(*sp));
 
                 try {
                     stage.run(lane_, bus_);

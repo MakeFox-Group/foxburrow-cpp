@@ -132,11 +132,30 @@ struct LiveBlock {
     Lifetime      lt    = Lifetime::Bootstrap;
     std::size_t   bytes = 0;
     std::uint64_t seq   = 0;
+    std::uint32_t owner = 0;   // index into DeviceState::owner_names; 0 = none
+    // The REAL owner, when one exists: a weak_ptr back to the master object.
+    // Diagnostics lock it and read the name live; expired-with-live-blocks is
+    // itself a leak finding the memory map prints as such.
+    std::weak_ptr<const AllocOwner> obj;
 };
+
+// The current allocation OWNER for this thread — who the next minted blocks
+// belong to, by NAME. Set by ComponentLoadScope (the component's label) so a
+// load's weights carry their model's name, and consulted at on_alloc. When
+// empty, the owner is synthesized from the lane's current stage tag — a
+// transient then reads as "sdxl_denoise_base" rather than "unknown". The
+// memory map the OOM inventory prints is only as honest as this tag.
+thread_local std::string t_alloc_owner;
+thread_local std::weak_ptr<const AllocOwner> t_alloc_owner_obj;
 
 struct DeviceState {
     mutable std::mutex                             mu;
     std::unordered_map<std::uintptr_t, LiveBlock>  live;
+    // Interned owner names. Index 0 reserved as "<none>"; lookups and inserts
+    // happen under mu on the alloc path (a short string hash — measured noise
+    // against the existing per-alloc work).
+    std::vector<std::string>                       owner_names{"<none>"};
+    std::unordered_map<std::string, std::uint32_t> owner_ids;
     DeviceTrace                                    t;
     std::uint64_t                                  seq = 0;
     // Highest sequence number currently live, per lane. A free of exactly this
@@ -174,7 +193,30 @@ void Tracer::on_alloc(int device, std::uint32_t lane, Lifetime lt,
     std::lock_guard<std::mutex> lk(s.mu);
 
     const std::uint64_t seq = ++s.seq;
-    s.live.emplace(p, LiveBlock{lane, lt, bytes, seq});
+    // Resolve the owner: the OBJECT form wins (a live master; diagnostics
+    // read model.name off it). Otherwise the thread-local string tag (a load
+    // with no master object), else the lane's current stage tag so scratch is
+    // at least attributed to the stage that made it. Strings interned per
+    // device; the object rides the block as a weak_ptr.
+    std::uint32_t owner = 0;
+    const bool has_obj = !t_alloc_owner_obj.expired();
+    if (!has_obj) {
+        const std::string& name =
+            !t_alloc_owner.empty() ? t_alloc_owner : s.stage[lane];
+        if (!name.empty()) {
+            auto it = s.owner_ids.find(name);
+            if (it == s.owner_ids.end()) {
+                owner = static_cast<std::uint32_t>(s.owner_names.size());
+                s.owner_names.push_back(name);
+                s.owner_ids.emplace(name, owner);
+            } else {
+                owner = it->second;
+            }
+        }
+    }
+    s.live.emplace(p, LiveBlock{lane, lt, bytes, seq, owner,
+                                has_obj ? t_alloc_owner_obj
+                                        : std::weak_ptr<const AllocOwner>{}});
     s.top_seq[lane] = seq;
 
     LaneTrace& L = s.t.lane[lane];
@@ -206,6 +248,83 @@ void Tracer::on_free_range(int device, std::uintptr_t lo,
             ++it;
         }
     }
+}
+
+std::string Tracer::set_alloc_owner(std::string name) {
+    std::string prev = std::move(t_alloc_owner);
+    t_alloc_owner = std::move(name);
+    return prev;
+}
+
+std::weak_ptr<const AllocOwner>
+Tracer::set_alloc_owner_obj(std::weak_ptr<const AllocOwner> obj) {
+    std::weak_ptr<const AllocOwner> prev = std::move(t_alloc_owner_obj);
+    t_alloc_owner_obj = std::move(obj);
+    return prev;
+}
+
+AllocOwnerScope::AllocOwnerScope(std::weak_ptr<const AllocOwner> obj)
+    : obj_form_(true) {
+    prev_obj_ = Tracer::set_alloc_owner_obj(std::move(obj));
+}
+AllocOwnerScope::AllocOwnerScope(std::string tag) : obj_form_(false) {
+    prev_tag_ = Tracer::set_alloc_owner(std::move(tag));
+}
+AllocOwnerScope::~AllocOwnerScope() {
+    if (obj_form_) (void)Tracer::set_alloc_owner_obj(std::move(prev_obj_));
+    else           (void)Tracer::set_alloc_owner(std::move(prev_tag_));
+}
+
+std::vector<Tracer::MapExtent> Tracer::address_map(int device) {
+    std::vector<MapExtent> out;
+    if (!enabled()) return out;
+    DeviceState& s = state(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+
+    struct Row { std::uintptr_t p; const LiveBlock* b; };
+    std::vector<Row> rows;
+    rows.reserve(s.live.size());
+    for (const auto& [p, b] : s.live) rows.push_back({p, &b});
+    std::sort(rows.begin(), rows.end(),
+              [](const Row& a, const Row& b) { return a.p < b.p; });
+
+    for (const auto& r : rows) {
+        // Name resolution order: the live OBJECT (model.name read off the
+        // master itself), then the interned tag, then "unknown" — and an
+        // owner whose object expired while its blocks live is a leak, named
+        // as such rather than papered over.
+        std::string name;
+        const std::weak_ptr<const AllocOwner> none{};
+        const bool had_obj =
+            r.b->obj.owner_before(none) || none.owner_before(r.b->obj);
+        if (auto o = r.b->obj.lock()) {
+            name = o->alloc_owner_name();
+        } else if (had_obj) {
+            name = "EXPIRED_OWNER_LEAK";
+        } else if (r.b->owner != 0 && r.b->owner < s.owner_names.size()) {
+            name = s.owner_names[r.b->owner];
+        } else {
+            name = "unknown";
+        }
+        // Coalesce with the previous extent when the owner matches and the
+        // blocks are adjacent (small alignment gaps under 1 MiB fold in —
+        // they are the walk's padding, not information).
+        if (!out.empty() && out.back().owner == name &&
+            r.p >= out.back().off + out.back().bytes &&
+            r.p - (out.back().off + out.back().bytes) < (1u << 20)) {
+            out.back().bytes = (r.p + r.b->bytes) - out.back().off;
+            continue;
+        }
+        MapExtent e;
+        e.off   = r.p;
+        e.bytes = r.b->bytes;
+        e.owner = std::move(name);
+        e.lt    = r.b->lt;
+        e.lane  = r.b->lane;
+        e.obj   = r.b->obj;
+        out.push_back(std::move(e));
+    }
+    return out;
 }
 
 std::vector<Tracer::LiveRollup> Tracer::live_breakdown(int device) {
@@ -1141,6 +1260,18 @@ std::size_t Arena::settle_wait() noexcept {
         lk.lock();
     }
     return drain_pending_locked_(/*block=*/false);
+}
+
+std::vector<Span> Arena::pending_spans() const noexcept {
+    std::vector<Span> out;
+    if (!carved()) return out;
+    std::lock_guard<std::mutex> lk(mu_);
+    out.reserve(pending_blocks_.size());
+    for (const auto& [base, pb] : pending_blocks_) {
+        (void)base;
+        out.push_back(Span{pb.base, pb.bytes});
+    }
+    return out;
 }
 
 std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {

@@ -22,6 +22,10 @@
 
 #pragma once
 
+#include "foxburrow/alloc_owner.hpp"
+
+#include <memory>
+
 // cudaStream_t / cudaEvent_t only — this header stays free of libtorch types so
 // cuda_arena.cpp can be built and reasoned about without them.
 #include <cuda_runtime.h>
@@ -777,6 +781,10 @@ public:
     // unloads, before the next load enqueues), the waits are near-free.
     std::size_t settle_wait() noexcept;
 
+    // Spans of blocks freed-but-parked behind stream events — the memory map
+    // labels them "pending_free" rather than live or hole.
+    [[nodiscard]] std::vector<Span> pending_spans() const noexcept;
+
     // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,
     // largest first (fewest tenants displaced for the room). Pinned slots are
     // never named: a pin means a live stage is reading those bytes. The caller
@@ -1080,6 +1088,23 @@ struct DeviceTrace {
     std::size_t   workspace_bytes       = 0;
 };
 
+// RAII owner scope: blocks minted inside it belong to `obj` (a live master —
+// diagnostics read model.name off it) or, in the string form, to a generic
+// tag for things with no object behind them. Nests; restores on destruction.
+class AllocOwnerScope {
+public:
+    explicit AllocOwnerScope(std::weak_ptr<const AllocOwner> obj);
+    explicit AllocOwnerScope(std::string tag);
+    ~AllocOwnerScope();
+    AllocOwnerScope(const AllocOwnerScope&)            = delete;
+    AllocOwnerScope& operator=(const AllocOwnerScope&) = delete;
+
+private:
+    std::weak_ptr<const AllocOwner> prev_obj_;
+    std::string                     prev_tag_;
+    bool                            obj_form_;
+};
+
 // Enabled only when [defaults] fb_allocator = shadow. Cheap enough to leave on
 // (two relaxed atomics on the hot path) but not free, so it is a flag.
 class Tracer {
@@ -1111,6 +1136,42 @@ public:
     // evict+reap leaves one UNet's worth of ghost entries (~1,680 blocks)
     // in the live map, and the OOM inventory reports phantom weights.
     void on_free_range(int device, std::uintptr_t lo, std::uintptr_t hi) noexcept;
+
+    // The current allocation owner for THIS THREAD, by name — who the next
+    // minted blocks belong to. ComponentLoadScope sets the component's label
+    // around its load; empty restores stage-tag attribution. Returns the
+    // previous value so scopes nest.
+    static std::string set_alloc_owner(std::string name);
+
+    // The OBJECT form (preferred): blocks carry a weak_ptr back to the real
+    // owning object, and diagnostics read model.name off the live object.
+    // The string form above is the fallback for allocations with no object
+    // behind them (stage scratch, workspaces).
+    static std::weak_ptr<const AllocOwner>
+    set_alloc_owner_obj(std::weak_ptr<const AllocOwner> obj);
+
+    // One extent of the 1-D ADDRESS-ORDERED memory map ("VRAM left to right").
+    // Owners are real names: a component label ("yiffymix_v52XL.unet"), a
+    // stage tag for scratch ("sdxl_denoise_base"), "free_space_hole",
+    // "pending_free" (freed, parked behind a stream event), or "unknown" —
+    // and an unknown entry is a BUG in attribution, not an acceptable answer.
+    struct MapExtent {
+        std::uintptr_t off   = 0;    // relative to the carve base
+        std::size_t    bytes = 0;
+        std::string    owner;
+        Lifetime       lt    = Lifetime::Bootstrap;
+        std::uint32_t  lane  = 0;
+        bool           free_ = false;
+        // The REAL owner object when one exists — dyncast to the concrete
+        // type (a ModelBase master, a Stage) and act on it: this is what
+        // lets eviction policy read `if (auto* s = dynamic_cast<Stage*>...)
+        // { if (s->progress() > 0.8) wait; }` instead of string-matching.
+        std::weak_ptr<const AllocOwner> obj;
+    };
+    // Live tracer blocks of `device`, address-sorted and coalesced by owner.
+    // Free holes / pending / unknown are the CALLER's to synthesize against
+    // the arena's band + pending state (gpu.cpp::log_vram_inventory does).
+    [[nodiscard]] std::vector<MapExtent> address_map(int device);
 
     void stage_begin(int device, std::uint32_t lane, const std::string& stage);
     // Reports what was STILL LIVE at the boundary -- the JobBand population.

@@ -19,6 +19,7 @@
 // Losing a DeviceCopy costs a re-upload; losing the master costs a disk read.
 // Conflating them is what makes eviction guess.
 
+#include "foxburrow/alloc_owner.hpp"
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_type.hpp"
 #include "foxburrow/shared_module_guard.hpp"   // fence_acquire/fence_release
@@ -236,10 +237,27 @@ template <class HolderT>
     return uc > 1 ? static_cast<std::size_t>(uc - 1) : 0;
 }
 
-class ModelBase : public std::enable_shared_from_this<ModelBase> {
+class ModelBase : public std::enable_shared_from_this<ModelBase>,
+                  public fb::AllocOwner {
 public:
     explicit ModelBase(ContentKey key) : key_(std::move(key)) {}
-    virtual ~ModelBase() = default;
+    ~ModelBase() override = default;
+
+    // fb::AllocOwner: the allocator's blocks point back HERE, and diagnostics
+    // read this name off the live object ("yiffymix_v52XL.unet") instead of a
+    // copied string that can go stale.
+    [[nodiscard]] std::string alloc_owner_name() const override {
+        const auto& r = key_.ref;
+        if (!r.label.empty())
+            return r.label + "." + std::string(to_string(r.subkind));
+        return std::string(family_to_string(r.family)) + ":" + key_.short_hex();
+    }
+
+    // The weak self-reference the load path hands the allocator (see
+    // AllocOwnerScope in the materialise overrides).
+    [[nodiscard]] std::weak_ptr<const fb::AllocOwner> alloc_owner_ref() const {
+        return weak_from_this();   // implicit upcast, weakness preserved
+    }
 
     ModelBase(const ModelBase&) = delete;
     ModelBase& operator=(const ModelBase&) = delete;

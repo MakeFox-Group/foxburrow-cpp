@@ -22,6 +22,7 @@
 #include "foxburrow/content_key.hpp"  // Stage::keep_set returns these
 #include "foxburrow/job.hpp"        // SchedulingClass + JobId
 #include "foxburrow/stage_role.hpp" // StageRole + the classify_stage default
+#include "foxburrow/alloc_owner.hpp"  // Stage IS an allocation owner
 
 #include <atomic>
 #include <cstddef>
@@ -70,13 +71,13 @@ struct OutputDecl {
     int consumer_count = 1;
 };
 
-class Stage {
+class Stage : public fb::AllocOwner {
 public:
     // The id is NOT passed in — it's POSITIONAL, minted by the engine (admit_stage_dag) from the stage's
     // index in decompose()'s vector. Subclasses pass only job_id/op_tag/sched/model.
     Stage(JobId job_id, OpTag op_tag,
           SchedulingClass sc, ModelRef model);
-    virtual ~Stage();
+    ~Stage() override;
 
     Stage(const Stage&) = delete;
     Stage& operator=(const Stage&) = delete;
@@ -130,6 +131,14 @@ public:
     [[nodiscard]] std::unordered_set<TenantId> keep_tokens(const Gpu& g) const {
         const auto toks = g.tokens_for(keep_set(g));
         return {toks.begin(), toks.end()};
+    }
+
+    // fb::AllocOwner: transient/workspace blocks minted while this stage runs
+    // point back HERE, so the memory map names them and eviction policy can
+    // dyncast — `if (auto* s = dynamic_cast<const Stage*>(owner)) { if
+    // (s->progress() > 80) wait-instead-of-evict; }`.
+    [[nodiscard]] std::string alloc_owner_name() const override {
+        return std::string(op_tag_) + "[job " + job_id_ + "]";
     }
 
     // Cost (true value; subclass computes from runtime params).

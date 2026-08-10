@@ -4913,6 +4913,11 @@ void handle_one_request(
                         };
                     }
 
+                    // THE 1-D MEMORY MAP (owner-requested): VRAM left to
+                    // right, every extent NAMED off its live owner object —
+                    // queryable any time, same lines the OOM inventory prints.
+                    j["map"] = foxburrow::vram_map_lines(card.cuda_index());
+
                     // Capability class. Quantization is a per-card fork of one
                     // master and the forks are large enough to flip
                     // feasibility (anima_dit 2441 MiB fp8 vs 4009 bf16;

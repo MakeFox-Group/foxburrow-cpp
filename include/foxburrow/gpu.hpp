@@ -705,6 +705,12 @@ struct StageComponent {
 // prints the picture, not a flood.
 void log_vram_inventory(int device, const char* why);
 
+// The 1-D memory map, one printable line per extent ("yiffymix_v52XL.unet=4.8gb",
+// "free_space_hole=1.2gb", "pending_free=256mb", stage scratch with progress).
+// Also serialized by the WS/REST vram endpoints so it is queryable ANY time,
+// not only at failures.
+[[nodiscard]] std::vector<std::string> vram_map_lines(int device);
+
 [[nodiscard]] TenancyPins reserve_for_stage(
     Gpu& card, const char* family, const std::string& keep_summary,
     std::size_t activation_bytes, const std::vector<StageComponent>& comps);

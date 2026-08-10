@@ -81,6 +81,7 @@ public:
 
 protected:
     DeviceCopy materialise(Gpu& g) override {
+        fb::AllocOwnerScope _own(alloc_owner_ref());
         const torch::Device dev = g.device();
         // Time the cold load as its own LOAD_ESRGAN row so it is not folded
         // into the ESRGAN stage. No-op outside a stage run (e.g. prewarm).

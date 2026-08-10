@@ -70,6 +70,7 @@ public:
 
 protected:
     DeviceCopy materialise(Gpu& g) override {
+        fb::AllocOwnerScope _own(alloc_owner_ref());
         const torch::Device dev = g.device();
         spdlog::info("bgremover: loading '{}' on {}", label_, dev.str());
         ComponentLoadScope load_scope(StageKind::LOAD_BGREMOVE, stage_model_or(label_));

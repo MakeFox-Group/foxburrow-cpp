@@ -243,14 +243,26 @@ int main(int argc, char** argv) {
                                 std::back_inserter(only_t));
             std::set_difference(s.begin(), s.end(), t.begin(), t.end(),
                                 std::back_inserter(only_s));
-            if (only_t.empty() && only_s.empty()) {
-                spdlog::info("[map-ab] dev={} weights occupants AGREE ({})",
-                             d, t.size());
+            // PERSISTENCE FILTER: a load landing between the two snapshots
+            // makes a one-tick divergence by construction (observed: an
+            // active anima load). Only a key diverging on CONSECUTIVE ticks
+            // is a real accounting disagreement worth the gate's attention.
+            static std::map<int, std::set<std::string>> prev_div;
+            std::set<std::string> now_div(only_t.begin(), only_t.end());
+            now_div.insert(only_s.begin(), only_s.end());
+            std::vector<std::string> persistent;
+            for (const auto& k : now_div)
+                if (prev_div[d].count(k)) persistent.push_back(k);
+            prev_div[d] = std::move(now_div);
+            if (persistent.empty()) {
+                spdlog::info("[map-ab] dev={} weights occupants AGREE ({}{})",
+                             d, t.size(),
+                             only_t.empty() && only_s.empty()
+                                 ? "" : ", transient snapshot skew ignored");
             } else {
                 std::string msg;
-                for (const auto& k : only_t) msg += " tracer-only:" + k;
-                for (const auto& k : only_s) msg += " shadow-only:" + k;
-                spdlog::warn("[map-ab] dev={} DIVERGES:{}", d, msg);
+                for (const auto& k : persistent) msg += " " + k;
+                spdlog::warn("[map-ab] dev={} PERSISTENT DIVERGENCE:{}", d, msg);
             }
         };
         unsigned tick = 0;

@@ -5,6 +5,7 @@
 
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
 #include "foxburrow/pcie_topology.hpp"   // switch_of(gpu) for the ledger key
+#include "foxburrow/planner_shadow.hpp"
 #include <mutex>
 
 #include "foxburrow/dtype.hpp"
@@ -854,6 +855,13 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
                  room / (1024.0 * 1024.0),
                  unloaded_keep_bytes / (1024.0 * 1024.0),
                  card().available_bytes() / (1024.0 * 1024.0));
+
+    // P2 shadow admission for the SDXL path — the other reserve entry point
+    // (reserve_stage_run) covers Anima/LTX/H3; without this, half the traffic
+    // never exercises the book. Same contract: verdicts logged, nothing gated.
+    if (device_.is_cuda())
+        planner_shadow_observe(device_.index(), "sdxl", keep_summary.c_str(),
+                               room, card());
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
     // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and

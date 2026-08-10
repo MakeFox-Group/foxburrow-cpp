@@ -556,6 +556,18 @@ public:
     // D52 quarantine: bytes withheld from reuse because their deferred-free
     // event errored (poisoned context). Nonzero = this device is dying.
     [[nodiscard]] std::size_t poisoned_bytes() const noexcept;
+    // abandon_device steps 4–6 (docs/redesign/ABANDON_DEVICE_QUIESCE.md), the
+    // Arena's state-only slice: discard every pending event WITHOUT querying
+    // it (query can hang or lie on a poisoned context; handles are dropped,
+    // not destroyed or pooled — context teardown reclaims them), forget the
+    // pending flow, and mark the arena abandoned so allocate() refuses and
+    // deallocate() answers handled-dead. Freeing the driver span is the
+    // OWNER's step (FbCudaAllocator), after this. Returns the span bytes the
+    // owner may now free. Idempotent; caller quiesces lanes FIRST.
+    std::size_t abandon() noexcept;
+    [[nodiscard]] bool abandoned() const noexcept {
+        return abandoned_.load(std::memory_order_acquire);
+    }
 
     // How often the stream machinery actually engaged. Counters, not opinions:
     // the deferral was assumed to be covering the streamed families for three
@@ -988,6 +1000,8 @@ private:
     // WITHOUT returning to a band; only abandon_device (P4) reclaims them by
     // freeing the whole carve. Nonzero = the device is dying; surfaced loudly.
     std::size_t              poisoned_bytes_ = 0;
+    // Set by abandon(): the carve's addresses are dead with their context.
+    std::atomic<bool>        abandoned_{false};
     StreamStats              sstats_{};
     // Events are recycled: creating and destroying one per deferred free is a
     // driver round trip on the hot path.

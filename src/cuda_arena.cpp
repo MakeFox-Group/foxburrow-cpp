@@ -1634,6 +1634,7 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
 std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                                     std::uint32_t lane) noexcept {
     if (!carved()) return std::nullopt;
+    if (abandoned_.load(std::memory_order_acquire)) return std::nullopt;
     // unique_lock, not lock_guard: step 4 DROPS this lock to wait on a CUDA
     // event. See the comment there for why blocking while holding it is the
     // difference between a 4-second denoise and a 114-second one.
@@ -2045,8 +2046,37 @@ std::size_t Arena::poisoned_bytes() const noexcept {
     return poisoned_bytes_;
 }
 
+std::size_t Arena::abandon() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!carved_.load(std::memory_order_acquire) ||
+        abandoned_.load(std::memory_order_acquire))
+        return 0;
+    // Events are dropped, never queried, destroyed or pooled: on a poisoned
+    // context a query can hang or lie, and the handles die with the context.
+    std::size_t events = event_pool_.size();
+    for (const auto& [s, q] : pending_events_) events += q.size();
+    pending_events_.clear();
+    pending_blocks_.clear();
+    event_pool_.clear();
+    const std::size_t parked = pending_bytes_ + poisoned_bytes_;
+    pending_bytes_  = 0;
+    poisoned_bytes_ = 0;
+    abandoned_.store(true, std::memory_order_release);
+    spdlog::error("[fb-alloc] dev={} arena ABANDONED: {} event(s) discarded "
+                  "unqueried, {} MiB parked bytes written off; span of {} MiB "
+                  "is the owner's to free", device_, events, parked >> 20,
+                  span_.bytes >> 20);
+    return span_.bytes;
+}
+
 bool Arena::deallocate(std::uintptr_t base) noexcept {
     if (!carved()) return false;
+    // Post-abandon, a late free of ARENA memory has nothing to do — the bytes
+    // died with the context. Answer HANDLED so the caller never routes the
+    // address to a band or double-frees it via cudaFree. Non-arena addresses
+    // keep their normal answer (false → the caller's stock path decides).
+    if (abandoned_.load(std::memory_order_acquire))
+        return base >= span_.base && base < span_.end();
     std::lock_guard<std::mutex> lk(mu_);
 
     // SLOT BYTES ARE NEVER RETURNED TO A BAND. This check must come first, and

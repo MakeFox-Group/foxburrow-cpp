@@ -1672,6 +1672,27 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         case Lifetime::Job:       first = &job_;       break;
         case Lifetime::Pool:      first = &pool_;      break;
         case Lifetime::Transient:
+            // P6 BINDING v1 ([defaults] fb_alloc_source = laneheap): the
+            // LaneHeap serves this lane's transients over the SAME band
+            // span — §5.5 discipline (reuse-first buckets, bump tail, O(1)
+            // stage reset) on today's bytes. want_peak measured real demand
+            // at 1.0-1.5× band size, so the heap refusing falls through to
+            // the very same middle-spill ladder the band used — behavior
+            // identical at the edges, discipline swapped in the middle.
+            if (laneheap_authority_ && lane < lanes_.size() &&
+                lane < kMaxLanes) {
+                auto& lh = lane_heap_[lane];
+                if (lh.capacity() == 0)
+                    lh.reset_region(lanes_[lane].span().bytes);
+                if (auto off = lh.alloc(bytes)) {
+                    const Span s{lanes_[lane].span().base + *off,
+                                 align_up(bytes)};
+                    lane_heap_live_.emplace(s.base, lane);
+                    return s;
+                }
+                // fall through to the ladder (middle spill), as the band did
+                break;
+            }
             if (lane < lanes_.size()) first = &lanes_[lane];
             break;
         case Lifetime::Weights:
@@ -2114,6 +2135,28 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     // keep their normal answer (false → the caller's stock path decides).
     if (abandoned_.load(std::memory_order_acquire))
         return base >= span_.base && base < span_.end();
+    // P6 binding v1: heap-served transients free to their heap, never to the
+    // Band that did not issue them (its registry would reject an unknown
+    // block). Checked first — the addresses live inside lane-band spans.
+    if (laneheap_authority_) {
+        if (auto it = lane_heap_live_.find(base);
+            it != lane_heap_live_.end()) {
+            const auto lane = it->second;
+            lane_heap_live_.erase(it);
+            if (lane < kMaxLanes && lane < lanes_.size())
+                (void)lane_heap_[lane].free(
+                    base - lanes_[lane].span().base);
+            return true;
+        }
+        // A late free after the stage-boundary reset: the reset already
+        // forgot the whole region (that is its point), so the answer is
+        // handled — same tombstone semantics as a slot interior free. The
+        // Band must never see these; it did not issue them.
+        for (const auto& lb : lanes_) {
+            const auto sp = lb.span();
+            if (base >= sp.base && base < sp.base + sp.bytes) return true;
+        }
+    }
     std::lock_guard<std::mutex> lk(mu_);
 
     // SLOT BYTES ARE NEVER RETURNED TO A BAND. This check must come first, and
@@ -2208,6 +2251,16 @@ Band::DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     if (!carved()) return {};
     std::lock_guard<std::mutex> lk(mu_);
     if (lane >= lanes_.size()) return {};
+    // P6 binding v1: the drain IS the heap's O(1) stage-boundary reset —
+    // plus purging its live-address routing for this lane so late frees
+    // (already tombstone-class under the band too) answer handled.
+    if (laneheap_authority_ && lane < kMaxLanes) {
+        lane_heap_[lane].reset();
+        for (auto it = lane_heap_live_.begin();
+             it != lane_heap_live_.end();)
+            it = (it->second == lane) ? lane_heap_live_.erase(it)
+                                       : std::next(it);
+    }
     return lanes_[lane].drain();
 }
 

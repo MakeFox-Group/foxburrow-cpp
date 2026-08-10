@@ -502,6 +502,12 @@ struct DefaultsConfig {
     // authoritative map would go dark; violations warn and force on.
     // Flip only after the [map-ab]/[peak-ab] window is clean.
     std::string fb_tracer = "on";
+    // [defaults] fb_alloc_source — P6 binding v1: "laneheap" hands transient
+    // placement on the lane-band spans to the §5.5 LaneHeaps (reuse-first
+    // buckets, bump tail, O(1) stage reset); every fallback edge (middle
+    // spill) stays identical. Default "arena" (the Band). Flip is judged by
+    // [alloc-outcomes] under identical load.
+    std::string fb_alloc_source = "arena";
 
     // [defaults] fb_arena_mib — bytes to carve per card when fb_allocator=own.
     //

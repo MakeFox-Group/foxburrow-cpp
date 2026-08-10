@@ -1854,6 +1854,17 @@ int main(int argc, char** argv) {
                               "stock allocation on that card", oc.device, oc.detail);
             }
         }
+        // P6 binding v1 (AFTER carve — the heaps size from the carved lane
+        // bands): [defaults] fb_alloc_source = laneheap.
+        if (ini.defaults.fb_alloc_source == "laneheap") {
+            for (int d = 0; d < fb::kMaxDevices; ++d)
+                if (auto* a = fb::FbCudaAllocator::instance().arena(d)) {
+                    a->set_laneheap_authority(true);
+                    spdlog::warn("[fb-alloc] dev={} transient placement = "
+                                 "LANEHEAP (fb_alloc_source; §5.5 discipline "
+                                 "on the lane-band spans)", d);
+                }
+        }
         // Test hook (AFTER carve — the counter lives on the arena): fake the
         // D52 dying-device signal on one card so the poison→offline
         // announcement (and later the quiesce sequence) can be demonstrated

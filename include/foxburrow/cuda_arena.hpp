@@ -23,6 +23,7 @@
 #pragma once
 
 #include "foxburrow/alloc_owner.hpp"
+#include "foxburrow/lane_heap.hpp"   // P6 binding v1
 
 #include <memory>
 
@@ -582,6 +583,13 @@ public:
     // of comparing against the whole carve. {0,0} = no preferred band.
     [[nodiscard]] Span preferred_band_span(Lifetime lt,
                                            std::uint32_t lane) const noexcept;
+    // P6 binding v1: LaneHeaps take over transient placement on the lane
+    // band spans. Startup-set only ([defaults] fb_alloc_source), never
+    // toggled mid-run.
+    void set_laneheap_authority(bool on) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        laneheap_authority_ = on;
+    }
 
     // How often the stream machinery actually engaged. Counters, not opinions:
     // the deferral was assumed to be covering the streamed families for three
@@ -1043,6 +1051,13 @@ private:
     Band               pool_;
     Band               workspace_;
     Band               middle_;
+    // P6 binding v1 ([defaults] fb_alloc_source = laneheap): §5.5 LaneHeaps
+    // serving the SAME lane-band spans — discipline swapped, bytes and every
+    // fallback edge identical. Heap-served addresses are tracked so frees
+    // route to the heap, never to the Band that did not issue them.
+    foxburrow::LaneHeap lane_heap_[kMaxLanes];
+    std::unordered_map<std::uintptr_t, std::uint32_t> lane_heap_live_;
+    bool               laneheap_authority_ = false;
     mutable std::mutex mu_;
 };
 

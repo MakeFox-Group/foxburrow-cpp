@@ -65,10 +65,14 @@ public:
     // Host-domain telemetry row (host_monitor.cpp): budget and pressure for
     // the machine, deltas per sample interval for the counters. Same journal,
     // "stage":"host" — the Planner reads both domains from one place.
+    // `consumers_json` is an optional pre-rendered JSON object fragment
+    // (e.g. {"checkpoints":123,...}) naming the tagged host consumers —
+    // HostLedger §5.7's "every consumer tagged", in measured form.
     void record_host(std::uint64_t mem_total, std::uint64_t mem_available,
                      std::uint64_t swap_free, std::uint64_t vm_rss,
                      std::uint64_t vm_hwm, std::uint64_t refaults_delta,
-                     std::uint64_t swapin_delta, std::uint64_t swapout_delta);
+                     std::uint64_t swapin_delta, std::uint64_t swapout_delta,
+                     const std::string& consumers_json = std::string());
 
 private:
     StageProfiler() = default;

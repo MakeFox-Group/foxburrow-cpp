@@ -14,6 +14,7 @@
 
 #include "foxburrow/host_monitor.hpp"
 
+#include "foxburrow/model_cache.hpp"     // tagged host consumers (§5.7)
 #include "foxburrow/stage_profiler.hpp"
 
 #include <spdlog/spdlog.h>
@@ -84,12 +85,33 @@ void start_host_monitor() {
                 }
                 if (g_stop.load(std::memory_order_acquire)) break;
                 const Counters now = read_counters();
+                // TAGGED CONSUMERS (§5.7): the model pools are the host RAM
+                // elephant (~100+ GiB of masters), and they already account
+                // themselves — sample their own figures so every host row
+                // names where the resident set actually lives. More consumers
+                // (staging leases, ready_ payloads, bake scratch) join as
+                // their owners grow accessors.
+                std::string consumers;
+                if (ModelCache::initialised()) {
+                    std::ostringstream cj;
+                    cj << '{';
+                    bool first = true;
+                    for (ModelPool* p : ModelCache::system().pools()) {
+                        if (p == nullptr) continue;
+                        if (!first) cj << ',';
+                        first = false;
+                        cj << "\"pool:" << p->id() << "\":" << p->resident_bytes();
+                    }
+                    cj << '}';
+                    consumers = cj.str();
+                }
                 StageProfiler::instance().record_host(
                     now.mem_total_kb << 10, now.mem_avail_kb << 10,
                     now.swap_free_kb << 10, now.vm_rss_kb << 10,
                     now.vm_hwm_kb << 10,
                     now.refault_file - prev.refault_file,
-                    now.pswpin - prev.pswpin, now.pswpout - prev.pswpout);
+                    now.pswpin - prev.pswpin, now.pswpout - prev.pswpout,
+                    consumers);
                 // Sustained refault pressure is the machine re-reading its
                 // working set from disk — the thrash the baseline caught at
                 // 8.5 TiB cumulative. 25k pages / 30 s ≈ 100 MB/s of re-read.

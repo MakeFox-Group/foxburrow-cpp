@@ -181,7 +181,8 @@ void StageProfiler::record_host(std::uint64_t mem_total, std::uint64_t mem_avail
                                 std::uint64_t swap_free, std::uint64_t vm_rss,
                                 std::uint64_t vm_hwm, std::uint64_t refaults_delta,
                                 std::uint64_t swapin_delta,
-                                std::uint64_t swapout_delta) {
+                                std::uint64_t swapout_delta,
+                                const std::string& consumers_json) {
     Impl& s = impl();
     std::lock_guard<std::mutex> lk(s.mu);
     if (s.dir.empty()) return;
@@ -198,8 +199,9 @@ void StageProfiler::record_host(std::uint64_t mem_total, std::uint64_t mem_avail
         << ",\"vm_hwm\":" << vm_hwm
         << ",\"refaults\":" << refaults_delta
         << ",\"swapin\":" << swapin_delta
-        << ",\"swapout\":" << swapout_delta
-        << "}\n";
+        << ",\"swapout\":" << swapout_delta;
+    if (!consumers_json.empty()) row << ",\"consumers\":" << consumers_json;
+    row << "}\n";
     const std::string line = row.str();
     std::fwrite(line.data(), 1, line.size(), f);
     std::fflush(f);

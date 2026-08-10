@@ -720,12 +720,34 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
                          + (gi >= 0 && gi < static_cast<int>(Gpus::instance().lane_count())
                                 ? Gpus::instance().lane(gi).jobs_completed() : 0);
 
-        // Health snapshot — see Worker::Health.
+        // Health snapshot (D53, first honest writer): Worker::Health was
+        // initialized Healthy and STORED NOWHERE, so this field read
+        // "healthy" forever — including while a card sat offline with a
+        // poisoned context. The one real authority is the card's power
+        // state (the poison→offline wire announces deaths), so health is
+        // DERIVED from it here, reason included. Display-only: dispatch
+        // guards keep their own semantics (a locally-excluded card is
+        // deliberately not identical to quarantined — see the B3 comment at
+        // the candidate filter) until the P4 health consolidation.
         const auto h = w->health.load(std::memory_order_relaxed);
-        s.health = (h == Worker::Health::Quarantined) ? "quarantined" : "healthy";
-        if (h == Worker::Health::Quarantined) {
-            std::lock_guard rl(w->health_reason_mu);
-            s.health_reason = w->health_reason;
+        bool derived_quarantined = (h == Worker::Health::Quarantined);
+        std::string derived_reason;
+        if (!derived_quarantined && Gpus::initialised() &&
+            w->device.index() >= 0 &&
+            w->index < static_cast<int>(Gpus::instance().lane_count())) {
+            const auto& card = Gpus::instance().lane(w->index).card();
+            if (card.power_status() == Gpu::Power::Offline) {
+                derived_quarantined = true;
+                derived_reason = card.offline_reason();
+            }
+        }
+        s.health = derived_quarantined ? "quarantined" : "healthy";
+        if (derived_quarantined) {
+            if (derived_reason.empty()) {
+                std::lock_guard rl(w->health_reason_mu);
+                derived_reason = w->health_reason;
+            }
+            s.health_reason = std::move(derived_reason);
             // Steady-clock → wall-clock ms is approximate; close enough
             // for an operator timestamp.
             auto wall_now = std::chrono::system_clock::now();

@@ -243,26 +243,46 @@ int main(int argc, char** argv) {
                                 std::back_inserter(only_t));
             std::set_difference(s.begin(), s.end(), t.begin(), t.end(),
                                 std::back_inserter(only_s));
-            // PERSISTENCE FILTER: a load landing between the two snapshots
-            // makes a one-tick divergence by construction (observed: an
-            // active anima load). Only a key diverging on CONSECUTIVE ticks
-            // is a real accounting disagreement worth the gate's attention.
-            static std::map<int, std::set<std::string>> prev_div;
-            std::set<std::string> now_div;
-            // Side-prefixed: a key persisting as tracer-only means something
-            // different (attribution decay, e.g. the anima EXPIRED class)
-            // than shadow-only, and the flip verdict needs to know which.
-            for (const auto& k : only_t) now_div.insert("tracer-only:" + k);
-            for (const auto& k : only_s) now_div.insert("shadow-only:" + k);
+            // CLASSIFY, then persistence-filter. Three classes, two verdicts
+            // (the refined flip criterion — a tracer-only key whose occupant
+            // the shadow names correctly is the Tracer's attribution DECAY,
+            // measured live on the anima per-stack masters; it cannot count
+            // against flipping TO the accountant that gets it right):
+            //   name on BOTH sides, sizes differ → MISMATCH (blocks)
+            //   name only on the shadow side    → shadow-only (blocks)
+            //   name only on the tracer side    → decay (informs)
+            const auto name_of = [](const std::string& k) {
+                return k.substr(0, k.find('='));
+            };
+            std::set<std::string> t_names, s_names;
+            for (const auto& k : only_t) t_names.insert(name_of(k));
+            for (const auto& k : only_s) s_names.insert(name_of(k));
+            std::set<std::string> now_block, now_decay;
+            for (const auto& k : only_t) {
+                if (s_names.count(name_of(k)))
+                    now_block.insert("mismatch:" + k);
+                else
+                    now_decay.insert(name_of(k));
+            }
+            for (const auto& k : only_s)
+                if (!t_names.count(name_of(k)))
+                    now_block.insert("shadow-only:" + k);
+            // A load landing between the two snapshots makes a one-tick
+            // divergence by construction; only CONSECUTIVE-tick keys count.
+            static std::map<int, std::set<std::string>> prev_block;
             std::vector<std::string> persistent;
-            for (const auto& k : now_div)
-                if (prev_div[d].count(k)) persistent.push_back(k);
-            prev_div[d] = std::move(now_div);
+            for (const auto& k : now_block)
+                if (prev_block[d].count(k)) persistent.push_back(k);
+            prev_block[d] = std::move(now_block);
             if (persistent.empty()) {
+                std::string note;
+                if (!now_decay.empty())
+                    note = ", " + std::to_string(now_decay.size()) +
+                           " tracer-decay name(s)";
+                else if (!only_t.empty() || !only_s.empty())
+                    note = ", transient snapshot skew ignored";
                 spdlog::info("[map-ab] dev={} weights occupants AGREE ({}{})",
-                             d, t.size(),
-                             only_t.empty() && only_s.empty()
-                                 ? "" : ", transient snapshot skew ignored");
+                             d, t.size(), note);
             } else {
                 std::string msg;
                 for (const auto& k : persistent) msg += " " + k;

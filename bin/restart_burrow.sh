@@ -13,8 +13,33 @@
 # actually serving -- which the fixed sleep could not guarantee either.
 set -u
 ROOT=/home/makefoxbot/dev/foxburrow-cpp
-LOG=${1:-/home/makefoxbot/dev/tmp/h3run.log}
+TMPDIR_FB=/home/makefoxbot/dev/tmp
 PORT=15888
+
+# DEFAULT LOG = the NEXT run<N>.log, never a fixed name.
+#
+# This defaulted to a constant h3run.log, which quietly broke every observer the
+# moment it was used: the health check reads "the newest run*.log", so a restart
+# froze run31.log at the instant of the kill and pointed the live daemon at a
+# file nobody was watching. The checks then read a dead file and reported it
+# healthy -- the worst possible failure for a monitor, since it is
+# indistinguishable from "nothing is wrong" right when something is.
+#
+# Rolling the number forward keeps one log per daemon lifetime (so a restart is
+# always visible as a boundary) AND keeps "newest run*.log" true by
+# construction. An explicit path argument still wins, for one-off runs.
+if [ $# -ge 1 ]; then
+    LOG=$1
+else
+    n=0
+    for f in "$TMPDIR_FB"/run[0-9]*.log; do
+        [ -e "$f" ] || continue
+        b=${f##*/run}; b=${b%.log}
+        case "$b" in ''|*[!0-9]*) continue ;; esac
+        [ "$b" -gt "$n" ] && n=$b
+    done
+    LOG="$TMPDIR_FB/run$((n + 1)).log"
+fi
 
 pkill -x foxburrowd 2>/dev/null
 for _ in $(seq 1 60); do pgrep -x foxburrowd >/dev/null || break; sleep 0.5; done

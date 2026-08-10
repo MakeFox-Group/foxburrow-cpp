@@ -480,6 +480,15 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // copy and a token or guard from another -- or from none. copy_on() takes
         // the handle once, under that lock, and keeps the weights alive.
         const DeviceCopy copy = model->copy_on(card);
+        // PIN BEFORE PUBLISH (the handoff's real window, measured): the tail
+        // pin sat after this life_->m scope, and that lock can stall tens of
+        // ms behind a foreign evictor's hook — long enough for a concurrent
+        // same-layout plan_fill to see pins=0 and take the slot (2 UNet
+        // displacements in 14 jobs on the flipped soak, WITH the tail pin).
+        // Pinning off the copy's token right here shrinks the unpinned gap
+        // to the copy_on return itself.
+        load_pin_unet_ = Gpus::instance().card(device_.index()).pin(
+            std::vector<TenantId>{copy.token()});
         // Publish under life_->m — the LoRA unload hook reads these exact
         // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
         // across the load above, so an evictor is not blocked for seconds.

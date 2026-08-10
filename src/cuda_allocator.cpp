@@ -708,12 +708,38 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                 c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
                 if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { fr = 0; cudaGetLastError(); }
             }
-            const std::size_t reserve = per_device.auto_reserve;
+            // THE RESERVE SCALES WITH THE CARD, like the arena above it.
+            //
+            // A flat constant is wrong here for the same reason a fleet-minimum
+            // arena was: what lives OUTSIDE the arena is a property of the card
+            // and of what it runs. cuBLAS and cuDNN workspaces, and above all
+            // NVENC -- which allocates its encode surfaces outside the torch
+            // allocator entirely -- all come out of this remainder, and a video
+            // card needs far more of it than an image-only one.
+            //
+            // MEASURED on Glucose with a flat 256 MiB, cuda:1 (32 GiB, runs LTX
+            // and H3): arena 30976 MiB of a 32111 MiB card leaves 1135 MiB
+            // outside it, of which the CUDA context alone is 715 -- so ~420 MiB
+            // for every non-arena consumer on the card that does video encode.
+            // The result was 1058 ALLOCATOR OOMs and 18 failed user jobs in
+            // twenty minutes, with device_free pinned at a constant 42 MiB while
+            // the ARENA still held ~9 GiB free and had declined 3 requests all
+            // night. The arena was never the problem; its remainder was.
+            //
+            // A fraction plus the configured floor. 3% is small enough that the
+            // 11.6 GiB card moves by ~90 MiB -- it keeps its 2048x2048, which a
+            // flat raise to 1024 MiB would have cost it -- and large enough that
+            // the 32 GiB card gets ~960 MiB instead of 256.
+            const std::size_t floor_reserve = per_device.auto_reserve;
+            const std::size_t scaled = tot / 32;                 // ~3% of the card
+            const std::size_t reserve = std::max(floor_reserve, scaled);
             req.capacity = (fr > reserve) ? (fr - reserve) : 0;
             req.capacity &= ~((std::size_t(256) << 20) - 1);
             if (req.capacity < (std::size_t(512) << 20)) req.capacity = std::size_t(512) << 20;
             spdlog::info("[fb-carve] dev={} auto-size: free {} MiB - {} MiB reserve "
-                         "=> {} MiB", dev, fr >> 20, reserve >> 20, req.capacity >> 20);
+                         "(floor {} MiB, {}% of {} MiB card) => {} MiB",
+                         dev, fr >> 20, reserve >> 20, floor_reserve >> 20,
+                         3, tot >> 20, req.capacity >> 20);
         }
 
         void* base = nullptr;

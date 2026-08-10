@@ -14,11 +14,14 @@
 #include "foxburrow/planner_shadow.hpp"
 
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/profile_store.hpp"
 #include "foxburrow/reservation.hpp"
 
 #include <spdlog/spdlog.h>
 
 #include <atomic>
+#include <chrono>
+#include <algorithm>
 #include <mutex>
 
 namespace foxburrow {
@@ -37,6 +40,44 @@ DomainShadow& shadow_of(int device) {
     return doms[device];
 }
 
+// The profile store, reloaded from the journal on a slow cadence so the
+// shadow reserves against the newest measurements without re-reading the
+// directory on every stage. Guarded by its own mutex.
+struct ProfileCache {
+    std::mutex mu;
+    planner::ProfileStore store;
+    std::chrono::steady_clock::time_point loaded{};
+    bool ever = false;
+};
+ProfileCache& profiles() {
+    static ProfileCache pc;
+    return pc;
+}
+
+// Measured working set for (family, stage): the p95 live-peak the profiler
+// has actually recorded, worst geometry. 0 when nothing is known yet — the
+// caller then falls back to the declared figure.
+std::size_t profiled_working_set(const char* family, const char* stage) {
+    ProfileCache& pc = profiles();
+    std::lock_guard<std::mutex> lk(pc.mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (!pc.ever || now - pc.loaded > std::chrono::seconds(60)) {
+        pc.store = planner::ProfileStore{};
+        pc.store.load_directory("data/profiles");
+        pc.loaded = now;
+        pc.ever   = true;
+    }
+    if (family == nullptr) return 0;
+    // Exact stage first; then the family's worst stage, so a reserve site that
+    // names a component set rather than an op_tag still reserves against the
+    // family's true peak (its denoise).
+    if (stage != nullptr) {
+        if (auto st = pc.store.lookup_any(stage, family)) return st->live_peak_p95;
+    }
+    auto fam = pc.store.worst_for_family(family);
+    return fam ? fam->live_peak_p95 : 0;
+}
+
 }  // namespace
 
 std::uint64_t planner_shadow_observe(int device, const char* family,
@@ -46,13 +87,28 @@ std::uint64_t planner_shadow_observe(int device, const char* family,
     std::lock_guard<std::mutex> lk(s.mu);
     ++s.observed;
 
-    const std::size_t achievable = card.max_available_bytes();
-    s.book.set_budget({achievable, achievable});
+    // The budget is the card's TOTAL manageable VRAM, held stable — NOT
+    // max_available_bytes(). available already subtracts other lanes' pinned
+    // reservations, and the book's own granted_ sum tracks exactly that
+    // co-residency; feeding it `available` would double-count the peers and
+    // the sum-of-reservations check could never fire. The whole point is to
+    // let granted_ (measured peaks) accumulate against a fixed ceiling and
+    // catch the over-commit the per-instant `available` view hides.
+    const std::size_t ceiling = card.arena_total_vram();
+    s.book.set_budget({ceiling, ceiling});
+
+    // Reserve against the MEASURED peak, not the declared figure. The live
+    // path's `need` is the optimistic room estimate (~6.4 GiB for an SDXL
+    // stage); the profiler has recorded the true co-resident peak (~9.3 GiB).
+    // Using the larger is the whole point of the profile-fed reservation —
+    // it is what lets the book see a 4-lane over-commit the declared figure
+    // hides. Falls back to `need` until the profiler has data.
+    const std::size_t measured = profiled_working_set(family, stage);
+    const std::size_t ws = std::max(need_bytes, measured);
 
     const std::string tag = std::string(family ? family : "?") + "/" +
                             (stage ? stage : "?");
-    auto adm = s.book.request(tag, need_bytes, need_bytes,
-                              planner::Priority::Normal);
+    auto adm = s.book.request(tag, ws, ws, planner::Priority::Normal);
     // The grant (or queue position) is HELD until the stage's TenancyPins
     // release it — real lifetimes are what make the would-queue divergence
     // meaningful when lanes actually contend. Structural refusals mint no
@@ -61,11 +117,12 @@ std::uint64_t planner_shadow_observe(int device, const char* family,
     using K = planner::Admission::Kind;
     if (adm.kind == K::Queued) {
         ++s.would_queue;
-        if (s.would_queue <= 20 || (s.would_queue & 0xFFu) == 0) {
-            spdlog::info("[plan-shadow] dev={} {} need={} MiB: book would QUEUE "
-                         "(achievable {} MiB) — live path admitted it "
-                         "[{} observed, {} queue, {} refuse]",
-                         device, tag, need_bytes >> 20, achievable >> 20,
+        if (s.would_queue <= 40 || (s.would_queue & 0xFFu) == 0) {
+            spdlog::info("[plan-shadow] dev={} {} ws={} MiB (declared {}): book "
+                         "would QUEUE — {} MiB already granted of {} MiB card; "
+                         "live path admitted it [{} obs, {} queue, {} refuse]",
+                         device, tag, ws >> 20, need_bytes >> 20,
+                         s.book.granted_bytes() >> 20, ceiling >> 20,
                          s.observed, s.would_queue, s.would_refuse);
         }
     } else if (adm.kind == K::Infeasible) {

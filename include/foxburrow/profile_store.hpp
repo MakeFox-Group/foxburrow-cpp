@@ -52,6 +52,21 @@ public:
     lookup(const std::string& stage, const std::string& family,
            std::size_t pixels) const;
 
+    // Worst measured live-peak p95 across EVERY geometry bucket for this
+    // (family, stage) — the conservative answer when the caller has no
+    // geometry to bucket on (the reserve sites that never plumbed pixels).
+    // Consults the fleet keyspace as a fallback, same as lookup().
+    [[nodiscard]] std::optional<ProfileStats>
+    lookup_any(const std::string& stage, const std::string& family) const;
+
+    // Worst measured live-peak p95 across EVERY stage AND geometry of a
+    // family — the co-residency reservation floor for a stage whose exact
+    // identity the caller could not name (the SDXL reserve site pins on
+    // component sets, not op_tags). A family's peak is dominated by its
+    // denoise, which is exactly the working set co-residency must budget for.
+    [[nodiscard]] std::optional<ProfileStats>
+    worst_for_family(const std::string& family) const;
+
     [[nodiscard]] std::size_t keys() const noexcept { return by_key_.size(); }
     [[nodiscard]] std::size_t samples() const noexcept { return total_; }
 

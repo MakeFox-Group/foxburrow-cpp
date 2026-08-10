@@ -105,4 +105,58 @@ ProfileStore::lookup(const std::string& stage, const std::string& family,
     return st;
 }
 
+std::optional<ProfileStats>
+ProfileStore::lookup_any(const std::string& stage, const std::string& family) const {
+    // Scan every bucket for this family/stage, native first then fleet, and
+    // keep the largest p95 — a stage placed without geometry must reserve for
+    // the worst geometry it has ever been measured at.
+    const std::string suffix = "/" + family + "/" + stage + "/";
+    ProfileStats best{};
+    bool found = false;
+    for (const std::string prefix : {std::string(), std::string("fleet:")}) {
+        for (const auto& [key, series] : by_key_) {
+            // key is [fleet:]family/stage/bucket — match family/stage exactly.
+            const std::string want = prefix + family + "/" + stage + "/";
+            if (key.rfind(want, 0) != 0) continue;
+            if (series.live_peak.empty()) continue;
+            const auto p95 = percentile(series.live_peak, 0.95);
+            if (!found || p95 > best.live_peak_p95) {
+                best.live_peak_p95 = p95;
+                best.live_peak_max = *std::max_element(series.live_peak.begin(),
+                                                       series.live_peak.end());
+                best.count         = series.count;
+                found = true;
+            }
+        }
+        if (found) break;   // native data wins; only fall to fleet if none
+    }
+    (void)suffix;
+    if (!found) return std::nullopt;
+    return best;
+}
+
+std::optional<ProfileStats>
+ProfileStore::worst_for_family(const std::string& family) const {
+    ProfileStats best{};
+    bool found = false;
+    for (const std::string prefix : {std::string(), std::string("fleet:")}) {
+        const std::string want = prefix + family + "/";
+        for (const auto& [key, series] : by_key_) {
+            if (key.rfind(want, 0) != 0) continue;
+            if (series.live_peak.empty()) continue;
+            const auto p95 = percentile(series.live_peak, 0.95);
+            if (!found || p95 > best.live_peak_p95) {
+                best.live_peak_p95 = p95;
+                best.live_peak_max = *std::max_element(series.live_peak.begin(),
+                                                       series.live_peak.end());
+                best.count         = series.count;
+                found = true;
+            }
+        }
+        if (found) break;
+    }
+    if (!found) return std::nullopt;
+    return best;
+}
+
 }  // namespace foxburrow::planner

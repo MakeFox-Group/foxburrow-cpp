@@ -230,6 +230,49 @@ int main(int argc, char** argv) {
                                     std::to_string(a->poisoned_bytes() >> 20) +
                                     " MiB quarantined (D52)",
                                 /*announce=*/true);
+                            // QUIESCE THEN TEARDOWN (design steps 2 + 4-6,
+                            // docs/redesign/ABANDON_DEVICE_QUIESCE.md).
+                            // Detached: the reaper must keep sweeping healthy
+                            // devices. Offline (step 1) already stops new
+                            // placements; this waits for every lane of the
+                            // dying card to reach a stage boundary — bounded,
+                            // because a wedged kernel on a poisoned context
+                            // never returns — then abandons the carve.
+                            // go_offline is guarded on power above, so this
+                            // thread spawns exactly once per death.
+                            std::thread([d] {
+                                using namespace std::chrono;
+                                const auto deadline =
+                                    steady_clock::now() + seconds(120);
+                                auto& gpus = foxburrow::Gpus::instance();
+                                for (;;) {
+                                    bool busy = false;
+                                    for (std::size_t l = 0;
+                                         l < gpus.lane_count(); ++l) {
+                                        auto& lg = gpus.lane(
+                                            static_cast<int>(l)).card();
+                                        if (lg.device().index() == d &&
+                                            lg.busy_status() ==
+                                                foxburrow::Gpu::Busy::Busy) {
+                                            busy = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!busy) break;
+                                    if (steady_clock::now() > deadline) {
+                                        spdlog::error(
+                                            "[fb-alloc] dev={} quiesce "
+                                            "deadline: a lane never reached "
+                                            "its boundary — abandoning DIRTY",
+                                            d);
+                                        break;
+                                    }
+                                    std::this_thread::sleep_for(
+                                        milliseconds(500));
+                                }
+                                (void)fb::FbCudaAllocator::instance()
+                                    .abandon_device(d);
+                            }).detach();
                         }
                     }
                 }

@@ -954,9 +954,12 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             continue;
         }
 
+        // `req`, NOT `per_device`: the per-card block above rescaled the bands
+        // to this card's arena, and handing the layout the shared request threw
+        // that work away — capacity alone survived, because it rides the Span.
         auto rep = self.arenas_[dev].carve(
-            per_device, Span{reinterpret_cast<std::uintptr_t>(base),
-                             req.capacity});
+            req, Span{reinterpret_cast<std::uintptr_t>(base),
+                      req.capacity});
         if (!rep.ok) {
             c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
             cudaFree(base);

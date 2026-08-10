@@ -1387,7 +1387,10 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
 std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                                     std::uint32_t lane) noexcept {
     if (!carved()) return std::nullopt;
-    std::lock_guard<std::mutex> lk(mu_);
+    // unique_lock, not lock_guard: step 4 DROPS this lock to wait on a CUDA
+    // event. See the comment there for why blocking while holding it is the
+    // difference between a 4-second denoise and a 114-second one.
+    std::unique_lock<std::mutex> lk(mu_);
 
     // 0. Reclaim deferred blocks whose streams have retired. Non-blocking: a
     //    cudaEventQuery per pending block, and only when there are any.
@@ -1573,7 +1576,49 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     // hand the request to an allocator holding whatever fraction of the card we
     // did not take, while our own memory sat idle waiting on a copy that is
     // about to finish anyway. Blocking is the cheaper failure by a wide margin.
-    if (!pending_blocks_.empty() && drain_pending_locked_(/*block=*/true) > 0) {
+    // BUT NOT WHILE HOLDING mu_. The wait is on GPU work belonging to some
+    // other lane, so its length has nothing to do with THIS request; holding
+    // the device's arena lock across it stalls EVERY lane on the card behind a
+    // cudaEventSynchronize none of them has a stake in.
+    //
+    // MEASURED, 4-lane 5090, sdxl_denoise_base with byte-identical work
+    // (allocs=85483, edge=13084 both times): 3.2 s when the arena held the
+    // stage's UNet, 114 s when it did not. A stage whose weights spilled to
+    // stock runs its scratch in a ~230 MiB band (live_peak=221MiB against
+    // extent=320959MiB, 1450x), so it exhausts that band on nearly every
+    // allocation and arrives HERE -- and each visit froze the other three
+    // lanes. The alloc counts prove the slow run did no extra work; it waited.
+    //
+    // Same rule the event-drain rewrite above states, applied to the blocking
+    // case it missed: no unbounded driver wait inside the critical section.
+    //
+    // Snapshot the head event of each stream, drop the lock, wait, retake it.
+    // Only the HEADS are needed -- events on one stream retire in order, so
+    // waiting on the front is waiting on the oldest thing standing between us
+    // and that stream's memory. An event may be recycled by another thread's
+    // drain while we are unlocked; that costs at worst a wait on newer work on
+    // the same stream, never a wrong answer, because the authoritative reap is
+    // the non-blocking drain AFTER we retake the lock, which re-queries
+    // readiness from scratch.
+    if (!pending_blocks_.empty()) {
+        std::vector<cudaEvent_t> heads;
+        heads.reserve(pending_events_.size());
+        for (const auto& kv : pending_events_)
+            if (!kv.second.empty() && kv.second.front().first != nullptr)
+                heads.push_back(kv.second.front().first);
+
+        if (!heads.empty()) {
+            lk.unlock();
+            for (cudaEvent_t e : heads)
+                if (cudaEventSynchronize(e) != cudaSuccess) cudaGetLastError();
+            lk.lock();
+        }
+
+        // State may have moved while we were unlocked -- another lane may have
+        // released exactly what we need, or taken it. Both are answered by
+        // re-running the ladder against current state rather than reasoning
+        // about what we saw before the wait.
+        (void)drain_pending_locked_(/*block=*/false);
         if (auto s = retry()) return s;
     }
     return std::nullopt;

@@ -237,7 +237,19 @@ std::string nv_err(void* encoder, NVENCSTATUS st) {
     std::string msg = "NVENCSTATUS " + std::to_string(static_cast<int>(st));
     if (encoder && api.fn.nvEncGetLastErrorString) {
         const char* s = api.fn.nvEncGetLastErrorString(encoder);
-        if (s && *s) msg += ": " + std::string(s);
+        // SANITIZE. After a failed call the driver's last-error buffer can be
+        // straight garbage (measured: a failed InitializeEncoder produced
+        // binary junk that went verbatim into the log and over the wire to the
+        // bot). Take printable ASCII only, bounded, and drop the rest.
+        if (s != nullptr) {
+            std::string clean;
+            for (int i = 0; i < 256 && s[i] != '\0'; ++i) {
+                const unsigned char c = static_cast<unsigned char>(s[i]);
+                if (c >= 0x20 && c < 0x7F) clean += static_cast<char>(c);
+                else break;   // first non-printable byte = end of trustworthy text
+            }
+            if (!clean.empty()) msg += ": " + clean;
+        }
     }
     return msg;
 }
@@ -1028,7 +1040,34 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
         init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
         init.encodeConfig = &cfg;
 
-        nv_check(enc, api.fn.nvEncInitializeEncoder(enc, &init), "NvEncInitializeEncoder");
+        {
+            const NVENCSTATUS ist = api.fn.nvEncInitializeEncoder(enc, &init);
+            if (ist == NV_ENC_ERR_OUT_OF_MEMORY ||
+                ist == NV_ENC_ERR_UNSUPPORTED_DEVICE) {
+                // Same resource-failure pair the session OPEN handles, at the
+                // NEXT call: init allocates the encoder's internal surfaces
+                // (DPB, bitstream buffers) driver-side, and under pressure it
+                // fails with the same misleading UNSUPPORTED_DEVICE. Measured
+                // live during a dense prod-mix soak: open succeeded, init
+                // returned 2 with a garbage last-error string, and the generic
+                // path failed the job. Name it as what it is — out of memory
+                // in the foreign region — so the runner's OOM backstop
+                // (hard-evict + emptyCache, which returns stock-held segments
+                // to the DRIVER, exactly where NVENC allocates) retries it
+                // instead of burning the job.
+                std::size_t free_b = 0, total_b = 0;
+                (void)cudaMemGetInfo(&free_b, &total_b);
+                spdlog::error("nvenc: InitializeEncoder failed ({}) with {:.0f} MiB "
+                              "driver-free of {:.0f} MiB — encode surfaces did not fit "
+                              "the foreign region", static_cast<int>(ist),
+                              free_b / (1024.0 * 1024.0), total_b / (1024.0 * 1024.0));
+                throw std::runtime_error(
+                    "video_encoder: NvEncInitializeEncoder out of memory for encode "
+                    "surfaces (NVENCSTATUS " + std::to_string(static_cast<int>(ist)) +
+                    ", " + std::to_string(free_b >> 20) + " MiB driver-free)");
+            }
+            nv_check(enc, ist, "NvEncInitializeEncoder");
+        }
         initialized = true;
 
         // Bind NVENC's input/output work to the same CUDA stream the conversion

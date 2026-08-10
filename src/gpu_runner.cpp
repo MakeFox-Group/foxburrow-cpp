@@ -715,7 +715,15 @@ void GpuRunner::loop() {
                 // hard-evict-and-retry backstop instead of hard-failing the job.
                 || m.find("CUBLAS_STATUS_ALLOC_FAILED") != std::string::npos
                 || m.find("CUDNN_STATUS_ALLOC_FAILED") != std::string::npos
-                || m.find("cublasCreate") != std::string::npos;
+                || m.find("cublasCreate") != std::string::npos
+                // NVENC resource failures are VRAM pressure in the FOREIGN
+                // region (sessions/surfaces allocate driver-side, outside the
+                // carve). The backstop's hard-evict + emptyCache returns
+                // stock-held segments to the driver — exactly the pool NVENC
+                // draws from — so the retry genuinely can succeed. This is the
+                // open-path phrasing; the init path says "out of memory" and
+                // is caught by the first pattern.
+                || m.find("out of VRAM headroom") != std::string::npos;
         };
 
         try {

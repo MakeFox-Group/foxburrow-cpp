@@ -211,6 +211,35 @@ void test_churn() {
     check_healthy(l, "churn end");
 }
 
+void test_claim() {
+    Ledger l(64 * MiB);
+    // Claim mid-domain: splits into head/claim/tail.
+    auto a = l.claim(10 * MiB, 4 * MiB, {});
+    check(a && a->off == 10 * MiB && a->len == 4 * MiB, "mid-domain claim");
+    check(l.free_total() == 60 * MiB, "free_total after claim");
+    check(l.free_contiguous() == 50 * MiB, "tail is largest run");
+    check_healthy(l, "claim split");
+
+    // Overlap with the live claim is refused — the double-serve alarm.
+    check(!l.claim(12 * MiB, 1 * MiB, {}).has_value(), "overlapping claim refused");
+    check(!l.claim(9 * MiB, 2 * MiB, {}).has_value(), "straddling claim refused");
+    // Adjacent claims are fine.
+    auto b = l.claim(14 * MiB, 2 * MiB, {});
+    check(b.has_value(), "adjacent claim lands");
+    // Out of range refused.
+    check(!l.claim(63 * MiB, 2 * MiB, {}).has_value(), "over-capacity claim refused");
+
+    // Unaligned, byte-precise claims are accepted as-is (shadow mirrors the
+    // mirrored allocator's arithmetic, it does not round it).
+    auto c = l.claim(20 * MiB + 3, 12345, {});
+    check(c && c->len == 12345, "byte-precise claim");
+    check_healthy(l, "claim unaligned");
+
+    check(l.free(*a) && l.free(*b) && l.free(*c), "free claims");
+    check(l.free_contiguous() == 64 * MiB, "coalesced after claim frees");
+    check_healthy(l, "claim end");
+}
+
 void test_exhaustion() {
     Ledger l(16 * MiB);
     auto a = l.alloc(16 * MiB, {});
@@ -231,6 +260,7 @@ int main() {
     test_tenants_pins_retire();
     test_retire_with_event();
     test_generations();
+    test_claim();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

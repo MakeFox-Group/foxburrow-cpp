@@ -137,6 +137,15 @@ public:
     // caller distinguishes from over-capacity via free_total()/claimable().
     [[nodiscard]] std::optional<Extent> alloc(Bytes bytes, const Tag& tag);
 
+    // Claim a SPECIFIC range. This is the shadow/adoption primitive: when the
+    // Ledger mirrors an allocator that chose the placement (P1 shadow mode),
+    // or adopts a pre-existing layout, the position is a fact to record, not
+    // a choice to make. Fails if any part of [off, off+len) is not Free —
+    // which in shadow mode is precisely the double-serve divergence worth an
+    // alarm. Offsets/lengths are taken as-is (no alignment rounding): the
+    // mirrored allocator's arithmetic is the ground truth being checked.
+    [[nodiscard]] std::optional<Extent> claim(Offset off, Bytes len, const Tag& tag);
+
     // Immediate free: the bytes are reusable now (same-stream discipline is
     // the binding's business). Coalesces with free neighbours.
     bool free(const Extent& e);

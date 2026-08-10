@@ -185,6 +185,51 @@ std::optional<Extent> Ledger::alloc(Bytes bytes, const Tag& tag) {
     return Extent{off, bytes};
 }
 
+std::optional<Extent> Ledger::claim(Offset off, Bytes len, const Tag& tag) {
+    if (len == 0 || off + len > capacity_ || off + len < off) return std::nullopt;
+
+    // The free extent containing off. upper_bound gives the first extent
+    // STRICTLY after off; its predecessor is the candidate.
+    auto it = extents_.upper_bound(off);
+    if (it == extents_.begin()) return std::nullopt;
+    --it;
+    const Offset ext_off = it->first;
+    const Bytes  ext_len = it->second.len;
+    if (it->second.state != State::Free) return std::nullopt;
+    // Full containment. Free extents are always maximally coalesced, so if
+    // the range hangs over this extent's end, the overhang is non-free.
+    if (off + len > ext_off + ext_len) return std::nullopt;
+
+    unindex_free(ext_off, ext_len);
+
+    // Split into up to three: free head, the claim, free tail.
+    if (off > ext_off) {
+        it->second.len = off - ext_off;
+        index_free(ext_off, it->second.len);
+        it = extents_.emplace(off, Record{len, State::Free, {}, 0}).first;
+    }
+    const Bytes tail = (ext_off + ext_len) - (off + len);
+    if (tail > 0) {
+        it->second.len = len;
+        extents_.emplace(off + len, Record{tail, State::Free, {}, 0});
+        index_free(off + len, tail);
+    }
+    it->second.len   = len;
+    it->second.state = State::Live;
+    it->second.tag   = tag;
+    it->second.event = 0;
+    free_total_ -= len;
+
+    if (tag.tenant != kNoTenant) {
+        auto t = tenants_.find(tag.tenant);
+        if (t != tenants_.end()) {
+            t->second.extents.insert(off);
+            t->second.bytes += len;
+        }
+    }
+    return Extent{off, len};
+}
+
 bool Ledger::free(const Extent& e) {
     auto it = extents_.find(e.off);
     if (it == extents_.end() || it->second.state != State::Live ||

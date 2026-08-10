@@ -888,6 +888,18 @@ redesign must extinguish; each names the invariant that kills it.
   Target: measure real session+surface costs per resolution into profiles;
   NVENC demand becomes part of the video stage's WorkingSet against the
   foreign fence.
+  **First empirical sample (2026-08-10, sucrose, passive 50 ms nvidia-smi
+  trace against `ltx_encode_video` stage boundaries on real prod traffic):**
+  the encode window held used-memory 17–19 MiB above the post-job settled
+  baseline, released exactly at stage end — i.e. **one session at ~0.8 MP
+  (100×128 latent → ~800×1024) costs ~17–19 MiB driver-side**, an order of
+  magnitude under the 320 MiB floor. Input surfaces are torch-owned (NV12
+  conversion in place; NVENC reads our tensor directly), so the driver-side
+  share is session state + DPB + 4 bitstream buffers only. Single sample at
+  one geometry — the sampler stays deployed; the reserve budget is NOT
+  revised until multiple resolutions (incl. hi-res H3) are measured, since
+  DPB scales with frame size. Worst case at the ≤6-session GeForce cap
+  extrapolates to ~120 MiB at this geometry.
 - **D37** CUDA graph capture is live and unmodelled (see §11 item 5).
 - **D38** `Lifetime::Bootstrap` is an unbounded escape hatch: every
   unbracketed thread (HTTP/asio taggers, upscalers, bgremover, VLM

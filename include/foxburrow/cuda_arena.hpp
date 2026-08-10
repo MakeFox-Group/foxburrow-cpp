@@ -1122,6 +1122,16 @@ struct DeviceTrace {
 // RAII owner scope: blocks minted inside it belong to `obj` (a live master —
 // diagnostics read model.name off it) or, in the string form, to a generic
 // tag for things with no object behind them. Nests; restores on destruction.
+// The CALLING THREAD's current alloc owner (Tracer→Ledger step b data side):
+// the resolved display name (live object first, else the scope string, else
+// empty) and the object pointer when one is in scope. The shadow mirror uses
+// this to tag its claims with real tenants instead of anonymous extents.
+struct CurrentAllocOwner {
+    std::string                          name;
+    std::weak_ptr<const AllocOwner>      obj;
+};
+[[nodiscard]] CurrentAllocOwner current_alloc_owner();
+
 class AllocOwnerScope {
 public:
     explicit AllocOwnerScope(std::weak_ptr<const AllocOwner> obj);

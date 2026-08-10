@@ -66,6 +66,11 @@ struct ShadowDomain {
     std::unique_ptr<foxburrow::ledger::Ledger> led;
     std::uintptr_t base = 0;
     std::unordered_map<std::uintptr_t, ShadowLive> live;
+    // Tracer→Ledger step b (data side): the shadow's tenants, keyed by the
+    // resolved owner name, so its extents are NAMED and carry the owner
+    // object — what the map walk needs to render from the Ledger instead of
+    // the Tracer. Created on first sight; an owner-less mint stays kNoTenant.
+    std::unordered_map<std::string, foxburrow::ledger::TenantId> tenants_by_name;
     // Addresses whose extents the shadow force-released to mirror an in-place
     // slot refill (see shadow_mint). The superseded module's DataPtr frees
     // arrive AFTER the refill by design; a tombstoned free is expected and
@@ -107,6 +112,16 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
     foxburrow::ledger::Tag tag;
     tag.lane     = static_cast<std::int16_t>(lane);
     tag.lifetime = shadow_lifetime(lt);
+    // Name the extent's tenant from the calling thread's alloc owner — the
+    // same resolution the Tracer records — so the shadow's occupancy() can
+    // serve the approved map (step b). Owner-less mints stay anonymous.
+    if (auto own = fb::current_alloc_owner(); !own.name.empty()) {
+        auto [it, fresh] = s.tenants_by_name.try_emplace(own.name, 0);
+        if (fresh) it->second = s.led->create_tenant(own.name);
+        tag.tenant = it->second;
+        if (!own.obj.expired())
+            s.led->set_tenant_owner(it->second, std::move(own.obj));
+    }
     auto e = s.led->claim(addr - s.base, bytes, tag);
     if (!e && lt == Lifetime::Weights) {
         // THE IN-PLACE SLOT REFILL, mirrored. The arena's swap is plan →

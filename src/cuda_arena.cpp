@@ -263,6 +263,17 @@ Tracer::set_alloc_owner_obj(std::weak_ptr<const AllocOwner> obj) {
     return prev;
 }
 
+CurrentAllocOwner current_alloc_owner() {
+    CurrentAllocOwner out;
+    if (auto o = t_alloc_owner_obj.lock()) {
+        out.name = o->alloc_owner_name();
+        out.obj  = t_alloc_owner_obj;
+    } else {
+        out.name = t_alloc_owner;   // string form, possibly empty
+    }
+    return out;
+}
+
 AllocOwnerScope::AllocOwnerScope(std::weak_ptr<const AllocOwner> obj)
     : obj_form_(true) {
     prev_obj_ = Tracer::set_alloc_owner_obj(std::move(obj));

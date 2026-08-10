@@ -273,7 +273,29 @@ int main(int argc, char** argv) {
                 if (auto* a = fb::FbCudaAllocator::instance().arena(d);
                     a != nullptr && a->carved()) {
                     (void)a->settle_pending();
-                    if (ab_tick && !a->abandoned()) map_ab_diff(d);
+                    if (ab_tick && !a->abandoned()) {
+                        map_ab_diff(d);
+                        // P6 outcome metrics — the authority-flip gate's
+                        // inputs, one line per device per minute: stock
+                        // fallthroughs (deltas: every one is a byte the
+                        // carve failed to serve), the arena's largest free
+                        // block, and the shadow Ledger's largest contiguous
+                        // free run for the same instant.
+                        static std::array<std::uint64_t, fb::kMaxDevices>
+                            prev_falls{}, prev_bytes{};
+                        const auto [falls, sbytes] =
+                            fb::FbCudaAllocator::instance().stock_stats(d);
+                        spdlog::info(
+                            "[alloc-outcomes] dev={} stock_falls=+{} "
+                            "stock_bytes=+{}MiB arena_largest_free={}MiB "
+                            "ledger_free_contig={}MiB",
+                            d, falls - prev_falls[d],
+                            (sbytes - prev_bytes[d]) >> 20,
+                            a->max_contiguous_bytes() >> 20,
+                            fb::FbCudaAllocator::shadow_free_contiguous(d) >> 20);
+                        prev_falls[d] = falls;
+                        prev_bytes[d] = sbytes;
+                    }
                     // D51 wire: quarantined deferred frees (D52) are the one
                     // unambiguous device-is-dying signal — a deferred-free
                     // event on this context errored, so bytes are already

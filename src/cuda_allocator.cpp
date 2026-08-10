@@ -339,6 +339,12 @@ Arena* FbCudaAllocator::arena(int device) noexcept {
     return a.carved() ? &a : nullptr;
 }
 
+std::uint64_t FbCudaAllocator::shadow_free_contiguous(int device) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.led ? s.led->free_contiguous() : 0;
+}
+
 std::pair<std::uint64_t, std::uint64_t>
 FbCudaAllocator::shadow_lane_watermark(int device, std::uint32_t lane,
                                        bool reset_peak) {
@@ -750,6 +756,14 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
     if (!Tracer::instance().enabled() || d.get() == nullptr) return d;
 
     const int dev = current_device();
+    // P6 outcome metric: every byte that lands in stock is a byte the carve
+    // failed to serve (D15's residue). The reaper's [alloc-outcomes] line
+    // reads these; the authority flip's gate is that the Ledger side does
+    // not regress them.
+    if (dev >= 0 && dev < kMaxDevices) {
+        stock_falls_[dev].fetch_add(1, std::memory_order_relaxed);
+        stock_bytes_[dev].fetch_add(n, std::memory_order_relaxed);
+    }
     void* p       = d.get();
     const c10::Device device = d.device();
 

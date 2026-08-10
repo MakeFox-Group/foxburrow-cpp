@@ -2074,6 +2074,14 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     }
     {   auto _fp = px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
         fingerprint("vae_decode/pixels", _fp, tae_token_);
+        // LAST USE of the VAE this job — drop the handle (store keeps the
+        // module resident and warm; unload_tae is handle+token only for this
+        // store-backed master). Holding it here made every market quote for
+        // LTX-VAE decline through the whole inter-job window: run88 showed 4
+        // quotes on an unpinned, 25 s-idle tenant with 0 drops. Same rule as
+        // the text encoder's release at ITS stage end. The fingerprint above
+        // already synchronized, so the decode's kernels are done.
+        unload_tae();
         return _fp;
     }
 }

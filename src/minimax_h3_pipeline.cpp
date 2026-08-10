@@ -1518,7 +1518,13 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
     // NVENC wants [T,3,H,W] in [0,1] and takes it straight off the GPU.
     auto clip = pix.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.f, 1.f);
     if (clip.size(0) > geo.frames) clip = clip.narrow(0, 0, geo.frames);
-    return clip.contiguous();
+    auto out = clip.contiguous();
+    // LAST video-VAE use this job — release the handle (see release_vvae: the
+    // store keeps it warm; only the live-holder decline goes away). In-flight
+    // decode kernels are safe: the arena parks frees behind stream events, so
+    // even an immediate eviction cannot reuse the bytes under them.
+    release_vvae();
+    return out;
 }
 
 torch::Tensor MinimaxH3Pipeline::stage_audio_decode(const GenerateParams&,
@@ -1532,7 +1538,10 @@ torch::Tensor MinimaxH3Pipeline::stage_audio_decode(const GenerateParams&,
         h3_active({avae_token_}));
     const SharedModuleGuard _lk(avae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*vae, device_);
-    return vae->decode(latent.to(device_)).squeeze(0);   // [2, L] fp32
+    auto wav = vae->decode(latent.to(device_)).squeeze(0);   // [2, L] fp32
+    // Last audio-VAE use this job — same handle release as the video VAE.
+    release_avae();
+    return wav;
 }
 
 std::vector<std::uint8_t>

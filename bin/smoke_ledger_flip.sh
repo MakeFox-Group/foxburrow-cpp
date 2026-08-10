@@ -8,6 +8,12 @@
 # [map-ab]/[peak-ab] clean window — this script only proves the mechanism.
 set -u
 cd "$(dirname "$0")/.."
+# ENFORCED, not documented-only: flipping restarts the daemon, which kills
+# every in-flight job a running soak would count as failures.
+if pgrep -f "wsmix.py" >/dev/null 2>&1; then
+    echo "[smoke] REFUSED: a wsmix soak is running — flip at its natural end"
+    exit 2
+fi
 INI=foxburrow.ini
 BAK=$(mktemp /tmp/foxburrow.ini.smoke.XXXX)
 cp "$INI" "$BAK"

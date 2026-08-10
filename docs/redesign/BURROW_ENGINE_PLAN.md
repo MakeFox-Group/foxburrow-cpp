@@ -670,6 +670,14 @@ Verified bot-side facts the daemon design must respect (all cites verified
   free computation (`FoxBurrowWorker.cs:3958-4066`) still holds when
   `idle` reflects reservation state; adjust only if the daemon-side
   semantics of `idle` change (they should not — see obligations above).
+  **VERIFIED 2026-08-10:** the bot derives free as
+  `min(Idle + max(0, ovp − Queued), (Total + ovp) − max(Busy, MyInFlight))`
+  with `Idle` as the GPU-truth ceiling and no local accumulation
+  (`FoxBurrowWorker.cs:85-99`). The formula survives reservations
+  unchanged **iff** the daemon reports a GPU holding a granted
+  reservation as NOT idle — which is the natural Planner semantics
+  ("can accept work now" = no stage running AND no grant outstanding).
+  This is now a hard obligation on the P2 Planner's status_update path.
 
 ### 5.7 The host memory domain — the second disease
 

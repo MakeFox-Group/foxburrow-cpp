@@ -225,6 +225,26 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
         }
         if (all_weights) {
             ++s.refills;
+            // SLOT ABSORPTION GATE ([slot-ab], the P6 step-c probe): every
+            // refill is the slot machinery's defining op, and the shadow
+            // re-derives it here from pure Ledger arithmetic (in-way weights
+            // extents freed, new tenant claimed). If the shadow's view of
+            // the DISPLACED tenant's total bytes matches what the refill is
+            // taking over, the Ledger can own slots — same measure-first
+            // pattern as place-ab/peak-ab. Displaced name from the victim
+            // rows' tenants; sampled per refill (refills are rare).
+            if (!in_way.empty() && in_way[0].tag.tenant != 0) {
+                const auto vt = in_way[0].tag.tenant;
+                std::uint64_t inway_bytes = 0;
+                for (const auto& row : in_way) inway_bytes += row.len;
+                const auto led_bytes = s.led->tenant_bytes(vt);
+                spdlog::info("[slot-ab] dev={} refill: displaced tenant {} "
+                             "ledger_bytes={}MiB in_way={}MiB ({})",
+                             a->device(), vt, led_bytes >> 20,
+                             inway_bytes >> 20,
+                             led_bytes == inway_bytes ? "EXACT"
+                                                      : "partial-slot");
+            }
             for (const auto& row : in_way) {
                 const std::uintptr_t victim = s.base + row.off;
                 s.led->free({row.off, row.len});

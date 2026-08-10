@@ -330,14 +330,11 @@ void log_vram_inventory(int device, const char* why) {
                      s.policy_pinned ? " [policy]" : "", s.idle_s);
     }
 
+    // (The per-lifetime unnamed rollup this printed is superseded by the map
+    // below, which names every extent off its live owner object.)
     std::size_t unnamed = 0;
-    for (const auto& r : fb::Tracer::instance().live_breakdown(device)) {
+    for (const auto& r : fb::Tracer::instance().live_breakdown(device))
         unnamed += r.bytes;
-        spdlog::warn("[vram-inventory]   {:>8.0f} MiB  <unnamed> lane={} "
-                     "lifetime={} blocks={}",
-                     r.bytes / (1024.0 * 1024.0), r.lane,
-                     fb::lifetime_name(r.lt), r.blocks);
-    }
 
     std::size_t stock_alloc = 0, stock_resv = 0;
     if (auto* fa = fb::FbCudaAllocator::instance().stock()) {
@@ -387,16 +384,40 @@ std::vector<std::string> vram_map_lines(int device) {
     out.push_back("VRAM dev=" + std::to_string(device) + " (left to right, carve " +
                   std::to_string(carve.bytes >> 20) + " MiB) is holding:");
 
+    std::size_t coalesce_bytes_ = 0, coalesce_n_ = 0;
     auto emit = [&](const std::string& name, std::size_t bytes,
                     const std::string& extra = {}) {
         if (bytes == 0) return;
         char buf[64];
         if (bytes >= (1u << 30))
             std::snprintf(buf, sizeof buf, "%.1fgb", bytes / 1073741824.0);
-        else
+        else if (bytes >= (1u << 20))
             std::snprintf(buf, sizeof buf, "%zumb", bytes >> 20);
-        // Sub-MiB slivers still print (as 0mb) only when they carry a name
-        // worth seeing; pure padding was coalesced upstream.
+        else
+            std::snprintf(buf, sizeof buf, "%zukb", bytes >> 10);
+        // Coalesce runs of the same label (interleaved pending_free blocks,
+        // alternating hole/pending dust) into one line with a count — the map
+        // should read as a shape, not as 40 lines of 40mb.
+        if (!out.empty()) {
+            const std::string& prev = out.back();
+            const auto eq = prev.find('=');
+            if (eq != std::string::npos &&
+                prev.compare(0, eq, "  " + name) == 0) {
+                coalesce_bytes_ += bytes;
+                ++coalesce_n_;
+                char cb[96];
+                if (coalesce_bytes_ >= (1u << 30))
+                    std::snprintf(cb, sizeof cb, "%.1fgb (%zu chunks)",
+                                  coalesce_bytes_ / 1073741824.0, coalesce_n_);
+                else
+                    std::snprintf(cb, sizeof cb, "%zumb (%zu chunks)",
+                                  coalesce_bytes_ >> 20, coalesce_n_);
+                out.back() = "  " + name + "=" + cb + extra;
+                return;
+            }
+        }
+        coalesce_bytes_ = bytes;
+        coalesce_n_     = 1;
         out.push_back("  " + name + "=" + buf + extra);
     };
 

@@ -1060,11 +1060,23 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
                             : "clearing the stale token so the stage's reload "
                               "path re-materialises instead of aliasing");
         tok = kNoTenant;   // the token names nothing we own any more
-        if (fatal)
+        if (fatal) {
+            if (by_name == kNoTenant) {
+                // Row fully GONE (probes: pin landed at load, held 0 here —
+                // this is the INTER-JOB warm gap, job A's pins long released,
+                // the idle UNet refilled before job B's ensure). Recoverable
+                // WITHOUT failing: drop the stale handle so the stage's own
+                // access path reloads cold instead of aliasing dead bytes.
+                release_unet_handle();
+                return;
+            }
+            // Row EXISTS under the name but would not pin — ambiguous live
+            // state; failing honestly stays the only safe answer.
             throw std::runtime_error(
                 std::string(kname) +
                 " weights displaced during admission (slot refilled by a "
                 "concurrent load) — retriable, reload on retry");
+        }
     };
     // UNet: throw — the denoise holds a module handle aliasing the refilled
     // slot and would sample foreign bytes (run121, validated fix). CLIP/VAE:

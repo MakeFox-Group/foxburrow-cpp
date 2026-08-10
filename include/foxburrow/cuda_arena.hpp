@@ -33,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <deque>
 #include <unordered_map>
 #include <vector>
 
@@ -826,12 +827,45 @@ private:
     // that were actually recorded appear here, so single-stream traffic -- the
     // overwhelming majority -- pays one hash lookup on free and nothing else.
     std::unordered_map<std::uintptr_t, std::vector<cudaStream_t>> stream_uses_;
-    struct PendingFree {
-        std::uintptr_t           base  = 0;
-        std::size_t              bytes = 0;
-        std::vector<cudaEvent_t> events;
+    // ---- stream-ordered frees, the way the caching allocator does it -------
+    //
+    // A block freed while other streams may still be reading it cannot be
+    // reused until those streams pass the point of use. The question is how to
+    // find out cheaply.
+    //
+    // The original shape here was one flat vector of pending blocks, each
+    // carrying its events, scanned END TO END on every allocation with a
+    // cudaEventQuery per event -- under the arena lock. That is O(pending)
+    // driver round trips per allocation. A denoise makes ~57,000 allocations,
+    // so at one lane (where nothing contends and single-stream traffic retires
+    // frees immediately, leaving pending_ near empty) it cost nothing, and at
+    // four lanes on one card it serialised the whole device: measured on
+    // Glucose with both GPUs at 0-9% utilisation while every lane sat blocked
+    // and SDXL denoises that take ~3s took 60-117s. The GPUs were idle. The
+    // lanes were queued behind each other inside the allocator.
+    //
+    // THE PROPERTY THAT MAKES THE SCAN UNNECESSARY: events recorded on a given
+    // stream complete IN ORDER. So a per-stream FIFO can be processed from the
+    // front and abandoned at the first event that is not ready -- everything
+    // behind it is necessarily not ready either. That is exactly what
+    // c10's CUDACachingAllocator::process_events does, and it is why upstream
+    // can hold a per-device mutex (it has one too) without this pathology: its
+    // critical sections never contain an unbounded number of driver calls.
+    //
+    // A block used by N streams gets one event per stream and an event_count of
+    // N; each stream's queue decrements it, and the block is released when the
+    // count reaches zero. That is upstream's arrangement as well.
+    struct PendingBlock {
+        std::uintptr_t base  = 0;
+        std::size_t    bytes = 0;
+        int            event_count = 0;   // outstanding events across all streams
     };
-    std::vector<PendingFree> pending_;
+    // Blocks awaiting their events, keyed by base. Small: only blocks that were
+    // genuinely touched by a second stream ever land here.
+    std::unordered_map<std::uintptr_t, PendingBlock> pending_blocks_;
+    // Per-stream FIFO of (event, block base). Front-to-back, stop at not-ready.
+    std::unordered_map<cudaStream_t,
+                       std::deque<std::pair<cudaEvent_t, std::uintptr_t>>> pending_events_;
     std::size_t              pending_bytes_ = 0;
     StreamStats              sstats_{};
     // Events are recycled: creating and destroying one per deferred free is a

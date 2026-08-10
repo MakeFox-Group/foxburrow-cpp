@@ -1344,7 +1344,7 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
 
     // 0. Reclaim deferred blocks whose streams have retired. Non-blocking: a
     //    cudaEventQuery per pending block, and only when there are any.
-    if (!pending_.empty()) (void)drain_pending_locked_(/*block=*/false);
+    if (!pending_blocks_.empty()) (void)drain_pending_locked_(/*block=*/false);
 
     // 1. Preferred band for this lifetime.
     Band* first = nullptr;
@@ -1526,7 +1526,7 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     // hand the request to an allocator holding whatever fraction of the card we
     // did not take, while our own memory sat idle waiting on a copy that is
     // about to finish anyway. Blocking is the cheaper failure by a wide margin.
-    if (!pending_.empty() && drain_pending_locked_(/*block=*/true) > 0) {
+    if (!pending_blocks_.empty() && drain_pending_locked_(/*block=*/true) > 0) {
         if (auto s = retry()) return s;
     }
     return std::nullopt;
@@ -1588,33 +1588,62 @@ void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
     if (middle_.owns(base))    { (void)middle_.free(base);    return; }
 }
 
+// Retire what the GPU has finished with, in O(retired) rather than O(pending).
+//
+// EVENTS ON A STREAM COMPLETE IN ORDER. That single property is what removes
+// the scan: walk each stream's queue from the FRONT and stop at the first event
+// that is not ready, because everything behind it was recorded later on the same
+// stream and therefore cannot be ready either. A steady state where nothing has
+// retired costs ONE cudaEventQuery per active stream, not one per pending block.
+//
+// This replaces an end-to-end scan of every pending block, with a query per
+// event, run under the arena lock on every allocation. At one lane it was free
+// (single-stream traffic retires immediately, so the list stayed near empty); at
+// four lanes on one card it serialised the device -- GPUs at 0-9% utilisation
+// while ~3-second SDXL denoises took 60-117 seconds, every lane blocked in the
+// allocator rather than on the GPU.
+//
+// Same structure c10's CUDACachingAllocator::process_events uses, and the reason
+// upstream's per-device mutex is not a bottleneck: what matters is not whether
+// the lock is device-wide, it is that the critical section never contains an
+// unbounded number of driver round trips.
 std::size_t Arena::drain_pending_locked_(bool block) noexcept {
-    if (pending_.empty()) return 0;
+    if (pending_blocks_.empty()) return 0;
     std::size_t freed = 0;
-    std::size_t w = 0;
-    for (std::size_t i = 0; i < pending_.size(); ++i) {
-        auto& p = pending_[i];
-        bool ready = true;
-        for (cudaEvent_t e : p.events) {
-            if (e == nullptr) continue;
-            cudaError_t st = block ? cudaEventSynchronize(e) : cudaEventQuery(e);
-            if (st == cudaErrorNotReady) { ready = false; break; }
-            // Any other error means the event is not going to tell us anything
-            // useful. Treat it as retired rather than leaking the block forever;
-            // a genuinely broken context will fail loudly elsewhere.
-            if (st != cudaSuccess) cudaGetLastError();
+
+    for (auto sit = pending_events_.begin(); sit != pending_events_.end(); ) {
+        auto& q = sit->second;
+        while (!q.empty()) {
+            const auto [e, base] = q.front();
+            if (e != nullptr) {
+                const cudaError_t st =
+                    block ? cudaEventSynchronize(e) : cudaEventQuery(e);
+                // NOT READY STOPS THIS STREAM. Not "skip and keep looking" --
+                // the rest of this queue is strictly later on the same stream.
+                if (st == cudaErrorNotReady) break;
+                // Any other error means the event will never tell us anything
+                // useful. Treat it as retired rather than leaking the block
+                // forever; a genuinely broken context fails loudly elsewhere.
+                if (st != cudaSuccess) cudaGetLastError();
+                event_pool_.push_back(e);
+            }
+            q.pop_front();
+
+            auto bit = pending_blocks_.find(base);
+            if (bit == pending_blocks_.end()) continue;   // already released
+            if (--bit->second.event_count > 0) continue;  // other streams pending
+
+            release_immediate_locked_(bit->second.base);
+            freed += bit->second.bytes;
+            pending_bytes_ -= std::min(pending_bytes_, bit->second.bytes);
+            pending_blocks_.erase(bit);
         }
-        if (!ready) {
-            if (w != i) pending_[w] = std::move(pending_[i]);
-            ++w;
-            continue;
-        }
-        for (cudaEvent_t e : p.events) if (e != nullptr) event_pool_.push_back(e);
-        release_immediate_locked_(p.base);
-        freed += p.bytes;
-        pending_bytes_ -= std::min(pending_bytes_, p.bytes);
+        // Drop stream queues that have emptied, so the outer loop stays
+        // proportional to the streams actually in flight rather than to every
+        // stream this arena has ever seen.
+        if (q.empty()) sit = pending_events_.erase(sit);
+        else           ++sit;
     }
-    pending_.resize(w);
     return freed;
 }
 
@@ -1668,9 +1697,13 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
         else if (pool_.owns(base))      bytes = pool_.block_bytes(base);
         else for (auto& l : lanes_) if (l.owns(base)) { bytes = l.block_bytes(base); break; }
 
-        PendingFree pf;
-        pf.base  = base;
-        pf.bytes = bytes;
+        // ONE EVENT PER STREAM, APPENDED TO THAT STREAM'S FIFO.
+        //
+        // The block is released when every stream that touched it has passed
+        // its event, tracked as a count rather than a list to scan. Each queue
+        // is in stream order, so the drain can stop at its first unready front
+        // instead of examining everything.
+        int outstanding = 0;
         // Record on the OWNING device. cudaEventRecord requires the current
         // device to match the stream's, and free runs on whatever thread let go
         // of the tensor -- which on a multi-GPU process is regularly the wrong
@@ -1687,16 +1720,17 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
                 event_pool_.push_back(e);
                 continue;
             }
-            pf.events.push_back(e);
+            pending_events_[s].emplace_back(e, base);
+            ++outstanding;
         }
         if (prev >= 0 && prev != device_ && cudaSetDevice(prev) != cudaSuccess) cudaGetLastError();
 
-        if (pf.events.empty()) {           // nothing to wait on after all
+        if (outstanding == 0) {            // nothing to wait on after all
             release_immediate_locked_(base);
             return true;
         }
         pending_bytes_ += bytes;
-        pending_.push_back(std::move(pf));
+        pending_blocks_[base] = PendingBlock{base, bytes, outstanding};
         ++sstats_.deferred;
         return true;
     }
@@ -1830,9 +1864,9 @@ std::string Arena::occupancy() const {
     // Deferred frees are free in INTENT and not yet reusable. Omitted, they read
     // as a leak: the bands report the bytes live, nothing owns them, and the
     // only explanation visible is that we lost track of them.
-    if (pending_bytes_ > 0 || !pending_.empty())
+    if (pending_bytes_ > 0 || !pending_blocks_.empty())
         os << " pending-free=" << (pending_bytes_ >> 20) << "MiB in "
-           << pending_.size() << " block(s)";
+           << pending_blocks_.size() << " block(s)";
     // NAME the pinned occupants. "6,460 MiB pinned" says a reclaim found nothing
     // to take; only the names say whether that was correct.
     for (const auto& sl : slots_)

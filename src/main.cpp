@@ -1455,7 +1455,30 @@ int main(int argc, char** argv) {
         // not: stock has one pool. Bands exist to keep the COMMON case
         // contiguous, not to reserve capacity, so they are sized for a typical
         // stage and everything else lives in the shared middle.
-        req.lanes        = 2;
+        // ONE TRANSIENT BAND PER LANE THAT ACTUALLY EXISTS.
+        //
+        // This was hardcoded to 2 while the fleet runs four. A lane with no band
+        // is not a slow lane -- Arena::allocate's Transient case is
+        // `if (lane < lanes_.size())`, so lanes 2 and 3 matched nothing, missed
+        // the arena entirely and fell through to the STOCK allocator for every
+        // scratch allocation they ever made. Half the card's lanes were never
+        // using the arena at all, which is also where the OOMs were being thrown
+        // from: "96 MiB did NOT fit the arena -- falling through to stock",
+        // then CUDACachingAllocator failing against 28 MiB of driver memory on a
+        // card whose arena had room.
+        //
+        // Taken from the configured splits, so it follows the machine rather
+        // than a constant somebody has to remember to change. Max across cards:
+        // the carve request is shared, and a band too many costs a few hundred
+        // MiB of locality hint while a band too few costs correctness.
+        {
+            std::uint32_t max_splits = 1;
+            for (const auto& [uuid, n] : split_by_uuid) {
+                (void)uuid;
+                max_splits = std::max(max_splits, static_cast<std::uint32_t>(std::max(1, n)));
+            }
+            req.lanes = max_splits;
+        }
         req.lane_band    = std::min<std::size_t>(arena_bytes / 24, 384ull << 20);
         req.job_band     = std::min<std::size_t>(arena_bytes / 48, 192ull << 20);
         req.pool_reserve = std::min<std::size_t>(arena_bytes / 96, 128ull << 20);

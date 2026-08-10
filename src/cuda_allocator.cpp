@@ -298,9 +298,25 @@ std::vector<std::string> FbCudaAllocator::shadow_map_lines(int device) {
     };
     const char* lt_name[] = {"transient", "stage", "weights", "workspace",
                              "foreign"};
+    // SAME-LABEL RUN COALESCING, like the Tracer map: a streamed module mints
+    // thousands of per-tensor extents; the map reader wants one line per
+    // occupant with a chunk count. Runs are keyed on (name, lifetime-suffix).
+    std::string   run_name, run_suffix;
+    std::uint64_t run_bytes  = 0;
+    std::size_t   run_chunks = 0;
+    const auto flush = [&] {
+        if (run_chunks == 0) return;
+        std::string line = "  " + run_name + "=" + fmt(run_bytes);
+        if (run_chunks > 1)
+            line += " (" + std::to_string(run_chunks) + " chunks)";
+        line += run_suffix;
+        out.push_back(std::move(line));
+        run_chunks = 0;
+        run_bytes  = 0;
+    };
     for (const auto& r : s.led->occupancy()) {
         using St = foxburrow::ledger::OccRow::State;
-        std::string name;
+        std::string name, suffix;
         if (r.state == St::Free)        name = "free_space_hole";
         else if (r.state == St::Parked) name = "pending_free";
         else {
@@ -312,20 +328,18 @@ std::vector<std::string> FbCudaAllocator::shadow_map_lines(int device) {
                 name = *n;
             else
                 name = "lane" + std::to_string(r.tag.lane) + "_anon";
-        }
-        std::string line = "  " + name + "=" + fmt(r.len);
-        if (r.state == St::Live) {
             const auto li = static_cast<std::size_t>(r.tag.lifetime);
-            line += std::string(" [") +
-                    (li < 5 ? lt_name[li] : "unknown") + "]";
+            suffix = std::string(" [") +
+                     (li < 5 ? lt_name[li] : "unknown") + "]";
         }
-        // Coalesce same-label runs like the Tracer map does.
-        if (!out.empty() && out.back().rfind("  " + name + "=", 0) == 0 &&
-            r.state != St::Live) {
-            continue;   // adjacent free/parked already merged by the Ledger
-        }
-        out.push_back(std::move(line));
+        if (run_chunks > 0 && (name != run_name || suffix != run_suffix))
+            flush();
+        run_name   = std::move(name);
+        run_suffix = std::move(suffix);
+        run_bytes += r.len;
+        ++run_chunks;
     }
+    flush();
     return out;
 }
 

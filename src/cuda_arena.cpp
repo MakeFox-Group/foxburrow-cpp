@@ -415,7 +415,17 @@ void Tracer::stage_begin(int device, std::uint32_t lane, const std::string& stag
 }
 
 void Tracer::stage_end(int device, std::uint32_t lane) {
-    if (!enabled()) return;
+    if (!enabled()) {
+        // D18 flipped mode: per-op accounting is retired, but the PROFILE
+        // FEED must not die with it — admission eats these rows (measured
+        // on the first flipped-stack soak: journal stage rows stopped, only
+        // host telemetry flowed). The carve peak the runner's bracket
+        // stashed carries the row; ingest already prefers live_peak_carve,
+        // and the Tracer-only fields are honestly zero.
+        foxburrow::StageProfiler::instance().record(
+            device, lane >= kMaxLanes ? kMaxLanes - 1 : lane, {});
+        return;
+    }
     if (lane >= kMaxLanes) lane = kMaxLanes - 1;
     DeviceState& s = state(device);
 

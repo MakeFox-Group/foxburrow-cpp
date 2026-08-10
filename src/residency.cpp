@@ -391,7 +391,7 @@ bool CardResidency::pin(TenantId t) {
         it->second.used = Clock::now();
         tenant = it->second.e.tenant;
     }
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->pin_tenant(tenant);
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) { a->pin_tenant(tenant); fb::FbCudaAllocator::shadow_pin_tenant(device_, tenant, true); }
     return true;
 }
 
@@ -418,7 +418,7 @@ void CardResidency::unpin(TenantId t) {
         --it->second.pins;
         tenant = it->second.e.tenant;
     }
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->unpin_tenant(tenant);
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) { a->unpin_tenant(tenant); fb::FbCudaAllocator::shadow_pin_tenant(device_, tenant, false); }
 }
 
 std::uint64_t CardResidency::tenant_generation(TenantId t) const {

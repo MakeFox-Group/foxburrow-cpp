@@ -100,6 +100,12 @@ public:
                     std::memory_order_relaxed)};
     }
     static std::uint64_t shadow_free_contiguous(int device);
+    // Derived-state prerequisite (P6): residency pins reach the shadow's
+    // tenants (same tenant string keys both), so a Ledger-side pin check
+    // can answer what the slot table's pins_ answers today. Owner-audited
+    // on the Ledger side ("residency" is the owner).
+    static void shadow_pin_tenant(int device, const std::string& tenant,
+                                  bool pin);
     // P6 §5.5 LaneHeap shadow score: {served, escalated} transient replays —
     // escalated = the heap (at today's lane-band size) would have needed a
     // Ledger re-grant. The binding's go/no-go number.

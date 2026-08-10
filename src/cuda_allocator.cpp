@@ -466,6 +466,17 @@ std::uint64_t FbCudaAllocator::shadow_heap_want_peak(int device) {
     return m;
 }
 
+void FbCudaAllocator::shadow_pin_tenant(int device, const std::string& tenant,
+                                        bool pin) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) return;
+    auto it = s.tenants_by_name.find(tenant);
+    if (it == s.tenants_by_name.end()) return;   // never minted under a scope
+    if (pin) (void)s.led->pin(it->second, "residency");
+    else     (void)s.led->unpin(it->second, "residency");
+}
+
 std::uint64_t FbCudaAllocator::shadow_free_contiguous(int device) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);

@@ -835,11 +835,12 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // tenant name this stage will actually reuse and pin THAT. Skipped when
     // the variant is changing (the stage will refill the slot itself, and
     // pinning the old copy would block our own swap).
-    if (keep.count(ComponentKind::UNet) != 0 && tok_unet_ == kNoTenant &&
-        !unet_variant_changing) {
-        const TenantId by_name = residency_of(device_.index())
-                                     .token_for_tenant(component_tenant(label_, "unet"));
-        if (by_name != kNoTenant) hard_active.insert(by_name);
+    TenantId unet_by_name = kNoTenant;
+    if (keep.count(ComponentKind::UNet) != 0 && !unet_variant_changing) {
+        unet_by_name = residency_of(device_.index())
+                           .token_for_tenant(component_tenant(label_, "unet"));
+        if (tok_unet_ == kNoTenant && unet_by_name != kNoTenant)
+            hard_active.insert(unet_by_name);
     }
     add_soft(ComponentKind::CLIP_L, tok_clip_l_);
     add_soft(ComponentKind::CLIP_G, tok_clip_g_);
@@ -968,6 +969,30 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
 
     (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
     auto stage_guard = Gpus::instance().card(device_.index()).pin(stage_pins);
+    // THE COLD-LOAD TWIN of the pin-by-name fix (run121 black render,
+    // 2026-08-10 14:49:47): a freshly-loaded UNet's slot was REFILLED by a
+    // concurrent same-layout load 22 ms after this job's placement — in the
+    // window between load-complete and THIS pin. The retired token's pin
+    // does not land, no snapshot exists (the documented hole), and the
+    // sample ran against another model's mid-overwrite bytes: x_final NaN,
+    // black 2048² at HTTP 200. If this stage declared UNet, BELIEVED it was
+    // loaded (a remembered token), and neither that token's pin nor the
+    // by-name row's landed, the weights are gone — fail honestly and let the
+    // retry reload. Cold loads (no remembered token, nothing by name) pass
+    // through untouched: the stage loads as always.
+    if (keep.count(ComponentKind::UNet) != 0 && !unet_variant_changing &&
+        tok_unet_ != kNoTenant && !stage_guard.holds(tok_unet_) &&
+        (unet_by_name == kNoTenant || !stage_guard.holds(unet_by_name))) {
+        spdlog::error("[{}] ensure_vram: UNet '{}' DISPLACED between load and "
+                      "pin (token {} retired, by-name row {}) — failing the "
+                      "stage honestly instead of sampling foreign bytes",
+                      device_.str(), label_, tok_unet_,
+                      unet_by_name == kNoTenant ? "gone" : "unpinnable");
+        tok_unet_ = kNoTenant;   // the token names nothing we own any more
+        throw std::runtime_error(
+            "UNet weights displaced during admission (slot refilled by a "
+            "concurrent load) — retriable, reload on retry");
+    }
     if (shadow_verdict.id != 0)
         stage_guard.adopt_shadow_reservation(device_.index(), shadow_verdict.id);
     return stage_guard;

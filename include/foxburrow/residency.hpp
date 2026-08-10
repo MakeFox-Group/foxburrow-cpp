@@ -296,6 +296,14 @@ public:
 
     void release() noexcept;
     [[nodiscard]] std::size_t count() const noexcept { return held_.size(); }
+    // Did the pin on `t` LAND? A retired/refilled token's pin silently does
+    // not, and "no pin landed = no snapshot" is the documented hole the
+    // black-render class hides in — callers that believed they held loaded
+    // weights use this to fail honestly instead of sampling displaced bytes.
+    [[nodiscard]] bool holds(TenantId t) const noexcept {
+        for (auto h : held_) if (h == t) return true;
+        return false;
+    }
 
     // P2 shadow: the stage's shadow reservation rides its pin guard so the
     // grant lives exactly as long as the stage. Released in release().

@@ -689,7 +689,15 @@ void Gpu::touch_model(TenantId t) {
 
 void Gpu::pin_model(TenantId t, bool pinned) {
     auto& r = residency_of(device().index());
-    if (pinned) r.pin(t); else r.unpin(t);
+    if (pinned) {
+        if (!r.pin(t)) {
+            spdlog::warn("[gpu] dev={} pin_model: pin did not land on token={} "
+                         "(stale or retiring); caller believes it is pinned",
+                         device().index(), static_cast<unsigned long long>(t));
+        }
+    } else {
+        r.unpin(t);
+    }
 }
 
 std::size_t Gpu::unload_model(TenantId t) {

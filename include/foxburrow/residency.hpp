@@ -180,7 +180,12 @@ public:
 
     // Pins keep a tenancy alive across a stage. A pinned slot refuses refill,
     // which is what makes "evict then fill" safe rather than hopeful.
-    void pin(TenantId t);
+    //
+    // Returns whether the pin LANDED. A stale token (row already evicted -- a
+    // normal occurrence, tokens outlive residency by design) or a retiring row
+    // takes no pin at all, and the caller must not record one: releasing a pin
+    // that never landed is how "unpin found no row" stopped meaning anything.
+    [[nodiscard]] bool pin(TenantId t);
     // Occupancy generation of this token's slot, 0 if it holds none (a
     // band-backed component, or a row with no slot). Used by TenancyPins to
     // detect a refill that happened under a live stage.

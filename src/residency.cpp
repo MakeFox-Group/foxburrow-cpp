@@ -338,13 +338,13 @@ std::vector<TenantId> CardResidency::tokens_for(const std::vector<std::string>& 
 // The arena call is made OUTSIDE the row lock. It takes the arena mutex, which
 // the free path also takes; holding two locks in one order here and the reverse
 // order there is how this deadlocks.
-void CardResidency::pin(TenantId t) {
+bool CardResidency::pin(TenantId t) {
     std::string tenant;
     {
         DeviceState& s = state(device_);
         std::lock_guard<std::mutex> lk(s.mu);
         auto it = s.rows.find(t);
-        if (it == s.rows.end()) return;
+        if (it == s.rows.end()) return false;
         // A RETIRING row cannot be pinned. Its unload hook is already running
         // outside this lock, so a pin taken now protects nothing -- the module
         // is being dropped regardless -- and the pin itself is what got stuck:
@@ -355,13 +355,14 @@ void CardResidency::pin(TenantId t) {
         if (it->second.retiring) {
             spdlog::debug("[residency] dev={} pin refused: token={} is retiring",
                           device_, static_cast<unsigned long long>(t));
-            return;
+            return false;
         }
         ++it->second.pins;
         it->second.used = Clock::now();
         tenant = it->second.e.tenant;
     }
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->pin_tenant(tenant);
+    return true;
 }
 
 void CardResidency::unpin(TenantId t) {
@@ -453,10 +454,13 @@ TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
     held_.reserve(tenants.size());
     for (const TenantId t : tenants) {
         if (t == kNoTenant) continue;
-        r.pin(t);
-        // Record AFTER the pin succeeds. Recording first and pinning after is
+        // Record ONLY a pin that LANDED. Recording first and pinning after is
         // how the old version came to release pins it never took when a throw
-        // unwound it partway through the set.
+        // unwound it partway through the set -- and recording a pin that
+        // no-opped (stale token whose row was already evicted, a normal thing
+        // for ensure_vram_for_stage to hand in) made release() "unpin" a pin
+        // that was never taken.
+        if (!r.pin(t)) continue;
         held_.push_back(t);
         // SNAPSHOT THE OCCUPANCY GENERATION. Compared at release; a change
         // proves the slot's bytes were replaced while this guard held a pin on
@@ -474,7 +478,7 @@ void TenancyPins::adopt(int device, TenantId t) {
             " handed to a guard holding device " + std::to_string(device_));
     }
     auto& r = residency_of(device);
-    r.pin(t);
+    if (!r.pin(t)) return;   // stale or retiring: no pin landed, record nothing
     device_ = device;
     held_.push_back(t);
     // Keep gens_ index-aligned with held_, exactly as the constructor does.

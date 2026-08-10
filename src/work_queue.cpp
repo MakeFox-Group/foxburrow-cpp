@@ -587,6 +587,45 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
     }
 }
 
+namespace {
+
+// RTT BUDGETS — what a job of this family is EXPECTED to take end to end.
+//
+// Not an SLA and nothing enforces them; they exist so the completion line can
+// mark its own outliers. Reading a log for "which of these 4000 numbers is
+// wrong" is a job for the machine, and an outlier is usually the first visible
+// symptom of a fault that has not yet produced an error line -- an evict/reload
+// thrash, a stage waiting on a lock, a card quietly falling back to stock.
+//
+// 0 = no budget, never flagged. Anima is deliberately unbudgeted: its cost
+// spans img2img, hires and 2048^2 by an order of magnitude, so any single
+// number would either cry wolf or say nothing.
+double rtt_budget_ms(const Job& j) {
+    if (const auto* gj = dynamic_cast<const GenerateJob*>(&j)) {
+        switch (gj->family()) {
+            case ModelFamily::LTX:
+            case ModelFamily::MinimaxH3: return 30000.0;   // typically 10-25s
+            case ModelFamily::Anima:     return 0.0;       // wildcard by nature
+            default:                     return 4000.0;    // SDXL and friends
+        }
+    }
+    return 0.0;
+}
+
+const char* rtt_family_name(const Job& j) {
+    if (const auto* gj = dynamic_cast<const GenerateJob*>(&j))
+        return family_to_string(gj->family()).data();
+    switch (j.kind()) {
+        case JobKind::Upscale:  return "upscale";
+        case JobKind::Bgremove: return "bgremove";
+        case JobKind::Tag:      return "tag";
+        case JobKind::Caption:  return "caption";
+        default:                return "job";
+    }
+}
+
+}  // namespace
+
 void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
     std::size_t result_bytes = 0;
     EventBus* bus = nullptr;
@@ -601,6 +640,13 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
     std::string tk_model;
     int tk_worker = -1;
     double tk_runtime_ms = 0.0;
+    // RTT instrumentation, captured under mu_ and emitted after it is released.
+    bool        rtt_log      = false;
+    std::string rtt_fam;
+    double      rtt_total_ms = 0.0, rtt_queue_ms = 0.0, rtt_exec_ms = 0.0;
+    double      rtt_budget   = 0.0;
+    std::size_t rtt_stages   = 0;
+    int         rtt_gpu      = -1;
     {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
@@ -623,6 +669,11 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
             // stages_by_job_ entry still hits), so it wedges in Queued forever and
             // permanently burns a main-lane slot — the burrow degrades to zero capacity
             // one wedged id at a time.
+            // Stage count BEFORE the index is dropped — it is part of the RTT
+            // picture (a job that grew extra stages via retry looks different
+            // from one that simply ran slowly).
+            if (auto sit = stages_by_job_.find(id); sit != stages_by_job_.end())
+                rtt_stages = sit->second.size();
             stages_by_job_.erase(id);
 
             // Map the JobKind to a TrafficKind. Unknown has no traffic kind →
@@ -652,12 +703,50 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
                 tk_worker = j.home_gpu();
                 record_traffic = true;
             }
+            // RTT: the whole round trip as the burrow saw it, split into the
+            // part spent waiting for a card and the part spent computing.
+            // Reported together because they fail differently -- a long queue
+            // is contention, a long exec is the stage itself -- and a single
+            // total cannot tell those apart.
+            {
+                const auto& t = j.timings();
+                const auto zero = std::chrono::steady_clock::time_point{};
+                const auto start = (t.started_at != zero) ? t.started_at
+                                                          : t.submitted_at;
+                if (t.submitted_at != zero && t.completed_at >= t.submitted_at)
+                    rtt_total_ms = std::chrono::duration<double, std::milli>(
+                        t.completed_at - t.submitted_at).count();
+                if (t.submitted_at != zero && start >= t.submitted_at)
+                    rtt_queue_ms = std::chrono::duration<double, std::milli>(
+                        start - t.submitted_at).count();
+                if (t.completed_at >= start)
+                    rtt_exec_ms = std::chrono::duration<double, std::milli>(
+                        t.completed_at - start).count();
+                rtt_fam    = rtt_family_name(j);
+                rtt_budget = rtt_budget_ms(j);
+                rtt_gpu    = j.home_gpu();
+                rtt_log    = true;
+            }
         }
         result_bytes = it->second->result_meta().size;
         bus = bus_;
     }
     if (record_traffic) {
         global_traffic_stats().on_complete(tk, tk_model, tk_worker, tk_runtime_ms);
+    }
+    // ONE GREPPABLE LINE PER COMPLETED JOB. `[rtt]` for the whole population,
+    // `SLOW` appended when it broke its family's budget -- so a sweep can ask
+    // "what went long" without reconstructing job boundaries from stage lines,
+    // which carry no job id at all and cannot be grouped after the fact.
+    if (rtt_log) {
+        const bool slow = rtt_budget > 0.0 && rtt_total_ms > rtt_budget;
+        spdlog::log(slow ? spdlog::level::warn : spdlog::level::info,
+                    "[rtt] job {} {} gpu={} rtt={:.0f}ms (queue={:.0f} exec={:.0f}) "
+                    "stages={}{}",
+                    id, rtt_fam, rtt_gpu, rtt_total_ms, rtt_queue_ms, rtt_exec_ms,
+                    rtt_stages,
+                    slow ? fmt::format("  <<< SLOW (budget {:.0f}ms)", rtt_budget)
+                         : std::string{});
     }
     if (bus && became_done) bus->publish(JobDone{id, result_bytes});
 }

@@ -106,6 +106,11 @@ public:
     // on the Ledger side ("residency" is the owner).
     static void shadow_pin_tenant(int device, const std::string& tenant,
                                   bool pin);
+    // The derived-state probe's read side: is this tenant pinned in the
+    // Ledger's view? Unknown tenants answer false (never minted under a
+    // scope = nothing the Ledger would protect).
+    [[nodiscard]] static bool shadow_tenant_pinned(int device,
+                                                   const std::string& tenant);
     // P6 §5.5 LaneHeap shadow score: {served, escalated} transient replays —
     // escalated = the heap (at today's lane-band size) would have needed a
     // Ledger re-grant. The binding's go/no-go number.

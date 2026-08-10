@@ -477,6 +477,15 @@ void FbCudaAllocator::shadow_pin_tenant(int device, const std::string& tenant,
     else     (void)s.led->unpin(it->second, "residency");
 }
 
+bool FbCudaAllocator::shadow_tenant_pinned(int device,
+                                           const std::string& tenant) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) return false;
+    auto it = s.tenants_by_name.find(tenant);
+    return it != s.tenants_by_name.end() && s.led->pinned(it->second);
+}
+
 std::uint64_t FbCudaAllocator::shadow_free_contiguous(int device) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);

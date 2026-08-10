@@ -1252,6 +1252,35 @@ Exit: acceptance suite (§10) green for one production week.
   incident and every §6 defect becomes a named regression test (the
   264 MiB strip, the 0-settled loop, the LTX livelock, the seatable
   freeze, the advertisement double-dispatch, the ring-alias corruption…).
+- **Load & correctness doctrine (owner-mandated).** Every end-to-end test
+  drives the daemon **through the WebSocket API exactly as the bot does** —
+  `~/dev/tmp/wsgen.py` is the sanctioned harness (its own docstring: "the
+  ONLY sanctioned test path: no CLI entrypoints, no binary self-tests";
+  video rides `claim`, not `submit_*`). **Never** test via env vars,
+  binary self-tests, or special command-line parameters — a test that
+  doesn't enter through the bot's door isn't testing the system the bot
+  uses. Existing harnesses to keep and extend: `scripts/regression.sh`,
+  `scripts/stress_allocator.sh`, `scripts/test_parallel_gen.sh`,
+  `scripts/soak/` (incl. `determinism_check.py`).
+  - **Dense simulated prod load**: job mixes drawn from the prod
+    `queue`/`queue_stages` distributions (§1.4) — real model popularity,
+    size/hires mix, video share — driven at saturation so all lanes run
+    parallel GPU ops, **with LTX and H3 video jobs running concurrently
+    with SDXL/anima image work**: the co-residency patterns that break
+    the engine are the test, not an afterthought.
+  - **Correctness checks on every output**: fixed-seed golden references
+    with hash comparison where the path is deterministic; statistical
+    checks otherwise. Flawless 1:1 reproduction is NOT required — the
+    red-flag standard is obvious corruption: **black or near-black
+    frames, solid-color output, NaN/Inf anywhere in the tensor path,
+    anomalously tiny output files, or gross deviation from reference.
+    Any red flag stops the line and gets investigated — never rerun
+    until green.** (History justifies this: every silent-corruption
+    incident in §7 shipped a valid-looking HTTP 200.)
+  - **Video-specific checks**: decode the produced clips and inspect
+    frames — per-frame luma variance (black-frame detector), NaN scans,
+    frame-to-frame delta sanity (frozen/torn clip detector), and audio
+    stream presence for audio-video jobs.
 - **Invariant asserts** (debug + soak builds): every byte attributed (I1);
   every allocation inside its stage's reservation (I2) — an excess is a
   named fault carrying the stage and profile row, which is exactly the

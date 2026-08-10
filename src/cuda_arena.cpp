@@ -1084,26 +1084,50 @@ std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
     if (!carved()) return out;
     std::lock_guard<std::mutex> lk(mu_);
 
-    // Largest slot first: the fewest tenants displaced for the room asked for.
-    // Recency would be the better tie-break, but the arena does not carry it --
-    // residency does, and routing this through residency to sort by idle time
-    // would put a second decision-maker back in the eviction path.
+    // CHEAPEST COVER, not largest-first (D6). Every evicted byte is a byte
+    // re-bought over PCIe 3.0 on the next request for that tenant, so the
+    // right victim set is the one whose TOTAL capacity covers the deficit
+    // with the least overshoot. Largest-first optimized for fewest tenants
+    // displaced and produced the measured pathology: a ~264 MiB deficit
+    // evicting a 4,898 MiB UNet that the very next job reloaded — ~5 GiB of
+    // H2D re-bought to serve a quarter-gigabyte hole, on repeat.
+    //
+    //   (a) If any single unpinned slot covers the deficit, take the
+    //       SMALLEST such slot — one displacement, minimal re-buy.
+    //   (b) Otherwise no single slot suffices: accumulate largest-first
+    //       (fewest displacements) until covered.
+    //
+    // Recency/heat pricing stays out: residency carries idle times, but its
+    // lock is taken BEFORE the arena's on the pin path, so consulting it
+    // under mu_ here inverts the documented order. The full market (reload
+    // cost × demand heat, minimal-cover proofs) is the Ledger's P3 scorer.
     std::vector<const WeightSlot*> cand;
     for (const auto& sl : slots_)
         // SHARED filling_keys_ — naming a slot another lane is mid-fill on
         // would have the caller evict the tenant out from under a live write.
         if (sl.occupied() && sl.pins() == 0 && filling_keys_.count(sl.key()) == 0)
             cand.push_back(&sl);
-    std::sort(cand.begin(), cand.end(),
-              [](const WeightSlot* a, const WeightSlot* b) {
-                  return a->capacity() > b->capacity();
-              });
+
+    const WeightSlot* single = nullptr;
+    for (const auto* sl : cand)
+        if (sl->capacity() >= bytes &&
+            (single == nullptr || sl->capacity() < single->capacity()))
+            single = sl;
 
     std::size_t got = 0;
-    for (const auto* sl : cand) {
-        if (got >= bytes) break;
-        got += sl->capacity();
-        out.push_back(sl->tenant());
+    if (single != nullptr) {
+        got = single->capacity();
+        out.push_back(single->tenant());
+    } else {
+        std::sort(cand.begin(), cand.end(),
+                  [](const WeightSlot* a, const WeightSlot* b) {
+                      return a->capacity() > b->capacity();
+                  });
+        for (const auto* sl : cand) {
+            if (got >= bytes) break;
+            got += sl->capacity();
+            out.push_back(sl->tenant());
+        }
     }
     // Short of the ask even after naming everything: say so by returning what
     // there is. The caller retries the allocation regardless -- a partial

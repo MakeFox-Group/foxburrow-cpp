@@ -535,9 +535,13 @@ void GpuRunner::loop() {
                         const auto [slive, speak] =
                             fb::FbCudaAllocator::shadow_lane_watermark(
                                 dev, lane, /*reset_peak=*/true);
-                        spdlog::debug("[shadow-peak] dev={} lane={} "
-                                      "live={}MiB peak={}MiB",
-                                      dev, lane, slive >> 20, speak >> 20);
+                        // Info, not debug: the A/B evidence must land in the
+                        // default log the soak reads, or step c's gate can
+                        // never accumulate. One short line per stage — the
+                        // fb-trace line above is already per-stage.
+                        spdlog::info("[shadow-peak] dev={} lane={} "
+                                     "live={}MiB peak={}MiB",
+                                     dev, lane, slive >> 20, speak >> 20);
                         // SYNCHRONISE BEFORE RECLAIMING. The drain below decides
                         // what is dead from CPU-side liveness -- refcounts --
                         // and a refcount says nothing about whether the GPU has

@@ -69,6 +69,7 @@
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/runtime_tuning.hpp"   // process-global INI-backed tunables (formerly env vars)
 
+#include <set>
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -209,12 +210,49 @@ int main(int argc, char** argv) {
     // retires: multi-GiB pending pools sitting "free in every sense except
     // the event has retired" while requests fell through to stock.
     std::thread([] {
+        // Tracer→Ledger diff gate (step b, automated): every ~60 s compare the
+        // WEIGHTS occupants of the Tracer map and the shadow Ledger map —
+        // name=size, chunk counts stripped, transients excluded (the two
+        // snapshots are instants apart; churn there is noise by construction).
+        // Zero mismatches across the soak is the flip criterion.
+        const auto map_ab_diff = [](int d) {
+            auto occupants = [](const std::vector<std::string>& lines) {
+                std::multiset<std::string> keys;
+                for (const auto& l : lines) {
+                    if (l.find("[weights]") == std::string::npos) continue;
+                    std::string k = l.substr(0, l.find(" ("));   // strip chunks
+                    if (auto b = k.find_first_not_of(' '); b != std::string::npos)
+                        k = k.substr(b);
+                    keys.insert(std::move(k));
+                }
+                return keys;
+            };
+            const auto t = occupants(foxburrow::vram_map_lines(d));
+            const auto s = occupants(fb::FbCudaAllocator::shadow_map_lines(d));
+            std::vector<std::string> only_t, only_s;
+            std::set_difference(t.begin(), t.end(), s.begin(), s.end(),
+                                std::back_inserter(only_t));
+            std::set_difference(s.begin(), s.end(), t.begin(), t.end(),
+                                std::back_inserter(only_s));
+            if (only_t.empty() && only_s.empty()) {
+                spdlog::info("[map-ab] dev={} weights occupants AGREE ({})",
+                             d, t.size());
+            } else {
+                std::string msg;
+                for (const auto& k : only_t) msg += " tracer-only:" + k;
+                for (const auto& k : only_s) msg += " shadow-only:" + k;
+                spdlog::warn("[map-ab] dev={} DIVERGES:{}", d, msg);
+            }
+        };
+        unsigned tick = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            const bool ab_tick = (++tick % 240) == 0;   // ~60 s
             for (int d = 0; d < fb::kMaxDevices; ++d) {
                 if (auto* a = fb::FbCudaAllocator::instance().arena(d);
                     a != nullptr && a->carved()) {
                     (void)a->settle_pending();
+                    if (ab_tick && !a->abandoned()) map_ab_diff(d);
                     // D51 wire: quarantined deferred frees (D52) are the one
                     // unambiguous device-is-dying signal — a deferred-free
                     // event on this context errored, so bytes are already

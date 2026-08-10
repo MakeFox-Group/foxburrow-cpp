@@ -2078,7 +2078,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             vram_hold = mgr.ensure_vram_for_stage(
                 sdxl_unet_activation_reservation(mgr, hr_width, hr_height,
                                                  /*batch=*/1, /*hires=*/true),
-                {ComponentKind::UNet});
+                {ComponentKind::UNet},
+                static_cast<std::size_t>(hr_width) * hr_height);
             (void)mgr.get_unet();   // rebind the lambda's UNet reference
             // RE-TAKE the guard. The ESRGAN branch evicted the UNet, so this
             // get_unet() may have materialised a DIFFERENT DeviceCopy with its own
@@ -2515,7 +2516,8 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     vram_hold = mgr.ensure_vram_for_stage(
         sdxl_unet_activation_reservation(mgr, reqs[0].width, reqs[0].height,
                                          /*batch=*/N, /*hires=*/false),
-        {ComponentKind::UNet});
+        {ComponentKind::UNet},
+        static_cast<std::size_t>(reqs[0].width) * reqs[0].height);
     auto& unet = mgr.get_unet();
     // GPU-SPLIT GUARD for the UNet's at-output factors, which the batch path also
     // applied unguarded. Held for the whole denoise below: the factors live in the

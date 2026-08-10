@@ -110,7 +110,14 @@ std::uint64_t planner_shadow_observe(int device, const char* family,
     // Using the larger is the whole point of the profile-fed reservation —
     // it is what lets the book see a 4-lane over-commit the declared figure
     // hides. Falls back to `need` until the profiler has data.
-    const std::size_t measured = profiled_working_set(family, stage, pixels);
+    std::size_t measured = profiled_working_set(family, stage, pixels);
+    // A "measured peak" larger than the whole card is not a measurement of a
+    // completable stage — it is the residue of a failed/livelocked run (the
+    // LTX broken-decode era journaled 37 GiB peaks on a 30 GiB card). Charging
+    // it would make every future instance of the stage structurally refused
+    // forever. Treat it as no-data and fall back to the declared figure; real
+    // completable-run samples will displace the residue as they accumulate.
+    if (measured > ceiling) measured = 0;
     const std::size_t ws = std::max(need_bytes, measured);
 
     const std::string tag = std::string(family ? family : "?") + "/" +

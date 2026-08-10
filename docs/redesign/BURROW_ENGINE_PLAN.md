@@ -83,10 +83,28 @@ A reader with no other context should be able to resume the work from here.
 | **sucrose** | 10.0.2.219 | RTX 5090 32G | prod, video-capable; log `~/foxburrow-cpp/logs/foxburrowd.log` (265 MB, 55,100 OOM lines) |
 | **maltose** | 10.0.2.192 | **9 GPUs**: 3090Ti 23G, 5080 16G, 2× 5070 12G, 4070Ti 12G, 4× 4070S 12G; 503 GiB RAM (379 used) | prod, ~90% of SDXL + anima; log 4.3 GB with **151,275 OOM lines** |
 
-Both remote burrows run build `01135eb` — **predating the fb-trace/rtt
-instrumentation** (zero trace lines): the fleet is failing and not
-measuring. Deploy the P1 Profiler fleet-wide before anything else so the
-heterogeneous card classes (7 distinct GPU models) populate profiles.
+Both remote burrows run build `01135eb` — **pre-dating the custom CUDA
+allocator entirely** (no fb-alloc, no arena, no fb-trace/rtt): they run on
+the stock torch caching allocator. Three consequences:
+
+1. **Their logs are the stock-era control group**, not more samples of
+   glucose's disease. 151,275 OOMs on Maltose under pure stock is the
+   measured proof that the problem pre-dates the arena — the arena was the
+   first attempted cure, and glucose is the only box running it. Compare
+   regimes, never merge their counts.
+2. **The fleet's upgrade path skips the current arena.** Sucrose/Maltose
+   go straight from `01135eb` to the redesigned engine when its phases
+   prove out on glucose — never through the current broken intermediate.
+   Glucose is the pathfinder box for every phase; the fleet is the
+   payoff, not the testbed.
+3. **The P1 Profiler reaches the fleet as a backport, not a deploy**: a
+   small, allocator-independent instrument (stage brackets + torch
+   allocator stats + duration rows) grafted onto `01135eb`, so Maltose's
+   seven distinct card classes populate StageProfiles without importing
+   the arena's defects onto the box that does 90% of production. Stock's
+   `getDeviceStats` peak-bytes per stage bracket is cruder than fb-trace
+   but honest, and it is exactly the decomposed-transient measurement the
+   reservation design needs across GpuClasses.
 
 **Prod database**: MariaDB at 10.0.2.30, db `makefoxbot` (creds in
 `~/dev/bot/conf/settings.ini`; test db is `makefoxbot_test`). Read-only

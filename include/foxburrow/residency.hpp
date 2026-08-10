@@ -143,6 +143,15 @@ public:
     bool  forget(TenantId t);
     bool  forget_label(const std::string& label);
 
+    // abandon_device step 3 (docs/redesign/ABANDON_DEVICE_QUIESCE.md): drop
+    // EVERY row without running unload hooks — hooks touch the device (frees,
+    // syncs), and on a dead context they hang or lie. Pins and retiring
+    // states are ignored: the lanes were quiesced first, and whatever a pin
+    // was protecting died with the context. Rows vanish so diagnostics and
+    // placement stop naming storage that no longer exists. Returns rows
+    // dropped. Host masters are untouched (recovery is an H2D re-load).
+    std::size_t abandon_all();
+
     // Does a row claim these bytes at all? forget_label answers false for both
     // "the owner declined" and "there was nothing to forget", and a caller about
     // to overwrite a slot must not treat those alike: the first means someone is

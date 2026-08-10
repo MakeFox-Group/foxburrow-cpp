@@ -272,6 +272,11 @@ int main(int argc, char** argv) {
                                 }
                                 (void)fb::FbCudaAllocator::instance()
                                     .abandon_device(d);
+                                // Step 3: rows must stop naming storage that
+                                // died with the carve — hook-less, since an
+                                // unload hook would enqueue onto the dead
+                                // context.
+                                (void)foxburrow::residency_of(d).abandon_all();
                             }).detach();
                         }
                     }

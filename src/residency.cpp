@@ -110,6 +110,25 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
     return out;
 }
 
+std::size_t CardResidency::abandon_all() {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::size_t dropped = 0;
+    for (auto& [t, row] : s.rows) {
+        if (!row.live) continue;
+        // NO unload hook — it would enqueue onto a dead context. The module
+        // handles the hook would have dropped are released by their owners'
+        // own teardown; the bytes are gone with the carve either way.
+        row.live = false;
+        row.e.unload = nullptr;
+        ++dropped;
+    }
+    if (dropped > 0)
+        spdlog::error("[residency] dev={} ABANDONED {} row(s) hook-less — "
+                      "their storage died with the context", device_, dropped);
+    return dropped;
+}
+
 bool CardResidency::forget(TenantId t) {
     std::function<bool()> unload;
     {

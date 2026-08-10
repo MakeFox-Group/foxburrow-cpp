@@ -913,6 +913,19 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                          "(floor {} MiB, {}% of {} MiB card) => {} MiB",
                          dev, fr >> 20, reserve >> 20, floor_reserve >> 20,
                          3, tot >> 20, req.capacity >> 20);
+
+            // BANDS SCALE WITH THIS CARD, like the capacity above them. The
+            // caller sized the bands from the fleet-minimum arena (the request
+            // is shared), which re-created per-band exactly the disease this
+            // per-card block exists to cure: the 5090's four lane bands came
+            // out 469 MiB — sized by the 4070 beside it — and a 300–1200 MiB
+            // video decode tile could never land in one, falling through to
+            // the stock remainder and OOMing against a carve that had room.
+            // Same divisors as the caller, re-derived from THIS card's arena.
+            req.lane_band    = std::min<std::size_t>(req.capacity / 24, 1536ull << 20);
+            req.job_band     = std::min<std::size_t>(req.capacity / 48,  192ull << 20);
+            req.pool_reserve = std::min<std::size_t>(req.capacity / 96,  128ull << 20);
+            req.workspace    = std::min<std::size_t>(req.capacity / 96,  128ull << 20);
         }
 
         void* base = nullptr;

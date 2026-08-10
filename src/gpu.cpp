@@ -370,10 +370,34 @@ void log_vram_inventory(int device, const char* why) {
         spdlog::warn("[vram-map] {}", line);
 }
 
+// Step d map-source switch ([defaults] fb_map_source): default false =
+// Tracer renders the authoritative map; true = the shadow Ledger does.
+// Flipped only by config, only after the map-ab gate's window is clean.
+static std::atomic<bool> g_map_from_ledger{false};
+void set_map_source_ledger(bool on) {
+    g_map_from_ledger.store(on, std::memory_order_release);
+    if (on)
+        spdlog::warn("[map] authoritative VRAM map source = LEDGER "
+                     "(fb_map_source; Tracer rendering retired on this box)");
+}
+
 std::vector<std::string> vram_map_lines(int device) {
     std::vector<std::string> out;
     Gpu& card = Gpus::instance().card(device);
     auto* arena = card.arena();
+    if (g_map_from_ledger.load(std::memory_order_acquire)) {
+        // Header for format parity with the Tracer rendering.
+        const std::size_t carve_mb =
+            (arena != nullptr && arena->carved()) ? arena->span().bytes >> 20
+                                                  : 0;
+        out.push_back("VRAM dev=" + std::to_string(device) +
+                      " (left to right, carve " + std::to_string(carve_mb) +
+                      " MiB, LEDGER source) is holding:");
+        auto lines = fb::FbCudaAllocator::shadow_map_lines(device);
+        out.insert(out.end(), std::make_move_iterator(lines.begin()),
+                   std::make_move_iterator(lines.end()));
+        return out;
+    }
     if (arena == nullptr || !arena->carved()) {
         out.push_back("(no arena on this device)");
         return out;

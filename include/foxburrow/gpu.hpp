@@ -710,6 +710,8 @@ void log_vram_inventory(int device, const char* why);
 // Also serialized by the WS/REST vram endpoints so it is queryable ANY time,
 // not only at failures.
 [[nodiscard]] std::vector<std::string> vram_map_lines(int device);
+// Step d switch: true = the shadow Ledger renders the authoritative map.
+void set_map_source_ledger(bool on);
 
 [[nodiscard]] TenancyPins reserve_for_stage(
     Gpu& card, const char* family, const std::string& keep_summary,

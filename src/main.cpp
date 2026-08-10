@@ -1700,6 +1700,8 @@ int main(int argc, char** argv) {
         fb::FbCudaAllocator::set_use_slots(ini.defaults.fb_arena_slots);
         // P2 admission authority ([defaults] fb_planner = shadow|authority).
         foxburrow::planner_set_authority(ini.defaults.fb_planner == "authority");
+        // Step d map source ([defaults] fb_map_source = tracer|ledger).
+        foxburrow::set_map_source_ledger(ini.defaults.fb_map_source == "ledger");
 
         // Keep slot tenancy and ledger residency ONE fact.
         //

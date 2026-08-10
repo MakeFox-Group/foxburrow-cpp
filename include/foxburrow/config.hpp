@@ -489,6 +489,12 @@ struct DefaultsConfig {
     // (and later the quiesce sequence) can be exercised on healthy hardware.
     // -1 (default) = off. Never set in production.
     int fb_simulate_poison_device = -1;
+    // [defaults] fb_map_source — which accountant renders the authoritative
+    // VRAM map (Tracer→Ledger step d, per TRACER_TO_LEDGER.md): "tracer"
+    // (default) or "ledger" (the shadow's carve-domain walk). Flip only after
+    // the map-ab gate shows zero PERSISTENT DIVERGENCE across the soak
+    // window; map_shadow in /vram previews the ledger rendering either way.
+    std::string fb_map_source = "tracer";
 
     // [defaults] fb_arena_mib — bytes to carve per card when fb_allocator=own.
     //

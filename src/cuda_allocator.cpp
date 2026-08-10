@@ -77,6 +77,8 @@ struct ShadowDomain {
     static constexpr std::size_t kWmLanes = 16;
     std::uint64_t lane_live[kWmLanes]{};
     std::uint64_t lane_peak[kWmLanes]{};
+    // P6 step a placement-parity counters (see shadow_mint).
+    std::uint64_t place_agree = 0, place_diverge = 0;
     // Addresses whose extents the shadow force-released to mirror an in-place
     // slot refill (see shadow_mint). The superseded module's DataPtr frees
     // arrive AFTER the refill by design; a tombstoned free is expected and
@@ -131,6 +133,21 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
     if (lane < ShadowDomain::kWmLanes) {
         s.lane_live[lane] += bytes;
         s.lane_peak[lane] = std::max(s.lane_peak[lane], s.lane_live[lane]);
+    }
+    // P6 step a — placement parity probe: where would the Ledger's OWN
+    // best-fit have put this, versus where the arena actually did? Counted,
+    // not judged: offsets legitimately differ while the arena's band policy
+    // exists; the ratio and its trend are what step a's gate reads before
+    // any placement authority moves. Reported every 64k mints.
+    if (const auto want = s.led->peek_alloc(bytes)) {
+        if (*want == addr - s.base) ++s.place_agree;
+        else                        ++s.place_diverge;
+        if (((s.place_agree + s.place_diverge) & 0xFFFFull) == 0)
+            spdlog::info("[place-ab] dev={} ledger-vs-arena placement: "
+                         "agree={} diverge={} ({:.1f}%)",
+                         a->device(), s.place_agree, s.place_diverge,
+                         100.0 * s.place_agree /
+                             double(s.place_agree + s.place_diverge));
     }
     auto e = s.led->claim(addr - s.base, bytes, tag);
     if (!e && lt == Lifetime::Weights) {

@@ -161,6 +161,14 @@ void Ledger::release_and_coalesce(Offset off) {
 
 // ---- allocation -----------------------------------------------------------
 
+std::optional<Offset> Ledger::peek_alloc(Bytes bytes) const {
+    if (bytes == 0) return std::nullopt;
+    bytes = align_up(bytes, align_);
+    auto cand = free_by_size_.lower_bound({bytes, 0});
+    if (cand == free_by_size_.end()) return std::nullopt;
+    return cand->second;
+}
+
 std::optional<Extent> Ledger::alloc(Bytes bytes, const Tag& tag) {
     if (bytes == 0) return std::nullopt;
     bytes = align_up(bytes, align_);

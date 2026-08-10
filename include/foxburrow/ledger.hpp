@@ -148,6 +148,12 @@ public:
     // caller distinguishes from over-capacity via free_total()/claimable().
     [[nodiscard]] std::optional<Extent> alloc(Bytes bytes, const Tag& tag);
 
+    // P6 step a: WHERE alloc() would place `bytes` right now, without
+    // mutating anything — the placement-parity probe the shadow uses to
+    // measure where the Ledger's own choice agrees with the arena's before
+    // any authority moves. Same best-fit arithmetic as alloc by definition.
+    [[nodiscard]] std::optional<Offset> peek_alloc(Bytes bytes) const;
+
     // Claim a SPECIFIC range. This is the shadow/adoption primitive: when the
     // Ledger mirrors an allocator that chose the placement (P1 shadow mode),
     // or adopts a pre-existing layout, the position is a fact to record, not

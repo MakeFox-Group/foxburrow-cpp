@@ -1021,20 +1021,41 @@ redesign must extinguish; each names the invariant that kills it.
   granted headroom").
 
 ### The pin-lifetime bug, resolved (→ I1, I5; narratives in §11.1)
+
+**FIXED AND VALIDATED 2026-08-10** on the live daemon (run40.log), commits
+`483f7d4` (D62), `0fd70ee` (D63), `25d298f` (D64), `bd9dc0c` (pin-landed
+refinement). Validation, all through `wsgen.py` per §10 doctrine: clean →
+LoRA-bake → concurrent-displacement sequence; the baked slot read `pins=0`
+after its stage (was frozen ≥1 forever), and its later eviction logged
+`1 tenant(s) evicted, 4898 MiB of slot span returned` — the full span,
+where the bug's signature was `0 MiB`. Zero firings of the new tripwires
+(unpin-NO-ROW, forget-grew-pins, refill-detector) across 16 jobs incl. 6-way
+concurrency. First run also caught a benign-case flaw in my own tripwire:
+guards recorded pins that never landed (stale tokens are a normal hand-in),
+fixed by `pin()` returning whether it landed and guards recording only
+landed pins — that is `bd9dc0c`.
+
 - **D62** `rename_tenant` changes a slot's name without moving `pins_`;
   pin/unpin resolve by name → deterministic permanent slot pin on the
   LoRA-bake path (`src/cuda_arena.cpp:1155-1161`,
   `src/sdxl_components.cpp:258-268`, pin-before-load ordering at
-  `src/pipeline.cpp:1319-1323`).
+  `src/pipeline.cpp:1319-1323`). *Fix:* `CardResidency::rename_tenant`
+  renames the row in place keeping token+pins; arena rename merges
+  `band_pins_`; bake site renames both layers, so `register_model`
+  replaces the renamed row instead of minting a duplicate.
 - **D63** `forget()` erases a row without re-checking `pins` after the
   unlocked hook window (`src/residency.cpp:153`); `pin()` ignores
   `retiring` (`:306-318`); `unpin` returns early when the row is gone,
   never reaching the arena (`:326`) → stuck slot pin under 4-lane
-  concurrency.
+  concurrency. *Fix:* `pin()` refuses retiring rows; `forget()` re-checks
+  pins post-hook (guard, provably unreachable now); missing-row unpin is
+  a loud tripwire instead of a silent return.
 - **D64** The refill detector is dead: `TenancyPins::operator=` doesn't
   move `gens_` (`include/foxburrow/residency.hpp:236-241`) and every
   stage guard is move-assigned; `adopt` also skips generations
-  (`src/residency.cpp:409-419`).
+  (`src/residency.cpp:409-419`). *Fix:* `gens_` travels on move and
+  `adopt` snapshots the generation, so the `PINNED TENANT WAS REFILLED`
+  check is live in every stage guard.
 - **D65** `plan_fill` allows a refill into a *pinned* slot when the tenant
   name matches (`src/cuda_arena.cpp:768`) — the LoRA bake rewrites weights
   a peer's pin protects (black-render class, independent of the wedge).

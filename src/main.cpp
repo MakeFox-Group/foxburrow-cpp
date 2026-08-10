@@ -1866,9 +1866,14 @@ int main(int argc, char** argv) {
                 return fb::FbCudaAllocator::shadow_tenant_pinned(dev, tenant);
             },
             ini.defaults.fb_slot_pins == "ledger");
+        fb::set_slot_occupancy_authority(
+            [](int dev, const std::string& tenant) -> std::uint64_t {
+                return fb::FbCudaAllocator::shadow_tenant_bytes(dev, tenant);
+            },
+            ini.defaults.fb_slot_pins == "ledger");
         if (ini.defaults.fb_slot_pins == "ledger")
-            spdlog::warn("[fb-alloc] slot-pin AUTHORITY = LEDGER "
-                         "(fb_slot_pins; slot counts remain scoring shadow)");
+            spdlog::warn("[fb-alloc] slot pin+occupancy AUTHORITY = LEDGER "
+                         "(fb_slot_pins; slot state remains scoring shadow)");
         // P6 binding v1 (AFTER carve — the heaps size from the carved lane
         // bands): [defaults] fb_alloc_source = laneheap.
         if (ini.defaults.fb_alloc_source == "laneheap") {

@@ -160,6 +160,12 @@ void set_slot_evict_hook(bool (*fn)(int device, const std::string& tenant)) noex
 void set_slot_pin_authority(bool (*pinned)(int device,
                                            const std::string& tenant),
                             bool armed) noexcept;
+// Second read transfer: OCCUPANCY. bytes(dev, tenant) > 0 answers what
+// sl.occupied() answers today for the same tenant string, from the Ledger's
+// tenant registry. Armed by the same flag family; scored the same way.
+void set_slot_occupancy_authority(
+    std::uint64_t (*bytes)(int device, const std::string& tenant),
+    bool armed) noexcept;
 [[nodiscard]] bool notify_slot_evicted(int device, const std::string& tenant) noexcept;
 
 void          set_lane(std::uint32_t lane) noexcept;

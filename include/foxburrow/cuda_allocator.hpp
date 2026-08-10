@@ -111,6 +111,8 @@ public:
     // scope = nothing the Ledger would protect).
     [[nodiscard]] static bool shadow_tenant_pinned(int device,
                                                    const std::string& tenant);
+    [[nodiscard]] static std::uint64_t
+    shadow_tenant_bytes(int device, const std::string& tenant);
     // P6 §5.5 LaneHeap shadow score: {served, escalated} transient replays —
     // escalated = the heap (at today's lane-band size) would have needed a
     // Ledger re-grant. The binding's go/no-go number.

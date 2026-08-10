@@ -101,6 +101,14 @@ void set_slot_pin_authority(bool (*pinned)(int, const std::string&),
     g_slot_pin_ledger_armed = armed && pinned != nullptr;
 }
 
+static std::uint64_t (*g_slot_bytes_hook)(int, const std::string&) = nullptr;
+static bool           g_slot_occ_ledger_armed = false;
+void set_slot_occupancy_authority(
+    std::uint64_t (*bytes)(int, const std::string&), bool armed) noexcept {
+    g_slot_bytes_hook       = bytes;
+    g_slot_occ_ledger_armed = armed && bytes != nullptr;
+}
+
 void          set_lane(std::uint32_t lane) noexcept { t_lane = lane; }
 std::uint32_t current_lane() noexcept { return t_lane; }
 
@@ -986,7 +994,19 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     // pins_, measured identical by derive-ab before arming). The slot count
     // stays as the scoring shadow: any disagreement between what the
     // authority said and what pins_ would have said logs loudly.
-    if (sl.occupied() && sl.tenant() != tenant) {
+    // Occupancy: second read transfer. The Ledger's tenant registry answers
+    // "does the occupant still hold bytes" for the same tenant string; the
+    // slot's own flag stays as scoring shadow.
+    bool occupied = sl.occupied();
+    if (g_slot_occ_ledger_armed && !sl.tenant().empty()) {
+        const bool led_occ = g_slot_bytes_hook(device_, sl.tenant()) > 0;
+        if (led_occ != occupied)
+            spdlog::warn("[derive-ab] dev={} OCCUPANCY DISAGREEMENT on '{}': "
+                         "ledger={} slot={}",
+                         device_, sl.tenant(), led_occ, occupied);
+        occupied = led_occ;
+    }
+    if (occupied && sl.tenant() != tenant) {
         const bool slot_says = sl.pins() > 0;
         const bool refuse = g_slot_pin_ledger_armed
             ? g_slot_pinned_hook(device_, sl.tenant())

@@ -1170,6 +1170,17 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                                     const torch::Tensor& cond_rows) {
     torch::NoGradGuard ng;
     set_stage_model(h3_dit_path().filename().string());
+    // RELEASE THE TEXT ENCODER before the DiT lands. The conditioning tensors
+    // are already in hand (they are this stage's inputs); the encoder will not
+    // run again this job, but its handle keeps the unload hook DECLINING every
+    // eviction — so gemma (~8.8 GiB) sat beside the ~13 GiB DiT on a card that
+    // cannot hold both plus the forward's transients. Measured: solo H3, four
+    // reserve attempts, the reserve's evictor found only declining hooks, the
+    // middle band stayed 21 GiB live, and the DiT forward starved at a 390 MiB
+    // to_dtype. unload_text() existed for exactly this and had NO caller in
+    // the H3 flow. The next job's text_encode restores from the host master —
+    // a pure H2D, exactly what the masters exist for.
+    unload_text();
     auto& dit = load_dit(req);
     const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({dit_token_}));

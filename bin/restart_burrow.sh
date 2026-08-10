@@ -44,12 +44,15 @@ fi
 pkill -x foxburrowd 2>/dev/null
 for _ in $(seq 1 60); do pgrep -x foxburrowd >/dev/null || break; sleep 0.5; done
 
-# CUDA context teardown: wait for the card to actually release its memory. The
-# 20s fixed sleep this replaces was sized for the worst case; usually it is far
-# less, and occasionally more (a wedged context), which the sleep would miss.
+# CUDA context teardown: wait for EVERY card to actually release its memory.
+# The 20s fixed sleep this replaces was sized for the worst case; usually it is
+# far less, and occasionally more (a wedged context), which the sleep would
+# miss. `tail -1` here watched ONE GPU (the last in enumeration order) on a
+# multi-GPU box, so a wedged context on any other card sailed through the gate
+# and the new daemon's carve raced the old context's teardown (D57).
 for _ in $(seq 1 60); do
-    used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | tail -1)
-    [ -n "${used:-}" ] && [ "$used" -lt 500 ] && break
+    worst=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
+    [ -n "${worst:-}" ] && [ "$worst" -lt 500 ] && break
     sleep 0.5
 done
 

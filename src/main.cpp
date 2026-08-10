@@ -454,10 +454,25 @@ int main(int argc, char** argv) {
         // an operator who set the env var meant it to win.
         if (!std::getenv("PYTORCH_CUDA_ALLOC_CONF")
             && !ini.defaults.cuda_alloc_conf.empty()) {
-            c10::cuda::CUDACachingAllocator::setAllocatorSettings(
-                ini.defaults.cuda_alloc_conf);
-            spdlog::info("[alloc] CUDA caching allocator (from INI): {}",
-                         ini.defaults.cuda_alloc_conf);
+            // HARD GUARD (D58): the two settings documented above as
+            // corruption-on-this-workload are refused no matter what the INI
+            // says. expandable_segments backs allocations with the VMM API
+            // (the cross-GPU black-image class, :114-121) and cudaMallocAsync
+            // bypasses the interposer entirely. Refusing beats warning: an
+            // operator can plausibly copy a PyTorch forum suggestion into the
+            // INI without knowing this codebase's history with it.
+            const std::string& conf = ini.defaults.cuda_alloc_conf;
+            if (conf.find("expandable_segments:True") != std::string::npos ||
+                conf.find("cudaMallocAsync") != std::string::npos) {
+                spdlog::error("[alloc] REFUSING [defaults] cuda_alloc_conf='{}': "
+                              "expandable_segments:True and backend:cudaMallocAsync "
+                              "are forbidden on this workload (documented corruption; "
+                              "see src/main.cpp:114-121). Keeping the built-in "
+                              "defaults instead.", conf);
+            } else {
+                c10::cuda::CUDACachingAllocator::setAllocatorSettings(conf);
+                spdlog::info("[alloc] CUDA caching allocator (from INI): {}", conf);
+            }
         }
         // Install foxburrow's own CUDAAllocator, if enabled. This MUST happen
         // before the first device allocation of any kind -- the prewarm below

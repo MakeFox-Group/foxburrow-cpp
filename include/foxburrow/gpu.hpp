@@ -712,6 +712,7 @@ void log_vram_inventory(int device, const char* why);
 [[nodiscard]] std::vector<std::string> vram_map_lines(int device);
 // Step d switch: true = the shadow Ledger renders the authoritative map.
 void set_map_source_ledger(bool on);
+[[nodiscard]] bool map_source_is_ledger();
 
 [[nodiscard]] TenancyPins reserve_for_stage(
     Gpu& card, const char* family, const std::string& keep_summary,

@@ -374,6 +374,9 @@ void log_vram_inventory(int device, const char* why) {
 // Tracer renders the authoritative map; true = the shadow Ledger does.
 // Flipped only by config, only after the map-ab gate's window is clean.
 static std::atomic<bool> g_map_from_ledger{false};
+bool map_source_is_ledger() {
+    return g_map_from_ledger.load(std::memory_order_acquire);
+}
 void set_map_source_ledger(bool on) {
     g_map_from_ledger.store(on, std::memory_order_release);
     if (on)

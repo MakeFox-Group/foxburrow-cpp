@@ -4915,7 +4915,13 @@ void handle_one_request(
                     j["max_available_bytes"] = card.max_available_bytes();
                     if (const auto* a = card.arena(); a != nullptr) {
                         j["occupancy"]   = a->occupancy();
-                        j["slot_report"] = a->slot_report();
+                        // P6 step c endpoint: under the ledger map source the
+                        // slot view IS the map's named weight extents; the
+                        // arena-side textual report retires with the Tracer.
+                        j["slot_report"] = foxburrow::map_source_is_ledger()
+                            ? "(retired — slots are the map's named weight "
+                              "extents under the ledger source)"
+                            : a->slot_report();
                         j["all_pinned"]  = a->all_pinned();
                         const auto ss = a->stream_stats();
                         j["stream"] = {

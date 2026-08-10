@@ -1985,8 +1985,26 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     }
     const std::size_t avail_after = (vreg && !may_tile) ? vcard.available_bytes() : avail;
 
+    // EVICTION IS BELIEVED ONLY WHEN IT DELIVERS. may_tile=false expresses the
+    // quality preference "evict rather than tile" — but if, after asking, the
+    // available figure still does not cover the untiled working set, proceeding
+    // untiled is not the preference winning, it is the measured livelock: the
+    // decode's on-the-way-in evictions repeatedly freed ~0 (deferred frees
+    // parked behind events the reclaim never settles), OOMed, requeued and
+    // burned the job's whole retry budget in under a second. Tile instead: at
+    // most geometries the selector yields a SINGLE tile (no seams, no quality
+    // loss), and a tiled clip beats a failed job every time. The preference
+    // still wins whenever eviction actually clears the room.
+    const bool must_tile = vreg && !may_tile && full_cost > avail_after;
+    if (must_tile) {
+        spdlog::warn("[ltx] untiled preferred but eviction left only {:.1f} of "
+                     "{:.1f} GiB — TILING (a tiled clip beats the OOM-requeue "
+                     "loop this used to enter)",
+                     avail_after / 1073741824.0, full_cost / 1073741824.0);
+    }
+
     torch::Tensor px;
-    if (vreg && full_cost > avail_after && may_tile) {
+    if (vreg && full_cost > avail_after && (may_tile || must_tile)) {
         // Report VAE_DECODE_TILED (not VAE_DECODE) when the decode actually tiled —
         // VRAM-driven, matching how SDXL distinguishes the two in queue_stages.
         // (This comment used to name Anima as well; Anima did NOT do this until

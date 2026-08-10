@@ -43,7 +43,14 @@ bool ProfileStore::ingest_line(const std::string& line) {
     // land in one series — fleet rows go under a "fleet:" key space, and
     // lookup() consults it only when the native key has no samples.
     bool fleet = false;
-    std::uint64_t peak = j.value("live_peak", std::uint64_t{0});
+    // THE STEP-C FLIP: prefer the shadow Ledger's carve-domain peak when a
+    // row carries one — reservations are against the carve, and the carve
+    // measure excludes the constant stock term the Tracer folds in (verified
+    // tracking exactly, delta explained: cuda_allocator.cpp:730/:769 stock
+    // paths). Rows without the field — all history, fleet rows — keep their
+    // original peaks untouched by construction.
+    std::uint64_t peak = j.value("live_peak_carve", std::uint64_t{0});
+    if (peak == 0) peak = j.value("live_peak", std::uint64_t{0});
     if (peak == 0) {
         peak  = j.value("torch_alloc_peak", std::uint64_t{0});
         fleet = true;

@@ -1038,6 +1038,13 @@ std::size_t Arena::reap_free_slots() noexcept {
     return reap_free_slots_locked_();
 }
 
+std::size_t Arena::settle_pending() noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (pending_blocks_.empty()) return 0;
+    return drain_pending_locked_(/*block=*/true);
+}
+
 std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
     std::vector<std::string> out;
     if (!carved()) return out;

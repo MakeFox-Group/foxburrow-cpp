@@ -167,7 +167,22 @@ std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
     // TENANT, the way slots do, so residency can be asked whether anyone still
     // holds it. Section 0.3 still applies; the ring just is not evictable
     // without that back-reference.
-    const std::size_t reaped = a->reap_free_slots();
+    std::size_t reaped = a->reap_free_slots();
+    // AND WAIT FOR WHAT THE EVICTION ACTUALLY FREED.
+    //
+    // Dropping a module frees its tensors, but a free another stream may still
+    // be reading is stream-ordered: it parks behind a CUDA event rather than
+    // returning to its band. So reclaim regularly evicts the right tenant and
+    // finds nothing available -- "1 tenant(s) evicted, 0 MiB of slot span
+    // returned" followed immediately by an OOM, and the same job succeeding on
+    // retry once the events retired by themselves.
+    //
+    // Only when the eviction did not already produce enough: settling costs a
+    // cudaEventSynchronize, which is exactly what must never appear on the hot
+    // allocation path -- and this is not that path. It is the step before
+    // failing a user's job.
+    if (retired > 0 && a->admissible_bytes() < bytes)
+        reaped += a->settle_pending();
     if (retired > 0 || reaped > 0) {
         spdlog::debug("[fb-alloc] dev={} make_room({} MiB): {} tenant(s) evicted, "
                       "{} MiB of slot/ring span returned; admissible now {} MiB",
@@ -319,12 +334,24 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                             take(name, bytes);
                         }
                     }
-                    const std::size_t reaped = a->reap_free_slots();
+                    std::size_t reaped = a->reap_free_slots();
+                    // Settle the deferred frees the eviction just produced. See
+                    // make_room: an evicted module's tensors park behind a CUDA
+                    // event instead of returning to their band, so without this
+                    // the retry below fails against memory that is already free
+                    // in every sense except "the event has retired". This is the
+                    // last chance before the allocation throws.
+                    std::size_t settled = 0;
+                    if (retired > 0 && a->admissible_bytes() < n)
+                        settled = a->settle_pending();
+                    reaped += settled;
                     if (retired > 0 || reaped > 0) {
                         spdlog::info("[fb-alloc] dev={} reclaimed for {} MiB: "
                                      "{} tenant(s) evicted, {} MiB of slot span "
-                                     "returned to the bands",
-                                     dev, n >> 20, retired, reaped >> 20);
+                                     "returned to the bands ({} MiB settled from "
+                                     "deferred frees)",
+                                     dev, n >> 20, retired, reaped >> 20,
+                                     settled >> 20);
                         if (auto sp = a->allocate(n, lt, current_lane())) {
                             Tracer::instance().on_alloc(dev, current_lane(), lt,
                                                         sp->base, n);

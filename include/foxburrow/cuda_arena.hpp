@@ -723,6 +723,27 @@ public:
     // Returns bytes returned to the bands.
     std::size_t reap_free_slots() noexcept;
 
+    // WAIT for deferred frees to retire, and return the bytes recovered.
+    //
+    // Eviction does not hand memory back directly. It drops a module, whose
+    // tensors free -- and a free that another stream may still be reading is
+    // STREAM-ORDERED: it parks in the pending queue behind a CUDA event instead
+    // of returning to its band. So the reclaim ladder can evict exactly the
+    // right tenant, free exactly the right bytes, and still find nothing
+    // available a microsecond later.
+    //
+    // MEASURED: "reclaimed for 1153 MiB: 1 tenant(s) evicted, 0 MiB of slot span
+    // returned to the bands" immediately followed by an ALLOCATOR OOM for 1154
+    // MiB -- and the same job succeeding on its retry seconds afterwards, once
+    // the events had retired on their own. The memory was always there.
+    //
+    // BLOCKING, deliberately, and only on this path. Synchronising on events
+    // under the arena lock is the pathology that made every allocation O(pending)
+    // driver calls -- but that was on the HOT path, on every allocation. This is
+    // the last step before failing a user's job, where the alternative to waiting
+    // a few hundred microseconds is throwing away work that is about to fit.
+    std::size_t settle_pending() noexcept;
+
     // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,
     // largest first (fewest tenants displaced for the room). Pinned slots are
     // never named: a pin means a live stage is reading those bytes. The caller

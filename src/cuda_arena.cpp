@@ -191,6 +191,23 @@ void Tracer::on_alloc(int device, std::uint32_t lane, Lifetime lt,
                                         s.t.by_lifetime_live[i]);
 }
 
+void Tracer::on_free_range(int device, std::uintptr_t lo,
+                           std::uintptr_t hi) noexcept {
+    if (!enabled() || hi <= lo) return;
+    DeviceState& s = state(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (auto it = s.live.begin(); it != s.live.end();) {
+        if (it->first >= lo && it->first < hi) {
+            LaneTrace& L = s.t.lane[it->second.lane];
+            L.live_bytes -= std::min(L.live_bytes, it->second.bytes);
+            ++L.frees;
+            it = s.live.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 std::vector<Tracer::LiveRollup> Tracer::live_breakdown(int device) {
     std::vector<LiveRollup> out;
     if (!enabled()) return out;
@@ -1059,6 +1076,10 @@ std::size_t Arena::reap_free_slots_locked_() noexcept {
             continue;
         }
         const Span sp = sl.span();
+        // The span dies wholesale — tell the tracer, or its live map keeps a
+        // ghost UNet per evicted slot and the OOM inventory reports phantom
+        // unnamed weights.
+        Tracer::instance().on_free_range(device_, sp.base, sp.end());
         // Back to the band it came from, which is why the slot records its home.
         const bool ok = (sl.home() == WeightSlot::Home::Weights)
                             ? weights_.free(sp.base)

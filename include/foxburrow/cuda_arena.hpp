@@ -1106,6 +1106,11 @@ public:
     void on_alloc(int device, std::uint32_t lane, Lifetime lt,
                   std::uintptr_t p, std::size_t bytes) noexcept;
     void on_free(int device, std::uintptr_t p) noexcept;
+    // Wholesale reclaim (a slot span returning to its band has no per-block
+    // frees): drop every live entry in [lo, hi). Without this each slot
+    // evict+reap leaves one UNet's worth of ghost entries (~1,680 blocks)
+    // in the live map, and the OOM inventory reports phantom weights.
+    void on_free_range(int device, std::uintptr_t lo, std::uintptr_t hi) noexcept;
 
     void stage_begin(int device, std::uint32_t lane, const std::string& stage);
     // Reports what was STILL LIVE at the boundary -- the JobBand population.

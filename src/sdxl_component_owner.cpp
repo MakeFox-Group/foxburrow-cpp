@@ -859,9 +859,10 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // P2 shadow admission for the SDXL path — the other reserve entry point
     // (reserve_stage_run) covers Anima/LTX/H3; without this, half the traffic
     // never exercises the book. Same contract: verdicts logged, nothing gated.
+    std::uint64_t shadow_res = 0;
     if (device_.is_cuda())
-        planner_shadow_observe(device_.index(), "sdxl", keep_summary.c_str(),
-                               room, card());
+        shadow_res = planner_shadow_observe(device_.index(), "sdxl",
+                                            keep_summary.c_str(), room, card());
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
     // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and
@@ -930,7 +931,10 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
         (void)fb::FbCudaAllocator::make_room(device_.index(), room);
 
     (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
-    return Gpus::instance().card(device_.index()).pin(stage_pins);
+    auto stage_guard = Gpus::instance().card(device_.index()).pin(stage_pins);
+    if (shadow_res != 0)
+        stage_guard.adopt_shadow_reservation(device_.index(), shadow_res);
+    return stage_guard;
 }
 
 std::size_t SDXLPipeline::available_for_activations(

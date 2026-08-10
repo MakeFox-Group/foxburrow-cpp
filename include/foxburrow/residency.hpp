@@ -254,8 +254,11 @@ public:
         // gens_ on the guard that actually releases -- the refill check in
         // release() was index-guarded, so it silently never ran and the
         // 'PINNED TENANT WAS REFILLED' detector was dead in every stage.
+        // The shadow reservation travels for the same reason.
         device_ = o.device_; held_ = std::move(o.held_); gens_ = std::move(o.gens_);
+        shadow_res_ = o.shadow_res_; shadow_res_dev_ = o.shadow_res_dev_;
         o.device_ = -1; o.held_.clear(); o.gens_.clear();
+        o.shadow_res_ = 0; o.shadow_res_dev_ = -1;
         return *this;
     }
     TenancyPins(const TenancyPins&)            = delete;
@@ -277,6 +280,13 @@ public:
     void release() noexcept;
     [[nodiscard]] std::size_t count() const noexcept { return held_.size(); }
 
+    // P2 shadow: the stage's shadow reservation rides its pin guard so the
+    // grant lives exactly as long as the stage. Released in release().
+    void adopt_shadow_reservation(int device, std::uint64_t id) noexcept {
+        shadow_res_dev_ = device;
+        shadow_res_     = id;
+    }
+
 private:
     int                   device_ = -1;
     std::vector<TenantId> held_;
@@ -284,6 +294,9 @@ private:
     // a change proves the slot was refilled under a live stage. Parallel to
     // held_ by index -- both are appended together and cleared together.
     std::vector<std::uint64_t> gens_;
+    // P2 shadow reservation riding this guard; 0 = none.
+    std::uint64_t shadow_res_     = 0;
+    int           shadow_res_dev_ = -1;
 };
 
 // ---------------------------------------------------------------------------

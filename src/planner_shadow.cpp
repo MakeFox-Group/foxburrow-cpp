@@ -39,8 +39,9 @@ DomainShadow& shadow_of(int device) {
 
 }  // namespace
 
-void planner_shadow_observe(int device, const char* family, const char* stage,
-                            std::size_t need_bytes, Gpu& card) {
+std::uint64_t planner_shadow_observe(int device, const char* family,
+                                     const char* stage, std::size_t need_bytes,
+                                     Gpu& card) {
     DomainShadow& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     ++s.observed;
@@ -52,8 +53,10 @@ void planner_shadow_observe(int device, const char* family, const char* stage,
                             (stage ? stage : "?");
     auto adm = s.book.request(tag, need_bytes, need_bytes,
                               planner::Priority::Normal);
-    // v1 holds no lifetime: release immediately. The verdict is the product.
-    if (adm.id != 0) (void)s.book.release(adm.id);
+    // The grant (or queue position) is HELD until the stage's TenancyPins
+    // release it — real lifetimes are what make the would-queue divergence
+    // meaningful when lanes actually contend. Structural refusals mint no
+    // reservation, so there is nothing to hold.
 
     using K = planner::Admission::Kind;
     if (adm.kind == K::Queued) {
@@ -75,6 +78,14 @@ void planner_shadow_observe(int device, const char* family, const char* stage,
                          s.observed, s.would_queue, s.would_refuse);
         }
     }
+    return adm.id;
+}
+
+void planner_shadow_release(int device, std::uint64_t id) {
+    if (id == 0) return;
+    DomainShadow& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    (void)s.book.release(id);
 }
 
 }  // namespace foxburrow

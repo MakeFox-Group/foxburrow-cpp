@@ -3,6 +3,7 @@
 #include "foxburrow/residency.hpp"
 
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/planner_shadow.hpp"   // shadow reservation release
 
 #include <spdlog/spdlog.h>
 
@@ -491,6 +492,13 @@ void TenancyPins::adopt(int device, TenantId t) {
 TenancyPins::~TenancyPins() { release(); }
 
 void TenancyPins::release() noexcept {
+    // The shadow reservation releases even when no pins were held — a stage
+    // can legitimately reserve room while pinning nothing yet resident.
+    if (shadow_res_ != 0) {
+        planner_shadow_release(shadow_res_dev_, shadow_res_);
+        shadow_res_     = 0;
+        shadow_res_dev_ = -1;
+    }
     if (device_ < 0 || held_.empty()) { held_.clear(); gens_.clear(); return; }
     auto& r = residency_of(device_);
     for (std::size_t i = 0; i < held_.size(); ++i) {

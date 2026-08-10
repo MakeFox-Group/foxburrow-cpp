@@ -345,10 +345,16 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
     // request, logged when it diverges from the live path (which proceeds
     // regardless). The divergence stream is the evidence for the authority
     // switch, exactly as the P1 shadow ledger was for allocation arithmetic.
+    std::uint64_t shadow_res = 0;
     if (dev.is_cuda())
-        planner_shadow_observe(dev.index(), family, stage, need, card);
+        shadow_res = planner_shadow_observe(dev.index(), family, stage, need, card);
 
     auto pins = card.pin(keep);
+    // The grant lives exactly as long as the stage: released by the pin
+    // guard's RAII, so contention between real concurrent stages shows up in
+    // the book as real held reservations.
+    if (shadow_res != 0)
+        pins.adopt_shadow_reservation(dev.index(), shadow_res);
 
     // Say what was asked for and what the card had afterwards. Without this the
     // whole path was silent -- the family/stage parameters were unnamed, so a

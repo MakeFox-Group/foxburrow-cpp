@@ -3,6 +3,8 @@
 
 #include "foxburrow/qwenimage_vae.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include "foxburrow/state_dict_loader.hpp"
 
 #include <cmath>
@@ -369,6 +371,13 @@ LoadStats QwenImageVAEImpl::load(SafetensorsFile& weights, torch::Device device,
     // purpose). The streamed loader writes each param via cudaMemcpyAsync into
     // dst.data_ptr(), so the module must already live on the target device in
     // the destination dtype before the copy — move it here first.
+    //
+    // WEIGHTS, not Transient (section 0.1), and it must cover the .to() as well
+    // as the copy: the .to() is what actually ALLOCATES here (the streamed
+    // loader only writes into storage that already exists), so scoping just the
+    // copy would tag nothing. An fp32 VAE is the largest-per-parameter resident
+    // the fleet holds, which makes landing it outside the arena expensive.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     this->to(device, torch::kFloat32);
     // Keys are bare (top-level conv1/conv2/encoder./decoder.), no prefix.
     return load_state_dict_with_prefix(*this, weights, /*prefix=*/"", device, torch::kFloat32);

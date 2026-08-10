@@ -1,5 +1,7 @@
 #include "foxburrow/llama3.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include <ATen/cuda/CUDAContext.h>
 #include <spdlog/spdlog.h>
 
@@ -371,6 +373,11 @@ void Llama3ModelImpl::load_from(
     torch::Device device)
 {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1). Declared at the TOP of the model
+    // load so it covers every nested per-layer load_from below -- LifetimeScope
+    // saves and restores the previous value, so one scope here is enough and
+    // the attention/MLP/decoder-layer loaders need none of their own.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     device_ = device;
 
     // HuggingFace LLaVA layout: keys prefixed with "language_model."

@@ -1,5 +1,7 @@
 #include "foxburrow/minimax_h3_audio_vae.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include <ATen/ATen.h>
 #include <spdlog/spdlog.h>
 
@@ -217,6 +219,9 @@ MinimaxH3AudioVaeConfig MinimaxH3AudioVAEImpl::config_from_file(SafetensorsFile&
 void MinimaxH3AudioVAEImpl::load(SafetensorsFile& f, torch::Device device,
                                  c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1) -- same rule as the video VAE beside
+    // it. Lifetime is a property of the ALLOCATION, not of the enclosing scope.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     int loaded = 0, missing = 0;
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);

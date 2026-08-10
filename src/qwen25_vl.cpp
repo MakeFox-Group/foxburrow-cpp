@@ -1,5 +1,7 @@
 #include "foxburrow/qwen25_vl.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include <spdlog/spdlog.h>
 
 #include <cmath>
@@ -175,6 +177,10 @@ Qwen25ModelImpl::Qwen25ModelImpl(const Qwen25Config& cfg) : cfg_(cfg) {
 void Qwen25ModelImpl::load_from(const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
                                 torch::Device device, c10::ScalarType dt) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1). Top-level scope: it covers the
+    // embedding here AND every per-layer load_from in the loop below, since
+    // LifetimeScope restores the prior value on exit rather than clobbering it.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     device_ = device;
     embed_tokens_.set_data(find_and_load(shards, "model.embed_tokens.weight", device, dt, true));
     for (int i = 0; i < cfg_.num_layers; ++i) {

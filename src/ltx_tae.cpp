@@ -1,5 +1,7 @@
 #include "foxburrow/ltx_tae.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/png_writer.hpp"
 
@@ -189,6 +191,12 @@ torch::Tensor LtxTinyAEImpl::decode(const torch::Tensor& z) {
 }
 
 void LtxTinyAEImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
+    // WEIGHTS, not Transient (section 0.1). Covers BOTH allocating steps below:
+    // the .to(device, dtype) materialisation and the state-dict copy. Small
+    // compared to the full VAE, but the rule is about WHERE an allocation comes
+    // from, not how big it is -- a Transient-tagged weight is one that can be
+    // reset out from under its module at the next stage boundary.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     this->to(device, dtype);
     auto stats = load_state_dict_with_prefix(*this, f, /*prefix=*/"", device, dtype);
     spdlog::info("[ltx-tae] loaded {} params, {} buffers ({} missing, {} unused)",

@@ -1,5 +1,7 @@
 #include "foxburrow/qwen25_vl_vision.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include <spdlog/spdlog.h>
 
 #include <cmath>
@@ -40,6 +42,9 @@ Qwen25VLVisionImpl::Qwen25VLVisionImpl(const Qwen25VLVisionConfig& cfg) : cfg_(c
 void Qwen25VLVisionImpl::load_from(const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
                                    torch::Device device, c10::ScalarType dt) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1) -- the vision tower loads through the
+    // same per-tensor find_and_load path as the text model beside it.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     device_ = device;
     dt_ = dt;
     auto L = [&](const std::string& k, bool req = true) {

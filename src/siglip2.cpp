@@ -1,5 +1,7 @@
 #include "foxburrow/siglip2.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include <spdlog/spdlog.h>
 
 #include <stdexcept>
@@ -122,6 +124,9 @@ void SigLIP2VisionImpl::load_from(
     torch::Device device)
 {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1) -- per-tensor vision-tower loader,
+    // same class as every other loader that never declared a lifetime.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     const std::string p = "vision_tower.vision_model.";
 
     // Patch embedding (Conv2d).

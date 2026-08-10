@@ -1,5 +1,6 @@
 #include "foxburrow/ltx_vae.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/png_writer.hpp"
 
@@ -384,6 +385,18 @@ torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
 
 void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1). Same defect the H3 and Gemma
+    // encoders had: a per-tensor loader that never declared a lifetime, so its
+    // weights inherited the enclosing stage's Transient bracket, were offered a
+    // ~384 MiB lane band, missed, and fell through to the STOCK allocator on a
+    // card where the arena holds 30 of 32 GiB.
+    //
+    // This one was reached in production, repeatedly. Job 31122269 failed SEVEN
+    // consecutive times on ltx_vae_decode with `untiled decode needs 10.0 GiB,
+    // 1.0 GiB free — evicting 9.0 GiB`, an eviction that returned 0 MiB, and
+    // OOM-pre-teardown / OOM-post-teardown byte-identical -- because none of the
+    // memory it was trying to reclaim was the arena's to give back.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     int loaded = 0, missing = 0;
 
     auto put = [&](torch::Tensor dst, const std::string& key) {

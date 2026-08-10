@@ -1,5 +1,7 @@
 #include "foxburrow/minimax_h3_vae.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include <ATen/ATen.h>
 #include <spdlog/spdlog.h>
 
@@ -367,6 +369,11 @@ MinimaxH3VaeConfig MinimaxH3VideoVAEImpl::config_from_file(SafetensorsFile& f) {
 void MinimaxH3VideoVAEImpl::load(SafetensorsFile& f, torch::Device device,
                                  c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1) -- see ltx_vae.cpp for the failure
+    // this class of bug produced in production. A per-tensor loader with no
+    // declared lifetime inherits the stage's Transient bracket and is served
+    // from a lane band sized in hundreds of MiB.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     int loaded = 0, missing = 0;
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);

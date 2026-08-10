@@ -146,6 +146,26 @@ void StageProfiler::record(int device, std::uint32_t lane,
         carve = cit->second;
         s.carve_peak.erase(cit);
     }
+    // Step c's flip criterion, SCORED (the watermark twin of [map-ab]): the
+    // two peaks agree when the Tracer's exceeds the carve peak by no more
+    // than the stock term (which the carve measure excludes by design) plus
+    // slack for stock transients. Disagreement the other way — carve ABOVE
+    // Tracer — is always anomalous. Summary every 64 scored rows.
+    if (carve > 0 && m.live_peak > 0) {
+        static std::atomic<std::uint64_t> scored{0}, agreed{0};
+        const bool agree =
+            carve <= m.live_peak &&
+            m.live_peak - carve <= (64ull << 20) + m.live_peak / 20;
+        agreed += agree ? 1 : 0;
+        const auto n = ++scored;
+        if (!agree)
+            spdlog::warn("[peak-ab] DIVERGES dev={} lane={} tracer={}MiB "
+                         "carve={}MiB", device, lane, m.live_peak >> 20,
+                         carve >> 20);
+        if ((n & 0x3Full) == 0)
+            spdlog::info("[peak-ab] {}/{} stage peaks agree ({:.1f}%)",
+                         agreed.load(), n, 100.0 * agreed.load() / n);
+    }
 
     auto it = s.pending.find(Impl::key(device, lane));
     // A record with no begin is a bracket bug worth hearing about once, not a

@@ -1,3 +1,4 @@
+#include <spdlog/spdlog.h>
 #include "foxburrow/shared_module_guard.hpp"
 
 #include <c10/cuda/CUDAEvent.h>

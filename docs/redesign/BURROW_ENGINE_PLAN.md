@@ -981,6 +981,38 @@ redesign must extinguish; each names the invariant that kills it.
   that number's meaning and must define it (it becomes "this stage's
   granted headroom").
 
+### The pin-lifetime bug, resolved (→ I1, I5; narratives in §11.1)
+- **D62** `rename_tenant` changes a slot's name without moving `pins_`;
+  pin/unpin resolve by name → deterministic permanent slot pin on the
+  LoRA-bake path (`src/cuda_arena.cpp:1155-1161`,
+  `src/sdxl_components.cpp:258-268`, pin-before-load ordering at
+  `src/pipeline.cpp:1319-1323`).
+- **D63** `forget()` erases a row without re-checking `pins` after the
+  unlocked hook window (`src/residency.cpp:153`); `pin()` ignores
+  `retiring` (`:306-318`); `unpin` returns early when the row is gone,
+  never reaching the arena (`:326`) → stuck slot pin under 4-lane
+  concurrency.
+- **D64** The refill detector is dead: `TenancyPins::operator=` doesn't
+  move `gens_` (`include/foxburrow/residency.hpp:236-241`) and every
+  stage guard is move-assigned; `adopt` also skips generations
+  (`src/residency.cpp:409-419`).
+- **D65** `plan_fill` allows a refill into a *pinned* slot when the tenant
+  name matches (`src/cuda_arena.cpp:768`) — the LoRA bake rewrites weights
+  a peer's pin protects (black-render class, independent of the wedge).
+- **D66** Policy pins don't reach `policy_pins_`: `Gpu::pin_model` pins
+  with `policy=false` (`src/gpu.cpp:690-693`, `src/residency.cpp:317`), so
+  `max_admissible_bytes` ignores permanently-pinned taggers/upscalers;
+  `adopt` skips the policy pin when the row pre-exists
+  (`src/residency.cpp:90-96`); the "MiB of slot span returned" metric
+  reports slot reap only, so healthy band-backed evictions read as
+  failures (`src/cuda_allocator.cpp:187-190`) — the false trail that led
+  to `settle_pending`.
+- **D67** No idle eviction exists: every reclaim entry point is downstream
+  of an admitted stage (complete list verified — `src/gpu.cpp:341,397`,
+  `src/sdxl_component_owner.cpp:922`, allocate-miss, refill forget,
+  OOM teardown). Admission gates over current holdings therefore latch;
+  the Planner must own an idle-eviction/housekeeping path.
+
 ### Stale documentation in headers (fix as touched)
 - **D30** `settle_pending` header says "BLOCKING, deliberately"
   (`include/foxburrow/cuda_arena.hpp:749-768`) — impl non-blocking since
@@ -1082,9 +1114,13 @@ Deliverables:
 3. Profiler: stage-bracket live peaks + durations + H2D bytes → persisted
    profiles; RTT rows become profile rows.
 4. Foreign-fence watchdog + measured per-card bootstrap reserve.
-5. Pin-owner audit running against production traffic — **this is expected
-   to catch the `seatable_bytes()` freeze culprit in the act** (suspects:
-   D34 stale slot tenant; D27 adopt-gap; D35 declined hooks).
+5. Pin-owner audit running against production traffic — the freeze culprit
+   is now KNOWN (D62–D64, §11.1); the audit runs as regression proof that
+   the three mechanisms are extinct, not as a hunt. The audit's first
+   companion commits are the surgical fixes for D62 (rename moves pins),
+   D63 (retire re-checks pins; unpin always reaches the arena), and D64
+   (gens_ moves with the guard) — small, independently testable, and they
+   validate the pin model this whole design rests on.
 6. **HostLedger instrumentation** (shadow, like the VRAM side): global
    budget read from the machine; every host consumer tagged (masters with
    anon/file-backed class, staging, `ready_`, bake scratch); refault and
@@ -1188,8 +1224,38 @@ Exit: acceptance suite (§10) green for one production week.
 
 ## 11. Open questions (resolve during P1, record answers here)
 
-1. **The pin-lifetime bug** behind the `seatable_bytes()` freeze — P1's
-   audit must catch it live. Leading suspects in §6 (D34, D27, D35).
+1. **RESOLVED 2026-08-10 — the pin-lifetime bug is three verified
+   mechanisms, all live in the tree** (full narratives in D62–D66):
+   - **Structural latch:** `seatable_bytes()` cannot rise on its own —
+     band-backed residency (H3/LTX/VAE, the video card's majority) is
+     invisible to it (`src/cuda_arena.cpp:1872-1888`), and **no eviction
+     path exists outside an admitted stage** (no janitor, no idle sweep —
+     every reclaim entry point is downstream of admission). Refusing
+     admission freezes the card byte-for-byte, which is why the figure was
+     *constant*, not merely non-increasing. Any admission gate over
+     current-holdings is a latch until idle eviction exists.
+   - **Deterministic pin orphan:** `rename_tenant` (LoRA-bake path,
+     `src/sdxl_components.cpp:258-268`) changes the slot's name without
+     moving `pins_` (`src/cuda_arena.cpp:1155-1161`); the stage pinned
+     under the old name, unpin resolves by name and misses. Slot pinned
+     forever; ~4,989 MiB — exactly one SDXL UNet slot — vanishes from
+     every accounting view, and every later "evict" of it logs
+     `1 tenant(s) evicted, 0 MiB of slot span returned`. No race needed.
+   - **Race erase:** `forget()` drops the lock for the unload hook, then
+     erases the row without re-checking `pins` (`src/residency.cpp:153`),
+     while `pin()` has no `retiring` check; a peer lane that pinned during
+     the hook window then finds the row gone at unpin and returns before
+     ever reaching the arena (`src/residency.cpp:326`). Slot pin stuck.
+   - **And the detector built to catch all this is dead:**
+     `TenancyPins::operator=` fails to move `gens_`
+     (`include/foxburrow/residency.hpp:236-241`) and every stage guard in
+     the daemon is move-assigned, so the `PINNED TENANT WAS REFILLED`
+     check can never fire.
+   The Ledger design absorbs the fixes natively: pins key on tenant
+   identity that renames cannot invalidate; retire re-checks pins under
+   one lock; unpin caches its target at pin time and always reaches the
+   ledger; the Planner schedules idle eviction so gates cannot latch.
+   P1's audit still runs — as regression proof, not as a hunt.
 2. **Region elasticity**: live relocation only, or re-carve on an idle card?
    Decide from P1 shadow data on how often workload shape actually shifts.
 3. **Reservation granularity for atomic multi-stage jobs** (video): max

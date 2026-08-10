@@ -244,8 +244,13 @@ public:
     TenancyPins(TenancyPins&& o) noexcept { *this = std::move(o); }
     TenancyPins& operator=(TenancyPins&& o) noexcept {
         release();
-        device_ = o.device_; held_ = std::move(o.held_);
-        o.device_ = -1; o.held_.clear();
+        // gens_ MUST travel with held_. Every stage guard in the daemon is
+        // move-assigned into place, and leaving the generations behind emptied
+        // gens_ on the guard that actually releases -- the refill check in
+        // release() was index-guarded, so it silently never ran and the
+        // 'PINNED TENANT WAS REFILLED' detector was dead in every stage.
+        device_ = o.device_; held_ = std::move(o.held_); gens_ = std::move(o.gens_);
+        o.device_ = -1; o.held_.clear(); o.gens_.clear();
         return *this;
     }
     TenancyPins(const TenancyPins&)            = delete;

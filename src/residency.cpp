@@ -473,9 +473,15 @@ void TenancyPins::adopt(int device, TenantId t) {
             "TenancyPins::adopt: tenant on device " + std::to_string(device) +
             " handed to a guard holding device " + std::to_string(device_));
     }
-    residency_of(device).pin(t);
+    auto& r = residency_of(device);
+    r.pin(t);
     device_ = device;
     held_.push_back(t);
+    // Keep gens_ index-aligned with held_, exactly as the constructor does.
+    // Skipping it here left every adopted tenant outside the refill check --
+    // and the LoRA case this method exists for is precisely the tenant whose
+    // bytes get rewritten mid-stage.
+    gens_.push_back(r.tenant_generation(t));
 }
 
 TenancyPins::~TenancyPins() { release(); }

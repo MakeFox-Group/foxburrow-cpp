@@ -2,12 +2,17 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 
+#include "foxburrow/ledger.hpp"   // P1 shadow: every arena mint/free mirrored
+
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream / getDefaultCUDAStream
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
 #include <atomic>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace fb {
 
@@ -33,6 +38,103 @@ struct Wrap {
     c10::DeleterFnPtr orig_deleter = nullptr;
     int               device       = 0;
 };
+
+// ---------------------------------------------------------------------------
+// P1 SHADOW LEDGER. Every arena-served mint and free is double-entered into a
+// per-device ledger::Ledger that mirrors the arena's PLACEMENTS (claim at the
+// arena's chosen offset, never its own choice). The arena keeps serving; the
+// shadow only checks. Two divergences are structural and alarm immediately:
+//
+//   - a mint whose range overlaps what the shadow believes is live: the arena
+//     double-served, which is the black-PNG / NaN-latent class in the making;
+//   - a free of an address the shadow has no record of: accounting split.
+//
+// Timing semantics differ ON PURPOSE: the arena defers frees behind stream
+// events; the shadow frees at deallocate() time. So the shadow's free_total
+// is an upper bound on the arena's usable bytes and totals are NOT compared —
+// only the structural invariants above are. Event-mirrored parking arrives
+// with the reaper work (P4).
+// ---------------------------------------------------------------------------
+struct ShadowDomain {
+    std::mutex mu;
+    std::unique_ptr<foxburrow::ledger::Ledger> led;
+    std::uintptr_t base = 0;
+    std::unordered_map<std::uintptr_t, foxburrow::ledger::Extent> live;
+    std::uint64_t mints = 0, frees = 0, overlap_div = 0, unknown_free = 0;
+};
+
+ShadowDomain& shadow_of(int device) {
+    static ShadowDomain doms[16];
+    if (device < 0 || device >= 16) device = 0;
+    return doms[device];
+}
+
+foxburrow::ledger::Lifetime shadow_lifetime(Lifetime lt) {
+    using L = foxburrow::ledger::Lifetime;
+    switch (lt) {
+        case Lifetime::Weights:   return L::Weights;
+        case Lifetime::Workspace: return L::Workspace;
+        case Lifetime::Transient: return L::Transient;
+        default:                  return L::Stage;   // Ring/Pool/Job/Bootstrap
+    }
+}
+
+void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
+                 Lifetime lt, std::uint32_t lane) {
+    ShadowDomain& s = shadow_of(a->device());
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) {
+        const auto span = a->span();
+        s.base = span.base;
+        // Alignment 1: the arena's arithmetic is the ground truth being
+        // mirrored, byte for byte.
+        s.led  = std::make_unique<foxburrow::ledger::Ledger>(span.bytes, 1);
+    }
+    ++s.mints;
+    foxburrow::ledger::Tag tag;
+    tag.lane     = static_cast<std::int16_t>(lane);
+    tag.lifetime = shadow_lifetime(lt);
+    const auto e = s.led->claim(addr - s.base, bytes, tag);
+    if (e) {
+        s.live[addr] = *e;
+        return;
+    }
+    ++s.overlap_div;
+    if (s.overlap_div <= 20 || (s.overlap_div & 0xFFFu) == 0) {
+        spdlog::error("[fb-shadow] dev={} DIVERGENCE #{}: arena served {} bytes "
+                      "at +0x{:x} but the shadow holds that range non-free — "
+                      "double-serve or missed free (lane={} lifetime={})",
+                      a->device(), s.overlap_div, bytes, addr - s.base, lane,
+                      lifetime_name(lt));
+    }
+}
+
+void shadow_release(Arena* a, std::uintptr_t addr) {
+    ShadowDomain& s = shadow_of(a->device());
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) return;
+    ++s.frees;
+    auto it = s.live.find(addr);
+    if (it == s.live.end()) {
+        ++s.unknown_free;
+        if (s.unknown_free <= 20 || (s.unknown_free & 0xFFFu) == 0) {
+            spdlog::error("[fb-shadow] dev={} DIVERGENCE #{}: free of +0x{:x} "
+                          "which the shadow never saw minted",
+                          a->device(), s.unknown_free, addr - s.base);
+        }
+        return;
+    }
+    s.led->free(it->second);
+    s.live.erase(it);
+    // Heartbeat: enough to prove the shadow is alive and reconciling, rare
+    // enough to be free.
+    if ((s.frees & 0xFFFFFu) == 0) {
+        spdlog::info("[fb-shadow] dev={} mints={} frees={} live={} "
+                     "divergences={{overlap={}, unknown_free={}}}",
+                     a->device(), s.mints, s.frees, s.live.size(),
+                     s.overlap_div, s.unknown_free);
+    }
+}
 
 }  // namespace
 
@@ -217,6 +319,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 if (auto sp = a->allocate(n, lt, current_lane())) {
                     Tracer::instance().on_alloc(dev, current_lane(), lt,
                                                 sp->base, n);
+                    shadow_mint(a, sp->base, sp->bytes, lt, current_lane());
                     // THE ALLOCATING STREAM MATTERS, not just later uses.
                     //
                     // Stock's allocator records which stream a block was
@@ -355,6 +458,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                         if (auto sp = a->allocate(n, lt, current_lane())) {
                             Tracer::instance().on_alloc(dev, current_lane(), lt,
                                                         sp->base, n);
+                            shadow_mint(a, sp->base, sp->bytes, lt, current_lane());
                             return c10::DataPtr(
                                 sp->ptr(), sp->ptr(), &FbCudaAllocator::release_arena,
                                 c10::Device(c10::DeviceType::CUDA,
@@ -427,6 +531,7 @@ void FbCudaAllocator::release_arena(void* p) {
     const auto addr = reinterpret_cast<std::uintptr_t>(p);
     if (Arena* a = self.table_.owner(addr)) {
         Tracer::instance().on_free(a->device(), addr);
+        shadow_release(a, addr);
         a->deallocate(addr);
         return;
     }

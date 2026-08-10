@@ -763,6 +763,14 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
     if (dev >= 0 && dev < kMaxDevices) {
         stock_falls_[dev].fetch_add(1, std::memory_order_relaxed);
         stock_bytes_[dev].fetch_add(n, std::memory_order_relaxed);
+        // The flip's decisive question, asked at the moment of failure:
+        // would the Ledger-as-placer have served this from the carve the
+        // arena just refused? (Contiguous-run test — the same question
+        // admission asks.) Rare path (~tens/min), so the shadow lock is
+        // cheap here.
+        if (shadow_free_contiguous(dev) >= n)
+            stock_ledger_would_fit_[dev].fetch_add(
+                1, std::memory_order_relaxed);
     }
     void* p       = d.get();
     const c10::Device device = d.device();

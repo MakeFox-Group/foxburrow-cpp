@@ -282,19 +282,21 @@ int main(int argc, char** argv) {
                         // block, and the shadow Ledger's largest contiguous
                         // free run for the same instant.
                         static std::array<std::uint64_t, fb::kMaxDevices>
-                            prev_falls{}, prev_bytes{};
-                        const auto [falls, sbytes] =
+                            prev_falls{}, prev_bytes{}, prev_fit{};
+                        const auto ss =
                             fb::FbCudaAllocator::instance().stock_stats(d);
                         spdlog::info(
                             "[alloc-outcomes] dev={} stock_falls=+{} "
-                            "stock_bytes=+{}MiB arena_largest_free={}MiB "
-                            "ledger_free_contig={}MiB",
-                            d, falls - prev_falls[d],
-                            (sbytes - prev_bytes[d]) >> 20,
+                            "(ledger_would_fit=+{}) stock_bytes=+{}MiB "
+                            "arena_largest_free={}MiB ledger_free_contig={}MiB",
+                            d, ss.falls - prev_falls[d],
+                            ss.ledger_would_fit - prev_fit[d],
+                            (ss.bytes - prev_bytes[d]) >> 20,
                             a->max_contiguous_bytes() >> 20,
                             fb::FbCudaAllocator::shadow_free_contiguous(d) >> 20);
-                        prev_falls[d] = falls;
-                        prev_bytes[d] = sbytes;
+                        prev_falls[d] = ss.falls;
+                        prev_bytes[d] = ss.bytes;
+                        prev_fit[d]   = ss.ledger_would_fit;
                     }
                     // D51 wire: quarantined deferred frees (D52) are the one
                     // unambiguous device-is-dying signal — a deferred-free

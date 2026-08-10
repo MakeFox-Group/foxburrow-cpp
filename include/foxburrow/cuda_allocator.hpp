@@ -89,11 +89,15 @@ public:
     // Ledger's largest contiguous free run. The reaper's [alloc-outcomes]
     // line reads these; the authority-flip gate compares them across
     // sources under identical load.
-    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t>
-    stock_stats(int device) const noexcept {
-        if (device < 0 || device >= kMaxDevices) return {0, 0};
+    struct StockStats {
+        std::uint64_t falls = 0, bytes = 0, ledger_would_fit = 0;
+    };
+    [[nodiscard]] StockStats stock_stats(int device) const noexcept {
+        if (device < 0 || device >= kMaxDevices) return {};
         return {stock_falls_[device].load(std::memory_order_relaxed),
-                stock_bytes_[device].load(std::memory_order_relaxed)};
+                stock_bytes_[device].load(std::memory_order_relaxed),
+                stock_ledger_would_fit_[device].load(
+                    std::memory_order_relaxed)};
     }
     static std::uint64_t shadow_free_contiguous(int device);
 
@@ -231,6 +235,7 @@ private:
     // P6 outcome metrics (see stock_stats).
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_falls_{};
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_bytes_{};
+    std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_ledger_would_fit_{};
     ArenaTable                           table_;
     tc::CUDAAllocator*                   fallback_ = nullptr;
     std::array<std::size_t, kMaxDevices> workspace_grant_{};

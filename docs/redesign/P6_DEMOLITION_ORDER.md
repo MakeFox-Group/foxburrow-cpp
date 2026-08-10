@@ -28,6 +28,15 @@ a. **Placement parity shadow**: Ledger computes its OWN placement for every
    mint (not claim-at-arena-offset) in a second pass; divergence = the two
    allocators disagree about WHERE. Gate: zero meaningful divergence (offsets
    may differ; fragmentation/contiguity metrics must not regress).
+   MEASURED (2026-08-10, probes armed in shadow_mint): offset agreement is
+   1% whole-carve-directional, 2.2% band-bounded — and Band::alloc is
+   FREE-LIST-FIRST (bucketed best-fit over interior frees, 84.7% of frees
+   are interior; bump is the fallback), so offset-parity is unreachable
+   without reimplementing Band and is hereby the WRONG gate. The OUTCOME
+   gate stands alone: the authority flip (b) compares fit rate, stock
+   fallthrough count, fragmentation (extent/live ratio) and free_contiguous
+   under identical load — the probes' offset ratio stays only as a
+   curiosity metric.
 b. **Authority flip behind config** (fb_alloc_source = arena|ledger): the
    allocate path asks the Ledger first, arena executes the returned extent as
    a claim. Arena's own search becomes dead code.

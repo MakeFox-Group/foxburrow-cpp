@@ -1,0 +1,1035 @@
+# The Burrow Engine — full VRAM / scheduling / concurrency redesign
+
+Status: PLAN. Nothing in this document is built yet unless a phase below is
+explicitly marked DONE. Where this document and the code disagree, **the code
+is reality and this document is intent** — but every defect cited here was
+verified at the quoted `file:line` on 2026-08-10, so if a cite no longer
+matches, assume the code moved and re-verify before building on it.
+
+This document is deliberately self-sufficient: it contains the environment,
+the baseline measurements, the complete verified defect ledger, the target
+design, the build order, and a glossary of the legacy system's vocabulary.
+A reader with no other context should be able to resume the work from here.
+
+---
+
+## 0. Ground rules (non-negotiable, from repo policy)
+
+1. **The code is the only spec.** Never trust any `.md` (including this one)
+   over the source. Cite `file:line` for every claim you act on. If a cite in
+   this plan no longer matches the tree, re-derive it from the code before
+   proceeding.
+2. **No tool or assistant attribution anywhere.** No generated-by footers, no
+   co-author trailers, no tool names in commit messages, PR text, comments,
+   or docs. The commit-msg hook rejects them; write clean messages from the
+   start.
+3. **Never open, download, or view image files from the moderation system.**
+   Metadata only. (Bot-repo rule; applies when touching the daemon/bot
+   contract.)
+4. This is a production system with real users. Phases land behind per-card
+   config switches; the old path stays runnable until its replacement has
+   soaked (see §8).
+
+---
+
+## 1. Environment and operations (verified 2026-08-10)
+
+### 1.1 Hardware / topology
+
+- Host `glucose`, Fedora 42, 32 cores, 251 GiB RAM, NVMe ~900 GiB (88% full).
+- **dev 0** = RTX 4070 SUPER, 12,282 MiB VRAM (11,876 usable), Ada cc=8.9.
+  One lane (lane 0, whole card). Denied all video/LTX/H3/zimage/flux2/tag
+  capabilities (`foxburrow.ini` `[GPU-521d36e6-…]` `deny_capabilities`).
+- **dev 1** = RTX 5090, 32,607 MiB VRAM (32,111 usable), Blackwell cc=12.0.
+  **Four lanes** (lanes 1–4, `parallel_stages = 4`), per-type caps
+  `max_parallel = ltx:1, h3:1, anima:1, video:1`.
+- Both cards **PCIe 3.0 x16** — theoretical 15.76 GB/s, measured sustained
+  ~5.7 GB/s (`src/scheduler.cpp:45`), warm-cache effective ~10 GB/s
+  (`src/vae_tile_selector.cpp:16-51`). Uplinks are private (no shared switch
+  contention on this box). H2D is expensive; reload avoidance is a first-order
+  performance concern.
+- CUDA 13.2, driver 595.71.05. libtorch 2.13 (`~/libtorch` symlink).
+
+### 1.2 Processes and ports
+
+- `foxburrowd` — this repo's daemon, HTTP/WS API on **:15888**. Run from repo
+  root: `./build/foxburrowd --config foxburrow.ini`.
+- `makefoxsrv` — the Telegram bot (`~/dev/bot`, .NET 9, port 5555) is the
+  only client. It dispatches against the daemon's advertised capacity and
+  reroutes on refusals.
+
+### 1.3 Logs and observation
+
+- **Live log**: the daemon's stdout/stderr is piped to
+  `~/dev/tmp/run<N>.log`, N incrementing per restart. Find the current one
+  via `ls -t ~/dev/tmp/run[0-9]*.log | head -1` or
+  `/proc/$(pgrep -x foxburrowd)/fd/1`. The file `foxburrowd.log` in the repo
+  root is a stale artifact of the old fixed-name scheme — ignore it.
+- **Crash log**: `foxburrowd.crash.log` (repo root) — fatal-signal reports
+  with in-flight work and backtraces. SIGTERM entries are restarts, not
+  faults.
+- **Thermal trace**: `logs/gpu_thermal.csv`.
+- **Restart**: `bin/restart_burrow.sh` (condition-based; picks the next
+  `run<N>.log`, waits for CUDA teardown and for the API to answer).
+- **Status**: `curl -s http://127.0.0.1:15888/api/v1/status` (includes
+  staging-ring stats, slots table, VRAM figures).
+- Build: standard CMake tree, `cmake --build build -j32` from repo root.
+
+### 1.4 Baseline to beat (run38.log, 2026-08-10 05:11–05:31, ~19 min of prod)
+
+| Metric | Value |
+|---|---|
+| Stock-allocator OOM warnings | 1,777 (806 dev0 / 971 dev1) |
+| `[error]` ALLOCATOR OOM lines | ~970 |
+| Reclaim events (`[fb-alloc] … reclaimed`) | 1,202 |
+| `settled from deferred frees` | **0 MiB in every single event** |
+| SDXL RTT vs 4,000 ms budget | 15,081–27,458 ms (all `<<< SLOW`) |
+| Largest observed `pending-free` | 8,518 MiB in 618 blocks (dev0) |
+| Stage address extent vs live peak | up to **40.8×** (anima VAE decode) |
+| Repeating pathology | 4,898 MiB tenant evicted for 264 MiB asks, reloaded, evicted again; LTX `ltx_vae_decode` evict-loop at ~140 ms period |
+
+Any phase that cannot demonstrate improvement against this baseline (or a
+fresh one captured the same way) is not done.
+
+---
+
+## 2. Why the current engine cannot be patched into correctness
+
+The system has **four decision-makers with four private models of VRAM, none
+of which is the truth**:
+
+1. The **scheduler** prices placement from static per-family constants
+   (`include/foxburrow/cost_model.hpp:43-322`) and keeps a parallel residency
+   model (`src/scheduler.cpp:939-962`, `:770-777`), while three of the five
+   arena placement queries built for it have zero callers.
+2. The **arena** accounts bands, slots, and rings by three different rules;
+   its headline number `admissible_bytes()` cannot see released slot spans,
+   pending frees, or contiguity.
+3. The **reclaim ladders** measure progress against that blind arithmetic,
+   so their guards are dead and any small request can strip the card.
+4. The **engines** self-schedule: LTX/H3 hand-place tensors outside the slot
+   system, the VAE tile selector runs a private eviction market
+   (`src/vae_tile_selector.cpp:280-434`), and the LTX decode path does its own
+   reachability arithmetic against the wrong denominator
+   (`src/ltx_pipeline.cpp:1954`).
+
+Meanwhile the daemon **measures the exact truth and discards it**: per-stage
+live peaks (`src/cuda_arena.cpp:243-300` — computed, printed, unread),
+per-job RTTs (`src/work_queue.cpp:737-745` — "Nothing is enforced. This is a
+diagnostic"), and a fully-written bandwidth-reservation ledger with zero
+callers (`include/foxburrow/bandwidth_ledger.hpp:21-143`).
+
+Four models of one scarce resource is the disease. Every log symptom is this
+disease presenting somewhere. The fix is one model, one owner, and every
+other party reduced to a client of it.
+
+---
+
+## 3. The seven invariants
+
+Everything in this plan exists to make these true. A change that breaks one
+is wrong even if it "works".
+
+- **I1 — One ledger.** Every byte of VRAM on a card is owned by exactly one
+  `Tenant` recorded in exactly one `Ledger`. No fallback allocator in steady
+  state, no slot/band/ring accounting trichotomy, no scheduler-side shadow
+  model, and no engine-side private eviction.
+- **I2 — No blind admission.** A stage executes only under a granted
+  `Reservation` sized from a measured `WorkingSet`. A granted reservation
+  cannot fail to allocate — the ledger holds the bytes before the stage
+  starts. A reservation that cannot be granted never starts the stage. OOM
+  becomes a planning fault with a name, not a runtime event.
+- **I3 — Eviction is a purchase.** Price = reload cost × heat. The evictor
+  buys the cheapest sufficient set. Nothing is evicted unpriced.
+- **I4 — Measurement closes the loop.** Every stage updates its
+  `StageProfile`; every transfer updates the link model. Predictions are
+  `max(measured-p95, seed)`; hand constants survive only as cold-start seeds.
+- **I5 — Decisions are made once.** Resident-vs-streamed, placement, victim
+  selection, tiling: one decision point each (the `Planner`); executors obey
+  the `Plan` they are handed.
+- **I6 — The hot path is lane-local.** A lane allocating/freeing transients
+  takes no device-wide lock and calls no driver function under any shared
+  lock. Device-wide exclusion exists only for planned topology changes.
+- **I7 — Syncs are stream-scoped.** No steady-state path synchronizes a
+  device. Cross-stream ordering is events; cross-lane exclusion is ledger
+  generations.
+
+---
+
+## 4. The abstract model — nine nouns
+
+No engine-specific or model-specific classes are introduced anywhere in this
+plan. A family that cannot express itself in these nouns gets rewritten until
+it can. (This is deliberate: the current pathology map shows that nearly
+every defect lives in a special case — band-backed vs slot-backed tenants,
+families that bypass the loader, per-family constant tables.)
+
+### 4.1 `Gpu`
+A physical card: one `Ledger`, N `Lane`s, one `Link` descriptor (PCIe gen ×
+width, measured bandwidth distribution), one `GpuClass` (arch, dtype caps).
+Exists today (`src/gpu.cpp`); keeps its role; loses its parallel accounting
+(`committed_bytes`, per-family byte tables).
+
+### 4.2 `Lane`
+One execution context on a `Gpu`: **one compute stream, one copy stream, one
+lane-local transient heap**. A lane never touches another lane's streams or
+heap. Today: lanes exist (`src/lane.cpp`) but have no copy stream (resident
+loads run on the compute stream, `include/foxburrow/module_load.hpp:213-216`)
+and no private heap (lane bands exist but are tiny, fleet-min sized, and lane
+identity is a sticky thread-local set only on the Stage branch,
+`src/gpu_runner.cpp:498` — the tagger pool and whole-Job branch run as
+lane 0).
+
+### 4.3 `Component`
+An identifiable set of weights: `Checkpoint`, `Model<UNet>`,
+`Model<TextEncoder>`, `Model<VAE>`, `Model<DiT>`, `Model<Upscaler>`, …
+Identity = **payload hash** (exists:
+`include/foxburrow/weights.hpp:~222-247` `sampled_payload()` — samples every
+tensor's head so byte-identical components collide on purpose and LoRA bakes
+don't false-match). Attributes: bytes, layout, dtype plan, host-master state.
+**Every family expresses its parts as Components and loads through the one
+loader path.** The families that today hand-place mixed-dtype tensors (LTX
+`put_lin`, H3 `load_block`) are rewritten to declare Components with
+composite layouts. Hand-placement is abolished — it is why "band-backed
+tenants" exist, and band-backed tenants are why reclaim has two victim paths.
+
+### 4.4 `Tenant`
+A `Component` resident on a `Gpu` — or a stage-transient occupancy, a
+workspace grant, a streaming window, or the foreign reserve (§5.1.4). **The
+single unit of accounting, pinning, and eviction.**
+
+- **One pin counter**, owned by the Tenant, shared by ledger and residency
+  views. (Today two counters are kept in step by convention —
+  `src/residency.cpp:295-318` — and their drift is the prime suspect for the
+  `seatable_bytes()` freeze, `src/scheduler_driver.cpp:294-296`.) Each pin
+  carries an owner tag + stage lifetime; a pin outliving its stage is a
+  named, logged fault.
+- **Placement form** is a Tenant attribute assigned by the Planner:
+  `Resident` (all bytes on card, address-stable across refills),
+  `Streamed{depth}` (striped stable window — today's ring — depth from
+  measured gain curves), `Absent` (host master or disk only).
+- Stability (today's slot property) and striping (today's ring property)
+  become **attributes of a Tenant's extent**, not separate allocation systems.
+  A streamed Tenant's window is evictable through the same interface as any
+  Tenant, gated on residency holders (`holders_on` exists) — closing the
+  "rings are unreclaimable" hold (`src/cuda_allocator.cpp:141-169`,
+  `if (false)` at `src/cuda_arena.cpp:1550`) without reintroducing the
+  aliasing corruption that motivated it (black 3,129-byte PNG at HTTP 200).
+
+### 4.5 `WorkingSet`
+What one stage needs: the Components it pins, transient peak, workspace
+grant, output bytes. Sourced from `StageProfile`, never from per-family
+constant tables (`kGateProfiles` at `src/scheduler.cpp:618-625` is deleted;
+family keep-lists become WorkingSet declarations).
+
+### 4.6 `StageProfile`
+The measured record for **(stage kind, geometry bucket, dtype, GpuClass)**:
+live-peak percentiles, duration percentiles, H2D bytes, sample count.
+**Persisted across restarts** (suggested location: `data/profiles/`, JSON or
+binary rows; loaded at boot, appended by the Profiler). Seeded by today's
+formulas at zero samples. This resurrects the deleted "measured half" of the
+cost model (`include/foxburrow/cost_model.hpp:324-332` records that
+`MeasurementStore` was deleted because its init had no caller — the new
+design puts the profile write in the stage-completion path itself so it
+cannot silently never-run). Geometry bucketing keys on **all** cost drivers —
+the LTX audio-token omission (`include/foxburrow/ltx_pipeline.hpp:193` counts
+video tokens only; H3 counts audio at
+`src/stage_decomposers.cpp:2839-2842`) disappears because the bucket is
+derived from the full measured geometry, not a hand formula.
+
+### 4.7 `Reservation`
+A granted claim: {gpu, bytes, component set, contiguity class, stage
+lifetime}. RAII on the happy path, **derived from the queue every tick** for
+the unhappy ones — the reconciliation pattern that already proved itself for
+job commitments (`src/scheduler_driver.cpp:926-965`: iterate holders, ask
+"is this job still live", release if not; never maintain a counter you can
+instead derive). The disabled byte gate is not re-enabled — it is replaced;
+its failure mode (deferral against a number that can never rise) is
+impossible when the number is a reservation total that provably releases
+with its stage.
+
+### 4.8 `Ledger`
+The allocator. Full contract in §5.1. **The Ledger abstraction instantiates
+per memory *domain***: one per card's VRAM, one for host anonymous RAM, one
+for host-pinned pages. Same nouns everywhere — Tenants, Reservations,
+priced eviction — because the host side has the same disease as VRAM had
+(see §5.8 and defects D42–D50): budgets validated against nothing, an
+unbounded cache with no evictor, and allocation failure bypassing every
+recovery path. VRAM is merely where the disease was noticed first.
+
+### 4.9 `Plan`
+The Planner's output for a job DAG: per stage — {gpu, lane, reservation,
+placement form for every Component, tiling decision, prefetch directives}.
+Executors execute plans. The plan is the **only** channel by which
+placement/tiling/streaming decisions reach an engine.
+
+---
+
+## 5. Subsystem designs
+
+### 5.1 Ledger
+
+#### 5.1.1 Relationship to the existing custom allocator — READ THIS FIRST
+
+The daemon already interposes on every libtorch allocation via
+`fb::FbCudaAllocator`, a full subclass of
+`c10::cuda::CUDACachingAllocator::CUDAAllocator` installed by a two-store
+swap (`src/cuda_allocator.cpp:53-80`: store into the public atomic
+`tc::allocator` + `c10::SetAllocator`; instance deliberately leaked because
+`raw_deleter()` is frozen into every DataPtr). That file is **two layers**:
+
+- **The binding** — install/swap, DataPtr minting, free-by-address through
+  the frozen `ArenaTable`, `recordStream` interception routed by address
+  (`:536-556`), `cacheInfo` pinned to fixed workspace grants for determinism
+  (`:484-497`). This layer is correct and hard-won. **It stays.** It is the
+  periscope through which every torch tensor already reaches us.
+- **The policy** — everything `Arena` (`src/cuda_arena.cpp`): bands, slots,
+  rings, `admissible_bytes`, `plan_reclaim`, `settle_pending`, deferred
+  frees. **This is what the Ledger replaces.** Same carve, same address
+  space, new brain. `FbCudaAllocator::allocate()` keeps being the front
+  door; behind it, `Arena` becomes `Ledger`.
+
+#### 5.1.2 Total-control audit — every route by which VRAM is allocated
+
+Invariant I1 demands nothing allocates GPU memory without going through us.
+The complete route inventory and each route's fate:
+
+| Route | Today | Target |
+|---|---|---|
+| torch tensor allocs | us → **stock fallback on miss** (`src/cuda_allocator.cpp:402`) | us, **no fallback**; a miss is a named reservation bug |
+| `raw_alloc` / `raw_alloc_with_stream` | **forwarded to stock** (`:451-467`), traced only | served from the Ledger |
+| graph-capture / MemPool APIs | **forwarded to stock** (`:578-614`) | Ledger pool extents, or hard-refused until graphs are needed |
+| `emptyCache` | forwarded to stock (`:530`) | no-op (no cache that isn't ours) |
+| cuBLAS/cuDNN workspaces | through torch → us; sizes pinned via `cacheInfo` grants (`src/main.cpp:1497-1517`) | unchanged, but as Workspace tenants with owners |
+| our carve / staging / events | direct CUDA, ours | unchanged — that *is* us |
+| CUDA context (~260–715 MiB) | driver-level, un-interceptable | fenced (below) |
+| **NVENC encode surfaces** | driver-level, **outside torch entirely** (`src/cuda_allocator.cpp:744-746`) | fenced (below) |
+
+#### 5.1.3 The foreign fence
+
+The context and NVENC allocate at driver level; no userspace allocator can
+intercept them. The design does something stronger: **starves them into a
+fence.** The carve takes the whole card minus a measured reserve, so the
+driver has nothing to hand out beyond that reserve — an oversized foreign
+allocation fails in the foreign code, never in ours. Concretely:
+
+- The bootstrap reserve is measured at startup per card class (context +
+  NVENC worst case; the 3%-of-card scaling exists at
+  `src/cuda_allocator.cpp:738-769` with the measured evidence for why a flat
+  256 MiB starved a video card).
+- The Ledger records the reserve as a permanent `foreign` Tenant — it
+  appears in every accounting view.
+- A watchdog on the existing NVML probe thread (`src/gpu.cpp:929`)
+  reconciles `cudaMemGetInfo` against Ledger arithmetic; drift beyond the
+  reserve is a loud named alarm, not silent shrinkage.
+
+Maximum control physics allows: everything interceptable goes through us;
+everything non-interceptable is fenced, sized, accounted, alarmed.
+
+#### 5.1.4 Ledger contract
+
+- **Total knowledge.** Every allocation tagged {tenant, lane, stream,
+  lifetime} at mint. The always-on shadow Tracer with its per-op mutex maps
+  (`src/cuda_allocator.cpp:76` enables it unconditionally, contradicting its
+  own header `include/foxburrow/cuda_arena.hpp:1073`) is deleted; the Ledger
+  *is* the tracer.
+- **Contiguity first-class.** Queries answer `free_total` **and**
+  `free_contiguous(n)`; every admission/reclaim check uses the contiguous
+  form. (Today every gate tests a two-band sum — `src/cuda_arena.cpp:1859-1870`
+  — while a request needs one block; measured: 1,400 MiB "free" refusing a
+  1,153 MiB tile 32 times in one second.)
+- **Pending frees are visible state.** A free parked behind a stream event is
+  queryable as `claimable_after(event)`; the Planner may *choose* a bounded
+  wait, priced against the alternative eviction. This turns the invisible
+  8.5 GiB `pending-free` pool into schedulable capacity and deletes
+  `settle_pending()` (structurally zero — see D5 in §6) and the whole
+  deferred-free guessing game.
+- **Eviction returns proof.** `evict(tenant)` →
+  `{bytes, available: now | after(event)}`. Reclaim arithmetic is over
+  proofs. The dead-progress-guard class (D1) cannot be rebuilt against this
+  interface.
+- **Elastic regions, one accounting.** Weights grow from one end, transients
+  from the other, stable extents between — as *policy inside one extent
+  tree*, not five `Band` objects with fleet-minimum static sizes (run38
+  carve: dev1 weights band 3,530 MiB on a card whose LTX stages peak at
+  14.7 GiB live). Region boundaries move by plan (§5.5).
+- **No fallback.** Stock serves nothing in steady state. (Today 900–1,150 MiB
+  transients fall into a ~600 MB stock remainder that structurally cannot
+  hold them — that is most of the 1,777 baseline OOMs.)
+
+Sketch of the interface (abstract; names final at implementation):
+
+```
+Ledger (one per Gpu)
+  // hot path (lane-local, lock-free; see §5.4)
+  alloc(bytes, lifetime, lane, stream) -> Extent          // must be inside a Reservation
+  free(extent)                                            // same-stream: immediate; cross-stream: claimable_after
+
+  // tenants
+  create_tenant(component, form, contiguity) -> Tenant
+  evict(tenant) -> Proof{bytes, now|after(event)}         // runs unload hook; hook declines are surfaced, never swallowed
+  refill(tenant) -> StableExtent                          // address-stable, generation-bumped
+  pin(tenant, owner, stage) / unpin                       // single counter, audited
+
+  // queries (all O(log n) or better, no driver calls, no long locks)
+  free_total() ; free_contiguous(n) ; claimable(n) -> {now, after[events]}
+  price_eviction(bytes, contiguity) -> [{tenants, price, proof}]   // the market, §5.3
+  occupancy() -> full tagged map                          // replaces occupancy()/fb-trace/slot_report
+```
+
+### 5.2 Planner — the clairvoyant scheduler
+
+One authority replacing the four-layer stack (accept gate → co-resident
+admit → score_and_pick → per-stage reserve). Inputs: the whole queue (not
+just heads), StageProfiles, each card's tenant map + reservation book, the
+Link model, demand heat (`src/demand_tracker.cpp` — well built, kept as-is).
+
+- **Admission.** Grant iff Σ(co-resident reservations) + working set fits
+  **and** the contiguity class is satisfiable. Refusals carry the reason and
+  an earliest-feasible estimate so the bot reroutes informed. (Baseline
+  failure: job 31124112 bounced defer→fail→re-admit twice in 37 s and died.)
+- **Placement.** Minimize `E[t] = compute(profile) + transfer(missing_bytes /
+  link) + Σ eviction_prices`. Warm-bytes credit by payload hash exists
+  (`src/scheduler.cpp:~140`) and becomes exact once the Ledger is the truth.
+  Layout-affinity dwell (`src/scheduler.cpp:~150-200`, with its measured
+  3.7× rotation asymmetry) survives as a price term, not a mechanism.
+- **Placement form decided once**, against granted bytes — not guessed at
+  accept against the card ceiling and re-decided at load against
+  free-that-instant (D13; the pair disagrees by 10×).
+- **Tiling in the Plan.** Tile/no-tile priced like eviction (tile cost vs
+  eviction price vs bounded wait), with reachability computed against
+  **achievable** bytes = total − pinned co-resident reservations — never
+  against `arena_total_vram()` (D16, the LTX livelock).
+- **Lookahead.** Queue-visible prefetch: idle link + absent components for a
+  queued stage ⇒ TransferEngine backfills ahead of need. Clairvoyance is
+  having already moved the bytes.
+- **Advertisement** derived from the same feasibility arithmetic, per family
+  (replaces the SDXL-coefficient ceiling speaking for every family, D14).
+- **Priority classes** on reservations replace the video-preemption special
+  case (a video OOM today arms a burrow-wide advertisement stop and destroys
+  peers, `src/gpu_runner.cpp:744-774` — under I2 a video stage that was
+  admitted cannot OOM; what remains is priority at *admission*, expressed in
+  one place).
+
+### 5.3 Eviction — a market, not a ladder
+
+One scorer for every evictor (card reclaim, host-pool reclaim, placement
+pricing):
+
+```
+price(tenant)  = reload_ms(tenant) × heat(tenant) + churn_penalty(tenant)
+reload_ms      = fixed + bytes / measured_link_bw     // host-master present → link speed
+                                                      // absent → disk + parse (much dearer)
+heat           = demand_tracker score                  // measured request rate
+churn_penalty  = recency-of-load term                  // never re-buy what you just paid for
+```
+
+Selection is **minimal-cover**: the cheapest tenant set whose proofs cover
+the deficit in the required contiguity class. Largest-first dies (D6). The
+write-only `evict_priority` / idle ages (D7) become inputs. `switch_cost`
+(`src/cuda_arena.cpp:1208-1249` — the one existing correct displacement
+pricer, currently scheduler-only) is the scorer's seed. The same scorer runs
+the host RAM pools (D26: today a 9.6 GiB master that needs disk+parse scores
+the same as a 234 MiB one that restores in a blink).
+
+### 5.4 TransferEngine — every byte over the link, one owner
+
+- **Per-lane copy streams**: a resident load overlaps its own lane's compute
+  and nobody else's (D24: today resident loads run *on* the compute stream;
+  the only overlap in the system is the block prefetcher).
+- **Coalescing**: uploads packed into staged super-blocks, not one DMA per
+  named tensor (D25: a DiT block is hundreds of tensors, each paying
+  memcpy + DMA + event today).
+- **Staging leases**: pinned buffers leased per transfer from a pool whose
+  depth is validated by its own stats (`RingStats` exists, explicitly
+  unvalidated: `include/foxburrow/pinned_staging.hpp:76-96`); the stale
+  single-writer-per-device assumption (`pinned_staging.hpp:25-27`) dies with
+  the lease model. Keep NUMA-local first-touch allocation
+  (`src/pinned_staging.cpp:97-126`).
+- **Bandwidth admission**: transfers debit the `SwitchBandwidthLedger`
+  demand half — fully written, zero callers (D22) — so concurrent loads are
+  scheduled against the link instead of discovering each other by halving.
+  The Planner reads transfer ETAs from the same book.
+- **Universal calibration**: every transfer emits bytes/ms. (D23: today only
+  host-master restores are sampled; streaming — the largest H2D volume in
+  the system — feeds no samples.)
+- The **streamed path keeps its shape** — striped stable windows, copy-stream
+  overlap, per-shape ring sizing, measured depth curves saturating at D=2
+  (`src/block_prefetcher.cpp:112-119`, `:184-291`) — re-expressed as
+  `Streamed` Tenants fed by the TransferEngine.
+- **Host masters are the backbone and are kept**: capture-once at cold load
+  (`include/foxburrow/weights.hpp:144-183`), restore = pure H2D, pageable
+  RAM pools (~132 GiB configured across pools; `src/model_cache.cpp:409-452`)
+  with single-flight, reserve-pending accounting, and the
+  family-shares-pool-with-bakes rule. `POSIX_FADV_DONTNEED` stays removed
+  (`src/safetensors.cpp:369-382` — re-adding it once turned a 2 s H2D into
+  83 s).
+
+### 5.5 Concurrency — lane-local fast path, planned slow path
+
+- **Lane transient heap**: lane-owned region, thread-local free lists, zero
+  shared locks and zero driver calls on alloc/free (I6). Same-stream reuse
+  needs no events (stream ordering suffices); cross-lane hand-off of
+  transients stops existing by definition.
+- **Ledger mutations** (tenant create/evict/refill/region-move): short
+  device-level lock, **never wrapping a driver call**. Event record/retire
+  moves to a per-stream reaper fed by a lock-free MPSC queue — deleting
+  today's `cudaEventRecord`-under-`mu_` on every free
+  (`src/cuda_arena.cpp:1804-1818`) and the O(n) free-list rebuild inside the
+  device lock (`:496-541`, whose "the hot path is alloc" justification is
+  wrong at 4 lanes).
+- **Generations everywhere**: refill-under-pin detection exists
+  (`src/residency.cpp:435-445`); generalize to every stable extent, validate
+  on acquire. `SharedModuleGuard`'s process-global event mutex
+  (`src/shared_module_guard.cpp:24`) shrinks to per-tenant reader/writer
+  generations (keep its measured purpose: exclusive forwards for the giant
+  DiTs — degraded-denoise 47%→23% with the guard).
+- **Profiler lock-free** (per-lane ring buffers drained off-thread),
+  replacing the always-on Tracer mutexes (D18).
+- **Stream-scope conformance sweep**: replace the ~40 surviving
+  `torch::cuda::synchronize(device)` whole-card barriers in engines with
+  lane-stream syncs or events — the `b503a1d` fix finished everywhere. Known
+  sites (verify with
+  `grep -rn "torch::cuda::synchronize" src/ include/`):
+  `src/sdxl_helpers.cpp` (10 sites), `src/zimage_pipeline.cpp` (6),
+  `src/flux2_pipeline.cpp` (3), `src/image_ops.cpp` (3),
+  `src/upscale_op.cpp` (2), `src/dispatcher.cpp` (4, VLM/eager paths),
+  `src/stage.cpp:554`, `src/pipeline.cpp:1891,2599`, `src/unet.cpp:785,794`,
+  `src/vae_cache.cpp:142,144`, `src/tagger_cache.cpp:156,200`,
+  `src/birefnet.cpp:475`, `src/qwen25_vl_caption.cpp:127`,
+  `include/foxburrow/device_module_cache.hpp:200`.
+- **Lane identity**: `fb::set_lane` today has one caller (Stage branch only,
+  `src/gpu_runner.cpp:498`); the tagger thread-pool and whole-Job branch run
+  as lane 0 (D31). Under the redesign lane identity travels with the
+  execution context (set at every entry that runs CUDA work: stage, job,
+  tagger, prep), and an unset lane is an assert, not a silent 0.
+- **Keep the cuBLAS warm-up serialization** (`src/gpu_runner.cpp:212-259`):
+  `getCurrentCUDABlasHandle()` races a process-global unlocked map and two
+  lanes once shared a workspace pointer (measured wrong results). Startup-only
+  cost; do not "optimize" it away.
+
+### 5.6 The bot contract — makefoxsrv conformance
+
+The bot (`~/dev/bot`, C#) is the daemon's only client and half of this
+system. Its entire daemon-facing surface is four files:
+`FoxBurrowWorker.cs` (WS client), `FoxBurrowLedger.cs` (fleet snapshot),
+`FoxQueue.Dispatch.cs` (placement), `FoxQueue.cs` (`SetError` retry policy).
+The two repos ship in a single release (standing policy).
+
+**Governing principle: a capacity refusal is routing information, never a
+job failure.** When a burrow says "not here, not now," the bot must burn no
+retry budget, must actually try other burrows, and must never surface a
+capacity refusal to the user as a cancellation. Only "this job fits nowhere,
+structurally" may terminalize — with an honest message.
+
+Verified bot-side facts the daemon design must respect (all cites verified
+2026-08-10):
+
+- The bot parses **only** `type`/`req_id`/`code` from claim replies
+  (`FoxBurrowWorker.cs:3592-3628`). Unknown codes hit a default branch
+  treated as "lost the race": re-offer every 500 ms, **no backoff**
+  (`:3624`) — a new refusal code ships as a busy-spin.
+- `wont_fit` / `model_not_ready` at claim time are the safe refusals: 3 s
+  affinity backoff, no retry burn (`FoxQueue.Dispatch.cs:328-334`).
+- Mid-run failures ride `error_class`: `oom_hard` = infinite cap-exempt
+  retry with **no user message** (`FoxQueue.cs:2426-2429`, `:2578-2582`);
+  `retryable`/absent = 5 attempts then **user-visible CANCEL**
+  (`:2578-2601`). Same daemon prose, three different user outcomes
+  depending on channel and class.
+- After an `oom_hard` requeue the dispatcher re-offers to the **same**
+  residency-sorted best burrow (`FoxQueue.Dispatch.cs:145`) — "try
+  else-burrow" does not actually happen today.
+- The claim ACK deadline is **8 s**, and missing it downs the *entire
+  burrow* (`FoxBurrowWorker.cs:3836-3849`). Admission must refuse fast;
+  it must never block on a reservation decision.
+- The bot's dispatch clock is `slots.idle` (`free = min(idle+ovp,
+  (total+ovp)−MyInFlight)`, `FoxBurrowWorker.cs:3977-3981`). `busy`/`queued`
+  are deliberately distrusted.
+- Jobs absent from `active_jobs[]` for >20 s are re-queued as orphans
+  (`FoxBurrowWorker.cs:2566-2604`).
+- Lane names are hard-coded and load-bearing (`main_lane`, `<family>`,
+  `<family>_hires`, `ltx`, `h3`, `tag`, `upscale`, `bgremove`, …); only
+  `pixel_limits.generate`/`.generate_hires` are read; cancels are
+  fire-and-forget and will arrive for terminal jobs forever.
+
+**Daemon-side contract obligations (P2):**
+
+- Speak exactly one refusal vocabulary on both channels:
+  `wont_fit_now` (transient capacity; carries `retry_after_ms`) and
+  `wont_fit_forever` (structural: exceeds every card's ceiling; carries the
+  human reason). Until the bot parses the new codes, transient refusals
+  keep the literal code `wont_fit` (backward-compatible), with the new
+  fields added alongside.
+- Refuse at **claim time** whenever possible — it is strictly cheaper for
+  the user than accept-then-fail (3 s backoff and no retry budget vs the
+  mid-run classes).
+- Every refusal answered in milliseconds (the 8 s ACK is a burrow-death
+  signal, not a courtesy).
+- `slots.idle` keeps meaning "dispatchable right now" under reservations —
+  a reserved-but-not-runnable lane is not idle; a reservation-feasible lane
+  is. `active_jobs[]` includes reserved-but-not-yet-running jobs.
+- Mid-run capacity refusals (which become rare under I2 but exist during
+  migration) are classed `oom_hard` until the bot's new class lands, then
+  `capacity`.
+- Lane names, `pixel_limits` keys, `attempt_epoch` dedup semantics, and
+  cancel tolerance are frozen unless the bot change lands first.
+
+**Bot-side changes (B-list; land with or before daemon P2):**
+
+- **B1 — Kill the unknown-code hot loop.** Default branch of
+  `OnClaimResult` (`FoxBurrowWorker.cs:3624`) → treat unknown codes as
+  `AffinityStale` (3 s backoff) with a parity warning, instead of
+  `AlreadyClaimed` (no backoff). This future-proofs the vocabulary.
+- **B2 — Honor refusal ETAs.** Parse `retry_after_ms` from `claim_error`
+  and from failure `job_event`s; set `job.RetryDate` from it. The hooks
+  exist (`FoxQueue.Dispatch.cs:318, 331` — currently a fixed 3 s). This
+  alone eliminates the 500 ms/3 s offer churn.
+- **B3 — Actually try else-burrow.** On any capacity refusal, record a
+  per-(job, burrow) cooldown and exclude that burrow from the candidate
+  list (`FoxQueue.Dispatch.cs:140-149`) until expiry, so the
+  residency-sorted ordering (`:145`) cannot re-offer to the burrow that
+  just refused while others are eligible. Refusal is routing information.
+- **B4 — A `capacity` error class.** Add to the hand-maintained mirror
+  (`ErrorClass.cs:36-46`): semantics = no `RetryCount++`, requeue
+  preserving position, apply B3 cooldown, never user-visible on its own.
+  Deploy in lockstep with the daemon emitting it (the `welcome`
+  `error_classes[]` parity check at `FoxBurrowWorker.cs:2051-2071` guards
+  drift).
+- **B5 — An honest terminal for the truly unfittable.** Today the only
+  "too large" exit is the 180 s zero-candidate watchdog
+  (`FoxQueue.Dispatch.cs:187-207`), which never fires while any burrow is
+  merely busy. Map `wont_fit_forever` from **every** eligible burrow →
+  terminalize promptly with the daemon-provided reason, instead of
+  retrying forever in silence or cancelling with a generic message.
+- **B6 — Ledger honesty under reservations.** Verify `PublishLedger`'s
+  free computation (`FoxBurrowWorker.cs:3958-4066`) still holds when
+  `idle` reflects reservation state; adjust only if the daemon-side
+  semantics of `idle` change (they should not — see obligations above).
+
+### 5.7 Defragmentation — planned, not suffered
+
+With one extent tree and host masters for every resident Component, a
+relocation is: reserve target extent → restore from master (or D2D move) →
+swap tenant address under generation bump → release source. The Planner
+schedules relocations on idle lanes/link like prefetch. Fixes the 6–41×
+extent-vs-live-peak wander and lets region boundaries follow workload.
+
+---
+
+## 6. The verified defect ledger
+
+Every entry verified in-tree on 2026-08-10. This is the complete list the
+redesign must extinguish; each names the invariant that kills it.
+
+### Eviction / accounting (→ I1, I3)
+- **D1** Dead progress guard: `admissible_bytes()` cannot rise during the
+  loop (slot spans return only via `reap_free_slots()` after it), so every
+  planned victim is always taken. `src/cuda_allocator.cpp:126-129`, span
+  facts at `src/cuda_arena.cpp:650-656` (release keeps span) and
+  `:1017-1019` (reap frees it).
+- **D2** `freed_est` never credited: `take(v, 0)` in the allocate-miss ladder
+  ⇒ fallback wave always runs ⇒ a 264 MiB ask can strip the card.
+  `src/cuda_allocator.cpp:319-336`.
+- **D3** `admissible_bytes()` = sum over two bands; blind to released slots,
+  pending frees, contiguity. `src/cuda_arena.cpp:1859-1870`.
+- **D4** Contiguity never consulted by reclaim: `largest_free_block()`
+  exists (`include/foxburrow/cuda_arena.hpp:215-225`), unused; measured
+  1,400 MiB "free" refusing 1,153 MiB ×32 in 1 s.
+- **D5** `settle_pending()` structurally 0: slot evictions produce no
+  deferred frees (`record_use`/`deallocate` early-return for slot spans,
+  `src/cuda_arena.cpp:1641-1646`, `:1766-1771`); band frees were already
+  waited on by the failed `allocate()` step 4 (`:1572-1623`); drain is
+  non-blocking front-only (`:1712-1715`); and the log prints `settled=0`
+  even when never called (`src/cuda_allocator.cpp:344-354`).
+- **D6** Largest-first victim selection, both stages.
+  `src/cuda_arena.cpp:1076-1086`; fallback sort desc at
+  `src/cuda_allocator.cpp:133-134`, `:330-331`.
+- **D7** `evict_priority` / `idle_s` / `age_s` write-only: set by every
+  family, never copied into snapshots, never read by selection.
+  `src/residency.cpp:271-274`.
+- **D8** `switch_cost` + `slot_tenant` + `slot_for` have zero callers;
+  scheduler keeps a parallel model instead.
+  `src/cuda_arena.cpp:1187-1294`; parallel model at
+  `src/scheduler.cpp:939-962`, `:770-777`, `:199-211`.
+- **D34** `evict_tenant`'s return discarded — a slot whose release fails
+  keeps a stale tenant name, unreapable, while the module is already gone.
+  `src/cuda_allocator.cpp:124`, `:322`.
+- **D35** Unload hooks may decline (`holders_on > 0`) and callers assume
+  success. `include/foxburrow/component_model.hpp:491-492`.
+- **D28** Ring reclaim compiled out (`if (false)`,
+  `src/cuda_arena.cpp:1528-1570`); `release_unused_rings()` orphaned
+  (`:896-926`); rings evictable only via owner destructor.
+
+### Admission / scheduling (→ I2, I4, I5)
+- **D9** Byte gate disabled after wedging (`seatable_bytes()` frozen at a
+  constant for 10 min — unresolved pin-lifetime bug); commitments carry
+  bytes=0; **nothing bounds the sum of working sets**.
+  `src/scheduler_driver.cpp:244-313`.
+- **D10** Static constant cost tables, provenance mixed, one deliberately
+  wrong 10×; measured half deleted as never-ran.
+  `include/foxburrow/cost_model.hpp:43-322`, `:324-332`.
+- **D11** Exact live peaks measured and discarded (`[fb-trace]`,
+  `src/cuda_arena.cpp:243-300`); RTT diagnostic-only
+  (`src/work_queue.cpp:737-745`).
+- **D12** LTX activation ignores audio tokens
+  (`include/foxburrow/ltx_pipeline.hpp:193` vs H3's correct handling at
+  `src/stage_decomposers.cpp:2839-2842`).
+- **D13** Resident-vs-streamed decided twice against different denominators
+  (`src/stage_decomposers.cpp:2460-2469` vs
+  `include/foxburrow/cost_model.hpp:165-171`).
+- **D14** Advertisement uses the SDXL coefficient for every family
+  (`src/dispatcher.cpp:2578`); `max_concurrent_for_capability` missing the
+  running-subtraction that `total_for_capability` got (`:2143-2178` vs
+  `:2341-2380`).
+- **D16** LTX untiled-decode reachability vs whole-card ceiling ⇒ evict-loop
+  livelock (`src/ltx_pipeline.cpp:1954-1975`).
+- **D15** Structural stock fallthrough: arena carves ~97%, stock keeps
+  ~600 MB, transients of 900–1,150 MiB land there and cannot succeed
+  (`src/cuda_allocator.cpp:366-402`; carve at `:706-821`).
+- Ghost fence: comment claims `admit_activation` re-checks downstream; it was
+  deleted (`src/scheduler.cpp:826-831` vs
+  `include/foxburrow/gpu.hpp:495-505`).
+
+### Concurrency (→ I6, I7)
+- **D17** One device-wide `Arena::mu_` (~45 entry points) holding O(n)
+  `Band::free` rebuild (`src/cuda_arena.cpp:496-541`) and a
+  `cudaEventRecord` per free (`:1804-1818`); 3 locks per alloc, 2 per free.
+- **D18** Tracer enabled unconditionally in Own mode
+  (`src/cuda_allocator.cpp:76`) contradicting its shadow-only header
+  (`include/foxburrow/cuda_arena.hpp:1073`): a second device-wide mutex +
+  hash mutation on every alloc/free, in production, by accident.
+- **D19** ~40 device-wide syncs inside engines (list in §5.5).
+- **D20** `PinnedStagingRing` single-writer-per-device assumption false at
+  4 lanes (`include/foxburrow/pinned_staging.hpp:25-27`); a lane can
+  `cudaEventSynchronize` on a peer's DMA.
+- **D21** Global 2-permit loader gate serializes cold loads fleet-wide
+  (`include/foxburrow/model_loader_gate.hpp`, ini `max_parallel_loads = 2`).
+- **D27** Dual pin counters (row + slot) kept in step by convention;
+  `band_pins_` written never read (`src/cuda_arena.cpp:1127`, `:1141-1143`);
+  `TenancyPins::adopt` skips generation records so refill detection silently
+  misses adopted (LoRA) pins (`src/residency.cpp:409-419`).
+- **D31** Lane identity set only on the Stage branch
+  (`src/gpu_runner.cpp:498`); tagger pool + Job branch alias lane 0.
+- **D32** `stream_uses_` entries for ring addresses never erased
+  (`src/cuda_arena.cpp:1776` returns before the `:1780` erase path) —
+  monotonic growth + per-alloc hash insert under `mu_`.
+- **D33** `SharedModuleGuard` fences via one process-global mutex
+  (`src/shared_module_guard.cpp:24`).
+
+### Transfer / H2D (→ I3, I4)
+- **D22** `SwitchBandwidthLedger` demand half (admit/release/envelope/
+  worst-case share) fully written, zero callers
+  (`include/foxburrow/bandwidth_ledger.hpp:21-143`).
+- **D23** Only host-master restores feed bandwidth samples; streaming (the
+  dominant H2D volume) feeds none
+  (`include/foxburrow/component_model.hpp:~412-435`).
+- **D24** Resident loads run on the lane's compute stream — no overlap
+  (`include/foxburrow/module_load.hpp:213-216`, `src/weights.cpp:165-168`).
+- **D25** No coalescing: one `copy_h2d` per named tensor
+  (`src/weights.cpp:132-175`).
+- **D26** Host-pool eviction has no reload-cost term
+  (`src/model_cache.cpp:136-142`).
+- **D29** `ContentKey` is path+size+mtime, not content — a re-copied
+  identical file cold-loads (`src/content_key.cpp:18-25`). Acceptable,
+  documented; revisit only if churn shows up in profiles.
+
+### Total-control violations (→ I1; from the allocation-route audit)
+- **D36** NVENC allocates driver-side VRAM the daemon cannot see or bound:
+  raw `nvEncodeAPI` sessions (`src/video_encoder.cpp:405`), `cuMemAllocPitch`
+  surfaces (`:372`), 4 bitstream buffers (`:514`), up to 6 concurrent
+  sessions (`:286-294`), backed only by hardcoded guesses
+  (`kNvencSessionFloor = 320 MiB`, `src/stage_decomposers.cpp:2600-2605`,
+  `:2979-2984`) and the 3%-of-card carve reserve. A 5090 at 30,568/32,607
+  MiB was measured refusing to open a session (`video_encoder.cpp:407-436`).
+  Target: measure real session+surface costs per resolution into profiles;
+  NVENC demand becomes part of the video stage's WorkingSet against the
+  foreign fence.
+- **D37** CUDA graph capture is live and unmodelled (see §11 item 5).
+- **D38** `Lifetime::Bootstrap` is an unbounded escape hatch: every
+  unbracketed thread (HTTP/asio taggers, upscalers, bgremover, VLM
+  forwards, recovery probe, SchedulerDriver) defaults to Bootstrap
+  (`src/cuda_arena.cpp:36`) and falls through the serve predicate
+  (`src/cuda_allocator.cpp:209-215`). Target: lane/lifetime identity set at
+  every CUDA-touching entry; an unbracketed device allocation asserts.
+- **D39** Pinned host memory bypasses the interposer entirely: the staging
+  ring (`src/pinned_staging.cpp:106`, 2 GiB/device) plus nine
+  `.pin_memory()` sites (`src/ltx_dit.cpp:500,970,1248,1266`,
+  `src/ltx_vae.cpp:410`, `src/gemma3_encoder.cpp:238,264,292`,
+  `src/qwen3_encoder.cpp:459`) via torch's CachingHostAllocator, which
+  retains segments forever. The claim at `src/main.cpp:1056-1064` that the
+  ring is the only pinned memory is false. Dead-but-reachable:
+  `SafetensorsFile::pin_host` would `cudaHostRegister` a whole model file
+  (`src/safetensors.cpp:231`, zero callers). Target: host-pinned becomes a
+  TransferEngine-owned budget.
+- **D40** Pre-carve allocations permanently escape the arena and are
+  charged as "reserve" rather than tracked: `vram_prewarm` handle scratch
+  (`src/main.cpp:909-957`) and the Dispatcher ctor's eager tagger loads +
+  warm forwards (`src/main.cpp:1147`, acknowledged `:1611-1614`) both run
+  before `carve_all` (`:1598`), violating the Bootstrap-empty-at-carve
+  contract (`include/foxburrow/cuda_arena.hpp:52`). Target: startup order
+  moves carve before any model load; taggers load post-carve as ordinary
+  Components.
+- **D41** cuBLAS/cuBLASLt workspace grants (256 MiB,
+  `src/main.cpp:1512-1513`) exceed the arena's workspace band (≤128 MiB,
+  `:1483`) — guaranteed band miss into the shared middle; and on
+  unbracketed threads the workspace allocation lands in stock. Also:
+  `raw_alloc`/`raw_alloc_with_stream` forwarded to stock (`src/cuda_allocator.cpp:451-467`);
+  16 MiB raw recovery probe post-carve (`src/gpu.cpp:865-866`); NVSHMEM
+  linked but inert (`CMakeLists.txt:128-136`) — refuse initialization.
+
+### Stale documentation in headers (fix as touched)
+- **D30** `settle_pending` header says "BLOCKING, deliberately"
+  (`include/foxburrow/cuda_arena.hpp:749-768`) — impl non-blocking since
+  `5ea4f0f`. `release_unused_rings` doc advertises disabled behavior
+  (`:706-714`). Tracer "shadow-only" claim (`:1073`).
+
+---
+
+## 7. Historical incidents — the tripwire museum
+
+Every one of these was a real production corruption or wedge. The redesign
+keeps every tripwire that caught them, and the replay harness (§9) encodes
+each as a regression test. When touching related code, re-read the cited
+narrative first.
+
+| Incident | Cause | Where documented |
+|---|---|---|
+| Black 3,129-byte PNG at HTTP 200, 3-of-4 interleaved | ring reclaimed while cached module's tensors pointed into it | `src/cuda_allocator.cpp:145-169`, `src/cuda_arena.cpp:1528-1549` |
+| All-NaN latent → black render | free returned to any stream while copy in flight (no stream affinity / dropped `recordStream`) | `src/cuda_allocator.cpp:222-267`, `:536-556` |
+| Rainbow noise, no error | OOM teardown keep-set matched request labels, not component labels; freed the running stage's own weights | `src/gpu_runner.cpp:776-840` |
+| Stage RTT 119 s for 2.7 s of work | device-wide sync at stage boundary waited on all peers | `src/gpu_runner.cpp:503-544` |
+| Load throughput 0.32 vs 4.98 GiB/s | device-wide sync on the load path | `include/foxburrow/component_model.hpp:311-348` |
+| Burrow wedge: 883 deferrals, 0 stages, 10 min | byte gate deferred against a frozen figure (pin leak) | `src/scheduler_driver.cpp:272-297` |
+| Wrong DiT outputs under concurrency | two lanes raced cuBLAS's unlocked workspace map | `src/gpu_runner.cpp:212-235` |
+| 2 s H2D became 83 s | `FADV_DONTNEED` dropped warm pages under the ready-tensor cache | `src/safetensors.cpp:369-382` |
+| Black frames from streamed families | per-block slot claims: every block hashes identically, each claim overwrote live bytes | `include/foxburrow/module_load.hpp:74-97` |
+| Cross-lane ring/slot fill corruption | fill state was a member, not thread-local | `src/cuda_arena.cpp:819-840`, `:941-964` |
+| 5090 arena sized by fleet minimum stranded 21 GiB | per-fleet carve figure on a heterogeneous box | `src/cuda_allocator.cpp:720-733` |
+| 1,058 OOMs with 9 GiB free in arena | flat 256 MiB out-of-arena reserve starved NVENC + context | `src/cuda_allocator.cpp:738-769` |
+| LTX 0% completion, DiT loaded 19× in 7 min | stages declared keeps but never pinned nor made room | `src/gpu.cpp:310-343`, `src/stage_decomposers.cpp:2472-2496` |
+
+Standing tripwires to preserve through every phase: NaN/black-image checks,
+PNG-size floor, crash-log fatal handler, `PINNED TENANT WAS REFILLED UNDER A
+LIVE STAGE` (`src/residency.cpp:435-445`), the cuBLAS warm-up serialization,
+and the model-loader gate's re-entrancy (until each is subsumed by its
+replacement).
+
+---
+
+## 8. What is kept, what is rewritten
+
+### Kept / promoted (working machinery the redesign builds on)
+- `FbCudaAllocator` binding layer (§5.1.1) — the interposition itself.
+- Host-master capture/restore + pageable RAM pools + single-flight +
+  reserve-pending accounting (`src/model_cache.cpp`, `src/weights.cpp`).
+- Payload-hash identity (`sampled_payload`) and `ContentKey` subkind scheme.
+- `demand_tracker` (heat), `PcieTopology` (link), `SwitchBandwidthLedger`
+  (both halves — demand half finally consumed).
+- Block-prefetch streaming shape: striped windows, copy-stream overlap,
+  per-shape sizing, measured depth curves.
+- Queue-derived reconciliation pattern (`scheduler_driver.cpp:926-965`).
+- Occupancy generations (`residency.cpp:390-450`) — generalized.
+- NUMA-local staging allocation; staging-ring stats.
+- `switch_cost` displacement pricing — seed of the eviction scorer.
+- The stage-bracket measurement points (they become Profiler feeds).
+- Warm-bytes credit and layout-affinity dwell in placement.
+- cuBLAS warm-up serialization; loader-gate re-entrancy discipline.
+
+### Rewritten to conform / deleted with its disease
+| Current | Disposition |
+|---|---|
+| `Arena` (bands/slots/rings, all of `src/cuda_arena.cpp` policy) | → `Ledger` (§5.1) |
+| Both reclaim ladders (`src/cuda_allocator.cpp:99-364`) | → eviction market (§5.3) |
+| `settle_pending` + deferred-free bookkeeping | → claimable-after ledger state |
+| Stock fallback + OOM observer + runner OOM backstop + video preemption (`src/gpu_runner.cpp:726-989`) | deleted; I2 makes them unreachable; priority moves to admission |
+| `seatable_bytes`, zero-byte commitments, accept-gate remnants (`AcceptGate` "write-only, fences nothing", `accept_gate.hpp:54-58`; `install_pin` reserves nothing, `:100-138`) | → `Reservation` (§4.7) |
+| Static tables: `cost_model.hpp` constants, `kGateProfiles`, family keep-lists, `family_traits` keep-estimates | → StageProfile seeds (§4.6) |
+| Dual pin counters, `band_pins_` | → single Tenant pin, audited |
+| LTX/H3 hand-placement (`put_lin`/`load_block`), VAE tile selector's private eviction, LTX decode reachability | → Components/WorkingSets; tiling+eviction in the Plan |
+| Two-place resident-vs-streamed decision | → one decision in the Plan |
+| Always-on Tracer, write-only `[fb-trace]`/`[rtt]` | → Profiler with consumers |
+| SDXL-coefficient advertisement | → Planner-derived, per family |
+| Per-device single staging ring | → TransferEngine leases |
+| Engine device-wide syncs (~40) | → stream-scoped |
+| `Dispatcher` legacy worker layer (eager-load/VLM paths with device syncs, `src/dispatcher.cpp:294-385`) | conformed in P5; capability advertisement moves to Planner |
+
+---
+
+## 9. Build order — six phases
+
+Ordering is by dependency, not risk. Each phase lands whole behind a
+**per-card** config switch (the 4070 can run a phase ahead of the 5090),
+coexisting with the old path until soaked. Every phase has measurable exit
+criteria against §1.4 (or a freshly captured equivalent baseline — capture
+one before starting each phase).
+
+### P1 — Ledger + Profiler (shadow mode)
+Build the extent tree with tagged allocations, contiguity queries,
+claimable-after, eviction proofs, single pin authority with owner audit, the
+foreign-fence watchdog (cheap: a `cudaMemGetInfo` reconcile on the NVML
+probe thread), and the lock-free Profiler persisting StageProfiles to
+`data/profiles/`. The old arena keeps serving; the Ledger **shadows** every
+alloc/free/evict through the existing binding hooks and reconciles.
+
+Deliverables:
+1. Ledger core + unit tests (extent tree, contiguity, proofs, generations).
+2. Shadow hook: every `FbCudaAllocator` mint/free double-entered; divergence
+   between arena arithmetic and ledger arithmetic logged with full context.
+3. Profiler: stage-bracket live peaks + durations + H2D bytes → persisted
+   profiles; RTT rows become profile rows.
+4. Foreign-fence watchdog + measured per-card bootstrap reserve.
+5. Pin-owner audit running against production traffic — **this is expected
+   to catch the `seatable_bytes()` freeze culprit in the act** (suspects:
+   D34 stale slot tenant; D27 adopt-gap; D35 declined hooks).
+
+Exit: 24 h of production with zero unexplained shadow divergence; profiles
+populated for every stage kind seen; the pin-leak question answered with a
+named cause.
+
+### P2 — Planner + Reservations (daemon) + bot conformance (B1–B6)
+Admission, placement, placement-form, and tiling decisions from profiles +
+reservations; queue-derived reconciliation; Planner-derived advertisement;
+Ledger becomes authoritative for allocation (stock fallback off, per card).
+The refusal vocabulary (`wont_fit_now` + `retry_after_ms` /
+`wont_fit_forever` + reason) lands daemon-side, and the makefoxsrv B-list
+(§5.6) lands with it — B1 (unknown-code backoff) and B3 (else-burrow
+cooldown) BEFORE any new daemon code is emitted; B2/B4/B5 in the same
+release. Contract freezes (lane names, `pixel_limits` keys, 8 s ACK,
+`slots.idle` semantics, `active_jobs[]` completeness) verified by a
+contract test that replays recorded `welcome`/`status_update`/claim
+exchanges.
+
+Exit: zero stock-allocator OOMs over 24 h; zero granted-reservation
+allocation misses; LTX livelock class extinct (no evict-loop signatures in
+the log); advertisement and admission answer from the same arithmetic;
+**zero hot-loop re-offers** (a refused job is not re-offered to the refusing
+burrow before its ETA or cooldown expires); **zero user-visible
+cancellations caused by capacity refusals** while other burrows remain
+eligible; structurally-unfittable jobs get an honest terminal message within
+one dispatch sweep, not 180 s of silence.
+
+### P3 — Eviction market + TransferEngine
+Priced minimal-cover eviction on card and host pools; per-lane copy streams;
+coalesced uploads; staging leases; bandwidth admission (wire the demand
+half); universal calibration.
+
+Exit: reload bytes/hour under saturating mixed load ≥ 5× lower than
+baseline; no eviction of a tenant hotter than the components of the stage it
+was evicted for; transfer ETAs within ±25% of actual (calibration check).
+
+### P4 — Concurrency hardening
+Lane transient heaps; event reaper (no driver calls under shared locks);
+generation-based shared-module fencing; lane identity at every CUDA entry;
+Tracer deleted; engine sync sweep (the ~40 sites in §5.5).
+
+Exit: zero device-wide syncs in steady state (interposer-asserted);
+allocator fast-path p99 < 1 µs (bench); 4-lane 5090 aggregate throughput
+≥ 3.5× single-lane on the mixed suite; no lock held across any driver call
+(wrapper-asserted in debug).
+
+### P5 — Family conformance
+LTX, H3, Z-Image, Flux2, Anima, SDXL, VAEs, taggers, upscalers, VLM,
+bgremovers all express Components/WorkingSets and obey Plans; hand-placement
+and private eviction deleted; `Dispatcher` legacy paths conformed.
+
+Exit: grep-provable — no engine file calls an allocation, eviction, sync, or
+placement primitive outside the abstract interfaces; the streamed families
+render byte-identical outputs vs P4 (golden-image check on fixed seeds).
+
+### P6 — Demolition
+Old arena policy, ladders, backstops, byte-gate remnants, tracer, static
+tables, and every P1–P4 config switch removed. One path.
+
+Exit: acceptance suite (§10) green for one production week.
+
+---
+
+## 10. Verification
+
+- **Replay harness**: job traces reconstructed from run logs (family,
+  geometry, timing) replayed against a mock-kernel executor — ledger/planner
+  logic exercised at 1000× real time, no GPUs. Every §7 incident and every
+  §6 defect becomes a named regression test (the 264 MiB strip, the
+  0-settled loop, the LTX livelock, the seatable freeze, the advertisement
+  double-dispatch, the ring-alias corruption…).
+- **Invariant asserts** (debug + soak builds): every byte attributed (I1);
+  every allocation inside its stage's reservation (I2) — an excess is a
+  named fault carrying the stage and profile row, which is exactly the
+  signal that retrains the profile; no driver call under a shared lock (I6,
+  wrapper instrumentation); no device sync (I7, interposer).
+- **Acceptance (P6 exit)**, over one production week: zero allocator OOMs;
+  zero memory-failed stages; SDXL p95 RTT within budget under saturating
+  load; reload volume within 10% of plan-optimal; no black-image tripwire
+  hits; idle-VRAM under load < 5% per card.
+
+---
+
+## 11. Open questions (resolve during P1, record answers here)
+
+1. **The pin-lifetime bug** behind the `seatable_bytes()` freeze — P1's
+   audit must catch it live. Leading suspects in §6 (D34, D27, D35).
+2. **Region elasticity**: live relocation only, or re-carve on an idle card?
+   Decide from P1 shadow data on how often workload shape actually shifts.
+3. **Reservation granularity for atomic multi-stage jobs** (video): max
+   stage, sum, or staged escalation with guaranteed next-stage credit.
+   Decide from replayed traces — sum starves co-residents, max reintroduces
+   mid-job misses.
+4. **Profile cold start**: seed-formula floor + conservatism margin decaying
+   with sample count; tune the schedule on replay so first-of-a-kind
+   geometries neither OOM nor reserve half a card.
+5. **Graph capture — REQUIRED design item, not optional.** The earlier
+   assumption that graphs are unused is FALSE: `src/ltx_dit.cpp:1572`
+   captures with `at::cuda::CUDAGraph` on a pool stream inside a stage
+   bracket, so the arena serves the capture's allocations as ordinary
+   transients while `beginAllocateToPool`/`endAllocateToPool`/`releasePool`
+   are blind pass-throughs to stock (`src/cuda_allocator.cpp:578-599`) that
+   own none of it. `src/tagger_cache.cpp:100-118` uses a private
+   `at::cuda::MemPool` with the same split-brain. The Ledger must model
+   capture pools natively: graph-private extents with graph lifetime,
+   released on `releasePool`, never treated as stage-boundary-resettable
+   transients. Design this in P1, migrate the two call sites in P2/P5.
+
+---
+
+## 12. Glossary of legacy vocabulary (for reading old code and commits)
+
+- **arena** — the current per-card allocator policy (`src/cuda_arena.cpp`):
+  one big carve subdivided into bands. Replaced by the Ledger.
+- **carve** — the startup `cudaMalloc` taking ~97% of a card
+  (`src/cuda_allocator.cpp:706-821`), subdivided into bands.
+- **band** — a fixed sub-range of the carve with one lifetime class:
+  `weights`, `middle`, `ws` (workspace), `job`, `pool`, plus 4× per-lane
+  transient bands. Sized at carve from fleet-minimum proportions.
+- **middle** — the largest band; transients grow from one end ("High"),
+  weighty lifetimes from the other ("Low").
+- **slot** — an address-stable extent for one weight layout (keyed by layout
+  hash); refill = memcpy over the same bytes, no alloc. Slot-backed tenants
+  load via `allocate_storage_on`.
+- **band-backed tenant** — a component whose tensors were hand-placed into
+  bands (LTX/H3/VAEs), invisible to slot-based reclaim; the split this plan
+  abolishes.
+- **ring** — a striped stable extent for streamed blocks (one per block
+  shape, depth × entry); block k always lands on stripe k mod depth.
+- **tenant** — a named occupant (string `"<checkpoint>.<component>"`); the
+  unit of pinning/eviction. Plan §4.4 promotes it to the single accounting
+  unit.
+- **lifetime** — thread-local allocation tag routing to a band: Transient /
+  Job / Workspace / Pool / Weights / Ring / Bootstrap
+  (`src/cuda_arena.cpp:36-44`).
+- **lane** — one execution context on a card; the 5090 has 4, the 4070 has 1
+  (`devices: cuda:0, cuda:1, cuda:1, cuda:1, cuda:1` in startup logs means
+  lane→device mapping, not five cards).
+- **admissible_bytes / seatable_bytes / max_admissible_bytes** — three
+  different "how much fits" sums, none contiguity-aware; see D3/D9.
+- **make_room / plan_reclaim / reap_free_slots / settle_pending** — the
+  reclaim ladder verbs; see D1–D6.
+- **stage reserve** — `reserve_stage_run`/`reserve_for_stage`
+  (`src/gpu.cpp:301-425`): make_room + pin at stage entry; the order
+  (room **before** pin) is load-bearing.
+- **host master** — the CPU-RAM captured copy of a loaded component; makes
+  eviction cost an H2D instead of disk+parse.
+- **burrow** — this daemon/host as a unit of capacity the bot dispatches to.
+- **bake** — a checkpoint with LoRAs merged; shares its base's pool by rule.
+- **fb-trace / rtt** — the write-only telemetry lines; become Profiler feeds.
+- **stock** — libtorch's native CUDACachingAllocator, currently the fallback
+  (`fallback_`), target: init-only.

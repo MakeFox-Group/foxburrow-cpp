@@ -1483,7 +1483,12 @@ void ws_handle_submit(WSSession& session,
         const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels
                                              : pl.generate_pixels;
         if (limit > 0 && want_px > limit) {
-            err("wont_fit",
+            // STRUCTURAL: no waiting or eviction changes a pixel ceiling. A
+            // B5-aware bot excludes this burrow for the job's lifetime and
+            // terminalizes honestly if every burrow says it; an older bot
+            // never offers such a job here at all (it pre-filters on the same
+            // advertised limit), so the new code is dormant against it.
+            err("wont_fit_forever",
                 "requested " + std::to_string(want_px) + " px exceeds the "
                 "largest GPU's " + std::to_string(limit) + " px generate limit "
                 "— route to a burrow with a bigger GPU");
@@ -1545,12 +1550,17 @@ void ws_handle_claim(WSSession& session,
                      foxburrow::Epoch attempt_epoch,
                      std::vector<std::uint8_t>&& image_bytes)
 {
-    auto err = [&](const std::string& code, const std::string& msg) {
+    auto err = [&](const std::string& code, const std::string& msg,
+                   int retry_after_ms = 0) {
         nlohmann::json e;
         e["type"]    = "claim_error";
         e["req_id"]  = req_id;
         e["code"]    = code;
         e["message"] = msg;
+        // The refusal ETA (plan §5.6): when present, the bot sizes its backoff
+        // and per-burrow cooldown from it instead of a flat default. Bots that
+        // predate the field ignore it.
+        if (retry_after_ms > 0) e["retry_after_ms"] = retry_after_ms;
         session.push_json(e);
     };
 
@@ -1707,13 +1717,19 @@ void ws_handle_claim(WSSession& session,
         ai.evict_deadline_abs_ms = 1e18;                                      // cap2 lenient
 
         const auto dec = foxburrow::broker_instance().admit(fi, ai);
-        if (!dec.admit)
+        if (!dec.admit) {
+            // ExceedsLargestGpu is STRUCTURAL — the card ceiling does not move.
+            // Anything else is transient pressure: evictable in principle, so
+            // refuse with an ETA rather than forever.
+            if (dec.feas == foxburrow::FeasLevel::ExceedsLargestGpu)
+                return err("wont_fit_forever",
+                    "requested " + std::to_string((long)want_px) + " px exceeds this "
+                    "burrow's " + std::to_string((long)limit) + " px limit");
             return err("wont_fit",
-                dec.feas == foxburrow::FeasLevel::ExceedsLargestGpu
-                    ? "requested " + std::to_string((long)want_px) + " px exceeds this "
-                      "burrow's " + std::to_string((long)limit) + " px limit"
-                    : "requested " + std::to_string((long)want_px) + " px does not fit "
-                      "any GPU on this burrow");
+                "requested " + std::to_string((long)want_px) + " px does not fit "
+                "any GPU on this burrow right now",
+                /*retry_after_ms=*/5000);
+        }
     }
 
     // BURROW CAPACITY BACKSTOP (hard per-burrow cap). The bot's main_lane slot gate is the primary
@@ -1734,7 +1750,8 @@ void ws_handle_claim(WSSession& session,
         if (inflight >= cap)
             return err("wont_fit",
                 "burrow at capacity (" + std::to_string(inflight) + " main-lane jobs in flight, cap "
-                + std::to_string(cap) + ")");
+                + std::to_string(cap) + ")",
+                /*retry_after_ms=*/5000);
 
         // PER-FAMILY CEILING, on top of the flat one above.
         //
@@ -1768,12 +1785,19 @@ void ws_handle_claim(WSSession& session,
                     auto it = lanes.find(fcap);
                     const std::size_t fam_inflight =
                         (it == lanes.end()) ? 0 : it->second.busy + it->second.queued;
-                    if (fam_inflight >= fam_cap)
+                    if (fam_inflight >= fam_cap) {
+                        // Video stages run minutes, image stages seconds — the
+                        // ETA should say so instead of inviting a 3 s re-offer
+                        // against a 3-minute LTX render. Rough constants until
+                        // the Planner prices ETAs from profiles.
+                        const bool video = foxburrow::family_is_video(gj->family());
                         return err("wont_fit",
                             "burrow at capacity for '" + fcap + "' ("
                             + std::to_string(fam_inflight) + " in flight, cap "
                             + std::to_string(fam_cap) + " — "
-                            + std::to_string(fam_total) + " card(s) can run it)");
+                            + std::to_string(fam_total) + " card(s) can run it)",
+                            /*retry_after_ms=*/video ? 30000 : 5000);
+                    }
                 }
             }
 

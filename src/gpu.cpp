@@ -7,6 +7,7 @@
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"      // Gpus::instance() for reserve_stage_run
+#include "foxburrow/planner_shadow.hpp"
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -339,6 +340,13 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
     // gracefully.
     if (dev.is_cuda())
         (void)fb::FbCudaAllocator::make_room(dev.index(), need);
+
+    // P2 shadow: the ReservationBook's admission verdict for this same
+    // request, logged when it diverges from the live path (which proceeds
+    // regardless). The divergence stream is the evidence for the authority
+    // switch, exactly as the P1 shadow ledger was for allocation arithmetic.
+    if (dev.is_cuda())
+        planner_shadow_observe(dev.index(), family, stage, need, card);
 
     auto pins = card.pin(keep);
 

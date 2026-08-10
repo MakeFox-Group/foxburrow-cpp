@@ -675,6 +675,31 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
 
     std::lock_guard<std::mutex> lk(mu_);
 
+    // ONE FILLER PER SLOT AT A TIME.
+    //
+    // A slot has ONE bump cursor. begin_fill resets it and every bump() advances
+    // it, so two lanes filling the same layout at once interleave their walks:
+    // each tensor lands at whatever offset the other thread's last bump left
+    // behind, and both modules come out with their weights at the wrong
+    // addresses. That is not a partial failure, it is two corrupt models.
+    //
+    // With N lanes on a device this is reachable whenever two jobs want the same
+    // component -- which, for the SDXL checkpoint four lanes are all serving, is
+    // the COMMON case rather than a rare one.
+    //
+    // Refusing sends the second filler to ordinary band allocations: it costs
+    // that load its slot (a real allocation instead of a free refill) and
+    // nothing else. Slower and correct beats fast and black.
+    if (filling_keys_.count(key) > 0) {
+        static std::atomic<std::uint64_t> busy{0};
+        const auto k = busy.fetch_add(1, std::memory_order_relaxed);
+        if (k < 4 || (k & 0xFFu) == 0)
+            spdlog::debug("[fb-slot] dev={} key=0x{:x} already being filled by "
+                          "another lane -- serving this one from the bands "
+                          "(occurrence {})", device_, key, k + 1);
+        return std::nullopt;
+    }
+
     FillPlan p;
     p.key = key;
 
@@ -800,7 +825,24 @@ void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index) noexcept 
     if (!carved()) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& r : rings_)
-        if (r.key() == key) { r.begin_block(block_index); t_ring_filling = key; return; }
+        if (r.key() == key) {
+            // ONE WRITER PER RING, for the same reason a slot has one filler.
+            // active_ and bump_[active_] are per-RING state: a second lane
+            // calling begin_block resets the entry the first is mid-way through
+            // writing, and both blocks come out interleaved.
+            //
+            // Two lanes streaming the same layout is not exotic -- it is what
+            // four SDXL lanes or two Anima lanes on one card do by default.
+            //
+            // Leaving t_ring_filling at 0 sends this thread's block to the
+            // bands: a real allocation instead of a free ring entry, for that
+            // block only. The Lifetime::Ring guard still stops it claiming a
+            // weight slot, so there is nowhere unsafe for it to land.
+            if (r.filling()) return;
+            r.begin_block(block_index);
+            t_ring_filling = key;
+            return;
+        }
 }
 
 void Arena::end_ring_block() noexcept {
@@ -877,17 +919,48 @@ std::size_t Arena::ring_bytes_for(LayoutKey key) const noexcept {
     return 0;
 }
 
+// WHICH SLOT THIS THREAD IS FILLING IS PER-THREAD, like the lifetime, the
+// tenant and the ring key. It was a shared member, and that is a PROD INCIDENT:
+//
+//   lane A  commit_fill      t_filling = keyA
+//   lane B  commit_fill      t_filling = keyB      <- clobbers A
+//   lane A  allocate         routes into B's SLOT  <- A's weights, B's home
+//   lane A  end_fill         t_filling = 0
+//   lane B  allocate         falls through to the weights band
+//
+// Both models end up with their weights split across the wrong homes, and both
+// render garbage. MEASURED on Glucose at four lanes under real traffic: an SDXL
+// denoise reported "x_final: mean=nan" and an LTX dit_sample reported
+// "NON-FINITE=1179648" on its latent within the same second, and users got black
+// images.
+//
+// This is the identical defect to ring_filling_, fixed earlier in this same
+// file. I made that one thread-local and did not check its twin twelve lines
+// away. Any "what am I currently doing" state on a shared Arena is per-thread by
+// construction -- there is one Arena per DEVICE and N lanes per device.
+//
+// The RECLAIM guards must NOT read the thread-local: a reclaiming thread asking
+// its own key learns nothing about what another lane is mid-fill on. They read
+// filling_keys_, the shared set, which is what "somebody is filling this slot"
+// actually means.
+thread_local LayoutKey t_filling_key = 0;
+
 void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     const int idx = slot_index_(plan.key);
     if (idx < 0) return;
     (void)slots_[static_cast<std::size_t>(idx)].begin_fill(tenant);
-    filling_key_ = plan.key;
+    t_filling_key = plan.key;
+    ++filling_keys_[plan.key];
 }
 
 void Arena::end_fill() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    filling_key_ = 0;
+    if (t_filling_key != 0) {
+        auto it = filling_keys_.find(t_filling_key);
+        if (it != filling_keys_.end() && --it->second == 0) filling_keys_.erase(it);
+    }
+    t_filling_key = 0;
 }
 
 void Arena::recompute_slot_bounds_locked_() noexcept {
@@ -909,7 +982,12 @@ std::size_t Arena::reap_free_slots_locked_() noexcept {
         // Keep anything a tenant still occupies, anything a live stage has
         // pinned, and the slot currently being filled -- that one has no tenant
         // recorded yet at the moment its first tensor is allocated.
-        const bool keep = sl.occupied() || sl.pins() > 0 || sl.key() == filling_key_;
+        // filling_keys_ (SHARED), not the thread-local: this runs on whichever
+        // thread needs room, and "is ANY lane mid-fill on this slot" is the
+        // question. Asking our own key would happily reap a slot another lane
+        // is writing into.
+        const bool keep = sl.occupied() || sl.pins() > 0
+                       || filling_keys_.count(sl.key()) > 0;
         if (keep) {
             if (w != i) slots_[w] = std::move(slots_[i]);
             ++w;
@@ -952,7 +1030,9 @@ std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
     // would put a second decision-maker back in the eviction path.
     std::vector<const WeightSlot*> cand;
     for (const auto& sl : slots_)
-        if (sl.occupied() && sl.pins() == 0 && sl.key() != filling_key_)
+        // SHARED filling_keys_ — naming a slot another lane is mid-fill on
+        // would have the caller evict the tenant out from under a live write.
+        if (sl.occupied() && sl.pins() == 0 && filling_keys_.count(sl.key()) == 0)
             cand.push_back(&sl);
     std::sort(cand.begin(), cand.end(),
               [](const WeightSlot* a, const WeightSlot* b) {
@@ -1143,7 +1223,7 @@ std::size_t Arena::would_need(std::size_t bytes) const noexcept {
     // failing with the weights intact.
     std::size_t reachable = 0;
     for (const auto& sl : slots_)
-        if (sl.occupied() && sl.pins() == 0 && sl.key() != filling_key_)
+        if (sl.occupied() && sl.pins() == 0 && filling_keys_.count(sl.key()) == 0)
             reachable += sl.capacity();
     for (const auto& r : rings_)
         if (!r.filling()) reachable += r.capacity();
@@ -1318,8 +1398,8 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             }
             // Inside a fill, weights come from THE SLOT, so the walk reproduces
             // the previous layout exactly and a swap costs no allocation.
-            if (filling_key_ != 0) {
-                const int fi = slot_index_(filling_key_);
+            if (t_filling_key != 0) {
+                const int fi = slot_index_(t_filling_key);
                 if (fi >= 0) {
                     if (auto s = slots_[static_cast<std::size_t>(fi)].bump(bytes))
                         return s;

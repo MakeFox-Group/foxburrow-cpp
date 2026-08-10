@@ -804,7 +804,15 @@ private:
     // erases vector elements and shifts every index after them, so an index here
     // would silently start pointing at a different slot -- the same class of bug
     // as the two records that could disagree, just spelled in integers.
-    LayoutKey              filling_key_ = 0;
+    // WHICH slot THIS THREAD is filling is a thread_local in cuda_arena.cpp
+    // (t_filling_key). It was a member here, and with N lanes per device that
+    // meant one lane's commit_fill clobbered another's, routing its weights
+    // into the wrong slot -- black images in production.
+    //
+    // What stays shared is the SET of slots some lane is mid-fill on, because
+    // that is what a RECLAIMING thread has to ask before taking one. Refcounted:
+    // two lanes can legitimately fill the same layout at once.
+    std::unordered_map<LayoutKey, std::uint32_t> filling_keys_;
     [[nodiscard]] int      slot_index_(LayoutKey k) const noexcept {
         for (std::size_t i = 0; i < slots_.size(); ++i)
             if (slots_[i].key() == k) return static_cast<int>(i);

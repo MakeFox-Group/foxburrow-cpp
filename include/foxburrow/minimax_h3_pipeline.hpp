@@ -148,6 +148,13 @@ public:
 
     // Component load/unload, each independently evictable.
     MinimaxH3TextEncoder& load_text();   void unload_text();
+    // Handle only — the store keeps the module warm; this stops THIS pipeline
+    // being the live holder whose refcount makes every eviction DECLINE.
+    // Called at the END of the stage that used it, on the lane that holds it:
+    // H3 stages hop lanes, so the DiT lane's unload_text() cannot reach a
+    // handle a DIFFERENT lane's pipeline still holds (measured: 14.7 GiB of
+    // Qwen3VL alive through the DiT because the text lane kept its handle).
+    void release_text() { text_token_ = kNoTenant; text_ = MinimaxH3TextEncoder{nullptr}; }
     // `req` only for its LoRA stack: the DiT is shared and cached, so a job whose
     // stack differs from the resident copy's must get a rebuilt module rather
     // than one carrying someone else's deltas.

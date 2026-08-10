@@ -1110,6 +1110,13 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
                      f.min().item<float>(), f.max().item<float>(), nonfinite);
     }
     h3_text_emb_store(cache_key, enc.states, enc.tags);
+    // RELEASE THE HANDLE ON THE LANE THAT HOLDS IT. Stages hop lanes, so the
+    // DiT lane's unload_text() cannot reach a handle THIS pipeline keeps —
+    // measured: 14.7 GiB of Qwen3VL alive through the whole DiT sample
+    // because every eviction DECLINED against this handle's refcount. The
+    // module stays warm in the store; only the holdership ends with the
+    // stage that used it. (The SDXL release_clip_handles lesson, applied.)
+    release_text();
     return {enc.states, enc.tags};
 }
 
@@ -1160,6 +1167,9 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
         // Every condition intentionally restarts the SAME RNG stream.
         rows.push_back(blend(minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg), req.seed));
     }
+    // Same cross-lane-handle release as text encode: the conditioning rows
+    // are computed; the VAE handle must not outlive the stage on this lane.
+    release_vvae();
     return rows.size() == 1 ? rows[0] : torch::cat(rows, 0);
 }
 

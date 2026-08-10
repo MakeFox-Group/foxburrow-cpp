@@ -576,6 +576,12 @@ public:
     [[nodiscard]] bool abandoned() const noexcept {
         return abandoned_.load(std::memory_order_acquire);
     }
+    // P6 placement parity: the FIRST-CHOICE band for (lifetime, lane) — the
+    // same routing allocate() tries before the middle fallback. Lets the
+    // shadow probe ask "would the Ledger's in-band placement match?" instead
+    // of comparing against the whole carve. {0,0} = no preferred band.
+    [[nodiscard]] Span preferred_band_span(Lifetime lt,
+                                           std::uint32_t lane) const noexcept;
 
     // How often the stream machinery actually engaged. Counters, not opinions:
     // the deferral was assumed to be covering the streamed families for three

@@ -2051,6 +2051,22 @@ std::size_t Arena::pending_free_bytes() const noexcept {
     return pending_bytes_;
 }
 
+Span Arena::preferred_band_span(Lifetime lt,
+                                std::uint32_t lane) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    switch (lt) {
+        case Lifetime::Transient:
+            if (lane < lanes_.size()) return lanes_[lane].span();
+            return middle_.span();
+        case Lifetime::Workspace: return workspace_.span();
+        case Lifetime::Job:       return job_.span();
+        case Lifetime::Pool:      return pool_.span();
+        case Lifetime::Weights:
+        case Lifetime::Ring:      return weights_.span();
+        default:                  return middle_.span();
+    }
+}
+
 std::size_t Arena::poisoned_bytes() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);

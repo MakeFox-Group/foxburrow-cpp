@@ -144,7 +144,16 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
     // is_weighty rule: Weights/Ring grow low, everything else grows high.
     if ((s.mints & 0xFull) == 0) {
         const bool low = (lt == Lifetime::Weights || lt == Lifetime::Ring);
-        if (const auto want = s.led->peek_alloc_directional(bytes, low)) {
+        // Band-bounded (P6 §5.2 slice 2): probe inside the arena's OWN
+        // first-choice band for this (lifetime, lane), not the whole carve —
+        // the whole-carve directional form measured 1% agreement because
+        // transients land in per-lane bands, not at the carve's high edge.
+        const Span band = a->preferred_band_span(lt, lane);
+        const auto want = band.bytes == 0
+            ? s.led->peek_alloc_directional(bytes, low)
+            : s.led->peek_alloc_window(bytes, band.base - s.base,
+                                       band.base - s.base + band.bytes, low);
+        if (want) {
             if (*want == addr - s.base) ++s.place_agree;
             else                        ++s.place_diverge;
             if (((s.place_agree + s.place_diverge) & 0xFFFull) == 0)

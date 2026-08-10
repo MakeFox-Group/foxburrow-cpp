@@ -186,6 +186,22 @@ std::optional<Offset> Ledger::peek_alloc_directional(Bytes bytes,
     return std::nullopt;
 }
 
+std::optional<Offset> Ledger::peek_alloc_window(Bytes bytes, Offset lo,
+                                                Offset hi, bool low) const {
+    if (bytes == 0 || hi <= lo) return std::nullopt;
+    bytes = align_up(bytes, align_);
+    std::optional<Offset> best;
+    for (const auto& [off, r] : extents_) {
+        if (r.state != State::Free) continue;
+        const Offset a = std::max<Offset>(off, lo);
+        const Offset b = std::min<Offset>(off + r.len, hi);
+        if (b <= a || b - a < bytes) continue;
+        if (low) return a;                      // first fit from the low edge
+        best = a + ((b - a - bytes) / align_) * align_;  // keep highest
+    }
+    return best;
+}
+
 std::optional<Extent> Ledger::alloc(Bytes bytes, const Tag& tag) {
     if (bytes == 0) return std::nullopt;
     bytes = align_up(bytes, align_);

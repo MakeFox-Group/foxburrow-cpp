@@ -163,6 +163,12 @@ public:
     [[nodiscard]] std::optional<Offset>
     peek_alloc_directional(Bytes bytes, bool low) const;
 
+    // Window-restricted form: placement confined to [lo, hi) — the caller's
+    // band model. Free extents straddling the window edge contribute only
+    // their overlap. Same directional rule inside the window.
+    [[nodiscard]] std::optional<Offset>
+    peek_alloc_window(Bytes bytes, Offset lo, Offset hi, bool low) const;
+
     // Claim a SPECIFIC range. This is the shadow/adoption primitive: when the
     // Ledger mirrors an allocator that chose the placement (P1 shadow mode),
     // or adopts a pre-existing layout, the position is a fact to record, not

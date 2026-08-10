@@ -556,6 +556,13 @@ public:
     // D52 quarantine: bytes withheld from reuse because their deferred-free
     // event errored (poisoned context). Nonzero = this device is dying.
     [[nodiscard]] std::size_t poisoned_bytes() const noexcept;
+    // TEST HOOK ([defaults] fb_simulate_poison_device): fakes the D52 signal
+    // so the poison→offline→abandon path can be exercised on healthy
+    // hardware. No block is actually withheld — only the counter moves.
+    void debug_poison(std::size_t bytes) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        poisoned_bytes_ += bytes;
+    }
     // abandon_device steps 4–6 (docs/redesign/ABANDON_DEVICE_QUIESCE.md), the
     // Arena's state-only slice: discard every pending event WITHOUT querying
     // it (query can hang or lie on a poisoned context; handles are dropped,

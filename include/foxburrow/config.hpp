@@ -483,6 +483,12 @@ struct DefaultsConfig {
     //               working sets stays under the card. Structural refusals
     //               still only log — claim-time admission owns the reroute.
     std::string fb_planner = "shadow";
+    // [defaults] fb_simulate_poison_device — TEST HOOK ONLY (design doc
+    // ABANDON_DEVICE_QUIESCE.md): at startup, marks this cuda ordinal's arena
+    // as carrying quarantined bytes, so the poison→offline announcement path
+    // (and later the quiesce sequence) can be exercised on healthy hardware.
+    // -1 (default) = off. Never set in production.
+    int fb_simulate_poison_device = -1;
 
     // [defaults] fb_arena_mib — bytes to carve per card when fb_allocator=own.
     //

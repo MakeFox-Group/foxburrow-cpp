@@ -1677,6 +1677,23 @@ int main(int argc, char** argv) {
                               "stock allocation on that card", oc.device, oc.detail);
             }
         }
+        // Test hook (AFTER carve — the counter lives on the arena): fake the
+        // D52 dying-device signal on one card so the poison→offline
+        // announcement (and later the quiesce sequence) can be demonstrated
+        // without killing real hardware. The reaper picks the counter up
+        // within 250 ms and drives go_offline exactly as it would for a
+        // genuine deferred-free event error.
+        if (const int pd = ini.defaults.fb_simulate_poison_device; pd >= 0) {
+            if (auto* a = fb::FbCudaAllocator::instance().arena(pd)) {
+                a->debug_poison(1u << 20);
+                spdlog::warn("[debug] fb_simulate_poison_device={}: injected "
+                             "1 MiB fake quarantine — this card WILL go "
+                             "offline; test configs only", pd);
+            } else {
+                spdlog::warn("[debug] fb_simulate_poison_device={}: no carved "
+                             "arena on that device, nothing injected", pd);
+            }
+        }
     }
 
     // Preallocate the per-GPU pinned staging rings — each on its GPU's NUMA

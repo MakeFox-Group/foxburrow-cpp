@@ -1687,7 +1687,7 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                 if (auto off = lh.alloc(bytes)) {
                     const Span s{lanes_[lane].span().base + *off,
                                  align_up(bytes)};
-                    lane_heap_live_.emplace(s.base, lane);
+                    lane_heap_live_[s.base] = {lane, s.bytes};
                     return s;
                 }
                 // fall through to the ladder (middle spill), as the band did
@@ -1984,6 +1984,24 @@ cudaEvent_t Arena::take_event_locked_() noexcept {
 }
 
 void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
+    // P6 binding v2: settles of heap-served addresses reach the heap; a
+    // post-reset settle inside a lane-band span is forgotten-by-design and
+    // must not reach the Band (it did not issue the block).
+    if (laneheap_authority_) {
+        if (auto it = lane_heap_live_.find(base);
+            it != lane_heap_live_.end()) {
+            const auto lane = it->second.first;
+            lane_heap_live_.erase(it);
+            if (lane < kMaxLanes && lane < lanes_.size())
+                (void)lane_heap_[lane].free(base -
+                                            lanes_[lane].span().base);
+            return;
+        }
+        for (const auto& lb : lanes_) {
+            const auto sp = lb.span();
+            if (base >= sp.base && base < sp.base + sp.bytes) return;
+        }
+    }
     if (weights_.owns(base))   { (void)weights_.free(base);   return; }
     for (auto& l : lanes_) if (l.owns(base)) { (void)l.free(base); return; }
     if (workspace_.owns(base)) { (void)workspace_.free(base); return; }
@@ -2135,28 +2153,13 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     // keep their normal answer (false → the caller's stock path decides).
     if (abandoned_.load(std::memory_order_acquire))
         return base >= span_.base && base < span_.end();
-    // P6 binding v1: heap-served transients free to their heap, never to the
-    // Band that did not issue them (its registry would reject an unknown
-    // block). Checked first — the addresses live inside lane-band spans.
-    if (laneheap_authority_) {
-        if (auto it = lane_heap_live_.find(base);
-            it != lane_heap_live_.end()) {
-            const auto lane = it->second;
-            lane_heap_live_.erase(it);
-            if (lane < kMaxLanes && lane < lanes_.size())
-                (void)lane_heap_[lane].free(
-                    base - lanes_[lane].span().base);
-            return true;
-        }
-        // A late free after the stage-boundary reset: the reset already
-        // forgot the whole region (that is its point), so the answer is
-        // handled — same tombstone semantics as a slot interior free. The
-        // Band must never see these; it did not issue them.
-        for (const auto& lb : lanes_) {
-            const auto sp = lb.span();
-            if (base >= sp.base && base < sp.base + sp.bytes) return true;
-        }
-    }
+    // P6 binding v2: heap-served addresses take the SAME path as band
+    // blocks from here — the cross-stream defer decision below parks them
+    // behind stream events exactly like everything else, and both the
+    // immediate tail and release_immediate_locked_ (the settle path) route
+    // heap-first. v1 freed heap-side RIGHT HERE, before the defer check,
+    // and the GPU was still reading the bytes the heap re-served: 4 NaN
+    // latents and a tripwire inside 7 jobs. The discipline is not optional.
     std::lock_guard<std::mutex> lk(mu_);
 
     // SLOT BYTES ARE NEVER RETURNED TO A BAND. This check must come first, and
@@ -2192,7 +2195,10 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
         stream_uses_.erase(it);
 
         std::size_t bytes = 0;
-        if (weights_.owns(base))        bytes = weights_.block_bytes(base);
+        if (auto hit = lane_heap_live_.find(base);
+            hit != lane_heap_live_.end())
+            bytes = hit->second.second;
+        else if (weights_.owns(base))   bytes = weights_.block_bytes(base);
         else if (middle_.owns(base))    bytes = middle_.block_bytes(base);
         else if (workspace_.owns(base)) bytes = workspace_.block_bytes(base);
         else if (job_.owns(base))       bytes = job_.block_bytes(base);
@@ -2238,6 +2244,23 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     }
 
     ++sstats_.immediate;
+    if (laneheap_authority_) {
+        if (auto it = lane_heap_live_.find(base);
+            it != lane_heap_live_.end()) {
+            const auto lane = it->second.first;
+            lane_heap_live_.erase(it);
+            if (lane < kMaxLanes && lane < lanes_.size())
+                (void)lane_heap_[lane].free(base -
+                                            lanes_[lane].span().base);
+            return true;
+        }
+        // Late free after the stage-boundary reset: forgotten by design;
+        // the Band never issued it and must never see it.
+        for (const auto& lb : lanes_) {
+            const auto sp = lb.span();
+            if (base >= sp.base && base < sp.base + sp.bytes) return true;
+        }
+    }
     if (weights_.owns(base)) return weights_.free(base);
     for (auto& l : lanes_) if (l.owns(base)) return l.free(base);
     if (workspace_.owns(base)) return workspace_.free(base);
@@ -2258,7 +2281,7 @@ Band::DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
         lane_heap_[lane].reset();
         for (auto it = lane_heap_live_.begin();
              it != lane_heap_live_.end();)
-            it = (it->second == lane) ? lane_heap_live_.erase(it)
+            it = (it->second.first == lane) ? lane_heap_live_.erase(it)
                                        : std::next(it);
     }
     return lanes_[lane].drain();

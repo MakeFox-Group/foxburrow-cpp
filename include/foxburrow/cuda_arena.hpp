@@ -1056,7 +1056,11 @@ private:
     // fallback edge identical. Heap-served addresses are tracked so frees
     // route to the heap, never to the Band that did not issue them.
     foxburrow::LaneHeap lane_heap_[kMaxLanes];
-    std::unordered_map<std::uintptr_t, std::uint32_t> lane_heap_live_;
+    // Heap-served address → {lane, aligned length}: length feeds the defer
+    // path's pending accounting; lane routes the eventual settle.
+    std::unordered_map<std::uintptr_t,
+                       std::pair<std::uint32_t, std::uint64_t>>
+        lane_heap_live_;
     bool               laneheap_authority_ = false;
     mutable std::mutex mu_;
 };

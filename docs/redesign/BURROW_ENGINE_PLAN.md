@@ -896,18 +896,21 @@ redesign must extinguish; each names the invariant that kills it.
   Target: measure real session+surface costs per resolution into profiles;
   NVENC demand becomes part of the video stage's WorkingSet against the
   foreign fence.
-  **First empirical sample (2026-08-10, sucrose, passive 50 ms nvidia-smi
-  trace against `ltx_encode_video` stage boundaries on real prod traffic):**
-  the encode window held used-memory 17–19 MiB above the post-job settled
-  baseline, released exactly at stage end — i.e. **one session at ~0.8 MP
-  (100×128 latent → ~800×1024) costs ~17–19 MiB driver-side**, an order of
-  magnitude under the 320 MiB floor. Input surfaces are torch-owned (NV12
-  conversion in place; NVENC reads our tensor directly), so the driver-side
-  share is session state + DPB + 4 bitstream buffers only. Single sample at
-  one geometry — the sampler stays deployed; the reserve budget is NOT
-  revised until multiple resolutions (incl. hi-res H3) are measured, since
-  DPB scales with frame size. Worst case at the ≤6-session GeForce cap
-  extrapolates to ~120 MiB at this geometry.
+  **MEASURED (2026-08-10, sucrose, 2,837 encode windows over 2.7 h of real
+  prod video, 50 ms nvidia-smi trace against `ltx_encode_video` stage
+  boundaries):** the overwhelming majority of encode windows show ZERO
+  driver-memory movement at MiB resolution; the one cleanly isolated window
+  measured ~17–19 MiB released exactly at session close. **Marginal
+  driver-side session cost at ~0.8 MP is bounded ≤ 20 MiB** — the 320 MiB
+  `kNvencSessionFloor` is ~16× over. Input surfaces are torch-owned (NV12
+  in place; NVENC reads our tensor directly), so the driver share is session
+  state + DPB + bitstream buffers only. The REAL foreign-region risk is not
+  the session but the STOCK CACHE hoarding the driver pool (measured on
+  glucose: 12 MiB driver-free at session init while the arena had 16 GiB) —
+  fixed by the encoder's release valve (emptyCache below 512 MiB driver-free
+  before session open) + OOM-retriable encode. Keep the declared per-stage
+  figure conservative (~32 MiB/session + per-pixel surface term) until hi-res
+  H3 is measured; DPB scales with frame size.
 - **D37** CUDA graph capture is live and unmodelled (see §11 item 5).
 - **D38** `Lifetime::Bootstrap` is an unbounded escape hatch: every
   unbracketed thread (HTTP/asio taggers, upscalers, bgremover, VLM

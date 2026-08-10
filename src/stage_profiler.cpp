@@ -177,4 +177,32 @@ void StageProfiler::record(int device, std::uint32_t lane,
     std::fflush(f);
 }
 
+void StageProfiler::record_host(std::uint64_t mem_total, std::uint64_t mem_available,
+                                std::uint64_t swap_free, std::uint64_t vm_rss,
+                                std::uint64_t vm_hwm, std::uint64_t refaults_delta,
+                                std::uint64_t swapin_delta,
+                                std::uint64_t swapout_delta) {
+    Impl& s = impl();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.dir.empty()) return;
+    std::string day, iso;
+    Impl::day_and_iso(day, iso);
+    std::FILE* f = s.handle(day);
+    if (f == nullptr) return;
+    std::ostringstream row;
+    row << "{\"ts\":\"" << iso << "\",\"stage\":\"host\""
+        << ",\"mem_total\":" << mem_total
+        << ",\"mem_available\":" << mem_available
+        << ",\"swap_free\":" << swap_free
+        << ",\"vm_rss\":" << vm_rss
+        << ",\"vm_hwm\":" << vm_hwm
+        << ",\"refaults\":" << refaults_delta
+        << ",\"swapin\":" << swapin_delta
+        << ",\"swapout\":" << swapout_delta
+        << "}\n";
+    const std::string line = row.str();
+    std::fwrite(line.data(), 1, line.size(), f);
+    std::fflush(f);
+}
+
 }  // namespace foxburrow

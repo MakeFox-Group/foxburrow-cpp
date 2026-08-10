@@ -62,6 +62,14 @@ public:
     void record(int device, std::uint32_t lane, const StageProfileMeasured& m,
                 bool oom_failed = false);
 
+    // Host-domain telemetry row (host_monitor.cpp): budget and pressure for
+    // the machine, deltas per sample interval for the counters. Same journal,
+    // "stage":"host" — the Planner reads both domains from one place.
+    void record_host(std::uint64_t mem_total, std::uint64_t mem_available,
+                     std::uint64_t swap_free, std::uint64_t vm_rss,
+                     std::uint64_t vm_hwm, std::uint64_t refaults_delta,
+                     std::uint64_t swapin_delta, std::uint64_t swapout_delta);
+
 private:
     StageProfiler() = default;
     struct Impl;

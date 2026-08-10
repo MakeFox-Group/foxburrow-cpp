@@ -248,6 +248,7 @@ add_library(foxburrow_core STATIC
     src/sdxl_components.cpp
     src/vae_cache.cpp
     src/cuda_arena.cpp
+    src/host_monitor.cpp
     src/ledger.cpp
     src/residency.cpp
     src/stage_profiler.cpp

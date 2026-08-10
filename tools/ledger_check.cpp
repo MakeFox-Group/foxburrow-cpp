@@ -164,6 +164,34 @@ void test_generations() {
 
 // Deterministic randomized churn: interleave alloc/free/park/settle/retire
 // and audit throughout. Fixed LCG seed — reproducible by construction.
+void test_price_eviction() {
+    Ledger l(64 * MiB);
+    const TenantId hot  = l.create_tenant("hot_unet");
+    const TenantId cold = l.create_tenant("cold_vae");
+    const TenantId tiny = l.create_tenant("tiny_clip");
+    (void)l.alloc(20 * MiB, {hot, 0, 0, Lifetime::Weights});
+    (void)l.alloc(20 * MiB, {cold, 0, 0, Lifetime::Weights});
+    (void)l.alloc(4 * MiB,  {tiny, 0, 0, Lifetime::Weights});
+
+    // Heat steers: same bytes, colder wins.
+    auto q = l.price_eviction(16 * MiB, {{hot, 10.0}, {cold, 0.1}, {tiny, 0.1}});
+    check(q.tenants.size() == 1 && q.tenants[0] == cold,
+          "cold single cover beats hot at equal bytes");
+    // Small ask: the tiny tenant covers at least price even if warm-ish.
+    auto q2 = l.price_eviction(2 * MiB, {{hot, 1.0}, {cold, 1.0}, {tiny, 1.0}});
+    check(q2.tenants.size() == 1 && q2.tenants[0] == tiny,
+          "smallest covering tenant wins at equal heat");
+    // Pinned is never a candidate.
+    check(l.pin(cold, "stage"), "pin cold");
+    auto q3 = l.price_eviction(16 * MiB, {{hot, 10.0}});
+    check(q3.tenants.size() == 1 && q3.tenants[0] == hot,
+          "pinned tenant excluded; hot chosen despite price");
+    // Impossible ask returns empty.
+    auto q4 = l.price_eviction(60 * MiB, {});
+    check(q4.tenants.empty(), "impossible ask returns empty set");
+    check(l.unpin(cold, "stage"), "unpin");
+}
+
 void test_churn() {
     Ledger l(256 * MiB);
     std::uint64_t rng = 0x5eed5eed;
@@ -360,6 +388,7 @@ int main() {
     test_claim();
     test_reservations();
     test_profile_store();
+    test_price_eviction();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

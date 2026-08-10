@@ -178,6 +178,23 @@ public:
     // resolve a claim collision: who exactly is in the way, and with what tag.
     [[nodiscard]] std::vector<OccRow> live_in(Offset off, Bytes len) const;
 
+    // ---- the market (P3 §5.3) --------------------------------------------
+    // Price a reclaim: the cheapest tenant set whose LIVE bytes cover
+    // `bytes`. Price = Σ(tenant bytes × heat) — bytes are the reload cost
+    // proxy (every evicted byte is re-bought over the link) and `heat` is
+    // the caller-supplied demand weight per tenant (measured request rate /
+    // recency; 1.0 when unknown). Pinned tenants are never candidates.
+    // Returns the chosen set with its total price and coverage; empty set =
+    // structurally impossible (candidates cannot cover the ask).
+    struct EvictionQuote {
+        std::vector<TenantId> tenants;
+        double                price = 0.0;   // Σ bytes×heat of the set
+        Bytes                 covers = 0;    // live bytes the set releases
+    };
+    [[nodiscard]] EvictionQuote price_eviction(
+        Bytes bytes,
+        const std::unordered_map<TenantId, double>& heat = {}) const;
+
     // ---- self-check ------------------------------------------------------
     // Verifies the partition invariant (extents tile [0, capacity) exactly),
     // the free index, free_total_, per-tenant byte sums, and full coalescing

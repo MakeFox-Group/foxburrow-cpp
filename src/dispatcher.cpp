@@ -13,6 +13,7 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/gpu_class.hpp"
 #include "foxburrow/family_traits.hpp"
+#include "foxburrow/planner_shadow.hpp"   // measured term of the pixel advertisement
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/png_writer.hpp"
@@ -2603,6 +2604,65 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
                                             ComponentSizes::unet_bytes);
     if (px == SIZE_MAX) return 0;   // no arena → advertise nothing rather than everything
     return std::min<std::size_t>(px, kSdxlPixelCeiling);
+}
+
+// D14's replacement: the SAME budget formula, fed by the family's OWN
+// registered coefficient and reserve — no family inherits SDXL's arithmetic —
+// then raised to what the fleet's profiles have MEASURED as completable
+// inside that same budget. The formula is the conservative floor for
+// geometries reality hasn't visited; the measured term never lowers it, only
+// lifts it where completed runs prove the coefficient shy.
+std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
+    const Worker& w, const FamilyTraits& t, const char* op_tag) {
+    if (t.gate_bpp <= 0.0) return 0;   // family advertises no pixel ceiling
+    auto& card = card_for_device(w.device);
+    if (!card.has_residency()) return 0;
+    if (!gpu_allows_op(w.gpu, op_tag)) return 0;
+
+    // Same sanity ceiling as SDXL's: past ~8 MP the binding constraint is
+    // decode tiling, not the defining stage's activations.
+    constexpr std::size_t kPixelCeiling = 8ULL * 1024 * 1024;
+    const std::string fam(family_to_string(t.family));
+    std::size_t reserve = 0;
+    if (t.reserve_subkind != nullptr)
+        for (const auto& e : card.residency_snapshot())
+            if (e.family == fam && e.subkind == t.reserve_subkind)
+                reserve = std::max(reserve, e.bytes);
+
+    const std::size_t formula_px =
+        card.host_pixels(t.gate_bpp, reserve, t.reserve_fallback);
+    if (formula_px == SIZE_MAX) return 0;   // no arena → advertise nothing
+    // host_pixels answered budget/bpp, so the budget it used is recoverable
+    // without a second accounting: the measured term must fit the SAME bytes.
+    const auto budget = static_cast<std::size_t>(
+        static_cast<double>(formula_px) * t.gate_bpp);
+    const std::size_t measured_px =
+        planner_measured_feasible_pixels(fam.c_str(), budget);
+    return std::min<std::size_t>(std::max(formula_px, measured_px),
+                                 kPixelCeiling);
+}
+
+std::vector<std::pair<std::string, std::size_t>>
+Dispatcher::worker_family_pixels(int worker_index) const {
+    std::vector<std::pair<std::string, std::size_t>> out;
+    if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size()))
+        return out;
+    const auto& w = workers_[worker_index];
+    if (w->warming_up.load()) return out;
+    std::shared_lock lk(w->gpu_mu);
+    for (const ModelFamily f : FamilyRegistry::instance().families()) {
+        const FamilyTraits& t = FamilyRegistry::instance().get(f);
+        if (t.gate_bpp <= 0.0) continue;
+        // One row per capability the worker actually derives — the bot routes
+        // by capability strings, and the plain/_hires pair share a ceiling.
+        for (const auto& cap : t.capabilities) {
+            if (w->gpu.capabilities_derived.count(cap) == 0) continue;
+            const std::size_t px =
+                worker_family_pixel_ceiling_locked(*w, t, t.defining_stage);
+            if (px > 0) out.emplace_back(cap, px);
+        }
+    }
+    return out;
 }
 
 Dispatcher::PixelLimits Dispatcher::pixel_limits() const

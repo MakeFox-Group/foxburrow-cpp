@@ -67,6 +67,16 @@ public:
     [[nodiscard]] std::optional<ProfileStats>
     worst_for_family(const std::string& family) const;
 
+    // The advertisement's measured term (plan §5.2, D14): the largest pixel
+    // bucket for this family where reality has COMPLETED work whose worst
+    // per-stage p95 fits `budget` — and so has every measured bucket below
+    // it (monotone-safe: a smaller geometry that does NOT fit vetoes the
+    // larger, because advertising N pixels admits every job under N).
+    // Native samples win per (stage, bucket); fleet fills only the gaps.
+    // Bucket 0 (geometry-free stages) never binds. 0 = nothing measured fits.
+    [[nodiscard]] std::size_t
+    max_feasible_pixels(const std::string& family, std::uint64_t budget) const;
+
     [[nodiscard]] std::size_t keys() const noexcept { return by_key_.size(); }
     [[nodiscard]] std::size_t samples() const noexcept { return total_; }
 

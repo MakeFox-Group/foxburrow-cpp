@@ -95,6 +95,21 @@ std::size_t profiled_working_set(const char* family, const char* stage,
 
 }  // namespace
 
+std::size_t planner_measured_feasible_pixels(const char* family,
+                                             std::size_t budget_bytes) {
+    if (family == nullptr || budget_bytes == 0) return 0;
+    ProfileCache& pc = profiles();
+    std::lock_guard<std::mutex> lk(pc.mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (!pc.ever || now - pc.loaded > std::chrono::seconds(60)) {
+        pc.store = planner::ProfileStore{};
+        pc.store.load_directory("data/profiles");
+        pc.loaded = now;
+        pc.ever   = true;
+    }
+    return pc.store.max_feasible_pixels(family, budget_bytes);
+}
+
 ShadowVerdict planner_shadow_observe(int device, const char* family,
                                      const char* stage, std::size_t need_bytes,
                                      Gpu& card, std::size_t pixels) {

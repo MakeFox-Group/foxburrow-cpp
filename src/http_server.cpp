@@ -1971,6 +1971,17 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
         } catch (const std::exception&) { /* index race during shutdown */ }
         g["caps"]       = std::move(gcaps);
         g["max_pixels"] = dispatcher.worker_generate_pixels(wi);
+        // D14's replacement, additive: per-FAMILY ceilings from each family's
+        // OWN registered coefficient + the fleet's measured feasibility.
+        // max_pixels stays for compatibility (bot reads it today); a bot that
+        // knows this field routes anima/zimage/flux2 by their own arithmetic
+        // instead of SDXL's.
+        {
+            nlohmann::json fam_px = nlohmann::json::object();
+            for (const auto& [cap, px] : dispatcher.worker_family_pixels(wi))
+                fam_px[cap] = px;
+            g["family_max_pixels"] = std::move(fam_px);
+        }
         // Active-model signal: the label the GPU's current unit of work is on
         // (empty when idle) and how long it's been running. The bot reads
         // `active_model` + cross-references `loaded_models`: present-and-active

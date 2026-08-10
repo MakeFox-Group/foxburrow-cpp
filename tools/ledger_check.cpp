@@ -193,6 +193,41 @@ void test_price_eviction() {
     check(l.unpin(cold, "stage"), "unpin");
 }
 
+// Advertisement's measured term: largest measured bucket that fits, with a
+// smaller non-fitting bucket vetoing (advertising N admits everything < N).
+void test_max_feasible_pixels() {
+    foxburrow::planner::ProfileStore ps;
+    auto row = [&](const char* fam, const char* stage, std::size_t px,
+                   std::uint64_t peak) {
+        ps.ingest_line(std::string("{\"family\":\"") + fam + "\",\"stage\":\"" +
+                       stage + "\",\"pixels\":" + std::to_string(px) +
+                       ",\"live_peak\":" + std::to_string(peak) +
+                       ",\"dur_ms\":100}");
+    };
+    // sdxl: 1 MP denoise 6 GiB, 4 MP denoise 20 GiB, 4 MP decode 22 GiB.
+    row("sdxl", "sdxl_denoise_base", 1048576, 6ull << 30);
+    row("sdxl", "sdxl_denoise_base", 4194304, 20ull << 30);
+    row("sdxl", "sdxl_vae_decode_final", 4194304, 22ull << 30);
+    check(ps.max_feasible_pixels("sdxl", 30ull << 30) == 4194304,
+          "roomy budget reaches the largest measured bucket");
+    // 10 GiB: 4 MP binds at 22 GiB (worst stage), 1 MP fits.
+    check(ps.max_feasible_pixels("sdxl", 10ull << 30) == 1048576,
+          "worst stage per bucket binds");
+    check(ps.max_feasible_pixels("sdxl", 1ull << 30) == 0,
+          "nothing measured fits a tiny budget");
+    check(ps.max_feasible_pixels("anima", 30ull << 30) == 0,
+          "unmeasured family answers 0 (formula governs)");
+    // Monotone veto: a mid bucket that exceeds the budget caps the answer
+    // even when a larger bucket measured smaller (noise / different mix).
+    row("sdxl", "sdxl_denoise_base", 2097152, 28ull << 30);
+    check(ps.max_feasible_pixels("sdxl", 24ull << 30) == 1048576,
+          "smaller non-fitting bucket vetoes larger fitting one");
+    // Geometry-free rows (bucket 0) never bind.
+    row("sdxl", "sdxl_text_encode", 0, 60ull << 30);
+    check(ps.max_feasible_pixels("sdxl", 30ull << 30) >= 1048576,
+          "bucket-0 stages do not veto");
+}
+
 // The extracted brain both Ledger::price_eviction and the daemon's
 // evict_unpinned_for consult — tested bare, since the daemon path has no
 // host harness of its own.
@@ -431,6 +466,7 @@ int main() {
     test_profile_store();
     test_price_eviction();
     test_price_cover();
+    test_max_feasible_pixels();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

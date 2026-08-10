@@ -78,11 +78,24 @@ struct FamilyTraits {
     // round 4: the daemon answered a different question than the one asked, with
     // no error and no log line.
     //
-    // LAST FIELD ON PURPOSE. Every register_family() call is positional
-    // aggregate initialisation, so inserting this mid-struct would silently
+    // FIELDS APPEND AT THE END. Every register_family() call is positional
+    // aggregate initialisation, so inserting mid-struct would silently
     // shift every later member; at the end, the existing registrations keep the
     // `true` default and only the two that differ have to say so.
     bool accepts_init_image = true;
+
+    // ---- Pixel-ceiling advertisement (D14, plan §5.2) --------------------
+    // Working-set bytes per output pixel at the defining stage — the SAME
+    // vram_coeff gate coefficient admission uses, so advertisement and
+    // admission answer from one arithmetic. 0 (the default) = this family
+    // advertises no pixels-only ceiling: video geometry is token-gated per
+    // claim, and a single pixel figure for it would be a lie.
+    double gate_bpp = 0.0;
+    // The weights the STATIC ceiling holds back for the family to run at all:
+    // the largest resident copy of `reserve_subkind` (spelled exactly as
+    // residency spells it), else reserve_fallback when none is resident.
+    const char* reserve_subkind = nullptr;
+    std::size_t reserve_fallback = 0;
 };
 
 class FamilyRegistry {

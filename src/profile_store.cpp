@@ -5,8 +5,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 
 namespace foxburrow::planner {
 
@@ -133,6 +135,42 @@ ProfileStore::lookup_any(const std::string& stage, const std::string& family) co
     (void)suffix;
     if (!found) return std::nullopt;
     return best;
+}
+
+std::size_t ProfileStore::max_feasible_pixels(const std::string& family,
+                                              std::uint64_t budget) const {
+    // (stage/bucket) -> p95, native keyspace shadowing fleet.
+    std::unordered_map<std::string, std::uint64_t> p95_of;
+    for (const std::string prefix : {std::string(), std::string("fleet:")}) {
+        const std::string want = prefix + family + "/";
+        for (const auto& [key, series] : by_key_) {
+            if (key.rfind(want, 0) != 0) continue;
+            if (series.live_peak.empty()) continue;
+            const std::string tail = key.substr(want.size());   // stage/bucket
+            if (!prefix.empty() && p95_of.count(tail)) continue; // native won
+            p95_of[tail] = percentile(series.live_peak, 0.95);
+        }
+    }
+    // Worst stage per bucket.
+    std::map<std::uint32_t, std::uint64_t> worst;   // ordered: monotone walk
+    for (const auto& [tail, p95] : p95_of) {
+        const auto slash = tail.rfind('/');
+        if (slash == std::string::npos) continue;
+        const std::uint32_t bucket = static_cast<std::uint32_t>(
+            std::strtoul(tail.c_str() + slash + 1, nullptr, 10));
+        if (bucket == 0) continue;                  // geometry-free stages
+        auto& w = worst[bucket];
+        w = std::max(w, p95);
+    }
+    // Largest bucket that fits AND has no smaller measured bucket that
+    // doesn't: admission under an advertised N includes every job below N.
+    std::uint32_t best = 0;
+    for (const auto& [bucket, p95] : worst) {
+        if (p95 > budget) break;
+        best = bucket;
+    }
+    constexpr std::size_t kStep = 262144;
+    return static_cast<std::size_t>(best) * kStep;
 }
 
 std::optional<ProfileStats>

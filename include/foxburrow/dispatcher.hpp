@@ -465,6 +465,15 @@ private:
     static std::size_t worker_pixel_ceiling_locked(const Worker& w,
                                                    const char* op_tag);
 
+    // The family-generic form (D14): the SAME budget formula fed by the
+    // family's OWN registered gate coefficient and weights reserve
+    // (FamilyTraits), raised to what the fleet's profiles have measured as
+    // actually completable within the same budget. Returns 0 for families
+    // that advertise no pixels-only ceiling (gate_bpp == 0), cards without
+    // residency, or denied ops. Caller must hold w.gpu_mu (shared).
+    static std::size_t worker_family_pixel_ceiling_locked(
+        const Worker& w, const struct FamilyTraits& t, const char* op_tag);
+
 public:
     // Install a callback fired whenever something happens that
     // would warrant a status_update push (worker quarantined,
@@ -707,6 +716,15 @@ public:
     // card. Returns 0 if the card can't host SDXL at all, the op is denied, or
     // the index is out of range / the card is warming up.
     std::size_t worker_generate_pixels(int worker_index) const;
+
+    // Per-card, per-FAMILY pixel ceilings (D14): one {capability → pixels}
+    // row for every registered family that advertises a gate coefficient and
+    // whose capability this worker derives. Same budget arithmetic as
+    // worker_generate_pixels but with the family's own coefficient and
+    // reserve, raised to the fleet-measured feasible geometry. Empty on
+    // out-of-range / warming workers.
+    std::vector<std::pair<std::string, std::size_t>>
+    worker_family_pixels(int worker_index) const;
 
     // ----- Model residency tracker (phase 4 of the operator-level
     // scheduler rewrite). The placement engine (phase 5) calls

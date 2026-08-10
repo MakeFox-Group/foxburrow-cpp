@@ -24,7 +24,11 @@ void register_builtin_families(FamilyRegistry& r) {
         {S::SdxlUnet, S::SdxlClipG, S::SdxlClipL, S::SdxlVae},
         [](const GpuClass&) {
             return (5100ull + 1400 + 250 + 340) * MiB;
-        }});
+        },
+        /*accepts_init_image=*/true,
+        // Advertisement: same gate coefficient as admission; residency spells
+        // the SDXL UNet subkind "unet" (sdxl_component_owner.cpp).
+        vram_coeff::kSdxlUnetGateBpp, "unet", vram_coeff::kSdxlUnetReserveBytes});
 
     // ---- SD15 ------------------------------------------------------------
     r.register_family({
@@ -43,7 +47,12 @@ void register_builtin_families(FamilyRegistry& r) {
         [](const GpuClass& gc) {
             const std::size_t dit = gc.fp8_tensorcores ? 2441ull * MiB : 4016ull * MiB;
             return dit + 1137 * MiB /*qwen3-0.6b*/ + 507 * MiB /*vae*/;
-        }});
+        },
+        /*accepts_init_image=*/true,
+        // Reserve fallback is the bf16 (worst) DiT: the ceiling is static and
+        // card-blind here, and under-advertising a little on fp8 cards beats
+        // over-advertising on the cards that dequantise.
+        vram_coeff::kAnimaDitGateBpp, "anima_dit", 4016ull * MiB});
 
     // ---- Z-Image ---------------------------------------------------------
     // NOTE the Qwen3 figure: the switch this replaces used a hardcoded 4000
@@ -56,7 +65,9 @@ void register_builtin_families(FamilyRegistry& r) {
             return vram_coeff::kZImageDitReserveBytes +
                    vram_coeff::kZImageQwen3WeightsBytes;
         },
-        /*accepts_init_image=*/false});   // zimage_pipeline.cpp: 0 references
+        /*accepts_init_image=*/false,   // zimage_pipeline.cpp: 0 references
+        vram_coeff::kZImageDitGateBpp, "s3_dit",
+        vram_coeff::kZImageDitReserveBytes});
 
     // ---- Flux2 -----------------------------------------------------------
     r.register_family({
@@ -65,7 +76,9 @@ void register_builtin_families(FamilyRegistry& r) {
         [](const GpuClass&) {
             return vram_coeff::kFlux2DitReserveBytes + 4000ull * MiB;
         },
-        /*accepts_init_image=*/false});   // flux2_pipeline.cpp: 0 references
+        /*accepts_init_image=*/false,   // flux2_pipeline.cpp: 0 references
+        vram_coeff::kFlux2DitGateBpp, "flux2_dit",
+        vram_coeff::kFlux2DitReserveBytes});
 
     // ---- LTX -------------------------------------------------------------
     // Gemma dominates and does NOT stream; the DiT does. NVFP4 stays PACKED

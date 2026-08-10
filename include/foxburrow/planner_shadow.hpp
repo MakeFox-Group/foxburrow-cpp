@@ -28,6 +28,13 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
                                      const char* stage, std::size_t need_bytes,
                                      Gpu& card, std::size_t pixels = 0);
 
+// The advertisement's measured term (D14): the largest pixel bucket at which
+// the fleet's profiles say a `family` job fits `budget_bytes` — see
+// ProfileStore::max_feasible_pixels. Served from the same 60 s-cached store
+// the shadow admissions read. 0 = nothing measured fits (formula governs).
+std::size_t planner_measured_feasible_pixels(const char* family,
+                                             std::size_t budget_bytes);
+
 // Release a shadow reservation (stage over). Safe on 0 / unknown ids.
 // In authority mode this also pumps the queue and wakes granted waiters.
 void planner_shadow_release(int device, std::uint64_t id);

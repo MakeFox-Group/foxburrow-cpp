@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
 #include "foxburrow/upscale_op.hpp"
@@ -161,7 +162,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     torch::Tensor up = up_res.img01;
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard guard(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     const auto t3 = std::chrono::steady_clock::now();
     out.forward_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count();
@@ -203,7 +204,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     img01.reset();
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard guard(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
         c10::cuda::CUDACachingAllocator::emptyCache();
     }
     return out;

@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/tagger_cache.hpp"
 
 #include "foxburrow/image_io.hpp"
@@ -153,7 +154,7 @@ torch::Tensor PILOT2Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
         // Fence the TAGGER's device explicitly. A bare synchronize() syncs the
         // current device, which off the runner thread may not be the tagger's
         // device → the forward's stream is never actually fenced.
-        if (device.is_cuda()) torch::cuda::synchronize(device.index());
+        if (device.is_cuda()) at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     return probs.to(torch::kFloat32).cpu().contiguous();
 }
@@ -197,7 +198,7 @@ torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
         // Fence the TAGGER's device explicitly (see PILOT2 path): a bare
         // synchronize() syncs the current device, which off the runner thread
         // may not be the tagger's device → the forward's stream isn't fenced.
-        if (device.is_cuda()) torch::cuda::synchronize(device.index());
+        if (device.is_cuda()) at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     // JTP-3 outputs raw logits. Apply sigmoid → [0, 1], then the RR Hydra
     // display rescale `2σ-1` that the official HF demo uses (app.py:

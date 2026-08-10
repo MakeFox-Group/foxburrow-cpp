@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/stage.hpp"
 
 #include "foxburrow/event_bus.hpp"
@@ -551,7 +552,7 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
             t = t.to(want_device, /*non_blocking=*/true);
             if (want_device.is_cuda()) {
                 c10::cuda::CUDAGuard g(want_device);
-                torch::cuda::synchronize(want_device.index());
+                at::cuda::getCurrentCUDAStream(want_device.index()).synchronize();
             }
         } catch (...) {
             lk.lock();

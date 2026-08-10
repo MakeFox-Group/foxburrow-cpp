@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/birefnet.hpp"
 
 #include "foxburrow/image_io.hpp"
@@ -472,7 +473,7 @@ LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
     model->eval();
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     const std::size_t alloc_after = allocated_bytes_on(device);
     const std::size_t measured = std::max(

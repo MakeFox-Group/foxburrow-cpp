@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/image_ops.hpp"
 
@@ -144,7 +145,7 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
 
         if (want_measure) {
             c10::cuda::CUDAGuard g(device);
-            torch::cuda::synchronize(didx);
+            at::cuda::getCurrentCUDAStream(didx).synchronize();
             const std::size_t resv_after  = cca::getDeviceStats(didx).reserved_bytes[0].current;
             const std::size_t alloc_after = cca::getDeviceStats(didx).allocated_bytes[0].current;
             // forward_image routed into the retained private pool; the RESERVED-bytes
@@ -232,7 +233,7 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
             auto outs = loaded.model->forward(inp);
             if (device.is_cuda()) {
                 c10::cuda::CUDAGuard g(device);
-                torch::cuda::synchronize(device.index());
+                at::cuda::getCurrentCUDAStream(device.index()).synchronize();
             }
             return outs.back().squeeze(0).squeeze(0);
         };
@@ -254,7 +255,7 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
     logit.reset();
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
         c10::cuda::CUDACachingAllocator::emptyCache();
     }
     const std::uint8_t* a   = alpha.data_ptr<std::uint8_t>();

@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/vae_cache.hpp"
 
 #include "foxburrow/dtype.hpp"
@@ -140,9 +141,9 @@ protected:
         // the row agree on who is in there.
         fb::WeightTenantScope _fb_tenant(component_tenant(label_, subkind_));
         allocate_storage_on(**model, dev, dtype_);
-        if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); torch::cuda::synchronize(dev.index()); }
+        if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
         auto stats = loader_(*model, dev, dtype_);
-        if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); torch::cuda::synchronize(dev.index()); }
+        if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
         const auto after = allocated_bytes_on(dev);
 
         const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;

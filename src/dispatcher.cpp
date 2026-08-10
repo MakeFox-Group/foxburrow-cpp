@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
@@ -292,7 +293,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                     {
                         c10::cuda::CUDAGuard g(w->device);
                         auto tagger = global_tagger_cache().get(m, w->device);
-                        torch::cuda::synchronize(w->device.index());
+                        at::cuda::getCurrentCUDAStream(w->device.index()).synchronize();
                         auto dummy = torch::zeros({64, 64, 4},
                             torch::TensorOptions().dtype(at::kByte).device(torch::kCPU));
                         // Measure the tagger forward's transient peak HERE, at
@@ -324,7 +325,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                         std::size_t free_before = 0, total_b = 0;
                         cudaMemGetInfo(&free_before, &total_b);
                         (void)tagger->forward_image(dummy, w->device, c10::kHalf);
-                        torch::cuda::synchronize(w->device.index());
+                        at::cuda::getCurrentCUDAStream(w->device.index()).synchronize();
                         const std::size_t resv_after = cca::getDeviceStats(didx).reserved_bytes[0].current;
                         std::size_t free_after = 0;
                         cudaMemGetInfo(&free_after, &total_b);
@@ -364,7 +365,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                     {
                         c10::cuda::CUDAGuard g(w->device);
                         (void)global_upscaler_cache().get(m, w->device);
-                        torch::cuda::synchronize(w->device.index());
+                        at::cuda::getCurrentCUDAStream(w->device.index()).synchronize();
                     }
                     spdlog::info("dispatcher: upscaler '{}' ready on {}",
                                  m, w->device.str());
@@ -383,7 +384,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                     {
                         c10::cuda::CUDAGuard g(w->device);
                         (void)global_bgremover_cache().get(m, w->device);
-                        torch::cuda::synchronize(w->device.index());
+                        at::cuda::getCurrentCUDAStream(w->device.index()).synchronize();
                     }
                     spdlog::info("dispatcher: bgremover '{}' ready on {}",
                                  m, w->device.str());

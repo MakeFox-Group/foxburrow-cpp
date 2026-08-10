@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/pipeline.hpp"
 
@@ -1900,7 +1901,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 z_scaled = z_scaled.to(device, /*non_blocking=*/true);
                 if (device.is_cuda()) {
                     c10::cuda::CUDAGuard g(device);
-                    torch::cuda::synchronize(device.index());
+                    at::cuda::getCurrentCUDAStream(device.index()).synchronize();
                 }
                 const auto ms_back = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_back).count();
@@ -2610,7 +2611,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         const auto& dev = mgr.device();
         if (dev.is_cuda()) {
             c10::cuda::CUDAGuard g(dev);
-            torch::cuda::synchronize(dev.index());
+            at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
         }
     };
     sync_unet_dev();

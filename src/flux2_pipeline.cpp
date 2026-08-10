@@ -323,7 +323,7 @@ struct Flux2Pipeline::Impl {
                 }
                 if (dev.is_cuda()) {
                     c10::cuda::CUDAGuard g(dev);
-                    torch::cuda::synchronize(dev.index());
+                    at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
                 }
                 auto t1 = std::chrono::steady_clock::now();
                 spdlog::info("  [Qwen3-8B] resident-load {}ms (params={}, MB={:.1f}); layers streamed on demand",
@@ -426,7 +426,7 @@ struct Flux2Pipeline::Impl {
                     }
                     if (dev.is_cuda()) {
                         c10::cuda::CUDAGuard g(dev);
-                        torch::cuda::synchronize(dev.index());
+                        at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
                     }
                     auto t1 = std::chrono::steady_clock::now();
                     spdlog::info("  [Flux2 DiT] resident-load {}ms (params={}); blocks streamed on demand",
@@ -850,7 +850,7 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
     auto img = impl_->vae->decode(z);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard sg(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
 
     // Let go of this pipeline's handle so the component becomes EVICTABLE

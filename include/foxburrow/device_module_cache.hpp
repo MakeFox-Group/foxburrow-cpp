@@ -39,6 +39,7 @@
 // per-device tagger MemPool and the upscaler graceful-fallback resolve() stay in
 // their own caches — they are orthogonal to this bookkeeping.
 
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/gpus.hpp"
@@ -197,7 +198,7 @@ public:
         }
         if (device.is_cuda()) {
             c10::cuda::CUDAGuard g(device);
-            torch::cuda::synchronize(device.index());
+            at::cuda::getCurrentCUDAStream(device.index()).synchronize();
         }
         const auto after = allocated_bytes_on(device);
         const std::size_t delta_bytes = (after > before) ? (after - before) : 0;

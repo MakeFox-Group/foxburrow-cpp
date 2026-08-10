@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 
@@ -116,7 +117,7 @@ void load_with_mapper(ModuleT& m, SafetensorsFile& w,
     auto sync_device = [&]{
         if (device.is_cuda()) {
             c10::cuda::CUDAGuard g(device);
-            torch::cuda::synchronize(device.index());
+            at::cuda::getCurrentCUDAStream(device.index()).synchronize();
         }
     };
     auto t0 = std::chrono::steady_clock::now();
@@ -534,7 +535,7 @@ struct ZImagePipeline::Impl {
                 }
                 if (dev.is_cuda()) {
                     c10::cuda::CUDAGuard g(dev);
-                    torch::cuda::synchronize(dev.index());
+                    at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
                 }
                 auto t1 = std::chrono::steady_clock::now();
                 spdlog::info("  [Qwen3] resident-load {}ms (params={}, MB={:.1f}); layers streamed on demand",
@@ -669,7 +670,7 @@ struct ZImagePipeline::Impl {
                 auto stats = load_state_dict(*m, *src, filtered, dev, dt);
                 if (dev.is_cuda()) {
                     c10::cuda::CUDAGuard g(dev);
-                    torch::cuda::synchronize(dev.index());
+                    at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
                 }
                 auto t1 = std::chrono::steady_clock::now();
                 spdlog::info("  [S3-DiT] resident-load {} ms (params={}, MB={:.1f}); blocks streamed on demand",
@@ -933,7 +934,7 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
     auto text_hidden = qwen->encode_penultimate(input_ids);  // [1, T, 2560]
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     auto t_enc1 = std::chrono::steady_clock::now();
     {
@@ -1171,7 +1172,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     }
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     auto t_dn1 = std::chrono::steady_clock::now();
     // Flush the at-output LoRA apply time accrued across the forward (interleaved per-block per-step) as
@@ -1327,7 +1328,7 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
     }
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     // The same two probes SDXL logs around its decode, and for the same reason:
     // a black frame is either a dead latent or a dead decoder, and without

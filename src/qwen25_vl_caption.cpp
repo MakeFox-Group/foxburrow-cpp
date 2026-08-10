@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/qwen25_vl_caption.hpp"
 
 #include "foxburrow/image_io.hpp"
@@ -124,7 +125,7 @@ Qwen25VLCaptioner::build_from_shards(ShardSet&& ss, torch::Device device) {
         ? c10::optional<c10::Device>(device) : c10::nullopt);
     llm->load_from(ss.shards, device, at::kBFloat16);
     vision->load_from(ss.shards, device, at::kBFloat16);
-    if (device.is_cuda()) torch::cuda::synchronize(device.index());
+    if (device.is_cuda()) at::cuda::getCurrentCUDAStream(device.index()).synchronize();
 
     return std::unique_ptr<Qwen25VLCaptioner>(
         new Qwen25VLCaptioner(std::move(llm), std::move(vision),

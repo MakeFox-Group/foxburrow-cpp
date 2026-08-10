@@ -2,6 +2,7 @@
 #include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
 
 #include <cmath>   // std::isnan in the uniform-output tripwire
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/sdxl_helpers.hpp"
 
 #include "foxburrow/esrgan_common.hpp"
@@ -179,7 +180,7 @@ torch::Tensor sdxl_vae_decode_to_image(
     auto vae_t0 = std::chrono::steady_clock::now();
     if (mgr.device().is_cuda()) {
         c10::cuda::CUDAGuard g(mgr.device());
-        torch::cuda::synchronize(mgr.device().index());
+        at::cuda::getCurrentCUDAStream(mgr.device().index()).synchronize();
     }
     report_active_stage(decode_device, PipelineStage::Decoding);
 
@@ -220,7 +221,7 @@ torch::Tensor sdxl_vae_decode_to_image(
                 })();
             if (mgr.device().is_cuda()) {
                 c10::cuda::CUDAGuard g(mgr.device());
-                torch::cuda::synchronize(mgr.device().index());
+                at::cuda::getCurrentCUDAStream(mgr.device().index()).synchronize();
             }
             return result;
         };
@@ -265,7 +266,7 @@ torch::Tensor sdxl_vae_decode_to_image(
         auto x_latent_aux = x_latent.to(decode_device, /*non_blocking=*/true);
         if (decode_device.is_cuda()) {
             c10::cuda::CUDAGuard g(decode_device);
-            torch::cuda::synchronize(decode_device.index());
+            at::cuda::getCurrentCUDAStream(decode_device.index()).synchronize();
         }
         const auto ms_xfer = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_xfer_start).count();
@@ -315,7 +316,7 @@ torch::Tensor sdxl_vae_decode_to_image(
                                    tile_overlap, aux_tile_batch);
             if (decode_device.is_cuda()) {
                 c10::cuda::CUDAGuard g(decode_device);
-                torch::cuda::synchronize(decode_device.index());
+                at::cuda::getCurrentCUDAStream(decode_device.index()).synchronize();
             }
             // The cross-GPU aux path hard-codes batch 1, but only do_local_decode
             // wrote sdxl_tile_batch back — so the summary below named the
@@ -348,7 +349,7 @@ torch::Tensor sdxl_vae_decode_to_image(
             img = img.to(mgr.device(), /*non_blocking=*/true);
             if (mgr.device().is_cuda()) {
                 c10::cuda::CUDAGuard g(mgr.device());
-                torch::cuda::synchronize(mgr.device().index());
+                at::cuda::getCurrentCUDAStream(mgr.device().index()).synchronize();
             }
             const auto ms_back = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_back_start).count();
@@ -461,7 +462,7 @@ EsrganResult sdxl_esrgan_upscale(
         img01_for_esrgan = img01.to(esrgan_dev, /*non_blocking=*/true);
         if (esrgan_dev.is_cuda()) {
             c10::cuda::CUDAGuard g(esrgan_dev);
-            torch::cuda::synchronize(esrgan_dev.index());
+            at::cuda::getCurrentCUDAStream(esrgan_dev.index()).synchronize();
         }
         auto ms_xfer = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_xfer).count();
@@ -623,7 +624,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
         // cudaDeviceSynchronize().
         if (mgr.device().is_cuda()) {
             c10::cuda::CUDAGuard g(mgr.device());
-            torch::cuda::synchronize(mgr.device().index());
+            at::cuda::getCurrentCUDAStream(mgr.device().index()).synchronize();
         }
         // Tile-fallback OOM recovery — same pattern as decode above.
         int cur_T = sdxl_tile_size;
@@ -643,7 +644,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
                                                 /*tile_batch=*/cur_B);
                 if (mgr.device().is_cuda()) {
                     c10::cuda::CUDAGuard g(mgr.device());
-                    torch::cuda::synchronize(mgr.device().index());
+                    at::cuda::getCurrentCUDAStream(mgr.device().index()).synchronize();
                 }
                 done = true;
             } catch (const c10::OutOfMemoryError& e) {
@@ -668,7 +669,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
         enc_tile_batch = cur_B;
         if (mgr.device().is_cuda()) {
             c10::cuda::CUDAGuard g(mgr.device());
-            torch::cuda::synchronize(mgr.device().index());
+            at::cuda::getCurrentCUDAStream(mgr.device().index()).synchronize();
         }
     } else {
         LoadedVAE handle;
@@ -686,7 +687,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
                                         /*tile=*/sdxl_tile_size,
                                         /*overlap=*/tile_overlap,
                                         /*tile_batch=*/enc_tile_batch);
-        torch::cuda::synchronize(encode_dev.index());
+        at::cuda::getCurrentCUDAStream(encode_dev.index()).synchronize();
     }
     auto enc_t1 = std::chrono::steady_clock::now();
     spdlog::info("hires-fix VAE.encode: {} ms on {}",

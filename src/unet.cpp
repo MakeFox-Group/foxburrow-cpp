@@ -1,3 +1,4 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/unet.hpp"
 
 #include "foxburrow/dit_common.hpp"
@@ -782,7 +783,7 @@ SDXLUNet build_unet_from_safetensors(SafetensorsFile& weights, torch::Device dev
     m->to(device, dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     auto t_load = std::chrono::steady_clock::now();
     auto stats = load_state_dict_with_prefix(
@@ -791,7 +792,7 @@ SDXLUNet build_unet_from_safetensors(SafetensorsFile& weights, torch::Device dev
         device, dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
+        at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     auto t_done = std::chrono::steady_clock::now();
 

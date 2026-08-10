@@ -330,6 +330,20 @@ void CardResidency::unpin(TenantId t) {
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->unpin_tenant(tenant);
 }
 
+std::uint64_t CardResidency::tenant_generation(TenantId t) const {
+    std::string tenant;
+    {
+        DeviceState& s = state(device_);
+        std::lock_guard<std::mutex> lk(s.mu);
+        auto it = s.rows.find(t);
+        if (it == s.rows.end()) return 0;
+        tenant = it->second.e.tenant;
+    }
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_))
+        return a->tenant_generation(tenant);
+    return 0;
+}
+
 bool CardResidency::is_pinned(TenantId t) const {
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);
@@ -384,6 +398,11 @@ TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
         // how the old version came to release pins it never took when a throw
         // unwound it partway through the set.
         held_.push_back(t);
+        // SNAPSHOT THE OCCUPANCY GENERATION. Compared at release; a change
+        // proves the slot's bytes were replaced while this guard held a pin on
+        // them, which is the failure that reads as healthy inputs and a nan
+        // output. See the check in release().
+        gens_.push_back(r.tenant_generation(t));
     }
 }
 
@@ -402,10 +421,32 @@ void TenancyPins::adopt(int device, TenantId t) {
 TenancyPins::~TenancyPins() { release(); }
 
 void TenancyPins::release() noexcept {
-    if (device_ < 0 || held_.empty()) { held_.clear(); return; }
+    if (device_ < 0 || held_.empty()) { held_.clear(); gens_.clear(); return; }
     auto& r = residency_of(device_);
-    for (const TenantId t : held_) r.unpin(t);
+    for (std::size_t i = 0; i < held_.size(); ++i) {
+        const TenantId t = held_[i];
+        // THE CHECK. A pin is supposed to make refill impossible, so a
+        // generation that moved while we held one is not a performance note --
+        // it is proof that a live stage read bytes belonging to something else,
+        // and it is the difference between "the output was nan" and knowing WHY.
+        //
+        // Reported per tenant, with both generations, so the refill line that
+        // did it can be found: [fb-slot] logs lane, key and gen on every refill.
+        if (i < gens_.size()) {
+            const std::uint64_t before = gens_[i];
+            const std::uint64_t now    = r.tenant_generation(t);
+            if (before != 0 && now != 0 && before != now) {
+                spdlog::error("[fb-slot] dev={} PINNED TENANT WAS REFILLED UNDER A "
+                              "LIVE STAGE — token={} generation {} -> {}. The stage "
+                              "that held this pin read another model's weights; its "
+                              "output is not trustworthy.",
+                              device_, static_cast<unsigned long long>(t), before, now);
+            }
+        }
+        r.unpin(t);
+    }
     held_.clear();
+    gens_.clear();
 }
 
 }  // namespace foxburrow

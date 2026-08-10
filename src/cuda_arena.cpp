@@ -641,6 +641,9 @@ bool WeightSlot::begin_fill(std::string tenant) noexcept {
     // same module, so every tensor lands on the address it had last time.
     bump_  = 0;
     tenant_ = std::move(tenant);
+    // The bytes now mean something else. Anything holding a reference to what
+    // was here is holding garbage, and generation() is how it finds out.
+    ++gen_;
     return refill;
 }
 
@@ -648,6 +651,7 @@ bool WeightSlot::release() noexcept {
     if (pins_ > 0) return false;
     tenant_.clear();
     bump_ = 0;
+    ++gen_;
     return true;
 }
 
@@ -1083,6 +1087,14 @@ std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
 // loudest line in a video run. A diagnostic that cries wolf on the normal path
 // costs more than no diagnostic: it sends the next person hunting a leak that
 // is not there, past the real problem.
+std::uint64_t Arena::tenant_generation(const std::string& tenant) const noexcept {
+    if (!carved() || tenant.empty()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& sl : slots_)
+        if (sl.occupied() && sl.tenant() == tenant) return sl.generation();
+    return 0;
+}
+
 void Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
     if (!carved() || tenant.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);

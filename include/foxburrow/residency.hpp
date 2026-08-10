@@ -172,6 +172,10 @@ public:
     // Pins keep a tenancy alive across a stage. A pinned slot refuses refill,
     // which is what makes "evict then fill" safe rather than hopeful.
     void pin(TenantId t);
+    // Occupancy generation of this token's slot, 0 if it holds none (a
+    // band-backed component, or a row with no slot). Used by TenancyPins to
+    // detect a refill that happened under a live stage.
+    [[nodiscard]] std::uint64_t tenant_generation(TenantId t) const;
     void unpin(TenantId t);
     [[nodiscard]] bool is_pinned(TenantId t) const;
     [[nodiscard]] std::vector<TenantId> pinned_tokens() const;
@@ -257,6 +261,10 @@ public:
 private:
     int                   device_ = -1;
     std::vector<TenantId> held_;
+    // Occupancy generation of each held tenant AT PIN TIME. Compared on release;
+    // a change proves the slot was refilled under a live stage. Parallel to
+    // held_ by index -- both are appended together and cleared together.
+    std::vector<std::uint64_t> gens_;
 };
 
 // ---------------------------------------------------------------------------

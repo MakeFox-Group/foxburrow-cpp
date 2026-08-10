@@ -414,6 +414,18 @@ public:
     [[nodiscard]] const std::string& tenant() const noexcept { return tenant_; }
     [[nodiscard]] std::uint32_t pins() const noexcept { return pins_; }
 
+    // OCCUPANCY GENERATION. Bumped every time this slot's BYTES stop meaning
+    // what they meant -- a fill, a release, a rename.
+    //
+    // Instrumentation with teeth: a forward that captures this when it pins and
+    // re-reads it when it unpins can PROVE whether the weights it was reading
+    // were replaced underneath it. Without it "the slot was refilled mid-forward"
+    // is a story told by correlating timestamps, and tonight that correlation
+    // came up empty while the output was still nan -- which is exactly the case
+    // where a guess is worth nothing and a counter is worth everything.
+    [[nodiscard]] std::uint64_t generation() const noexcept { return gen_; }
+    void bump_generation() noexcept { ++gen_; }
+
     // Hand out the next region. Same call order => same offsets, every time.
     [[nodiscard]] std::optional<Span> bump(std::size_t bytes) noexcept;
 
@@ -441,7 +453,7 @@ public:
     [[nodiscard]] std::uint32_t policy_pins() const noexcept { return policy_pins_; }
     // Re-label the occupant WITHOUT touching the bytes or the cursor. Used when
     // a fill is mutated in place into something else -- see Arena::rename_tenant.
-    void  rename(std::string tenant) noexcept { tenant_ = std::move(tenant); }
+    void  rename(std::string tenant) noexcept { tenant_ = std::move(tenant); ++gen_; }
     bool  release() noexcept;          // drop the tenant; refuses while pinned
     [[nodiscard]] bool owns(std::uintptr_t p) const noexcept { return span_.contains(p); }
 
@@ -452,6 +464,7 @@ private:
     std::string   tenant_;
     std::uint32_t pins_ = 0;
     std::uint32_t policy_pins_ = 0;
+    std::uint64_t gen_  = 0;
     Home          home_ = Home::Weights;
 };
 
@@ -727,6 +740,15 @@ public:
     // zero, the refill guard in plan_fill could never fire, and the first
     // caller to ask the arena for room mid-stage evicted the UNet out from under
     // a running denoise. It rendered black.
+    // The slot's occupancy generation for `tenant`, 0 if it holds no slot.
+    //
+    // Capture at pin, compare at unpin. A CHANGE means the bytes a live stage
+    // was reading were replaced while it read them -- the one failure that
+    // produces correct-looking numbers going in and nan coming out, which is
+    // precisely the shape this burrow keeps returning to users. Correlating log
+    // timestamps could not settle it; this can.
+    [[nodiscard]] std::uint64_t tenant_generation(const std::string& tenant) const noexcept;
+
     void pin_tenant(const std::string& tenant, bool policy = false) noexcept;
     void unpin_tenant(const std::string& tenant, bool policy = false) noexcept;
 

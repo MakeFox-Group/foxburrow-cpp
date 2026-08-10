@@ -124,10 +124,21 @@ inline void allocate_storage_on(torch::nn::Module& m,
                     may_fill = !res.has_tenancy(plan->must_evict)
                             || res.forget_label(plan->must_evict);
                     if (may_fill) {
-                        spdlog::info("[fb-slot] dev={} key=0x{:x} REFILL {} -> {} "
-                                     "({} MiB, no allocation)",
-                                     dev.index(), plan->key, plan->must_evict, tenant,
-                                     plan->slot_bytes >> 20);
+                        // SAY WHO WAS DISPLACED, FROM WHERE, AND AT WHAT
+                        // GENERATION. A refill is the moment a slot's bytes stop
+                        // meaning what they meant, so this line is the one that
+                        // has to be correlatable against a forward that came out
+                        // nan. Lane and generation are what make that possible:
+                        // "REFILL X -> Y" alone cannot tell you whether anything
+                        // was mid-read, and correlating bare timestamps against
+                        // stage windows is what failed to settle it tonight.
+                        spdlog::info("[fb-slot] dev={} lane={} key=0x{:x} REFILL "
+                                     "{} -> {} ({} MiB, no allocation, gen {} -> {})",
+                                     dev.index(), fb::current_lane(), plan->key,
+                                     plan->must_evict, tenant,
+                                     plan->slot_bytes >> 20,
+                                     arena->tenant_generation(plan->must_evict),
+                                     arena->tenant_generation(plan->must_evict) + 1);
                     } else {
                         // Fall back to a normal band allocation for this load.
                         // Slower and it costs real memory, but it is memory

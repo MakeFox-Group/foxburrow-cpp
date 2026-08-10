@@ -396,7 +396,13 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         clip_l_sig_    = copy.applied_lora_sig_ptr();
         clip_l_loaded_ = true;
     }
-    if (tok_clip_l_) card().touch_model(tok_clip_l_);
+    if (tok_clip_l_) {
+        card().touch_model(tok_clip_l_);
+        // Pin handoff (see load_pin_unet_): outside life_->m, released when
+        // a stage pin covering CLIP_L lands.
+        load_pin_clip_l_ = Gpus::instance().card(device_.index()).pin(
+            std::vector<TenantId>{tok_clip_l_});
+    }
     return clip_l_;
 }
 
@@ -427,7 +433,11 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         clip_g_sig_    = copy.applied_lora_sig_ptr();
         clip_g_loaded_ = true;
     }
-    if (tok_clip_g_) card().touch_model(tok_clip_g_);
+    if (tok_clip_g_) {
+        card().touch_model(tok_clip_g_);
+        load_pin_clip_g_ = Gpus::instance().card(device_.index()).pin(
+            std::vector<TenantId>{tok_clip_g_});
+    }
     return clip_g_;
 }
 
@@ -491,7 +501,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // pinning takes the residency lock, and an evictor holding it may be
         // about to take life_->m in the unload hook. Move-assign releases any
         // prior load pin on this lane.
-        load_pin_ = Gpus::instance().card(device_.index()).pin(
+        load_pin_unet_ = Gpus::instance().card(device_.index()).pin(
             std::vector<TenantId>{tok_unet_});
     }
     return unet_;
@@ -541,6 +551,9 @@ AutoencoderKL SDXLPipeline::get_vae() {
             "want_embedded_vae=false; ad-hoc embedded reload NYI)");
     }
     tok_vae_ = handle.token;   // remember for ensure_vram_for_stage / OOM active
+    if (tok_vae_)
+        load_pin_vae_ = Gpus::instance().card(device_.index()).pin(
+            std::vector<TenantId>{tok_vae_});
     return handle.model;
 }
 
@@ -562,7 +575,7 @@ void SDXLPipeline::release_unet_handle() {
     // first — released BEFORE life_->m for the same lock-order reason it
     // was taken outside it (unpin takes the residency lock an evictor may
     // hold while waiting on life_->m).
-    load_pin_ = TenancyPins{};
+    load_pin_unet_ = TenancyPins{};
     // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
     // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
     // lane's hard_teardown) and reads these exact fields — the holders, their
@@ -600,6 +613,10 @@ void SDXLPipeline::release_unet_handle() {
 }
 
 void SDXLPipeline::release_clip_handles() {
+    // Pin handoff holds go first, BEFORE life_->m (lock order — see
+    // release_unet_handle).
+    load_pin_clip_l_ = TenancyPins{};
+    load_pin_clip_g_ = TenancyPins{};
     // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
     // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
     // lane's hard_teardown) and reads these exact fields — the holders, their
@@ -645,6 +662,7 @@ void SDXLPipeline::release_clip_handles() {
 }
 
 void SDXLPipeline::unload_clip_l() {
+    load_pin_clip_l_ = TenancyPins{};   // a held load pin would make unload_model DECLINE
     if (!clip_l_loaded_) return;
     // CLIP is content-shared (ComponentModuleCache). Release THIS pipeline's handle,
     // then ask the cache to drop the payload-keyed entry — its unload hook rechecks
@@ -658,6 +676,7 @@ void SDXLPipeline::unload_clip_l() {
     if (tok) card().unload_model(tok);
 }
 void SDXLPipeline::unload_clip_g() {
+    load_pin_clip_g_ = TenancyPins{};   // a held load pin would make unload_model DECLINE
     if (!clip_g_loaded_) return;
     const auto tok = tok_clip_g_;
     clip_g_        = CLIPGEncoder(nullptr);
@@ -666,6 +685,7 @@ void SDXLPipeline::unload_clip_g() {
     if (tok) card().unload_model(tok);
 }
 void SDXLPipeline::unload_unet() {
+    load_pin_unet_ = TenancyPins{};   // a held load pin would make unload_model DECLINE
     if (!unet_loaded_ && !tok_unet_) return;
     // RELEASE THIS MANAGER'S HANDLE FIRST, exactly as unload_clip_l does.
     //
@@ -690,6 +710,7 @@ void SDXLPipeline::unload_unet() {
     if (tok) card().unload_model(tok);
 }
 void SDXLPipeline::unload_vae() {
+    load_pin_vae_ = TenancyPins{};   // pin handoff hold retires with the entry
     // The CM's VAE is owned by the global VAECache. Ask it to drop the
     // entry — that releases the cache's ref so the module destructs,
     // freeing GPU memory. Identity matches the get/get_embedded keying:
@@ -1039,10 +1060,15 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     displaced(ComponentKind::CLIP_L, tok_clip_l_, "clip_l", "CLIP_L", false);
     displaced(ComponentKind::CLIP_G, tok_clip_g_, "clip_g", "CLIP_G", false);
     displaced(ComponentKind::VAE,    tok_vae_,    "vae",    "VAE",    false);
-    // Pin handoff complete: the stage's own pin has landed (and survived the
-    // displaced checks), so the load-time hold retires. Releasing while the
+    // Pin handoff complete PER KIND: a stage's pin covers only its keep set,
+    // so only the load holds whose component this stage declared retire here
+    // — dropping the UNet's hold at the text encode would reopen the exact
+    // window the handoff closes, until the denoise. Releasing while the
     // stage guard holds the same token is a refcount decrement, not an unpin.
-    load_pin_ = TenancyPins{};
+    if (keep.count(ComponentKind::UNet))   load_pin_unet_   = TenancyPins{};
+    if (keep.count(ComponentKind::CLIP_L)) load_pin_clip_l_ = TenancyPins{};
+    if (keep.count(ComponentKind::CLIP_G)) load_pin_clip_g_ = TenancyPins{};
+    if (keep.count(ComponentKind::VAE))    load_pin_vae_    = TenancyPins{};
     if (shadow_verdict.id != 0)
         stage_guard.adopt_shadow_reservation(device_.index(), shadow_verdict.id);
     return stage_guard;

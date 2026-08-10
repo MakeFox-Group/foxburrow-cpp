@@ -413,8 +413,14 @@ private:
     // loaded UNet was unpinned prey for a concurrent same-layout refill.
     // RAII move-assign bounds every leak: a failed job leaves the pin only
     // until this lane's next load or ensure replaces it (mild retention,
-    // never the wedge class — nothing here survives the manager).
-    TenancyPins load_pin_;
+    // never the wedge class — nothing here survives the manager). PER
+    // COMPONENT, because release is per-kind: the text encode's stage pin
+    // covers only the CLIPs, and dropping the UNet's load pin there would
+    // reopen the exact window this closes until the denoise.
+    TenancyPins load_pin_unet_;
+    TenancyPins load_pin_clip_l_;
+    TenancyPins load_pin_clip_g_;
+    TenancyPins load_pin_vae_;
     TenantId tok_vae_    = kNoTenant;
     TenantId tok_lora_   = kNoTenant;
     // At-output LoRA factor bytes currently attached, per LoraSlot. The

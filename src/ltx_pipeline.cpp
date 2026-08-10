@@ -961,7 +961,14 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // the WSL bus), while a 16 GiB card — where the DiT + VAE don't co-fit at
         // 720p — still evicts it as a LAST resort instead of OOMing. Gemma /
         // connectors are large and unused after their stages, so they still go.
-        const auto keep_vae = tae_token_;
+        // The handle token is usually gone by now — image_encode releases its
+        // lane's handle at stage end (cross-lane rule) — so resolve the live
+        // token from residency by tenant name. Soft-keep semantics unchanged:
+        // hint, not pin; a tight card still evicts the VAE as a last resort.
+        auto keep_vae = tae_token_;
+        if (keep_vae == kNoTenant)
+            keep_vae = residency_of(device_.index())
+                           .token_for_tenant(component_tenant("LTX-VAE", "ltx_tae"));
         unload_text(); unload_conn(); unload_tae();
         auto df = bundle_.primary ? bundle_.primary
                                   : SafetensorsFile::open(ltx_dit_path());
@@ -1593,6 +1600,17 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
         // the whole clip.
         auto _fp = base.flatten();
         fingerprint("image_encode/guide", _fp, tae_token_);
+        // Release THIS lane's handle at stage end. LTX stages hop lanes, so
+        // the decode that uses the VAE next may run on a different pipeline
+        // object — a handle kept here is a live holder no other lane can see
+        // or release, and it made the store's unload hook decline every
+        // market quote for LTX-VAE across whole inter-job windows (run89: 23
+        // quotes, 0 collected; the residual holder was this stage's lane).
+        // Same cross-lane rule as release_text at the text stage's end. The
+        // fingerprint above synchronized, so the encode's kernels are done;
+        // the store keeps the master resident — this is evictability, not
+        // eviction.
+        unload_tae();
         return _fp;
     }
 }

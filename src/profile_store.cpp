@@ -1,0 +1,108 @@
+// profile_store.cpp — ProfileStore. See the header for the contract.
+
+#include "foxburrow/profile_store.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+
+namespace foxburrow::planner {
+
+namespace {
+
+std::uint64_t percentile(std::vector<std::uint64_t> v, double p) {
+    if (v.empty()) return 0;
+    std::sort(v.begin(), v.end());
+    const auto idx = static_cast<std::size_t>(p * static_cast<double>(v.size() - 1));
+    return v[idx];
+}
+
+}  // namespace
+
+std::uint32_t ProfileStore::bucket_of(std::size_t pixels) noexcept {
+    // Quarter-megapixel steps; bucket 0 is "no geometry" (text encode,
+    // finalize — stages whose working set does not scale with pixels).
+    constexpr std::size_t kStep = 262144;
+    return static_cast<std::uint32_t>((pixels + kStep - 1) / kStep);
+}
+
+bool ProfileStore::ingest_line(const std::string& line) {
+    if (line.empty() || line.front() != '{') return false;
+    nlohmann::json j = nlohmann::json::parse(line, nullptr, /*throw=*/false);
+    if (j.is_discarded() || !j.is_object()) return false;
+
+    const std::string stage = j.value("stage", "");
+    if (stage.empty() || stage == "host") return false;
+    // Fleet rows carry torch_alloc_peak instead of live_peak. Both are
+    // working-set ceilings for their own environment, but they are different
+    // measurements (per-lane fb-trace vs per-device torch peaks) and must not
+    // land in one series — fleet rows go under a "fleet:" key space, and
+    // lookup() consults it only when the native key has no samples.
+    bool fleet = false;
+    std::uint64_t peak = j.value("live_peak", std::uint64_t{0});
+    if (peak == 0) {
+        peak  = j.value("torch_alloc_peak", std::uint64_t{0});
+        fleet = true;
+    }
+    if (peak == 0) return false;
+
+    const std::string family = j.value("family", "");
+    const auto pixels        = j.value("pixels", std::uint64_t{0});
+    const auto dur           = j.value("dur_ms", std::uint64_t{0});
+
+    const std::string key = (fleet ? std::string("fleet:") : std::string()) +
+                            family + '/' + stage + '/' +
+                            std::to_string(bucket_of(pixels));
+    Series& s = by_key_[key];
+    if (s.live_peak.size() < kMaxSamples) {
+        s.live_peak.push_back(peak);
+        s.dur_ms.push_back(dur);
+    } else {
+        s.live_peak[s.next] = peak;
+        s.dur_ms[s.next]    = dur;
+        s.next = (s.next + 1) % kMaxSamples;
+    }
+    ++s.count;
+    ++total_;
+    return true;
+}
+
+std::size_t ProfileStore::load_directory(const std::string& dir) {
+    std::size_t landed = 0;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        const auto name = e.path().filename().string();
+        if (name.rfind("stage_profiles-", 0) != 0) continue;
+        if (e.path().extension() != ".jsonl") continue;
+        std::ifstream f(e.path());
+        std::string line;
+        while (std::getline(f, line)) {
+            if (ingest_line(line)) ++landed;
+        }
+    }
+    return landed;
+}
+
+std::optional<ProfileStats>
+ProfileStore::lookup(const std::string& stage, const std::string& family,
+                     std::size_t pixels) const {
+    const std::string key = family + '/' + stage + '/' +
+                            std::to_string(bucket_of(pixels));
+    auto it = by_key_.find(key);
+    if (it == by_key_.end() || it->second.live_peak.empty()) {
+        it = by_key_.find("fleet:" + key);
+        if (it == by_key_.end() || it->second.live_peak.empty()) return std::nullopt;
+    }
+    ProfileStats st;
+    st.count         = it->second.count;
+    st.live_peak_p50 = percentile(it->second.live_peak, 0.50);
+    st.live_peak_p95 = percentile(it->second.live_peak, 0.95);
+    st.live_peak_max = *std::max_element(it->second.live_peak.begin(),
+                                         it->second.live_peak.end());
+    st.dur_ms_p50    = percentile(it->second.dur_ms, 0.50);
+    return st;
+}
+
+}  // namespace foxburrow::planner

@@ -6,6 +6,7 @@
 // Built as part of the default target ON PURPOSE so it cannot rot silently.
 
 #include "foxburrow/ledger.hpp"
+#include "foxburrow/profile_store.hpp"
 #include "foxburrow/reservation.hpp"
 
 #include <cstdio>
@@ -314,6 +315,39 @@ void test_reservations() {
           "empty book after releases");
 }
 
+void test_profile_store() {
+    using foxburrow::planner::ProfileStore;
+    ProfileStore ps;
+    // Real row shapes, straight from the two journal writers.
+    check(ps.ingest_line(
+        R"({"ts":"2026-08-10T07:12:58.904","stage":"sdxl_denoise_base","model":"m","family":"sdxl","dev":1,"lane":0,"pixels":1048576,"edge":1024,"dur_ms":2109,"oom":false,"live_peak":9258641340,"extent":168512941576,"trapped_peak":159586569084,"residual":8926372492,"residual_blocks":2277,"allocs":5,"frees":4})"),
+        "native row ingests");
+    check(!ps.ingest_line(R"({"ts":"x","stage":"host","mem_total":1})"),
+          "host row skipped");
+    check(!ps.ingest_line("garbage not json"), "garbage skipped");
+    check(!ps.ingest_line(""), "empty line skipped");
+    check(ps.ingest_line(
+        R"({"ts":"t","stage":"sdxl_denoise_base","model":"m","family":"sdxl","dev":0,"lane":0,"pixels":1048576,"edge":1024,"dur_ms":1900,"oom":false,"torch_alloc_peak":9999999999,"torch_reserved_peak":1,"torch_alloc_current":1})"),
+        "fleet row ingests");
+
+    // Native lookup sees ONLY the native sample.
+    auto st = ps.lookup("sdxl_denoise_base", "sdxl", 1048576);
+    check(st.has_value() && st->count == 1 && st->live_peak_max == 9258641340ull,
+          "native lookup isolated from fleet rows");
+    // A key only the fleet has falls back to fleet data.
+    check(ps.ingest_line(
+        R"({"ts":"t","stage":"anima_denoise","family":"anima","pixels":1048576,"dur_ms":900,"torch_alloc_peak":7000000000})"),
+        "fleet-only row ingests");
+    auto fb = ps.lookup("anima_denoise", "anima", 1048576);
+    check(fb.has_value() && fb->live_peak_max == 7000000000ull,
+          "fleet fallback answers when native is empty");
+    // Bucketing groups nearby geometries, splits far ones.
+    check(ProfileStore::bucket_of(1048576) == ProfileStore::bucket_of(1000000),
+          "nearby pixels share a bucket");
+    check(ProfileStore::bucket_of(1048576) != ProfileStore::bucket_of(4194304),
+          "1MP and 4MP differ");
+}
+
 }  // namespace
 
 int main() {
@@ -325,6 +359,7 @@ int main() {
     test_generations();
     test_claim();
     test_reservations();
+    test_profile_store();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

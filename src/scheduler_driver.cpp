@@ -226,21 +226,32 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // Deferring is cheap and self-correcting -- the job re-offers next tick and
     // lands the moment a peer finishes. Admitting an unfittable job is not: it
     // burns the retry budget and fails the job outright.
-    if (const auto* a = card.arena(); a != nullptr) {
-        const std::size_t cost = pj->expected_vram_cost(card);
-        const std::string model = pj->primary_model().label;
-        if (cost > 0 && !card.model_committed(model, pj->id())) {
-            const std::size_t seatable = a->seatable_bytes();
-            if (cost > seatable) {
-                spdlog::info("[co-residency] defer job {} on cuda:{} — needs {} MiB, "
-                             "card can seat {} MiB without disturbing a running "
-                             "stage ({} live peers)",
-                             pj->id(), card.cuda_index(), cost >> 20,
-                             seatable >> 20, card.inflight_stages());
-                return false;
-            }
-        }
-    }
+    // DISABLED — IT WEDGED THE BURROW. Kept, with the evidence, because the
+    // problem it addresses is real and the next attempt needs to know why this
+    // one failed.
+    //
+    // It worked for exactly one window: 230 deferrals across 11 jobs, 87 jobs
+    // finalized, zero failures where the previous twenty minutes had 21. Then
+    // the next window completed ZERO stages, deferrals went to 883, and the
+    // stall watchdog force-failed 7 jobs. The burrow stopped entirely.
+    //
+    // The tell is in its own log line: "card can seat 4989 MiB", the SAME figure
+    // every time, for ten minutes. seatable_bytes() = free + unpinned slots +
+    // idle rings, so a constant means nothing was ever released -- and if the
+    // seatable figure cannot rise, a job that does not fit it now can never fit
+    // it, and deferring is not backpressure but a permanent refusal.
+    //
+    // The gate assumed deferral is always self-correcting: the job re-offers and
+    // lands when a peer finishes. That holds only if peers finish AND release.
+    // Whatever holds those pins on cuda:1 does not, and the gate turned a card
+    // that was failing SOME jobs into a card that ran NONE. A wedge is worse
+    // than an OOM: an OOM fails one job and reroutes, a wedge stops everything
+    // and needs a watchdog to notice.
+    //
+    // Before re-enabling: find out why seatable_bytes() is pinned at a constant
+    // on a card whose stages are completing. That is a pin-lifetime question,
+    // and it may well be the same one behind "0 MiB of slot span returned".
+    (void)0;
 
     // Recorded for the per-type counting above and for /vram visibility. The
     // BYTES are nominal now: nothing refuses on them, so an inexact figure

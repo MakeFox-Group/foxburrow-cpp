@@ -298,15 +298,60 @@ void Gpu::forget_model(TenantId t) {
 // slot refuses refill, so a component cannot be swapped out from under a stage
 // that is still reading it.
 
-TenancyPins reserve_stage_run(torch::Device dev, const char* /*family*/,
-                              const char* /*stage*/, std::size_t need,
+TenancyPins reserve_stage_run(torch::Device dev, const char* family,
+                              const char* stage, std::size_t need,
                               const std::unordered_set<TenantId>& keep,
                               std::size_t /*churn_floor*/)
 {
     if (need == 0) return {};
     Gpu& card = Gpus::instance().card(dev.index());
     if (!card.has_residency()) return {};
-    return card.pin(keep);
+
+    // MAKE ROOM FIRST, THEN PIN.
+    //
+    // `need` arrived here from the very beginning and was READ ONLY to test it
+    // against zero. Every caller computed its working set, passed it in, and the
+    // function pinned the keep set and returned -- so the three families that
+    // use this entry point (Anima, LTX, H3) never asked the card for room at
+    // all. The sibling reserve_for_stage has always done it, and says why: a
+    // stage knows its working set before it pins anything, and that is the only
+    // moment the card is still negotiable. Once every concurrent stage has
+    // pinned what it needs, a later reclaim finds nothing and the allocation
+    // falls through to stock.
+    //
+    // MEASURED on Glucose. ltx_dit_sample declares keep={LtxDit} and needs
+    // ~17.7 GiB of live activations (live_peak=17713MiB). Meanwhile ltx_gemma
+    // (8,845 MiB), ltx_connector (3,076 MiB) and ltx_tae (1,385 MiB) sat
+    // resident from earlier stages -- unpinned, evictable, and never asked to
+    // leave, because nothing on this path ever called make_room. The sample
+    // then OOM'd on a card carrying ~13 GiB of components it was not using, and
+    // LTX ran at a ZERO percent completion rate: 40 stages, 12 failed jobs, and
+    // exactly one [rtt] completion line in six minutes, that one being SDXL.
+    //
+    // Order is the correctness argument, not a preference. Reclaim must run
+    // while this stage's own keep set is still UNPINNED-and-resident? No -- the
+    // opposite: make_room runs BEFORE card.pin so the eviction planner is free
+    // to displace the PREVIOUS stage's leftovers, and the pin that follows then
+    // protects only what this stage declared. Pinning first would make our own
+    // keep set immovable (correct) AND leave the leftovers pinned by nobody yet
+    // un-reclaimed (the bug), because the allocation that triggers reclaim
+    // happens later, inside the forward, when it is already too late to fail
+    // gracefully.
+    if (dev.is_cuda())
+        (void)fb::FbCudaAllocator::make_room(dev.index(), need);
+
+    auto pins = card.pin(keep);
+
+    // Say what was asked for and what the card had afterwards. Without this the
+    // whole path was silent -- the family/stage parameters were unnamed, so a
+    // reservation left no trace and "did this stage reserve at all?" could only
+    // be answered by reading the source.
+    spdlog::info("[{}] stage reserve ({}/{}): need={:.0f} MiB keep={} tenant(s) "
+                 "available={:.0f} MiB",
+                 dev.str(), family ? family : "?", stage ? stage : "?",
+                 need / (1024.0 * 1024.0), keep.size(),
+                 card.available_bytes() / (1024.0 * 1024.0));
+    return pins;
 }
 
 TenancyPins reserve_for_stage(Gpu& card, const char* family,

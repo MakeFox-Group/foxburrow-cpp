@@ -149,6 +149,14 @@ public:
     // still reading it, the second means nobody ever was.
     [[nodiscard]] bool has_tenancy(const std::string& tenant) const;
 
+    // The live row's token for an EXACT tenant name, kNoTenant if none. For
+    // pin-by-name: a freshly created pipeline has no remembered tokens, but
+    // the component it is about to reuse may already be resident from an
+    // earlier job — left unpinned, a concurrent same-layout load can legally
+    // refill that slot in the window between placement and load (measured:
+    // 38 ms, and the output was a uniform black 1536x2048 at HTTP 200).
+    [[nodiscard]] TenantId token_for_tenant(const std::string& tenant) const;
+
     // The bytes changed identity in place (the LoRA bake rewrites a slot's
     // occupant without moving it), so the ROW must follow: pin() and unpin()
     // resolve the arena by the row's tenant at call time, and a row left on the

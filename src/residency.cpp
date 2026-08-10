@@ -211,6 +211,16 @@ bool CardResidency::rename_tenant(const std::string& from, const std::string& to
     return true;
 }
 
+TenantId CardResidency::token_for_tenant(const std::string& tenant) const {
+    if (tenant.empty()) return kNoTenant;
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (const auto& [t, r] : s.rows) {
+        if (r.live && !r.retiring && r.e.tenant == tenant) return t;
+    }
+    return kNoTenant;
+}
+
 bool CardResidency::has_tenancy(const std::string& tenant) const {
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);

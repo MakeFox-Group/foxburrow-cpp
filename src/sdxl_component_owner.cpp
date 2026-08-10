@@ -823,6 +823,24 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     add_hard(ComponentKind::CLIP_G, tok_clip_g_);
     add_hard(ComponentKind::UNet,   tok_unet_);
     add_hard(ComponentKind::VAE,    tok_vae_);
+
+    // PIN BY NAME when the token is blind. A freshly created pipeline has
+    // tok_unet_ == kNoTenant even when THIS checkpoint's UNet is already
+    // resident from an earlier job — and an unpinned resident UNet is legal
+    // prey for a concurrent same-layout load. Measured on the first dense
+    // prod-mix soak: novaFurry's denoise placed at .094, its resident UNet
+    // REFILLED with bananaSplitz's at .132, output a uniform black 1536x2048
+    // at HTTP 200 — the museum's black-render class, and the refill detector
+    // was rightly silent because no pin ever landed. Resolve the row by the
+    // tenant name this stage will actually reuse and pin THAT. Skipped when
+    // the variant is changing (the stage will refill the slot itself, and
+    // pinning the old copy would block our own swap).
+    if (keep.count(ComponentKind::UNet) != 0 && tok_unet_ == kNoTenant &&
+        !unet_variant_changing) {
+        const TenantId by_name = residency_of(device_.index())
+                                     .token_for_tenant(component_tenant(label_, "unet"));
+        if (by_name != kNoTenant) hard_active.insert(by_name);
+    }
     add_soft(ComponentKind::CLIP_L, tok_clip_l_);
     add_soft(ComponentKind::CLIP_G, tok_clip_g_);
     add_soft(ComponentKind::UNet,   tok_unet_);

@@ -299,6 +299,58 @@ void Gpu::forget_model(TenantId t) {
 // slot refuses refill, so a component cannot be swapped out from under a stage
 // that is still reading it.
 
+// Evict unpinned BAND-BACKED tenants until the card can serve `need`.
+//
+// make_room's reclaim ladder walks the arena's SLOT table only, and the
+// families that hand-place their tensors (H3, LTX — mixed-dtype checkpoints
+// no uniform walk can lay out) have no slots at all: measured on a solo H3,
+// `stage reserve need=15865 MiB` against `slots=0` freed nothing, the middle
+// band stayed 21 GiB live with the PREVIOUS stages' encoders, and the DiT's
+// own forward transients starved. This is the admitted-stage half of the
+// D67 fix: the reserve path can now displace anything residency holds
+// unpinned — cheapest-cover order, same policy as the arena's slot reclaim —
+// while the keep set (about to be pinned, not yet) is never named a victim.
+static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
+                                      const std::unordered_set<TenantId>& keep) {
+    std::size_t freed = 0;
+    if (card.available_bytes() >= need) return freed;
+
+    auto snap = card.residency_snapshot();
+    // Cheapest cover: smallest single tenant that plugs the deficit, else
+    // largest-first accumulation (fewest displacements).
+    std::sort(snap.begin(), snap.end(),
+              [](const ResidentComponent& a, const ResidentComponent& b) {
+                  return a.bytes > b.bytes;
+              });
+    const std::size_t deficit0 =
+        need - std::min(need, card.available_bytes());
+    const ResidentComponent* single = nullptr;
+    for (const auto& s : snap) {
+        if (s.pinned || keep.count(s.token) != 0) continue;
+        if (s.bytes >= deficit0 &&
+            (single == nullptr || s.bytes < single->bytes)) single = &s;
+    }
+    auto try_unload = [&](const ResidentComponent& s) {
+        const std::size_t got = card.unload_model(s.token);
+        freed += got;
+        if (got > 0) {
+            spdlog::info("[{}] reserve evict: dropped {} ({:.0f} MiB) for the "
+                         "stage's working set", card.device().str(), s.tenant,
+                         got / (1024.0 * 1024.0));
+        }
+    };
+    if (single != nullptr) {
+        try_unload(*single);
+    }
+    for (const auto& s : snap) {
+        if (card.available_bytes() >= need) break;
+        if (s.pinned || keep.count(s.token) != 0) continue;
+        if (single != nullptr && s.token == single->token) continue;
+        try_unload(s);
+    }
+    return freed;
+}
+
 TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                               const char* stage, std::size_t need,
                               const std::unordered_set<TenantId>& keep,
@@ -351,8 +403,12 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
         verdict = planner_shadow_observe(dev.index(), family, stage, need, card);
     const std::size_t room_ask = std::max(need, verdict.working_set);
 
-    if (dev.is_cuda())
+    if (dev.is_cuda()) {
         (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
+        // Slots reaped; now the band-backed remainder (H3/LTX have no slots
+        // at all — make_room alone frees nothing on their cards).
+        (void)evict_unpinned_for(card, room_ask, keep);
+    }
 
     auto pins = card.pin(keep);
     // The grant lives exactly as long as the stage: released by the pin

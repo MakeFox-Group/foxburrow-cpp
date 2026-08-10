@@ -2582,6 +2582,14 @@ public:
         declare_input(clip);
     }
     StageRole role() const override { return StageRole::TailDrain; }
+    // OOM-retriable: the session's driver-side surfaces can fail to fit the
+    // foreign region (measured: InitializeEncoder status 10 at 12 MiB
+    // driver-free), and the backstop's hard-evict + emptyCache returns
+    // stock-held segments to the DRIVER — exactly the pool NVENC draws from —
+    // so the in-place retry genuinely succeeds. Inputs via take_or_cached so
+    // the re-run reuses the decoded frames instead of re-taking a consumed
+    // bus slot.
+    bool retriable() const override { return true; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // NVENC ALLOCATES OUTSIDE THE TORCH CACHING ALLOCATOR, so none of this is
         // visible to the ledger unless the stage declares it. The old figure was
@@ -2618,7 +2626,7 @@ public:
             g.device(), "ltx", "encode_video", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0);
 
-        auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        auto clip = take_or_cached(bus, 0, g.device());
         JobResult r;
         r.content_type = "video/mp4";
         r.bytes = pipe->stage_encode_video(req, geo_, clip);

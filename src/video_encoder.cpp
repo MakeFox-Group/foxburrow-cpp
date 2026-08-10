@@ -408,6 +408,26 @@ private:
 class Encoder {
 public:
     Encoder(CUcontext ctx) {
+        // RELEASE VALVE. NVENC's session, DPB and bitstream buffers allocate
+        // from the DRIVER's free pool, not from any userspace allocator — and
+        // under a dense mixed load the stock fallback's cache hoards exactly
+        // that pool (measured: 12 MiB driver-free at session init on a card
+        // whose arena had 16 GiB available). When the pool is starved, hand
+        // stock's unused segments back to the driver before opening; the
+        // arena's carve is untouched.
+        {
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                free_b < (512ull << 20)) {
+                c10::cuda::CUDACachingAllocator::emptyCache();
+                std::size_t after_b = 0;
+                (void)cudaMemGetInfo(&after_b, &total_b);
+                spdlog::info("nvenc: driver pool starved ({} MiB free) — returned "
+                             "stock cache to the driver, now {} MiB free",
+                             free_b >> 20, after_b >> 20);
+            }
+        }
+
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS p{};
         p.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         p.deviceType = NV_ENC_DEVICE_TYPE_CUDA;

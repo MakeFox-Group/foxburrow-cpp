@@ -226,6 +226,10 @@ int main(int argc, char** argv) {
                     // occupants diff spuriously (observed on first run).
                     std::size_t cut = std::min(l.find(" ("), l.find(" ["));
                     std::string k = l.substr(0, cut);
+                    // A zero-byte line is a rendering remnant (observed:
+                    // tracer-side '=0kb' slot ghost), not an occupant.
+                    if (k.size() >= 4 && k.rfind("=0kb") == k.size() - 4)
+                        continue;
                     if (auto b = k.find_first_not_of(' '); b != std::string::npos)
                         k = k.substr(b);
                     keys.insert(std::move(k));

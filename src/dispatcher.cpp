@@ -21,6 +21,7 @@
 #include "foxburrow/sdxl_checkpoint_loader.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/traffic_stats.hpp"
+#include "foxburrow/video_preemption.hpp"  // step 1: stop advertising while clearing a card
 #include "foxburrow/work_queue.hpp"   // live_lane_counts: lane busy/queued truth
 #include "foxburrow/unet.hpp"
 #include "foxburrow/upscale_op.hpp"
@@ -2361,6 +2362,20 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
     // no GPU was actually starting them. Now `BurrowFreeSlots = n_idle -
     // bot_in_flight` so the bot only dispatches when a worker is truly
     // ready to execute the job's next stage on the cycle.
+    //
+    // VIDEO PREEMPTION, step 1: a video stage is clearing a card. Advertise
+    // NOTHING until it is done.
+    //
+    // Only one card in the fleet runs H3 and only two run LTX, so a video job
+    // that dies here is not re-routed, it is lost. While we are tearing peers
+    // off a card to let one finish, accepting new work would refill the card we
+    // are emptying -- the honest free-slot count during that window is zero.
+    //
+    // Burrow-wide rather than per-device because BurrowFreeSlots is one scalar
+    // and the bot cannot aim a dispatch at a particular card. Bounded by the
+    // preemption's own grace deadline, never open-ended.
+    if (VideoPreemption::instance().any_armed()) return 0;
+
     std::size_t n = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;

@@ -200,6 +200,26 @@ int main(int argc, char** argv) {
     // refault and swap pressure as measured inputs, not surprises.
     foxburrow::start_host_monitor();
 
+    // EVENT REAPER (P4, bridge form): a dedicated thread sweeps every carved
+    // device's pending-free queue on a short cadence, so bytes freed behind
+    // stream events return to the bands CONTINUOUSLY instead of only when an
+    // allocation misses (step 0/4) or a pipeline reaches an unload boundary.
+    // Non-blocking sweeps only — cudaEventQuery per stream front, never a
+    // synchronize — so it can never stall a lane. The measured disease it
+    // retires: multi-GiB pending pools sitting "free in every sense except
+    // the event has retired" while requests fell through to stock.
+    std::thread([] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            for (int d = 0; d < fb::kMaxDevices; ++d) {
+                if (auto* a = fb::FbCudaAllocator::instance().arena(d);
+                    a != nullptr && a->carved()) {
+                    (void)a->settle_pending();
+                }
+            }
+        }
+    }).detach();
+
     // ---- SIGPIPE: ignore, process-wide -----------------------------------
     // A network daemon must NEVER take the default SIGPIPE action, which is to
     // terminate — with no core, no message, and no handler invoked. Ignoring it

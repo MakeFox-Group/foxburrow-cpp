@@ -374,6 +374,21 @@ int Band::bucket_of(std::size_t bytes) noexcept {
     return 7;
 }
 
+std::size_t Band::largest_free_block() const noexcept {
+    if (span_.bytes == 0) return 0;
+    // The virgin frontier is one contiguous run by construction, and it is
+    // usually the biggest thing available -- until it is exhausted, which is
+    // exactly when this question starts mattering (virgin 0MiB on a band with
+    // gigabytes "free" is the fragmented state).
+    std::size_t best = bump_hi_ - bump_lo_;
+    // Then the free list. Walked directly rather than through the buckets: a
+    // bucket says "at least this size class", and the caller needs a real
+    // maximum, not a lower bound.
+    for (const auto& b : blocks_)
+        if (b.freed && b.bytes > best) best = b.bytes;
+    return best;
+}
+
 std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
     if (span_.bytes == 0) return std::nullopt;
     const std::size_t need = align_up(bytes);
@@ -1775,6 +1790,13 @@ std::size_t Arena::admissible_bytes() const noexcept {
     const std::size_t mid = middle_.capacity() - middle_.live();
     const std::size_t wts = weights_.capacity() - weights_.live();
     return mid + wts;
+}
+
+std::size_t Arena::max_contiguous_bytes() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    // MAX, not sum: one request goes into one band.
+    return std::max(middle_.largest_free_block(), weights_.largest_free_block());
 }
 
 std::size_t Arena::max_admissible_bytes() const noexcept {

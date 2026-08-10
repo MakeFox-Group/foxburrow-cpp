@@ -1740,7 +1740,8 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
         const std::unordered_set<TenantId> active_sel = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
-        auto choice = pick_vae_tile_encode(card, card.arena_free_vram(), Himg, Wimg,
+        // Largest contiguous, same as the decode side -- a tile is one buffer.
+        auto choice = pick_vae_tile_encode(card, card.arena_max_contiguous(), Himg, Wimg,
                                            /*requested_tile_batch=*/1, active_sel,
                                            kMaxEncodeTileLatent, /*allow_whole_frame=*/false);
         tile = choice.tile_size;
@@ -1798,7 +1799,10 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         // charges 2048 for the same tile — so it sized against a budget ~1.9x
         // looser than admission would enforce and could choose a tile the
         // reservation then refused. One constant now feeds both.
-        auto choice = pick_vae_tile_decode(card, card.arena_free_vram(), Hlat * 8, Wlat * 8,
+        // LARGEST CONTIGUOUS, not free bytes -- a tile is ONE buffer, and free
+        // bytes are a sum over a scattered free list. See the note at the SDXL
+        // caller: sizing against the sum picked tiles the arena could not serve.
+        auto choice = pick_vae_tile_decode(card, card.arena_max_contiguous(), Hlat * 8, Wlat * 8,
                                            /*requested_tile_batch=*/1, active_sel,
                                            /*max_tile_latent=*/96, /*allow_whole_frame=*/true,
                                            vram_coeff::kAnimaVaeDecodeTilePxBpp);

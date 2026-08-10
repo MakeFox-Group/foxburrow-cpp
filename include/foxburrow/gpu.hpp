@@ -419,6 +419,11 @@ public:
     // cannot differ now: the arena is the only thing handing out VRAM on this
     // card, so its accounting IS the answer, and it is exact rather than polled.
     std::size_t arena_free_vram() const;
+    // The biggest SINGLE buffer this card can still hand out. Use this, never
+    // arena_free_vram(), when choosing the shape of one allocation -- a tile
+    // size, a batch width. Free bytes are a sum over a scattered list; this is
+    // what a request can actually be given. See Arena::max_contiguous_bytes.
+    std::size_t arena_max_contiguous() const;
     std::size_t arena_total_vram() const;
 
     // STRUCTURAL feasibility: could this card run a job needing `bytes` after

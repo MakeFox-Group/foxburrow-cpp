@@ -82,13 +82,22 @@ torch::Tensor sdxl_vae_decode_to_image(
     if (tile_size <= 0 && mgr.device().is_cuda()) {
         auto choice = pick_vae_tile_decode(
             mgr.card(),
-            // The arena's own figure, not a driver poll. cudaMemGetInfo used to
-            // be the right answer here precisely because the caching allocator's
-            // reserved-but-free pool could over-credit a fragmented card -- what
-            // a fresh cudaMalloc could contiguously get was the only honest
-            // number. Neither hazard exists now: there is no second pool, and
-            // the arena coalesces, so its free figure IS what a request can have.
-            mgr.card().arena_free_vram(),
+            // LARGEST CONTIGUOUS, not free bytes.
+            //
+            // cudaMemGetInfo was once right here for a reason worth keeping: a
+            // fragmented pool over-credits, and what a fresh cudaMalloc could
+            // CONTIGUOUSLY get was the only honest number. Replacing it with the
+            // arena's free figure lost exactly that property -- the comment this
+            // replaces claimed "the arena coalesces, so its free figure IS what
+            // a request can have", which is false. Coalescing merges ADJACENT
+            // free blocks; it cannot merge two holes with a live block between
+            // them, and admissible_bytes() is a SUM across two bands besides.
+            //
+            // MEASURED: middle[6738/8138MiB live, virgin 0MiB] -- 1400 MiB free
+            // -- and this selector chose a 1153 MiB tile against it, which then
+            // missed the arena 32 times in one second and fell through to stock
+            // on a card with 323 MiB of driver memory left.
+            mgr.card().arena_max_contiguous(),
             out_h, out_w,
             sdxl_tile_batch,
             /*active_tokens=*/{mgr.token_vae()});
@@ -541,10 +550,13 @@ torch::Tensor sdxl_vae_encode_to_latent(
         const int in_w = static_cast<int>(img01.size(3));
         auto choice = pick_vae_tile_encode(
             Gpus::instance().card(mgr.device().index()),
-            Gpus::instance().card(mgr.device().index()).arena_free_vram(),
-                                                 // DRIVER truth (cudaMemGetInfo): what a fresh
-                                                 // cudaMalloc can actually get contiguously, so a
-                                                 // fragmented reserved-but-free pool can't over-credit
+            // The comment that used to sit here described exactly the right
+            // property -- "what a fresh cudaMalloc can actually get
+            // contiguously, so a fragmented pool can't over-credit" -- attached
+            // to a call that had stopped providing it. arena_free_vram() is a
+            // sum over scattered free lists. This is the contiguous figure the
+            // comment was always talking about.
+            Gpus::instance().card(mgr.device().index()).arena_max_contiguous(),
             in_h, in_w,
             enc_tile_batch,
             /*active_tokens=*/{mgr.token_vae()});

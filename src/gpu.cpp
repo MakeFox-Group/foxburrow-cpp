@@ -595,6 +595,13 @@ std::size_t Gpu::resident_bytes_for(const std::string& family,
 // free figure.
 std::size_t Gpu::arena_free_vram() const { return available_bytes(); }
 
+std::size_t Gpu::arena_max_contiguous() const {
+    const auto* a = arena();
+    // No arena means we are not the allocator here: fall back to the free
+    // figure rather than 0, which would collapse every tile to the minimum.
+    return a != nullptr ? a->max_contiguous_bytes() : available_bytes();
+}
+
 std::size_t Gpu::host_pixels(double bpp, std::size_t keep_reserve,
                              std::size_t fallback, bool assume_idle) const {
     if (bpp <= 0.0) return SIZE_MAX;

@@ -212,6 +212,19 @@ public:
     [[nodiscard]] std::size_t bump() const noexcept { return bump_lo_; }
     [[nodiscard]] std::size_t headroom() const noexcept { return bump_hi_ - bump_lo_; }
 
+    // THE LARGEST SINGLE ALLOCATION THIS BAND CAN STILL SERVE.
+    //
+    // Not the same number as free bytes, and the difference is the whole point:
+    // free bytes are a SUM over a scattered free list, and one request needs one
+    // contiguous block. Coalescing merges ADJACENT free blocks; it cannot merge
+    // two holes separated by a live one.
+    //
+    // MEASURED on Glucose: middle[6738/8138MiB live, virgin 0MiB] -- 1400 MiB
+    // free -- refusing a 1153 MiB tile 32 times in one second, each miss
+    // falling through to stock, which then failed against 323 MiB of driver
+    // memory. Anything that sizes ONE allocation must ask this, not free().
+    [[nodiscard]] std::size_t largest_free_block() const noexcept;
+
     // WHICH END VIRGIN SPACE COMES FROM.
     //
     // This is the two-ended geometry the design is built around: weights ascend
@@ -545,6 +558,21 @@ public:
     // never touches a lane/job/pool band. Reporting total headroom to the
     // admission gate over-admits by exactly those bands and puts the OOM back.
     [[nodiscard]] std::size_t admissible_bytes() const noexcept;
+
+    // THE BIGGEST SINGLE BLOCK a request can still be given.
+    //
+    // admissible_bytes() is a SUM -- middle free plus weight-side free -- and is
+    // the right number for "how much work can this card take". It is the WRONG
+    // number for sizing one allocation, twice over: a request lands in one band,
+    // not both, and within a band the free bytes are a scattered list.
+    //
+    // A MAX across the two reachable bands, not a sum, for the same reason.
+    //
+    // This is what a tile chooser, a batch sizer, or anything else picking the
+    // shape of a single buffer has to ask. Sizing against the sum is how the
+    // VAE decode came to pick a 1153 MiB tile against 1400 MiB of free-but-
+    // shattered middle and then fail the allocation 32 times in a second.
+    [[nodiscard]] std::size_t max_contiguous_bytes() const noexcept;
 
     // ---- feasibility -----------------------------------------------------
     //

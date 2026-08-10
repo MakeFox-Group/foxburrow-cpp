@@ -2338,10 +2338,53 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
     for (const auto& [dev, lanes] : per_card) {
         std::size_t allowed = lanes;
         if (dev >= 0 && dev < static_cast<int>(Gpus::instance().lane_count())) {
-            const int lim = Gpus::instance().lane(dev).card().max_parallel_for(fam_key);
+            auto& card = Gpus::instance().lane(dev).card();
+            const int lim = card.max_parallel_for(fam_key);
             // <0 = uncapped (no entry); 0 = disabled here. Never raise the count
             // above the lanes that actually exist.
             if (lim >= 0) allowed = std::min<std::size_t>(lanes, static_cast<std::size_t>(lim));
+
+            // SUBTRACT WHAT IS ALREADY RUNNING. This is the difference between
+            // advertising a CAP and advertising CAPACITY.
+            //
+            // The clamp above made the number agree with the cap, but not with
+            // the card: a 5090 under `anima:2` kept advertising TWO anima slots
+            // while two anima jobs were already on it. The bot believed the
+            // number, dispatched a third, and co_resident_admit refused it at
+            // accept -- which now hands the job BACK as a capacity failure, so
+            // the bot re-queued it, sent it here again, and with every other
+            // burrow down it bounced every ~11 seconds until the retry budget
+            // terminalized it and the user was told their image was too large.
+            //
+            // Job 31124112, measured: defer -> fail -> re-admit generation 1 ->
+            // defer -> fail -> re-admit generation 2, all within 37 seconds, on
+            // an Anima job with nothing wrong with it.
+            //
+            // A slot the burrow will refuse at accept is not a free slot. Report
+            // what admission will actually do, so the bot never sends the work
+            // in the first place -- rejection before acceptance, which costs the
+            // job nothing, instead of rejection after, which costs it a retry.
+            const std::size_t running = card.family_job_count(fam_key);
+            allowed = (running >= allowed) ? 0 : allowed - running;
+
+            // The GROUP cap binds too. `video:1` means one video job per card
+            // whatever engine it is, so an LTX job already running must zero the
+            // H3 advertisement as well -- otherwise the same bounce reappears
+            // one family over.
+            const auto famv = family_from_string(fam_key);
+            if (allowed > 0 && family_is_video(famv)) {
+                const int glim = card.max_parallel_for("video");
+                if (glim >= 0) {
+                    std::size_t vrunning = 0;
+                    for (const ModelFamily vf : kVideoFamilies)
+                        vrunning += card.family_job_count(
+                            std::string(family_to_string(vf)));
+                    const std::size_t vfree =
+                        (vrunning >= static_cast<std::size_t>(glim))
+                            ? 0 : static_cast<std::size_t>(glim) - vrunning;
+                    allowed = std::min(allowed, vfree);
+                }
+            }
         }
         n += allowed;
     }

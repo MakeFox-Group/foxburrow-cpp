@@ -2326,6 +2326,11 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        // Pin the Gemma encoder for the duration — see LtxDitSampleStage::run
+        // for why set_stage_keep alone leaves these weights evictable mid-use.
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "ltx", "text_encode", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         bus.publish(id(), kSlotLtxCtx, pipe->stage_text_encode(req), g.device());
         set_state(StageState::Done);
     }
@@ -2360,6 +2365,9 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "ltx", "connect", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         auto ctx = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxCtx, pipe->stage_connect(req, ctx), g.device());
         set_state(StageState::Done);
@@ -2394,6 +2402,9 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "ltx", "image_encode", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         bus.publish(id(), kSlotLtxCond, pipe->stage_image_encode(req, geo_), g.device());
         set_state(StageState::Done);
     }
@@ -2460,6 +2471,28 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        // PIN THE DiT WE ARE ABOUT TO SAMPLE THROUGH.
+        //
+        // set_stage_keep only TELLS THE PIPELINE what the keep set is; it takes
+        // no pin, so residency still reported these weights as evictable while
+        // the forward was reading them. The evictable lister offers anything
+        // unpinned, plan_reclaim sorts victims LARGEST FIRST, and the LTX DiT at
+        // 10,826 MiB is the largest thing on the card -- so a concurrent
+        // allocation reclaimed the very weights this stage was sampling through.
+        //
+        // MEASURED on Glucose (job 31122967, six consecutive failures): ltx_dit
+        // loaded NINETEEN times in seven minutes, `reclaimed for 2092 MiB: 1
+        // tenant(s) evicted, 10827 MiB of slot span returned` -- that 10,827 MiB
+        // is the DiT being thrown out mid-stage -- then OOM at 17.7 GiB of live
+        // activations with the card thrashing reload against sample.
+        //
+        // Every other family already does this (Anima at four sites, Flux2 via
+        // reserve_for_stage). LTX and H3 pinned ONLY in encode_video, where the
+        // keep set is deliberately EMPTY, so the one place a pin was taken was
+        // the one place it could not matter.
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "ltx", "dit_sample", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         auto ctx  = take_or_cached(bus, 0, g.device());
         auto cond = has_cond_ ? take_or_cached(bus, 1, g.device()) : torch::Tensor();
         bus.publish(id(), kSlotLtxLatent,
@@ -2522,6 +2555,12 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        // The decode's own VAE/TAE, pinned. This stage asks for ~10 GiB of
+        // contiguous activation on the untiled path, so it is the LAST place
+        // that should be racing an eviction of the weights it decodes with.
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "ltx", "vae_decode", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxClip,
                     pipe->stage_vae_decode(req, geo_, latent), g.device());
@@ -2711,6 +2750,12 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        // The H3 text encoder is 14,956 MiB — the single largest resident the
+        // fleet holds, and therefore reclaim's first choice every time it is
+        // left unpinned. See LtxDitSampleStage::run.
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "h3", "text_encode", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         auto out = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotH3States, out.states, g.device());
         bus.publish(id(), kSlotH3Tags,   out.tags,   g.device());
@@ -2747,6 +2792,9 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "h3", "image_encode", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         bus.publish(id(), kSlotH3Cond, pipe->stage_image_encode(req, geo_), g.device());
         set_state(StageState::Done);
     }
@@ -2798,6 +2846,9 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "h3", "dit_sample", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         auto states = take_or_cached(bus, 0, g.device());
         auto tags   = take_or_cached(bus, 1, g.device());
         auto cond   = has_cond_ ? take_or_cached(bus, 2, g.device()) : torch::Tensor();
@@ -2851,6 +2902,9 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "h3", "vae_decode", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotH3Clip,
                     pipe->stage_vae_decode(req, geo_, latent), g.device());
@@ -2890,6 +2944,9 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        TenancyPins stage_hold = reserve_stage_run(
+            g.device(), "h3", "audio_decode", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotH3Wave,
                     pipe->stage_audio_decode(req, geo_, latent), g.device());

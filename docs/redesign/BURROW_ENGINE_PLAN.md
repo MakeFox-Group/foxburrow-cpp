@@ -1218,6 +1218,22 @@ question answered with a named cause; host accounting reconciles against
 
 ### P2 — Planner + Reservations (daemon) + bot conformance (B1–B6)
 
+**MILESTONE 2026-08-10 ~11:30 — the OOM storm is dead on glucose.** Dense
+prod-mix soak (14 jobs, 4-parallel, 15 SDXL checkpoints + anima + LTX video
+incl. the 2048² hires tail): **14/14 complete, 0 allocator OOMs, 0 arena
+misses, 0 shadow divergences, 0 corruption tripwires, 30/30 gated
+admissions granted.** Baseline this morning was ~1,800 OOMs/19 min. The
+decisive fixes beyond the earlier entries: the all-events settle escalation
+in allocate step 4 (head-only sync freed one block per stream; the deficit
+spanned dozens), and the H3 cross-lane handle release (stages hop lanes;
+each lane's pipeline held its own handle to the shared 14.7 GiB Qwen3VL
+master, making every eviction decline silently — found in minutes by the
+new owner-object VRAM map). H3 now completes RESIDENT (33 s, same as
+streamed, sage=true required) — policy honored. The VRAM map itself
+(owner-approved): every extent named off its live owner object, job-tagged
+scratch, stage progress readable, on every OOM/wont_fit and via
+/api/v1/vram.
+
 **Progress 2026-08-10.** The bot B-list is COMPLETE (B1 52f2544, B2
 addb7c8, B3 d96033e, B4 7eea579, B5 ea71e28; B6 verified — the free
 formula survives reservations iff the Planner reports reservation-held

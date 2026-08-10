@@ -69,6 +69,11 @@ public:
     // re-entrant. See the definition for why the miss path alone is too late.
     static std::size_t make_room(int dev, std::size_t bytes);
 
+    // P1 shadow: mirror a lane's transient-band drain (the wholesale cursor
+    // reset has no per-block frees for the shadow to observe). Called by the
+    // runner's stage bracket right after Arena::drain_lane.
+    static void shadow_note_lane_drain(int device, std::uint32_t lane);
+
     static std::vector<CarveOutcome> carve_all(const Arena::CarveRequest& per_device,
                                                const std::vector<int>& devices);
 

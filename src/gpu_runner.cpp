@@ -584,6 +584,9 @@ void GpuRunner::loop() {
                                              s.immediate, a->pending_free_bytes() >> 20);
                             }
                             const auto r = a->drain_lane(lane);
+                            // Mirror the wholesale transient reset in the P1
+                            // shadow — it has no per-block frees to observe.
+                            fb::FbCudaAllocator::shadow_note_lane_drain(dev, lane);
                             // A small residual is normal and is COMPACTED, not
                             // leaked: a couple of sub-MiB blocks legitimately
                             // cross a stage boundary (a StageBus payload not yet

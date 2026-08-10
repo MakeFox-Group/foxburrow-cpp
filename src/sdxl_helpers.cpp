@@ -1,5 +1,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
+
+#include <cmath>   // std::isnan in the uniform-output tripwire
 #include "foxburrow/sdxl_helpers.hpp"
 
 #include "foxburrow/esrgan_common.hpp"
@@ -370,9 +372,29 @@ torch::Tensor sdxl_vae_decode_to_image(
     spdlog::info("VAE decode: {} ms (tile={}lat={}px, overlap={}, tile_batch={})",
                  std::chrono::duration_cast<std::chrono::milliseconds>(vae_t1 - vae_t0).count(),
                  sdxl_tile_size, sdxl_tile_size * 8, tile_overlap, sdxl_tile_batch);
-    spdlog::info("vae img: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                 img.mean().item<float>(), img.std().item<float>(),
-                 img.min().item<float>(), img.max().item<float>());
+    {
+        const float i_mean = img.mean().item<float>();
+        const float i_std  = img.std().item<float>();
+        const float i_min  = img.min().item<float>();
+        const float i_max  = img.max().item<float>();
+        spdlog::info("vae img: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                     i_mean, i_std, i_min, i_max);
+        // CORRUPTION TRIPWIRE (owner doctrine): a uniform or NaN output is the
+        // black-render class shipping as HTTP 200. Every historical instance
+        // was only found by inspecting delivered files after the fact; this
+        // names the job, device and stats AT THE DECODE, where the log context
+        // (refills, evictions, OOM recoveries just above) is still hot. Log
+        // only — delivery proceeds, the harness red-flags the file, and the
+        // two records correlate by timestamp.
+        if (std::isnan(i_mean) || i_std < 0.005f) {
+            spdlog::error("[tripwire] UNIFORM/NaN DECODE OUTPUT on {} — "
+                          "mean={:.4f} std={:.6f} min={:.4f} max={:.4f}. The "
+                          "sampler upstream produced a degenerate latent or the "
+                          "decode read foreign bytes; see the refill/eviction/"
+                          "OOM lines immediately above on this device.",
+                          mgr.device().str(), i_mean, i_std, i_min, i_max);
+        }
+    }
 
     // Report what the decode ACTUALLY did: VAE_DECODE_TILED iff the final tile (after the selector +
     // any OOM-recovery shrink) was smaller than the latent on either axis (i.e. it ran in >1 tile).

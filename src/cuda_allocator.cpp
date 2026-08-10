@@ -55,11 +55,17 @@ struct Wrap {
 // only the structural invariants above are. Event-mirrored parking arrives
 // with the reaper work (P4).
 // ---------------------------------------------------------------------------
+struct ShadowLive {
+    foxburrow::ledger::Extent   ext;
+    std::int16_t                lane = -1;
+    foxburrow::ledger::Lifetime lt   = foxburrow::ledger::Lifetime::Transient;
+};
+
 struct ShadowDomain {
     std::mutex mu;
     std::unique_ptr<foxburrow::ledger::Ledger> led;
     std::uintptr_t base = 0;
-    std::unordered_map<std::uintptr_t, foxburrow::ledger::Extent> live;
+    std::unordered_map<std::uintptr_t, ShadowLive> live;
     // Addresses whose extents the shadow force-released to mirror an in-place
     // slot refill (see shadow_mint). The superseded module's DataPtr frees
     // arrive AFTER the refill by design; a tombstoned free is expected and
@@ -133,7 +139,7 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
         }
     }
     if (e) {
-        s.live[addr] = *e;
+        s.live[addr] = ShadowLive{*e, tag.lane, tag.lifetime};
         return;
     }
     ++s.overlap_div;
@@ -145,6 +151,38 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
                       lifetime_name(lt));
     }
 }
+
+// drain_lane recycles a lane's transient blocks WHOLESALE — the band cursor
+// pulls back with no per-block deallocate, so without this the shadow keeps
+// those extents live and the next stage's bump-allocations read as
+// double-serves (measured: 20 paired overlap+unknown-free divergences per
+// storm, all lifetime=transient, at consecutive bump addresses). Mirror the
+// drain: force-free every live shadow extent tagged {this lane, Transient} and
+// tombstone the addresses — a straggler DataPtr from the drained stage may
+// still release later and must be consumed silently.
+void shadow_lane_drain(int device, std::uint32_t lane) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) return;
+    for (auto it = s.live.begin(); it != s.live.end();) {
+        if (it->second.lane == static_cast<std::int16_t>(lane) &&
+            it->second.lt == foxburrow::ledger::Lifetime::Transient) {
+            s.led->free(it->second.ext);
+            s.tombstones.emplace(it->first, it->second.ext.len);
+            it = s.live.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+}  // namespace
+
+void FbCudaAllocator::shadow_note_lane_drain(int device, std::uint32_t lane) {
+    shadow_lane_drain(device, lane);
+}
+
+namespace {
 
 void shadow_release(Arena* a, std::uintptr_t addr) {
     ShadowDomain& s = shadow_of(a->device());
@@ -163,7 +201,7 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
         }
         return;
     }
-    s.led->free(it->second);
+    s.led->free(it->second.ext);
     s.live.erase(it);
     // Heartbeat: enough to prove the shadow is alive and reconciling, rare
     // enough to be free.

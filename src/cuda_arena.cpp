@@ -1867,6 +1867,28 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         // about what we saw before the wait.
         (void)drain_pending_locked_(/*block=*/false);
         if (auto s = retry()) return s;
+
+        // ESCALATE before conceding: sync EVERY pending event, not just the
+        // heads. The head-only pass frees each stream's oldest block; when the
+        // deficit spans many blocks (measured on the OOM map: hundreds of MiB
+        // in 20-40 MiB pending chunks while a 390 MiB transient missed), one
+        // block per stream is not enough and the old behavior fell through to
+        // a stock that cannot serve. Same unlock discipline; bounded by the
+        // number of outstanding events, all of which retire at stream pace.
+        if (!pending_blocks_.empty()) {
+            std::vector<cudaEvent_t> all;
+            for (const auto& kv : pending_events_)
+                for (const auto& pe : kv.second)
+                    if (pe.first != nullptr) all.push_back(pe.first);
+            if (!all.empty()) {
+                lk.unlock();
+                for (cudaEvent_t e : all)
+                    if (cudaEventSynchronize(e) != cudaSuccess) cudaGetLastError();
+                lk.lock();
+                (void)drain_pending_locked_(/*block=*/false);
+                if (auto s = retry()) return s;
+            }
+        }
     }
     return std::nullopt;
 }

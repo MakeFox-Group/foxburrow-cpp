@@ -355,6 +355,27 @@ std::vector<OccRow> Ledger::occupancy() const {
     return out;
 }
 
+std::vector<OccRow> Ledger::live_in(Offset off, Bytes len) const {
+    std::vector<OccRow> out;
+    if (len == 0 || off >= capacity_) return out;
+    auto it = extents_.upper_bound(off);
+    if (it != extents_.begin()) --it;      // extent containing off, if any
+    for (; it != extents_.end() && it->first < off + len; ++it) {
+        const Record& r = it->second;
+        if (r.state == State::Free) continue;
+        if (it->first + r.len <= off) continue;
+        OccRow row;
+        row.off   = it->first;
+        row.len   = r.len;
+        row.state = r.state == State::Live ? OccRow::State::Live
+                                           : OccRow::State::Parked;
+        row.tag   = r.tag;
+        row.event = r.event;
+        out.push_back(row);
+    }
+    return out;
+}
+
 // ---- audit ----------------------------------------------------------------
 
 std::vector<std::string> Ledger::audit() const {

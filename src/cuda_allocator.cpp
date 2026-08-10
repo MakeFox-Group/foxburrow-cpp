@@ -60,7 +60,14 @@ struct ShadowDomain {
     std::unique_ptr<foxburrow::ledger::Ledger> led;
     std::uintptr_t base = 0;
     std::unordered_map<std::uintptr_t, foxburrow::ledger::Extent> live;
-    std::uint64_t mints = 0, frees = 0, overlap_div = 0, unknown_free = 0;
+    // Addresses whose extents the shadow force-released to mirror an in-place
+    // slot refill (see shadow_mint). The superseded module's DataPtr frees
+    // arrive AFTER the refill by design; a tombstoned free is expected and
+    // consumed silently. A tombstone that is never consumed is a leak signal,
+    // reported in the heartbeat.
+    std::unordered_map<std::uintptr_t, std::size_t> tombstones;
+    std::uint64_t mints = 0, frees = 0, overlap_div = 0, unknown_free = 0,
+                  refills = 0, superseded = 0;
 };
 
 ShadowDomain& shadow_of(int device) {
@@ -94,7 +101,37 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
     foxburrow::ledger::Tag tag;
     tag.lane     = static_cast<std::int16_t>(lane);
     tag.lifetime = shadow_lifetime(lt);
-    const auto e = s.led->claim(addr - s.base, bytes, tag);
+    auto e = s.led->claim(addr - s.base, bytes, tag);
+    if (!e && lt == Lifetime::Weights) {
+        // THE IN-PLACE SLOT REFILL, mirrored. The arena's swap is plan →
+        // evict → commit → overwrite: the displaced module's DataPtr frees
+        // arrive AFTER the new fill mints into the same addresses (they may
+        // be parked behind stream events on top). The arena has proven the
+        // overwrite safe; the shadow's job is to mirror it, not to fight it.
+        // A weights-over-WEIGHTS collision therefore force-releases the
+        // superseded extents and tombstones their addresses so the late
+        // frees are consumed silently. Anything NON-weights in the way is a
+        // genuine double-serve and stays a loud divergence.
+        const auto in_way = s.led->live_in(addr - s.base, bytes);
+        bool all_weights = !in_way.empty();
+        for (const auto& row : in_way) {
+            if (row.tag.lifetime != foxburrow::ledger::Lifetime::Weights) {
+                all_weights = false;
+                break;
+            }
+        }
+        if (all_weights) {
+            ++s.refills;
+            for (const auto& row : in_way) {
+                const std::uintptr_t victim = s.base + row.off;
+                s.led->free({row.off, row.len});
+                s.live.erase(victim);
+                s.tombstones.emplace(victim, row.len);
+                ++s.superseded;
+            }
+            e = s.led->claim(addr - s.base, bytes, tag);
+        }
+    }
     if (e) {
         s.live[addr] = *e;
         return;
@@ -116,6 +153,8 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
     ++s.frees;
     auto it = s.live.find(addr);
     if (it == s.live.end()) {
+        // The expected late free of a superseded (refilled-over) block.
+        if (s.tombstones.erase(addr) > 0) return;
         ++s.unknown_free;
         if (s.unknown_free <= 20 || (s.unknown_free & 0xFFFu) == 0) {
             spdlog::error("[fb-shadow] dev={} DIVERGENCE #{}: free of +0x{:x} "
@@ -130,8 +169,10 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
     // enough to be free.
     if ((s.frees & 0xFFFFFu) == 0) {
         spdlog::info("[fb-shadow] dev={} mints={} frees={} live={} "
+                     "refills={} superseded={} tombstones_out={} "
                      "divergences={{overlap={}, unknown_free={}}}",
                      a->device(), s.mints, s.frees, s.live.size(),
+                     s.refills, s.superseded, s.tombstones.size(),
                      s.overlap_div, s.unknown_free);
     }
 }

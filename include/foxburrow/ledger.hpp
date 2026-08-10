@@ -174,6 +174,9 @@ public:
     // Does NOT consider eviction — that is the market's job (§5.3, P3).
     [[nodiscard]] Proof claimable(Bytes bytes) const;
     [[nodiscard]] std::vector<OccRow> occupancy() const;
+    // Non-free extents overlapping [off, off+len). The shadow uses this to
+    // resolve a claim collision: who exactly is in the way, and with what tag.
+    [[nodiscard]] std::vector<OccRow> live_in(Offset off, Bytes len) const;
 
     // ---- self-check ------------------------------------------------------
     // Verifies the partition invariant (extents tile [0, capacity) exactly),

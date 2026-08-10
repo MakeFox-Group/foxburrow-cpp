@@ -235,6 +235,15 @@ void test_claim() {
     check(c && c->len == 12345, "byte-precise claim");
     check_healthy(l, "claim unaligned");
 
+    // live_in reports exactly the non-free extents overlapping a range.
+    auto in1 = l.live_in(9 * MiB, 8 * MiB);      // covers a (10-14) and b (14-16)
+    check(in1.size() == 2 && in1[0].off == 10 * MiB && in1[1].off == 14 * MiB,
+          "live_in finds both overlapping claims");
+    auto in2 = l.live_in(0, 10 * MiB);           // free head only
+    check(in2.empty(), "live_in on free range is empty");
+    auto in3 = l.live_in(15 * MiB, 1);           // strictly inside b
+    check(in3.size() == 1 && in3[0].off == 14 * MiB, "live_in mid-extent hit");
+
     check(l.free(*a) && l.free(*b) && l.free(*c), "free claims");
     check(l.free_contiguous() == 64 * MiB, "coalesced after claim frees");
     check_healthy(l, "claim end");

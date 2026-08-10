@@ -952,6 +952,19 @@ void Gpu::start_nvml_probe() {
             spdlog::warn("nvml: GetHandleByUUID({}) failed for cuda:{}", uuid_, cuda_index_);
             return;
         }
+        // Foreign-fence watchdog state (redesign P1, plan §5.1.3). The carve
+        // takes the card minus a measured reserve; everything the driver
+        // hands out beyond that reserve — CUDA context growth, NVENC
+        // sessions — comes out of what cudaMemGetInfo reports free. When
+        // that figure approaches zero the next foreign allocation fails IN
+        // THE FOREIGN CODE (measured: a 5090 at 30,568/32,607 MiB refusing
+        // to open an NVENC session), so the fence names the pressure BEFORE
+        // the driver refuses. Drift-vs-ledger arithmetic (the stronger
+        // check) becomes meaningful in P2 when the stock fallback stops
+        // serving; today stock legitimately grows and shrinks with arena
+        // misses, so only the floor is armed.
+        auto last_fence_warn = std::chrono::steady_clock::time_point{};
+
         while (!nvml_stop_.load(std::memory_order_acquire)) {
             unsigned int temp = 0;
             unsigned long long throttle_reasons = 0;
@@ -1062,6 +1075,27 @@ void Gpu::start_nvml_probe() {
                 append_thermal_trace(static_cast<int>(temp), mem_margin, gpu_margin,
                                      slow_margin, static_cast<int>(power_mw / 1000),
                                      throttling);
+            }
+            // Foreign-fence floor check, once per probe cycle (~5 s). This
+            // thread does no other CUDA work, so binding it to the card once
+            // per cycle is safe and cheap.
+            {
+                constexpr std::size_t kFenceFloor = 128ull << 20;
+                std::size_t free_b = 0, total_b = 0;
+                if (cudaSetDevice(cuda_index_) == cudaSuccess &&
+                    cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                    free_b < kFenceFloor) {
+                    const auto tnow = std::chrono::steady_clock::now();
+                    if (last_fence_warn.time_since_epoch().count() == 0 ||
+                        tnow - last_fence_warn >= std::chrono::seconds(60)) {
+                        last_fence_warn = tnow;
+                        spdlog::warn("[cuda:{}] FOREIGN FENCE PRESSURE: {} MiB free "
+                                     "outside managed memory (total {} MiB). The next "
+                                     "driver-side allocation — an NVENC session, context "
+                                     "growth — will fail in the foreign code, not ours.",
+                                     cuda_index_, free_b >> 20, total_b >> 20);
+                    }
+                }
             }
             for (int i = 0; i < 50 && !nvml_stop_.load(std::memory_order_acquire); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));

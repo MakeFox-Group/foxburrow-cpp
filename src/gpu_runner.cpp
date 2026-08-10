@@ -28,6 +28,9 @@
 #include "foxburrow/stage_profiler.hpp"
 #include <torch/torch.h>
 
+#include <fstream>   // /proc snapshot in the host_capacity (bad_alloc) handler
+#include <sstream>
+
 #ifdef FOX_DEBUG
 #include <cstdlib>   // FOX_DEBUG opt-in fault-injection harness (getenv/atoi)
 #include <atomic>
@@ -742,6 +745,47 @@ void GpuRunner::loop() {
             // for, and then continues to the next work item. Nothing needs to be
             // terminalised here: WorkQueue::cancel already marked the job
             // Cancelled, and that is what the stage's poll observed.
+        } catch (const std::bad_alloc&) {
+            // D45: HOST capacity, not VRAM. bad_alloc's what() is
+            // "std::bad_alloc" — it matches none of the is_oom() strings, so
+            // it used to fall through to the generic handler and fail the job
+            // as an anonymous error while the actual cause (the machine is
+            // out of host RAM, the disease §5.7 documents) went unnamed.
+            // Deliberately NOT routed into the VRAM hard-evict/preempt
+            // machinery: destroying peers' device work frees no host memory.
+            // The HostLedger's own eviction response is P3; this phase's job
+            // is the honest name.
+            std::uint64_t avail_kb = 0, rss_kb = 0;
+            {
+                std::ifstream mi("/proc/meminfo");
+                std::string line;
+                while (std::getline(mi, line)) {
+                    if (line.rfind("MemAvailable:", 0) == 0) {
+                        std::istringstream(line.substr(13)) >> avail_kb;
+                        break;
+                    }
+                }
+                std::ifstream st("/proc/self/status");
+                while (std::getline(st, line)) {
+                    if (line.rfind("VmRSS:", 0) == 0) {
+                        std::istringstream(line.substr(6)) >> rss_kb;
+                        break;
+                    }
+                }
+            }
+            spdlog::error("[gpu-{}] HOST ALLOCATION FAILED (std::bad_alloc) — "
+                          "host_capacity, not VRAM. MemAvailable {} MiB, daemon "
+                          "RSS {} MiB. Failing this work with the honest cause; "
+                          "no card recovery is run because none would help.",
+                          lane_.index(), avail_kb >> 10, rss_kb >> 10);
+            const char* reason = "host_capacity: host memory exhausted (std::bad_alloc)";
+            if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
+                WorkQueue::instance().on_job_failed((*jp)->id(), reason);
+            } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                WorkQueue::instance().on_stage_failed((*sp)->id(), reason);
+            }
+            // No record_error(): host exhaustion is machine-wide pressure,
+            // not evidence against this card's health score.
         } catch (const std::exception& e) {
             // NEVER-OOM BACKSTOP. The ledger admitted this work but the card
             // couldn't physically hold it — caching-pool churn across many

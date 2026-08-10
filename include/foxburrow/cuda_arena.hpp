@@ -553,6 +553,9 @@ public:
     // the occupancy line: memory that is free in intent but not yet reusable
     // looks exactly like a leak otherwise.
     [[nodiscard]] std::size_t pending_free_bytes() const noexcept;
+    // D52 quarantine: bytes withheld from reuse because their deferred-free
+    // event errored (poisoned context). Nonzero = this device is dying.
+    [[nodiscard]] std::size_t poisoned_bytes() const noexcept;
 
     // How often the stream machinery actually engaged. Counters, not opinions:
     // the deferral was assumed to be covering the streamed families for three
@@ -979,6 +982,12 @@ private:
     std::unordered_map<cudaStream_t,
                        std::deque<std::pair<cudaEvent_t, std::uintptr_t>>> pending_events_;
     std::size_t              pending_bytes_ = 0;
+    // D52: bytes quarantined because their event errored with something other
+    // than NotReady — a poisoned context, not a retired event. A dying DMA may
+    // still touch these blocks, so they are withdrawn from the pending flow
+    // WITHOUT returning to a band; only abandon_device (P4) reclaims them by
+    // freeing the whole carve. Nonzero = the device is dying; surfaced loudly.
+    std::size_t              poisoned_bytes_ = 0;
     StreamStats              sstats_{};
     // Events are recycled: creating and destroying one per deferred free is a
     // driver round trip on the hot path.

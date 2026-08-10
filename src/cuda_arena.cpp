@@ -1982,10 +1982,35 @@ std::size_t Arena::drain_pending_locked_(bool block) noexcept {
                 // NOT READY STOPS THIS STREAM. Not "skip and keep looking" --
                 // the rest of this queue is strictly later on the same stream.
                 if (st == cudaErrorNotReady) break;
-                // Any other error means the event will never tell us anything
-                // useful. Treat it as retired rather than leaking the block
-                // forever; a genuinely broken context fails loudly elsewhere.
-                if (st != cudaSuccess) cudaGetLastError();
+                // D52: any OTHER error is a POISONED CONTEXT, not a retired
+                // event. "The event will never tell us anything useful" is
+                // true — but the conclusion used to be "so release the
+                // block", which recycles bytes a dying DMA may still be
+                // writing: corruption at the exact moment the device is
+                // least diagnosable. Quarantine instead — the block leaves
+                // the pending flow but NEVER returns to a band; only
+                // abandon_device reclaims it, by freeing the whole carve.
+                // The event handle stays out of the pool for the same
+                // reason: it lives on the dying context.
+                if (st != cudaSuccess) {
+                    cudaGetLastError();
+                    q.pop_front();
+                    auto pit = pending_blocks_.find(base);
+                    if (pit != pending_blocks_.end() &&
+                        --pit->second.event_count <= 0) {
+                        poisoned_bytes_ += pit->second.bytes;
+                        pending_bytes_  -=
+                            std::min(pending_bytes_, pit->second.bytes);
+                        pending_blocks_.erase(pit);
+                    }
+                    spdlog::error(
+                        "[fb-alloc] dev={} deferred-free event errored ({}): "
+                        "block at 0x{:x} QUARANTINED, {} MiB poisoned total — "
+                        "context is dying, bytes withheld from reuse",
+                        device_, cudaGetErrorName(st), base,
+                        poisoned_bytes_ >> 20);
+                    continue;
+                }
                 event_pool_.push_back(e);
             }
             q.pop_front();
@@ -2012,6 +2037,12 @@ std::size_t Arena::pending_free_bytes() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     return pending_bytes_;
+}
+
+std::size_t Arena::poisoned_bytes() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    return poisoned_bytes_;
 }
 
 bool Arena::deallocate(std::uintptr_t base) noexcept {

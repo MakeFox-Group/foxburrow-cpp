@@ -1458,6 +1458,12 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // Both heads come from the same Gemma pass, so this costs nothing extra.
     {   auto _fp = torch::cat({v, a}, 2).contiguous();
         fingerprint("text_encode/ctx", _fp, text_token_);
+        // RELEASE THE HANDLE ON THE LANE THAT HOLDS IT — the H3 cross-lane
+        // lesson, same architecture here: stages hop lanes, and a Gemma
+        // handle this pipeline keeps makes every eviction of the ~8.8 GiB
+        // master DECLINE from a lane that cannot see it. The context tensor
+        // is the stage's product; the module stays warm in the store.
+        unload_text();
         return _fp;
     }
 }

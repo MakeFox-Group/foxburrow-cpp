@@ -475,6 +475,15 @@ struct DefaultsConfig {
     // reverting is a restart with this set to off rather than a live toggle.
     std::string fb_allocator = "off";
 
+    // [defaults] fb_planner — the P2 admission authority (plan §5.2/§9).
+    //   shadow    - the ReservationBook runs beside every stage reserve and
+    //               logs where it disagrees; nothing is gated. Default.
+    //   authority - a stage whose reservation is QUEUED waits (bounded) for a
+    //               grant before running, so the sum of co-resident measured
+    //               working sets stays under the card. Structural refusals
+    //               still only log — claim-time admission owns the reroute.
+    std::string fb_planner = "shadow";
+
     // [defaults] fb_arena_mib — bytes to carve per card when fb_allocator=own.
     //
     // In this step the arena serves Transient/Job/Workspace/Pool while WEIGHTS

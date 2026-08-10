@@ -22,16 +22,24 @@
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <condition_variable>
 #include <mutex>
+#include <unordered_set>
 
 namespace foxburrow {
 
 namespace {
 
+// authority mode ([defaults] fb_planner = authority): queued admissions WAIT.
+std::atomic<bool> g_authority{false};
+
 struct DomainShadow {
     std::mutex mu;
+    std::condition_variable cv;              // woken by release()'s pump
+    std::unordered_set<std::uint64_t> woke;  // ids granted by a pump
     planner::ReservationBook book;
-    std::uint64_t observed = 0, would_queue = 0, would_refuse = 0;
+    std::uint64_t observed = 0, would_queue = 0, would_refuse = 0,
+                  gated = 0, gate_timeouts = 0;
 };
 
 DomainShadow& shadow_of(int device) {
@@ -91,7 +99,7 @@ std::uint64_t planner_shadow_observe(int device, const char* family,
                                      const char* stage, std::size_t need_bytes,
                                      Gpu& card, std::size_t pixels) {
     DomainShadow& s = shadow_of(device);
-    std::lock_guard<std::mutex> lk(s.mu);
+    std::unique_lock<std::mutex> lk(s.mu);   // unique_lock: the gate cv waits on it
     ++s.observed;
 
     // The budget is the card's TOTAL manageable VRAM, held stable — NOT
@@ -139,6 +147,30 @@ std::uint64_t planner_shadow_observe(int device, const char* family,
                          s.book.granted_bytes() >> 20, ceiling >> 20,
                          s.observed, s.would_queue, s.would_refuse);
         }
+        // AUTHORITY: wait for the pump to grant before the stage runs — this
+        // is I2 becoming real. The wait is BOUNDED (the bot's claim ACK is
+        // long gone by now; this is a mid-run stage, and its peers finish in
+        // seconds), and a timeout proceeds-with-a-warning rather than failing:
+        // the old admission stack is still the outer safety net, and a wedge
+        // in the book must degrade to today's behavior, never to a hang.
+        if (g_authority.load(std::memory_order_relaxed)) {
+            ++s.gated;
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(120);
+            const bool granted = s.cv.wait_until(lk, deadline, [&] {
+                return s.woke.erase(adm.id) > 0;
+            });
+            if (!granted) {
+                ++s.gate_timeouts;
+                spdlog::warn("[plan-gate] dev={} {} waited 120 s without a grant "
+                             "— proceeding under the legacy net ({} gated, {} "
+                             "timeouts)", device, tag, s.gated, s.gate_timeouts);
+            } else {
+                spdlog::info("[plan-gate] dev={} {} granted after wait "
+                             "({} MiB now granted)", device, tag,
+                             s.book.granted_bytes() >> 20);
+            }
+        }
     } else if (adm.kind == K::Infeasible) {
         ++s.would_refuse;
         if (s.would_refuse <= 20 || (s.would_refuse & 0xFFu) == 0) {
@@ -155,8 +187,23 @@ std::uint64_t planner_shadow_observe(int device, const char* family,
 void planner_shadow_release(int device, std::uint64_t id) {
     if (id == 0) return;
     DomainShadow& s = shadow_of(device);
-    std::lock_guard<std::mutex> lk(s.mu);
-    (void)s.book.release(id);
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        const auto woke = s.book.release(id);
+        for (const auto w : woke) s.woke.insert(w);
+        wake = !woke.empty();
+        // A gate-timeout's reservation is released here too (its TenancyPins
+        // still carries the id whether or not the grant ever came), so queued
+        // entries can never leak.
+    }
+    if (wake) s.cv.notify_all();
+}
+
+void planner_set_authority(bool on) {
+    g_authority.store(on, std::memory_order_relaxed);
+    spdlog::info("[plan-gate] admission authority {}", on ? "ON — queued "
+                 "reservations now wait for grants" : "off (shadow only)");
 }
 
 }  // namespace foxburrow

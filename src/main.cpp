@@ -38,6 +38,7 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/host_monitor.hpp"
 #include "foxburrow/http_server.hpp"
+#include "foxburrow/planner_shadow.hpp"
 #include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/image_io.hpp"      // set_max_input_edge_limit()
 #include "foxburrow/vae_cache.hpp"
@@ -1553,6 +1554,8 @@ int main(int argc, char** argv) {
 
         fb::FbCudaAllocator::set_serve_weights(ini.defaults.fb_arena_weights);
         fb::FbCudaAllocator::set_use_slots(ini.defaults.fb_arena_slots);
+        // P2 admission authority ([defaults] fb_planner = shadow|authority).
+        foxburrow::planner_set_authority(ini.defaults.fb_planner == "authority");
 
         // Keep slot tenancy and ledger residency ONE fact.
         //

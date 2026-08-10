@@ -23,6 +23,11 @@ std::uint64_t planner_shadow_observe(int device, const char* family,
                                      Gpu& card, std::size_t pixels = 0);
 
 // Release a shadow reservation (stage over). Safe on 0 / unknown ids.
+// In authority mode this also pumps the queue and wakes granted waiters.
 void planner_shadow_release(int device, std::uint64_t id);
+
+// [defaults] fb_planner = authority: queued admissions WAIT (bounded) for a
+// grant before their stage runs. Default off (shadow only).
+void planner_set_authority(bool on);
 
 }  // namespace foxburrow

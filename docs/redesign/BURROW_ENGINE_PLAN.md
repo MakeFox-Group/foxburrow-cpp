@@ -87,6 +87,9 @@ A reader with no other context should be able to resume the work from here.
 | Largest observed `pending-free` | 8,518 MiB in 618 blocks (dev0) |
 | Stage address extent vs live peak | up to **40.8×** (anima VAE decode) |
 | Repeating pathology | 4,898 MiB tenant evicted for 264 MiB asks, reloaded, evicted again; LTX `ltx_vae_decode` evict-loop at ~140 ms period |
+| **Host**: file refaults (8 d uptime) | 2.29 B (~8.5 TiB re-read after kernel eviction) |
+| **Host**: major faults / swap traffic | 47.6 M / ~50 GiB written through 8 GiB swap |
+| **Host**: kswapd+kcompactd CPU | ~5.5 hours; daemon VmHWM 118 GiB; oom_score 894 |
 
 Any phase that cannot demonstrate improvement against this baseline (or a
 fresh one captured the same way) is not done.
@@ -356,6 +359,29 @@ everything non-interceptable is fenced, sized, accounted, alarmed.
 - **No fallback.** Stock serves nothing in steady state. (Today 900–1,150 MiB
   transients fall into a ~600 MB stock remainder that structurally cannot
   hold them — that is most of the 1,777 baseline OOMs.)
+- **Device loss is a first-class transition.** Today `go_offline` flips an
+  atomic and frees nothing (`src/gpu.cpp:711-737`); the carve is a one-way
+  latch with no un-carve (`src/cuda_arena.cpp:1321,1383` — no destructor,
+  no post-carve `cudaFree` anywhere), residency rows and `Model::copies_`
+  survive with dangling device pointers, and the deferred-free drain treats
+  a sticky-context error as "event retired" and **recycles blocks a dying
+  DMA may still touch** (`src/cuda_arena.cpp:1717-1719`). The Ledger — as
+  the only component that knows every outstanding pointer — gets
+  `abandon_device()`: quiesce lanes, unfreeze/invalidate the address table
+  (`src/cuda_allocator.cpp:817-820`, currently frozen-immutable), retire
+  all tenants, drop device copies, discard pending events *without
+  querying them*, then free the carve. Recovery probing becomes a Ledger
+  query — the current probe's 16 MiB raw `cudaMalloc`
+  (`src/gpu.cpp:865`) can never succeed once a full-card carve exists.
+- **Graph capture is modelled, not forwarded.** `src/ltx_dit.cpp:1572`
+  really captures (gated by `[ltx] cuda_graph`, default false —
+  `include/foxburrow/config.hpp:678`); capture-time allocations become
+  graph-lifetime extents released on `releasePool`, never
+  stage-boundary-resettable transients, and event retirement freezes while
+  a capture is underway. The prior allocator doc specifies this correctly
+  (`docs/cuda_allocator_design.md:1107-1200`, `:1277-1284`); either
+  implement that or delete the LTX graph path and its INI key before P2 —
+  do not carry it half-modelled.
 
 Sketch of the interface (abstract; names final at implementation):
 
@@ -606,7 +632,86 @@ Verified bot-side facts the daemon design must respect (all cites verified
   `idle` reflects reservation state; adjust only if the daemon-side
   semantics of `idle` change (they should not — see obligations above).
 
-### 5.7 Defragmentation — planned, not suffered
+### 5.7 The host memory domain — the second disease
+
+The 2026-08-10 audit found host RAM in the same state VRAM was: budgets
+that bound nothing, caches with no evictor, allocation failure outside
+every recovery path — **and the box already in active failure**: over the
+current 8-day uptime, ~14.6 TiB reclaimed by kswapd, **2.29 billion file
+refaults (~8.5 TiB of page cache re-read after eviction)**, 47.6 M major
+faults, ~50 GiB written through an 8 GiB swap, 5.5 CPU-hours burned in
+kswapd/kcompactd, daemon `VmHWM` 118 GiB — with the 40 GiB `[cache-4]` H3
+pool **never yet populated** this run. `models/` is 655 GiB against
+251 GiB RAM; page cache cannot hold the working set.
+
+Verified structural facts:
+- **No global host budget exists and the daemon never reads machine RAM**
+  (zero `sysinfo`/`meminfo`/`_SC_PHYS_PAGES` calls in the tree). Four pool
+  integers summing to 132 GiB are validated against nothing
+  (`src/config.cpp:868-897`).
+- **The LTX masters are mmap page-cache views charged as owned RAM**:
+  `capture_file_to_host` with `ready=false` produces `from_blob` tensors
+  over the mmap (`include/foxburrow/component_model.hpp:56-72`,
+  `src/safetensors.cpp:314-333`; taken by `src/ltx_pipeline.cpp:692,1183` —
+  live: 29 GiB of pool 2's 34.6 GiB "resident" is file-backed). The
+  kernel can reclaim those pages at will, making the "HOST-MASTER RESTORE
+  … no disk read" log line a lie under pressure — the restore
+  major-faults the model back from disk at page granularity. The budget is
+  wrong in both directions: page cache charged as spent, real anon
+  pressure under-counted.
+- **`ready_` is unbounded with no evictor**: keyed `key@dtype`, never
+  erased, no size accessor (`src/safetensors.cpp:335-387`); the FileCache
+  LRU that used to bound file lifetimes is deleted. Worst case
+  (`ready=true` capture, `src/flux2_*`/zimage) holds a component **twice**
+  in anon RAM.
+- **Host `bad_alloc` bypasses all recovery**: `is_oom()` string-matches
+  CUDA messages only (`src/gpu_runner.cpp:687-697`), so `std::bad_alloc`
+  terminalizes the job with no reclaim, no requeue — already observed in
+  production logs. `capture_module_to_host` has no failure path at all,
+  and its zero-numel tripwire warns instead of throwing → silently
+  incomplete masters.
+- **The kernel's last line of defense targets us**: daemon `oom_score` 894
+  (highest on the box), `oom_score_adj` untouched. Host exhaustion means
+  the OOM-killer shoots the daemon.
+- **Cross-domain coupling is unpriced in both directions**: host-pool
+  eviction cascades into VRAM eviction (`src/model_cache.cpp:154-159`),
+  and VRAM eviction pricing (`warm_bonus`, `src/scheduler.cpp:147-152`)
+  unconditionally assumes a host master exists — pricing a disk+parse
+  reload (one to two orders of magnitude dearer) as a PCIe copy.
+  `materialise` silently falls to the disk loader when the master is gone
+  (`component_model.hpp:295`), indistinguishable from a first load.
+- **The documented NUMA affinity term does not exist**: `home_node` is
+  captured (sometimes; module-captured masters hardcode −1) and consumed
+  by nothing in the scheduler. One master serves every card, homed to
+  whichever thread first touched it; node0 (62.6 GiB) starves long before
+  node1 (189 GiB).
+
+Design (same nouns, host domain):
+- **A HostLedger with a global budget read from the machine**, holding all
+  host Tenants: masters (with an honest `anon` vs `file-backed` class —
+  file-backed masters are *reclaimable-by-kernel* and either get pinned
+  into anon by policy or are priced as disk-speed, never charged as owned),
+  the staging pool, `ready_` (absorbed into the TransferEngine as a
+  bounded, evictable staging cache), bake scratch, and a measured
+  process-overhead reserve.
+- **Admission for host allocations**: populating a pool (e.g. H3's first
+  load), capturing a master, or opening a bake reserves against the global
+  budget; refusal falls back to streaming-from-disk *by decision*, not by
+  OOM-killer.
+- **The eviction market runs cross-domain**: evicting VRAM checks the
+  master exists (or prices the disk reload honestly); evicting a host
+  master checks its device copies' heat (never drop the master of a hot
+  component); both sides use the one scorer.
+- **Host failure is a first-class class**: `bad_alloc` and allocation-site
+  failures map to a `host_capacity` outcome that reclaims (host eviction
+  market) and retries before failing a job; `oom_score_adj` set so the
+  kernel prefers reaping something recoverable.
+- **NUMA policy decided once**: masters homed to the node of their primary
+  consumer card at capture; the scheduler's affinity term either
+  implemented from `home_node` or the field and its false documentation
+  deleted (I5 — no ghost mechanisms).
+
+### 5.8 Defragmentation — planned, not suffered
 
 With one extent tree and host masters for every resident Component, a
 relocation is: reserve target extent → restore from master (or D2D move) →
@@ -777,6 +882,105 @@ redesign must extinguish; each names the invariant that kills it.
   16 MiB raw recovery probe post-carve (`src/gpu.cpp:865-866`); NVSHMEM
   linked but inert (`CMakeLists.txt:128-136`) — refuse initialization.
 
+### Host memory domain (→ I1, I2, I3; full narrative in §5.7)
+- **D42** No global host budget; daemon never reads machine RAM; pool
+  integers validated against nothing (`src/config.cpp:868-897`).
+- **D43** File-backed (mmap) masters charged as owned RAM; "no disk read"
+  restore guarantee false under reclaim pressure
+  (`include/foxburrow/component_model.hpp:56-72`,
+  `src/safetensors.cpp:314-333`, `src/ltx_pipeline.cpp:692,1183`).
+- **D44** `ready_` unbounded, unaccounted, no evictor since the FileCache
+  deletion (`src/safetensors.cpp:335-387`); `ready=true` captures hold
+  components twice.
+- **D45** Host `bad_alloc` not classified as OOM → bypasses every recovery
+  ladder, no reclaim, no requeue (`src/gpu_runner.cpp:687-697`); observed
+  in production. `capture_module_to_host` throw discards a completed GPU
+  load (`include/foxburrow/weights.hpp:144-184`); zero-numel tripwire
+  warns → silently incomplete masters (`:163-176`).
+- **D46** VRAM eviction pricing assumes a host master exists
+  (`src/scheduler.cpp:147-152`); master presence never checked; master-miss
+  cold loads indistinguishable from first loads
+  (`component_model.hpp:295`). Dangling reference to deleted
+  `eviction_planner::estimate_reload_ms` (`src/scheduler.cpp:44`).
+- **D47** Host-pool eviction silently cascades into VRAM unloads
+  (`src/model_cache.cpp:154-159`); `would_overflow()` has zero callers
+  (`include/foxburrow/model_cache.hpp:77-81`); `reserve_host()` protects
+  SDXL only (`src/sdxl_components.cpp:410`); masters with
+  `host_bytes()==0` are immortal to the byte evictor
+  (`src/model_cache.cpp:131`).
+- **D48** Host-pool eviction has no reload-cost term (supersedes D26's
+  note): `priority × age_rank` only (`src/model_cache.cpp:136-142`).
+- **D49** NUMA affinity term documented but nonexistent; `home_node`
+  unconsumed; module-captured masters hardcode −1
+  (`include/foxburrow/weights.hpp:149`, `include/foxburrow/safetensors.hpp:101-105`);
+  one master serves every card from whichever node first touched it.
+- **D50** `oom_score` 894 (highest on box), `oom_score_adj` untouched; no
+  `mlock`/`madvise` strategy; the OOM-killer's first target is the daemon.
+
+### Failure surfaces & lifecycle (from the edge audit)
+- **D51** No device-loss teardown anywhere: `go_offline` frees/retires
+  nothing (`src/gpu.cpp:711-737`); carve un-freeable
+  (`src/cuda_arena.cpp:1321,1383`); three independent offline authorities
+  share only an atomic (`src/gpu_runner.cpp:1012`,
+  `src/pinned_staging.cpp:57`, `src/gpu.cpp:872`); sticky faults are
+  wire-classified as `ParamInvalid` before `GpuFault`
+  (`include/foxburrow/events.hpp:128-144`), so clients never learn a
+  device died.
+- **D52** `drain_pending_locked_` treats any non-`NotReady` event error as
+  retired and releases the block — corruption-by-recycling on a poisoned
+  context (`src/cuda_arena.cpp:1717-1719`).
+- **D53** `Worker::Health::Quarantined` is written nowhere, read in 15
+  places — all dead guards; `/status` always says healthy
+  (`include/foxburrow/dispatcher.hpp:427`, deleted body at
+  `src/dispatcher.cpp:1974-1979`). Delete or make the Ledger the single
+  authority.
+- **D54** `reap_stalled`'s gap regime force-fails any admitted job parked
+  >300 s between stages (`src/work_queue.cpp:936-943`) — a
+  reservation-queued stage would be reaped as stuck, classified Retryable,
+  re-claimed by the bot, and run twice (nothing interrupts a runner
+  mid-stage). Reservation waiting needs its own watchdog regime with its
+  own liveness stamp.
+- **D55** Video stages under-reserve by design: `expected_vram_cost`
+  declares the post-tiling cost, not the peak
+  (`src/stage_decomposers.cpp:2532-2545`, `:2890-2898`) — an exact-grant
+  reservation is wrong for every video decode. The Plan's tiling decision
+  (§5.2) must set the reservation to the *planned* execution's true peak,
+  with an explicit in-stage escalation path if the tiler deviates.
+- **D56** `shared_ev_map()` never erases entries: unbounded growth, one
+  leaked CUDA event per evicted component, and an address-reuse ABA that
+  hands a fresh component a dead tenant's writer fence and active count
+  (`src/shared_module_guard.cpp:30-33`, `:116-121`). Priced eviction makes
+  this hot; tenant-retire must forget module events.
+- **D57** `restart_burrow.sh` polls context teardown on `tail -1` — the
+  last GPU only; on a multi-GPU box `carve_all` can measure a
+  still-draining predecessor and permanently under-size arenas
+  (`bin/restart_burrow.sh:50-54`, `src/cuda_allocator.cpp:733-737`).
+- **D58** Nothing validates `[defaults] cuda_alloc_conf`: an operator can
+  set `expandable_segments:True` today and the daemon applies it
+  (`src/main.cpp:445-447`) despite the documented cross-GPU corruption
+  (`src/main.cpp:114-121`). Add a hard guard.
+- **D59** No SIGTERM drain, by explicit decision (`src/main.cpp:1864-1881`);
+  the last restart killed 5 in-flight jobs. Recovery is bot-side lease +
+  epoch fence only (`src/http_server.cpp:110-119`, `:1571-1589`). A
+  graceful drain (stop admitting, finish or checkpoint in-flight, then
+  exit) becomes cheap once reservations exist and is a P4 deliverable.
+- **D60** Misc leaks/staleness: `event_pool_` events never destroyed
+  (`src/cuda_arena.cpp:1658-1672`); staging `poisoned` set never cleared so
+  a recovered card's second fault is swallowed
+  (`src/pinned_staging.cpp:41-47`); the deleted fragmentation watchdog
+  documents that "unreclaimable memory" telemetry inverts under a single
+  carve (`src/gpu_runner.cpp:1039-1072`) — a new drift alarm must not
+  reproduce it.
+- **D61** LoRA semantics the Ledger must encode: `clear_loras_all()`
+  deliberately does not free the physical factors — accounting and bytes
+  decoupled (`src/sdxl_component_owner.cpp:179-205`); clean and baked
+  UNets share one host master — do not double-charge
+  (`src/sdxl_components.cpp:190-197`); both GPU-bake sites size staging
+  from `g.available_bytes()` (`src/sdxl_components.cpp:222-233`,
+  `src/anima_pipeline.cpp:623-631`) — the reservation redesign changes
+  that number's meaning and must define it (it becomes "this stage's
+  granted headroom").
+
 ### Stale documentation in headers (fix as touched)
 - **D30** `settle_pending` header says "BLOCKING, deliberately"
   (`include/foxburrow/cuda_arena.hpp:749-768`) — impl non-blocking since
@@ -881,10 +1085,17 @@ Deliverables:
 5. Pin-owner audit running against production traffic — **this is expected
    to catch the `seatable_bytes()` freeze culprit in the act** (suspects:
    D34 stale slot tenant; D27 adopt-gap; D35 declined hooks).
+6. **HostLedger instrumentation** (shadow, like the VRAM side): global
+   budget read from the machine; every host consumer tagged (masters with
+   anon/file-backed class, staging, `ready_`, bake scratch); refault and
+   swap counters sampled into the Profiler so host pressure is a measured
+   input, not a surprise. `bad_alloc` classified as `host_capacity`
+   (D45's misclassification fixed here — it is small and load-bearing).
 
-Exit: 24 h of production with zero unexplained shadow divergence; profiles
-populated for every stage kind seen; the pin-leak question answered with a
-named cause.
+Exit: 24 h of production with zero unexplained shadow divergence (both
+domains); profiles populated for every stage kind seen; the pin-leak
+question answered with a named cause; host accounting reconciles against
+`/proc` ground truth.
 
 ### P2 — Planner + Reservations (daemon) + bot conformance (B1–B6)
 Admission, placement, placement-form, and tiling decisions from profiles +
@@ -899,6 +1110,13 @@ release. Contract freezes (lane names, `pixel_limits` keys, 8 s ACK,
 contract test that replays recorded `welcome`/`status_update`/claim
 exchanges.
 
+P2 additionally lands the lifecycle prerequisites the reservation system
+depends on: a **reservation-wait watchdog regime** in `reap_stalled` (D54 —
+a job parked awaiting a grant stamps liveness and is bounded by queue
+depth, not the 300 s gap clock); **video reservations sized to the planned
+execution's peak** (D55); the `cuda_alloc_conf` hard guard (D58); and the
+`restart_burrow.sh` all-GPUs teardown poll (D57).
+
 Exit: zero stock-allocator OOMs over 24 h; zero granted-reservation
 allocation misses; LTX livelock class extinct (no evict-loop signatures in
 the log); advertisement and admission answer from the same arithmetic;
@@ -906,7 +1124,8 @@ the log); advertisement and admission answer from the same arithmetic;
 burrow before its ETA or cooldown expires); **zero user-visible
 cancellations caused by capacity refusals** while other burrows remain
 eligible; structurally-unfittable jobs get an honest terminal message within
-one dispatch sweep, not 180 s of silence.
+one dispatch sweep, not 180 s of silence; **zero watchdog reaps of
+reservation-queued jobs**.
 
 ### P3 — Eviction market + TransferEngine
 Priced minimal-cover eviction on card and host pools; per-lane copy streams;
@@ -917,10 +1136,13 @@ Exit: reload bytes/hour under saturating mixed load ≥ 5× lower than
 baseline; no eviction of a tenant hotter than the components of the stage it
 was evicted for; transfer ETAs within ±25% of actual (calibration check).
 
-### P4 — Concurrency hardening
+### P4 — Concurrency hardening + lifecycle
 Lane transient heaps; event reaper (no driver calls under shared locks);
-generation-based shared-module fencing; lane identity at every CUDA entry;
-Tracer deleted; engine sync sweep (the ~40 sites in §5.5).
+generation-based shared-module fencing (retiring `shared_ev_map` and its
+ABA hazard, D56); lane identity at every CUDA entry; Tracer deleted;
+engine sync sweep (the ~40 sites in §5.5). Plus the lifecycle work that
+needs the Ledger's total knowledge: `abandon_device()` (D51/D52) with a
+single offline authority, and the graceful SIGTERM drain (D59).
 
 Exit: zero device-wide syncs in steady state (interposer-asserted);
 allocator fast-path p99 < 1 µs (bench); 4-lane 5090 aggregate throughput

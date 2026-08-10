@@ -154,6 +154,15 @@ public:
     // any authority moves. Same best-fit arithmetic as alloc by definition.
     [[nodiscard]] std::optional<Offset> peek_alloc(Bytes bytes) const;
 
+    // Direction-aware form (P6 §5.2 placement, first slice): the arena's
+    // core policy is weights ascend from the low edge, transients descend
+    // from the high edge — contiguity survives in the untouched middle.
+    // low=true answers the lowest-offset free run that fits; low=false the
+    // highest placement inside the highest free run. O(free extents) — a
+    // sampled probe, not a hot-path allocator (that lands with authority).
+    [[nodiscard]] std::optional<Offset>
+    peek_alloc_directional(Bytes bytes, bool low) const;
+
     // Claim a SPECIFIC range. This is the shadow/adoption primitive: when the
     // Ledger mirrors an allocator that chose the placement (P1 shadow mode),
     // or adopts a pre-existing layout, the position is a fact to record, not

@@ -139,15 +139,21 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
     // not judged: offsets legitimately differ while the arena's band policy
     // exists; the ratio and its trend are what step a's gate reads before
     // any placement authority moves. Reported every 64k mints.
-    if (const auto want = s.led->peek_alloc(bytes)) {
-        if (*want == addr - s.base) ++s.place_agree;
-        else                        ++s.place_diverge;
-        if (((s.place_agree + s.place_diverge) & 0xFFFFull) == 0)
-            spdlog::info("[place-ab] dev={} ledger-vs-arena placement: "
-                         "agree={} diverge={} ({:.1f}%)",
-                         a->device(), s.place_agree, s.place_diverge,
-                         100.0 * s.place_agree /
-                             double(s.place_agree + s.place_diverge));
+    // Sampled (1 in 16): the directional probe walks free extents, and the
+    // probe is diagnostics, not the allocator. Direction mirrors the arena's
+    // is_weighty rule: Weights/Ring grow low, everything else grows high.
+    if ((s.mints & 0xFull) == 0) {
+        const bool low = (lt == Lifetime::Weights || lt == Lifetime::Ring);
+        if (const auto want = s.led->peek_alloc_directional(bytes, low)) {
+            if (*want == addr - s.base) ++s.place_agree;
+            else                        ++s.place_diverge;
+            if (((s.place_agree + s.place_diverge) & 0xFFFull) == 0)
+                spdlog::info("[place-ab] dev={} ledger-vs-arena placement: "
+                             "agree={} diverge={} ({:.1f}%)",
+                             a->device(), s.place_agree, s.place_diverge,
+                             100.0 * s.place_agree /
+                                 double(s.place_agree + s.place_diverge));
+        }
     }
     auto e = s.led->claim(addr - s.base, bytes, tag);
     if (!e && lt == Lifetime::Weights) {

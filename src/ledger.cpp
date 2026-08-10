@@ -169,6 +169,23 @@ std::optional<Offset> Ledger::peek_alloc(Bytes bytes) const {
     return cand->second;
 }
 
+std::optional<Offset> Ledger::peek_alloc_directional(Bytes bytes,
+                                                     bool low) const {
+    if (bytes == 0) return std::nullopt;
+    bytes = align_up(bytes, align_);
+    if (low) {
+        for (const auto& [off, r] : extents_)
+            if (r.state == State::Free && r.len >= bytes) return off;
+        return std::nullopt;
+    }
+    for (auto it = extents_.rbegin(); it != extents_.rend(); ++it)
+        if (it->second.state == State::Free && it->second.len >= bytes) {
+            const Bytes slack = it->second.len - bytes;
+            return it->first + (slack / align_) * align_;
+        }
+    return std::nullopt;
+}
+
 std::optional<Extent> Ledger::alloc(Bytes bytes, const Tag& tag) {
     if (bytes == 0) return std::nullopt;
     bytes = align_up(bytes, align_);

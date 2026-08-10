@@ -150,6 +150,17 @@ bool CardResidency::forget(TenantId t) {
     // bytes. Retiring the row anyway hands the slot back to its band and lets
     // scratch land on top of a live UNet.
     if (!released) return false;
+    // RE-CHECK PINS before erasing. pin() now refuses retiring rows, so no pin
+    // can land during the hook window and this should never fire -- but erasing
+    // a pinned row is the exact failure that stranded a slot's pin count
+    // forever (the pinner's unpin found no row and never reached the arena),
+    // so the erase stays guarded rather than hopeful.
+    if (it->second.pins > 0) {
+        spdlog::warn("[residency] dev={} forget: token={} grew {} pin(s) during "
+                     "the unload hook window; declining the erase",
+                     device_, static_cast<unsigned long long>(t), it->second.pins);
+        return false;
+    }
     s.rows.erase(it);
     return true;
 }
@@ -334,6 +345,18 @@ void CardResidency::pin(TenantId t) {
         std::lock_guard<std::mutex> lk(s.mu);
         auto it = s.rows.find(t);
         if (it == s.rows.end()) return;
+        // A RETIRING row cannot be pinned. Its unload hook is already running
+        // outside this lock, so a pin taken now protects nothing -- the module
+        // is being dropped regardless -- and the pin itself is what got stuck:
+        // forget() erased the row after the hook, the unpin found no row and
+        // returned before reaching the arena, and the SLOT's count stayed up
+        // forever. The caller sees the component non-resident on next use and
+        // reloads, which is the honest outcome.
+        if (it->second.retiring) {
+            spdlog::debug("[residency] dev={} pin refused: token={} is retiring",
+                          device_, static_cast<unsigned long long>(t));
+            return;
+        }
         ++it->second.pins;
         it->second.used = Clock::now();
         tenant = it->second.e.tenant;
@@ -347,7 +370,20 @@ void CardResidency::unpin(TenantId t) {
         DeviceState& s = state(device_);
         std::lock_guard<std::mutex> lk(s.mu);
         auto it = s.rows.find(t);
-        if (it == s.rows.end() || it->second.pins == 0) return;
+        if (it == s.rows.end()) {
+            // Should be unreachable now: forget() declines pinned rows and
+            // pin() refuses retiring ones, so a pinner's row cannot vanish
+            // under it. If this fires, an arena-side pin has just been
+            // orphaned -- the slot underneath will refuse eviction forever.
+            spdlog::warn("[residency] dev={} unpin: token={} has NO ROW; an "
+                         "arena pin may be stranded",
+                         device_, static_cast<unsigned long long>(t));
+            return;
+        }
+        // pins==0 with a live row is the balanced remainder of a pin that
+        // pin() refused (retiring at the time): the arena was never pinned, so
+        // it must not be unpinned either.
+        if (it->second.pins == 0) return;
         --it->second.pins;
         tenant = it->second.e.tenant;
     }

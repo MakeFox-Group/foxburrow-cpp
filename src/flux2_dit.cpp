@@ -507,7 +507,11 @@ void Flux2DiTImpl::stream_load_block(torch::nn::Module& block,
         dst.data().copy_(cpu, /*non_blocking=*/true);
     }
     c10::cuda::CUDAGuard g(streamer_.device);
-    torch::cuda::synchronize(streamer_.device.index());
+    // Same-thread completion wait: both call sites are inline in the forward
+    // loop (no prefetch thread), so the copies above and the block's forward
+    // ride THIS thread's stream — the whole-card barrier was only ever
+    // waiting on peer lanes. Verified before narrowing (D19 sweep tail).
+    at::cuda::getCurrentCUDAStream(streamer_.device.index()).synchronize();
 }
 
 void Flux2DiTImpl::stream_unload_block(torch::nn::Module& block) {

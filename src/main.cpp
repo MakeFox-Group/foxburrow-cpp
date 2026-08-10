@@ -1857,6 +1857,18 @@ int main(int argc, char** argv) {
                               "stock allocation on that card", oc.device, oc.detail);
             }
         }
+        // P6 slot-pin authority ([defaults] fb_slot_pins = ledger): the
+        // hook answers from the shadow's owner-audited pins; armed only by
+        // the flag, and the install is unconditional so the hook exists
+        // whenever someone arms it later.
+        fb::set_slot_pin_authority(
+            [](int dev, const std::string& tenant) {
+                return fb::FbCudaAllocator::shadow_tenant_pinned(dev, tenant);
+            },
+            ini.defaults.fb_slot_pins == "ledger");
+        if (ini.defaults.fb_slot_pins == "ledger")
+            spdlog::warn("[fb-alloc] slot-pin AUTHORITY = LEDGER "
+                         "(fb_slot_pins; slot counts remain scoring shadow)");
         // P6 binding v1 (AFTER carve — the heaps size from the carved lane
         // bands): [defaults] fb_alloc_source = laneheap.
         if (ini.defaults.fb_alloc_source == "laneheap") {

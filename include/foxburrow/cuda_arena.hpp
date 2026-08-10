@@ -150,6 +150,16 @@ extern bool g_arena_verify;
 void set_arena_verify(bool on) noexcept;
 
 void set_slot_evict_hook(bool (*fn)(int device, const std::string& tenant)) noexcept;
+
+// P6 slot authority, first flip: when installed AND armed, plan_fill answers
+// its pin question from this hook (the Ledger's owner-audited pin view, fed
+// by the same residency propagation that feeds slot pins) instead of the
+// slot's own pins_. derive-ab measured the two views identical; the flip
+// makes the Ledger the AUTHORITY while the slot count remains as scoring
+// shadow. Installed by cuda_allocator (layering: the arena cannot look up).
+void set_slot_pin_authority(bool (*pinned)(int device,
+                                           const std::string& tenant),
+                            bool armed) noexcept;
 [[nodiscard]] bool notify_slot_evicted(int device, const std::string& tenant) noexcept;
 
 void          set_lane(std::uint32_t lane) noexcept;

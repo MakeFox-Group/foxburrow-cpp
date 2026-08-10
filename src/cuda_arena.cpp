@@ -88,6 +88,19 @@ bool notify_slot_evicted(int device, const std::string& tenant) noexcept {
     return g_evict_hook != nullptr && g_evict_hook(device, tenant);
 }
 
+// P6 slot-pin authority (see header). armed=false keeps the slot's own
+// pins_ authoritative; the hook is still consulted nowhere (derive-ab does
+// the pre-flip scoring at the caller). armed=true makes the Ledger's answer
+// the one plan_fill obeys — same source feeding both by propagation, so the
+// flip is behaviorally proven-identical before it ever arms.
+static bool (*g_slot_pinned_hook)(int, const std::string&) = nullptr;
+static bool  g_slot_pin_ledger_armed = false;
+void set_slot_pin_authority(bool (*pinned)(int, const std::string&),
+                            bool armed) noexcept {
+    g_slot_pinned_hook     = pinned;
+    g_slot_pin_ledger_armed = armed && pinned != nullptr;
+}
+
 void          set_lane(std::uint32_t lane) noexcept { t_lane = lane; }
 std::uint32_t current_lane() noexcept { return t_lane; }
 
@@ -968,7 +981,22 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     const WeightSlot& sl = slots_[static_cast<std::size_t>(idx)];
     // Pinned means a live stage is using these bytes. Refusing is the
     // difference between a swap and a use-after-free.
-    if (sl.pins() > 0 && sl.occupied() && sl.tenant() != tenant) return std::nullopt;
+    // THE FIRST SLOT-AUTHORITY FLIP: with the Ledger armed, ITS pin view
+    // answers the refusal (fed by the same residency propagation that feeds
+    // pins_, measured identical by derive-ab before arming). The slot count
+    // stays as the scoring shadow: any disagreement between what the
+    // authority said and what pins_ would have said logs loudly.
+    if (sl.occupied() && sl.tenant() != tenant) {
+        const bool slot_says = sl.pins() > 0;
+        const bool refuse = g_slot_pin_ledger_armed
+            ? g_slot_pinned_hook(device_, sl.tenant())
+            : slot_says;
+        if (g_slot_pin_ledger_armed && refuse != slot_says)
+            spdlog::warn("[derive-ab] dev={} AUTHORITY DISAGREEMENT on '{}': "
+                         "ledger={} slot_pins={}",
+                         device_, sl.tenant(), refuse, sl.pins());
+        if (refuse) return std::nullopt;
+    }
 
     p.slot       = idx;
     p.slot_bytes = sl.capacity();

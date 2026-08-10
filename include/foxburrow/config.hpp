@@ -508,6 +508,12 @@ struct DefaultsConfig {
     // spill) stays identical. Default "arena" (the Band). Flip is judged by
     // [alloc-outcomes] under identical load.
     std::string fb_alloc_source = "arena";
+    // [defaults] fb_slot_pins — the first slot-authority flip: "ledger"
+    // makes plan_fill's refill refusal obey the Ledger's owner-audited pin
+    // view (fed by the same residency propagation as slot pins; derive-ab
+    // scored the views identical pre-flip; disagreements post-flip log
+    // loudly with the slot count as scoring shadow). Default "slot".
+    std::string fb_slot_pins = "slot";
 
     // [defaults] fb_arena_mib — bytes to carve per card when fb_allocator=own.
     //

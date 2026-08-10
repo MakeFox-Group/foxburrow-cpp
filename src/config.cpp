@@ -1107,6 +1107,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<std::string>(*s, "fb_tracer", c.defaults.fb_tracer);
         c.defaults.fb_alloc_source =
             get_or<std::string>(*s, "fb_alloc_source", c.defaults.fb_alloc_source);
+        c.defaults.fb_slot_pins =
+            get_or<std::string>(*s, "fb_slot_pins", c.defaults.fb_slot_pins);
         c.defaults.fb_arena_mib          = get_or<int>(*s, "fb_arena_mib", c.defaults.fb_arena_mib);
         c.defaults.fb_arena_pct          = get_or<int>(*s, "fb_arena_pct", c.defaults.fb_arena_pct);
         c.defaults.fb_arena_reserve_mib  = get_or<int>(*s, "fb_arena_reserve_mib",

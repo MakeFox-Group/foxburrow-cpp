@@ -244,6 +244,11 @@ void GpuRunner::loop() {
         const int dev = lane_.card().cuda_index();
         try {
             c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
+            // NAME the warm-up's allocations: these were the map's
+            // "unknown [bootstrap]" (one cuBLAS workspace per lane thread ×
+            // stream). Nothing in VRAM goes unnamed.
+            fb::AllocOwnerScope _own(std::string("cublas_workspace lane ") +
+                                     std::to_string(lane_.index()));
             auto opts = torch::TensorOptions()
                             .dtype(torch::kBFloat16)
                             .device(torch::Device(torch::kCUDA, dev));

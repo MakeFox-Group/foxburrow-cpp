@@ -248,8 +248,11 @@ public:
     // copied string that can go stale.
     [[nodiscard]] std::string alloc_owner_name() const override {
         const auto& r = key_.ref;
-        if (!r.label.empty())
-            return r.label + "." + std::string(to_string(r.subkind));
+        if (!r.label.empty()) {
+            // ComponentStore masters have no subkind — ".unknown" is noise.
+            const std::string sk{to_string(r.subkind)};
+            return sk == "unknown" ? r.label : r.label + "." + sk;
+        }
         return std::string(family_to_string(r.family)) + ":" + key_.short_hex();
     }
 

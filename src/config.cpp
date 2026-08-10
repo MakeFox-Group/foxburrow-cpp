@@ -1103,6 +1103,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<int>(*s, "fb_simulate_poison_device", c.defaults.fb_simulate_poison_device);
         c.defaults.fb_map_source =
             get_or<std::string>(*s, "fb_map_source", c.defaults.fb_map_source);
+        c.defaults.fb_tracer =
+            get_or<std::string>(*s, "fb_tracer", c.defaults.fb_tracer);
         c.defaults.fb_arena_mib          = get_or<int>(*s, "fb_arena_mib", c.defaults.fb_arena_mib);
         c.defaults.fb_arena_pct          = get_or<int>(*s, "fb_arena_pct", c.defaults.fb_arena_pct);
         c.defaults.fb_arena_reserve_mib  = get_or<int>(*s, "fb_arena_reserve_mib",

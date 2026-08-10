@@ -1730,6 +1730,21 @@ int main(int argc, char** argv) {
         foxburrow::planner_set_authority(ini.defaults.fb_planner == "authority");
         // Step d map source ([defaults] fb_map_source = tracer|ledger).
         foxburrow::set_map_source_ledger(ini.defaults.fb_map_source == "ledger");
+        // D18: Tracer retirement, guarded — off with a tracer-sourced map
+        // would blind the authoritative map, so the coupling is enforced,
+        // not documented-only.
+        if (ini.defaults.fb_tracer == "off") {
+            if (ini.defaults.fb_map_source == "ledger") {
+                fb::Tracer::instance().set_enabled(false);
+                spdlog::warn("[fb-alloc] Tracer DISABLED (fb_tracer=off, "
+                             "D18): per-op accounting mutexes retired; map "
+                             "and live_peak serve from the shadow Ledger");
+            } else {
+                spdlog::warn("[fb-alloc] fb_tracer=off IGNORED: requires "
+                             "fb_map_source=ledger (the authoritative map "
+                             "would go dark) — Tracer stays on");
+            }
+        }
 
         // Keep slot tenancy and ledger residency ONE fact.
         //

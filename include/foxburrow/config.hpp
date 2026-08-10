@@ -495,6 +495,13 @@ struct DefaultsConfig {
     // the map-ab gate shows zero PERSISTENT DIVERGENCE across the soak
     // window; map_shadow in /vram previews the ledger rendering either way.
     std::string fb_map_source = "tracer";
+    // [defaults] fb_tracer — D18's retirement switch: "off" disables the
+    // Tracer's always-on per-op mutex accounting once its consumers have
+    // moved (the map to the shadow Ledger, live_peak to live_peak_carve).
+    // Guarded at startup: off REQUIRES fb_map_source=ledger, else the
+    // authoritative map would go dark; violations warn and force on.
+    // Flip only after the [map-ab]/[peak-ab] window is clean.
+    std::string fb_tracer = "on";
 
     // [defaults] fb_arena_mib — bytes to carve per card when fb_allocator=own.
     //

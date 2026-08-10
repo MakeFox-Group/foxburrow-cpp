@@ -6,6 +6,7 @@
 // Built as part of the default target ON PURPOSE so it cannot rot silently.
 
 #include "foxburrow/ledger.hpp"
+#include "foxburrow/reservation.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -260,6 +261,59 @@ void test_exhaustion() {
     check(l.free(*a), "drain");
 }
 
+void test_reservations() {
+    using namespace foxburrow::planner;
+    ReservationBook book;
+    book.set_budget({/*total=*/24 * MiB, /*contiguous=*/16 * MiB});
+
+    // Structural refusal — never queues, names the numbers.
+    auto inf = book.request("huge", 40 * MiB, 8 * MiB, Priority::Normal);
+    check(inf.kind == Admission::Kind::Infeasible, "over-budget is infeasible");
+    auto inf2 = book.request("contig", 8 * MiB, 20 * MiB, Priority::Normal);
+    check(inf2.kind == Admission::Kind::Infeasible, "over-contiguous is infeasible");
+    check(book.queued_depth() == 0, "infeasible never queues");
+
+    // Grants until the budget is promised out.
+    auto a = book.request("denoise-a", 10 * MiB, 8 * MiB, Priority::Normal);
+    auto b = book.request("denoise-b", 10 * MiB, 8 * MiB, Priority::Normal);
+    check(a.kind == Admission::Kind::Granted && b.kind == Admission::Kind::Granted,
+          "two grants fit");
+    check(book.granted_bytes() == 20 * MiB, "granted sum");
+    auto c = book.request("denoise-c", 10 * MiB, 8 * MiB, Priority::Normal);
+    check(c.kind == Admission::Kind::Queued && c.ahead == 2, "third queues behind two");
+
+    // No overtaking within a class: a small request queues behind the big
+    // queued peer even though it would fit.
+    auto d = book.request("tiny", 2 * MiB, 1 * MiB, Priority::Normal);
+    check(d.kind == Admission::Kind::Queued, "small same-class request does not overtake");
+
+    // Higher priority may overtake a LOWER class queue head.
+    auto v = book.request("video", 4 * MiB, 4 * MiB, Priority::Video);
+    check(v.kind == Admission::Kind::Granted, "video overtakes normal-class queue");
+    check(book.granted_bytes() == 24 * MiB, "budget fully promised");
+
+    // Release a (10 MiB back): the queue pumps in order — c (10 MiB) fits and
+    // is granted; d (2 MiB) would now exceed the promised budget (24+2) and
+    // stays queued BEHIND the class head it must not overtake.
+    auto woke = book.release(a.id);
+    check(woke.size() == 1 && woke[0] == c.id, "release grants the queue head only");
+    check(book.granted_bytes() == 24 * MiB, "granted = b10 + v4 + c10");
+    check(book.queued_depth() == 1, "d still queued at full budget");
+
+    // Release v (4 MiB back): d fits now.
+    auto woke2 = book.release(v.id);
+    check(woke2.size() == 1 && woke2[0] == d.id, "next release grants d");
+    check(book.granted_bytes() == 22 * MiB, "granted = b10 + c10 + d2");
+
+    // activate/release lifecycle + idle obligation.
+    check(book.activate(b.id), "activate a grant");
+    check(!book.activate(b.id), "double activate refused");
+    check(book.any_grant_outstanding(), "grants outstanding -> not idle");
+    for (auto id : {b.id, c.id, d.id}) (void)book.release(id);
+    check(book.granted_bytes() == 0 && !book.any_grant_outstanding(),
+          "empty book after releases");
+}
+
 }  // namespace
 
 int main() {
@@ -270,6 +324,7 @@ int main() {
     test_retire_with_event();
     test_generations();
     test_claim();
+    test_reservations();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

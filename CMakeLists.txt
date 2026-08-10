@@ -250,6 +250,7 @@ add_library(foxburrow_core STATIC
     src/cuda_arena.cpp
     src/host_monitor.cpp
     src/ledger.cpp
+    src/reservation.cpp
     src/residency.cpp
     src/stage_profiler.cpp
     src/cuda_allocator.cpp
@@ -396,7 +397,7 @@ target_compile_options(layout_check PRIVATE
 # core is pure address arithmetic, no CUDA context, no files. Default target
 # for the same reason as layout_check: a test that must be asked for is a test
 # that rots.
-add_executable(ledger_check tools/ledger_check.cpp src/ledger.cpp)
+add_executable(ledger_check tools/ledger_check.cpp src/ledger.cpp src/reservation.cpp)
 target_include_directories(ledger_check PRIVATE include)
 target_compile_options(ledger_check PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>

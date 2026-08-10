@@ -2,6 +2,8 @@
 
 #include "foxburrow/cuda_arena.hpp"
 
+#include "foxburrow/stage_profiler.hpp"
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -298,6 +300,25 @@ void Tracer::stage_end(int device, std::uint32_t lane) {
         d_edge, snap.live_peak >> 20, snap.extent >> 20, extent_ratio,
         snap.interior_bytes_peak >> 20, residual_blocks, residual_bytes >> 20,
         lt.str());
+
+    // The same numbers become a persisted StageProfile row (redesign P1).
+    // This log line is for eyes; the journal is what the Planner's cost model
+    // will read. The OOM flag is left false here — a stage that dies in an
+    // OOM unwinds through this same bracket, and marking failures is the
+    // runner's knowledge, wired when the failure path starts recording too.
+    {
+        foxburrow::StageProfileMeasured pm;
+        pm.live_peak       = snap.live_peak;
+        pm.extent          = snap.extent;
+        pm.trapped_peak    = snap.interior_bytes_peak;
+        pm.residual_bytes  = residual_bytes;
+        pm.residual_blocks = residual_blocks;
+        pm.allocs          = d_allocs;
+        pm.frees           = d_frees;
+        pm.lifetime_count  = kLifetimeCount;
+        for (int i = 0; i < kLifetimeCount; ++i) pm.by_lifetime[i] = by_lt[i];
+        foxburrow::StageProfiler::instance().record(device, lane, pm);
+    }
 }
 
 void Tracer::note_workspace(int device, std::size_t bytes) noexcept {

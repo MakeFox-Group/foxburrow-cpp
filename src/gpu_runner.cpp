@@ -24,6 +24,8 @@
 #include <spdlog/spdlog.h>
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/model_family.hpp"
+#include "foxburrow/stage_profiler.hpp"
 #include <torch/torch.h>
 
 #ifdef FOX_DEBUG
@@ -484,6 +486,23 @@ void GpuRunner::loop() {
 
                 // Refuse to start work already cancelled between claim and here.
                 foxburrow::throw_if_cancelled();
+
+                // Announce the stage to the profiler BEFORE the trace bracket
+                // opens: Tracer::stage_end closes the bracket with the measured
+                // numbers, and the journal row marries them to this metadata.
+                {
+                    foxburrow::StageProfileMeta pm;
+                    pm.stage  = stage.op_tag();
+                    pm.model  = stage.model_ref().label;
+                    pm.family = std::string(
+                        foxburrow::family_to_string(stage.model_ref().family));
+                    pm.pixels = stage.footprint_pixels();
+                    pm.edge   = stage.footprint_edge();
+                    foxburrow::StageProfiler::instance().begin_stage(
+                        lane_.card().device().index(),
+                        static_cast<std::uint32_t>(lane_.split_slot()),
+                        std::move(pm));
+                }
 
                 // Allocator trace bracket. `split_slot` -- not `index` -- is the
                 // band identity: index is the logical lane across the fleet,

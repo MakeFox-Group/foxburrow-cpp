@@ -250,6 +250,7 @@ add_library(foxburrow_core STATIC
     src/cuda_arena.cpp
     src/ledger.cpp
     src/residency.cpp
+    src/stage_profiler.cpp
     src/cuda_allocator.cpp
     src/size_class.cpp
     src/config.cpp

@@ -37,6 +37,7 @@
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/http_server.hpp"
+#include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/image_io.hpp"      // set_max_input_edge_limit()
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/demand_tracker.hpp"
@@ -186,6 +187,13 @@ int main(int argc, char** argv) {
     if (const char* lvl = std::getenv("FOXBURROW_LOG")) {
         spdlog::set_level(spdlog::level::from_str(lvl));
     }
+
+    // StageProfile journal (redesign P1): every stage execution persists its
+    // measured working set to data/profiles/, which is what the Planner's
+    // cost model reads instead of static constants. Relative to the launch
+    // directory on purpose — the daemon is always launched from the repo
+    // root (restart_burrow.sh cd's there), same convention as models/.
+    foxburrow::StageProfiler::instance().set_directory("data/profiles");
 
     // ---- SIGPIPE: ignore, process-wide -----------------------------------
     // A network daemon must NEVER take the default SIGPIPE action, which is to

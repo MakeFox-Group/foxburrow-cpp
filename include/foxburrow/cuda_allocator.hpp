@@ -77,6 +77,13 @@ public:
     // shadow has not minted on the device.
     static std::vector<std::string> shadow_map_lines(int device);
 
+    // Tracer→Ledger step c: the shadow's per-lane stage watermark. Returns
+    // {live, peak} bytes; reset_peak collapses peak to live at a stage
+    // boundary — the runner's bracket A/B-logs it against the Tracer's
+    // live_peak on the same boundary.
+    static std::pair<std::uint64_t, std::uint64_t>
+    shadow_lane_watermark(int device, std::uint32_t lane, bool reset_peak);
+
     // Carve every enabled device. Must run AFTER the model inventory is known
     // (so band sizing is informed) and BEFORE any lane can capture a CUDA
     // graph: capture_begin with cudaStreamCaptureModeGlobal makes any later

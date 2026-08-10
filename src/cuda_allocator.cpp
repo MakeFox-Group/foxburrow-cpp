@@ -71,6 +71,12 @@ struct ShadowDomain {
     // object — what the map walk needs to render from the Ledger instead of
     // the Tracer. Created on first sight; an owner-less mint stays kNoTenant.
     std::unordered_map<std::string, foxburrow::ledger::TenantId> tenants_by_name;
+    // Tracer→Ledger step c: per-lane live/peak watermarks, maintained at
+    // mint/free, peak reset at stage boundaries by the runner's bracket —
+    // the shadow-side twin of the Tracer's live_peak, A/B-logged there.
+    static constexpr std::size_t kWmLanes = 16;
+    std::uint64_t lane_live[kWmLanes]{};
+    std::uint64_t lane_peak[kWmLanes]{};
     // Addresses whose extents the shadow force-released to mirror an in-place
     // slot refill (see shadow_mint). The superseded module's DataPtr frees
     // arrive AFTER the refill by design; a tombstoned free is expected and
@@ -122,6 +128,10 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
         if (!own.obj.expired())
             s.led->set_tenant_owner(it->second, std::move(own.obj));
     }
+    if (lane < ShadowDomain::kWmLanes) {
+        s.lane_live[lane] += bytes;
+        s.lane_peak[lane] = std::max(s.lane_peak[lane], s.lane_live[lane]);
+    }
     auto e = s.led->claim(addr - s.base, bytes, tag);
     if (!e && lt == Lifetime::Weights) {
         // THE IN-PLACE SLOT REFILL, mirrored. The arena's swap is plan →
@@ -146,7 +156,15 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
             for (const auto& row : in_way) {
                 const std::uintptr_t victim = s.base + row.off;
                 s.led->free({row.off, row.len});
-                s.live.erase(victim);
+                if (auto lv = s.live.find(victim); lv != s.live.end()) {
+                    const auto ln =
+                        static_cast<std::size_t>(lv->second.lane);
+                    if (ln < ShadowDomain::kWmLanes)
+                        s.lane_live[ln] -=
+                            std::min<std::uint64_t>(s.lane_live[ln],
+                                                    lv->second.ext.len);
+                    s.live.erase(lv);
+                }
                 s.tombstones.emplace(victim, row.len);
                 ++s.superseded;
             }
@@ -184,6 +202,10 @@ void shadow_lane_drain(int device, std::uint32_t lane) {
             it->second.lt == foxburrow::ledger::Lifetime::Transient) {
             s.led->free(it->second.ext);
             s.tombstones.emplace(it->first, it->second.ext.len);
+            if (const auto ln = static_cast<std::size_t>(it->second.lane);
+                ln < ShadowDomain::kWmLanes)
+                s.lane_live[ln] -= std::min<std::uint64_t>(
+                    s.lane_live[ln], it->second.ext.len);
             it = s.live.erase(it);
         } else {
             ++it;
@@ -217,6 +239,10 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
         return;
     }
     s.led->free(it->second.ext);
+    if (const auto ln = static_cast<std::size_t>(it->second.lane);
+        ln < ShadowDomain::kWmLanes)
+        s.lane_live[ln] -= std::min<std::uint64_t>(s.lane_live[ln],
+                                                   it->second.ext.len);
     s.live.erase(it);
     // Heartbeat: enough to prove the shadow is alive and reconciling, rare
     // enough to be free.
@@ -279,6 +305,17 @@ Arena* FbCudaAllocator::arena(int device) noexcept {
     if (device < 0 || device >= kMaxDevices) return nullptr;
     Arena& a = arenas_[device];
     return a.carved() ? &a : nullptr;
+}
+
+std::pair<std::uint64_t, std::uint64_t>
+FbCudaAllocator::shadow_lane_watermark(int device, std::uint32_t lane,
+                                       bool reset_peak) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (lane >= ShadowDomain::kWmLanes) return {0, 0};
+    const auto out = std::make_pair(s.lane_live[lane], s.lane_peak[lane]);
+    if (reset_peak) s.lane_peak[lane] = s.lane_live[lane];
+    return out;
 }
 
 std::vector<std::string> FbCudaAllocator::shadow_map_lines(int device) {

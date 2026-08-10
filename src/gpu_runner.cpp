@@ -529,6 +529,15 @@ void GpuRunner::loop() {
                     }
                     ~TraceBracket() {
                         fb::Tracer::instance().stage_end(dev, lane);
+                        // Step c A/B: the shadow's watermark for the same
+                        // boundary; compare against the fb-trace line's
+                        // live_peak above. Debug level — one line per stage.
+                        const auto [slive, speak] =
+                            fb::FbCudaAllocator::shadow_lane_watermark(
+                                dev, lane, /*reset_peak=*/true);
+                        spdlog::debug("[shadow-peak] dev={} lane={} "
+                                      "live={}MiB peak={}MiB",
+                                      dev, lane, slive >> 20, speak >> 20);
                         // SYNCHRONISE BEFORE RECLAIMING. The drain below decides
                         // what is dead from CPU-side liveness -- refcounts --
                         // and a refcount says nothing about whether the GPU has

@@ -1181,6 +1181,14 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // the H3 flow. The next job's text_encode restores from the host master —
     // a pure H2D, exactly what the masters exist for.
     unload_text();
+    // Same reasoning for the VAEs: the video VAE (~5 GiB) encoded the keyframe
+    // stages ago and is not consulted again until the decode AFTER this
+    // sample; the audio VAE likewise. Held here they sat unused beside the
+    // ~12 GiB DiT while the forward's transient tail starved at 388 MiB with
+    // the middle band 10 MiB from full. The decode restores them from the
+    // host master — ~1 s of pure H2D hidden against a ~30 s sample.
+    unload_vvae();
+    unload_avae();
     auto& dit = load_dit(req);
     const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({dit_token_}));

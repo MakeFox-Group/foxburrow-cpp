@@ -175,6 +175,30 @@ bool CardResidency::forget_label(const std::string& label) {
     return t != kNoTenant && forget(t);
 }
 
+bool CardResidency::rename_tenant(const std::string& from, const std::string& to) {
+    if (from.empty() || to.empty() || from == to) return false;
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    Record* hit = nullptr;
+    for (auto& [t, r] : s.rows) {
+        (void)t;
+        if (!r.live) continue;
+        if (r.e.tenant == to) {
+            // A live row already answers to the target name. Renaming ours on
+            // top would leave two rows for one set of bytes and adopt() picking
+            // whichever the hash table yields first -- say so, loudly, because
+            // it means a stale row survived a refill it should not have.
+            spdlog::warn("[residency] dev={} rename '{}' -> '{}' collides with a "
+                         "live row already named '{}'", device_, from, to, to);
+        }
+        if (r.e.tenant == from && hit == nullptr) hit = &r;
+    }
+    if (hit == nullptr) return false;
+    hit->e.tenant = to;
+    hit->used     = Clock::now();
+    return true;
+}
+
 bool CardResidency::has_tenancy(const std::string& tenant) const {
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);

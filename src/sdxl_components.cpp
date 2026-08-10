@@ -256,13 +256,27 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // reported already resident and skipped its refill, running one stack's
         // weights for another stack's request.
         if (dev.is_cuda() && !bake_sig_.empty() && this->master() != nullptr) {
+            const std::string from = this->master()->label();
+            const std::string to   = component_tenant(label_, "unet");
+            bool slot_renamed = false;
             if (auto* arena = fb::FbCudaAllocator::instance().arena(dev.index())) {
-                const std::string from = this->master()->label();
-                const std::string to   = component_tenant(label_, "unet");
-                if (arena->rename_tenant(from, to)) {
+                slot_renamed = arena->rename_tenant(from, to);
+                if (slot_renamed) {
                     spdlog::debug("[fb-slot] dev={} slot occupant {} -> {} "
                                   "(baked in place)", dev.index(), from, to);
                 }
+            }
+            // The residency ROW must follow the slot, or the two disagree about
+            // the name and every path that resolves the arena THROUGH the row
+            // -- pin, unpin, generation -- resolves a name no slot answers to.
+            // The concrete casualty was the stage pin taken before this bake:
+            // its unpin resolved the row's old name, found no slot, and the
+            // renamed slot kept its pin count forever (~one UNet slot of VRAM
+            // gone from every accounting view until restart). Renaming the row
+            // keeps its token, so register_model below REPLACES it in place
+            // rather than minting a duplicate row for the same bytes.
+            if (slot_renamed && dev.index() >= 0) {
+                foxburrow::residency_of(dev.index()).rename_tenant(from, to);
             }
         }
     }

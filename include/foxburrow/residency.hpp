@@ -149,6 +149,15 @@ public:
     // still reading it, the second means nobody ever was.
     [[nodiscard]] bool has_tenancy(const std::string& tenant) const;
 
+    // The bytes changed identity in place (the LoRA bake rewrites a slot's
+    // occupant without moving it), so the ROW must follow: pin() and unpin()
+    // resolve the arena by the row's tenant at call time, and a row left on the
+    // old name resolves a name no slot answers to. The stage that pinned before
+    // the bake then unpins into nothing and the slot stays pinned forever.
+    // Renaming the row keeps its token and pin count -- the same stage's guard
+    // releases through it untouched.
+    bool rename_tenant(const std::string& from, const std::string& to);
+
     // Correct a tenancy's size after the fact. Loaders declare an expected
     // figure before the walk and know the true one after it, and the two differ
     // whenever a file's dtypes are mixed.

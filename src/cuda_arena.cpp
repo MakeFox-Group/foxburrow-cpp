@@ -1155,6 +1155,13 @@ void Arena::unpin_tenant(const std::string& tenant, bool policy) noexcept {
 bool Arena::rename_tenant(const std::string& from, const std::string& to) noexcept {
     if (!carved() || from.empty() || to.empty() || from == to) return false;
     std::lock_guard<std::mutex> lk(mu_);
+    // Band pins are keyed by NAME, not by slot, so they do not travel on their
+    // own the way a slot's pin count does. Merge rather than overwrite: the
+    // target name may legitimately hold pins of its own already.
+    if (auto it = band_pins_.find(from); it != band_pins_.end()) {
+        band_pins_[to] += it->second;
+        band_pins_.erase(it);
+    }
     for (auto& sl : slots_)
         if (sl.occupied() && sl.tenant() == from) { sl.rename(to); return true; }
     return false;

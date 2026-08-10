@@ -220,7 +220,12 @@ int main(int argc, char** argv) {
                 std::multiset<std::string> keys;
                 for (const auto& l : lines) {
                     if (l.find("[weights]") == std::string::npos) continue;
-                    std::string k = l.substr(0, l.find(" ("));   // strip chunks
+                    // Key = name=size only: strip BOTH the chunk count and
+                    // the lifetime suffix, or a chunked line loses its
+                    // suffix while an unchunked one keeps it and identical
+                    // occupants diff spuriously (observed on first run).
+                    std::size_t cut = std::min(l.find(" ("), l.find(" ["));
+                    std::string k = l.substr(0, cut);
                     if (auto b = k.find_first_not_of(' '); b != std::string::npos)
                         k = k.substr(b);
                     keys.insert(std::move(k));

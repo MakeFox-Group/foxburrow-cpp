@@ -1,0 +1,238 @@
+// ledger_check — acceptance tests for the Ledger core (P1 deliverable 1).
+//
+// HOST-ONLY, like layout_check: no CUDA context, no files, no daemon. The
+// Ledger core is pure address arithmetic over an abstract domain, which is
+// exactly why it can be proven here before it ever shadows a real card.
+// Built as part of the default target ON PURPOSE so it cannot rot silently.
+
+#include "foxburrow/ledger.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+using namespace foxburrow::ledger;
+
+namespace {
+
+int g_pass = 0, g_fail = 0;
+
+void check(bool ok, const std::string& what) {
+    if (ok) { ++g_pass; return; }
+    ++g_fail;
+    std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+}
+
+void check_healthy(const Ledger& l, const std::string& where) {
+    const auto bad = l.audit();
+    for (const auto& b : bad) {
+        std::fprintf(stderr, "AUDIT (%s): %s\n", where.c_str(), b.c_str());
+    }
+    check(bad.empty(), where + ": audit clean");
+}
+
+constexpr Bytes MiB = 1024ull * 1024;
+
+void test_alloc_free_coalesce() {
+    Ledger l(64 * MiB);
+    check(l.free_total() == 64 * MiB, "fresh domain fully free");
+    check(l.free_contiguous() == 64 * MiB, "fresh domain one run");
+
+    Tag tag{};
+    auto a = l.alloc(10 * MiB, tag);
+    auto b = l.alloc(10 * MiB, tag);
+    auto c = l.alloc(10 * MiB, tag);
+    check(a && b && c, "three allocs succeed");
+    check(l.free_total() == 34 * MiB, "free_total after three allocs");
+
+    // Free the middle: total rises but the largest run is still the tail.
+    check(l.free(*b), "free middle");
+    check(l.free_total() == 44 * MiB, "free_total after middle free");
+    check(l.free_contiguous() == 34 * MiB, "contiguous run is the tail");
+    // The sum-vs-contiguous divergence the plan calls out, reproduced small:
+    check(!l.can_fit(40 * MiB), "40 MiB does not fit though 44 MiB is free");
+
+    // Free a: coalesces with b's hole into 20 MiB.
+    check(l.free(*a), "free head");
+    check(l.free_contiguous() == 34 * MiB, "tail still largest");
+    check(l.free(*c), "free tail");
+    check(l.free_total() == 64 * MiB, "all free again");
+    check(l.free_contiguous() == 64 * MiB, "single run restored (coalesced)");
+    check_healthy(l, "alloc_free_coalesce");
+
+    // Double free is refused.
+    check(!l.free(*a), "double free refused");
+    // Foreign extent is refused.
+    check(!l.free(Extent{1 * MiB, 1 * MiB}), "bogus free refused");
+}
+
+void test_alignment() {
+    Ledger l(1 * MiB, 4096);
+    auto a = l.alloc(100, {});   // rounds to 4096
+    check(a && a->len == 4096, "sub-align request rounds up");
+    auto b = l.alloc(4097, {});
+    check(b && b->len == 8192, "cross-align request rounds up");
+    check(b->off % 4096 == 0, "offsets aligned");
+    check_healthy(l, "alignment");
+}
+
+void test_park_settle() {
+    Ledger l(32 * MiB);
+    auto a = l.alloc(8 * MiB, {});
+    auto b = l.alloc(8 * MiB, {});
+    check(a && b, "allocs for park test");
+
+    const EventToken ev = 42;
+    check(l.park_free(*a, ev), "park a on event");
+    // Parked is neither free nor live.
+    check(l.free_total() == 16 * MiB, "parked bytes not free");
+    auto p = l.claimable(24 * MiB);
+    check(p.now == 16 * MiB, "claimable now = actual free");
+    check(p.after.size() == 1 && p.after[0].first == ev &&
+              p.after[0].second == 8 * MiB,
+          "claimable after names the event and bytes");
+    check(p.total() == 24 * MiB, "proof total");
+
+    check(l.settle(ev) == 8 * MiB, "settle releases parked bytes");
+    check(l.free_total() == 24 * MiB, "settled bytes are free");
+    check(l.settle(ev) == 0, "second settle is empty");
+    check(l.free(*b), "free b");
+    check(l.free_contiguous() == 32 * MiB, "fully coalesced after settle");
+    check_healthy(l, "park_settle");
+}
+
+void test_tenants_pins_retire() {
+    Ledger l(64 * MiB);
+    const TenantId t = l.create_tenant("unet");
+    Tag wt{t, 0, 0, Lifetime::Weights};
+    auto a = l.alloc(20 * MiB, wt);
+    auto b = l.alloc(4 * MiB, wt);
+    check(a && b, "tenant allocs");
+    check(l.tenant_bytes(t) == 24 * MiB, "tenant byte sum");
+
+    check(l.pin(t, "stage:denoise"), "pin by stage");
+    check(!l.retire_tenant(t).has_value(), "pinned tenant refuses retire");
+    auto owners = l.pin_owners(t);
+    check(owners.size() == 1 && owners[0].first == "stage:denoise" &&
+              owners[0].second == 1,
+          "pin audit names the owner");
+
+    // The D62 class by construction: rename does not disturb pins.
+    check(l.rename_tenant(t, "unet#bake=sig"), "rename tenant");
+    check(l.pinned(t), "still pinned after rename");
+    check(l.unpin(t, "stage:denoise"), "unpin by the same owner");
+    check(!l.unpin(t, "stage:denoise"), "second unpin refused");
+    check(!l.unpin(t, "someone-else"), "unpin by non-owner refused");
+
+    auto proof = l.retire_tenant(t);
+    check(proof.has_value(), "unpinned tenant retires");
+    check(proof->now == 24 * MiB && proof->after.empty(),
+          "retire proof: all bytes now");
+    check(l.tenant_bytes(t) == 0, "tenant empty after retire");
+    check(l.free_total() == 64 * MiB, "domain free after retire");
+    check_healthy(l, "tenants_pins_retire");
+}
+
+void test_retire_with_event() {
+    Ledger l(64 * MiB);
+    const TenantId t = l.create_tenant("vae");
+    auto a = l.alloc(6 * MiB, {t, 1, 7, Lifetime::Weights});
+    check(a.has_value(), "alloc for event retire");
+    const EventToken ev = 9;
+    auto proof = l.retire_tenant(t, ev);
+    check(proof && proof->now == 0 && proof->after.size() == 1 &&
+              proof->after[0].second == 6 * MiB,
+          "event retire proof: bytes after event");
+    check(l.free_total() == 58 * MiB, "parked retire bytes not yet free");
+    check(l.settle(ev) == 6 * MiB, "settle retire event");
+    check(l.free_total() == 64 * MiB, "free after settle");
+    check_healthy(l, "retire_with_event");
+}
+
+void test_generations() {
+    Ledger l(8 * MiB);
+    const TenantId t = l.create_tenant("clip");
+    const Generation g0 = l.generation(t);
+    check(g0 != 0, "live tenant has nonzero generation");
+    l.mark_refilled(t);
+    check(l.generation(t) == g0 + 1, "refill bumps generation");
+    check(l.generation(999) == 0, "unknown tenant generation is 0");
+}
+
+// Deterministic randomized churn: interleave alloc/free/park/settle/retire
+// and audit throughout. Fixed LCG seed — reproducible by construction.
+void test_churn() {
+    Ledger l(256 * MiB);
+    std::uint64_t rng = 0x5eed5eed;
+    auto next = [&rng]() {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return rng >> 33;
+    };
+    std::vector<Extent> live;
+    std::vector<std::pair<EventToken, Bytes>> parked;
+    EventToken next_ev = 1;
+    Bytes parked_bytes = 0;
+
+    for (int i = 0; i < 20000; ++i) {
+        const auto roll = next() % 100;
+        if (roll < 50) {
+            const Bytes want = (1 + next() % 4096) * 1024;
+            auto e = l.alloc(want, {});
+            if (e) live.push_back(*e);
+        } else if (roll < 80 && !live.empty()) {
+            const auto idx = next() % live.size();
+            check(l.free(live[idx]), "churn free");
+            live[idx] = live.back();
+            live.pop_back();
+        } else if (roll < 90 && !live.empty()) {
+            const auto idx = next() % live.size();
+            const EventToken ev = next_ev++;
+            parked_bytes += live[idx].len;
+            check(l.park_free(live[idx], ev), "churn park");
+            parked.emplace_back(ev, live[idx].len);
+            live[idx] = live.back();
+            live.pop_back();
+        } else if (!parked.empty()) {
+            const auto [ev, bytes] = parked.back();
+            parked.pop_back();
+            check(l.settle(ev) == bytes, "churn settle");
+            parked_bytes -= bytes;
+        }
+        if (i % 2500 == 0) check_healthy(l, "churn step " + std::to_string(i));
+    }
+    // Drain everything; the domain must return to one free run.
+    for (const auto& e : live) check(l.free(e), "churn drain free");
+    for (const auto& [ev, bytes] : parked) {
+        check(l.settle(ev) == bytes, "churn drain settle");
+    }
+    check(l.free_total() == l.capacity(), "churn drained to full free");
+    check(l.free_contiguous() == l.capacity(), "churn fully coalesced");
+    check_healthy(l, "churn end");
+}
+
+void test_exhaustion() {
+    Ledger l(16 * MiB);
+    auto a = l.alloc(16 * MiB, {});
+    check(a.has_value(), "full-domain alloc");
+    check(!l.alloc(1, {}).has_value(), "over-capacity alloc refused");
+    auto p = l.claimable(1 * MiB);
+    check(p.now == 0 && p.after.empty(),
+          "claimable on exhausted domain is honest (no eviction guessing)");
+    check(l.free(*a), "drain");
+}
+
+}  // namespace
+
+int main() {
+    test_alloc_free_coalesce();
+    test_alignment();
+    test_park_settle();
+    test_tenants_pins_retire();
+    test_retire_with_event();
+    test_generations();
+    test_churn();
+    test_exhaustion();
+    std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

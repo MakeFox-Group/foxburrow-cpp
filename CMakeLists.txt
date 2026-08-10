@@ -248,6 +248,7 @@ add_library(foxburrow_core STATIC
     src/sdxl_components.cpp
     src/vae_cache.cpp
     src/cuda_arena.cpp
+    src/ledger.cpp
     src/residency.cpp
     src/cuda_allocator.cpp
     src/size_class.cpp
@@ -386,6 +387,16 @@ target_link_libraries(layout_check PRIVATE
     Threads::Threads
 )
 target_compile_options(layout_check PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
+# ledger_check — acceptance for the Ledger core (redesign P1). HOST-ONLY: the
+# core is pure address arithmetic, no CUDA context, no files. Default target
+# for the same reason as layout_check: a test that must be asked for is a test
+# that rots.
+add_executable(ledger_check tools/ledger_check.cpp src/ledger.cpp)
+target_include_directories(ledger_check PRIVATE include)
+target_compile_options(ledger_check PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 

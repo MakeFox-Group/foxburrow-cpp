@@ -1,5 +1,7 @@
 #include "foxburrow/joycaption.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/safetensors.hpp"
 
@@ -71,6 +73,13 @@ std::unique_ptr<JoyCaption> JoyCaption::build_from_shards(
     ShardSet&& ss, torch::Device device)
 {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1). The nested load_from calls carry
+    // their own scopes now, but the ->to(device, bf16) that PRECEDES each one is
+    // what actually allocates the module's storage -- load_from only fills it.
+    // Without a scope here those three materialisations are Transient while the
+    // fills that follow are Weights, which is the worst of both: the storage
+    // lives in a lane band and the loader believes it is arena-backed.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     const auto& shards = ss.shards;
 
     auto t0 = std::chrono::steady_clock::now();

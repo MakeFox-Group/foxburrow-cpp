@@ -1,5 +1,7 @@
 #include "foxburrow/ltx_upsampler.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include <spdlog/spdlog.h>
 
 #include <c10/cuda/CUDAGuard.h>
@@ -83,6 +85,10 @@ torch::Tensor LtxLatentUpsamplerImpl::forward(const torch::Tensor& latent) {
 void LtxLatentUpsamplerImpl::load(SafetensorsFile& f, torch::Device device,
                                   c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1). This loader allocates explicitly --
+    // at::empty(sizes, device) per parameter -- so an undeclared lifetime sends
+    // every one of them to the stage's Transient lane band.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     int loaded = 0, missing = 0;
     auto put = [&](torch::Tensor dst, const std::string& key) {
         auto e = f.get(key);

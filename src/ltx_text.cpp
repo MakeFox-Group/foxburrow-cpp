@@ -1,5 +1,7 @@
 #include "foxburrow/ltx_text.hpp"
 
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+
 #include <spdlog/spdlog.h>
 
 #include <c10/cuda/CUDAGuard.h>
@@ -45,6 +47,11 @@ LtxTextEncoderImpl::LtxTextEncoderImpl() = default;
 void LtxTextEncoderImpl::load(SafetensorsFile& gemma_f, SafetensorsFile& proj_f,
                               torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
+    // WEIGHTS, not Transient (section 0.1). The nested gemma->load() carries its
+    // own scope, but the aggregate-embedding projections loaded further down do
+    // not -- they allocate here, directly, and without this they inherit the
+    // stage's Transient bracket. Declaring it at the top covers both.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
 
     auto cfg = Gemma3EncoderImpl::config_from(gemma_f);
     gemma = register_module("gemma", Gemma3Encoder(cfg));

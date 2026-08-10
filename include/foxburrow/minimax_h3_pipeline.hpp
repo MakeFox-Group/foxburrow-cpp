@@ -160,6 +160,10 @@ public:
     // than one carrying someone else's deltas.
     MinimaxH3DiT&         load_dit(const GenerateParams& req);
     void unload_dit();
+    // Handle+token only — the store keeps the DiT resident and warm
+    // (resident-unless-won't-fit). Safe because the applied-LoRA record
+    // lives on the copy (dit_sig_), not on this pipeline. See release_vvae.
+    void release_dit();
     MinimaxH3VideoVAE&    load_vvae(std::size_t activation_bytes = 0);
     void unload_vvae();
     MinimaxH3AudioVAE&    load_avae();   void unload_avae();
@@ -210,10 +214,15 @@ private:
     // next stage always needs the space.
     ComponentPayloadHash text_payload_{};
     ComponentPayloadHash dit_payload_{};
-    // The LoRA stack baked into the currently-held DiT, as name@scale pairs. A
-    // mismatch forces a reload: LoRAs are attached during the build, so they
-    // cannot be swapped on a module that is already resident and possibly shared.
-    std::string dit_lora_key_;
+    // The SHARED copy's applied-LoRA signature (DeviceCopy::applied_lora_sig,
+    // same contract as SDXL's LoraScope): the MASTER's record of what stack
+    // its weights currently carry. A lane-local key here was wrong twice
+    // over — two pipelines sharing one copy desynced (one silently ran
+    // without its stack after the other cleared it), and releasing the
+    // handle between jobs lost the knowledge while the master kept the
+    // mutated weights (double-apply on re-acquire). The store's sig travels
+    // with the copy, so neither can happen.
+    std::shared_ptr<std::string> dit_sig_;
     ComponentPayloadHash vvae_payload_{};
     ComponentPayloadHash avae_payload_{};
     TenantId text_token_ = kNoTenant;

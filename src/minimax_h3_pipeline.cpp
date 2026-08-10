@@ -686,6 +686,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         dit_token_ = warm.token();
         dit_payload_ = payload;
         dit_mu_    = warm.mutation_mu_ptr();
+        dit_sig_   = warm.applied_lora_sig_ptr();
     } else if (dit_) {
         unload_dit();
     }
@@ -891,33 +892,42 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         dit_ = loaded.model;
         dit_payload_ = payload;
         dit_mu_ = loaded.mu;
+        dit_sig_ = loaded.sig;
         publish_writer_fence(dit_mu_, device_);
         dit_token_ = loaded.token;
     }
     // Apply the stack to the LOADED module, the way ComfyUI patches a live
     // model. Re-applied only when the stack actually changes; clear_loras()
     // first so deltas can never accumulate across jobs on a shared module.
-    if (lkey != dit_lora_key_) {
-        dit_->clear_loras();
-        torch::Tensor curve_grid;
-        if (!req.resolved_loras.empty()
-            && std::filesystem::exists(h3_adaln_curve_grid_path())) {
-            try {
-                auto gf = SafetensorsFile::open(h3_adaln_curve_grid_path());
-                for (const auto& k : gf->keys()) {
-                    curve_grid = gf->materialize(k).to(device_).to(torch::kFloat32);
-                    break;
+    // The comparison and the mutation both happen against the COPY's sig
+    // under its mutation mutex (LoraScope's contract): a lane-local key
+    // desynced whenever another pipeline sharing the copy changed the stack,
+    // and it could not survive a handle release at all.
+    {
+        std::unique_lock<std::shared_mutex> ex;
+        if (dit_mu_) ex = std::unique_lock<std::shared_mutex>(*dit_mu_);
+        if (!dit_sig_ || *dit_sig_ != lkey) {
+            dit_->clear_loras();
+            torch::Tensor curve_grid;
+            if (!req.resolved_loras.empty()
+                && std::filesystem::exists(h3_adaln_curve_grid_path())) {
+                try {
+                    auto gf = SafetensorsFile::open(h3_adaln_curve_grid_path());
+                    for (const auto& k : gf->keys()) {
+                        curve_grid = gf->materialize(k).to(device_).to(torch::kFloat32);
+                        break;
+                    }
+                } catch (const std::exception& e) {
+                    spdlog::warn("[minimax-h3] adaLN curve grid unreadable ({})", e.what());
                 }
-            } catch (const std::exception& e) {
-                spdlog::warn("[minimax-h3] adaLN curve grid unreadable ({})", e.what());
             }
+            for (const auto& [file, scale] : req.resolved_loras) {
+                ComponentLoadScope _lr(StageKind::APPLY_LORA,
+                                       file->path().filename().string());
+                dit_->apply_lora(*file, scale, device_, dtype_, curve_grid);
+            }
+            if (dit_sig_) *dit_sig_ = lkey;
         }
-        for (const auto& [file, scale] : req.resolved_loras) {
-            ComponentLoadScope _lr(StageKind::APPLY_LORA,
-                                   file->path().filename().string());
-            dit_->apply_lora(*file, scale, device_, dtype_, curve_grid);
-        }
-        dit_lora_key_ = lkey;
     }
     return dit_;
 }
@@ -927,9 +937,21 @@ void MinimaxH3Pipeline::unload_dit() {
     // evicted while the driver still holds every byte.
     dit_token_ = kNoTenant;
     dit_ = MinimaxH3DiT{nullptr};
-    dit_lora_key_.clear();
+    dit_sig_.reset();
     if (dit_payload_ != ComponentPayloadHash{})
         h3_dit_cache().drop(dit_payload_, device_, dtype_);
+}
+
+void MinimaxH3Pipeline::release_dit() {
+    // Handle+token only: the store keeps the DiT resident and warm, and the
+    // applied-stack record rides the copy (applied_lora_sig), so the next
+    // acquire — on ANY lane — compares against the master's truth rather
+    // than a lane memory this release would have destroyed. This is what
+    // makes the DiT evictable-but-warm between jobs instead of a live
+    // holder the eviction market can quote but never collect.
+    dit_token_ = kNoTenant;
+    dit_ = MinimaxH3DiT{nullptr};
+    dit_sig_.reset();
 }
 
 MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
@@ -1496,6 +1518,11 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         spdlog::info("[minimax-h3] fbcache: skipped {}/{} steps ({:.0f}% of the stack avoided)",
                      fb.skipped, fb.total_steps,
                      100.0 * fb.skipped / std::max(1, fb.total_steps));
+    // Sampling is the DiT's last use this job — release the handle on this
+    // lane (see release_dit: the applied-LoRA record rides the copy, so
+    // nothing is lost). The decode/encode tail and the whole inter-job window
+    // stop holding ~12 GiB the eviction market could otherwise only quote.
+    release_dit();
     return {x_v, x_a};
 }
 

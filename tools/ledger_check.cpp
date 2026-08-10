@@ -246,6 +246,34 @@ void test_max_feasible_pixels() {
           "bucket-0 stages do not veto");
 }
 
+// Placement probes (P6): peek forms answer WITHOUT mutating, and agree with
+// what alloc subsequently does where their policies coincide.
+void test_peek_alloc() {
+    Ledger l(64 * MiB);
+    // peek best-fit == the offset alloc then takes.
+    auto want = l.peek_alloc(4 * MiB);
+    check(want.has_value(), "peek finds room in an empty domain");
+    const TenantId t = l.create_tenant("x");
+    auto got = l.alloc(4 * MiB, {t, 0, 0, Lifetime::Weights});
+    check(got && got->off == *want, "peek matches alloc's best-fit choice");
+    // Directional: low = lowest free offset; high = top of the highest run.
+    auto lo = l.peek_alloc_directional(1 * MiB, /*low=*/true);
+    auto hi = l.peek_alloc_directional(1 * MiB, /*low=*/false);
+    check(lo && *lo == 4 * MiB, "low-directional starts after the live extent");
+    check(hi && *hi == 63 * MiB, "high-directional sits at the top");
+    // Windowed: confined to [lo,hi), straddling runs contribute overlap only.
+    auto w = l.peek_alloc_window(1 * MiB, 8 * MiB, 12 * MiB, /*low=*/true);
+    check(w && *w == 8 * MiB, "window low placement clamps to window base");
+    auto wh = l.peek_alloc_window(1 * MiB, 8 * MiB, 12 * MiB, /*low=*/false);
+    check(wh && *wh == 11 * MiB, "window high placement ends at window top");
+    check(!l.peek_alloc_window(5 * MiB, 8 * MiB, 12 * MiB, true).has_value(),
+          "window smaller than request answers nothing");
+    // Peek mutated nothing: alloc still lands where peek said.
+    auto lo2 = l.peek_alloc(1 * MiB);
+    auto got2 = l.alloc(1 * MiB, {t, 0, 0, Lifetime::Weights});
+    check(got2 && lo2 && got2->off == *lo2, "peek is pure — repeatable");
+}
+
 // The extracted brain both Ledger::price_eviction and the daemon's
 // evict_unpinned_for consult — tested bare, since the daemon path has no
 // host harness of its own.
@@ -486,6 +514,7 @@ int main() {
     test_price_cover();
     test_max_feasible_pixels();
     test_tenant_owner();
+    test_peek_alloc();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

@@ -955,18 +955,34 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         if (pj->home_gpu() < 0) {                       // §S.2.2 ACCEPT whole DAG -> one home GPU
             auto dec = accept_gate_->try_accept(pj->id(), /*demotion_D=*/0);
             if (dec.accepted && !co_resident_admit(pj, dec.home_gpu)) {
-                // Over-committed card: leave the stage Ready and re-offer on the
-                // NORMAL tick. NOT on_stage_failed -- this is "not right now",
-                // the same transient the pooled path already models.
+                // SITTING ON WORK IS NOT AN OPTION -- HAND IT BACK.
                 //
-                // DO NOT arm the short tick here. prep_pending_ schedules a 20ms
-                // re-tick, and a deferral is not something 20ms can change: the
-                // card frees when a RUNNING job finishes, which is orders of
-                // magnitude slower. Arming it produced a livelock -- defer, wake
-                // in 20ms, defer again -- that spun the log at ~50 lines/second
-                // and starved every queued job on the card. The condition that
-                // clears this is a job going terminal, and that path already
-                // wakes the driver.
+                // This used to leave the stage Ready and re-offer it on the
+                // normal tick. That is the burrow HOLDING a job it has already
+                // decided it will not start: the job is ours, invisible to every
+                // other burrow, and it makes no progress until a RUNNING job on
+                // this card goes terminal. That is precisely the "assigned but
+                // not progressing" symptom the co_resident_admit comment above
+                // says the gate exists to avoid, reintroduced one level up.
+                // Measured as a flood of `co-residency defer job N on cuda:1 --
+                // anima at its per-type limit (2 running, max_parallel 2)`.
+                //
+                // A per-type lane cap is a CAPACITY condition, not a defect in
+                // the job, so it classifies OutOfMemoryHard via "won't fit on
+                // cuda" -- the cap-exempt re-queue documented in
+                // classify_error(), which lets the bot re-route to a burrow with
+                // a free lane of this type or re-offer here once one frees. A
+                // roomier burrow starts it NOW; sitting on it starts it never.
+                //
+                // The deleted comment's livelock warning was about arming the
+                // 20ms short tick, and it still stands -- we do not arm it. The
+                // difference is that the job is no longer parked here while we
+                // wait: it goes back where another burrow can see it.
+                wq.on_stage_failed(
+                    s->id(),
+                    "won't fit on cuda:" + std::to_string(dec.home_gpu)
+                        + " (co-residency: per-type lane cap reached on this "
+                          "burrow) — reassign");
                 continue;
             }
             if (dec.accepted) {

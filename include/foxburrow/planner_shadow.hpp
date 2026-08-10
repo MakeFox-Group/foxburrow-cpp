@@ -15,9 +15,12 @@ class Gpu;
 // Returns the shadow reservation id (0 = none); the caller attaches it to
 // the stage's TenancyPins so the grant lives exactly as long as the stage —
 // which is what makes the would-queue signal real under concurrency.
+// `pixels` is the stage's output resolution (width*height), used to pick the
+// geometry-specific profile bucket — a 1024² decode and a 2048² decode have
+// wildly different measured peaks. 0 = unknown, falls back to the worst bucket.
 std::uint64_t planner_shadow_observe(int device, const char* family,
                                      const char* stage, std::size_t need_bytes,
-                                     Gpu& card);
+                                     Gpu& card, std::size_t pixels = 0);
 
 // Release a shadow reservation (stage over). Safe on 0 / unknown ids.
 void planner_shadow_release(int device, std::uint64_t id);

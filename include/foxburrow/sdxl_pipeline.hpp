@@ -244,8 +244,13 @@ public:
     // MUST keep it alive across the forward (e.g. `auto resv = ...;`) so a
     // concurrent stage on this device sees the in-flight peak. Discarding it
     // immediately reopens the over-subscription race this design closes.
+    // out_pixels = the stage's output resolution (width*height); it lets the
+    // P2 shadow pick the geometry-specific profile bucket instead of the worst
+    // one. 0 = unknown (falls back). Optional so non-geometric callers are
+    // unchanged.
     [[nodiscard]] TenancyPins ensure_vram_for_stage(
-        std::size_t activation_bytes, const std::set<ComponentKind>& keep);
+        std::size_t activation_bytes, const std::set<ComponentKind>& keep,
+        std::size_t out_pixels = 0);
 
     // ensure_vram_for_stage_adm is GONE. It was the tri-state form -- Rejected
     // (structural, caller reroutes), Deferred (transient, caller falls back to

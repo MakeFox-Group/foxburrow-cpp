@@ -1320,7 +1320,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         vram_hold = mgr.ensure_vram_for_stage(
             sdxl_unet_activation_reservation(mgr, req.width, req.height,
                                              /*batch=*/1, /*hires=*/false),
-            {ComponentKind::UNet});
+            {ComponentKind::UNet},
+            static_cast<std::size_t>(req.width) * req.height);
         (void)mgr.get_unet();
         // NOW the copy exists, so the guard has something to guard. Held for the rest
         // of the function: at-output factors sit in the weights until replaced, so
@@ -1818,7 +1819,18 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                               .div(255.0f)
                               .clamp(0.0f, 1.0f);
             } else {
-                vram_hold = mgr.ensure_vram_for_stage(base_decode_act, keep_decode);
+                // Decode output resolution = latent extent × 8 (the VAE's
+                // spatial upscale), always in scope here and exactly the
+                // geometry that sizes the decode's peak — a 1024² and a 2048²
+                // decode differ ~4× in working set, so the shadow must bucket
+                // on it.
+                const std::size_t dec_px =
+                    x_final.dim() >= 4
+                        ? static_cast<std::size_t>(x_final.size(-1) * 8) *
+                              static_cast<std::size_t>(x_final.size(-2) * 8)
+                        : 0;
+                vram_hold = mgr.ensure_vram_for_stage(base_decode_act,
+                                                      keep_decode, dec_px);
                 auto vae_dec = mgr.get_vae();
                 auto z_for_dec = x_final.to(torch::kFloat32) / kSDXLScalingFactor;
                 auto img = vae_dec->decode(z_for_dec);  // [1,3,H,W] in [-1,1]

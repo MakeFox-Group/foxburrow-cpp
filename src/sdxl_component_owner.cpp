@@ -747,7 +747,8 @@ std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
 }
 
 TenancyPins SDXLPipeline::ensure_vram_for_stage(
-    std::size_t activation_bytes, const std::set<ComponentKind>& keep)
+    std::size_t activation_bytes, const std::set<ComponentKind>& keep,
+    std::size_t out_pixels)
 {
     if (!device_.is_cuda()) return {};
 
@@ -868,11 +869,17 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // over-refuses legitimate light stages once it holds authority.
     std::uint64_t shadow_res = 0;
     if (device_.is_cuda()) {
-        const char* rep_stage = keep.count(ComponentKind::UNet)
-                                    ? "sdxl_denoise_base"
-                                    : "sdxl_vae_decode_final";
+        // The representative stage the reservation protects, by keep set:
+        // UNet -> denoise (the family peak), VAE -> decode, otherwise a
+        // CLIP/text-encode reservation (small, geometry-independent). Naming
+        // it precisely is what lets the shadow charge each the RIGHT measured
+        // peak rather than the family worst.
+        const char* rep_stage =
+            keep.count(ComponentKind::UNet) ? "sdxl_denoise_base"
+          : keep.count(ComponentKind::VAE)  ? "sdxl_vae_decode_final"
+                                            : "sdxl_text_encode";
         shadow_res = planner_shadow_observe(device_.index(), "sdxl",
-                                            rep_stage, room, card());
+                                            rep_stage, room, card(), out_pixels);
     }
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)

@@ -57,7 +57,8 @@ ProfileCache& profiles() {
 // Measured working set for (family, stage): the p95 live-peak the profiler
 // has actually recorded, worst geometry. 0 when nothing is known yet — the
 // caller then falls back to the declared figure.
-std::size_t profiled_working_set(const char* family, const char* stage) {
+std::size_t profiled_working_set(const char* family, const char* stage,
+                                 std::size_t pixels) {
     ProfileCache& pc = profiles();
     std::lock_guard<std::mutex> lk(pc.mu);
     const auto now = std::chrono::steady_clock::now();
@@ -68,10 +69,16 @@ std::size_t profiled_working_set(const char* family, const char* stage) {
         pc.ever   = true;
     }
     if (family == nullptr) return 0;
-    // Exact stage first; then the family's worst stage, so a reserve site that
-    // names a component set rather than an op_tag still reserves against the
-    // family's true peak (its denoise).
     if (stage != nullptr) {
+        // Geometry-specific bucket first — a 1024² decode (~6 GiB p95) and a
+        // 2048² decode (~22 GiB) are different jobs, and charging every decode
+        // the worst geometry is exactly the over-reservation the soak exposed.
+        if (pixels > 0) {
+            if (auto st = pc.store.lookup(stage, family, pixels))
+                return st->live_peak_p95;
+        }
+        // No sample at this geometry yet: the worst bucket for this stage is a
+        // safe conservative floor, better than the family's worst stage.
         if (auto st = pc.store.lookup_any(stage, family)) return st->live_peak_p95;
     }
     auto fam = pc.store.worst_for_family(family);
@@ -82,7 +89,7 @@ std::size_t profiled_working_set(const char* family, const char* stage) {
 
 std::uint64_t planner_shadow_observe(int device, const char* family,
                                      const char* stage, std::size_t need_bytes,
-                                     Gpu& card) {
+                                     Gpu& card, std::size_t pixels) {
     DomainShadow& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     ++s.observed;
@@ -103,7 +110,7 @@ std::uint64_t planner_shadow_observe(int device, const char* family,
     // Using the larger is the whole point of the profile-fed reservation —
     // it is what lets the book see a 4-lane over-commit the declared figure
     // hides. Falls back to `need` until the profiler has data.
-    const std::size_t measured = profiled_working_set(family, stage);
+    const std::size_t measured = profiled_working_set(family, stage, pixels);
     const std::size_t ws = std::max(need_bytes, measured);
 
     const std::string tag = std::string(family ? family : "?") + "/" +

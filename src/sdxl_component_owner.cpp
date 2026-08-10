@@ -859,10 +859,21 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // P2 shadow admission for the SDXL path — the other reserve entry point
     // (reserve_stage_run) covers Anima/LTX/H3; without this, half the traffic
     // never exercises the book. Same contract: verdicts logged, nothing gated.
+    //
+    // Name the REPRESENTATIVE stage this reservation protects so the shadow
+    // looks up that stage's own measured peak, not the family's worst. A
+    // reservation that keeps the UNet is a denoise reservation (the family's
+    // peak working set); one that keeps only CLIP/VAE is a light encode/decode
+    // reservation and must not be charged the denoise peak, or the book
+    // over-refuses legitimate light stages once it holds authority.
     std::uint64_t shadow_res = 0;
-    if (device_.is_cuda())
+    if (device_.is_cuda()) {
+        const char* rep_stage = keep.count(ComponentKind::UNet)
+                                    ? "sdxl_denoise_base"
+                                    : "sdxl_vae_decode_final";
         shadow_res = planner_shadow_observe(device_.index(), "sdxl",
-                                            keep_summary.c_str(), room, card());
+                                            rep_stage, room, card());
+    }
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
     // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and

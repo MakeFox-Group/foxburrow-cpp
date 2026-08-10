@@ -1042,7 +1042,20 @@ std::size_t Arena::settle_pending() noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     if (pending_blocks_.empty()) return 0;
-    return drain_pending_locked_(/*block=*/true);
+    // NON-BLOCKING. This was cudaEventSynchronize, on the theory that reclaim
+    // was failing because an eviction's frees were still parked behind events.
+    //
+    // THE DATA REFUTED IT: 51 calls, every one returning 0 MiB. Not once did a
+    // blocking drain recover a byte -- the queue is empty when reclaim runs, so
+    // the bytes an eviction frees were never sitting in it. The hypothesis was
+    // wrong and the cost was not: this takes the arena lock and then blocks on
+    // the GPU, which is the same shape as the two serialization bugs already
+    // found tonight, and stage times went to anima_dit_sample 319647ms against a
+    // 21s baseline with both cards idle.
+    //
+    // Kept as a non-blocking sweep because it is free there -- a cudaEventQuery
+    // per active stream, stopping at the first unready front -- and harmless.
+    return drain_pending_locked_(/*block=*/false);
 }
 
 std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {

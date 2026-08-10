@@ -37,8 +37,11 @@
 
 #pragma once
 
+#include "foxburrow/alloc_owner.hpp"   // dependency-free, like this header
+
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -116,6 +119,14 @@ public:
     bool rename_tenant(TenantId t, std::string name);
     [[nodiscard]] std::optional<std::string> tenant_name(TenantId t) const;
     [[nodiscard]] Bytes tenant_bytes(TenantId t) const;
+
+    // Owner OBJECT pointer (Tracer→Ledger step a; the owner directive's
+    // "point at the REAL THING"). The name string above is the fallback;
+    // diagnostics that can lock this read the live object instead. Weak on
+    // purpose: an expired owner with live extents is itself a leak finding
+    // (the map prints it as such), never a dangling dereference.
+    void set_tenant_owner(TenantId t, std::weak_ptr<const fb::AllocOwner> o);
+    [[nodiscard]] std::weak_ptr<const fb::AllocOwner> tenant_owner(TenantId t) const;
 
     // The occupancy generation: bumped by mark_refilled(), compared by stage
     // guards to prove the bytes they pinned were not replaced under them.
@@ -213,6 +224,7 @@ private:
 
     struct TenantRow {
         std::string                                   name;
+        std::weak_ptr<const fb::AllocOwner>           owner;
         Bytes                                         bytes = 0;
         Generation                                    gen   = 1;
         std::unordered_map<std::string, std::uint32_t> pins;

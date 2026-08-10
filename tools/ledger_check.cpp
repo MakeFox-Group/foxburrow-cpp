@@ -193,6 +193,24 @@ void test_price_eviction() {
     check(l.unpin(cold, "stage"), "unpin");
 }
 
+// Tracer→Ledger step a: tenant rows point at the REAL owning object.
+void test_tenant_owner() {
+    struct O : fb::AllocOwner {
+        std::string alloc_owner_name() const override { return "o"; }
+    };
+    Ledger l(4 * MiB);
+    const TenantId t = l.create_tenant("x");
+    check(l.tenant_owner(t).expired(), "no owner until set");
+    {
+        auto o = std::make_shared<O>();
+        l.set_tenant_owner(t, o);
+        check(l.tenant_owner(t).lock() == o, "owner readable while alive");
+    }
+    check(l.tenant_owner(t).expired(),
+          "expired owner reads expired (a leak finding, not a dangle)");
+    check(l.tenant_owner(999).expired(), "unknown tenant has no owner");
+}
+
 // Advertisement's measured term: largest measured bucket that fits, with a
 // smaller non-fitting bucket vetoing (advertising N admits everything < N).
 void test_max_feasible_pixels() {
@@ -467,6 +485,7 @@ int main() {
     test_price_eviction();
     test_price_cover();
     test_max_feasible_pixels();
+    test_tenant_owner();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

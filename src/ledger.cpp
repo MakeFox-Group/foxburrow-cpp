@@ -49,6 +49,18 @@ std::optional<std::string> Ledger::tenant_name(TenantId t) const {
     return it->second.name;
 }
 
+void Ledger::set_tenant_owner(TenantId t,
+                              std::weak_ptr<const fb::AllocOwner> o) {
+    auto it = tenants_.find(t);
+    if (it != tenants_.end()) it->second.owner = std::move(o);
+}
+
+std::weak_ptr<const fb::AllocOwner> Ledger::tenant_owner(TenantId t) const {
+    auto it = tenants_.find(t);
+    return it != tenants_.end() ? it->second.owner
+                                : std::weak_ptr<const fb::AllocOwner>{};
+}
+
 Bytes Ledger::tenant_bytes(TenantId t) const {
     auto it = tenants_.find(t);
     return it == tenants_.end() ? 0 : it->second.bytes;

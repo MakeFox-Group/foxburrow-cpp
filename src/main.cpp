@@ -248,8 +248,12 @@ int main(int argc, char** argv) {
             // active anima load). Only a key diverging on CONSECUTIVE ticks
             // is a real accounting disagreement worth the gate's attention.
             static std::map<int, std::set<std::string>> prev_div;
-            std::set<std::string> now_div(only_t.begin(), only_t.end());
-            now_div.insert(only_s.begin(), only_s.end());
+            std::set<std::string> now_div;
+            // Side-prefixed: a key persisting as tracer-only means something
+            // different (attribution decay, e.g. the anima EXPIRED class)
+            // than shadow-only, and the flip verdict needs to know which.
+            for (const auto& k : only_t) now_div.insert("tracer-only:" + k);
+            for (const auto& k : only_s) now_div.insert("shadow-only:" + k);
             std::vector<std::string> persistent;
             for (const auto& k : now_div)
                 if (prev_div[d].count(k)) persistent.push_back(k);

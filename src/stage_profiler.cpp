@@ -52,6 +52,9 @@ struct StageProfiler::Impl {
         StageProfileMeta meta;
         Clock::time_point t0;
     };
+    // Step c: carve peaks stashed by the runner's bracket, consumed by the
+    // next record() for the same (device, lane). Same key space as pending.
+    std::unordered_map<std::uint64_t, std::size_t> carve_peak;
     // Keyed by device*64+lane; one stage per lane at a time by construction.
     std::unordered_map<std::uint64_t, Pending> pending;
 
@@ -124,11 +127,25 @@ void StageProfiler::begin_stage(int device, std::uint32_t lane,
     s.pending[Impl::key(device, lane)] = Impl::Pending{std::move(meta), Clock::now()};
 }
 
+void StageProfiler::stash_carve_peak(int device, std::uint32_t lane,
+                                     std::size_t bytes) {
+    Impl& s = impl();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.dir.empty()) return;
+    s.carve_peak[Impl::key(device, lane)] = bytes;
+}
+
 void StageProfiler::record(int device, std::uint32_t lane,
                            const StageProfileMeasured& m, bool oom_failed) {
     Impl& s = impl();
     std::lock_guard<std::mutex> lk(s.mu);
     if (s.dir.empty()) return;
+    std::size_t carve = 0;
+    if (auto cit = s.carve_peak.find(Impl::key(device, lane));
+        cit != s.carve_peak.end()) {
+        carve = cit->second;
+        s.carve_peak.erase(cit);
+    }
 
     auto it = s.pending.find(Impl::key(device, lane));
     // A record with no begin is a bracket bug worth hearing about once, not a
@@ -160,6 +177,7 @@ void StageProfiler::record(int device, std::uint32_t lane,
         << ",\"dur_ms\":" << static_cast<std::uint64_t>(dur_ms)
         << ",\"oom\":" << (oom_failed ? "true" : "false")
         << ",\"live_peak\":" << m.live_peak
+        << ",\"live_peak_carve\":" << (m.live_peak_carve ? m.live_peak_carve : carve)
         << ",\"extent\":" << m.extent
         << ",\"trapped_peak\":" << m.trapped_peak
         << ",\"residual\":" << m.residual_bytes

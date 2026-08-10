@@ -528,13 +528,16 @@ void GpuRunner::loop() {
                         fb::Tracer::instance().stage_begin(d, l, tag);
                     }
                     ~TraceBracket() {
-                        fb::Tracer::instance().stage_end(dev, lane);
-                        // Step c A/B: the shadow's watermark for the same
-                        // boundary; compare against the fb-trace line's
-                        // live_peak above. Debug level — one line per stage.
+                        // Step c: read the shadow's carve-domain watermark
+                        // and stash it BEFORE stage_end — record() inside
+                        // stage_end consumes it into the journal row's
+                        // live_peak_carve, next to the Tracer's live_peak.
                         const auto [slive, speak] =
                             fb::FbCudaAllocator::shadow_lane_watermark(
                                 dev, lane, /*reset_peak=*/true);
+                        foxburrow::StageProfiler::instance().stash_carve_peak(
+                            dev, lane, speak);
+                        fb::Tracer::instance().stage_end(dev, lane);
                         // Info, not debug: the A/B evidence must land in the
                         // default log the soak reads, or step c's gate can
                         // never accumulate. One short line per stage — the

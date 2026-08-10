@@ -37,6 +37,12 @@ struct StageProfileMeta {
 // (residual decomposition) except live_peak/extent/trapped which are peaks.
 struct StageProfileMeasured {
     std::size_t live_peak      = 0;
+    // The shadow Ledger's CARVE-DOMAIN peak for the same boundary (Tracer→
+    // Ledger step c): equals live_peak minus the constant stock term (~8 MiB
+    // measured), which is the RIGHT measure for reservations (they are
+    // against the carve). 0 = shadow not armed. Stashed by the runner's
+    // bracket via stash_carve_peak just before the trace layer records.
+    std::size_t live_peak_carve = 0;
     std::size_t extent         = 0;
     std::size_t trapped_peak   = 0;
     std::size_t residual_bytes = 0;
@@ -59,6 +65,11 @@ public:
     // Lane runner announces the stage before it runs; the trace layer closes
     // the bracket with the measured numbers. Keyed by (device, lane).
     void begin_stage(int device, std::uint32_t lane, StageProfileMeta meta);
+    // Step c plumbing: the runner stashes the shadow's carve peak for
+    // (device, lane) just before the trace layer calls record(), which
+    // consumes it into the row's live_peak_carve. Layering is why: the
+    // arena (where record() is called from) cannot see the allocator.
+    void stash_carve_peak(int device, std::uint32_t lane, std::size_t bytes);
     void record(int device, std::uint32_t lane, const StageProfileMeasured& m,
                 bool oom_failed = false);
 

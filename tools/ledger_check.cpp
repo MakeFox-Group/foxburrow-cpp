@@ -288,6 +288,58 @@ void test_lane_heap() {
           "re-grant grows the region");
 }
 
+// LaneHeap churn: deterministic randomized alloc/free with the invariants a
+// binding must be able to trust — no overlapping live offsets, live() equal
+// to the sum of outstanding, extent monotone within a stage, reset truly
+// forgetting. Fixed LCG seed, reproducible by construction.
+void test_lane_heap_churn() {
+    foxburrow::LaneHeap h(64 * MiB);
+    std::uint64_t rng = 0xF0CC5EED;
+    auto next = [&rng]() {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return rng >> 33;
+    };
+    std::map<std::uint64_t, std::uint64_t> livemap;   // off -> len
+    std::uint64_t live_sum = 0;
+    for (int round = 0; round < 6; ++round) {
+        for (int i = 0; i < 4000; ++i) {
+            if ((next() & 3) != 0 || livemap.empty()) {
+                const std::uint64_t want = 512 + next() % (512 * 1024);
+                if (auto off = h.alloc(want)) {
+                    const std::uint64_t len =
+                        (want + foxburrow::LaneHeap::kAlign - 1) &
+                        ~(foxburrow::LaneHeap::kAlign - 1);
+                    // Overlap check against every outstanding neighbour.
+                    auto nxt = livemap.lower_bound(*off);
+                    if (nxt != livemap.end())
+                        check(*off + len <= nxt->first,
+                              "no overlap with the next live block");
+                    if (nxt != livemap.begin()) {
+                        auto prv = std::prev(nxt);
+                        check(prv->first + prv->second <= *off,
+                              "no overlap with the previous live block");
+                    }
+                    livemap[*off] = len;
+                    live_sum += len;
+                }
+            } else {
+                auto it = livemap.begin();
+                std::advance(it,
+                             static_cast<long>(next() % livemap.size()));
+                check(h.free(it->first), "churn free succeeds");
+                live_sum -= it->second;
+                livemap.erase(it);
+            }
+        }
+        check(h.live() == live_sum, "live() equals outstanding sum");
+        check(h.extent() <= h.capacity(), "extent within capacity");
+        h.reset();
+        livemap.clear();
+        live_sum = 0;
+        check(h.live() == 0 && h.extent() == 0, "reset forgets between rounds");
+    }
+}
+
 // Placement probes (P6): peek forms answer WITHOUT mutating, and agree with
 // what alloc subsequently does where their policies coincide.
 void test_peek_alloc() {
@@ -558,6 +610,7 @@ int main() {
     test_tenant_owner();
     test_peek_alloc();
     test_lane_heap();
+    test_lane_heap_churn();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

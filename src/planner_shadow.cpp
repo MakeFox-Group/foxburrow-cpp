@@ -95,7 +95,7 @@ std::size_t profiled_working_set(const char* family, const char* stage,
 
 }  // namespace
 
-std::uint64_t planner_shadow_observe(int device, const char* family,
+ShadowVerdict planner_shadow_observe(int device, const char* family,
                                      const char* stage, std::size_t need_bytes,
                                      Gpu& card, std::size_t pixels) {
     DomainShadow& s = shadow_of(device);
@@ -181,7 +181,7 @@ std::uint64_t planner_shadow_observe(int device, const char* family,
                          s.observed, s.would_queue, s.would_refuse);
         }
     }
-    return adm.id;
+    return ShadowVerdict{adm.id, ws};
 }
 
 void planner_shadow_release(int device, std::uint64_t id) {

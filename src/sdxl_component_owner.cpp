@@ -885,7 +885,7 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // peak working set); one that keeps only CLIP/VAE is a light encode/decode
     // reservation and must not be charged the denoise peak, or the book
     // over-refuses legitimate light stages once it holds authority.
-    std::uint64_t shadow_res = 0;
+    ShadowVerdict shadow_verdict{};
     if (device_.is_cuda()) {
         // The representative stage the reservation protects, by keep set:
         // UNet -> denoise (the family peak), VAE -> decode, otherwise a
@@ -896,8 +896,8 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
             keep.count(ComponentKind::UNet) ? "sdxl_denoise_base"
           : keep.count(ComponentKind::VAE)  ? "sdxl_vae_decode_final"
                                             : "sdxl_text_encode";
-        shadow_res = planner_shadow_observe(device_.index(), "sdxl",
-                                            rep_stage, room, card(), out_pixels);
+        shadow_verdict = planner_shadow_observe(device_.index(), "sdxl",
+                                                rep_stage, room, card(), out_pixels);
     }
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
@@ -968,8 +968,8 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
 
     (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
     auto stage_guard = Gpus::instance().card(device_.index()).pin(stage_pins);
-    if (shadow_res != 0)
-        stage_guard.adopt_shadow_reservation(device_.index(), shadow_res);
+    if (shadow_verdict.id != 0)
+        stage_guard.adopt_shadow_reservation(device_.index(), shadow_verdict.id);
     return stage_guard;
 }
 

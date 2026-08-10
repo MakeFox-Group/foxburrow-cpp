@@ -338,23 +338,28 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
     // un-reclaimed (the bug), because the allocation that triggers reclaim
     // happens later, inside the forward, when it is already too late to fail
     // gracefully.
+    // P2: the book's verdict FIRST, because it also answers what to make room
+    // for. The declared `need` is a static under-estimate for exactly the
+    // families that OOM (D55 — video costs modeled post-tiling); the profiler
+    // has measured the real peak. Evicting for max(declared, measured) is
+    // what turns "reserve, then starve mid-forward" into "reserve, and the
+    // room is actually there" — observed on H3: make_room(declared) left
+    // 20 GiB of prior tenants resident and the DiT's own transients fell
+    // through to a stock that had nothing.
+    ShadowVerdict verdict{};
     if (dev.is_cuda())
-        (void)fb::FbCudaAllocator::make_room(dev.index(), need);
+        verdict = planner_shadow_observe(dev.index(), family, stage, need, card);
+    const std::size_t room_ask = std::max(need, verdict.working_set);
 
-    // P2 shadow: the ReservationBook's admission verdict for this same
-    // request, logged when it diverges from the live path (which proceeds
-    // regardless). The divergence stream is the evidence for the authority
-    // switch, exactly as the P1 shadow ledger was for allocation arithmetic.
-    std::uint64_t shadow_res = 0;
     if (dev.is_cuda())
-        shadow_res = planner_shadow_observe(dev.index(), family, stage, need, card);
+        (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
 
     auto pins = card.pin(keep);
     // The grant lives exactly as long as the stage: released by the pin
     // guard's RAII, so contention between real concurrent stages shows up in
     // the book as real held reservations.
-    if (shadow_res != 0)
-        pins.adopt_shadow_reservation(dev.index(), shadow_res);
+    if (verdict.id != 0)
+        pins.adopt_shadow_reservation(dev.index(), verdict.id);
 
     // Say what was asked for and what the card had afterwards. Without this the
     // whole path was silent -- the family/stage parameters were unnamed, so a

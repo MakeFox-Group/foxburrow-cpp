@@ -75,7 +75,28 @@ A reader with no other context should be able to resume the work from here.
   staging-ring stats, slots table, VRAM figures).
 - Build: standard CMake tree, `cmake --build build -j32` from repo root.
 
-### 1.4 Baseline to beat (run38.log, 2026-08-10 05:11–05:31, ~19 min of prod)
+### 1.4 The fleet (verified reachable 2026-08-10, key `~/.ssh/id_ed25519`)
+
+| Host | IP | Hardware | Role |
+|---|---|---|---|
+| glucose | (this box) | RTX 5090 32G + 4070S 12G, 251 GiB RAM | dev + prod (video-capable) |
+| **sucrose** | 10.0.2.219 | RTX 5090 32G | prod, video-capable; log `~/foxburrow-cpp/logs/foxburrowd.log` (265 MB, 55,100 OOM lines) |
+| **maltose** | 10.0.2.192 | **9 GPUs**: 3090Ti 23G, 5080 16G, 2× 5070 12G, 4070Ti 12G, 4× 4070S 12G; 503 GiB RAM (379 used) | prod, ~90% of SDXL + anima; log 4.3 GB with **151,275 OOM lines** |
+
+Both remote burrows run build `01135eb` — **predating the fb-trace/rtt
+instrumentation** (zero trace lines): the fleet is failing and not
+measuring. Deploy the P1 Profiler fleet-wide before anything else so the
+heterogeneous card classes (7 distinct GPU models) populate profiles.
+
+**Prod database**: MariaDB at 10.0.2.30, db `makefoxbot` (creds in
+`~/dev/bot/conf/settings.ini`; test db is `makefoxbot_test`). Read-only
+use. `queue` = 30.9 M lifetime jobs, ~1,272/hour current. **`queue_stages`
+records every stage execution fleet-wide** — stage enum, model, gpu_uuid,
+started_at/ended_at (ms), duration_ms — i.e. the replay harness's trace
+source and a fleet-wide duration profile already exist in production.
+What it lacks is exactly what the Profiler adds: VRAM working sets.
+
+### 1.5 Baseline to beat (run38.log, 2026-08-10 05:11–05:31, ~19 min of prod)
 
 | Metric | Value |
 |---|---|
@@ -1204,12 +1225,15 @@ Exit: acceptance suite (§10) green for one production week.
 
 ## 10. Verification
 
-- **Replay harness**: job traces reconstructed from run logs (family,
-  geometry, timing) replayed against a mock-kernel executor — ledger/planner
-  logic exercised at 1000× real time, no GPUs. Every §7 incident and every
-  §6 defect becomes a named regression test (the 264 MiB strip, the
-  0-settled loop, the LTX livelock, the seatable freeze, the advertisement
-  double-dispatch, the ring-alias corruption…).
+- **Replay harness**: job traces from **prod `queue_stages`** (per-stage
+  fleet-wide records with model, gpu, ms timings — §1.4) plus run logs for
+  the allocator-level detail, replayed against a mock-kernel executor —
+  ledger/planner logic exercised at 1000× real time, no GPUs, against the
+  *real* workload mix of a 30.9 M-job history and three burrow
+  topologies (1-card, 2-card split-lane, 9-card heterogeneous). Every §7
+  incident and every §6 defect becomes a named regression test (the
+  264 MiB strip, the 0-settled loop, the LTX livelock, the seatable
+  freeze, the advertisement double-dispatch, the ring-alias corruption…).
 - **Invariant asserts** (debug + soak builds): every byte attributed (I1);
   every allocation inside its stage's reservation (I2) — an excess is a
   named fault carrying the stage and profile row, which is exactly the

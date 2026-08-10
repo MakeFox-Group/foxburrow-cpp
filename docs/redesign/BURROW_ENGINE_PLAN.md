@@ -1268,6 +1268,20 @@ depth, not the 300 s gap clock); **video reservations sized to the planned
 execution's peak** (D55); the `cuda_alloc_conf` hard guard (D58); and the
 `restart_burrow.sh` all-GPUs teardown poll (D57).
 
+**D54 SATISFIED BY CONSTRUCTION (verified 2026-08-10):** the authority
+gate waits inside a RUNNING stage, whose reap bound is
+`max(kStallRunningStageFloor = 1800 s, 5× observed p95)` — never the
+300 s gap clock — and the gate wait is bounded at 120 s, a 15× margin.
+A job whose first stage is gate-parked also reads as running (the wait
+happens inside `stage.run`). Re-verify if either bound changes.
+**D55 SATISFIED via profiled reservations (2026-08-10):** every reserve
+asks for `max(declared, measured p95)` and the eviction ask uses the
+same figure, so a post-tiling under-declaration is corrected the moment
+one measured sample exists (H3/LTX rows now populate from completed
+runs). Residual: the first-ever geometry on a fresh burrow still trusts
+the declared figure — that is §11.4's cold-start seeding, P2-Planner
+proper. D57 and D58 landed same day.
+
 Exit: zero stock-allocator OOMs over 24 h; zero granted-reservation
 allocation misses; LTX livelock class extinct (no evict-loop signatures in
 the log); advertisement and admission answer from the same arithmetic;

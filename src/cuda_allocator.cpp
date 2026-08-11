@@ -1599,8 +1599,10 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             // image UNet still fit the middle, so image is not starved. Small
             // cards (which can't run video) keep the auto between/8 share.
             if (req.capacity >= (std::size_t(24) << 30)) {
-                req.weights_band = std::min<std::size_t>(req.capacity / 2,
-                                                         std::size_t(15872) << 20);
+                // Fit the largest DiT (LTX ~14.7 GiB) with margin; cap so a
+                // very large card still leaves a healthy middle.
+                req.weights_band = std::min<std::size_t>(req.capacity * 9 / 16,
+                                                         std::size_t(16384) << 20);
             }
         }
 

@@ -7,6 +7,7 @@
 
 #include "foxburrow/eviction_market.hpp"
 #include "foxburrow/lane_heap.hpp"
+#include "foxburrow/ring_model.hpp"
 #include "foxburrow/ledger.hpp"
 #include "foxburrow/profile_store.hpp"
 #include "foxburrow/reservation.hpp"
@@ -286,6 +287,35 @@ void test_lane_heap() {
     h.reset_region(16 * MiB);
     check(h.capacity() == 16 * MiB && h.alloc(12 * MiB).has_value(),
           "re-grant grows the region");
+}
+
+// RingModel (P6 ring absorption, host-first): FIFO reuse, byte-identical
+// offsets per index across cycles — the property that zeroes a streamed
+// forward's alloc churn.
+void test_ring_model() {
+    foxburrow::RingModel r(4, 1 * MiB);
+    check(r.capacity() == 4 * MiB && !r.filling(), "geometry and idle state");
+    check(!r.bump(1024).has_value(), "bump without an active entry refuses");
+    r.begin_block(0);
+    auto a0 = r.bump(300 * 1024), b0 = r.bump(300 * 1024);
+    check(a0 && *a0 == 0 && b0 && *b0 == 300 * 1024, "in-entry bump order");
+    check(!r.bump(600 * 1024).has_value(), "entry overflow refuses (escalation)");
+    r.begin_block(1);
+    auto a1 = r.bump(300 * 1024);
+    check(a1 && *a1 == 1 * MiB, "entry 1 starts at its own base");
+    // FIFO reuse: block 4 → entry 0 again, SAME offsets as block 0.
+    r.begin_block(4);
+    auto a4 = r.bump(300 * 1024), b4 = r.bump(300 * 1024);
+    check(a4 && *a4 == *a0 && b4 && *b4 == *b0,
+          "same index modulo depth, same bytes, same offsets — zero churn");
+    r.end_block();
+    check(!r.filling() && !r.bump(64).has_value(), "end_block deactivates");
+    // Depth wrap identity across many cycles.
+    for (std::uint64_t blk = 0; blk < 32; ++blk) {
+        r.begin_block(blk);
+        auto o = r.bump(128 * 1024);
+        check(o && *o == (blk % 4) * (1 * MiB), "cycle-stable entry bases");
+    }
 }
 
 // LaneHeap churn: deterministic randomized alloc/free with the invariants a
@@ -611,6 +641,7 @@ int main() {
     test_peek_alloc();
     test_lane_heap();
     test_lane_heap_churn();
+    test_ring_model();
     test_churn();
     test_exhaustion();
     std::printf("ledger_check: %d passed, %d failed\n", g_pass, g_fail);

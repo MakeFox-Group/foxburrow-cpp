@@ -138,7 +138,19 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // a low-priority entry needs far less idleness to be chosen.
             const double age_rank = static_cast<double>(
                 std::distance(it, lru_.end()));
-            const double score = prio * age_rank;
+            // §5.3 host-pool pricing (D26, MUST item 5): the market's
+            // price = reload_cost × heat, and for a host master reload is
+            // disk+parse — it scales with bytes. Without this term a
+            // 9.6 GiB checkpoint that takes tens of seconds to re-produce
+            // scored identically to a 234 MiB VAE that restores in a
+            // blink, and the pool bought the expensive re-parse over and
+            // over. log2 keeps the term bounded: ~2.2x at 234 MiB,
+            // ~7.3x at 9.6 GiB — recency still dominates for genuinely
+            // cold entries.
+            const double restore_weight = std::log2(
+                1.0 + static_cast<double>(m->second.model->host_bytes()) /
+                          double(64ull << 20));
+            const double score = prio * age_rank * restore_weight;
             if (score < worst) { worst = score; victim = it; }
         }
         // Nothing left that can free host bytes — stop rather than spin.

@@ -1365,11 +1365,12 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    168-170 lacked); NVENC session floor 320→32 MiB per measurement
    (2da7d0a); foreign-fence watchdog [FOREIGN DRIFT] reconcile
    (be54138); D37 capture-window Transient→Pool promotion (39a1714).
-4. §5.2 planner: whole-queue admission, E[t] placement, priority
-   classes replacing the video-preemption special case, lookahead
+4. §5.2 planner — priority classes LIVE (780b49e: ltx/anima/h3 request
+   Priority::Video; the book's class-ordered pump is the mechanism).
+   REMAINING: whole-queue admission, E[t] placement, lookahead
    prefetch, per-family advertisement (D14).
-5. §5.3 host-pool pricing (D26): the market prices RAM masters by
-   restore cost.
+5. DONE (ba92be8): host-pool eviction score carries restore cost —
+   prio x age_rank x log2(1 + bytes/64MiB).
 6. §5.4 TransferEngine: per-lane copy streams (D24), coalesced
    super-block uploads.
 7. §10 replay harness: mock-kernel executor over prod queue_stages at

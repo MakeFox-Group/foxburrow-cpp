@@ -19,7 +19,8 @@ v() { # name value threshold-op
     [ "$ok" = FAIL ] && fail=1 || true
 }
 v "jobs completed (rtt lines)"        "$(grep -c '\[rtt\]' "$L")"                    ge 10
-v "CUDA OOM"                          "$(grep -ciE 'CUDA out of memory' "$L")"       eq0
+v "CUDA OOM"                          "$(grep -ciE 'CUDA out of memory|ALLOCATOR OOM about to throw' "$L")" eq0
+v "stages dead to the wire (OOM)"     "$(grep -c 'failing with the OOM error' "$L")" eq0
 v "NaN latents (mean=nan)"            "$(grep -c 'mean=nan' "$L")"                   eq0
 v "corruption tripwires"              "$(grep -c '\[tripwire\]' "$L")"               eq0
 v "FATAL/terminate"                   "$(grep -c 'FATAL' "$L")"                      eq0

@@ -24,6 +24,7 @@
 
 #include "foxburrow/alloc_owner.hpp"
 #include "foxburrow/lane_heap.hpp"   // P6 binding v1
+#include "foxburrow/ring_model.hpp"  // [ring-ab] parity twins
 
 #include <memory>
 
@@ -1088,6 +1089,10 @@ private:
                        std::pair<std::uint32_t, std::uint64_t>>
         lane_heap_live_;
     bool               laneheap_authority_ = false;
+    // [ring-ab]: RingModel twins scoring real ring bumps offset-for-offset
+    // (the ring absorption's parity gate; scored under always_stream).
+    std::unordered_map<LayoutKey, foxburrow::RingModel> ring_twin_;
+    std::uint64_t ring_ab_agree_ = 0, ring_ab_diverge_ = 0;
     mutable std::mutex mu_;
 };
 

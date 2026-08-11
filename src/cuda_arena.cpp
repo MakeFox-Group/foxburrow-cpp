@@ -1110,6 +1110,11 @@ void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index) noexcept 
             // weight slot, so there is nowhere unsafe for it to land.
             if (r.filling()) return;
             r.begin_block(block_index);
+            // [ring-ab] twin mirrors the cycle (created on first sight from
+            // the ring's own geometry).
+            auto [tw, fresh] = ring_twin_.try_emplace(
+                key, r.depth(), r.entry_bytes());
+            tw->second.begin_block(block_index);
             t_ring_filling = key;
             return;
         }
@@ -1751,7 +1756,27 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             if (t_ring_filling != 0) {
                 for (auto& r : rings_) {
                     if (r.key() != t_ring_filling || !r.filling()) continue;
-                    if (auto s = r.bump(bytes)) return s;
+                    if (auto s = r.bump(bytes)) {
+                        // [ring-ab] — the ring absorption's parity probe:
+                        // the host-proven RingModel twin must produce the
+                        // SAME region-relative offset for every real bump.
+                        // Scored under always_stream (the sanctioned test
+                        // knob) since rings are dormant resident-preferred.
+                        if (auto tw = ring_twin_.find(r.key());
+                            tw != ring_twin_.end()) {
+                            const auto want = tw->second.bump(bytes);
+                            const auto got  = s->base - r.span().base;
+                            if (want && *want == got) ++ring_ab_agree_;
+                            else                      ++ring_ab_diverge_;
+                            if (((ring_ab_agree_ + ring_ab_diverge_) &
+                                 0x3FFull) == 0)
+                                spdlog::info("[ring-ab] dev={} agree={} "
+                                             "diverge={}", device_,
+                                             ring_ab_agree_,
+                                             ring_ab_diverge_);
+                        }
+                        return s;
+                    }
                     // ENTRY EXHAUSTED MID-BLOCK. Falling through to the bands
                     // here is not graceful degradation, it is a corruption
                     // trap, and it must be audible.

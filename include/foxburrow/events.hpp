@@ -110,6 +110,15 @@ inline ErrorClass classify_error(const std::string& s) {
     // perfectly good job). Distinct token so nothing else can collide.
     if (s.find("gate admission timeout") != std::string::npos)
                                                           return ErrorClass::Capacity;
+    // RUNTIME OOM the local recovery ladder could not seat: the admission gate
+    // DID admit this job (so it is not structurally over-size — that is caught
+    // by the pixel/admission gates and classified oom_hard below), so the OOM
+    // is TRANSIENT co-residency/fragmentation on this card at this instant. A
+    // roomier or less-contended card serves it fine, so bounce it back as
+    // CAPACITY (the bot re-routes fresh) rather than terminalising a job the
+    // user would never see finish. Distinct token, MUST precede the OOM rule.
+    if (s.find("card could not seat this stage now") != std::string::npos)
+                                                          return ErrorClass::Capacity;
     if (s.find("out of memory") != std::string::npos
      || s.find("OOM") != std::string::npos
      || s.find("CUDA out of memory") != std::string::npos

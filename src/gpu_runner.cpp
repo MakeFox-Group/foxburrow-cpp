@@ -1061,30 +1061,44 @@ void GpuRunner::loop() {
                 // producer. Only when the requeue budget is spent does the job fail out to
                 // the bot, exactly as before. Jobs (atomic) have no pool to return to.
                 bool requeued = false;
+                std::string fail_msg = e.what();
                 if (is_oom(e)) {
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                         // Only re-queue a RETRIABLE stage. A non-retriable stage has already
                         // consumed its bus inputs (the latent was taken), so re-running it on
                         // another card throws "Expected a proper Tensor but got None" — which
-                        // masks the OOM as a tensor error. Fail it honestly with the OOM message.
+                        // masks the OOM as a tensor error. It can't re-run locally.
                         if ((*sp)->retriable()) {
                             requeued = WorkQueue::instance().requeue_stage((*sp)->id());
                             if (!requeued)
                                 spdlog::error("[gpu-{}] OOM: stage {} exhausted its re-queue budget "
-                                              "({} attempts) — failing the job",
+                                              "({} attempts) — reassigning the job (capacity)",
                                               lane_.index(), (*sp)->id(), Stage::kMaxRequeues);
                         } else {
                             spdlog::warn("[gpu-{}] OOM: stage {} not retriable (inputs consumed) — "
-                                         "failing with the OOM error, not re-queuing",
+                                         "reassigning the JOB to another burrow (capacity), not dying",
                                          lane_.index(), (*sp)->id());
                         }
                     }
+                    // RUNTIME OOM the local ladder could not seat. The admission gate
+                    // admitted this job, so it is NOT structurally over-size (that is
+                    // caught earlier and classified oom_hard) — the OOM is transient
+                    // co-residency/fragmentation on THIS card right now. Bounce the
+                    // whole job back to the bot as CAPACITY so it re-routes fresh
+                    // (fresh inputs, another card or a moment later), instead of
+                    // terminalising a job the user would never see finish. This is the
+                    // "reject, never lose the work" rule applied to the OOM path — the
+                    // co-residency deaths (run228/230) become reassignments.
+                    if (!requeued)
+                        fail_msg = "capacity: card could not seat this stage now "
+                                   "(transient co-residency/fragmentation) — reassign "
+                                   "to another burrow";
                 }
                 if (!requeued) {
                     if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                        WorkQueue::instance().on_job_failed((*jp)->id(), e.what());
+                        WorkQueue::instance().on_job_failed((*jp)->id(), fail_msg);
                     } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
-                        WorkQueue::instance().on_stage_failed((*sp)->id(), e.what());
+                        WorkQueue::instance().on_stage_failed((*sp)->id(), fail_msg);
                     }
                 }
                 lane_.card().record_error();

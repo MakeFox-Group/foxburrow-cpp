@@ -895,6 +895,37 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     }
                 }
 
+                // Last resort before stock: one free non-blocking sweep of
+                // parked frees, then one more ask. The reclaim branch above
+                // settles only when it evicted something, so the fully-pinned
+                // saturation case (everything protected by a live stage)
+                // throws without ever QUERYING the parked frees. History says
+                // reclaim-time settles recovered nothing (see settle_pending's
+                // refuted-hypothesis note); the [stock-oom] events say
+                // servable bytes appeared within 20 ms of a refusal. This is
+                // the measurement that decides who is right at THIS call
+                // site: [settle-rescue] logs every recovery, and zero
+                // recoveries across clean windows deletes the block.
+                if (const std::size_t rescued = a->settle_pending();
+                    rescued > 0) {
+                    if (auto sp = a->allocate(n, lt, current_lane())) {
+                        spdlog::info(
+                            "[settle-rescue] dev={} lane={} {} MiB served "
+                            "after settling {} MiB of parked frees (ask was "
+                            "headed to stock)",
+                            dev, current_lane(), n >> 20, rescued >> 20);
+                        Tracer::instance().on_alloc(dev, current_lane(), lt,
+                                                    sp->base, n);
+                        shadow_mint(a, sp->base, sp->bytes, lt,
+                                    current_lane());
+                        return c10::DataPtr(
+                            sp->ptr(), sp->ptr(),
+                            &FbCudaAllocator::release_arena,
+                            c10::Device(c10::DeviceType::CUDA,
+                                        static_cast<c10::DeviceIndex>(dev)));
+                    }
+                }
+
                 // Still nothing. Fall through to stock.
                 //
                 // This remains the designed net for loaders that do not route

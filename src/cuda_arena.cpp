@@ -663,6 +663,28 @@ std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
 }
 
 
+std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
+    if (span_.bytes == 0) return 0;
+    const std::size_t need = align_up(bytes);
+    std::uintptr_t best = 0;
+    for (int b = bucket_of(need); b < kBuckets; ++b)
+        for (int i = free_head_[b]; i >= 0;
+             i = blocks_[static_cast<std::size_t>(i)].next) {
+            const auto& blk = blocks_[static_cast<std::size_t>(i)];
+            if (blk.bytes < need) continue;
+            const std::uintptr_t cand =
+                low ? blk.base
+                    : blk.base + ((blk.bytes - need) / kAlign) * kAlign;
+            if (best == 0 || (low ? cand < best : cand > best)) best = cand;
+        }
+    if (bump_hi_ - bump_lo_ >= need) {
+        const std::uintptr_t cand =
+            low ? span_.base + bump_lo_ : span_.base + bump_hi_ - need;
+        if (best == 0 || (low ? cand < best : cand > best)) best = cand;
+    }
+    return best;
+}
+
 std::optional<Span> Band::claim_at(std::uintptr_t base,
                                    std::size_t bytes) noexcept {
     if (span_.bytes == 0) return std::nullopt;
@@ -1941,16 +1963,11 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     // set_lane called for it), or any lifetime added later that nobody
     // remembers to give a case here. Falling through is the safe default in
     // both cases; refusing is silent capacity loss.
-    if (first != nullptr && g_place_hint != nullptr) {
-        // 2d COMPLETE: the Ledger places, the band executes — the band's own
-        // search is DELETED from the serve path. A hint miss (no servable
-        // run in the window) falls to the next rung honestly; a claim miss
-        // (racing mutation) re-asks once, then falls through.
-        for (int attempt = 0; attempt < 1; ++attempt) {
-            const std::uintptr_t hint = g_place_hint(
-                device_, bytes, first->span(), grow == Band::Grow::Low);
-            if (hint == 0) break;
-            if (auto s = first->claim_at(hint, bytes)) return s;
+    if (first != nullptr) {
+        // SETTLE_TRUTH_REBUILD step 2: the band answers position, the band
+        // executes — one state, one lock, no miss window.
+        if (const auto off = first->place(bytes, grow == Band::Grow::Low)) {
+            if (auto s = first->claim_at(off, bytes)) return s;
         }
     }
 
@@ -1967,51 +1984,17 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         // the bias-not-fence last resort. run187 fix-forward: the first cut
         // sent weighty asks only to the middle, high-direction — a 32 MiB
         // weights ask died beside 7.2 GiB of weights-side virgin.
-        const auto claim_hinted = [&](Band& b, bool low) -> std::optional<Span> {
-            if (g_place_hint == nullptr) return std::nullopt;
-            for (int attempt = 0; attempt < 1; ++attempt) {
-                const std::uintptr_t hint =
-                    g_place_hint(device_, bytes, b.span(), low);
-                if (hint == 0) break;
-                if (auto s = b.claim_at(hint, bytes)) return s;
-                // The led said this offset is free; the band refused the
-                // claim — the models disagree HERE, and this line is the
-                // forensic that names the disagreeing byte. Rate-limited.
-                static std::atomic<std::uint64_t> miss{0};
-                const auto k = miss.fetch_add(1, std::memory_order_relaxed);
-                if (k < 16 || (k & 0xFFu) == 0)
-                    spdlog::warn("[hint-claim-miss] dev={} band='{}' ask={} "
-                                 "MiB hint=+0x{:x} (band base=+0x{:x} "
-                                 "bump_lo={} bump_hi={} largest_free={} MiB "
-                                 "miss #{})",
-                                 device_, b.name(), bytes >> 20,
-                                 hint - span().base,
-                                 b.span().base - span().base,
-                                 b.bump() >> 20, b.headroom() >> 20,
-                                 b.largest_free_block() >> 20, k + 1);
-            }
+        const auto claim_placed = [&](Band& b, bool low) -> std::optional<Span> {
+            if (const auto off = b.place(bytes, low))
+                if (auto s = b.claim_at(off, bytes)) return s;
             return std::nullopt;
         };
         if (is_weighty) {
-            // Weights-side hints target the VIRGIN GAP only: bytes below
-            // bump_lo that the led shows free are retired-tenant extents
-            // INSIDE slot-held spans — reachable through plan_fill refill,
-            // never through a band claim (run189 forensics: 542 misses, all
-            // at led-free offsets under live slot blocks).
-            const Span virgin{weights_.span().base + weights_.bump(),
-                              weights_.headroom()};
-            if (virgin.bytes >= bytes && g_place_hint != nullptr) {
-                for (int attempt = 0; attempt < 1; ++attempt) {
-                    const std::uintptr_t hint =
-                        g_place_hint(device_, bytes, virgin, /*low=*/true);
-                    if (hint == 0) break;
-                    if (auto s = weights_.claim_at(hint, bytes)) return s;
-                }
-            }
-            if (auto s = claim_hinted(middle_,  /*low=*/true)) return s;
+            if (auto s = claim_placed(weights_, /*low=*/true)) return s;
+            if (auto s = claim_placed(middle_,  /*low=*/true)) return s;
         } else {
-            if (auto s = claim_hinted(middle_,  /*low=*/false)) return s;
-            if (auto s = claim_hinted(weights_, /*low=*/false)) return s;
+            if (auto s = claim_placed(middle_,  /*low=*/false)) return s;
+            if (auto s = claim_placed(weights_, /*low=*/false)) return s;
         }
     }
 
@@ -2021,15 +2004,9 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     //    fragmentation this design exists to delete. No unload hooks run here --
     //    every slot reaped is already empty -- so it is safe under the lock.
     auto retry = [&]() -> std::optional<Span> {
-        // 2d: the post-reap retry places through the Ledger too.
         const auto claim_in = [&](Band& b, bool low) -> std::optional<Span> {
-            if (g_place_hint == nullptr) return std::nullopt;
-            for (int attempt = 0; attempt < 1; ++attempt) {
-                const std::uintptr_t hint =
-                    g_place_hint(device_, bytes, b.span(), low);
-                if (hint == 0) break;
-                if (auto s = b.claim_at(hint, bytes)) return s;
-            }
+            if (const auto off = b.place(bytes, low))
+                if (auto s = b.claim_at(off, bytes)) return s;
             return std::nullopt;
         };
         if (first != nullptr) {

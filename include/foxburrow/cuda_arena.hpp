@@ -282,6 +282,12 @@ public:
 
     [[nodiscard]] std::optional<Span> alloc(std::size_t bytes,
                                             Grow grow = Grow::Low) noexcept;
+    // SETTLE_TRUTH_REBUILD step 1: answer WHERE a claim would land RIGHT
+    // NOW — first fit over the freed buckets plus the virgin gap,
+    // direction-aware. Claimability is the band's constitutional question;
+    // claim_at remains the only executor. 0 = nothing servable.
+    [[nodiscard]] std::uintptr_t place(std::size_t bytes,
+                                       bool low) const noexcept;
     // Ledger-as-placer execution primitive (MUST item 2a): serve a request
     // AT a specific base chosen elsewhere. Splits a containing freed block
     // into [prefix-freed][claimed][suffix-freed], or claims from virgin

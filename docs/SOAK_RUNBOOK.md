@@ -85,6 +85,26 @@ realistic NaN envelope only with the real advertisement-respecting
 consumer (the bot). `slot_groups()` is READ-ONLY — it never evicts or
 touches VRAM, so a drain/bounce can never itself corrupt memory.
 
+MEASURED (2026-08-11):
+- wsmix `--parallel 4` (blind flood, 4 different checkpoints onto the
+  5090): ~20% NaN. The chain is 3+ distinct UNets pinning at once
+  (~15 GiB named) → OOM avalanche ("OOM after the arena reported room")
+  → a UNet handle DISPLACED between load and pin → stale/aliased weights
+  → NaN context/latent. The displaced-handle guard (31ebeac, run205-era)
+  is PRE-EXISTING; the OOM avalanche is the allocator's book-vs-driver
+  divergence under blind over-submission, not anything the advertisement
+  or bounce does.
+- wsmix `--parallel 2` (no multi-checkpoint pileup): NaN=0 across 31
+  jobs WITH bounces (12) and displaced-handle events (6) present — the
+  bounce/displaced machinery is clean; only the OOM avalanche produces
+  NaN. The real bot, gated by the advertisement (a card with concurrent
+  denoise stages granted advertises nothing), submits like parallel-2,
+  so it PREVENTS the pileup. This NaN cannot be reproduced by a
+  correct advertisement-respecting consumer.
+- `fb_arena_weights = false` (weights from stock) is BROKEN post-
+  demolition — jobs submit but never run (empty stages). The carve-based
+  weights path (=true) is now mandatory. Flagged as a real finding.
+
 ## Expectations under the power caps (5090 400 W, 4070S 100 W)
 
 - sdxl denoise ~7–35 s; checkpoint load ~1.4–2.5 s; video dit 1.5–4 min.

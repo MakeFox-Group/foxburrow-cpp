@@ -331,16 +331,33 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
                               std::string_view(family) == "anima" ||
                               std::string_view(family) == "h3");
     if (measured > ceiling) measured = 0;
-    // CONTAMINATION GUARD (run199 stall): live_peak_carve measures the
-    // carve's co-resident live, so a small stage bracketed beside a big
-    // neighbour inherits the card — text_encode 'measured' 12.4 GiB
-    // against 1.9 declared, and three such stages book-filled an idle
-    // card into 120 s gate timeouts. Image-class stages cap the measured
-    // override at 3x declared (their declares are honest); video-class
-    // keeps the uncapped measured — D55's under-declaration is exactly
-    // the case the measured figure exists to catch.
-    if (!video_class && need_bytes > 0)
-        measured = std::min(measured, need_bytes * 3);
+    // CONTAMINATION GUARD (run199 stall + run227 LTX/H3 livelock): live_peak_
+    // carve measures the carve's co-resident live, so a SMALL stage bracketed
+    // beside a big neighbour inherits the card as its 'measured' peak. Only the
+    // family's HEAVY diffusion stage (the DiT/sample/denoise that genuinely
+    // under-declares — D55) needs the uncapped measured. Every other stage
+    // declares honestly and must be capped, or it books the whole card for a
+    // light forward.
+    //
+    // The video-class blanket exemption was the LTX/H3 killer: ltx/text_encode
+    // 'measured' ~21.6 GiB against ~11 declared (the DiT neighbour's peak), so
+    // its book grant needed a near-empty card and BOUNCED whenever anything
+    // co-resided — the pipeline never reached dit_sample and no LTX/H3 job ever
+    // completed (run227). Small video stages declare honestly (a Qwen encode,
+    // a TAE decode are known sizes), so trust the declaration for them; keep
+    // the uncapped measured ONLY for the heavy stage. Image-class small stages
+    // keep the 3x cap their smaller honest declares were tuned for.
+    const bool heavy_video_stage =
+        video_class && stage != nullptr &&
+        (std::string_view(stage).find("dit")     != std::string_view::npos ||
+         std::string_view(stage).find("sample")  != std::string_view::npos ||
+         std::string_view(stage).find("denoise") != std::string_view::npos);
+    if (need_bytes > 0 && !heavy_video_stage) {
+        // Video small stages: trust the declaration (their 'measured' is pure
+        // neighbour contamination). Image-class: 3x declared.
+        const std::size_t cap = video_class ? need_bytes : need_bytes * 3;
+        measured = std::min(measured, cap);
+    }
     const std::size_t ws = std::max(need_bytes, measured);
 
     const std::string tag = std::string(family ? family : "?") + "/" +

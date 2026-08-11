@@ -673,18 +673,36 @@ std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
     // prefers the virgin tail then a freed block (placed at its high end);
     // low prefers freed reuse then the virgin front. Same policy the old
     // alloc had, at the same O(chain-until-first-fit) cost.
+    // BOUNDED BEST-FIT: pure first-fit fragmented the middle to a 450 MiB
+    // largest run inside ten jobs (run202, 65 OOM throws) — the old alloc's
+    // best-fit was what kept runs whole. The scan caps at 32 candidates so
+    // the run201 quadratic can never return; best-slack within the budget
+    // recovers the fragmentation behavior.
     if (!low) {
         if (bump_hi_ - bump_lo_ >= need)
             return span_.base + bump_hi_ - need;
     }
-    for (int b = bucket_of(need); b < kBuckets; ++b)
-        for (int i = free_head_[b]; i >= 0;
+    int         best_i     = -1;
+    std::size_t best_slack = SIZE_MAX;
+    int         scanned    = 0;
+    for (int b = bucket_of(need); b < kBuckets && scanned < 32; ++b)
+        for (int i = free_head_[b]; i >= 0 && scanned < 32;
              i = blocks_[static_cast<std::size_t>(i)].next) {
             const auto& blk = blocks_[static_cast<std::size_t>(i)];
             if (blk.bytes < need) continue;
-            return low ? blk.base
-                       : blk.base + ((blk.bytes - need) / kAlign) * kAlign;
+            ++scanned;
+            const std::size_t slack = blk.bytes - need;
+            if (slack < best_slack) {
+                best_slack = slack;
+                best_i     = i;
+                if (slack == 0) break;
+            }
         }
+    if (best_i >= 0) {
+        const auto& blk = blocks_[static_cast<std::size_t>(best_i)];
+        return low ? blk.base
+                   : blk.base + ((blk.bytes - need) / kAlign) * kAlign;
+    }
     if (bump_hi_ - bump_lo_ >= need)
         return low ? span_.base + bump_lo_ : span_.base + bump_hi_ - need;
     return 0;

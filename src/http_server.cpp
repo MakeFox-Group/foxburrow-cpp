@@ -347,6 +347,22 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
     return slots;
 }
 
+// Honest Slots (wire v2): the list of admission-promise groups the burrow
+// can actually back right now. Emitted ALONGSIDE the legacy `slots` object
+// during the migration; once the bot consumes v2 the old object is dropped.
+// A group `{count, caps}` says "count openings, each honouring one job whose
+// family/kind is in caps". `tag_slots` carries the tagger lane separately.
+nlohmann::json build_slots_v2_json(foxburrow::Dispatcher& dispatcher) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& g : dispatcher.slot_groups()) {
+        nlohmann::json e;
+        e["count"] = g.count;
+        e["caps"]  = g.caps;
+        arr.push_back(std::move(e));
+    }
+    return arr;
+}
+
 // ===========================================================================
 // WebSocket support.
 //
@@ -2050,6 +2066,8 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // Authoritative per-lane slot table {total, busy, free}. busy = live
     // admission occupancy; this is the hard admission gate the bot mirrors.
     out["slots"] = build_slots_json(dispatcher);
+    out["slots_v2"] = build_slots_v2_json(dispatcher);
+    out["tag_slots"] = dispatcher.total_for_kind("tag");
 
     nlohmann::json caps = nlohmann::json::array();
     for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
@@ -3809,6 +3827,8 @@ void handle_one_request(
                         // without waiting for the first status_update tick.
                         // Same shape as status_update's slots.
                         welcome["slots"] = build_slots_json(dispatcher);
+                        welcome["slots_v2"] = build_slots_v2_json(dispatcher);
+                        welcome["tag_slots"] = dispatcher.total_for_kind("tag");
                         // Per-GPU snapshot (incl. `idle` + resident model set)
                         // on connect too — the bot needs model-aware residency
                         // immediately, not just on the next status_update.
@@ -5170,6 +5190,8 @@ void handle_one_request(
                 // snapshot (same builder the WS status_update uses) so /status
                 // is honest and verifiable, not just the WS path.
                 out["slots"] = build_slots_json(dispatcher);
+    out["slots_v2"] = build_slots_v2_json(dispatcher);
+    out["tag_slots"] = dispatcher.total_for_kind("tag");
                 // Per-kind capacity.
                 auto snap = global_traffic_stats().snapshot();
                 static const std::array<const char*, 5> kinds =

@@ -559,6 +559,21 @@ public:
     // max_concurrent_for_capability but ignoring busy/queued state).
     std::size_t total_for_capability(const std::string& cap) const;
 
+    // ── Honest Slots (wire v2) ──────────────────────────────────────────
+    // One physical admission promise the burrow can back RIGHT NOW. Each
+    // group is `count` identical openings, each able to honour exactly one
+    // job whose family/kind is in `caps`. A card reveals AT MOST one opening
+    // beyond its already-committed work (accept-gated reveal), and the caps
+    // are the families whose measured working set still fits the card's book
+    // headroom, aren't at a per-type/group cap, and aren't inside a
+    // post-bounce hold-down. Identical cap-sets across cards aggregate into
+    // one group (maltose idle → "{count:8, caps:[sdxl,anima]}").
+    struct SlotGroup {
+        std::size_t              count = 0;
+        std::vector<std::string> caps;   // sorted, for stable aggregation
+    };
+    std::vector<SlotGroup> slot_groups() const;
+
     // Count of workers that declare a specific capability and are
     // ready to take work (excludes warming-up). Lets the
     // bot enforce sub-capability ceilings — e.g. on a 2-GPU burrow

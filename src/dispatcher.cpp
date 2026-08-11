@@ -2416,6 +2416,102 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
     return n;
 }
 
+std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
+    // ── Per device: is there an opening, and what can it honour? ────────
+    // "Opening" = the accept-gated reveal: a card advertises AT MOST ONE
+    // slot beyond the jobs already committed to it, so the count walks up
+    // only as accepts arrive. The opening's caps are the families whose
+    // measured working set still fits the card's live book headroom and are
+    // not at a per-type/group cap or inside a post-bounce hold-down.
+    const std::size_t lane_n = Gpus::instance().lane_count();
+
+    // Physically-usable workers per device, and the union of capabilities
+    // those workers declare (all workers on one card share a GPU, but take
+    // the union to be safe against transient per-worker cap divergence).
+    std::map<int, std::size_t> workers_on_dev;
+    std::map<int, std::set<std::string>> dev_caps;
+    for (const auto& w : workers_) {
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        const int dev = w->device.index();
+        if (dev < 0 || dev >= static_cast<int>(lane_n)) continue;
+        auto& card = Gpus::instance().card(dev);
+        if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
+        ++workers_on_dev[dev];
+        std::shared_lock lk(w->gpu_mu);
+        for (const auto& c : w->gpu.capabilities_derived) dev_caps[dev].insert(c);
+    }
+
+    std::map<std::vector<std::string>, std::size_t> agg;   // caps-set → count
+
+    for (const auto& [dev, wcount] : workers_on_dev) {
+        auto& card = Gpus::instance().card(dev);
+        // ACCEPT-GATED REVEAL: one opening iff the card has an idle worker.
+        if (card.committed_jobs().size() >= wcount) continue;
+
+        const std::size_t headroom = foxburrow::planner_headroom(dev);
+
+        std::vector<std::string> caps;
+        for (const auto& cap : foxburrow::slot_capabilities()) {
+            if (foxburrow::conditional_capabilities().count(cap)
+                && !const_cast<Dispatcher*>(this)->capability_enabled_anywhere(cap))
+                continue;
+            const auto it = dev_caps.find(dev);
+            if (it == dev_caps.end() || !it->second.count(cap)) continue;
+            // Card must be able to run the family's defining stage (deny gate).
+            if (const char* defining = family_defining_stage(cap)) {
+                bool ok = false;
+                for (const auto& w : workers_) {
+                    if (w->device.index() != dev) continue;
+                    std::shared_lock lk(w->gpu_mu);
+                    if (gpu_allows_op(w->gpu, defining)) { ok = true; break; }
+                }
+                if (!ok) continue;
+            }
+            // Family key for per-type cap + headroom (standalone kinds are
+            // their own key).
+            std::string fam_key;
+            if (const auto* ft = FamilyRegistry::instance().find_by_capability(cap))
+                fam_key = std::string(family_to_string(ft->family));
+            else
+                fam_key = cap;
+            // Per-type cap not exhausted.
+            const int lim = card.max_parallel_for(fam_key);
+            if (lim == 0) continue;                                  // disabled here
+            if (lim > 0 && card.family_job_count(fam_key) >= static_cast<std::size_t>(lim))
+                continue;
+            // Video GROUP cap: one video job per card across engines.
+            const auto famv = family_from_string(fam_key);
+            if (family_is_video(famv)) {
+                const int glim = card.max_parallel_for("video");
+                if (glim >= 0) {
+                    std::size_t vrunning = 0;
+                    for (const ModelFamily vf : kVideoFamilies)
+                        vrunning += card.family_job_count(std::string(family_to_string(vf)));
+                    if (vrunning >= static_cast<std::size_t>(glim)) continue;
+                }
+            }
+            // Post-bounce hold-down: don't re-offer a family that just
+            // bounced here until the bot has seen the drop.
+            if (foxburrow::gate_family_held_down(dev, fam_key.c_str())) continue;
+            // BOOK HEADROOM must fit the family — this is the honest-slot
+            // promise: only advertise what admission will actually grant.
+            if (headroom < foxburrow::planner_family_working_set(dev, fam_key.c_str()))
+                continue;
+            caps.push_back(cap);
+        }
+        if (caps.empty()) continue;
+        std::sort(caps.begin(), caps.end());
+        ++agg[caps];
+    }
+
+    std::vector<SlotGroup> out;
+    out.reserve(agg.size());
+    for (auto& [caps, count] : agg)
+        out.push_back(SlotGroup{count, caps});
+    return out;
+}
+
 std::size_t Dispatcher::max_concurrent_main_lane() const {
     // Each worker contributes ONE main-lane slot regardless of how many
     // main-lane caps it advertises — its async_thread serializes them

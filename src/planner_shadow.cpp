@@ -166,16 +166,18 @@ std::size_t planner_headroom(int device) {
 }
 
 std::size_t planner_family_working_set(int device, const char* family) {
-    // Conservative per-family footprint for the advertisement: the profiler's
-    // worst-stage p95 (family default when unmeasured), times the learner's
-    // decayed inflation for (device, family). Residue guard: a peak larger
-    // than the card is failed-run garbage — ignore it.
-    std::size_t ws = profiled_working_set(family, nullptr, 0);
-    std::size_t ceiling = 0;
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device))
-        ceiling = a->span().bytes;
-    if (ceiling != 0 && ws > ceiling) ws = 0;
-    if (ws == 0) ws = default_family_ws(family);
+    // TYPICAL per-family footprint for the advertisement — deliberately NOT
+    // the profiler's worst-stage p95. A slot is generic (the bot does not
+    // tell us the job's resolution), so gating advertisement on the worst
+    // case (a 2048² hires decode) refuses to offer sdxl whenever a card
+    // cannot hold a hires job — leaving the common small-sdxl work on the
+    // table, which requirement 4 forbids. The per-job TRUTH is enforced at
+    // the gate (planner_shadow_observe uses the exact stage+pixels p95); the
+    // advertisement promises the typical job and lets the bounce+learner
+    // correct the occasional over-promise. The learner's decayed inflation
+    // is the only thing that grows this over time, per card, from real
+    // bounces.
+    const std::size_t base = default_family_ws(family);
     const auto now = std::chrono::steady_clock::now();
     double infl = 1.0;
     {
@@ -183,7 +185,7 @@ std::size_t planner_family_working_set(int device, const char* family) {
         auto it = g_gate.find(gate_key(device, family));
         if (it != g_gate.end()) infl = decayed_inflation_locked(it->second, now);
     }
-    return static_cast<std::size_t>(static_cast<double>(ws) * infl);
+    return static_cast<std::size_t>(static_cast<double>(base) * infl);
 }
 
 void mark_gate_bounce(int device, const char* family) {

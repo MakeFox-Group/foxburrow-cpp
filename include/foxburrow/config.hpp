@@ -502,12 +502,6 @@ struct DefaultsConfig {
     // authoritative map would go dark; violations warn and force on.
     // Flip only after the [map-ab]/[peak-ab] window is clean.
     std::string fb_tracer = "on";
-    // [defaults] fb_alloc_source — P6 binding v1: "laneheap" hands transient
-    // placement on the lane-band spans to the §5.5 LaneHeaps (reuse-first
-    // buckets, bump tail, O(1) stage reset); every fallback edge (middle
-    // spill) stays identical. Default "arena" (the Band). Flip is judged by
-    // [alloc-outcomes] under identical load.
-    std::string fb_alloc_source = "arena";
     // [defaults] fb_slot_pins — the first slot-authority flip: "ledger"
     // makes plan_fill's refill refusal obey the Ledger's owner-audited pin
     // view (fed by the same residency propagation as slot pins; derive-ab

@@ -603,13 +603,6 @@ public:
     // of comparing against the whole carve. {0,0} = no preferred band.
     [[nodiscard]] Span preferred_band_span(Lifetime lt,
                                            std::uint32_t lane) const noexcept;
-    // P6 binding v1: LaneHeaps take over transient placement on the lane
-    // band spans. Startup-set only ([defaults] fb_alloc_source), never
-    // toggled mid-run.
-    void set_laneheap_authority(bool on) noexcept {
-        std::lock_guard<std::mutex> lk(mu_);
-        laneheap_authority_ = on;
-    }
     // Ring absorption's observability gate: {count, total bytes} of the
     // block-streaming ring entries — the last slot-shaped machinery the
     // Ledger doesn't own. Read by [alloc-outcomes].
@@ -1081,9 +1074,8 @@ private:
     Band               pool_;
     Band               workspace_;
     Band               middle_;
-    // P6 binding v1 ([defaults] fb_alloc_source = laneheap): §5.5 LaneHeaps
-    // serving the SAME lane-band spans — discipline swapped, bytes and every
-    // fallback edge identical. Heap-served addresses are tracked so frees
+    // P6 §5.5, unconditional since the demolition: LaneHeaps serve the
+    // lane-band spans — the only lane-transient path. Heap-served addresses are tracked so frees
     // route to the heap, never to the Band that did not issue them.
     foxburrow::LaneHeap lane_heap_[kMaxLanes];
     // Heap-served address → {lane, aligned length}: length feeds the defer
@@ -1091,7 +1083,6 @@ private:
     std::unordered_map<std::uintptr_t,
                        std::pair<std::uint32_t, std::uint64_t>>
         lane_heap_live_;
-    bool               laneheap_authority_ = false;
     mutable std::mutex mu_;
 };
 

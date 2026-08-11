@@ -1710,15 +1710,14 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         case Lifetime::Job:       first = &job_;       break;
         case Lifetime::Pool:      first = &pool_;      break;
         case Lifetime::Transient:
-            // P6 BINDING v1 ([defaults] fb_alloc_source = laneheap): the
-            // LaneHeap serves this lane's transients over the SAME band
-            // span — §5.5 discipline (reuse-first buckets, bump tail, O(1)
-            // stage reset) on today's bytes. want_peak measured real demand
-            // at 1.0-1.5× band size, so the heap refusing falls through to
-            // the very same middle-spill ladder the band used — behavior
-            // identical at the edges, discipline swapped in the middle.
-            if (laneheap_authority_ && lane < lanes_.size() &&
-                lane < kMaxLanes) {
+            // P6 §5.5, UNCONDITIONAL since the demolition: the LaneHeap is
+            // the ONLY lane-transient path — reuse-first buckets, bump tail,
+            // O(1) stage reset over the lane's carved span. The Band serve
+            // it replaced is deleted (fb_alloc_source retired with it).
+            // want_peak measured real demand at 1.0-1.5× band size, so the
+            // heap refusing falls through to the very same middle-spill
+            // ladder the band used — behavior identical at the edges.
+            if (lane < lanes_.size() && lane < kMaxLanes) {
                 auto& lh = lane_heap_[lane];
                 if (lh.capacity() == 0)
                     lh.reset_region(lanes_[lane].span().bytes);
@@ -1728,10 +1727,8 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                     lane_heap_live_[s.base] = {lane, s.bytes};
                     return s;
                 }
-                // fall through to the ladder (middle spill), as the band did
-                break;
             }
-            if (lane < lanes_.size()) first = &lanes_[lane];
+            // fall through to the ladder (middle spill), as the band did
             break;
         case Lifetime::Weights:
         case Lifetime::Ring:
@@ -2029,7 +2026,7 @@ void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
     // P6 binding v2: settles of heap-served addresses reach the heap; a
     // post-reset settle inside a lane-band span is forgotten-by-design and
     // must not reach the Band (it did not issue the block).
-    if (laneheap_authority_) {
+    {
         if (auto it = lane_heap_live_.find(base);
             it != lane_heap_live_.end()) {
             const auto lane = it->second.first;
@@ -2286,7 +2283,7 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     }
 
     ++sstats_.immediate;
-    if (laneheap_authority_) {
+    {
         if (auto it = lane_heap_live_.find(base);
             it != lane_heap_live_.end()) {
             const auto lane = it->second.first;
@@ -2323,7 +2320,7 @@ Band::DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     // decode, context poisoned, terminate. With live blocks present the
     // heap simply keeps going: buckets still reuse interior frees, the
     // bump tail stays monotone until a genuinely clean boundary resets it.
-    if (laneheap_authority_ && lane < kMaxLanes) {
+    if (lane < kMaxLanes) {
         if (lane_heap_[lane].live() == 0) {
             lane_heap_[lane].reset();
             for (auto it = lane_heap_live_.begin();

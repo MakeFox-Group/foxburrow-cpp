@@ -945,8 +945,15 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
             keep.count(ComponentKind::UNet) ? "sdxl_denoise_base"
           : keep.count(ComponentKind::VAE)  ? "sdxl_vae_decode_final"
                                             : "sdxl_text_encode";
+        // allow_wait=false: this is the stage's SECOND observe (its
+        // reserve_stage_run grant is already held). Gating it queued the
+        // stage behind a book its own first grant helped fill — the run210
+        // prod lockup. Shadow arithmetic still sees the ask; it just never
+        // blocks here.
         shadow_verdict = planner_shadow_observe(device_.index(), "sdxl",
-                                                rep_stage, room, card(), out_pixels);
+                                                rep_stage, room, card(),
+                                                out_pixels,
+                                                /*allow_wait=*/false);
     }
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)

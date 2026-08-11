@@ -113,7 +113,8 @@ std::size_t planner_measured_feasible_pixels(const char* family,
 
 ShadowVerdict planner_shadow_observe(int device, const char* family,
                                      const char* stage, std::size_t need_bytes,
-                                     Gpu& card, std::size_t pixels) {
+                                     Gpu& card, std::size_t pixels,
+                                     bool allow_wait) {
     DomainShadow& s = shadow_of(device);
     std::unique_lock<std::mutex> lk(s.mu);   // unique_lock: the gate cv waits on it
     ++s.observed;
@@ -202,22 +203,26 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
                          s.book.granted_bytes() >> 20, ceiling >> 20,
                          s.observed, s.would_queue, s.would_refuse);
         }
-        // AUTHORITY: wait for the pump to grant before the stage runs — this
-        // is I2 becoming real. The wait is BOUNDED (the bot's claim ACK is
-        // long gone by now; this is a mid-run stage, and its peers finish in
-        // seconds), and a timeout proceeds-with-a-warning rather than failing:
-        // the old admission stack is still the outer safety net, and a wedge
-        // in the book must degrade to today's behavior, never to a hang.
-        if (g_authority.load(std::memory_order_relaxed)) {
+        // AUTHORITY: wait for the pump to grant before the stage runs.
+        //
+        // The wait ceiling is an OWNER REQUIREMENT (2026-08-11): foxburrow
+        // may not hold work in a wait queue for more than 1-2 seconds —
+        // that is a requirements failure, not a tuning choice. The original
+        // 120 s ceiling met real prod hires traffic and every stage paid it
+        // in full; from outside the burrow read as locked up. Two seconds
+        // buys the common case (a peer stage releasing within moments); on
+        // expiry the stage proceeds under the legacy admission net, which
+        // remains the outer safety.
+        if (allow_wait && g_authority.load(std::memory_order_relaxed)) {
             ++s.gated;
             const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::seconds(120);
+                                  std::chrono::seconds(2);
             const bool granted = s.cv.wait_until(lk, deadline, [&] {
                 return s.woke.erase(adm.id) > 0;
             });
             if (!granted) {
                 ++s.gate_timeouts;
-                spdlog::warn("[plan-gate] dev={} {} waited 120 s without a grant "
+                spdlog::warn("[plan-gate] dev={} {} waited 2 s without a grant "
                              "— proceeding under the legacy net ({} gated, {} "
                              "timeouts)", device, tag, s.gated, s.gate_timeouts);
             } else {

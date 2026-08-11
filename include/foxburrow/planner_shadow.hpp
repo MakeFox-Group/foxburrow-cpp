@@ -26,9 +26,17 @@ struct ShadowVerdict {
 // `pixels` is the stage's output resolution (width*height), used to pick the
 // geometry-specific profile bucket — a 1024² decode and a 2048² decode have
 // wildly different measured peaks. 0 = unknown, falls back to the worst bucket.
+// allow_wait=false: mint the shadow reservation (the arithmetic must still
+// see the ask) but NEVER block on the authority gate. This is for the
+// SECOND observe a stage makes (component-load room inside a stage whose
+// reserve_stage_run grant is already held): gating it queues a stage
+// behind a book its own first grant helped fill — under real prod hires
+// traffic every stage paid the full 120 s timeout and the burrow read as
+// locked up (run210, 2026-08-11).
 ShadowVerdict planner_shadow_observe(int device, const char* family,
                                      const char* stage, std::size_t need_bytes,
-                                     Gpu& card, std::size_t pixels = 0);
+                                     Gpu& card, std::size_t pixels = 0,
+                                     bool allow_wait = true);
 
 // The advertisement's measured term (D14): the largest pixel bucket at which
 // the fleet's profiles say a `family` job fits `budget_bytes` — see

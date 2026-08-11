@@ -662,14 +662,86 @@ std::optional<Span> Band::claim_at(std::uintptr_t base,
     if (base < span_.base || end > span_.base + span_.bytes)
         return std::nullopt;
 
-    // Case 1: the range lies inside one FREED block — split it into
-    // [prefix-freed][claimed][suffix-freed].
+    // Case 1: the range lies inside a FREED region — one freed block, or a
+    // RUN of adjacent freed blocks (the led coalesces frees across the
+    // band's historical splits; run190 forensics showed hints landing on
+    // exactly such runs). Adjacent freed neighbours are absorbed into the
+    // containing block first, then the split proceeds as before.
     if (!by_addr_.empty()) {
         auto it = by_addr_.upper_bound(base);
         if (it != by_addr_.begin()) {
             --it;
             const int ci = it->second;
             Block& c = blocks_[static_cast<std::size_t>(ci)];
+            if (c.freed && c.base <= base && c.base + c.bytes < end) {
+                // Unlink c FIRST, at its ORIGINAL size — growing it while
+                // it sits in the old-size bucket would leave a live block
+                // on a free list after the success path's unlink walks the
+                // new-size bucket and finds nothing.
+                {
+                    const int bkt = bucket_of(c.bytes);
+                    for (int prev = -1, i = free_head_[bkt]; i >= 0;
+                         prev = i,
+                             i = blocks_[static_cast<std::size_t>(i)].next) {
+                        if (i != ci) continue;
+                        if (prev < 0) free_head_[bkt] = c.next;
+                        else blocks_[static_cast<std::size_t>(prev)].next =
+                            c.next;
+                        break;
+                    }
+                    c.next = -1;
+                }
+                // Absorb forward while adjacent blocks are freed too.
+                auto nx = by_addr_.upper_bound(c.base);
+                while (c.base + c.bytes < end && nx != by_addr_.end()) {
+                    const int ni = nx->second;
+                    Block& n = blocks_[static_cast<std::size_t>(ni)];
+                    if (!n.freed || n.base != c.base + c.bytes) break;
+                    // Unlink n from its bucket list, then merge into c.
+                    const int bkt = bucket_of(n.bytes);
+                    for (int prev = -1, i = free_head_[bkt]; i >= 0;
+                         prev = i,
+                             i = blocks_[static_cast<std::size_t>(i)].next) {
+                        if (i != ni) continue;
+                        if (prev < 0) free_head_[bkt] = n.next;
+                        else blocks_[static_cast<std::size_t>(prev)].next =
+                            n.next;
+                        break;
+                    }
+                    c.bytes += n.bytes;
+                    n.bytes = 0;
+                    n.freed = false;   // dead record
+                    nx = by_addr_.erase(nx);
+                }
+                // c also needs re-bucketing: it grew. Unlink+relink happens
+                // below only if the claim succeeds; if coverage still falls
+                // short we re-file c under its new size now.
+                if (c.base + c.bytes < end) {
+                    // Could not cover: re-file the grown block and refuse.
+                    const int ob = bucket_of(c.bytes);
+                    // c may already sit in a smaller bucket's list — unlink
+                    // wherever it is, then push under the correct bucket.
+                    for (int b = 0; b < kBuckets; ++b) {
+                        for (int prev = -1, i = free_head_[b]; i >= 0;
+                             prev = i,
+                                 i = blocks_[static_cast<std::size_t>(i)]
+                                         .next) {
+                            if (i != ci) continue;
+                            if (prev < 0) free_head_[b] =
+                                blocks_[static_cast<std::size_t>(ci)].next;
+                            else blocks_[static_cast<std::size_t>(prev)]
+                                     .next =
+                                blocks_[static_cast<std::size_t>(ci)].next;
+                            b = kBuckets;
+                            break;
+                        }
+                    }
+                    Block& cc = blocks_[static_cast<std::size_t>(ci)];
+                    cc.next = free_head_[ob];
+                    free_head_[ob] = ci;
+                    return std::nullopt;
+                }
+            }
             if (c.freed && c.base <= base && c.base + c.bytes >= end) {
                 // Unlink from its bucket list.
                 const int bkt = bucket_of(c.bytes);

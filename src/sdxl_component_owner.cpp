@@ -1016,6 +1016,21 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
         (void)fb::FbCudaAllocator::make_room(device_.index(), room);
 
     (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
+    // GRANT-SAFE SPAN. The book granted at planner_shadow_observe above; the
+    // grant is only releasable once stage_guard ADOPTS it below. Any throw
+    // between — the displaced-weights guard, an admission CUDA error — used
+    // to LEAK the grant, and the displaced guard made that frequent enough
+    // to fill the book: measured as the 21:00 stall, 28,437 MiB granted
+    // against a 30,208 MiB card with idle GPUs and every stage timing out
+    // its 120 s wait onto the legacy net. Release-on-unwind closes it.
+    struct GrantUnwind {
+        int device;
+        std::uint64_t id;
+        bool armed = true;
+        ~GrantUnwind() {
+            if (armed && id != 0) planner_shadow_release(device, id);
+        }
+    } grant_unwind{device_.index(), shadow_verdict.id};
     auto stage_guard = Gpus::instance().card(device_.index()).pin(stage_pins);
     // THE COLD-LOAD TWIN of the pin-by-name fix (run121 black render,
     // 2026-08-10 14:49:47): a freshly-loaded UNet's slot was REFILLED by a
@@ -1100,6 +1115,7 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     if (keep.count(ComponentKind::VAE))    load_pin_vae_    = TenancyPins{};
     if (shadow_verdict.id != 0)
         stage_guard.adopt_shadow_reservation(device_.index(), shadow_verdict.id);
+    grant_unwind.armed = false;   // adopted — the pins' RAII owns it now
     return stage_guard;
 }
 

@@ -2606,7 +2606,13 @@ public:
         // Deliberately generous: over-declaring costs one eviction, under-declaring
         // costs the whole job after minutes of sampling.
         constexpr std::size_t kNvencBppFloor = 16ull;
-        constexpr std::size_t kNvencSessionFloor = 320ull * 1024 * 1024;
+        // MEASURED (2026-08-10, sucrose, 2,837 encode windows / 2.7 h prod
+        // video, §5.1 amendment): driver-side session cost at ~0.8 MP is
+        // bounded <= 20 MiB — the old 320 MiB floor was ~16x over and cost
+        // a needless eviction per encode. 32 MiB keeps a 60%% margin over
+        // the measurement; the per-pixel term above carries the
+        // frame-size-scaled share (DPB grows with resolution).
+        constexpr std::size_t kNvencSessionFloor = 32ull * 1024 * 1024;
         return ltx_clip_bytes(geo_)
              + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height)
                * kNvencBppFloor
@@ -2985,7 +2991,13 @@ public:
         // Under-declaring costs the whole job after minutes of sampling; over-
         // declaring costs one eviction.
         constexpr std::size_t kNvencBppFloor     = 16ull;
-        constexpr std::size_t kNvencSessionFloor = 320ull * 1024 * 1024;
+        // MEASURED (2026-08-10, sucrose, 2,837 encode windows / 2.7 h prod
+        // video, §5.1 amendment): driver-side session cost at ~0.8 MP is
+        // bounded <= 20 MiB — the old 320 MiB floor was ~16x over and cost
+        // a needless eviction per encode. 32 MiB keeps a 60%% margin over
+        // the measurement; the per-pixel term above carries the
+        // frame-size-scaled share (DPB grows with resolution).
+        constexpr std::size_t kNvencSessionFloor = 32ull * 1024 * 1024;
         return h3_clip_bytes(geo_)
              + static_cast<std::size_t>(geo_.width) *
                static_cast<std::size_t>(geo_.height) * kNvencBppFloor

@@ -1322,6 +1322,38 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     // conversion kernel is still reading it.
     c10::cuda::CUDACachingAllocator::recordStream(src.storage().data_ptr(), stream);
 
+    // OUTPUT TRIPWIRE, WITH TEETH (owner incident 2026-08-11: an all-green
+    // clip shipped to a real user at HTTP 200 — the video path had NO
+    // integrity check while SDXL's decode did). This is the one choke point
+    // every video family passes through. A NaN mean is never a legitimate
+    // render; neither is a CONSTANT clip — hundreds of generated frames do
+    // not come out one flat colour (that is a degenerate latent, or NV12
+    // conversion of garbage). Both throw: the stage fails and the job
+    // re-runs fresh instead of delivering a broken clip. One fused
+    // reduction over the frames tensor, on-GPU, ~ms.
+    {
+        const auto stats = src.to(torch::kFloat32);
+        const float f_mean = stats.mean().item<float>();
+        const float f_std  = stats.std().item<float>();
+        // Constant-clip threshold is RANGE-RELATIVE: uint8 frames span
+        // 0-255, float frames 0-1 — a fixed cutoff would be 255x wrong on
+        // one of them.
+        const float range = src.dtype() == torch::kUInt8 ? 255.0f : 1.0f;
+        spdlog::info("[video-stats] frames={} mean={:.4f} std={:.4f} "
+                     "range={}", count, f_mean, f_std, range);
+        if (std::isnan(f_mean) || f_std < 0.002f * range) {
+            spdlog::error("[tripwire] DEGENERATE VIDEO OUTPUT on cuda:{} — "
+                          "{} frames, mean={:.4f} std={:.6f}. NaN or constant "
+                          "clip; failing the encode so the job re-runs "
+                          "instead of shipping it.",
+                          device_index, count, f_mean, f_std);
+            throw std::runtime_error(
+                "degenerate video output (NaN or constant frames) — failing "
+                "the stage so the job re-runs instead of shipping a broken "
+                "clip");
+        }
+    }
+
     const std::size_t elem_size = src.element_size();
     const std::size_t frame_elems = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3u;
     const auto* base = static_cast<const std::uint8_t*>(src.data_ptr());

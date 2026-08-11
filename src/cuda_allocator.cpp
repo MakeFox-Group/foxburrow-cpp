@@ -466,10 +466,51 @@ std::uintptr_t shadow_place_hint(int device, std::size_t bytes, Span window,
         s.led  = std::make_unique<foxburrow::ledger::Ledger>(a->span().bytes, 1);
     }
     if (!s.led || s.base == 0 || window.base < s.base) return 0;
-    const auto off = s.led->peek_alloc_window(
-        (bytes + 511) & ~std::size_t(511), window.base - s.base,
-        window.base + window.bytes - s.base, low);
-    return off ? s.base + *off : 0;
+    const std::uint64_t need = (bytes + 511) & ~std::size_t(511);
+    const std::uint64_t lo   = window.base - s.base;
+    const std::uint64_t hi   = lo + window.bytes;
+    // The led frees at DataPtr death; the band serves at settle. A hint
+    // pointing into the death-to-settle window is a guaranteed claim miss
+    // (runs 188-193 measured the spin and its OOM tail), so the hint
+    // subtracts the unsettled set: every answer is claimable NOW by
+    // construction. O(free rows + unsettled) per hint — correctness first,
+    // the row walk is bounded by live fragmentation.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uns;
+    uns.reserve(s.settle_wait.size());
+    for (const auto& kv : s.settle_wait)
+        uns.emplace_back(kv.second.off, kv.second.off + kv.second.len);
+    std::sort(uns.begin(), uns.end());
+    std::uint64_t best = 0;
+    bool found = false;
+    for (const auto& r : s.led->occupancy()) {
+        using St = foxburrow::ledger::OccRow::State;
+        if (r.state != St::Free) continue;
+        std::uint64_t a = std::max<std::uint64_t>(r.off, lo);
+        const std::uint64_t b = std::min<std::uint64_t>(r.off + r.len, hi);
+        if (b <= a || b - a < need) continue;
+        // Subtract unsettled intervals from [a, b); scan sub-runs.
+        std::uint64_t cur = a;
+        for (const auto& [ua, ub] : uns) {
+            if (ub <= cur) continue;
+            if (ua >= b) break;
+            if (ua > cur && ua - cur >= need) {
+                const std::uint64_t cand =
+                    low ? cur : cur + ((ua - cur - need) / 512) * 512;
+                if (low) { if (!found) { best = cand; found = true; } }
+                else if (!found || cand > best) { best = cand; found = true; }
+            }
+            cur = std::max(cur, ub);
+            if (cur >= b) break;
+        }
+        if (cur < b && b - cur >= need) {
+            const std::uint64_t cand =
+                low ? cur : cur + ((b - cur - need) / 512) * 512;
+            if (low) { if (!found) { best = cand; found = true; } }
+            else if (!found || cand > best) { best = cand; found = true; }
+        }
+        if (low && found) break;
+    }
+    return found ? s.base + best : 0;
 }
 
 void shadow_settle(int device, std::uintptr_t base) {

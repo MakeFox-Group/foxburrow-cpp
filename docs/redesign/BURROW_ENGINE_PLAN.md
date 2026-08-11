@@ -1379,10 +1379,20 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    (2026-08-11): within-job load-ahead EXISTS — decomposers insert
    Prep-role cpu_load stages (disk read/parse in the bounded off-GPU
    lane ahead of the GPU chain, stage_decomposers.cpp:434-480) and the
-   block prefetcher covers streaming. REFINEMENTS (not absent
-   features): (a) full job_value_ms ordering when per-job candidate
-   scoring moves into the driver tick; (b) CROSS-JOB queue-visible
-   prefetch, which needs a per-family host-master producer registry.
+   block prefetcher covers streaming. CROSS-JOB audit
+   (2026-08-11): queued jobs' Prep-role load stages dispatch in the
+   bounded off-GPU lane while earlier jobs' GPU stages wait — the
+   parse already overlaps other jobs' compute. ITEM 4 COMPLETE: every
+   §5.2 bullet has a live mechanism (admission w/ settle-discount,
+   E[t] argmax, form-once, priced tiling, within+cross-job lookahead,
+   measured advertisement, priority classes, whole-queue class order).
+   Post-plan polish only: full job_value_ms tick ordering; a codified
+   producer registry.
+   2d UNBLOCK NOTE: the 'fleet on flags first' precondition is
+   OBSOLETE — the flags are deleted, no fb_alloc_source=arena box can
+   exist. 2d's gate is now ONLY clean placer windows (run183 PASS,
+   run184 banking); execute the deletions when 2-3 consecutive PASS
+   windows stand under the settle-discounted gate.
 5. DONE (ba92be8): host-pool eviction score carries restore cost —
    prio x age_rank x log2(1 + bytes/64MiB).
 6. DONE: §5.4 TransferEngine — D24 (42f41cb: load_into rides a pool

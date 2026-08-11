@@ -1332,15 +1332,21 @@ Exit: grep-provable — no engine file calls an allocation, eviction, sync, or
 placement primitive outside the abstract interfaces; the streamed families
 render byte-identical outputs vs P4 (golden-image check on fixed seeds).
 
-### FUTURE (owner directive 2026-08-11): shared-GPU mode
+### FUTURE (owner directive 2026-08-11): shared-GPU machines
 
-Some fleet machines run OTHER GPU work outside the burrow engine, so
-the boot-time whole-card carve must become OPTIONAL: a per-card mode
-that allocates dynamically at runtime instead of carving. Design
-honestly when built — dynamic mode surrenders the foreign fence's
-guarantees (no fixed reserve, driver-pool competition returns, the
-[FOREIGN DRIFT] watchdog's arithmetic no longer closes), so it is a
-real second mode with its own admission story, not a flag on the carve.
+Some fleet machines run OTHER GPU work outside the burrow engine. Two
+tiers:
+
+- **Small cohabitants (Plex NVENC/NVDEC etc.): ALREADY SERVED.** Set
+  `fb_arena_reserve_mib` (the reserve floor; carve takes
+  max(floor, 3%, measured-ctx + 512 MiB)) to leave the cohabitant a
+  couple of GB outside the carve. The fence, watchdog and admission
+  arithmetic all hold unchanged — the reserve is simply larger.
+- **Heavyweight cohabitants: a real dynamic-alloc mode, later.** Design
+  honestly when built — dynamic mode surrenders the foreign fence's
+  guarantees (no fixed reserve, driver-pool competition returns, the
+  [FOREIGN DRIFT] watchdog's arithmetic no longer closes), so it is a
+  second mode with its own admission story, not a flag on the carve.
 
 ### STATUS LEDGER (2026-08-10, binding — nothing below the MUST list is optional)
 

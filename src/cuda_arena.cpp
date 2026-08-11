@@ -1909,7 +1909,21 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             return std::nullopt;
         };
         if (is_weighty) {
-            if (auto s = claim_hinted(weights_, /*low=*/true)) return s;
+            // Weights-side hints target the VIRGIN GAP only: bytes below
+            // bump_lo that the led shows free are retired-tenant extents
+            // INSIDE slot-held spans — reachable through plan_fill refill,
+            // never through a band claim (run189 forensics: 542 misses, all
+            // at led-free offsets under live slot blocks).
+            const Span virgin{weights_.span().base + weights_.bump(),
+                              weights_.headroom()};
+            if (virgin.bytes >= bytes && g_place_hint != nullptr) {
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    const std::uintptr_t hint =
+                        g_place_hint(device_, bytes, virgin, /*low=*/true);
+                    if (hint == 0) break;
+                    if (auto s = weights_.claim_at(hint, bytes)) return s;
+                }
+            }
             if (auto s = claim_hinted(middle_,  /*low=*/true)) return s;
         } else {
             if (auto s = claim_hinted(middle_,  /*low=*/false)) return s;

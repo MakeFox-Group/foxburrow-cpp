@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
 #include <chrono>
 #include <thread>
 #include <unordered_map>
@@ -330,13 +331,32 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // holding only its last job's unpinned model still admits the next one.
     {
         const int dev = card.device().index();
-        const std::size_t head = foxburrow::planner_headroom(dev);
-        const std::size_t need = foxburrow::planner_family_working_set(dev, fam.c_str());
-        if (head > 0 && head < need) {
-            spdlog::info("[admit-reject] dev={} {} headroom {} MiB < need {} MiB "
-                         "— reassign (card at capacity)", dev, fam,
-                         head >> 20, need >> 20);
-            return false;
+        const std::size_t ceil = foxburrow::planner_discounted_ceiling(dev);
+        if (ceil > 0) {
+            // Charge one working set per DISTINCT committed model. Same-model
+            // jobs share the pinned UNet (charge once); different checkpoints
+            // each need their own ~5 GiB. This is race-free where the book is
+            // not: a just-committed job appears here immediately, but reaches
+            // book.granted_bytes() only at its granting stage — so N jobs would
+            // otherwise all read the same empty book and pile onto one card.
+            std::set<std::string> distinct;
+            std::size_t used = 0;
+            for (const auto& [f, m] : card.committed_slots()) {
+                const std::string key = m.empty() ? f : m;
+                if (distinct.insert(key).second)
+                    used += foxburrow::planner_family_working_set(dev, f.c_str());
+            }
+            const std::string mkey = model.empty() ? fam : model;
+            const std::size_t need =
+                distinct.count(mkey) ? 0
+                : foxburrow::planner_family_working_set(dev, fam.c_str());
+            if (used + need > ceil) {
+                spdlog::info("[admit-reject] dev={} {} model={} used {} MiB + need "
+                             "{} MiB > ceiling {} MiB ({} distinct pins) — reassign",
+                             dev, fam, model, used >> 20, need >> 20, ceil >> 20,
+                             distinct.size());
+                return false;
+            }
         }
     }
 

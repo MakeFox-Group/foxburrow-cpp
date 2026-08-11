@@ -52,6 +52,7 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#include <set>
 #include <unordered_set>
 
 namespace foxburrow {
@@ -2475,7 +2476,25 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
         // ACCEPT-GATED REVEAL: one opening iff the card has an idle worker.
         if (card.committed_jobs().size() >= wcount) continue;
 
-        const std::size_t headroom = foxburrow::planner_headroom(dev);
+        // Effective headroom = discounted ceiling less one working set per
+        // DISTINCT committed model — the SAME accounting the admission gate
+        // (co_resident_admit) uses, so the advertisement promises exactly what
+        // admission will grant. planner_headroom (book-based) understates
+        // committed pressure until each job reaches its granting stage; using
+        // it here would advertise a slot the gate then rejects (the very
+        // over-promise the owner's requirement 1 forbids).
+        std::size_t headroom = 0;
+        {
+            const std::size_t ceil = foxburrow::planner_discounted_ceiling(dev);
+            std::set<std::string> distinct;
+            std::size_t used = 0;
+            for (const auto& [f, m] : card.committed_slots()) {
+                const std::string key = m.empty() ? f : m;
+                if (distinct.insert(key).second)
+                    used += foxburrow::planner_family_working_set(dev, f.c_str());
+            }
+            headroom = ceil > used ? ceil - used : 0;
+        }
 
         std::vector<std::string> caps;
         for (const auto& cap : foxburrow::slot_capabilities()) {

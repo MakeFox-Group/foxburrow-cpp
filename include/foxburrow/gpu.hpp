@@ -246,6 +246,14 @@ public:
     // maintained alongside it, which is the same principle the arena applies to
     // residency: one record, not two that must be kept in step.
     [[nodiscard]] std::vector<std::string> committed_jobs() const;
+    // The (family, model) of every live commitment. The headroom gate dedups
+    // these by model to charge one working set per DISTINCT pin (two jobs on
+    // one checkpoint share a UNet; two checkpoints do not) — the concurrency
+    // accounting the book cannot give at admit time, because a just-committed
+    // job has not reached its granting stage yet, so book.granted_bytes()
+    // still reads zero for it and N jobs would otherwise race the gate.
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>>
+        committed_slots() const;
     // Is any OTHER job of this family already holding the card? If so its shared
     // working set is already paid for and must not be charged again.
     [[nodiscard]] bool family_committed(const std::string& family,

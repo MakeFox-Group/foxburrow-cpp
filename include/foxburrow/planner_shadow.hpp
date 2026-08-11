@@ -67,6 +67,7 @@ void planner_set_authority(bool on);
 // discounted arena ceiling minus what the book has already granted. This is
 // exactly what the gate will honour, so the advertisement can promise it.
 std::size_t planner_headroom(int device);
+std::size_t planner_discounted_ceiling(int device);
 
 // Conservative per-family working set the advertisement must fit before
 // offering `family` on `device` — profiler p95 (family default when

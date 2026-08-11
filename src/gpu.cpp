@@ -809,6 +809,14 @@ std::vector<std::string> Gpu::committed_jobs() const {
     return out;
 }
 
+std::vector<std::pair<std::string, std::string>> Gpu::committed_slots() const {
+    std::lock_guard lk(commit_mu_);
+    std::vector<std::pair<std::string, std::string>> out;
+    out.reserve(commits_.size());
+    for (const auto& [id, c] : commits_) { (void)id; out.emplace_back(c.family, c.model); }
+    return out;
+}
+
 std::size_t Gpu::committed_bytes(std::string_view except_job) const {
     std::lock_guard lk(commit_mu_);
     std::size_t n = 0;

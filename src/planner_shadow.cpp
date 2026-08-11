@@ -147,11 +147,12 @@ std::size_t default_family_ws(const char* family) {
 
 // ── Slot-advertisement helpers (B1) ─────────────────────────────────────
 
-std::size_t planner_headroom(int device) {
-    // The discounted ceiling minus what the book has already granted — the
-    // real room a new admission has right now. Mirrors the ceiling math in
-    // planner_shadow_observe so the advertisement promises exactly what the
-    // gate will grant.
+std::size_t planner_discounted_ceiling(int device) {
+    // The arena span less the settle discount — the room a card has for
+    // resident working sets before the book's in-flight grants are subtracted.
+    // The headroom gate compares this against the sum of DISTINCT committed
+    // models (race-free at admit time), where planner_headroom subtracts the
+    // book (only what has reached a granting stage).
     std::size_t ceiling = 0;
     if (auto* a = fb::FbCudaAllocator::instance().arena(device))
         ceiling = a->span().bytes;
@@ -159,6 +160,16 @@ std::size_t planner_headroom(int device) {
     const std::size_t unsettled =
         fb::FbCudaAllocator::shadow_unsettled_bytes(device);
     ceiling -= std::min<std::size_t>({ceiling, unsettled, ceiling / 4});
+    return ceiling;
+}
+
+std::size_t planner_headroom(int device) {
+    // The discounted ceiling minus what the book has already granted — the
+    // real room a new admission has right now. Mirrors the ceiling math in
+    // planner_shadow_observe so the advertisement promises exactly what the
+    // gate will grant.
+    const std::size_t ceiling = planner_discounted_ceiling(device);
+    if (ceiling == 0) return 0;
     DomainShadow& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     const std::size_t granted = s.book.granted_bytes();

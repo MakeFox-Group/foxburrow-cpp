@@ -1,3 +1,4 @@
+#include <set>
 #include "foxburrow/residency.hpp"
 #include "foxburrow/scheduler.hpp"
 
@@ -965,17 +966,40 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 const int dev = g.cuda_index();
                 const std::size_t ceil = foxburrow::planner_discounted_ceiling(dev);
                 if (ceil > 0) {
-                    const std::size_t head = foxburrow::planner_headroom(dev);
+                    // Headroom = discounted ceiling less one working set per
+                    // DISTINCT committed model on this card — the SAME accounting
+                    // co_resident_admit uses, NOT the book. The book releases a
+                    // grant between a job's stages while the job still HOLDS the
+                    // card for its whole life (an LTX job commits ~21 GiB but its
+                    // text_encode grant is only ~11 GiB): reading the book here
+                    // placed a mobile SDXL denoise onto an LTX card during that
+                    // gap, and the DiT's 17.7 GiB peak then OOM-killed the
+                    // co-resident SDXL (run228 dead=35). Committed-model headroom
+                    // sees the whole LTX commit and defers the SDXL denoise off
+                    // the card.
+                    std::set<std::string> distinct;
+                    std::size_t used = 0;
+                    for (const auto& [f, m] : g.committed_slots()) {
+                        const std::string key = m.empty() ? f : m;
+                        if (distinct.insert(key).second)
+                            used += foxburrow::planner_family_working_set(
+                                dev, f.c_str());
+                    }
+                    const std::size_t head = ceil > used ? ceil - used : 0;
                     const std::string fam =
                         std::string(family_to_string(sch.model_ref.family));
-                    const std::size_t need =
+                    // A job already committed HERE is paid for — don't double
+                    // charge it against its own placement.
+                    const bool self_committed = distinct.count(
+                        sch.model_ref.label.empty() ? fam : sch.model_ref.label) > 0;
+                    const std::size_t need = self_committed ? 0 :
                         foxburrow::planner_family_working_set(dev, fam.c_str());
                     if (head < need) {
                         deferred_busy = true;
                         last_reason = lane_tag(gpus, static_cast<int>(i))
-                            + " book headroom " + std::to_string(head >> 20)
+                            + " committed headroom " + std::to_string(head >> 20)
                             + " MiB < " + fam + " " + std::to_string(need >> 20)
-                            + " MiB (lane over-subscription; transient)";
+                            + " MiB (over-subscription; transient)";
                         continue;
                     }
                 }

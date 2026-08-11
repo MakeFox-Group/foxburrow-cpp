@@ -1890,6 +1890,21 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                     g_place_hint(device_, bytes, b.span(), low);
                 if (hint == 0) break;
                 if (auto s = b.claim_at(hint, bytes)) return s;
+                // The led said this offset is free; the band refused the
+                // claim — the models disagree HERE, and this line is the
+                // forensic that names the disagreeing byte. Rate-limited.
+                static std::atomic<std::uint64_t> miss{0};
+                const auto k = miss.fetch_add(1, std::memory_order_relaxed);
+                if (k < 16 || (k & 0xFFu) == 0)
+                    spdlog::warn("[hint-claim-miss] dev={} band='{}' ask={} "
+                                 "MiB hint=+0x{:x} (band base=+0x{:x} "
+                                 "bump_lo={} bump_hi={} largest_free={} MiB "
+                                 "miss #{})",
+                                 device_, b.name(), bytes >> 20,
+                                 hint - span().base,
+                                 b.span().base - span().base,
+                                 b.bump() >> 20, b.headroom() >> 20,
+                                 b.largest_free_block() >> 20, k + 1);
             }
             return std::nullopt;
         };

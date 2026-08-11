@@ -1382,10 +1382,11 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    the stream half; checkpoint masters are the gap).
 5. DONE (ba92be8): host-pool eviction score carries restore cost —
    prio x age_rank x log2(1 + bytes/64MiB).
-6. §5.4 TransferEngine — D24 DONE (42f41cb: load_into rides a pool
-   copy stream, proven end-to-end on run180). REMAINING: D25 coalesced
-   super-block uploads (one DMA per staged super-block instead of one
-   copy_h2d per named tensor, src/weights.cpp copy loop).
+6. DONE: §5.4 TransferEngine — D24 (42f41cb: load_into rides a pool
+   copy stream) + D25 (c37114e: small tensors pack into 32 MiB slabs,
+   one H2D + device-side scatter). MEASURED on run183: 4.9 GB UNet
+   (1680 tensors) loads in 1427 ms vs 1871-2253 ms direct — ~25%
+   faster, zero missing/mismatched, clean render.
 7. §10 replay harness — FIRST VERSION LIVE (b9df349,
    tools/replay_harness.cpp, default build target): trace-file +
    synthetic prod-mix replay against the REAL book+ledger at ~50000x

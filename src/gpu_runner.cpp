@@ -249,6 +249,15 @@ void GpuRunner::loop() {
             // stream). Nothing in VRAM goes unnamed.
             fb::AllocOwnerScope _own(std::string("cublas_workspace lane ") +
                                      std::to_string(lane_.index()));
+            // Lifetime::Workspace, not the Bootstrap default. Without this the
+            // 512 MiB cuBLAS workspace lands in the MIDDLE band (Bootstrap is
+            // served from the middle, descending from the right) — exactly where
+            // the DiT_sample activation descends — and persists forever, so four
+            // idle lane workspaces wedge 2 GiB into the video DiT's contiguous
+            // region and its 14.7 GiB slot can't be reserved (run237 residual).
+            // The Workspace band is carved far-right specifically as reclaimable
+            // scratch, out of the DiT's way.
+            fb::LifetimeScope _ws(fb::Lifetime::Workspace);
             auto opts = torch::TensorOptions()
                             .dtype(torch::kBFloat16)
                             .device(torch::Device(torch::kCUDA, dev));

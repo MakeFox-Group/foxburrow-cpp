@@ -1587,7 +1587,13 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             req.lane_band    = std::min<std::size_t>(req.capacity / 24, 1536ull << 20);
             req.job_band     = std::min<std::size_t>(req.capacity / 48,  192ull << 20);
             req.pool_reserve = std::min<std::size_t>(req.capacity / 96,  128ull << 20);
-            req.workspace    = std::min<std::size_t>(req.capacity / 96,  128ull << 20);
+            // Sized to hold the per-lane cuBLAS/cuBLASLt workspaces (~512 MiB
+            // each) now homed here via Lifetime::Workspace, instead of letting
+            // them fragment the middle. Scales with the card (a proxy for lane
+            // count): ~2.5 GiB on a 30 GiB 4-lane 5090, ~1 GiB on a 12 GiB card.
+            // Reclaimable scratch, so a card that runs thin on the middle gets
+            // it back first (clearCublasWorkspacesForStream drops it per stream).
+            req.workspace    = std::min<std::size_t>(req.capacity / 12, 2560ull << 20);
         }
 
         void* base = nullptr;

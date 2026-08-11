@@ -1985,8 +1985,26 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         // sent weighty asks only to the middle, high-direction — a 32 MiB
         // weights ask died beside 7.2 GiB of weights-side virgin.
         const auto claim_placed = [&](Band& b, bool low) -> std::optional<Span> {
-            if (const auto off = b.place(bytes, low))
+            if (const auto off = b.place(bytes, low)) {
+                // [place-ab] tripwire (SETTLE_TRUTH_REBUILD step 4): the
+                // led's placement opinion, sampled 1-in-256, scored against
+                // the band's — the evidence base for the day the led's free
+                // model earns the placement seat.
+                static std::atomic<std::uint64_t> tick{0};
+                if (g_place_hint != nullptr &&
+                    (tick.fetch_add(1, std::memory_order_relaxed) & 0xFF) ==
+                        0) {
+                    const auto led_off =
+                        g_place_hint(device_, bytes, b.span(), low);
+                    if (led_off != off)
+                        spdlog::debug("[place-ab] dev={} band='{}' band=+0x{:x}"
+                                      " led=+0x{:x} ask={} MiB",
+                                      device_, b.name(), off - span().base,
+                                      led_off ? led_off - span().base : 0,
+                                      bytes >> 20);
+                }
                 if (auto s = b.claim_at(off, bytes)) return s;
+            }
             return std::nullopt;
         };
         if (is_weighty) {

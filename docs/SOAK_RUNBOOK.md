@@ -61,6 +61,29 @@ run-over-run):
 - `STALL` warnings that clear while jobs progress — video grants
   serializing on the single video card; topology, not defect.
 - SLOW rtt during video windows — priority classes make image jobs wait.
+- `BOUNCED after 2 s` (gate bounce → capacity reassign), `slot-drain`
+  (drain rule firing for a starving family), `slot-learn` (AIMD learner
+  adjusting) — the Honest Slots machinery working. EXPECTED under
+  saturation; escalate only if `slot-drain` fires continuously on a card
+  that never empties (means the advertisement's consumer isn't
+  respecting the drain — wsmix does NOT, only the real bot does, so a
+  wsmix-only soak will show perpetual drains with no effect: that is a
+  TEST artifact, not a defect). `gate2s` / `waited 2 s` should be ~0 now
+  (the legacy-net fallthrough was replaced by the bounce).
+
+## Honest Slots test caveat (important)
+
+wsmix/wsgen submit jobs via `submit_*`/blind `claim`, IGNORING the
+`slots_v2` advertisement — so they CANNOT validate the drain's EFFECT
+(they flood a card the advertisement said to drain). Under a wsmix-only
+soak the drain fires forever with no result, and a card told to drain
+but still flooded reaches extreme concurrency (4 SDXL denoise + eviction
+churn) that can re-trigger the load-induced denoise-NaN class. That
+concurrency does NOT occur with the real bot (which respects the drain
+and stops feeding a draining card). Validate the drain EFFECT and the
+realistic NaN envelope only with the real advertisement-respecting
+consumer (the bot). `slot_groups()` is READ-ONLY — it never evicts or
+touches VRAM, so a drain/bounce can never itself corrupt memory.
 
 ## Expectations under the power caps (5090 400 W, 4070S 100 W)
 

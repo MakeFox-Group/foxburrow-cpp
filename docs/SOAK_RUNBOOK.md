@@ -86,21 +86,31 @@ consumer (the bot). `slot_groups()` is READ-ONLY — it never evicts or
 touches VRAM, so a drain/bounce can never itself corrupt memory.
 
 MEASURED (2026-08-11):
-- wsmix `--parallel 4` (blind flood, 4 different checkpoints onto the
-  5090): ~20% NaN. The chain is 3+ distinct UNets pinning at once
-  (~15 GiB named) → OOM avalanche ("OOM after the arena reported room")
-  → a UNet handle DISPLACED between load and pin → stale/aliased weights
-  → NaN context/latent. The displaced-handle guard (31ebeac, run205-era)
-  is PRE-EXISTING; the OOM avalanche is the allocator's book-vs-driver
-  divergence under blind over-submission, not anything the advertisement
-  or bounce does.
-- wsmix `--parallel 2` (no multi-checkpoint pileup): NaN=0 across 31
-  jobs WITH bounces (12) and displaced-handle events (6) present — the
-  bounce/displaced machinery is clean; only the OOM avalanche produces
-  NaN. The real bot, gated by the advertisement (a card with concurrent
-  denoise stages granted advertises nothing), submits like parallel-2,
-  so it PREVENTS the pileup. This NaN cannot be reproduced by a
-  correct advertisement-respecting consumer.
+- **NaN ROOT-CAUSED AND FIXED (e3f5373).** The concurrent-load NaN was NOT
+  an unavoidable wsmix-only artifact — it was a real arena race: the
+  load→pin window. A slot's first pin lands in the load caller AFTER
+  `end_fill` drops `filling_keys_`; in that gap a concurrent same-layout
+  `commit_fill` renames the slot in place and overwrites the just-loaded
+  bytes while the token's residency row is still live, so the pin lands on
+  the row + a phantom band_pin and the stage samples foreign bytes → NaN
+  latent (UNet) or NaN context (CLIP). Fix: `WeightSlot::fresh_unpinned_`
+  set by `begin_fill`, honoured by `plan_fill` (refuse refill → band
+  fallback), cleared by first `pin()`. Plus the `displaced()` guard now
+  calls `release_clip_handles()` on a CLIP displacement (it used to clear
+  only the token, leaving the stale module → the "cold reload" never
+  happened). VERIFIED: run227 parallel-4 blind flood seed 9100, 172 jobs,
+  NaN=0 tripwire=0 dead=0 OVERLAP=0 div=0. The displaced GUARD still fires
+  (~150×, warm-gap detection) but now RECOVERS. New debug counter:
+  `[fb-slot] ... refusing refill (freshly loaded, awaiting first pin)`.
+- Historical (pre-fix): wsmix `--parallel 4` blind flood was ~20% NaN; the
+  chain read as 3+ distinct UNets → OOM avalanche → DISPLACED handle →
+  NaN, but the OOM avalanche was a SYMPTOM of the same load→pin race under
+  over-subscription, not the cause. `--parallel 2` was NaN=0 only because
+  it rarely hit the race window, not because the advertisement prevented
+  it. Defense-in-depth gates added the same session (admission
+  distinct-model gate `co_resident_admit` b0d54d3; heavy-stage headroom
+  gate `scheduler.cpp` 1ad702c) reduce concurrency pressure but the arena
+  fresh_unpinned guard is the actual fix.
 - `fb_arena_weights = false` (weights from stock) is BROKEN post-
   demolition — jobs submit but never run (empty stages). The carve-based
   weights path (=true) is now mandatory. Flagged as a real finding.

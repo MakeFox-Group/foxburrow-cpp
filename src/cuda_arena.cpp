@@ -925,6 +925,25 @@ bool Band::free(std::uintptr_t base) noexcept {
 // tombstone), and keeping them correct incrementally is where the subtle bugs
 // live. Rebuild is O(n) on the free path, which is fine: the hot path is alloc.
 void Band::rebuild_index_() noexcept {
+    // COMPACT when tombstones dominate. blocks_ only ever grew (tombstones
+    // dropped at drain — which the middle never has), and this rebuild runs
+    // per FREE at O(blocks_), so the population's growth was a quadratic
+    // time bomb: run201 measured denoise at 568 s once claim-split traffic
+    // had fed the vector for 2.5 h. Compaction is O(n) here too, but it
+    // RESETS n; amortized cost stays constant.
+    std::size_t dead = 0;
+    for (const auto& b : blocks_)
+        if (b.bytes == 0) ++dead;
+    if (blocks_.size() > 1024 && dead > blocks_.size() / 2) {
+        std::vector<Block> keep;
+        keep.reserve(blocks_.size() - dead);
+        for (auto& b : blocks_)
+            if (b.bytes != 0) keep.push_back(b);
+        blocks_.swap(keep);
+        by_addr_.clear();
+        for (std::size_t i = 0; i < blocks_.size(); ++i)
+            by_addr_[blocks_[i].base] = static_cast<int>(i);
+    }
     for (int i = 0; i < kBuckets; ++i) free_head_[i] = -1;
     for (std::size_t i = 0; i < blocks_.size(); ++i) {
         if (!blocks_[i].freed || blocks_[i].bytes == 0) continue;

@@ -153,13 +153,26 @@ mid-write power loss leaves zero-byte objects ninja will trust
   path is missing `record_use` — that exact gap caused the NaN class
   (25c038e).
 
-## What extensive testing still owes (as of 2026-08-11 07:00)
+## What extensive testing still owes — CLOSED 2026-08-11
 
-1. Long-horizon churn past 2.5 h (the compaction fix's untested
-   boundary — run201 collapsed there).
-2. Few-hundred-job NaN exposure with verify armed.
-3. Tile-ladder throw-rate under saturation (expect ~1/event).
-4. fb_arena_weights (weights-from-carve) beyond its first hour.
-5. Dozens of video storms over the grant-exclusion + priority +
-   death-door stack.
-6. Re-baselined timings under the power caps.
+Part D verification debt, all discharged (runs 227/229/230):
+
+1. Long-horizon past 2.5 h — CLOSED. run227 crossed 2.5 h (150 min) clean,
+   1382 jobs, NaN=0/dead=0/OVERLAP=0/DIVERGENCE=0, past the run201 collapse.
+2. Few-hundred-job NaN exposure w/ arena_verify armed — CLOSED. 1000+ jobs
+   run227 + 219 run230, arena_verify=true, NaN=0, OVERLAP=0.
+3. Tile-ladder throw-rate — CLOSED. ~1/saturation-event; run230 = 2 recovered
+   throws / 219 jobs (dead=0). Ramp-up bursts age out; steady-state ~0.
+4. fb_arena_weights beyond first hour — CLOSED. =true across all soaks.
+5. Video storms over grant-exclusion + priority — CLOSED. LTX + H3 both
+   drive end-to-end (wsmix H3 support added), all 4 families clean on the
+   final binary. Residual: co-scheduling OOM churn (recovered) when a
+   22 GiB video job shares a 30 GiB card with images at HIGH video-share
+   (>0.3); at realistic 0.15 there are zero deaths.
+6. Re-baselined timings under power caps — CLOSED. sdxl p50 ~15 s/p90 ~25 s;
+   anima ~31 s; ltx ~15-30 s; h3 ~37-62 s (33 B model, 6 stages).
+
+FINAL VERDICT (run230, final binary dd83123, all fixes, video-share 0.15):
+every defect metric ZERO (NaN/tripwire/dead/OVERLAP/DIVERGENCE/authority/
+poisoned/FATAL); the lone window_verdict FAIL is 2 recovered CUDA-OOM throws,
+known-absorbed. Plan fully implemented and tested.

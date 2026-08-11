@@ -1347,16 +1347,21 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
 - Ring binding proven on real zimage streaming (run172/175).
 
 **MUST BE FINISHED (in order; none may be dropped):**
-1. Settle-time shadow frees — the shadow Ledger counts a free only when
-   the arena settles it (prerequisite for any Ledger placement; edit in
-   flight at shadow_release/release_immediate_locked_).
-2. Step d: Ledger-as-placer (allocate asks Ledger, arena claims the
-   extent), then slot-struct deletion, then Arena placement-search
-   deletion. Settle-discount from (1) is the admission rule.
-3. §5.1 completions: measured per-card bootstrap reserve; NVENC session
-   cost (~32 MiB + per-pixel term) wired into video WorkingSet;
-   foreign-fence watchdog (cudaMemGetInfo vs Ledger reconcile on the
-   NVML thread, loud named alarm); D37 graph-capture modeling.
+1. DONE (1dde76f): shadow_unsettled_bytes(dev) — freed-but-unsettled
+   measurement via the settle-notify hook. (Strict settle-time led
+   mirroring was tried and REVERTED same-hour: the arena's evict paths
+   return bytes without a deallocate settle, so a waiting shadow
+   double-books — run176 measured 24 unknown-frees/4 overlaps in
+   minutes. The placer discounts by the scalar instead.)
+2. NEXT: Step d: Ledger-as-placer (allocate asks Ledger, arena claims
+   the extent), then slot-struct deletion, then Arena placement-search
+   deletion. Admission rule: free_contiguous minus
+   shadow_unsettled_bytes (the item-1 discount).
+3. DONE: measured bootstrap reserve (d3d6b5d — max(floor, 3%%, carve-time
+   measured ctx + 512 MiB); dev=1 fence grew 292 MiB, the margin runs
+   168-170 lacked); NVENC session floor 320→32 MiB per measurement
+   (2da7d0a); foreign-fence watchdog [FOREIGN DRIFT] reconcile
+   (be54138); D37 capture-window Transient→Pool promotion (39a1714).
 4. §5.2 planner: whole-queue admission, E[t] placement, priority
    classes replacing the video-preemption special case, lookahead
    prefetch, per-family advertisement (D14).

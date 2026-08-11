@@ -1375,8 +1375,15 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    copy stream, proven end-to-end on run180). REMAINING: D25 coalesced
    super-block uploads (one DMA per staged super-block instead of one
    copy_h2d per named tensor, src/weights.cpp copy loop).
-7. §10 replay harness: mock-kernel executor over prod queue_stages at
-   1000×, every §6/§7 incident a named regression test.
+7. §10 replay harness — FIRST VERSION LIVE (b9df349,
+   tools/replay_harness.cpp, default build target): trace-file +
+   synthetic prod-mix replay against the REAL book+ledger at ~50000x
+   realtime; GRANT-LEAK / OVER-ADMISSION / PRIORITY-CLASSES /
+   0-SETTLED frozen as named regressions; conservation invariants.
+   OPEN FINDING (its first catch): 4 sum-consistency violations in
+   50 sim-hours — book granted, ledger free_total short. Investigate
+   FIRST next session. REMAINING: real queue_stages trace export;
+   grow the regression set with each incident.
 8. Fleet flip (operator-paired): deploy this binary to sucrose/maltose
    (no flags needed — the deploy IS the flip), makefoxsrv restart,
    profiler backport.

@@ -119,6 +119,16 @@ inline ErrorClass classify_error(const std::string& s) {
     // user would never see finish. Distinct token, MUST precede the OOM rule.
     if (s.find("card could not seat this stage now") != std::string::npos)
                                                           return ErrorClass::Capacity;
+    // CO-RESIDENCY / per-type-lane-cap reject: the card is FULL of other work
+    // right now (another family holds the lanes, or a distinct-pin headroom
+    // gate fired), but it will free. Classifying this oom_hard made the bot
+    // cap-EXEMPT re-queue it with NO cooldown, so against a single busy burrow
+    // it re-offered instantly and the reject/re-queue CHURNED (real-bot soak:
+    // 400+ admit-rejects, ~19 completions). Capacity re-routes cross-burrow
+    // just the same AND arms the bot's ≥5s per-(job,burrow) cooldown, so it
+    // backs off instead of hammering. MUST precede the "won't fit on cuda"
+    // oom_hard rule below (this message also contains "cuda:N").
+    if (s.find("co-residency") != std::string::npos)      return ErrorClass::Capacity;
     if (s.find("out of memory") != std::string::npos
      || s.find("OOM") != std::string::npos
      || s.find("CUDA out of memory") != std::string::npos

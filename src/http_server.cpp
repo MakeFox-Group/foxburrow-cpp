@@ -3895,7 +3895,8 @@ void handle_one_request(
                                         foxburrow::ErrorClass::ModelNotFound,
                                         foxburrow::ErrorClass::OutOfMemoryHard,
                                         foxburrow::ErrorClass::GpuFault,
-                                        foxburrow::ErrorClass::Cancelled}) {
+                                        foxburrow::ErrorClass::Cancelled,
+                                        foxburrow::ErrorClass::Capacity}) {
                             ec_list.push_back(foxburrow::to_string(ec));
                         }
                         welcome["error_classes"] = std::move(ec_list);

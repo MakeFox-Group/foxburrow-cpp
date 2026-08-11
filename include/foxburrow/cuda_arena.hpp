@@ -500,12 +500,27 @@ public:
     // only it may be subtracted from the admission CEILING: charging a peer
     // lane's stage pin against "could this card ever run the job" answers never
     // for something that becomes true the moment that stage finishes.
-    void  pin(bool policy = false) noexcept { ++pins_; if (policy) ++policy_pins_; }
+    void  pin(bool policy = false) noexcept {
+        ++pins_;
+        // First pin after a fill CLOSES the load->pin window: the consumer has
+        // taken ownership, so the slot is now protected by the pin count and
+        // no longer needs the freshly-committed refill guard.
+        fresh_unpinned_ = false;
+        if (policy) ++policy_pins_;
+    }
     void  unpin(bool policy = false) noexcept {
         if (pins_ > 0) --pins_;
         if (policy && policy_pins_ > 0) --policy_pins_;
     }
     [[nodiscard]] std::uint32_t policy_pins() const noexcept { return policy_pins_; }
+    // A slot freshly named by begin_fill whose consumer has NOT yet taken its
+    // first pin. The ledger pin view still reads UNPINNED here (the pin lands a
+    // few instructions later up in the load caller), so plan_fill would happily
+    // refill it — renaming the slot and overwriting the just-loaded bytes the
+    // consumer is about to hand to a stage. That is the load->pin aliasing that
+    // produced NaN latents/contexts under concurrent same-layout loads
+    // (parallel-4). plan_fill treats a fresh_unpinned occupant as non-evictable.
+    [[nodiscard]] bool fresh_unpinned() const noexcept { return fresh_unpinned_; }
     // Re-label the occupant WITHOUT touching the bytes or the cursor. Used when
     // a fill is mutated in place into something else -- see Arena::rename_tenant.
     void  rename(std::string tenant) noexcept { tenant_ = std::move(tenant); ++gen_; }
@@ -520,6 +535,7 @@ private:
     std::uint32_t pins_ = 0;
     std::uint32_t policy_pins_ = 0;
     std::uint64_t gen_  = 0;
+    bool          fresh_unpinned_ = false;
     Home          home_ = Home::Weights;
 };
 

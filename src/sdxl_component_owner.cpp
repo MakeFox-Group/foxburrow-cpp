@@ -1100,6 +1100,17 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
                 " weights displaced during admission (slot refilled by a "
                 "concurrent load) — retriable, reload on retry");
         }
+        // NON-FATAL (CLIP/VAE): clearing the token above is NOT enough. The
+        // module HANDLE (clip_l_/clip_g_) and its clip_*_loaded_ flag survive,
+        // so the next get_clip_*() sees loaded==true, SKIPS the reload this
+        // warning promises, and returns the stale module still pointing at the
+        // refilled slot — the encoder then emits a NaN context that flows to
+        // the denoise as a NaN latent (run226, 2026-08-11). Drop the handle so
+        // the reacquire is real: a cache hit while the shared master is still
+        // resident, a cold load otherwise. (VAE re-fetches from its cache every
+        // call, so token-clear alone suffices there.)
+        if (k == ComponentKind::CLIP_L || k == ComponentKind::CLIP_G)
+            release_clip_handles();
     };
     // UNet: throw — the denoise holds a module handle aliasing the refilled
     // slot and would sample foreign bytes (run121, validated fix). CLIP/VAE:

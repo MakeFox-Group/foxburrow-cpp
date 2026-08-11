@@ -1056,6 +1056,11 @@ bool WeightSlot::begin_fill(std::string tenant) noexcept {
     // The bytes now mean something else. Anything holding a reference to what
     // was here is holding garbage, and generation() is how it finds out.
     ++gen_;
+    // The just-loaded bytes are unprotected until the consumer takes its first
+    // pin (up in the load caller, a few instructions after end_fill drops
+    // filling_keys_). Guard that window: plan_fill will refuse to refill this
+    // slot until the pin lands. Cleared by WeightSlot::pin().
+    fresh_unpinned_ = true;
     return refill;
 }
 
@@ -1199,6 +1204,22 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         occupied = led_occ;
     }
     if (occupied && sl.tenant() != tenant) {
+        // LOAD->PIN WINDOW GUARD. The occupant was just committed by begin_fill
+        // and its consumer has not yet taken its first pin, so the ledger pin
+        // view below still reads UNPINNED even though a stage is about to read
+        // these exact bytes. Refilling now renames the slot and overwrites
+        // them mid-handoff — the aliasing that produced NaN latents/contexts
+        // under concurrent same-layout loads (parallel-4, run226). Refuse; the
+        // caller falls back to a band allocation for THIS load (slower, real
+        // memory, but nobody else's bytes). The guard lifts the instant the
+        // occupant is pinned.
+        if (sl.fresh_unpinned()) {
+            spdlog::debug("[fb-slot] dev={} key=0x{:x} refusing refill of '{}' "
+                          "(freshly loaded, awaiting first pin) — '{}' loads "
+                          "outside the slot", device_, sl.key(), sl.tenant(),
+                          tenant);
+            return std::nullopt;
+        }
         if (g_slot_pinned_hook == nullptr) return std::nullopt;  // no authority: refuse
         const bool refuse = g_slot_pinned_hook(device_, sl.tenant());
         if (refuse != (sl.pins() > 0))

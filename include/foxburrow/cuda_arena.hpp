@@ -361,14 +361,17 @@ using LayoutKey = std::uint64_t;
 // implement it.
 class RingSlot {
 public:
+    // P6 ring binding: the FIFO arithmetic is the host-proven RingModel —
+    // the [ring-ab] twin that scored 3072/0 offset-for-offset against the
+    // old inline cursor on real zimage streaming IS the cursor now. This
+    // class keeps what a model can't own: the span, the key, the tenant.
     RingSlot() = default;
     RingSlot(LayoutKey key, Span span, std::uint32_t depth, std::size_t entry_bytes) noexcept
-        : key_(key), span_(span), depth_(depth), entry_bytes_(entry_bytes),
-          bump_(depth, 0) {}
+        : key_(key), span_(span), model_(depth, entry_bytes) {}
 
     [[nodiscard]] LayoutKey     key()   const noexcept { return key_; }
     [[nodiscard]] Span          span()  const noexcept { return span_; }
-    [[nodiscard]] std::uint32_t depth() const noexcept { return depth_; }
+    [[nodiscard]] std::uint32_t depth() const noexcept { return model_.depth(); }
     // WHO THESE BYTES BELONG TO -- the same tenant string a slot carries, so
     // ring memory can be attributed to a component instead of being an
     // anonymous standing reservation.
@@ -382,7 +385,9 @@ public:
     // of under-counting by gigabytes and taking more than it needed.
     [[nodiscard]] const std::string& tenant() const noexcept { return tenant_; }
     void set_tenant(std::string t) noexcept { tenant_ = std::move(t); }
-    [[nodiscard]] std::size_t   entry_bytes() const noexcept { return entry_bytes_; }
+    [[nodiscard]] std::size_t   entry_bytes() const noexcept {
+        return model_.entry_bytes();
+    }
     [[nodiscard]] std::size_t   capacity()    const noexcept { return span_.bytes; }
     [[nodiscard]] bool          owns(std::uintptr_t p) const noexcept {
         return span_.contains(p);
@@ -391,27 +396,25 @@ public:
     // Begin filling the entry for `block_index`. Resets that entry's cursor so
     // the walk reproduces the same offsets it used last cycle.
     void begin_block(std::uint64_t block_index) noexcept {
-        if (depth_ == 0) return;
-        active_ = static_cast<std::uint32_t>(block_index % depth_);
-        bump_[active_] = 0;
+        model_.begin_block(block_index);
     }
-    void end_block() noexcept { active_ = kNoEntry; }
-    [[nodiscard]] bool filling() const noexcept { return active_ != kNoEntry; }
+    void end_block() noexcept { model_.end_block(); }
+    [[nodiscard]] bool filling() const noexcept { return model_.filling(); }
 
     // Hand out the next region inside the ACTIVE entry. Returns nullopt when the
     // block does not fit its entry, which is a sizing error rather than an
     // out-of-memory: the caller falls back to a band and the report says the
     // entry was undersized.
-    [[nodiscard]] std::optional<Span> bump(std::size_t bytes) noexcept;
+    [[nodiscard]] std::optional<Span> bump(std::size_t bytes) noexcept {
+        const auto off = model_.bump(bytes);
+        if (!off) return std::nullopt;
+        return Span{span_.base + *off, align_up(bytes)};
+    }
 
 private:
-    static constexpr std::uint32_t kNoEntry = 0xFFFFFFFFu;
     LayoutKey                key_ = 0;
     Span                     span_{};
-    std::uint32_t            depth_ = 0;
-    std::size_t              entry_bytes_ = 0;
-    std::vector<std::size_t> bump_;
-    std::uint32_t            active_ = kNoEntry;
+    foxburrow::RingModel     model_{0, 0};
     std::string              tenant_;
 };
 
@@ -1089,10 +1092,6 @@ private:
                        std::pair<std::uint32_t, std::uint64_t>>
         lane_heap_live_;
     bool               laneheap_authority_ = false;
-    // [ring-ab]: RingModel twins scoring real ring bumps offset-for-offset
-    // (the ring absorption's parity gate; scored under always_stream).
-    std::unordered_map<LayoutKey, foxburrow::RingModel> ring_twin_;
-    std::uint64_t ring_ab_agree_ = 0, ring_ab_diverge_ = 0;
     mutable std::mutex mu_;
 };
 

@@ -1855,6 +1855,16 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     // remembers to give a case here. Falling through is the safe default in
     // both cases; refusing is silent capacity loss.
     if (first != nullptr) {
+        // MUST 2c: the Ledger places inside the lifetime's own band too
+        // (Workspace/Job and the no-lane Transient fall). Same contract as
+        // the middle: failed claim falls back to the band's search.
+        if (g_place_hint != nullptr) {
+            if (const std::uintptr_t hint =
+                    g_place_hint(device_, bytes, first->span());
+                hint != 0) {
+                if (auto s = first->claim_at(hint, bytes)) return s;
+            }
+        }
         if (auto s = first->alloc(bytes, grow)) return s;
     }
 

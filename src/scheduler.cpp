@@ -8,6 +8,7 @@
 #include "foxburrow/broker.hpp"   // spec §7.9 keeper-lease protection
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
+#include "foxburrow/planner_shadow.hpp"  // grant-exclusion placement gate
 #include "foxburrow/work_queue.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -855,6 +856,28 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             deferred_busy = true;
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " defragging (transient)";
             continue;
+        }
+        // §5.2 priority-at-admission, in miniature. Runs 167-170: every job
+        // that died to the wire was a non-video stage placed onto the card a
+        // video-class grant was squeezing — the stage OOMed against a card
+        // packed to single-digit MiB, or the video preempt destroyed it.
+        // A card holding a big grant from ANOTHER family is not a candidate
+        // at all. Transient: the grant releases with its stage and the card
+        // returns to the pool. Same-family co-residency is untouched (the
+        // book's own arithmetic governs it), so SDXL-beside-SDXL still packs.
+        {
+            const auto [grant_bytes, grant_fam] =
+                foxburrow::planner_largest_grant(g.cuda_index());
+            constexpr std::size_t kExclusiveGrantBytes = 8ull << 30;
+            if (grant_bytes >= kExclusiveGrantBytes && !grant_fam.empty()
+                && grant_fam != family_to_string(sch.model_ref.family)) {
+                deferred_busy = true;
+                last_reason = lane_tag(gpus, static_cast<int>(i)) + " held by "
+                              + grant_fam + " grant of "
+                              + std::to_string(grant_bytes >> 20)
+                              + " MiB (transient)";
+                continue;
+            }
         }
         // deny gate FIRST. A denied card is not a candidate at all, so fit-testing
         // it only produces misleading "won't fit on cuda:N" lines for a card that was

@@ -215,6 +215,21 @@ void planner_shadow_release(int device, std::uint64_t id) {
     if (wake) s.cv.notify_all();
 }
 
+std::pair<std::size_t, std::string> planner_largest_grant(int device) {
+    DomainShadow& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::size_t best = 0;
+    std::string fam;
+    for (const auto& r : s.book.snapshot()) {
+        if (r.state == planner::ResState::Queued) continue;
+        if (r.bytes <= best) continue;
+        best = r.bytes;
+        const auto slash = r.stage.find('/');
+        fam = (slash == std::string::npos) ? r.stage : r.stage.substr(0, slash);
+    }
+    return {best, fam};
+}
+
 void planner_set_authority(bool on) {
     g_authority.store(on, std::memory_order_relaxed);
     spdlog::info("[plan-gate] admission authority {}", on ? "ON — queued "

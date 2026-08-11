@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <utility>
 
 namespace foxburrow {
 
@@ -38,6 +40,14 @@ std::size_t planner_measured_feasible_pixels(const char* family,
 // Release a shadow reservation (stage over). Safe on 0 / unknown ids.
 // In authority mode this also pumps the queue and wakes granted waiters.
 void planner_shadow_release(int device, std::uint64_t id);
+
+// The largest single GRANTED/ACTIVE reservation currently held on `device`:
+// its bytes and the family prefix of its tag ("ltx/dit_sample" → "ltx").
+// {0, ""} when nothing is granted. The placement gate reads this to keep
+// other-family stages off a card a big grant is squeezing (§5.2 priority-
+// at-admission in miniature; runs 167-170's dead jobs were all non-video
+// stages placed onto the card a video-class grant held).
+std::pair<std::size_t, std::string> planner_largest_grant(int device);
 
 // [defaults] fb_planner = authority: queued admissions WAIT (bounded) for a
 // grant before their stage runs. Default off (shadow only).

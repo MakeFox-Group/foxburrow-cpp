@@ -1362,6 +1362,35 @@ Exit: acceptance suite (§10) green for one production week.
   arena path breaks `fb_alloc_source=arena` boxes).
 - OPERATOR-GATED: makefoxsrv restart (B-list + `capacity` class),
   fleet profiler backport, 16 GB ring-binding hardware.
+- SATURATION-EVENT TAXONOMY (2026-08-10 soaks, runs 167–170; the live
+  motivation for §5.2 priority classes, each with [stock-oom]
+  forensics):
+  1. *Driver-starved under video grant* — video + concurrent
+     checkpoint loads pack a card to single-digit driver-free MiB;
+     in-flight SDXL transients (144–160 MiB asks) OOM against an
+     arena largest-run of ~20 MiB while the ledger claims GiB
+     (parked frees behind running kernels + band-boundary
+     coalescing). Repeats ~once per saturation window. Worst case:
+     job ws-205935-763622213631048 stalled unplaceable ≥30 s,
+     destroyed by video preemption on dev 1, re-ran on gpu 3 into
+     the same storm, died non-retriable on attempt 2 — user-visible
+     failure. Retriable video stages recover in place; non-retriable
+     denoise (inputs consumed) is the casualty class.
+  2. *Transient peak vs momentary fragmentation* — 1153 MiB VAE
+     decode refused; 2151 MiB run servable 20 ms later; decode's
+     tile ladder absorbed it (tile=96, job delivered).
+  - MEASURED at real events: settle-before-stock rescues ZERO — the
+    parked frees at true saturation instants are event-UNREADY
+    (kernels still running), confirming settle_pending's
+    refuted-hypothesis note at this call site too. The [settle-rescue]
+    block self-deletes per its contract if it stays at zero.
+  - `pending_free` on [alloc-outcomes] decomposes the
+    ledger-vs-arena contiguity gap: dynamic component = unsettled
+    frees (converges to EXACT agreement when queue drains); static
+    component = band-boundary coalescing (the ledger models the
+    post-Band-deletion geometry, so it disappears with the bands).
+    A future Ledger-as-placer must discount unsettled frees or it
+    re-creates these OOMs by admission.
 
 ---
 

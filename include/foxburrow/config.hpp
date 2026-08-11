@@ -564,9 +564,14 @@ struct DefaultsConfig {
     //     arena scratch-only (step 4) . 12 loads, 100 OOM
     //     arena + weights (step 5) .... 16 loads, 165 OOM
     //
-    // So the honest default is scratch-only until the ledger is replaced. Turn
-    // this on with step 6.
-    bool fb_arena_weights = false;
+    // So the honest default WAS scratch-only until the ledger was replaced.
+    // Step 6 arrived (2026-08-11): the Ledger owns residency, eviction runs
+    // the market, placement is Ledger-hinted, and the fence makes
+    // weights-from-stock structurally unservable on fully-carved cards
+    // (run187: 32 MiB weights asks dying against a 9 MiB driver leg while
+    // the carve held 7.2 GiB). Weights serve from the carve now — the flip
+    // this flag existed to make.
+    bool fb_arena_weights = true;
 
     // [defaults] fb_arena_slots — fixed per-layout weight SLOTS with
     // byte-identical refill. A 4,898 MiB UNet swap becomes a memcpy over live

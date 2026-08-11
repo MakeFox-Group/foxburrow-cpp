@@ -952,7 +952,6 @@ public:
     // pin, and those two need telling apart.
     [[nodiscard]] bool all_pinned() const noexcept;
 
-    [[nodiscard]] std::string slot_report() const;
     [[nodiscard]] std::size_t headroom_bytes() const noexcept;
     [[nodiscard]] std::string describe() const;
     // Per-band live/capacity/virgin plus the slot table, for the one question a
@@ -1258,7 +1257,6 @@ public:
     // Live tracer blocks of `device`, address-sorted and coalesced by owner.
     // Free holes / pending / unknown are the CALLER's to synthesize against
     // the arena's band + pending state (gpu.cpp::log_vram_inventory does).
-    [[nodiscard]] std::vector<MapExtent> address_map(int device);
 
     void stage_begin(int device, std::uint32_t lane, const std::string& stage);
     // Reports what was STILL LIVE at the boundary -- the JobBand population.

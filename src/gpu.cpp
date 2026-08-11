@@ -247,7 +247,8 @@ void Gpu::log_breakdown(std::string_view label) {
     auto* a = fb::FbCudaAllocator::instance().arena(device().index());
     if (a == nullptr) return;
     spdlog::info("[vram] {} — {}", label, a->describe());
-    spdlog::info("[vram] {}", a->slot_report());
+    for (const auto& l : fb::FbCudaAllocator::shadow_map_lines(device().index()))
+        spdlog::info("[vram]{}", l);
 }
 
 int Gpu::inflight_stages() const {

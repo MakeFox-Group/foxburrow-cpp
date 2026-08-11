@@ -210,85 +210,6 @@ int main(int argc, char** argv) {
     // retires: multi-GiB pending pools sitting "free in every sense except
     // the event has retired" while requests fell through to stock.
     std::thread([] {
-        // Tracer→Ledger diff gate (step b, automated): every ~60 s compare the
-        // WEIGHTS occupants of the Tracer map and the shadow Ledger map —
-        // name=size, chunk counts stripped, transients excluded (the two
-        // snapshots are instants apart; churn there is noise by construction).
-        // Zero mismatches across the soak is the flip criterion.
-        const auto map_ab_diff = [](int d) {
-            auto occupants = [](const std::vector<std::string>& lines) {
-                std::multiset<std::string> keys;
-                for (const auto& l : lines) {
-                    if (l.find("[weights]") == std::string::npos) continue;
-                    // Key = name=size only: strip BOTH the chunk count and
-                    // the lifetime suffix, or a chunked line loses its
-                    // suffix while an unchunked one keeps it and identical
-                    // occupants diff spuriously (observed on first run).
-                    std::size_t cut = std::min(l.find(" ("), l.find(" ["));
-                    std::string k = l.substr(0, cut);
-                    // A zero-byte line is a rendering remnant (observed:
-                    // tracer-side '=0kb' slot ghost), not an occupant.
-                    if (k.size() >= 4 && k.rfind("=0kb") == k.size() - 4)
-                        continue;
-                    if (auto b = k.find_first_not_of(' '); b != std::string::npos)
-                        k = k.substr(b);
-                    keys.insert(std::move(k));
-                }
-                return keys;
-            };
-            const auto t = occupants(foxburrow::vram_map_lines(d));
-            const auto s = occupants(fb::FbCudaAllocator::shadow_map_lines(d));
-            std::vector<std::string> only_t, only_s;
-            std::set_difference(t.begin(), t.end(), s.begin(), s.end(),
-                                std::back_inserter(only_t));
-            std::set_difference(s.begin(), s.end(), t.begin(), t.end(),
-                                std::back_inserter(only_s));
-            // CLASSIFY, then persistence-filter. Three classes, two verdicts
-            // (the refined flip criterion — a tracer-only key whose occupant
-            // the shadow names correctly is the Tracer's attribution DECAY,
-            // measured live on the anima per-stack masters; it cannot count
-            // against flipping TO the accountant that gets it right):
-            //   name on BOTH sides, sizes differ → MISMATCH (blocks)
-            //   name only on the shadow side    → shadow-only (blocks)
-            //   name only on the tracer side    → decay (informs)
-            const auto name_of = [](const std::string& k) {
-                return k.substr(0, k.find('='));
-            };
-            std::set<std::string> t_names, s_names;
-            for (const auto& k : only_t) t_names.insert(name_of(k));
-            for (const auto& k : only_s) s_names.insert(name_of(k));
-            std::set<std::string> now_block, now_decay;
-            for (const auto& k : only_t) {
-                if (s_names.count(name_of(k)))
-                    now_block.insert("mismatch:" + k);
-                else
-                    now_decay.insert(name_of(k));
-            }
-            for (const auto& k : only_s)
-                if (!t_names.count(name_of(k)))
-                    now_block.insert("shadow-only:" + k);
-            // A load landing between the two snapshots makes a one-tick
-            // divergence by construction; only CONSECUTIVE-tick keys count.
-            static std::map<int, std::set<std::string>> prev_block;
-            std::vector<std::string> persistent;
-            for (const auto& k : now_block)
-                if (prev_block[d].count(k)) persistent.push_back(k);
-            prev_block[d] = std::move(now_block);
-            if (persistent.empty()) {
-                std::string note;
-                if (!now_decay.empty())
-                    note = ", " + std::to_string(now_decay.size()) +
-                           " tracer-decay name(s)";
-                else if (!only_t.empty() || !only_s.empty())
-                    note = ", transient snapshot skew ignored";
-                spdlog::info("[map-ab] dev={} weights occupants AGREE ({}{})",
-                             d, t.size(), note);
-            } else {
-                std::string msg;
-                for (const auto& k : persistent) msg += " " + k;
-                spdlog::warn("[map-ab] dev={} PERSISTENT DIVERGENCE:{}", d, msg);
-            }
-        };
         unsigned tick = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -298,7 +219,6 @@ int main(int argc, char** argv) {
                     a != nullptr && a->carved()) {
                     (void)a->settle_pending();
                     if (ab_tick && !a->abandoned()) {
-                        map_ab_diff(d);
                         // P6 outcome metrics — the authority-flip gate's
                         // inputs, one line per device per minute: stock
                         // fallthroughs (deltas: every one is a byte the

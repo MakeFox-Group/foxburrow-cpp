@@ -307,57 +307,6 @@ AllocOwnerScope::~AllocOwnerScope() {
     else           (void)Tracer::set_alloc_owner(std::move(prev_tag_));
 }
 
-std::vector<Tracer::MapExtent> Tracer::address_map(int device) {
-    std::vector<MapExtent> out;
-    if (!enabled()) return out;
-    DeviceState& s = state(device);
-    std::lock_guard<std::mutex> lk(s.mu);
-
-    struct Row { std::uintptr_t p; const LiveBlock* b; };
-    std::vector<Row> rows;
-    rows.reserve(s.live.size());
-    for (const auto& [p, b] : s.live) rows.push_back({p, &b});
-    std::sort(rows.begin(), rows.end(),
-              [](const Row& a, const Row& b) { return a.p < b.p; });
-
-    for (const auto& r : rows) {
-        // Name resolution order: the live OBJECT (model.name read off the
-        // master itself), then the interned tag, then "unknown" — and an
-        // owner whose object expired while its blocks live is a leak, named
-        // as such rather than papered over.
-        std::string name;
-        const std::weak_ptr<const AllocOwner> none{};
-        const bool had_obj =
-            r.b->obj.owner_before(none) || none.owner_before(r.b->obj);
-        if (auto o = r.b->obj.lock()) {
-            name = o->alloc_owner_name();
-        } else if (had_obj) {
-            name = "EXPIRED_OWNER_LEAK";
-        } else if (r.b->owner != 0 && r.b->owner < s.owner_names.size()) {
-            name = s.owner_names[r.b->owner];
-        } else {
-            name = "unknown";
-        }
-        // Coalesce with the previous extent when the owner matches and the
-        // blocks are adjacent (small alignment gaps under 1 MiB fold in —
-        // they are the walk's padding, not information).
-        if (!out.empty() && out.back().owner == name &&
-            r.p >= out.back().off + out.back().bytes &&
-            r.p - (out.back().off + out.back().bytes) < (1u << 20)) {
-            out.back().bytes = (r.p + r.b->bytes) - out.back().off;
-            continue;
-        }
-        MapExtent e;
-        e.off   = r.p;
-        e.bytes = r.b->bytes;
-        e.owner = std::move(name);
-        e.lt    = r.b->lt;
-        e.lane  = r.b->lane;
-        e.obj   = r.b->obj;
-        out.push_back(std::move(e));
-    }
-    return out;
-}
 
 std::vector<Tracer::LiveRollup> Tracer::live_breakdown(int device) {
     std::vector<LiveRollup> out;
@@ -1602,20 +1551,6 @@ bool Arena::all_pinned() const noexcept {
     return any_occupied;
 }
 
-std::string Arena::slot_report() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    std::ostringstream os;
-    os << "dev=" << device_ << " slots=" << slots_.size();
-    for (const auto& sl : slots_) {
-        os << "\n    key=0x" << std::hex << sl.key() << std::dec
-           << " base=+0x" << std::hex << (sl.span().base - span_.base) << std::dec
-           << " cap=" << (sl.capacity() >> 20) << "MiB"
-           << " used=" << (sl.used() >> 20) << "MiB"
-           << " pins=" << sl.pins()
-           << " tenant=" << (sl.occupied() ? sl.tenant() : "<free>");
-    }
-    return os.str();
-}
 
 // ---------------------------------------------------------------------------
 // Arena

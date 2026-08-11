@@ -384,9 +384,7 @@ torch::Tensor sdxl_vae_decode_to_image(
         // black-render class shipping as HTTP 200. Every historical instance
         // was only found by inspecting delivered files after the fact; this
         // names the job, device and stats AT THE DECODE, where the log context
-        // (refills, evictions, OOM recoveries just above) is still hot. Log
-        // only — delivery proceeds, the harness red-flags the file, and the
-        // two records correlate by timestamp.
+        // (refills, evictions, OOM recoveries just above) is still hot.
         if (std::isnan(i_mean) || i_std < 0.005f) {
             spdlog::error("[tripwire] UNIFORM/NaN DECODE OUTPUT on {} — "
                           "mean={:.4f} std={:.6f} min={:.4f} max={:.4f}. The "
@@ -394,6 +392,18 @@ torch::Tensor sdxl_vae_decode_to_image(
                           "decode read foreign bytes; see the refill/eviction/"
                           "OOM lines immediately above on this device.",
                           mgr.device().str(), i_mean, i_std, i_min, i_max);
+            // NaN ENFORCES (run204: a NaN frame completed its pipeline and
+            // shipped at HTTP 200 — the exact harm this tripwire exists to
+            // name). A NaN image is never a legitimate render; failing the
+            // stage re-runs the job fresh, and every observed instance of
+            // this class was a transient co-residency artifact that a
+            // re-run clears. The uniform case stays log-only: a flat image
+            // is conceivably a real (if strange) render.
+            if (std::isnan(i_mean))
+                throw std::runtime_error(
+                    "NaN decode output — degenerate latent or foreign bytes; "
+                    "failing the stage so the job re-runs instead of shipping "
+                    "a black frame");
         }
     }
 

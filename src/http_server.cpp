@@ -4129,6 +4129,15 @@ void handle_one_request(
                     if (!req.keep_alive()) break;
                     continue;
                 }
+                // H3 is a video family exactly like LTX — same GenerateJob claim
+                // path, same video-class scheduling — so it MUST list identically
+                // (owner: "H3/LTX need to be identical job queue APIs"). Its
+                // absence here (and from /models/all) was the only REST asymmetry.
+                if (path_only == "/models/h3") {
+                    if (!write_json(ser(ckpts_of(ModelKind::H3DiT)))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
                 if (path_only == "/models/all") {
                     std::vector<ModelEntry> all;
                     for (auto& e : ckpts_of(ModelKind::SDXLCheckpoint)) all.push_back(e);
@@ -4137,6 +4146,7 @@ void handle_one_request(
                     for (auto& e : ckpts_of(ModelKind::Flux2DiT))       all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))       all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::LtxDiT))         all.push_back(e);
+                    for (auto& e : ckpts_of(ModelKind::H3DiT))          all.push_back(e);
                     if (!write_json(ser(all))) break;
                     if (!req.keep_alive()) break;
                     continue;

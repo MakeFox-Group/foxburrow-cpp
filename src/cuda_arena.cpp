@@ -666,23 +666,28 @@ std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
 std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
     if (span_.bytes == 0) return 0;
     const std::size_t need = align_up(bytes);
-    std::uintptr_t best = 0;
+    // FIRST FIT, hard requirement: the exhaustive best-position scan went
+    // quadratic as churn accumulated freed blocks — run200 measured denoise
+    // at 237 s with idle GPUs, every allocation walking every chain under
+    // the arena lock. Direction is a BIAS, honored by scan order: high
+    // prefers the virgin tail then a freed block (placed at its high end);
+    // low prefers freed reuse then the virgin front. Same policy the old
+    // alloc had, at the same O(chain-until-first-fit) cost.
+    if (!low) {
+        if (bump_hi_ - bump_lo_ >= need)
+            return span_.base + bump_hi_ - need;
+    }
     for (int b = bucket_of(need); b < kBuckets; ++b)
         for (int i = free_head_[b]; i >= 0;
              i = blocks_[static_cast<std::size_t>(i)].next) {
             const auto& blk = blocks_[static_cast<std::size_t>(i)];
             if (blk.bytes < need) continue;
-            const std::uintptr_t cand =
-                low ? blk.base
-                    : blk.base + ((blk.bytes - need) / kAlign) * kAlign;
-            if (best == 0 || (low ? cand < best : cand > best)) best = cand;
+            return low ? blk.base
+                       : blk.base + ((blk.bytes - need) / kAlign) * kAlign;
         }
-    if (bump_hi_ - bump_lo_ >= need) {
-        const std::uintptr_t cand =
-            low ? span_.base + bump_lo_ : span_.base + bump_hi_ - need;
-        if (best == 0 || (low ? cand < best : cand > best)) best = cand;
-    }
-    return best;
+    if (bump_hi_ - bump_lo_ >= need)
+        return low ? span_.base + bump_lo_ : span_.base + bump_hi_ - need;
+    return 0;
 }
 
 std::optional<Span> Band::claim_at(std::uintptr_t base,

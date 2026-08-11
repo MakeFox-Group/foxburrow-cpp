@@ -246,9 +246,32 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
     auto* arena = fb::FbCudaAllocator::instance().arena(dev.index());
     if (arena == nullptr) return g;
     const std::string& tenant = fb::WeightTenantScope::current();
-    if (tenant.empty()) return g;   // plan_fill refuses an unnamed tenant
+    if (tenant.empty()) {
+        spdlog::warn("[weight-fill] dev={} SKIP: no tenant scope (bytes={} MiB)",
+                     dev.index(), total_bytes >> 20);
+        return g;
+    }
     auto plan = arena->plan_fill(key, total_bytes, tenant);
-    if (!plan) return g;            // no contiguous span even after eviction → per-tensor fallback
+    if (!plan) {
+        // REPAIR: no contiguous span for the big DiT slot — the card is
+        // fragmented by now-IDLE tenants (image models the drain left behind,
+        // or a prior video DiT). The video job was admitted for this footprint,
+        // so the bytes exist; they just aren't coalesced. make_room evicts the
+        // unpinned occupants and reaps their slots, coalescing a contiguous
+        // region, then plan_fill can carve the slot. (Pinned/active tenants are
+        // protected, so a genuinely co-resident running job is never displaced —
+        // in that case we fall back to per-tensor, same as before.)
+        fb::FbCudaAllocator::make_room(dev.index(), total_bytes);
+        plan = arena->plan_fill(key, total_bytes, tenant);
+        if (!plan) {
+            spdlog::warn("[weight-fill] dev={} '{}' SKIP: no contiguous {} MiB span "
+                         "even after make_room — per-tensor fallback",
+                         dev.index(), tenant, total_bytes >> 20);
+            return g;
+        }
+        spdlog::info("[weight-fill] dev={} '{}' reserved {} MiB after defrag",
+                     dev.index(), tenant, total_bytes >> 20);
+    }
     bool may_fill = true;
     if (!plan->must_evict.empty()) {
         auto& res = residency_of(dev.index());
@@ -258,7 +281,13 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
         may_fill = !res.has_tenancy(plan->must_evict)
                 || res.forget_label(plan->must_evict);
     }
-    if (may_fill) { arena->commit_fill(*plan, tenant); g.a = arena; }
+    if (may_fill) {
+        arena->commit_fill(*plan, tenant);
+        g.a = arena;
+        spdlog::info("[weight-fill] dev={} '{}' contiguous slot {} MiB "
+                     "(evicted '{}')", dev.index(), tenant, total_bytes >> 20,
+                     plan->must_evict.empty() ? "-" : plan->must_evict);
+    }
     return g;
 }
 

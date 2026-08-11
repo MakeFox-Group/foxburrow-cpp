@@ -1338,6 +1338,31 @@ tables, and every P1–P4 config switch removed. One path.
 
 Exit: acceptance suite (§10) green for one production week.
 
+**P6 state (2026-08-10, measured — glucose runs the end-state stack):**
+- LIVE under authority on the test box: ledger map (`fb_map_source`),
+  Tracer retired with carve-sourced journal (`fb_tracer`), LaneHeap v3
+  transient placement (`fb_alloc_source`; v1/v2 failures and their
+  fixes in P6_DEMOLITION_ORDER.md), all three slot reads — pins,
+  occupancy, generation — on ONE unified key space (`fb_slot_pins`;
+  key-mismatch incident and fix in the memory record).
+- ABSORBED semantically: slot refills mirror as wholesale
+  retire_tenant + full tombstoning, scored WHOLESALE-EXACT live.
+- BUILT host-proven, binding pending its hardware: RingModel (rings
+  measured DORMANT on 32 GB resident-preferred cards; bind on the
+  16 GB stream-forced class).
+- GATES: place-ab, peak-ab, map-ab (persistence-filtered), slot-ab,
+  derive-ab (×3), alloc-outcomes (+ledger_would_fit, want_peak),
+  laneheap serve score — all self-scoring in the daemon log;
+  `bin/window_verdict.sh` encodes the flip criteria as one exit code
+  (first live run: PASS, all gates green).
+- DELETIONS remain window-gated by this plan's own doctrine: Band
+  after the LaneHeap window, slot machinery/arena after the
+  derived-state window, both judged by window_verdict; the deletion
+  commits also require the FLEET on the flags first (removing the
+  arena path breaks `fb_alloc_source=arena` boxes).
+- OPERATOR-GATED: makefoxsrv restart (B-list + `capacity` class),
+  fleet profiler backport, 16 GB ring-binding hardware.
+
 ---
 
 ## 10. Verification

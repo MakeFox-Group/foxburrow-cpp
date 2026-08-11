@@ -446,7 +446,8 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
 // MUST 2b: the placer answer. Window-restricted, high-direction (transients
 // descend), on the SERVABLE view (peek is over the led's free map, which is
 // death-time-freed; the scalar discount guards admission, not position).
-std::uintptr_t shadow_place_hint(int device, std::size_t bytes, Span window) {
+std::uintptr_t shadow_place_hint(int device, std::size_t bytes, Span window,
+                                 bool low) {
     ShadowDomain& s = shadow_of(device);
     // Called under the arena lock — the arena is necessarily carved, so the
     // led can eager-init here from the window's own geometry. Without this
@@ -467,7 +468,7 @@ std::uintptr_t shadow_place_hint(int device, std::size_t bytes, Span window) {
     if (!s.led || s.base == 0 || window.base < s.base) return 0;
     const auto off = s.led->peek_alloc_window(
         (bytes + 511) & ~std::size_t(511), window.base - s.base,
-        window.base + window.bytes - s.base, /*low=*/false);
+        window.base + window.bytes - s.base, low);
     return off ? s.base + *off : 0;
 }
 

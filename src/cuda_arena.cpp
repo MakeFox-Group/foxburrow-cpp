@@ -96,8 +96,9 @@ void set_settle_notify(void (*fn)(int, std::uintptr_t)) noexcept {
 // EXECUTES that choice via claim_at. Installed by cuda_allocator (the led
 // lives there); called with the arena lock held, takes only the shadow
 // lock — same arena→shadow order as the settle hook.
-static std::uintptr_t (*g_place_hint)(int, std::size_t, Span) = nullptr;
-void set_place_hint(std::uintptr_t (*fn)(int, std::size_t, Span)) noexcept {
+static std::uintptr_t (*g_place_hint)(int, std::size_t, Span, bool) = nullptr;
+void set_place_hint(std::uintptr_t (*fn)(int, std::size_t, Span,
+                                         bool)) noexcept {
     g_place_hint = fn;
 }
 // Returns whether the bytes are actually free now. False means the owner
@@ -1862,8 +1863,8 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         // run in the window) falls to the next rung honestly; a claim miss
         // (racing mutation) re-asks once, then falls through.
         for (int attempt = 0; attempt < 2; ++attempt) {
-            const std::uintptr_t hint =
-                g_place_hint(device_, bytes, first->span());
+            const std::uintptr_t hint = g_place_hint(
+                device_, bytes, first->span(), grow == Band::Grow::Low);
             if (hint == 0) break;
             if (auto s = first->claim_at(hint, bytes)) return s;
         }
@@ -1876,26 +1877,28 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     if (lt != Lifetime::Pool) {
         // 2d COMPLETE: middle and weight-side serves are Ledger placements
         // executed as claims — both searches deleted from the serve path.
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            const std::uintptr_t hint =
-                g_place_hint != nullptr
-                    ? g_place_hint(device_, bytes, middle_.span())
-                    : 0;
-            if (hint == 0) break;
-            if (auto s = middle_.claim_at(hint, bytes)) return s;
-        }
-        // Last resort for scratch: the weight side. Bias, not fence -- a hole
-        // on the weight side is real memory and refusing to use it is the
-        // behaviour this design exists to delete.
-        if (!is_weighty) {
+        // Direction and order follow the two-ended geometry: weighty asks
+        // try their HOME side first (weights window, ascending), then the
+        // middle; scratch takes the middle descending, weight-side holes as
+        // the bias-not-fence last resort. run187 fix-forward: the first cut
+        // sent weighty asks only to the middle, high-direction — a 32 MiB
+        // weights ask died beside 7.2 GiB of weights-side virgin.
+        const auto claim_hinted = [&](Band& b, bool low) -> std::optional<Span> {
+            if (g_place_hint == nullptr) return std::nullopt;
             for (int attempt = 0; attempt < 2; ++attempt) {
                 const std::uintptr_t hint =
-                    g_place_hint != nullptr
-                        ? g_place_hint(device_, bytes, weights_.span())
-                        : 0;
+                    g_place_hint(device_, bytes, b.span(), low);
                 if (hint == 0) break;
-                if (auto s = weights_.claim_at(hint, bytes)) return s;
+                if (auto s = b.claim_at(hint, bytes)) return s;
             }
+            return std::nullopt;
+        };
+        if (is_weighty) {
+            if (auto s = claim_hinted(weights_, /*low=*/true)) return s;
+            if (auto s = claim_hinted(middle_,  /*low=*/true)) return s;
+        } else {
+            if (auto s = claim_hinted(middle_,  /*low=*/false)) return s;
+            if (auto s = claim_hinted(weights_, /*low=*/false)) return s;
         }
     }
 
@@ -1906,20 +1909,27 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     //    every slot reaped is already empty -- so it is safe under the lock.
     auto retry = [&]() -> std::optional<Span> {
         // 2d: the post-reap retry places through the Ledger too.
-        const auto claim_in = [&](Band& b) -> std::optional<Span> {
+        const auto claim_in = [&](Band& b, bool low) -> std::optional<Span> {
             if (g_place_hint == nullptr) return std::nullopt;
             for (int attempt = 0; attempt < 2; ++attempt) {
                 const std::uintptr_t hint =
-                    g_place_hint(device_, bytes, b.span());
+                    g_place_hint(device_, bytes, b.span(), low);
                 if (hint == 0) break;
                 if (auto s = b.claim_at(hint, bytes)) return s;
             }
             return std::nullopt;
         };
-        if (first != nullptr) { if (auto s = claim_in(*first)) return s; }
+        if (first != nullptr) {
+            if (auto s = claim_in(*first, grow == Band::Grow::Low)) return s;
+        }
         if (lt != Lifetime::Pool) {
-            if (auto s = claim_in(middle_)) return s;
-            if (!is_weighty) { if (auto s = claim_in(weights_)) return s; }
+            if (is_weighty) {
+                if (auto s = claim_in(weights_, true)) return s;
+                if (auto s = claim_in(middle_, true)) return s;
+            } else {
+                if (auto s = claim_in(middle_, false)) return s;
+                if (auto s = claim_in(weights_, false)) return s;
+            }
         }
         return std::nullopt;
     };

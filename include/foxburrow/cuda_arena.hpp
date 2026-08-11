@@ -162,7 +162,7 @@ void set_settle_notify(void (*fn)(int device, std::uintptr_t base)) noexcept;
 // `bytes` inside `window`, 0 = no answer. Called under the arena lock.
 struct Span;
 void set_place_hint(std::uintptr_t (*fn)(int device, std::size_t bytes,
-                                         Span window)) noexcept;
+                                         Span window, bool low)) noexcept;
 
 // P6 slot authority, first flip: when installed AND armed, plan_fill answers
 // its pin question from this hook (the Ledger's owner-audited pin view, fed

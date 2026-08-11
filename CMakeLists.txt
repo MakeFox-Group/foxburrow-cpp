@@ -405,3 +405,13 @@ target_compile_options(ledger_check PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
+# replay_harness — §10's replay verification core. HOST-ONLY: prod-shaped
+# stage traces (files or the built-in synthetic mixes) replay against the
+# REAL ReservationBook + Ledger under a simulated clock; every §6/§7
+# incident is a named regression. Default target so it cannot rot.
+add_executable(replay_harness tools/replay_harness.cpp src/ledger.cpp src/reservation.cpp)
+target_include_directories(replay_harness PRIVATE include)
+target_compile_options(replay_harness PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+

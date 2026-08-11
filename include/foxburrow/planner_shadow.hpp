@@ -73,6 +73,11 @@ std::size_t planner_headroom(int device);
 // unmeasured), scaled by the learner's decayed over-promise inflation.
 std::size_t planner_family_working_set(int device, const char* family);
 
+// The un-inflated base footprint for a family (before any learner inflation)
+// — the drain rule compares headroom against this to decide whether a family
+// is blocked only by learner over-inflation (→ recover) vs genuinely no room.
+std::size_t planner_family_base_ws(const char* family);
+
 // A stage bounced at the 2s gate for (device, family): arm the 500 ms
 // advertisement hold-down and step the learner's over-promise inflation up.
 void mark_gate_bounce(int device, const char* family);

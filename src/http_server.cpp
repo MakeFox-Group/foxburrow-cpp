@@ -3467,6 +3467,33 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["model_label"]     = label;
         a["upcoming_count"]  = upcoming;
         session->push_json(a);
+    } else if (type == "demand") {
+        // Honest Slots (wire v2): per-family queued-work depths from the bot.
+        // Feeds the drain rule (a card starving for a family it can't advertise
+        // right now stops offering competing families and drains toward it) and
+        // the learner's additive recovery. Optional `models` names the top
+        // queued checkpoints so a draining card can prefetch. Staleness-expired
+        // in the dispatcher (~5 s) so a disconnected bot can't pin a drain.
+        std::map<std::string, int> depths;
+        std::vector<std::string> models;
+        if (auto it = j.find("families"); it != j.end() && it->is_object()) {
+            for (auto& [fam, d] : it->items()) {
+                if (d.is_number()) {
+                    int v = d.get<int>();
+                    if (v < 0) v = 0;
+                    depths[fam] = v;
+                }
+            }
+        }
+        if (auto it = j.find("models"); it != j.end() && it->is_array()) {
+            for (auto& m : *it)
+                if (m.is_string()) models.push_back(m.get<std::string>());
+        }
+        dispatcher.set_demand(depths, models);
+        nlohmann::json a;
+        a["type"] = "ack";
+        a["of"]   = "demand";
+        session->push_json(a);
     } else if (type == "result_ack") {
         // Bot confirms it received the binary
         // result intact. Daemon frees the bytes

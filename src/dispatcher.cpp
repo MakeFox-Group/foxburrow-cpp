@@ -2416,6 +2416,29 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
     return n;
 }
 
+void Dispatcher::set_demand(const std::map<std::string, int>& depths,
+                            const std::vector<std::string>& models) {
+    std::lock_guard<std::mutex> lk(demand_mu_);
+    demand_depths_ = depths;
+    demand_models_ = models;
+    demand_at_ = std::chrono::steady_clock::now();
+}
+
+int Dispatcher::demand_for(const std::string& family) const {
+    std::lock_guard<std::mutex> lk(demand_mu_);
+    if (std::chrono::steady_clock::now() - demand_at_ > std::chrono::seconds(5))
+        return 0;   // stale — a disconnected bot must not pin a drain
+    auto it = demand_depths_.find(family);
+    return it == demand_depths_.end() ? 0 : it->second;
+}
+
+std::vector<std::string> Dispatcher::demand_models() const {
+    std::lock_guard<std::mutex> lk(demand_mu_);
+    if (std::chrono::steady_clock::now() - demand_at_ > std::chrono::seconds(5))
+        return {};
+    return demand_models_;
+}
+
 std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
     // ── Per device: is there an opening, and what can it honour? ────────
     // "Opening" = the accept-gated reveal: a card advertises AT MOST ONE
@@ -2442,7 +2465,10 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
         for (const auto& c : w->gpu.capabilities_derived) dev_caps[dev].insert(c);
     }
 
-    std::map<std::vector<std::string>, std::size_t> agg;   // caps-set → count
+    // Per-card openings (computed by the fit filter below), then the drain
+    // rule adjusts them globally before aggregation.
+    std::map<int, std::vector<std::string>> dev_openings;
+    std::map<int, std::size_t>              dev_headroom;
 
     for (const auto& [dev, wcount] : workers_on_dev) {
         auto& card = Gpus::instance().card(dev);
@@ -2500,11 +2526,91 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
                 continue;
             caps.push_back(cap);
         }
-        if (caps.empty()) continue;
         std::sort(caps.begin(), caps.end());
-        ++agg[caps];
+        dev_openings[dev]  = std::move(caps);   // may be empty (card full for all families)
+        dev_headroom[dev]  = headroom;
     }
 
+    // ── DRAIN RULE (B4) ─────────────────────────────────────────────────
+    // A family the bot is queuing (demand>0) that NO card can advertise right
+    // now, but SOME card could serve when it has room, starves forever under
+    // steady other-family load (the classic "sdxl floods the 5090, ltx never
+    // runs"). Fix: that card stops advertising competing families so its
+    // committed work drains and headroom grows to fit the starving family —
+    // then its slot reappears naturally. The bot's demand feed self-limits
+    // this: once the job is claimed the depth drops and the drain releases.
+    {
+        // What families are advertised anywhere right now?
+        std::set<std::string> advertised;
+        for (const auto& [dev, caps] : dev_openings)
+            for (const auto& c : caps) advertised.insert(c);
+
+        // Helper: is F's per-type/group cap available on this card (so a
+        // drained slot could actually run F)?
+        auto family_cap_ok = [](Gpu& card, const std::string& fam) -> bool {
+            const int lim = card.max_parallel_for(fam);
+            if (lim == 0) return false;
+            if (lim > 0 && card.family_job_count(fam) >= static_cast<std::size_t>(lim))
+                return false;
+            const auto famv = family_from_string(fam);
+            if (family_is_video(famv)) {
+                const int glim = card.max_parallel_for("video");
+                if (glim >= 0) {
+                    std::size_t vr = 0;
+                    for (const ModelFamily vf : kVideoFamilies)
+                        vr += card.family_job_count(std::string(family_to_string(vf)));
+                    if (vr >= static_cast<std::size_t>(glim)) return false;
+                }
+            }
+            return true;
+        };
+
+        for (const auto& [fam, depth] : /* snapshot of demand */ [&]{
+                 std::map<std::string, int> d;
+                 for (const auto& cap : foxburrow::slot_capabilities()) {
+                     std::string fk;
+                     if (const auto* ft = FamilyRegistry::instance().find_by_capability(cap))
+                         fk = std::string(family_to_string(ft->family));
+                     else fk = cap;
+                     if (d.count(fk)) continue;
+                     const int q = demand_for(fk);
+                     if (q > 0) d[fk] = q;
+                 }
+                 return d;
+             }()) {
+            if (depth <= 0) continue;
+            if (advertised.count(fam)) continue;          // already servable — no drain
+            for (auto& [dev, caps] : dev_openings) {
+                auto ci = dev_caps.find(dev);
+                if (ci == dev_caps.end() || !ci->second.count(fam)) continue;  // not F-capable
+                auto& card = Gpus::instance().card(dev);
+                if (!family_cap_ok(card, fam)) continue;   // F can't run here anyway
+                const std::size_t need =
+                    foxburrow::planner_family_working_set(dev, fam.c_str());
+                const std::size_t head = dev_headroom.count(dev) ? dev_headroom[dev] : 0;
+                if (head >= need) continue;                // F already fits — its slot will show
+                // B5 additive recovery: the base footprint fits but the
+                // learner's inflation doesn't — we over-inflated from old
+                // bounces; step it back so F can be advertised sooner.
+                if (head >= foxburrow::planner_family_base_ws(fam.c_str()))
+                    foxburrow::gate_learn_recover(dev, fam.c_str());
+                // DRAIN: suppress this card's other openings so it empties
+                // toward F.
+                if (!caps.empty()) {
+                    spdlog::info("[slot-drain] dev={} draining for '{}' "
+                                 "(demand={}, headroom={} MiB < need {} MiB)",
+                                 dev, fam, depth, head >> 20, need >> 20);
+                    caps.clear();
+                }
+            }
+        }
+    }
+
+    std::map<std::vector<std::string>, std::size_t> agg;   // caps-set → count
+    for (auto& [dev, caps] : dev_openings) {
+        if (caps.empty()) continue;
+        ++agg[caps];
+    }
     std::vector<SlotGroup> out;
     out.reserve(agg.size());
     for (auto& [caps, count] : agg)

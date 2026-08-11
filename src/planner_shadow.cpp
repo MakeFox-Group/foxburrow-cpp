@@ -165,6 +165,10 @@ std::size_t planner_headroom(int device) {
     return ceiling > granted ? ceiling - granted : 0;
 }
 
+std::size_t planner_family_base_ws(const char* family) {
+    return default_family_ws(family);
+}
+
 std::size_t planner_family_working_set(int device, const char* family) {
     // TYPICAL per-family footprint for the advertisement — deliberately NOT
     // the profiler's worst-stage p95. A slot is generic (the bot does not

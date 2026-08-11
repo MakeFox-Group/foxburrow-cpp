@@ -574,6 +574,16 @@ public:
     };
     std::vector<SlotGroup> slot_groups() const;
 
+    // Bot demand hints (wire v2 `demand`): per-family queued-work depths and
+    // the top queued model labels. Drives the drain rule in slot_groups() and
+    // the learner's additive recovery. Entries older than ~5 s are ignored.
+    void set_demand(const std::map<std::string, int>& depths,
+                    const std::vector<std::string>& models);
+    // Fresh queued depth for a family (0 if none / stale). Thread-safe.
+    int demand_for(const std::string& family) const;
+    // The top queued model labels the bot last reported (for drain prefetch).
+    std::vector<std::string> demand_models() const;
+
     // Count of workers that declare a specific capability and are
     // ready to take work (excludes warming-up). Lets the
     // bot enforce sub-capability ceilings — e.g. on a 2-GPU burrow
@@ -660,6 +670,12 @@ private:
     // only for prompts that actually use them.)
     mutable std::mutex ckpt_resolve_mu_;
     std::unordered_map<std::string, ModelEntry> ckpt_resolve_cache_;
+
+    // Bot demand hints (wire v2). Guarded; staleness-expired on read.
+    mutable std::mutex demand_mu_;
+    std::map<std::string, int> demand_depths_;
+    std::vector<std::string>   demand_models_;
+    std::chrono::steady_clock::time_point demand_at_{};
 
     std::atomic<bool> stopping_{false};
 

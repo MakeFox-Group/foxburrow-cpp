@@ -86,6 +86,23 @@ consumer (the bot). `slot_groups()` is READ-ONLY — it never evicts or
 touches VRAM, so a drain/bounce can never itself corrupt memory.
 
 MEASURED (2026-08-11):
+- **LTX/H3 LIVELOCK FIXED (acdffde + 522e09d).** LTX/H3 video jobs never
+  completed (0 dit_sample, 41+ text_encode bounces): the planner charged
+  their light text_encode the full ~21.6 GiB DiT peak (contamination guard
+  exempted video-class from the measured≤declared cap), so it needed a
+  near-empty card and bounced. Fix acdffde: only the heavy dit/sample/
+  denoise stage keeps the uncapped measured; small video stages are capped
+  at declared need. That surfaced SDXL denoise OOM-dying on LTX cards
+  (dead=35): the scheduler's over-subscription gate read the BOOK (small
+  during LTX text_encode) not the LTX COMMIT. Fix 522e09d: the gate now
+  uses distinct-committed-model headroom (same as co_resident_admit).
+  VERIFIED run229 (mixed video-share 0.20–0.35): LTX completes end-to-end,
+  NaN=0, healthy DiT tensors, clean videos. RESIDUAL: a brief early-ramp
+  OOM-death burst (~5 jobs, one-time) + recovered OOM/bounce churn under
+  mixed video+image load — the honest cost of a 22 GiB LTX job sharing a
+  30 GiB card with 10 GiB SDXL; all recovered, no corruption. H3 is
+  video-class on the same paths (both fixes apply) but wsmix can't submit
+  h3 — needs a real-bot/h3 submitter to confirm end-to-end.
 - **NaN ROOT-CAUSED AND FIXED (e3f5373).** The concurrent-load NaN was NOT
   an unavoidable wsmix-only artifact — it was a real arena race: the
   load→pin window. A slot's first pin lands in the load caller AFTER

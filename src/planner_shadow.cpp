@@ -189,7 +189,19 @@ std::size_t planner_family_working_set(int device, const char* family) {
         auto it = g_gate.find(gate_key(device, family));
         if (it != g_gate.end()) infl = decayed_inflation_locked(it->second, now);
     }
-    return static_cast<std::size_t>(static_cast<double>(base) * infl);
+    std::size_t ws = static_cast<std::size_t>(static_cast<double>(base) * infl);
+    // HARD CLAMP so a family can NEVER become structurally unadvertisable
+    // (run218 bug: the learner inflated ltx to 4× = 88 GiB, so no card could
+    // ever fit it — ltx starved forever and the 5090 drained pointlessly).
+    // A near-idle card's headroom is at least ceiling − the ceiling/4 settle
+    // discount = 0.75×ceiling, so clamping the required footprint to
+    // 0.7×ceiling guarantees the family is always advertisable once its card
+    // is empty. The gate still enforces the true per-job footprint.
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device)) {
+        const std::size_t cap = (a->span().bytes / 10) * 7;
+        if (cap > 0 && ws > cap) ws = cap;
+    }
+    return ws;
 }
 
 void mark_gate_bounce(int device, const char* family) {
@@ -201,9 +213,11 @@ void mark_gate_bounce(int device, const char* family) {
     // refreshed slots.
     st.hold_until = now + std::chrono::milliseconds(500);
     // B5 AIMD multiplicative decrease: we over-promised, so require a bigger
-    // footprint (× the current decayed value, capped) before re-advertising.
+    // footprint before re-advertising. Capped at 2.0× — the ceiling clamp in
+    // planner_family_working_set bounds it further, and a larger cap only
+    // starved families without ever helping (run218: 4× drove ltx to 88 GiB).
     const double cur = decayed_inflation_locked(st, now);
-    st.ws_inflation = std::min(4.0, cur * 1.5);
+    st.ws_inflation = std::min(2.0, cur * 1.35);
     st.inflation_at = now;
     spdlog::info("[slot-learn] dev={} family={} bounce → hold 500ms, "
                  "ws_inflation={:.2f}", device, family ? family : "?",

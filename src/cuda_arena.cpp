@@ -97,6 +97,15 @@ void set_settle_notify(void (*fn)(int, std::uintptr_t)) noexcept {
 // lives there); called with the arena lock held, takes only the shadow
 // lock — same arena→shadow order as the settle hook.
 static std::uintptr_t (*g_place_hint)(int, std::size_t, Span, bool) = nullptr;
+// Span-shaped byte returns (slot reap, ring release, evict) never emit a
+// per-address settle — the shadow must retire everything it holds inside
+// the span at the instant the arena returns it to service. THIS is the
+// coverage whose absence refuted the park/settle mirror twice (runs
+// 176/192: divergences exactly at span-returned addresses).
+static void (*g_settle_span)(int, std::uintptr_t, std::size_t) = nullptr;
+void set_settle_span(void (*fn)(int, std::uintptr_t, std::size_t)) noexcept {
+    g_settle_span = fn;
+}
 void set_place_hint(std::uintptr_t (*fn)(int, std::size_t, Span,
                                          bool)) noexcept {
     g_place_hint = fn;
@@ -1249,6 +1258,7 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
         // the owner: the walk that is filling this entry is still running.
         if (r.filling()) return 0;
         const Span sp = r.span();
+        if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
         const bool ok = weights_.owns(sp.base) ? weights_.free(sp.base)
                       : middle_.owns(sp.base)  ? middle_.free(sp.base)
                                                : false;
@@ -1277,6 +1287,7 @@ std::size_t Arena::release_unused_rings() noexcept {
             continue;
         }
         const Span sp = r.span();
+        if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
         // A ring is carved from weights_ or the middle, same as a slot, so try
         // both rather than record a home: a wrong guess here would strand the
         // span for the life of the process.
@@ -1381,6 +1392,7 @@ std::size_t Arena::reap_free_slots_locked_() noexcept {
             continue;
         }
         const Span sp = sl.span();
+        if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
         // The span dies wholesale — tell the tracer, or its live map keeps a
         // ghost UNet per evicted slot and the OOM inventory reports phantom
         // unnamed weights.

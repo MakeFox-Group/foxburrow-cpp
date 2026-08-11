@@ -408,15 +408,14 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
         }
         return;
     }
-    // Death-time led frees, by MEASUREMENT twice over: strict settle-time
-    // (run176) and park/settle (run192: 224 OOMs, 85 divergences, 5 dead
-    // in 8 jobs) both double-book — the arena owns byte-return paths that
-    // never emit a per-address settle, and a led that withholds those
-    // bytes starves the placer while the arena re-serves them. The
-    // death-time view over-promises only within the settle window, which
-    // the hint-claim loop resolves by refusal (band declines, next rung
-    // serves) and admission discounts via shadow_unsettled_bytes.
-    s.led->free(it->second.ext);
+    // PARK at death, SETTLE on notify — now with FULL settle coverage:
+    // per-address notifies at both deallocate legs AND the span notify at
+    // every span-shaped return (slot reap, ring release), which is the
+    // coverage whose absence refuted this twice (runs 176/192). Parked
+    // bytes are neither free nor peekable, so hints answer claimable
+    // bytes only.
+    (void)s.led->park_free(it->second.ext,
+                           static_cast<std::uint64_t>(addr));
     s.settle_wait[addr] = it->second.ext;
     if (const auto ln = static_cast<std::size_t>(it->second.lane);
         ln < ShadowDomain::kWmLanes)
@@ -469,56 +468,47 @@ std::uintptr_t shadow_place_hint(int device, std::size_t bytes, Span window,
     const std::uint64_t need = (bytes + 511) & ~std::size_t(511);
     const std::uint64_t lo   = window.base - s.base;
     const std::uint64_t hi   = lo + window.bytes;
-    // The led frees at DataPtr death; the band serves at settle. A hint
-    // pointing into the death-to-settle window is a guaranteed claim miss
-    // (runs 188-193 measured the spin and its OOM tail), so the hint
-    // subtracts the unsettled set: every answer is claimable NOW by
-    // construction. O(free rows + unsettled) per hint — correctness first,
-    // the row walk is bounded by live fragmentation.
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> uns;
-    uns.reserve(s.settle_wait.size());
-    for (const auto& kv : s.settle_wait)
-        uns.emplace_back(kv.second.off, kv.second.off + kv.second.len);
-    std::sort(uns.begin(), uns.end());
-    std::uint64_t best = 0;
-    bool found = false;
-    for (const auto& r : s.led->occupancy()) {
-        using St = foxburrow::ledger::OccRow::State;
-        if (r.state != St::Free) continue;
-        std::uint64_t a = std::max<std::uint64_t>(r.off, lo);
-        const std::uint64_t b = std::min<std::uint64_t>(r.off + r.len, hi);
-        if (b <= a || b - a < need) continue;
-        // Subtract unsettled intervals from [a, b); scan sub-runs.
-        std::uint64_t cur = a;
-        for (const auto& [ua, ub] : uns) {
-            if (ub <= cur) continue;
-            if (ua >= b) break;
-            if (ua > cur && ua - cur >= need) {
-                const std::uint64_t cand =
-                    low ? cur : cur + ((ua - cur - need) / 512) * 512;
-                if (low) { if (!found) { best = cand; found = true; } }
-                else if (!found || cand > best) { best = cand; found = true; }
-            }
-            cur = std::max(cur, ub);
-            if (cur >= b) break;
-        }
-        if (cur < b && b - cur >= need) {
-            const std::uint64_t cand =
-                low ? cur : cur + ((b - cur - need) / 512) * 512;
-            if (low) { if (!found) { best = cand; found = true; } }
-            else if (!found || cand > best) { best = cand; found = true; }
-        }
-        if (low && found) break;
+    // Parked bytes are invisible to the led's free rows (park_free), so a
+    // plain window peek answers claimable bytes only.
+    const auto off = s.led->peek_alloc_window(
+        (bytes + 511) & ~std::size_t(511), window.base - s.base,
+        window.base + window.bytes - s.base, low);
+    return off ? s.base + *off : 0;
+}
+
+// Span return: settle every parked extent and force-free every live one
+// inside [base, base+len) — the span is back in the arena's service, so
+// anything the shadow still holds there is a stale claim whose DataPtr
+// death (if any is still coming) must consume a tombstone, not diverge.
+void shadow_settle_span(int device, std::uintptr_t base, std::size_t len) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) return;
+    const std::uintptr_t end = base + len;
+    for (auto it = s.settle_wait.begin(); it != s.settle_wait.end();) {
+        const auto a = s.base + it->second.off;
+        if (a >= base && a < end) {
+            (void)s.led->settle(static_cast<std::uint64_t>(it->first));
+            it = s.settle_wait.erase(it);
+        } else ++it;
     }
-    return found ? s.base + best : 0;
+    for (auto it = s.live.begin(); it != s.live.end();) {
+        if (it->first >= base && it->first < end) {
+            s.led->free(it->second.ext);
+            ++s.tombstones[it->first];
+            it = s.live.erase(it);
+        } else ++it;
+    }
 }
 
 void shadow_settle(int device, std::uintptr_t base) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) return;
-    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end())
+    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end()) {
+        (void)s.led->settle(static_cast<std::uint64_t>(base));
         s.settle_wait.erase(it);
+    }
 }
 
 }  // namespace
@@ -564,6 +554,7 @@ void FbCudaAllocator::install(AllocatorMode mode) {
     // Settle-time shadow frees: the arena announces the instant bytes return
     // to service; the shadow Ledger frees its extent exactly then.
     set_settle_notify(&shadow_settle);
+    set_settle_span(&shadow_settle_span);
     // MUST 2b: the Ledger chooses middle placements; the band executes.
     set_place_hint(&shadow_place_hint);
 

@@ -1856,18 +1856,17 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     // set_lane called for it), or any lifetime added later that nobody
     // remembers to give a case here. Falling through is the safe default in
     // both cases; refusing is silent capacity loss.
-    if (first != nullptr) {
-        // MUST 2c: the Ledger places inside the lifetime's own band too
-        // (Workspace/Job and the no-lane Transient fall). Same contract as
-        // the middle: failed claim falls back to the band's search.
-        if (g_place_hint != nullptr) {
-            if (const std::uintptr_t hint =
-                    g_place_hint(device_, bytes, first->span());
-                hint != 0) {
-                if (auto s = first->claim_at(hint, bytes)) return s;
-            }
+    if (first != nullptr && g_place_hint != nullptr) {
+        // 2d COMPLETE: the Ledger places, the band executes — the band's own
+        // search is DELETED from the serve path. A hint miss (no servable
+        // run in the window) falls to the next rung honestly; a claim miss
+        // (racing mutation) re-asks once, then falls through.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const std::uintptr_t hint =
+                g_place_hint(device_, bytes, first->span());
+            if (hint == 0) break;
+            if (auto s = first->claim_at(hint, bytes)) return s;
         }
-        if (auto s = first->alloc(bytes, grow)) return s;
     }
 
     // 2. The middle. Bias, not fence: a band that fills does not fail while the
@@ -1875,22 +1874,28 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     //    deliberately excluded, because an unbounded-lifetime allocation parked
     //    mid-arena is the wedge that pins both frontiers apart.
     if (lt != Lifetime::Pool) {
-        // MUST 2b: the Ledger PLACES, the band EXECUTES. A failed claim
-        // (the hint raced a concurrent mutation) falls back to the band's
-        // own search unchanged — outcome-gated by [alloc-outcomes].
-        if (g_place_hint != nullptr) {
-            if (const std::uintptr_t hint =
-                    g_place_hint(device_, bytes, middle_.span());
-                hint != 0) {
-                if (auto s = middle_.claim_at(hint, bytes)) return s;
-            }
+        // 2d COMPLETE: middle and weight-side serves are Ledger placements
+        // executed as claims — both searches deleted from the serve path.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const std::uintptr_t hint =
+                g_place_hint != nullptr
+                    ? g_place_hint(device_, bytes, middle_.span())
+                    : 0;
+            if (hint == 0) break;
+            if (auto s = middle_.claim_at(hint, bytes)) return s;
         }
-        if (auto s = middle_.alloc(bytes, grow)) return s;
         // Last resort for scratch: the weight side. Bias, not fence -- a hole
         // on the weight side is real memory and refusing to use it is the
         // behaviour this design exists to delete.
         if (!is_weighty) {
-            if (auto s = weights_.alloc(bytes, Band::Grow::High)) return s;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const std::uintptr_t hint =
+                    g_place_hint != nullptr
+                        ? g_place_hint(device_, bytes, weights_.span())
+                        : 0;
+                if (hint == 0) break;
+                if (auto s = weights_.claim_at(hint, bytes)) return s;
+            }
         }
     }
 
@@ -1900,12 +1905,21 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     //    fragmentation this design exists to delete. No unload hooks run here --
     //    every slot reaped is already empty -- so it is safe under the lock.
     auto retry = [&]() -> std::optional<Span> {
-        if (first != nullptr) { if (auto s = first->alloc(bytes, grow)) return s; }
-        if (lt != Lifetime::Pool) {
-            if (auto s = middle_.alloc(bytes, grow)) return s;
-            if (!is_weighty) {
-                if (auto s = weights_.alloc(bytes, Band::Grow::High)) return s;
+        // 2d: the post-reap retry places through the Ledger too.
+        const auto claim_in = [&](Band& b) -> std::optional<Span> {
+            if (g_place_hint == nullptr) return std::nullopt;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const std::uintptr_t hint =
+                    g_place_hint(device_, bytes, b.span());
+                if (hint == 0) break;
+                if (auto s = b.claim_at(hint, bytes)) return s;
             }
+            return std::nullopt;
+        };
+        if (first != nullptr) { if (auto s = claim_in(*first)) return s; }
+        if (lt != Lifetime::Pool) {
+            if (auto s = claim_in(middle_)) return s;
+            if (!is_weighty) { if (auto s = claim_in(weights_)) return s; }
         }
         return std::nullopt;
     };

@@ -104,6 +104,13 @@ struct ShadowDomain {
     // consumed silently. A tombstone that is never consumed is a leak signal,
     // reported in the heartbeat.
     std::unordered_map<std::uintptr_t, std::size_t> tombstones;
+    // Settle-time frees (MUST item 1): extents whose DataPtr died but whose
+    // bytes the arena still holds parked behind stream events. The Ledger
+    // frees them only when the arena's settle-notify announces the bytes are
+    // genuinely back in service, so led->free_contiguous() is SERVABLE truth
+    // — the gigabytes-optimistic divergence the saturation taxonomy measured
+    // cannot recur by construction.
+    std::unordered_map<std::uintptr_t, foxburrow::ledger::Extent> settle_wait;
     std::uint64_t mints = 0, frees = 0, overlap_div = 0, unknown_free = 0,
                   refills = 0, superseded = 0;
 };
@@ -392,7 +399,10 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
         }
         return;
     }
-    s.led->free(it->second.ext);
+    // Defer the Ledger free to the arena's settle instant. Everything else
+    // (watermarks, heap replay, live map) still updates at DataPtr death —
+    // those model the GPU-side program, not servable bytes.
+    s.settle_wait[addr] = it->second.ext;
     if (const auto ln = static_cast<std::size_t>(it->second.lane);
         ln < ShadowDomain::kWmLanes)
         s.lane_live[ln] -= std::min<std::uint64_t>(s.lane_live[ln],
@@ -411,6 +421,20 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
                      a->device(), s.mints, s.frees, s.live.size(),
                      s.refills, s.superseded, s.tombstones.size(),
                      s.overlap_div, s.unknown_free);
+    }
+}
+
+// The arena's settle-notify target (called with the arena lock held; takes
+// only the shadow lock — lock order arena→shadow everywhere, never reversed).
+// A base with no waiting extent is any non-DataPtr free (slot reap, ring
+// release, eviction) — not ours to count.
+void shadow_settle(int device, std::uintptr_t base) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) return;
+    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end()) {
+        s.led->free(it->second);
+        s.settle_wait.erase(it);
     }
 }
 
@@ -444,6 +468,9 @@ void FbCudaAllocator::install(AllocatorMode mode) {
         return;
     }
     for (int d = 0; d < kMaxDevices; ++d) self.arenas_[d].bind_device(d);
+    // Settle-time shadow frees: the arena announces the instant bytes return
+    // to service; the shadow Ledger frees its extent exactly then.
+    set_settle_notify(&shadow_settle);
 
     // The two-store swap. c10::cuda::CUDACachingAllocator::allocator is a
     // public std::atomic<CUDAAllocator*> reloaded at ~1170 inline call sites and

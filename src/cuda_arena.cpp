@@ -80,6 +80,16 @@ void list_evictable(int device,
 void set_slot_evict_hook(bool (*fn)(int, const std::string&)) noexcept {
     g_evict_hook = fn;
 }
+
+// Settle-time shadow frees (MUST item 1): the shadow Ledger counts a free
+// only when the arena actually returns the bytes to service. This hook is
+// the arena's announcement of that instant; without it the shadow freed at
+// DataPtr death and ran gigabytes optimistic while frees sat parked behind
+// stream events (the saturation taxonomy's root divergence).
+static void (*g_settle_notify)(int, std::uintptr_t) = nullptr;
+void set_settle_notify(void (*fn)(int, std::uintptr_t)) noexcept {
+    g_settle_notify = fn;
+}
 // Returns whether the bytes are actually free now. False means the owner
 // declined -- something is still forwarding through that module -- and the
 // caller must leave the slot alone. With no hook installed nothing can have
@@ -1958,6 +1968,7 @@ cudaEvent_t Arena::take_event_locked_() noexcept {
 }
 
 void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
+    if (g_settle_notify != nullptr) g_settle_notify(device_, base);
     // P6 binding v2: settles of heap-served addresses reach the heap; a
     // post-reset settle inside a lane-band span is forgotten-by-design and
     // must not reach the Band (it did not issue the block).
@@ -2218,6 +2229,7 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     }
 
     ++sstats_.immediate;
+    if (g_settle_notify != nullptr) g_settle_notify(device_, base);
     {
         if (auto it = lane_heap_live_.find(base);
             it != lane_heap_live_.end()) {

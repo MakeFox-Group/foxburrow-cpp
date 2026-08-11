@@ -152,6 +152,12 @@ void set_arena_verify(bool on) noexcept;
 
 void set_slot_evict_hook(bool (*fn)(int device, const std::string& tenant)) noexcept;
 
+// Settle-time shadow frees: called (with the arena lock held) at every point
+// the arena genuinely returns a block's bytes to service — the deferred
+// settle AND the immediate-free tail. The shadow Ledger frees its extent
+// here, never at DataPtr death, so its contiguity is servable truth.
+void set_settle_notify(void (*fn)(int device, std::uintptr_t base)) noexcept;
+
 // P6 slot authority, first flip: when installed AND armed, plan_fill answers
 // its pin question from this hook (the Ledger's owner-audited pin view, fed
 // by the same residency propagation that feeds slot pins) instead of the

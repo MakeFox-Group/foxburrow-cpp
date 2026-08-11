@@ -385,15 +385,6 @@ namespace {
 
 void shadow_release(Arena* a, std::uintptr_t addr) {
     ShadowDomain& s = shadow_of(a->device());
-    // LOCK ORDER: arena -> shadow, NEVER the reverse. The place-hint and
-    // settle-notify hooks run UNDER the arena lock and take s.mu, so any
-    // arena call made while holding s.mu is a deadly embrace — run180
-    // wedged exactly there (shadow_mint holding s.mu in
-    // preferred_band_span vs shadow_place_hint holding arena.mu wanting
-    // s.mu). Every arena read this function needs is hoisted here, before
-    // the shadow lock.
-    const Span pre_span      = a->span();
-    const Span pre_band_span = a->preferred_band_span(lt, lane);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) return;
     ++s.frees;

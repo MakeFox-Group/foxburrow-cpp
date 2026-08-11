@@ -132,9 +132,16 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
     // them is how a granted stage still OOMs (run183: 31 MiB ask, arena 18
     // MiB real, ledger claiming 1641 MiB — all parked). The book's contract
     // makes the shrink safe: grants already made are never revoked.
+    // Capped at a quarter of the card: a long video stage parks gigabytes
+    // for its whole runtime, and an uncapped discount collapsed the budget
+    // until even the video's own next stage waited out the 120 s gate
+    // (run198 ready-pool stall). The cap keeps the discount's purpose —
+    // don't admit against bytes that cannot be served this instant — while
+    // Band::place-served claims (settle-truth rebuild) carry the
+    // fine-grained protection the uncapped form was overpaying for.
     const std::size_t unsettled =
         fb::FbCudaAllocator::shadow_unsettled_bytes(device);
-    ceiling -= std::min(ceiling, unsettled);
+    ceiling -= std::min({ceiling, unsettled, ceiling / 4});
     s.book.set_budget({ceiling, ceiling});
 
     // Reserve against the MEASURED peak, not the declared figure. The live

@@ -1392,10 +1392,13 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    synthetic prod-mix replay against the REAL book+ledger at ~50000x
    realtime; GRANT-LEAK / OVER-ADMISSION / PRIORITY-CLASSES /
    0-SETTLED frozen as named regressions; conservation invariants.
-   Finding RESOLVED same-session: the check under-counted the failed
-   fit's partial chunks; honest form passes all 221,891 checks — the
-   book is EXONERATED across 50 sim-hours. REMAINING: real
-   queue_stages trace export; grow the regression set per incident.
+   Finding RESOLVED same-session (book exonerated, 221,891 checks).
+   REAL-TRACE EXPORT DONE: tools/trace_from_runlog.py exports run-log
+   stage records (real arrivals/concurrency/durations); run170 — the
+   saturation-storm log with three dead jobs — replays 207/207
+   complete, zero deadline misses: the class-ordered admission absorbs
+   what the live racing admission dropped. ITEM 7 COMPLETE (per-stage
+   DB peak export is a refinement, not a gap).
 8. Fleet flip (operator-paired): deploy this binary to sucrose/maltose
    (no flags needed — the deploy IS the flip), makefoxsrv restart,
    profiler backport.

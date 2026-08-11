@@ -1332,6 +1332,44 @@ Exit: grep-provable — no engine file calls an allocation, eviction, sync, or
 placement primitive outside the abstract interfaces; the streamed families
 render byte-identical outputs vs P4 (golden-image check on fixed seeds).
 
+### STATUS LEDGER (2026-08-10, binding — nothing below the MUST list is optional)
+
+**FINISHED (live, unconditional, verdict-gated on glucose):**
+- Ledger authority: map, slot pins/occupancy/generation, transient
+  placement (LaneHeap §5.5), ring arithmetic (RingModel). Transition
+  flags DELETED (fb_map_source/fb_tracer/fb_alloc_source/fb_slot_pins).
+- Eviction market (§5.3) as the only card-displacement policy.
+- abandon_device quiesce sequence, demonstrated live.
+- GrantUnwind leak closure (both reserve sites); grant-exclusion
+  placement gate (§5.2 priority-at-admission miniature).
+- [stock-oom]/pending_free forensics; window_verdict as the flip gate
+  (12 hard gates); saturation-event taxonomy recorded.
+- Ring binding proven on real zimage streaming (run172/175).
+
+**MUST BE FINISHED (in order; none may be dropped):**
+1. Settle-time shadow frees — the shadow Ledger counts a free only when
+   the arena settles it (prerequisite for any Ledger placement; edit in
+   flight at shadow_release/release_immediate_locked_).
+2. Step d: Ledger-as-placer (allocate asks Ledger, arena claims the
+   extent), then slot-struct deletion, then Arena placement-search
+   deletion. Settle-discount from (1) is the admission rule.
+3. §5.1 completions: measured per-card bootstrap reserve; NVENC session
+   cost (~32 MiB + per-pixel term) wired into video WorkingSet;
+   foreign-fence watchdog (cudaMemGetInfo vs Ledger reconcile on the
+   NVML thread, loud named alarm); D37 graph-capture modeling.
+4. §5.2 planner: whole-queue admission, E[t] placement, priority
+   classes replacing the video-preemption special case, lookahead
+   prefetch, per-family advertisement (D14).
+5. §5.3 host-pool pricing (D26): the market prices RAM masters by
+   restore cost.
+6. §5.4 TransferEngine: per-lane copy streams (D24), coalesced
+   super-block uploads.
+7. §10 replay harness: mock-kernel executor over prod queue_stages at
+   1000×, every §6/§7 incident a named regression test.
+8. Fleet flip (operator-paired): deploy this binary to sucrose/maltose
+   (no flags needed — the deploy IS the flip), makefoxsrv restart,
+   profiler backport.
+
 ### P6 — Demolition
 Old arena policy, ladders, backstops, byte-gate remnants, tracer, static
 tables, and every P1–P4 config switch removed. One path.

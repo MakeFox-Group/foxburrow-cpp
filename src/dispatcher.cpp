@@ -2550,6 +2550,44 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
         dev_headroom[dev]  = headroom;
     }
 
+    // ── ACCEPTED-BUT-UNPLACED BACKPRESSURE ──────────────────────────────────
+    // The per-card gate above counts PLACEMENT-committed jobs (commit_job runs
+    // at placement), but a claim is ACCEPTED and enqueued BEFORE it is placed.
+    // During that accept→place gap committed_jobs() still reads low, so the
+    // cards keep advertising openings for work the daemon has ALREADY taken,
+    // and the bot over-offers into the gap — measured as 400+ accept-then-
+    // reject / orphan churn against a real bot with a deep queue. Those queued
+    // jobs WILL consume the next placements, so they are not free slots: trim
+    // one advertised opening per accepted-but-unplaced job (smallest-headroom
+    // cards first — least able to fit more anyway). The advertisement re-opens
+    // the instant the scheduler places them (queued→committed), giving a tight
+    // offer→place→offer cadence instead of a pile-up. For a single-capable
+    // video family this is what lets ONE h3/ltx job be accepted and RUN here
+    // rather than the bot flooding a card that can hold only one.
+    {
+        std::size_t committed_total = 0;
+        for (const auto& [dev, wc] : workers_on_dev) {
+            (void)wc;
+            committed_total += Gpus::instance().card(dev).committed_jobs().size();
+        }
+        const std::size_t in_flight =
+            foxburrow::WorkQueue::instance().main_lane_in_flight();
+        std::size_t accepted_unplaced =
+            in_flight > committed_total ? in_flight - committed_total : 0;
+        if (accepted_unplaced > 0) {
+            std::vector<int> devs;
+            for (auto& [dev, caps] : dev_openings)
+                if (!caps.empty()) devs.push_back(dev);
+            std::sort(devs.begin(), devs.end(),
+                      [&](int a, int b){ return dev_headroom[a] < dev_headroom[b]; });
+            for (int dev : devs) {
+                if (accepted_unplaced == 0) break;
+                dev_openings[dev].clear();
+                --accepted_unplaced;
+            }
+        }
+    }
+
     // ── DRAIN RULE (B4) ─────────────────────────────────────────────────
     // A family the bot is queuing (demand>0) that NO card can advertise right
     // now, but SOME card could serve when it has room, starves forever under

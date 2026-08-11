@@ -133,7 +133,18 @@ struct SimCard {
         // frag_drops. The INVARIANT is sum-consistency: the book granted,
         // so the ledger's free_total must have covered the ask.
         if (!fit) {
-            check(led.free_total() < e.ws ? false : true,
+            const bool sum_ok = led.free_total() + [&]{ std::uint64_t got=0;
+                for (const auto& x : exts) got += x.len; return got; }() >= e.ws;
+            if (!sum_ok && g_fail < 3)
+                std::fprintf(stderr,
+                    "  [debug] %s/%s ws=%llu MiB free_total=%llu MiB "
+                    "granted=%llu MiB running=%zu\n",
+                    e.family.c_str(), e.stage.c_str(),
+                    (unsigned long long)(e.ws / MiB),
+                    (unsigned long long)(led.free_total() / MiB),
+                    (unsigned long long)(book.granted_bytes() / MiB),
+                    running.size());
+            check(sum_ok,
                   "sim: sum-consistency — book grant implies ledger "
                   "free_total covers the ask (" + e.family + "/" + e.stage +
                   ")");

@@ -114,19 +114,19 @@ bool notify_slot_evicted(int device, const std::string& tenant) noexcept {
 // the one plan_fill obeys — same source feeding both by propagation, so the
 // flip is behaviorally proven-identical before it ever arms.
 static bool (*g_slot_pinned_hook)(int, const std::string&) = nullptr;
-static bool  g_slot_pin_ledger_armed = false;
+
 void set_slot_pin_authority(bool (*pinned)(int, const std::string&),
                             bool armed) noexcept {
     g_slot_pinned_hook     = pinned;
-    g_slot_pin_ledger_armed = armed && pinned != nullptr;
+    (void)armed;   // 2d: authority is unconditional; the hook's presence is the arm
 }
 
 static std::uint64_t (*g_slot_bytes_hook)(int, const std::string&) = nullptr;
-static bool           g_slot_occ_ledger_armed = false;
+
 void set_slot_occupancy_authority(
     std::uint64_t (*bytes)(int, const std::string&), bool armed) noexcept {
     g_slot_bytes_hook       = bytes;
-    g_slot_occ_ledger_armed = armed && bytes != nullptr;
+    (void)armed;
 }
 
 void          set_lane(std::uint32_t lane) noexcept { t_lane = lane; }
@@ -1039,8 +1039,12 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     // Occupancy: second read transfer. The Ledger's tenant registry answers
     // "does the occupant still hold bytes" for the same tenant string; the
     // slot's own flag stays as scoring shadow.
+    // P6 2d: the Ledger IS the authority — the slot-side fallback answers
+    // (occupied()/pins_) are DELETED as decision inputs. The derive-ab
+    // disagreement logs survive as tripwires while the slot fields remain
+    // pure bookkeeping for the refill mechanics below.
     bool occupied = sl.occupied();
-    if (g_slot_occ_ledger_armed && !sl.tenant().empty()) {
+    if (!sl.tenant().empty() && g_slot_bytes_hook != nullptr) {
         const bool led_occ = g_slot_bytes_hook(device_, sl.tenant()) > 0;
         if (led_occ != occupied)
             spdlog::warn("[derive-ab] dev={} OCCUPANCY DISAGREEMENT on '{}': "
@@ -1049,11 +1053,9 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         occupied = led_occ;
     }
     if (occupied && sl.tenant() != tenant) {
-        const bool slot_says = sl.pins() > 0;
-        const bool refuse = g_slot_pin_ledger_armed
-            ? g_slot_pinned_hook(device_, sl.tenant())
-            : slot_says;
-        if (g_slot_pin_ledger_armed && refuse != slot_says)
+        if (g_slot_pinned_hook == nullptr) return std::nullopt;  // no authority: refuse
+        const bool refuse = g_slot_pinned_hook(device_, sl.tenant());
+        if (refuse != (sl.pins() > 0))
             spdlog::warn("[derive-ab] dev={} AUTHORITY DISAGREEMENT on '{}': "
                          "ledger={} slot_pins={}",
                          device_, sl.tenant(), refuse, sl.pins());

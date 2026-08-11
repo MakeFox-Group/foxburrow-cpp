@@ -252,7 +252,7 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
                                                     lv->second.ext.len);
                     s.live.erase(lv);
                 }
-                s.tombstones.emplace(victim, row.len);
+                ++s.tombstones[victim];   // COUNT, not exist: same address dies once per refill
                 ++s.superseded;
             }
             // THE ABSORPTION RESHAPE (P6 step c): the slot renames WHOLESALE,
@@ -286,7 +286,7 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
                                 s.lane_live[ln], lv->second.ext.len);
                         s.live.erase(lv);
                     }
-                    s.tombstones.emplace(va, r.len);
+                    ++s.tombstones[va];
                 }
                 for (const auto t : victims) {
                     (void)s.led->retire_tenant(t);
@@ -339,7 +339,7 @@ void shadow_lane_drain(int device, std::uint32_t lane) {
         if (it->second.lane == static_cast<std::int16_t>(lane) &&
             it->second.lt == foxburrow::ledger::Lifetime::Transient) {
             s.led->free(it->second.ext);
-            s.tombstones.emplace(it->first, it->second.ext.len);
+            ++s.tombstones[it->first];
             if (const auto ln = static_cast<std::size_t>(it->second.lane);
                 ln < ShadowDomain::kWmLanes)
                 s.lane_live[ln] -= std::min<std::uint64_t>(
@@ -375,7 +375,15 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
     auto it = s.live.find(addr);
     if (it == s.live.end()) {
         // The expected late free of a superseded (refilled-over) block.
-        if (s.tombstones.erase(addr) > 0) return;
+        // Tombstones COUNT (root-caused live: one slot refilled 3× seeds 3
+        // victims' worth of parked late frees at the SAME addresses; the old
+        // emplace-once seeded only the first, and the rest surfaced as
+        // unknown-free divergences 14 minutes later when a 106 s denoise's
+        // boundary finally settled them). Consume one per free.
+        if (auto ts = s.tombstones.find(addr); ts != s.tombstones.end()) {
+            if (--ts->second == 0) s.tombstones.erase(ts);
+            return;
+        }
         ++s.unknown_free;
         if (s.unknown_free <= 20 || (s.unknown_free & 0xFFFu) == 0) {
             spdlog::error("[fb-shadow] dev={} DIVERGENCE #{}: free of +0x{:x} "

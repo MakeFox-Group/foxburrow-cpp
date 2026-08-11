@@ -998,6 +998,20 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                             Tracer::instance().on_alloc(dev, current_lane(), lt,
                                                         sp->base, n);
                             shadow_mint(a, sp->base, sp->bytes, lt, current_lane());
+                            // Stream affinity on EVERY serve path. The three
+                            // rescue returns lacked this record while the
+                            // primary serve had it — so exactly the blocks
+                            // minted under load-pressure instants freed
+                            // IMMEDIATE and re-served cross-stream unordered.
+                            // Three NaN renders (runs 204-206) rode that gap;
+                            // arena_verify stayed silent because no block was
+                            // ever double-LIVE — the write landed after the
+                            // free, on the next tenant's bytes.
+                            a->record_use(
+                                sp->base,
+                                at::cuda::getCurrentCUDAStream(
+                                    static_cast<c10::DeviceIndex>(dev))
+                                    .stream());
                             return c10::DataPtr(
                                 sp->ptr(), sp->ptr(), &FbCudaAllocator::release_arena,
                                 c10::Device(c10::DeviceType::CUDA,
@@ -1041,6 +1055,13 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                                                         lt, sp->base, n);
                             shadow_mint(a, sp->base, sp->bytes, lt,
                                         current_lane());
+                            // Stream affinity — same guarantee as the
+                            // primary serve; see the reclaim-retry note.
+                            a->record_use(
+                                sp->base,
+                                at::cuda::getCurrentCUDAStream(
+                                    static_cast<c10::DeviceIndex>(dev))
+                                    .stream());
                             return c10::DataPtr(
                                 sp->ptr(), sp->ptr(),
                                 &FbCudaAllocator::release_arena,
@@ -1061,6 +1082,13 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                                                     sp->base, n);
                         shadow_mint(a, sp->base, sp->bytes, lt,
                                     current_lane());
+                        // Stream affinity — same guarantee as the primary
+                        // serve; see the reclaim-retry note.
+                        a->record_use(
+                            sp->base,
+                            at::cuda::getCurrentCUDAStream(
+                                static_cast<c10::DeviceIndex>(dev))
+                                .stream());
                         return c10::DataPtr(
                             sp->ptr(), sp->ptr(),
                             &FbCudaAllocator::release_arena,

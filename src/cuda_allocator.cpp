@@ -408,15 +408,15 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
         }
         return;
     }
-    // The Ledger frees at DataPtr death (program order — the arena's own
-    // evict paths return bytes without a deallocate settle, so a strictly
-    // settle-time mirror double-books; measured live within minutes as
-    // overlap divergences on run176). settle_wait instead MEASURES the
-    // freed-but-unsettled window: the extent stays recorded until the
-    // arena's settle-notify, and shadow_unsettled_bytes() is the exact
-    // discount a Ledger-as-placer must apply to free_contiguous before
-    // admitting against it.
-    s.led->free(it->second.ext);
+    // TWO-PHASE, the led's own way (run191 fix-forward): PARK at DataPtr
+    // death, SETTLE on the arena's notify. Parked bytes are neither free
+    // nor peekable, so the placer's hints only ever point at claimable
+    // bytes — the death-vs-settle gap that spun 848k hint-claim misses is
+    // structurally closed. Evict paths free immediately through the tenant
+    // retire and tombstone their DataPtr deaths (consumed above), so the
+    // run176 double-book class stays covered.
+    (void)s.led->park_free(it->second.ext,
+                           static_cast<std::uint64_t>(addr));
     s.settle_wait[addr] = it->second.ext;
     if (const auto ln = static_cast<std::size_t>(it->second.lane);
         ln < ShadowDomain::kWmLanes)
@@ -476,8 +476,10 @@ void shadow_settle(int device, std::uintptr_t base) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) return;
-    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end())
+    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end()) {
+        (void)s.led->settle(static_cast<std::uint64_t>(base));
         s.settle_wait.erase(it);
+    }
 }
 
 }  // namespace

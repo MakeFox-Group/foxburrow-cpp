@@ -1353,19 +1353,13 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    return bytes without a deallocate settle, so a waiting shadow
    double-books — run176 measured 24 unknown-frees/4 overlaps in
    minutes. The placer discounts by the scalar instead.)
-2. NEXT (in progress): Step d: Ledger-as-placer. STATE: Ledger side is
-   API-COMPLETE (ledger.hpp: alloc/peek_alloc_directional/
-   peek_alloc_window/claim/park_free/settle); ledger_would_fit already
-   admits on the servable figure (b30e53f). REMAINING BUILD, exactly:
-   (a) Arena/Band claim-at-offset primitive (execute a placement chosen
-   elsewhere; Band's free-list must split holes at an arbitrary
-   offset); (b) in FbCudaAllocator::allocate, middle-spill path only
-   first: peek_alloc_directional(n, low=false) on the shadow led →
-   arena claim-at → led->claim mirrors — measured by the existing
-   [alloc-outcomes] under identical load; (c) widen to
-   Workspace/Job/Pool; (d) then slot-struct deletion and Arena
-   placement-search deletion. Admission rule everywhere:
-   free_contiguous − shadow_unsettled_bytes.
+2. LIVE (2a e075103, 2b 5dc69cb, 2c 5496127): Ledger-as-placer — the
+   shadow led peeks (window-restricted, high-direction), Band::claim_at
+   executes, failed claims fall back to the band search; middle AND
+   per-lifetime bands (Workspace/Job/no-lane Transient). Serving on
+   run179 with zero divergences/overlaps. REMAINING 2d (window-gated by
+   doctrine): slot-struct deletion + Arena placement-search deletion
+   once [alloc-outcomes]/verdict windows are clean under the placer.
 3. DONE: measured bootstrap reserve (d3d6b5d — max(floor, 3%%, carve-time
    measured ctx + 512 MiB); dev=1 fence grew 292 MiB, the margin runs
    168-170 lacked); NVENC session floor 320→32 MiB per measurement

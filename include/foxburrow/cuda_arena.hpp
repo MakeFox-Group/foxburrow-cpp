@@ -271,6 +271,13 @@ public:
 
     [[nodiscard]] std::optional<Span> alloc(std::size_t bytes,
                                             Grow grow = Grow::Low) noexcept;
+    // Ledger-as-placer execution primitive (MUST item 2a): serve a request
+    // AT a specific base chosen elsewhere. Splits a containing freed block
+    // into [prefix-freed][claimed][suffix-freed], or claims from virgin
+    // space by filing the skipped virgin run as a freed block. Fails (and
+    // mutates nothing) if any byte of the range is live or outside the band.
+    [[nodiscard]] std::optional<Span> claim_at(std::uintptr_t base,
+                                               std::size_t bytes) noexcept;
     bool                              free(std::uintptr_t base) noexcept;
     [[nodiscard]] bool                owns(std::uintptr_t p) const noexcept {
         return span_.contains(p);

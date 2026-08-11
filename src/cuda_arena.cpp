@@ -642,6 +642,89 @@ std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
     return out;
 }
 
+
+std::optional<Span> Band::claim_at(std::uintptr_t base,
+                                   std::size_t bytes) noexcept {
+    if (span_.bytes == 0) return std::nullopt;
+    const std::size_t need = align_up(bytes);
+    const std::uintptr_t end = base + need;
+    if (base < span_.base || end > span_.base + span_.bytes)
+        return std::nullopt;
+
+    // Case 1: the range lies inside one FREED block — split it into
+    // [prefix-freed][claimed][suffix-freed].
+    if (!by_addr_.empty()) {
+        auto it = by_addr_.upper_bound(base);
+        if (it != by_addr_.begin()) {
+            --it;
+            const int ci = it->second;
+            Block& c = blocks_[static_cast<std::size_t>(ci)];
+            if (c.freed && c.base <= base && c.base + c.bytes >= end) {
+                // Unlink from its bucket list.
+                const int bkt = bucket_of(c.bytes);
+                for (int prev = -1, i = free_head_[bkt]; i >= 0;
+                     prev = i, i = blocks_[static_cast<std::size_t>(i)].next) {
+                    if (i != ci) continue;
+                    if (prev < 0) free_head_[bkt] = c.next;
+                    else blocks_[static_cast<std::size_t>(prev)].next = c.next;
+                    break;
+                }
+                c.next = -1;
+                const std::uintptr_t c_base  = c.base;
+                const std::size_t    c_bytes = c.bytes;
+                // The claimed block reuses the record.
+                by_addr_.erase(c_base);
+                c.base  = base;
+                c.bytes = need;
+                c.freed = false;
+                by_addr_[base] = ci;
+                if (base > c_base) {                       // prefix
+                    const std::size_t pb = base - c_base;
+                    const int rb = bucket_of(pb);
+                    blocks_.push_back(Block{c_base, pb, true, free_head_[rb]});
+                    free_head_[rb] = static_cast<int>(blocks_.size() - 1);
+                    by_addr_[c_base] = static_cast<int>(blocks_.size() - 1);
+                }
+                if (c_base + c_bytes > end) {              // suffix
+                    const std::size_t sb = c_base + c_bytes - end;
+                    const int rb = bucket_of(sb);
+                    blocks_.push_back(Block{end, sb, true, free_head_[rb]});
+                    free_head_[rb] = static_cast<int>(blocks_.size() - 1);
+                    by_addr_[end] = static_cast<int>(blocks_.size() - 1);
+                }
+                live_ += need;
+                peak_  = std::max(peak_, live_);
+                const Span out{base, need};
+                if (g_arena_verify) verify_no_overlap_(out);
+                return out;
+            }
+        }
+    }
+
+    // Case 2: the range lies in the virgin gap. Claim it low-side; the
+    // skipped virgin prefix is filed as a freed block so nothing is lost.
+    const std::uintptr_t v_lo = span_.base + bump_lo_;
+    const std::uintptr_t v_hi = span_.base + bump_hi_;
+    if (base >= v_lo && end <= v_hi) {
+        if (base > v_lo) {
+            const std::size_t pb = base - v_lo;
+            const int rb = bucket_of(pb);
+            blocks_.push_back(Block{v_lo, pb, true, free_head_[rb]});
+            free_head_[rb] = static_cast<int>(blocks_.size() - 1);
+            by_addr_[v_lo] = static_cast<int>(blocks_.size() - 1);
+        }
+        bump_lo_ = end - span_.base;
+        blocks_.push_back(Block{base, need, false, -1});
+        by_addr_[base] = static_cast<int>(blocks_.size() - 1);
+        live_ += need;
+        peak_  = std::max(peak_, live_);
+        const Span out{base, need};
+        if (g_arena_verify) verify_no_overlap_(out);
+        return out;
+    }
+    return std::nullopt;
+}
+
 // Does `out` intersect any LIVE block other than itself? Address-indexed, so it
 // is two map lookups rather than a scan.
 //

@@ -2,6 +2,7 @@
 
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+#include "foxburrow/module_load.hpp"  // begin_weight_fill -- contiguous DiT slot
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/sage_attention.hpp"   // SageAttention2++ for video self-attn
@@ -1237,6 +1238,15 @@ void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     const std::string P = "model.diffusion_model.";
     int loaded = 0, missing = 0, fp8n = 0;
+
+    // CONTIGUOUS SLOT for the whole resident DiT (see minimax_h3_dit.cpp) — one
+    // span the 900+ mixed-precision per-tensor loads bump within, so ~14 GiB of
+    // DiT weights don't scatter the middle band into holes too small for the
+    // dit_sample activation (fragmentation OOM, run233). Sized from the DiT's
+    // own tensors (the P prefix); under-sizing spills safely.
+    WeightFillGuard _dit_fill = begin_weight_fill(
+        device, weight_fill_key(fb::WeightTenantScope::current()),
+        f.sum_bytes_with_prefix(P));
 
     auto put = [&](torch::Tensor dst, const std::string& key) {
         auto e = f.get(key);

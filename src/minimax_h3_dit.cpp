@@ -1,6 +1,7 @@
 #include "foxburrow/minimax_h3_dit.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
+#include "foxburrow/module_load.hpp"  // begin_weight_fill -- contiguous DiT slot
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/progress.hpp"   // throw_if_cancelled: per-block cancel poll
 #include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn
@@ -643,6 +644,19 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
     device_ = device;
     dtype_  = dtype;
     if (cfg_.stream_blocks) stream_src_ = &f;
+
+    // CONTIGUOUS SLOT for the whole resident DiT. Without it the 900+ per-tensor
+    // .to(device) loads below each take an independent Band::alloc that
+    // reuses+splits freed blocks, scattering ~12 GiB across the middle band as
+    // holes too small for the dit_sample activation -> OOM on the DiT's own card
+    // (fragmentation, run233). One slot makes every load bump within a single
+    // span, so the weights are contiguous and the free remainder is one run the
+    // activation fits in. Streamed blocks have no fixed home -> skipped.
+    const std::size_t _dit_slot_bytes =
+        cfg_.stream_blocks ? 0 : f.sum_bytes_with_prefix("");
+    WeightFillGuard _dit_fill = begin_weight_fill(
+        device, weight_fill_key(fb::WeightTenantScope::current()),
+        _dit_slot_bytes);
 
     // LOAD AT THE STORED PRECISION unless a caller insists otherwise.
     //

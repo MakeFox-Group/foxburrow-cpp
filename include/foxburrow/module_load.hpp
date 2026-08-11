@@ -17,6 +17,7 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/residency.hpp"        // residency_of — evict for real before commit_fill
 #include "foxburrow/runtime_tuning.hpp"   // stream_always, the debugging override
 #include "foxburrow/size_class.hpp"
 #include "foxburrow/weights.hpp"
@@ -192,6 +193,73 @@ inline void allocate_storage_on(torch::nn::Module& m,
         t.set_data(at::empty(t.sizes(),
                              at::TensorOptions().device(dev).dtype(target_dtype)));
     }
+}
+
+// ── Contiguous-slot fill for a HAND-LOADED, mixed-precision model ────────────
+//
+// The H3/LTX DiTs cannot use the uniform allocate_storage_on walk above — their
+// checkpoints are mixed precision with NVFP4-packed triples, so they load
+// per-tensor with their own loops. Without a slot, each per-tensor .to(device)
+// is an independent Band::alloc that reuses+splits freed blocks, scattering
+// ~12 GiB of DiT weights as 900+ pinned chunks that checkerboard the middle
+// band — no contiguous run survives for the ~1.2 GiB dit_sample activation, and
+// it OOMs on the DiT's OWN card (fragmentation, not capacity: run233). Reserving
+// ONE slot for the whole model up front makes every per-tensor allocation bump
+// within that span (t_filling_key), so the weights are contiguous and the free
+// remainder is a single run the activation fits in.
+//
+// `total_bytes` is the model's device footprint — SafetensorsFile::
+// sum_bytes_with_prefix("") is a close, safe estimate: the NVFP4-packed weights
+// dominate and don't expand. Under-sizing is SAFE — WeightSlot::bump returns
+// nullopt when the slot fills, so a small fp32-head overflow falls to the band
+// (a minor tail, not the whole model). The returned guard ends the fill on scope
+// exit; the loader's per-tensor allocations MUST run while it is alive. On a
+// streamed DiT (blocks are a rotating ring, no fixed home) pass total_bytes=0 to
+// skip it — the guard is inert.
+struct WeightFillGuard {
+    fb::Arena* a = nullptr;
+    WeightFillGuard() = default;
+    WeightFillGuard(WeightFillGuard&& o) noexcept : a(o.a) { o.a = nullptr; }
+    WeightFillGuard& operator=(WeightFillGuard&& o) noexcept {
+        if (this != &o) { if (a) a->end_fill(); a = o.a; o.a = nullptr; }
+        return *this;
+    }
+    WeightFillGuard(const WeightFillGuard&)            = delete;
+    WeightFillGuard& operator=(const WeightFillGuard&) = delete;
+    ~WeightFillGuard() { if (a != nullptr) a->end_fill(); }
+};
+
+// A stable per-model slot key from the tenant label (deterministic FNV-1a),
+// salted to stay clear of module_layout's shape-hash space so a DiT slot never
+// aliases a UNet/VAE slot. Same tenant → same key → a reload REFILLS the slot.
+inline fb::LayoutKey weight_fill_key(const std::string& tenant) {
+    std::uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : tenant) { h ^= c; h *= 1099511628211ULL; }
+    return static_cast<fb::LayoutKey>(h ^ 0xD17D17D17D17D17DULL);
+}
+
+inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
+                                         std::size_t total_bytes) {
+    WeightFillGuard g;
+    if (!dev.is_cuda() || total_bytes == 0 || !fb::FbCudaAllocator::use_slots())
+        return g;
+    auto* arena = fb::FbCudaAllocator::instance().arena(dev.index());
+    if (arena == nullptr) return g;
+    const std::string& tenant = fb::WeightTenantScope::current();
+    if (tenant.empty()) return g;   // plan_fill refuses an unnamed tenant
+    auto plan = arena->plan_fill(key, total_bytes, tenant);
+    if (!plan) return g;            // no contiguous span even after eviction → per-tensor fallback
+    bool may_fill = true;
+    if (!plan->must_evict.empty()) {
+        auto& res = residency_of(dev.index());
+        // Evict the displaced tenant FOR REAL before committing (same discipline
+        // as allocate_storage_on): a commit over a still-referenced module resets
+        // the cursor under its live tensors.
+        may_fill = !res.has_tenancy(plan->must_evict)
+                || res.forget_label(plan->must_evict);
+    }
+    if (may_fill) { arena->commit_fill(*plan, tenant); g.a = arena; }
+    return g;
 }
 
 template <typename Module>

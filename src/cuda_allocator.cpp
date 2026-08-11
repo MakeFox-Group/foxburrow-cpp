@@ -448,7 +448,22 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
 // death-time-freed; the scalar discount guards admission, not position).
 std::uintptr_t shadow_place_hint(int device, std::size_t bytes, Span window) {
     ShadowDomain& s = shadow_of(device);
+    // Called under the arena lock — the arena is necessarily carved, so the
+    // led can eager-init here from the window's own geometry. Without this
+    // the first hints of a boot answered 0 against gigabytes of virgin
+    // space (the led was lazily minted on first SERVE, which — with the
+    // searches deleted — could never happen; run186's OOM cascade).
+    Arena* a = FbCudaAllocator::instance().arena(device);
     std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led && a != nullptr && a->carved()) {
+        const Span span = window;   // the arena passed its own band span;
+        (void)span;                 // init from the CARVE span accessor:
+        // NOTE: a->span() is a plain member read of an already-carved arena
+        // (no arena lock taken) — safe under the documented arena→shadow
+        // order because the CALLER holds the arena lock.
+        s.base = a->span().base;
+        s.led  = std::make_unique<foxburrow::ledger::Ledger>(a->span().bytes, 1);
+    }
     if (!s.led || s.base == 0 || window.base < s.base) return 0;
     const auto off = s.led->peek_alloc_window(
         (bytes + 511) & ~std::size_t(511), window.base - s.base,

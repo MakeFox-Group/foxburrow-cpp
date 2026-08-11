@@ -645,6 +645,21 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
         verdict = planner_shadow_observe(dev.index(), family, stage, need, card);
     const std::size_t room_ask = std::max(need, verdict.working_set);
 
+    // GRANT-SAFE SPAN (the ensure_vram_for_stage twin, same measured leak):
+    // the book granted at observe; a throw before adoption — make_room's
+    // CUDA path, an eviction hook — leaked it, and the video families'
+    // ~22 GB grants exhaust the book fastest (measured: an ltx/encode_video
+    // 120 s timeout with the pool re-ratcheted to 28 GB on the build that
+    // fixed only the SDXL span). Release-on-unwind, disarm at adoption.
+    struct GrantUnwind {
+        int device;
+        std::uint64_t id;
+        bool armed = true;
+        ~GrantUnwind() {
+            if (armed && id != 0) planner_shadow_release(device, id);
+        }
+    } grant_unwind{dev.index(), verdict.id};
+
     if (dev.is_cuda()) {
         (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
         // Slots reaped; now the band-backed remainder (H3/LTX have no slots
@@ -658,6 +673,7 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
     // the book as real held reservations.
     if (verdict.id != 0)
         pins.adopt_shadow_reservation(dev.index(), verdict.id);
+    grant_unwind.armed = false;   // adopted — the pins' RAII owns it now
 
     // Say what was asked for and what the card had afterwards. Without this the
     // whole path was silent -- the family/stage parameters were unnamed, so a

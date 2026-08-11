@@ -90,6 +90,16 @@ static void (*g_settle_notify)(int, std::uintptr_t) = nullptr;
 void set_settle_notify(void (*fn)(int, std::uintptr_t)) noexcept {
     g_settle_notify = fn;
 }
+
+// MUST 2b: Ledger-as-placer hint. Answers WHERE the Ledger would place
+// `bytes` inside `window` (absolute base, 0 = no answer); the band then
+// EXECUTES that choice via claim_at. Installed by cuda_allocator (the led
+// lives there); called with the arena lock held, takes only the shadow
+// lock — same arena→shadow order as the settle hook.
+static std::uintptr_t (*g_place_hint)(int, std::size_t, Span) = nullptr;
+void set_place_hint(std::uintptr_t (*fn)(int, std::size_t, Span)) noexcept {
+    g_place_hint = fn;
+}
 // Returns whether the bytes are actually free now. False means the owner
 // declined -- something is still forwarding through that module -- and the
 // caller must leave the slot alone. With no hook installed nothing can have
@@ -1853,6 +1863,16 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     //    deliberately excluded, because an unbounded-lifetime allocation parked
     //    mid-arena is the wedge that pins both frontiers apart.
     if (lt != Lifetime::Pool) {
+        // MUST 2b: the Ledger PLACES, the band EXECUTES. A failed claim
+        // (the hint raced a concurrent mutation) falls back to the band's
+        // own search unchanged — outcome-gated by [alloc-outcomes].
+        if (g_place_hint != nullptr) {
+            if (const std::uintptr_t hint =
+                    g_place_hint(device_, bytes, middle_.span());
+                hint != 0) {
+                if (auto s = middle_.claim_at(hint, bytes)) return s;
+            }
+        }
         if (auto s = middle_.alloc(bytes, grow)) return s;
         // Last resort for scratch: the weight side. Bias, not fence -- a hole
         // on the weight side is real memory and refusing to use it is the

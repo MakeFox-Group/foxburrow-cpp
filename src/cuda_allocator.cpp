@@ -434,6 +434,19 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
 // only the shadow lock — lock order arena→shadow everywhere, never reversed).
 // A base with no waiting extent is any non-DataPtr free (slot reap, ring
 // release, eviction) — not ours to count.
+// MUST 2b: the placer answer. Window-restricted, high-direction (transients
+// descend), on the SERVABLE view (peek is over the led's free map, which is
+// death-time-freed; the scalar discount guards admission, not position).
+std::uintptr_t shadow_place_hint(int device, std::size_t bytes, Span window) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led || s.base == 0 || window.base < s.base) return 0;
+    const auto off = s.led->peek_alloc_window(
+        (bytes + 511) & ~std::size_t(511), window.base - s.base,
+        window.base + window.bytes - s.base, /*low=*/false);
+    return off ? s.base + *off : 0;
+}
+
 void shadow_settle(int device, std::uintptr_t base) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
@@ -485,6 +498,8 @@ void FbCudaAllocator::install(AllocatorMode mode) {
     // Settle-time shadow frees: the arena announces the instant bytes return
     // to service; the shadow Ledger frees its extent exactly then.
     set_settle_notify(&shadow_settle);
+    // MUST 2b: the Ledger chooses middle placements; the band executes.
+    set_place_hint(&shadow_place_hint);
 
     // The two-store swap. c10::cuda::CUDACachingAllocator::allocator is a
     // public std::atomic<CUDAAllocator*> reloaded at ~1170 inline call sites and

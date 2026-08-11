@@ -158,6 +158,12 @@ void set_slot_evict_hook(bool (*fn)(int device, const std::string& tenant)) noex
 // here, never at DataPtr death, so its contiguity is servable truth.
 void set_settle_notify(void (*fn)(int device, std::uintptr_t base)) noexcept;
 
+// Ledger-as-placer hint (MUST 2b): absolute base where the Ledger places
+// `bytes` inside `window`, 0 = no answer. Called under the arena lock.
+struct Span;
+void set_place_hint(std::uintptr_t (*fn)(int device, std::size_t bytes,
+                                         Span window)) noexcept;
+
 // P6 slot authority, first flip: when installed AND armed, plan_fill answers
 // its pin question from this hook (the Ledger's owner-audited pin view, fed
 // by the same residency propagation that feeds slot pins) instead of the

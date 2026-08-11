@@ -3,6 +3,8 @@
 #include "foxburrow/pinned_staging.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <optional>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -136,6 +138,20 @@ LoadStats Weights::load_into(torch::nn::Module& module,
     LoadStats stats;
     std::unordered_set<std::string> consumed;
 
+    // §5.4 / D24: the copies run on a POOL COPY STREAM, not the lane's
+    // compute stream — a resident load now overlaps its own lane's compute
+    // (the block prefetcher proved this exact pattern). The host-side
+    // synchronize at the end preserves today's visibility contract: by the
+    // time load_into returns, every copy has retired, so any stream the
+    // caller uses next observes the weights.
+    std::optional<c10::cuda::CUDAStreamGuard> copy_guard;
+    std::optional<at::cuda::CUDAStream> copy_stream;
+    if (device.is_cuda()) {
+        copy_stream = at::cuda::getStreamFromPool(/*isHighPriority=*/false,
+                                                  device.index());
+        copy_guard.emplace(*copy_stream);
+    }
+
     for (const auto& kv : module.named_parameters(/*recurse=*/true)) {
         const std::string& name = kv.key();
         torch::Tensor t = kv.value();
@@ -162,9 +178,8 @@ LoadStats Weights::load_into(torch::nn::Module& module,
         ++stats.buffers_loaded;
     }
 
-    if (device.is_cuda()) {
-        auto stream = at::cuda::getCurrentCUDAStream(device.index());
-        cudaStreamSynchronize(stream.stream());
+    if (copy_stream.has_value()) {
+        cudaStreamSynchronize(copy_stream->stream());
     }
 
     // Informational: tensors we hold that the module didn't ask for.

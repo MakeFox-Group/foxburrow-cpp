@@ -447,6 +447,15 @@ std::uint64_t CardResidency::tenant_generation(TenantId t) const {
                                  "DISAGREEMENT on '{}': ledger={} slot={}",
                                  device_, tenant, led, slot);
             }
+            // LEDGER-UNKNOWN FALLS TO THE SLOT (run210 prod NaN, 06:57:56):
+            // a tenant the ledger never saw minted under its name answers
+            // generation 0 — indistinguishable from "known, never changed" —
+            // and the replaced-weights guard went blind exactly when a slot
+            // refill had bumped the real generation. The [derive-ab] line
+            // fired 7 s before the NaN context. For an unknown tenant the
+            // slot's counter is the only honest answer; the ledger keeps
+            // authority for every tenant it actually knows.
+            if (led == 0 && slot != 0) return slot;
         }
         return led;
     }

@@ -1347,9 +1347,13 @@ Exit: acceptance suite (§10) green for one production week.
   key-mismatch incident and fix in the memory record).
 - ABSORBED semantically: slot refills mirror as wholesale
   retire_tenant + full tombstoning, scored WHOLESALE-EXACT live.
-- BUILT host-proven, binding pending its hardware: RingModel (rings
-  measured DORMANT on 32 GB resident-preferred cards; bind on the
-  16 GB stream-forced class).
+- RING BINDING DONE (2026-08-10, run172): RingSlot's inline cursor
+  deleted; RingModel — the twin that scored 3072/0 against it — IS
+  the arithmetic. Proven on real zimage streaming (deny-line lift,
+  z-image-turbo-fp8-e4m3fn): rings minted 3-deep at 337/345 MiB,
+  two renders through the same rings (second reused, no re-mint),
+  zero NaN, zero ENTRY EXHAUSTED. The [ring-ab] probe retired with
+  the cursor it checked.
 - GATES: place-ab, peak-ab, map-ab (persistence-filtered), slot-ab,
   derive-ab (×3), alloc-outcomes (+ledger_would_fit, want_peak),
   laneheap serve score — all self-scoring in the daemon log;

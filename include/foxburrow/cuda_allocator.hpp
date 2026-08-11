@@ -90,14 +90,15 @@ public:
     // line reads these; the authority-flip gate compares them across
     // sources under identical load.
     struct StockStats {
-        std::uint64_t falls = 0, bytes = 0, ledger_would_fit = 0;
+        std::uint64_t falls = 0, bytes = 0, ledger_would_fit = 0, oom = 0;
     };
     [[nodiscard]] StockStats stock_stats(int device) const noexcept {
         if (device < 0 || device >= kMaxDevices) return {};
         return {stock_falls_[device].load(std::memory_order_relaxed),
                 stock_bytes_[device].load(std::memory_order_relaxed),
                 stock_ledger_would_fit_[device].load(
-                    std::memory_order_relaxed)};
+                    std::memory_order_relaxed),
+                stock_oom_[device].load(std::memory_order_relaxed)};
     }
     static std::uint64_t shadow_free_contiguous(int device);
     // Derived-state prerequisite (P6): residency pins reach the shadow's
@@ -266,6 +267,7 @@ private:
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_falls_{};
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_bytes_{};
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_ledger_would_fit_{};
+    std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_oom_{};
     static inline std::atomic<bool> slot_auth_ledger_{false};
     ArenaTable                           table_;
     tc::CUDAAllocator*                   fallback_ = nullptr;

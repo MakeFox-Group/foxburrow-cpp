@@ -35,5 +35,7 @@ printf "  %-34s %s\n" "occupancy disagreements (ghosts)" "$(grep -c 'OCCUPANCY D
 printf "  %-34s %s\n" "generation cadence offsets"       "$(grep -c 'GENERATION DIS' "$L")"
 printf "  %-34s %s\n" "map AGREE ticks"                  "$(grep -c 'map-ab.*AGREE' "$L")"
 printf "  %-34s %s\n" "wholesale-exact refills"          "$(grep -c 'WHOLESALE-EXACT' "$L")"
+printf "  %-34s %s\n" "stock OOMs (carve+stock refused)" "$(grep -c 'stock-oom' "$L")"
+printf "  %-34s %s\n" "foreign fence pressure warnings"  "$(grep -c 'FOREIGN FENCE PRESSURE' "$L")"
 if [ $fail -eq 0 ]; then echo "== VERDICT: PASS — this window supports the flips it covers"; else echo "== VERDICT: FAIL — do not flip on this window"; fi
 exit $fail

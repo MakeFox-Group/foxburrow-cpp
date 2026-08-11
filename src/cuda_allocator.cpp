@@ -931,7 +931,34 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
         }
     }
 
-    c10::DataPtr d = fallback_->allocate(n);
+    c10::DataPtr d;
+    try {
+        d = fallback_->allocate(n);
+    } catch (...) {
+        // The success counters below never see a THROWING stock allocation,
+        // yet that is the alloc event the flip gate most needs: the carve
+        // refused, stock had nothing left, and a stage is about to fail.
+        // Record both contiguity views and the driver's own free figure at
+        // the instant of death, then let the OOM propagate unchanged.
+        const int dev = current_device();
+        if (dev >= 0 && dev < kMaxDevices) {
+            stock_oom_[dev].fetch_add(1, std::memory_order_relaxed);
+            std::size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+                fr = 0;
+                cudaGetLastError();
+            }
+            Arena* a = arena(dev);
+            spdlog::warn("[stock-oom] dev={} lane={} lifetime={} ask={} MiB "
+                         "refused by carve AND stock — arena_largest_free={} "
+                         "MiB ledger_free_contig={} MiB driver_free={} MiB",
+                         dev, current_lane(),
+                         lifetime_name(LifetimeScope::current()), n >> 20,
+                         a ? (a->max_contiguous_bytes() >> 20) : 0,
+                         shadow_free_contiguous(dev) >> 20, fr >> 20);
+        }
+        throw;
+    }
 
     if (!Tracer::instance().enabled() || d.get() == nullptr) return d;
 

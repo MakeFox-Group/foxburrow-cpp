@@ -134,9 +134,18 @@ foxburrow::ledger::Lifetime shadow_lifetime(Lifetime lt) {
 void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
                  Lifetime lt, std::uint32_t lane) {
     ShadowDomain& s = shadow_of(a->device());
+    // LOCK ORDER: arena -> shadow, NEVER the reverse. The place-hint and
+    // settle-notify hooks run UNDER the arena lock and take s.mu, so any
+    // arena call made while holding s.mu is a deadly embrace — run180
+    // wedged exactly there (shadow_mint holding s.mu in
+    // preferred_band_span vs shadow_place_hint holding arena.mu wanting
+    // s.mu). Every arena read this function needs is hoisted here, before
+    // the shadow lock.
+    const Span pre_span      = a->span();
+    const Span pre_band_span = a->preferred_band_span(lt, lane);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) {
-        const auto span = a->span();
+        const auto span = pre_span;
         s.base = span.base;
         // Alignment 1: the arena's arithmetic is the ground truth being
         // mirrored, byte for byte.
@@ -163,7 +172,7 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
         // would own it under §5.5, sized from the arena's own lane band.
         if (lt == Lifetime::Transient) {
             if (!s.heap_sized[lane]) {
-                const Span band = a->preferred_band_span(lt, lane);
+                const Span band = pre_band_span;
                 if (band.bytes > 0) {
                     s.heap[lane].reset_region(band.bytes);
                     s.heap_sized[lane] = true;
@@ -196,7 +205,7 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
         // first-choice band for this (lifetime, lane), not the whole carve —
         // the whole-carve directional form measured 1% agreement because
         // transients land in per-lane bands, not at the carve's high edge.
-        const Span band = a->preferred_band_span(lt, lane);
+        const Span band = pre_band_span;
         const auto want = band.bytes == 0
             ? s.led->peek_alloc_directional(bytes, low)
             : s.led->peek_alloc_window(bytes, band.base - s.base,
@@ -376,6 +385,15 @@ namespace {
 
 void shadow_release(Arena* a, std::uintptr_t addr) {
     ShadowDomain& s = shadow_of(a->device());
+    // LOCK ORDER: arena -> shadow, NEVER the reverse. The place-hint and
+    // settle-notify hooks run UNDER the arena lock and take s.mu, so any
+    // arena call made while holding s.mu is a deadly embrace — run180
+    // wedged exactly there (shadow_mint holding s.mu in
+    // preferred_band_span vs shadow_place_hint holding arena.mu wanting
+    // s.mu). Every arena read this function needs is hoisted here, before
+    // the shadow lock.
+    const Span pre_span      = a->span();
+    const Span pre_band_span = a->preferred_band_span(lt, lane);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) return;
     ++s.frees;

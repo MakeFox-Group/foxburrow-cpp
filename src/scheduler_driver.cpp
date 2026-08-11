@@ -987,7 +987,21 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // requeue_stage sets the stage Ready, ready_stages() picks it up on the next
     // tick, and the admit sweep below re-admits it — admit is idempotent.)
 
-    for (auto& s : wq.ready_stages()) {
+    // §5.2 whole-queue ordering (MUST 4 remainder): the snapshot is
+    // considered in the SAME class order as the ReservationBook's pump —
+    // video-class jobs (atomic, multi-stage, priciest to bounce) ahead of
+    // image work, stable within a class so arrival order still rules peers.
+    // Without this the accept gate admitted in arrival order while the book
+    // granted in class order, and the two disagreed exactly at saturation.
+    auto ready_snapshot = wq.ready_stages();
+    std::stable_partition(
+        ready_snapshot.begin(), ready_snapshot.end(),
+        [](const std::shared_ptr<Stage>& st) {
+            const auto f = st->model_ref().family;
+            return f == ModelFamily::LTX || f == ModelFamily::Anima ||
+                   f == ModelFamily::MinimaxH3;
+        });
+    for (auto& s : ready_snapshot) {
         // §S.2 Finding-4: ready_stages() is a snapshot taken this tick; an ACCEPT failure below cascade-
         // fails the WHOLE job, so a later sibling in this same snapshot may already be non-Ready / its job
         // terminal. Skip it, else we re-ACCEPT a dead job and churn admit/withdraw + spurious StageFailed.

@@ -943,6 +943,45 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             }
         }
 
+        // LANE OVER-SUBSCRIPTION GATE (owner req 2026-08-11: the burrow must
+        // reject/hold work past what it can actually seat). The one-task-per-
+        // LANE rule above still lets `parallel_stages` heavy stages run at once
+        // on one card, and N concurrent denoise UNets over-subscribe VRAM — the
+        // parallel-4 pileup that squeezes the card and yields a NaN latent. A
+        // heavy stage's book grant IS held for its whole forward, so
+        // planner_headroom sees the concurrent lanes: cap the family-peak
+        // stages to what the card's remaining book room can hold. This DEFERS
+        // (the stage stays Pooled and queues for a lane to free) — never
+        // corrupts, and can't wedge (the authority gate's 2 s bounce is the
+        // backstop, and an idle card has full headroom so always passes). Only
+        // the compute-heavy family peaks are gated; light stages (text_encode,
+        // vae_decode) are cheap and must not serialize.
+        {
+            const std::string_view ot = sch.op_tag;
+            const bool heavy = ot.find("denoise") != std::string_view::npos
+                            || ot.find("dit")     != std::string_view::npos
+                            || ot.find("sample")  != std::string_view::npos;
+            if (heavy) {
+                const int dev = g.cuda_index();
+                const std::size_t ceil = foxburrow::planner_discounted_ceiling(dev);
+                if (ceil > 0) {
+                    const std::size_t head = foxburrow::planner_headroom(dev);
+                    const std::string fam =
+                        std::string(family_to_string(sch.model_ref.family));
+                    const std::size_t need =
+                        foxburrow::planner_family_working_set(dev, fam.c_str());
+                    if (head < need) {
+                        deferred_busy = true;
+                        last_reason = lane_tag(gpus, static_cast<int>(i))
+                            + " book headroom " + std::to_string(head >> 20)
+                            + " MiB < " + fam + " " + std::to_string(need >> 20)
+                            + " MiB (lane over-subscription; transient)";
+                        continue;
+                    }
+                }
+            }
+        }
+
         // Eviction-aware placement: how much would running here cost in
         // displaced weights? The scorer weights that so a "tight free, big
         // evictable" card competes fairly with a "roomy free, nothing to evict"

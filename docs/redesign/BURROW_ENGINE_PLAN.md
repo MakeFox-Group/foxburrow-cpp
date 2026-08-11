@@ -1375,11 +1375,14 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    Whole-queue CLASS ordering LIVE (9a1c0bf: the accept sweep
    considers the ready snapshot video-class-first — the same order the
    book's pump grants, so the two authorities see the queue
-   identically; serving clean on run182). REMAINDER: (a) full
-   job_value_ms ordering when per-job candidate scoring moves into the
-   driver tick; (b) lookahead prefetch — idle link + absent components
-   for a QUEUED stage => backfill ahead of need (block prefetcher is
-   the stream half; checkpoint masters are the gap).
+   identically; serving clean on run182). Lookahead AUDITED
+   (2026-08-11): within-job load-ahead EXISTS — decomposers insert
+   Prep-role cpu_load stages (disk read/parse in the bounded off-GPU
+   lane ahead of the GPU chain, stage_decomposers.cpp:434-480) and the
+   block prefetcher covers streaming. REFINEMENTS (not absent
+   features): (a) full job_value_ms ordering when per-job candidate
+   scoring moves into the driver tick; (b) CROSS-JOB queue-visible
+   prefetch, which needs a per-family host-master producer registry.
 5. DONE (ba92be8): host-pool eviction score carries restore cost —
    prio x age_rank x log2(1 + bytes/64MiB).
 6. DONE: §5.4 TransferEngine — D24 (42f41cb: load_into rides a pool

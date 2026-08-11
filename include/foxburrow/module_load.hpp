@@ -264,9 +264,9 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
         fb::FbCudaAllocator::make_room(dev.index(), total_bytes);
         plan = arena->plan_fill(key, total_bytes, tenant);
         if (!plan) {
-            spdlog::warn("[weight-fill] dev={} '{}' SKIP: no contiguous {} MiB span "
-                         "even after make_room — per-tensor fallback",
-                         dev.index(), tenant, total_bytes >> 20);
+            spdlog::debug("[weight-fill] dev={} '{}' no contiguous {} MiB span even "
+                          "after make_room (co-resident pinned work) — per-tensor "
+                          "fallback", dev.index(), tenant, total_bytes >> 20);
             return g;
         }
         spdlog::info("[weight-fill] dev={} '{}' reserved {} MiB after defrag",

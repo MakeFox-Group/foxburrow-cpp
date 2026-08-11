@@ -317,6 +317,7 @@ int main(int argc, char** argv) {
                             "(ledger_would_fit=+{}) stock_oom=+{} "
                             "stock_bytes=+{}MiB "
                             "arena_largest_free={}MiB ledger_free_contig={}MiB "
+                            "pending_free={}MiB "
                             "laneheap={}/{} served want_peak={}MiB "
                             "rings={}x{}MiB",
                             d, ss.falls - prev_falls[d],
@@ -325,6 +326,7 @@ int main(int argc, char** argv) {
                             (ss.bytes - prev_bytes[d]) >> 20,
                             a->max_contiguous_bytes() >> 20,
                             fb::FbCudaAllocator::shadow_free_contiguous(d) >> 20,
+                            a->pending_free_bytes() >> 20,
                             hs, hs + he,
                             fb::FbCudaAllocator::shadow_heap_want_peak(d) >> 20,
                             a->ring_summary().first,

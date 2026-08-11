@@ -1052,7 +1052,11 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
         // arena just refused? (Contiguous-run test — the same question
         // admission asks.) Rare path (~tens/min), so the shadow lock is
         // cheap here.
-        if (shadow_free_contiguous(dev) >= n)
+        // MUST item 2 admission rule: the placer's would-fit is the
+        // SERVABLE figure — contiguity minus freed-but-unsettled bytes —
+        // never the optimistic one (runs 168-170's divergence class).
+        if (shadow_free_contiguous(dev) >=
+            n + shadow_unsettled_bytes(dev))
             stock_ledger_would_fit_[dev].fetch_add(
                 1, std::memory_order_relaxed);
     }

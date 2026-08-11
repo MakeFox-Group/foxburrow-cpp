@@ -408,15 +408,15 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
         }
         return;
     }
-    // TWO-PHASE, the led's own way (run191 fix-forward): PARK at DataPtr
-    // death, SETTLE on the arena's notify. Parked bytes are neither free
-    // nor peekable, so the placer's hints only ever point at claimable
-    // bytes — the death-vs-settle gap that spun 848k hint-claim misses is
-    // structurally closed. Evict paths free immediately through the tenant
-    // retire and tombstone their DataPtr deaths (consumed above), so the
-    // run176 double-book class stays covered.
-    (void)s.led->park_free(it->second.ext,
-                           static_cast<std::uint64_t>(addr));
+    // Death-time led frees, by MEASUREMENT twice over: strict settle-time
+    // (run176) and park/settle (run192: 224 OOMs, 85 divergences, 5 dead
+    // in 8 jobs) both double-book — the arena owns byte-return paths that
+    // never emit a per-address settle, and a led that withholds those
+    // bytes starves the placer while the arena re-serves them. The
+    // death-time view over-promises only within the settle window, which
+    // the hint-claim loop resolves by refusal (band declines, next rung
+    // serves) and admission discounts via shadow_unsettled_bytes.
+    s.led->free(it->second.ext);
     s.settle_wait[addr] = it->second.ext;
     if (const auto ln = static_cast<std::size_t>(it->second.lane);
         ln < ShadowDomain::kWmLanes)
@@ -476,10 +476,8 @@ void shadow_settle(int device, std::uintptr_t base) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) return;
-    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end()) {
-        (void)s.led->settle(static_cast<std::uint64_t>(base));
+    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end())
         s.settle_wait.erase(it);
-    }
 }
 
 }  // namespace

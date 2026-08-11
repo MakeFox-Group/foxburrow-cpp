@@ -1934,7 +1934,7 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         // search is DELETED from the serve path. A hint miss (no servable
         // run in the window) falls to the next rung honestly; a claim miss
         // (racing mutation) re-asks once, then falls through.
-        for (int attempt = 0; attempt < 2; ++attempt) {
+        for (int attempt = 0; attempt < 1; ++attempt) {
             const std::uintptr_t hint = g_place_hint(
                 device_, bytes, first->span(), grow == Band::Grow::Low);
             if (hint == 0) break;
@@ -1957,7 +1957,7 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         // weights ask died beside 7.2 GiB of weights-side virgin.
         const auto claim_hinted = [&](Band& b, bool low) -> std::optional<Span> {
             if (g_place_hint == nullptr) return std::nullopt;
-            for (int attempt = 0; attempt < 2; ++attempt) {
+            for (int attempt = 0; attempt < 1; ++attempt) {
                 const std::uintptr_t hint =
                     g_place_hint(device_, bytes, b.span(), low);
                 if (hint == 0) break;
@@ -1989,7 +1989,7 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             const Span virgin{weights_.span().base + weights_.bump(),
                               weights_.headroom()};
             if (virgin.bytes >= bytes && g_place_hint != nullptr) {
-                for (int attempt = 0; attempt < 2; ++attempt) {
+                for (int attempt = 0; attempt < 1; ++attempt) {
                     const std::uintptr_t hint =
                         g_place_hint(device_, bytes, virgin, /*low=*/true);
                     if (hint == 0) break;
@@ -2012,7 +2012,7 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         // 2d: the post-reap retry places through the Ledger too.
         const auto claim_in = [&](Band& b, bool low) -> std::optional<Span> {
             if (g_place_hint == nullptr) return std::nullopt;
-            for (int attempt = 0; attempt < 2; ++attempt) {
+            for (int attempt = 0; attempt < 1; ++attempt) {
                 const std::uintptr_t hint =
                     g_place_hint(device_, bytes, b.span(), low);
                 if (hint == 0) break;

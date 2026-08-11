@@ -88,6 +88,66 @@ void copy_one(torch::Tensor& dst,
     stats.bytes_copied += static_cast<std::size_t>(upload_src->nbytes());
 }
 
+// §5.4 D25 — coalesced super-block uploads. A checkpoint's load is
+// thousands of small tensors; one DMA each pays per-transfer setup that
+// dwarfs the bytes. Small same-device tensors pack into a 32 MiB host
+// slab, ride ONE copy_h2d into a device scratch, then scatter with
+// device-side async copies (cheap launches, no PCIe setup). Large
+// tensors keep the direct pipelined path. Scratches stay alive in the
+// caller until the copy stream syncs — the D2Ds are ordered on it.
+struct SlabPacker {
+    static constexpr std::size_t kSmall = std::size_t(4) << 20;
+    static constexpr std::size_t kSlab  = std::size_t(32) << 20;
+    struct Ent { void* dst; std::size_t off, n; };
+
+    std::vector<std::uint8_t> host;
+    std::vector<Ent>          ents;
+    int                       device = -1;
+    cudaStream_t              stream{};
+    std::vector<torch::Tensor>& keep_alive;
+    std::uint64_t             slabs = 0, packed = 0;
+
+    explicit SlabPacker(std::vector<torch::Tensor>& keep) : keep_alive(keep) {}
+
+    bool add(torch::Tensor& dst, const torch::Tensor& src, LoadStats& stats) {
+        const std::size_t n = static_cast<std::size_t>(src.nbytes());
+        if (n > kSmall || !dst.is_contiguous() || !src.is_contiguous())
+            return false;
+        const int dev = dst.device().index();
+        if (device >= 0 && dev != device) flush();
+        device = dev;
+        stream = at::cuda::getCurrentCUDAStream(dev).stream();
+        if (host.size() + n > kSlab) flush();
+        const std::size_t off = host.size();
+        host.resize(off + n);
+        std::memcpy(host.data() + off, src.data_ptr(), n);
+        ents.push_back({dst.data_ptr(), off, n});
+        stats.bytes_copied += n;
+        ++packed;
+        return true;
+    }
+
+    void flush() {
+        if (ents.empty()) { host.clear(); return; }
+        auto scratch = torch::empty(
+            {static_cast<long>(host.size())},
+            torch::TensorOptions()
+                .dtype(torch::kUInt8)
+                .device(torch::Device(torch::kCUDA,
+                                      static_cast<c10::DeviceIndex>(device))));
+        PinnedStagingRing::instance().copy_h2d(
+            scratch.data_ptr(), host.data(), host.size(), stream, device);
+        auto* base = static_cast<std::uint8_t*>(scratch.data_ptr());
+        for (const auto& e : ents)
+            cudaMemcpyAsync(e.dst, base + e.off, e.n,
+                            cudaMemcpyDeviceToDevice, stream);
+        keep_alive.push_back(std::move(scratch));
+        ++slabs;
+        host.clear();
+        ents.clear();
+    }
+};
+
 }  // namespace
 
 Weights::Weights(std::string label,
@@ -152,6 +212,18 @@ LoadStats Weights::load_into(torch::nn::Module& module,
         copy_guard.emplace(*copy_stream);
     }
 
+    std::vector<torch::Tensor> slab_scratches;
+    SlabPacker packer(slab_scratches);
+    const auto load_one = [&](torch::Tensor& t, const torch::Tensor& src,
+                              const std::string& name) {
+        // Packable: CUDA target, matching shape+dtype, small, contiguous.
+        if (t.device().is_cuda() && shapes_equal(src.sizes(), t.sizes()) &&
+            src.scalar_type() == t.scalar_type() &&
+            packer.add(t, src, stats))
+            return;
+        copy_one(t, src, target_dtype, name, stats);
+    };
+
     for (const auto& kv : module.named_parameters(/*recurse=*/true)) {
         const std::string& name = kv.key();
         torch::Tensor t = kv.value();
@@ -160,7 +232,7 @@ LoadStats Weights::load_into(torch::nn::Module& module,
             stats.missing.push_back(name);
             continue;
         }
-        copy_one(t, *src, target_dtype, name, stats);
+        load_one(t, *src, name);
         consumed.insert(name);
         ++stats.params_loaded;
     }
@@ -173,10 +245,11 @@ LoadStats Weights::load_into(torch::nn::Module& module,
             stats.missing.push_back(name);
             continue;
         }
-        copy_one(t, *src, target_dtype, name, stats);
+        load_one(t, *src, name);
         consumed.insert(name);
         ++stats.buffers_loaded;
     }
+    packer.flush();
 
     if (copy_stream.has_value()) {
         cudaStreamSynchronize(copy_stream->stream());

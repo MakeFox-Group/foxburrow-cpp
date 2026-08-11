@@ -1393,14 +1393,27 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             // the 32 GiB card gets ~960 MiB instead of 256.
             const std::size_t floor_reserve = per_device.auto_reserve;
             const std::size_t scaled = tot / 32;                 // ~3% of the card
-            const std::size_t reserve = std::max(floor_reserve, scaled);
+            // §5.1.3 MEASURED bootstrap reserve: (tot − fr) at carve IS this
+            // card's materialized context+overhead — a measurement, not a
+            // class guess. Post-carve foreign growth observed on the video
+            // card class (context 260→715 MiB across a mixed session, NVENC
+            // sessions ≤ 32 MiB measured, driver pools) is covered by a
+            // flat 512 MiB on top of it. Runs 168-170 measured driver-free
+            // pinned at 3-9 MiB under video with the formula reserve alone —
+            // the max() of all three is what keeps the fence honest.
+            const std::size_t measured_ctx = (tot > fr) ? (tot - fr) : 0;
+            const std::size_t measured_reserve =
+                measured_ctx + (std::size_t(512) << 20);
+            const std::size_t reserve =
+                std::max({floor_reserve, scaled, measured_reserve});
             req.capacity = (fr > reserve) ? (fr - reserve) : 0;
             req.capacity &= ~((std::size_t(256) << 20) - 1);
             if (req.capacity < (std::size_t(512) << 20)) req.capacity = std::size_t(512) << 20;
             spdlog::info("[fb-carve] dev={} auto-size: free {} MiB - {} MiB reserve "
-                         "(floor {} MiB, {}% of {} MiB card) => {} MiB",
+                         "(floor {} MiB, 3% {} MiB, measured ctx {} MiB + 512) "
+                         "=> {} MiB",
                          dev, fr >> 20, reserve >> 20, floor_reserve >> 20,
-                         3, tot >> 20, req.capacity >> 20);
+                         scaled >> 20, measured_ctx >> 20, req.capacity >> 20);
 
             // BANDS SCALE WITH THIS CARD, like the capacity above them. The
             // caller sized the bands from the fleet-minimum arena (the request

@@ -1404,6 +1404,24 @@ tiers:
    measured advertisement, priority classes, whole-queue class order).
    Post-plan polish only: full job_value_ms tick ordering; a codified
    producer registry.
+   HONEST SLOTS SUPERSESSION (2026-08-11, see
+   .claude/plans/reactive-skipping-truffle.md): prod traffic proved the
+   per-capability count advertisement (D14) cannot meet the owner's
+   requirements (advertise only what admission grants; ≤2s wait then
+   bounce; no starvation). REPLACED by wire v2 slot-groups —
+   Dispatcher::slot_groups() advertises one accept-gated opening per
+   card whose caps are the families whose typical footprint fits live
+   book headroom; the 2s gate now BOUNCES (ErrorClass::Capacity) instead
+   of a legacy-net fallthrough; a 500ms hold-down + AIMD learner
+   ([slot-learn]) correct over/under-promises from measured bounces; bot
+   demand hints drive a drain rule ([slot-drain]) so a starving family
+   is never left queued while a capable card churns other work. The old
+   per-cap `slots` object stays emitted ALONGSIDE slots_v2 until the
+   fleet consumes v2; then the legacy path (build_slots_json per-family
+   entries, bot BurrowFreeSlots* overloads) is deleted. This makes
+   job_value_ms tick-ordering moot: the BOT holds the queue now, so
+   whole-queue value ordering is the bot's dispatch sort, not the
+   burrow's — CLOSED on the burrow side.
    2d UNBLOCK NOTE: the 'fleet on flags first' precondition is
    OBSOLETE — the flags are deleted, no fb_alloc_source=arena box can
    exist. 2d's gate is now ONLY clean placer windows (run183 PASS,

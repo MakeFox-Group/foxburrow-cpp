@@ -1762,23 +1762,11 @@ int main(int argc, char** argv) {
         fb::FbCudaAllocator::set_use_slots(ini.defaults.fb_arena_slots);
         // P2 admission authority ([defaults] fb_planner = shadow|authority).
         foxburrow::planner_set_authority(ini.defaults.fb_planner == "authority");
-        // Step d map source ([defaults] fb_map_source = tracer|ledger).
-        foxburrow::set_map_source_ledger(ini.defaults.fb_map_source == "ledger");
-        // D18: Tracer retirement, guarded — off with a tracer-sourced map
-        // would blind the authoritative map, so the coupling is enforced,
-        // not documented-only.
-        if (ini.defaults.fb_tracer == "off") {
-            if (ini.defaults.fb_map_source == "ledger") {
-                fb::Tracer::instance().set_enabled(false);
-                spdlog::warn("[fb-alloc] Tracer DISABLED (fb_tracer=off, "
-                             "D18): per-op accounting mutexes retired; map "
-                             "and live_peak serve from the shadow Ledger");
-            } else {
-                spdlog::warn("[fb-alloc] fb_tracer=off IGNORED: requires "
-                             "fb_map_source=ledger (the authoritative map "
-                             "would go dark) — Tracer stays on");
-            }
-        }
+        // P6 steps d + D18, UNCONDITIONAL since the demolition: the map
+        // serves from the shadow Ledger and the Tracer's per-op accounting
+        // mutexes are retired (fb_map_source / fb_tracer deleted with the
+        // branches they gated).
+        fb::Tracer::instance().set_enabled(false);
 
         // Keep slot tenancy and ledger residency ONE fact.
         //
@@ -1863,26 +1851,21 @@ int main(int argc, char** argv) {
                               "stock allocation on that card", oc.device, oc.detail);
             }
         }
-        // P6 slot-pin authority ([defaults] fb_slot_pins = ledger): the
-        // hook answers from the shadow's owner-audited pins; armed only by
-        // the flag, and the install is unconditional so the hook exists
-        // whenever someone arms it later.
+        // P6 slot authority, UNCONDITIONAL since the demolition: pins,
+        // occupancy and generation answer from the shadow's owner-audited
+        // view (fb_slot_pins retired after the derive-ab windows; slot
+        // state remains scoring shadow until its own deletion step).
         fb::set_slot_pin_authority(
             [](int dev, const std::string& tenant) {
                 return fb::FbCudaAllocator::shadow_tenant_pinned(dev, tenant);
             },
-            ini.defaults.fb_slot_pins == "ledger");
+            true);
         fb::set_slot_occupancy_authority(
             [](int dev, const std::string& tenant) -> std::uint64_t {
                 return fb::FbCudaAllocator::shadow_tenant_bytes(dev, tenant);
             },
-            ini.defaults.fb_slot_pins == "ledger");
-        fb::FbCudaAllocator::set_slot_authority_ledger(
-            ini.defaults.fb_slot_pins == "ledger");
-        if (ini.defaults.fb_slot_pins == "ledger")
-            spdlog::warn("[fb-alloc] slot pin+occupancy+generation AUTHORITY "
-                         "= LEDGER (fb_slot_pins; slot state remains scoring "
-                         "shadow)");
+            true);
+        fb::FbCudaAllocator::set_slot_authority_ledger(true);
         // Test hook (AFTER carve — the counter lives on the arena): fake the
         // D52 dying-device signal on one card so the poison→offline
         // announcement (and later the quiesce sequence) can be demonstrated

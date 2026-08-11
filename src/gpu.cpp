@@ -373,136 +373,23 @@ void log_vram_inventory(int device, const char* why) {
 // Step d map-source switch ([defaults] fb_map_source): default false =
 // Tracer renders the authoritative map; true = the shadow Ledger does.
 // Flipped only by config, only after the map-ab gate's window is clean.
-static std::atomic<bool> g_map_from_ledger{false};
-bool map_source_is_ledger() {
-    return g_map_from_ledger.load(std::memory_order_acquire);
-}
-void set_map_source_ledger(bool on) {
-    g_map_from_ledger.store(on, std::memory_order_release);
-    if (on)
-        spdlog::warn("[map] authoritative VRAM map source = LEDGER "
-                     "(fb_map_source; Tracer rendering retired on this box)");
-}
 
 std::vector<std::string> vram_map_lines(int device) {
     std::vector<std::string> out;
     Gpu& card = Gpus::instance().card(device);
     auto* arena = card.arena();
-    if (g_map_from_ledger.load(std::memory_order_acquire)) {
-        // Header for format parity with the Tracer rendering.
-        const std::size_t carve_mb =
-            (arena != nullptr && arena->carved()) ? arena->span().bytes >> 20
-                                                  : 0;
-        out.push_back("VRAM dev=" + std::to_string(device) +
-                      " (left to right, carve " + std::to_string(carve_mb) +
-                      " MiB, LEDGER source) is holding:");
-        auto lines = fb::FbCudaAllocator::shadow_map_lines(device);
-        out.insert(out.end(), std::make_move_iterator(lines.begin()),
-                   std::make_move_iterator(lines.end()));
-        return out;
-    }
-    if (arena == nullptr || !arena->carved()) {
-        out.push_back("(no arena on this device)");
-        return out;
-    }
-    const fb::Span carve = arena->span();
-    auto blocks  = fb::Tracer::instance().address_map(device);
-    auto pending = arena->pending_spans();
-    std::sort(pending.begin(), pending.end(),
-              [](const fb::Span& a, const fb::Span& b) { return a.base < b.base; });
-
-    out.push_back("VRAM dev=" + std::to_string(device) + " (left to right, carve " +
-                  std::to_string(carve.bytes >> 20) + " MiB) is holding:");
-
-    std::size_t coalesce_bytes_ = 0, coalesce_n_ = 0;
-    auto emit = [&](const std::string& name, std::size_t bytes,
-                    const std::string& extra = {}) {
-        if (bytes == 0) return;
-        char buf[64];
-        if (bytes >= (1u << 30))
-            std::snprintf(buf, sizeof buf, "%.1fgb", bytes / 1073741824.0);
-        else if (bytes >= (1u << 20))
-            std::snprintf(buf, sizeof buf, "%zumb", bytes >> 20);
-        else
-            std::snprintf(buf, sizeof buf, "%zukb", bytes >> 10);
-        // Coalesce runs of the same label (interleaved pending_free blocks,
-        // alternating hole/pending dust) into one line with a count — the map
-        // should read as a shape, not as 40 lines of 40mb.
-        if (!out.empty()) {
-            const std::string& prev = out.back();
-            const auto eq = prev.find('=');
-            if (eq != std::string::npos &&
-                prev.compare(0, eq, "  " + name) == 0) {
-                coalesce_bytes_ += bytes;
-                ++coalesce_n_;
-                char cb[96];
-                if (coalesce_bytes_ >= (1u << 30))
-                    std::snprintf(cb, sizeof cb, "%.1fgb (%zu chunks)",
-                                  coalesce_bytes_ / 1073741824.0, coalesce_n_);
-                else
-                    std::snprintf(cb, sizeof cb, "%zumb (%zu chunks)",
-                                  coalesce_bytes_ >> 20, coalesce_n_);
-                out.back() = "  " + name + "=" + cb + extra;
-                return;
-            }
-        }
-        coalesce_bytes_ = bytes;
-        coalesce_n_     = 1;
-        out.push_back("  " + name + "=" + buf + extra);
-    };
-
-    // Walk the carve; consume tracer extents and pending spans in address
-    // order; gaps between them are free holes.
-    std::size_t bi = 0, pi = 0;
-    std::uintptr_t cur = carve.base;
-    const std::uintptr_t end = carve.end();
-    while (cur < end) {
-        // Skip pending spans that ended before cur (overlap consumed).
-        while (pi < pending.size() && pending[pi].end() <= cur) ++pi;
-        while (bi < blocks.size() && blocks[bi].off + blocks[bi].bytes <= cur) ++bi;
-        const std::uintptr_t next_b =
-            bi < blocks.size() ? blocks[bi].off : end;
-        const std::uintptr_t next_p =
-            pi < pending.size() ? pending[pi].base : end;
-        if (cur < next_b && cur < next_p) {
-            // A hole until whichever comes first.
-            const std::uintptr_t stop = std::min({next_b, next_p, end});
-            emit("free_space_hole", stop - cur);
-            cur = stop;
-            continue;
-        }
-        if (next_p <= next_b && pi < pending.size()) {
-            const auto& p = pending[pi];
-            const std::uintptr_t stop = std::min<std::uintptr_t>(p.end(), end);
-            emit("pending_free", stop - std::max(cur, p.base));
-            cur = stop;
-            ++pi;
-            continue;
-        }
-        const auto& b = blocks[bi];
-        std::string extra;
-        if (auto o = b.obj.lock()) {
-            // The REAL object: a Stage shows its progress so eviction policy
-            // (and the operator) can see "almost done — wait, don't kill".
-            if (auto* st = dynamic_cast<const Stage*>(o.get())) {
-                char pb[32];
-                std::snprintf(pb, sizeof pb, " (progress %.0f%%)",
-                              st->progress_pct());
-                extra = pb;
-            }
-        }
-        extra += std::string(" [") + fb::lifetime_name(b.lt) + "]";
-        const std::uintptr_t stop =
-            std::min<std::uintptr_t>(b.off + b.bytes, end);
-        emit(b.owner, stop - std::max(cur, b.off), extra);
-        cur = stop;
-        ++bi;
-        if (out.size() > 220) {
-            out.push_back("  ... (+" + std::to_string(blocks.size() - bi) +
-                          " more extents)");
-            break;
-        }
-    }
+    // P6 step d, UNCONDITIONAL since the demolition: the map serves from
+    // the shadow Ledger (fb_map_source retired; the Tracer rendering it
+    // replaced is deleted below it).
+    const std::size_t carve_mb =
+        (arena != nullptr && arena->carved()) ? arena->span().bytes >> 20
+                                              : 0;
+    out.push_back("VRAM dev=" + std::to_string(device) +
+                  " (left to right, carve " + std::to_string(carve_mb) +
+                  " MiB, LEDGER source) is holding:");
+    auto lines = fb::FbCudaAllocator::shadow_map_lines(device);
+    out.insert(out.end(), std::make_move_iterator(lines.begin()),
+               std::make_move_iterator(lines.end()));
     return out;
 }
 

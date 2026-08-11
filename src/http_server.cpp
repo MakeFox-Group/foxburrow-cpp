@@ -4918,10 +4918,9 @@ void handle_one_request(
                         // P6 step c endpoint: under the ledger map source the
                         // slot view IS the map's named weight extents; the
                         // arena-side textual report retires with the Tracer.
-                        j["slot_report"] = foxburrow::map_source_is_ledger()
-                            ? "(retired — slots are the map's named weight "
-                              "extents under the ledger source)"
-                            : a->slot_report();
+                        j["slot_report"] =
+                            "(retired — slots are the map's named weight "
+                            "extents under the ledger source)";
                         j["all_pinned"]  = a->all_pinned();
                         const auto ss = a->stream_stats();
                         j["stream"] = {

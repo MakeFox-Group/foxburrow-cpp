@@ -489,25 +489,6 @@ struct DefaultsConfig {
     // (and later the quiesce sequence) can be exercised on healthy hardware.
     // -1 (default) = off. Never set in production.
     int fb_simulate_poison_device = -1;
-    // [defaults] fb_map_source — which accountant renders the authoritative
-    // VRAM map (Tracer→Ledger step d, per TRACER_TO_LEDGER.md): "tracer"
-    // (default) or "ledger" (the shadow's carve-domain walk). Flip only after
-    // the map-ab gate shows zero PERSISTENT DIVERGENCE across the soak
-    // window; map_shadow in /vram previews the ledger rendering either way.
-    std::string fb_map_source = "tracer";
-    // [defaults] fb_tracer — D18's retirement switch: "off" disables the
-    // Tracer's always-on per-op mutex accounting once its consumers have
-    // moved (the map to the shadow Ledger, live_peak to live_peak_carve).
-    // Guarded at startup: off REQUIRES fb_map_source=ledger, else the
-    // authoritative map would go dark; violations warn and force on.
-    // Flip only after the [map-ab]/[peak-ab] window is clean.
-    std::string fb_tracer = "on";
-    // [defaults] fb_slot_pins — the first slot-authority flip: "ledger"
-    // makes plan_fill's refill refusal obey the Ledger's owner-audited pin
-    // view (fed by the same residency propagation as slot pins; derive-ab
-    // scored the views identical pre-flip; disagreements post-flip log
-    // loudly with the slot count as scoring shadow). Default "slot".
-    std::string fb_slot_pins = "slot";
 
     // [defaults] fb_arena_mib — bytes to carve per card when fb_allocator=own.
     //

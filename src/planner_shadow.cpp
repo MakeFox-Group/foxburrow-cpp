@@ -145,7 +145,20 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
 
     const std::string tag = std::string(family ? family : "?") + "/" +
                             (stage ? stage : "?");
-    auto adm = s.book.request(tag, ws, ws, planner::Priority::Normal);
+    // §5.2 priority classes at ADMISSION (replaces the video-preemption
+    // special case's justification): a video-class job is atomic and
+    // multi-stage — once admitted its stages must keep granting ahead of
+    // newly-arriving image work, or the fleet pays the destroy-and-requeue
+    // choreography runs 167-170 measured. The book's pump is class-ordered
+    // with no overtaking within a class, so this single classification IS
+    // the priority mechanism.
+    const bool video_class =
+        family != nullptr && (std::string_view(family) == "ltx" ||
+                              std::string_view(family) == "anima" ||
+                              std::string_view(family) == "h3");
+    auto adm = s.book.request(tag, ws, ws,
+                              video_class ? planner::Priority::Video
+                                          : planner::Priority::Normal);
     // The grant (or queue position) is HELD until the stage's TenancyPins
     // release it — real lifetimes are what make the would-queue divergence
     // meaningful when lanes actually contend. Structural refusals mint no

@@ -4,6 +4,7 @@
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/planner_shadow.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/pipeline.hpp"        // §7.10.7 generate_params_can_batch (fusion predicate)
@@ -308,6 +309,37 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         }
     }
     if (model.empty()) model = fam;
+
+    // ---- HEADROOM GATE (owner requirement 2026-08-11) --------------------
+    // Reject a job the card cannot seat RIGHT NOW so it goes BACK to the bot
+    // (reassign) instead of piling onto a full card — the 3+-distinct-UNet
+    // pileup that produced the OOM avalanche → displaced-handle → NaN under
+    // blind over-submission (wsmix --parallel 4). This is the daemon
+    // ENFORCING its own advertisement: planner_headroom is exactly what
+    // slot_groups() advertises with, so a job only lands when a slot was
+    // really open.
+    //
+    // Why this does NOT re-wedge the burrow like the old byte gate: that gate
+    // DEFERRED (kept re-offering locally) against seatable_bytes(), which
+    // pinned at a constant when pins didn't release — a permanent local
+    // refusal. This REJECTS (the call site fails the stage → reassign, the
+    // job LEAVES), and planner_headroom tracks the BOOK (in-flight stage
+    // grants), which release when stages complete. A full card frees, its
+    // headroom rises, and the re-queued job lands. Idle resident weights are
+    // NOT charged (they aren't book-granted, so they're evictable) — a card
+    // holding only its last job's unpinned model still admits the next one.
+    {
+        const int dev = card.device().index();
+        const std::size_t head = foxburrow::planner_headroom(dev);
+        const std::size_t need = foxburrow::planner_family_working_set(dev, fam.c_str());
+        if (head > 0 && head < need) {
+            spdlog::info("[admit-reject] dev={} {} headroom {} MiB < need {} MiB "
+                         "— reassign (card at capacity)", dev, fam,
+                         head >> 20, need >> 20);
+            return false;
+        }
+    }
+
     card.commit_job(pj->id(), 0, fam, model);
     return true;
 }

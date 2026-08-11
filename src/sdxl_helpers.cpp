@@ -226,11 +226,34 @@ torch::Tensor sdxl_vae_decode_to_image(
             return result;
         };
         // Reduce (T, B) on OOM. Returns false when nothing left to try.
+        //
+        // NOT blind halving any more (run207: each churn-race event cost
+        // 2-4 full OOM throws walking B/2 steps whose dominant tensor
+        // scales with T, not B). After stepping, keep stepping until the
+        // formula peak fits the arena's CURRENT largest run — the same
+        // contiguity figure the selector consulted, refreshed at the
+        // moment of failure. One throw per event, and the retry lands a
+        // config that fits NOW.
         auto reduce_config = [&]() -> bool {
-            if (cur_B > 1) { cur_B = std::max(1, cur_B / 2); return true; }
-            if (cur_T == 0) { cur_T = 64; return true; }   // no-tile → tile
-            if (cur_T > 32) { cur_T /= 2; return true; }
-            return false;
+            const auto step = [&]() -> bool {
+                if (cur_B > 1) { cur_B = std::max(1, cur_B / 2); return true; }
+                if (cur_T == 0) { cur_T = 64; return true; }   // no-tile → tile
+                if (cur_T > 32) { cur_T /= 2; return true; }
+                return false;
+            };
+            if (!step()) return false;
+            if (mgr.device().is_cuda()) {
+                const std::size_t contig = mgr.card().arena_max_contiguous();
+                while (cost_formulas::sdxl_vae_decode_activation_bytes(
+                           out_h / 8, out_w / 8, cur_T, cur_B, c10::kHalf) +
+                           cost_formulas::sdxl_vae_decode_activation_bytes(
+                               out_h / 8, out_w / 8, cur_T, cur_B, c10::kHalf) /
+                               10 >
+                       contig) {
+                    if (!step()) break;   // smallest config: try it anyway
+                }
+            }
+            return true;
         };
         bool done = false;
         while (!done) {

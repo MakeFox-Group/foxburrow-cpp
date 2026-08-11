@@ -1185,6 +1185,7 @@ void Gpu::start_nvml_probe() {
         // serving; today stock legitimately grows and shrinks with arena
         // misses, so only the floor is armed.
         auto last_fence_warn = std::chrono::steady_clock::time_point{};
+        auto last_drift_warn = std::chrono::steady_clock::time_point{};
 
         while (!nvml_stop_.load(std::memory_order_acquire)) {
             unsigned int temp = 0;
@@ -1315,6 +1316,40 @@ void Gpu::start_nvml_probe() {
                                      "driver-side allocation — an NVENC session, context "
                                      "growth — will fail in the foreign code, not ours.",
                                      cuda_index_, free_b >> 20, total_b >> 20);
+                    }
+                }
+                // §5.1.3 foreign-fence WATCHDOG (reconcile, not just floor):
+                // outside the carve the driver should hold total − carve −
+                // modeled-reserve. Persistent shortfall means something
+                // un-modeled is growing in the foreign region — the drift
+                // the fence exists to make LOUD instead of silently eating
+                // the reserve until a session open dies.
+                if (total_b > 0) {
+                    const auto* ar =
+                        fb::FbCudaAllocator::instance().arena(cuda_index_);
+                    const std::size_t carve =
+                        (ar != nullptr && ar->carved()) ? ar->span().bytes : 0;
+                    constexpr std::size_t kDriftSlack = 256ull << 20;
+                    const std::size_t modeled =
+                        carve + reserved_vram_bytes() + kDriftSlack;
+                    if (carve > 0 && total_b > modeled &&
+                        free_b < total_b - modeled) {
+                        const auto tnow = std::chrono::steady_clock::now();
+                        if (last_drift_warn.time_since_epoch().count() == 0 ||
+                            tnow - last_drift_warn >=
+                                std::chrono::seconds(120)) {
+                            last_drift_warn = tnow;
+                            spdlog::error(
+                                "[cuda:{}] FOREIGN DRIFT: driver-free {} MiB "
+                                "but the model says >= {} MiB should be free "
+                                "(total {} − carve {} − reserve+slack {}). "
+                                "Un-modeled foreign growth of ~{} MiB is "
+                                "eating the fence.",
+                                cuda_index_, free_b >> 20,
+                                (total_b - modeled) >> 20, total_b >> 20,
+                                carve >> 20, (modeled - carve) >> 20,
+                                ((total_b - modeled) - free_b) >> 20);
+                        }
                     }
                 }
             }

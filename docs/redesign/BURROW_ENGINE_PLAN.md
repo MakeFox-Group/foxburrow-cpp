@@ -1372,11 +1372,14 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    argmax); per-family advertisement (D14) IS
    planner_measured_feasible_pixels folded with the formula per card
    (dispatcher.cpp:2663); priority classes LIVE (780b49e). TRUE
-   REMAINDER: (a) whole-queue ordering — job_value_ms exists in
-   value_scorer.hpp but has NO caller; wire it into the ready-pool
-   dispatch order; (b) lookahead prefetch — idle link + absent
-   components for a QUEUED stage => backfill ahead of need (the block
-   prefetcher is the stream half; checkpoint masters are the gap).
+   Whole-queue CLASS ordering LIVE (9a1c0bf: the accept sweep
+   considers the ready snapshot video-class-first — the same order the
+   book's pump grants, so the two authorities see the queue
+   identically; serving clean on run182). REMAINDER: (a) full
+   job_value_ms ordering when per-job candidate scoring moves into the
+   driver tick; (b) lookahead prefetch — idle link + absent components
+   for a QUEUED stage => backfill ahead of need (block prefetcher is
+   the stream half; checkpoint masters are the gap).
 5. DONE (ba92be8): host-pool eviction score carries restore cost —
    prio x age_rank x log2(1 + bytes/64MiB).
 6. §5.4 TransferEngine — D24 DONE (42f41cb: load_into rides a pool

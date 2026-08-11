@@ -444,6 +444,8 @@ void shadow_settle(int device, std::uintptr_t base) {
 
 }  // namespace
 
+std::array<std::atomic<int>, kMaxDevices> g_pool_window{};
+
 FbCudaAllocator& FbCudaAllocator::instance() {
     // Deliberately leaked. torch freezes raw_deleter() into every DataPtr as a
     // bare function pointer that is never re-resolved, and DataPtrs are
@@ -775,7 +777,12 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
             // residency authority (steps 6-7) GpuLedger evicts using stock's
             // accounting and goes blind the moment weights stop coming from
             // stock. See config.hpp for the measurements.
-            const Lifetime lt = LifetimeScope::current();
+            Lifetime lt = LifetimeScope::current();
+            // D37: inside a graph-capture pool window, a would-be transient
+            // is graph-private. Pool never resets at stage boundaries.
+            if (lt == Lifetime::Transient &&
+                g_pool_window[dev].load(std::memory_order_acquire) > 0)
+                lt = Lifetime::Pool;
             const bool ours =
                 (lt == Lifetime::Transient || lt == Lifetime::Job ||
                  lt == Lifetime::Workspace || lt == Lifetime::Pool) ||
@@ -1223,9 +1230,22 @@ tc::SnapshotInfo FbCudaAllocator::snapshot(c10::MempoolId_t mempool_id,
 
 void FbCudaAllocator::beginAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t id,
                                           std::function<bool(cudaStream_t)> filter) {
+    // D37: a capture-to-pool window is open on this device. Allocations made
+    // inside it are graph-private — they must NOT be served as stage-boundary
+    // -resettable transients (the graph replays against those addresses long
+    // after the stage that captured them ended). allocate() promotes
+    // Transient→Pool while the counter is nonzero.
+    if (device >= 0 && device < kMaxDevices) {
+        if (g_pool_window[device].fetch_add(1, std::memory_order_acq_rel) == 0)
+            spdlog::info("[fb-alloc] dev={} graph-capture pool window OPEN — "
+                         "transients promoted to Pool lifetime (D37)",
+                         static_cast<int>(device));
+    }
     if (fallback_ != nullptr) fallback_->beginAllocateToPool(device, id, std::move(filter));
 }
 void FbCudaAllocator::endAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t id) {
+    if (device >= 0 && device < kMaxDevices)
+        g_pool_window[device].fetch_sub(1, std::memory_order_acq_rel);
     if (fallback_ != nullptr) fallback_->endAllocateToPool(device, id);
 }
 void FbCudaAllocator::markCaptureBegin(c10::DeviceIndex device) {

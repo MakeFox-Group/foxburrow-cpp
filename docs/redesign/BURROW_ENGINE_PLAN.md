@@ -1353,13 +1353,12 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    return bytes without a deallocate settle, so a waiting shadow
    double-books — run176 measured 24 unknown-frees/4 overlaps in
    minutes. The placer discounts by the scalar instead.)
-2. LIVE (2a e075103, 2b 5dc69cb, 2c 5496127): Ledger-as-placer — the
-   shadow led peeks (window-restricted, high-direction), Band::claim_at
-   executes, failed claims fall back to the band search; middle AND
-   per-lifetime bands (Workspace/Job/no-lane Transient). Serving on
-   run179 with zero divergences/overlaps. REMAINING 2d (window-gated by
-   doctrine): slot-struct deletion + Arena placement-search deletion
-   once [alloc-outcomes]/verdict windows are clean under the placer.
+2. DONE (2a e075103, 2b 5dc69cb, 2c 5496127, slot-authority
+   deletion f1d8c84, search deletion 081d419): the Ledger places,
+   bands execute claims; plan_fill's slot-side fallbacks and the
+   runtime band searches are DELETED (Band::alloc survives only for
+   carve-time placement). Window price paid: run183 + run184
+   consecutive all-gates PASS.
 3. DONE: measured bootstrap reserve (d3d6b5d — max(floor, 3%%, carve-time
    measured ctx + 512 MiB); dev=1 fence grew 292 MiB, the margin runs
    168-170 lacked); NVENC session floor 320→32 MiB per measurement
@@ -1412,9 +1411,8 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    complete, zero deadline misses: the class-ordered admission absorbs
    what the live racing admission dropped. ITEM 7 COMPLETE (per-stage
    DB peak export is a refinement, not a gap).
-8. Fleet flip (operator-paired): deploy this binary to sucrose/maltose
-   (no flags needed — the deploy IS the flip), makefoxsrv restart,
-   profiler backport.
+(Item 8 removed from this ledger by owner directive 2026-08-11:
+   rollout beyond this box is out of the plan's scope.)
 
 ### P6 — Demolition
 Old arena policy, ladders, backstops, byte-gate remnants, tracer, static
@@ -1430,7 +1428,7 @@ Exit: acceptance suite (§10) green for one production week.
   on ONE unified key space. fb_map_source / fb_tracer /
   fb_alloc_source / fb_slot_pins no longer exist; fleet INIs naming
   them load unchanged (unknown keys ignored), so the next fleet
-  deploy of this binary IS the flip. Orphan sweep: map-ab comparator
+  rollout is out of scope. Orphan sweep: map-ab comparator
   (tautology), slot_report, Tracer::address_map deleted. First full
   verdict on the demolition build: all twelve gates PASS (run175).
   REMAINING in P6: slot-struct deletion + arena placement search
@@ -1455,8 +1453,8 @@ Exit: acceptance suite (§10) green for one production week.
   derived-state window, both judged by window_verdict; the deletion
   commits also require the FLEET on the flags first (removing the
   arena path breaks `fb_alloc_source=arena` boxes).
-- OPERATOR-GATED: makefoxsrv restart (B-list + `capacity` class),
-  fleet profiler backport, 16 GB ring-binding hardware.
+- (Rollout beyond this box removed from scope by owner directive
+  2026-08-11.)
 - SATURATION-EVENT TAXONOMY (2026-08-10 soaks, runs 167–170; the live
   motivation for §5.2 priority classes, each with [stock-oom]
   forensics):

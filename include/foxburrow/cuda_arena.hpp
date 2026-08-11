@@ -570,6 +570,13 @@ public:
         std::size_t   job_band     = 0;
         std::size_t   pool_reserve = 0;
         std::size_t   workspace    = 0;
+        // Explicit weights-band size. 0 = auto (a fraction of the remainder).
+        // Set large on a VIDEO card so the ~12-15 GiB DiT gets its OWN
+        // contiguous band instead of sharing the middle, where the text
+        // encoder's load/evict churn + workspaces fragment away the contiguous
+        // run its slot needs (run240: video starved, DiT scattered to 928
+        // chunks). Image UNets fit the big band fine, so image is not starved.
+        std::size_t   weights_band = 0;
         // capacity == 0 means "size this card from its OWN free memory, less
         // auto_reserve". The band sizes above stay fleet-wide -- they are sized
         // for a typical stage, which is not a per-card notion -- but the arena

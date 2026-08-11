@@ -1881,7 +1881,15 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     // Same reasoning as the bands above: a hint, not a budget. Weights that
     // exceed it spill into the middle, which is the shared pool.
     const std::size_t between   = hi - lo;
-    const std::size_t w_bytes   = align_up(between / 8);
+    // req.weights_band, when set, pins the weights side to an explicit size --
+    // used on a VIDEO card to give the ~12-15 GiB DiT its OWN contiguous band
+    // so the text-encoder's load/evict churn in the middle can't fragment away
+    // the run its per-tensor load needs. Clamp so the middle can never vanish
+    // (keep at least a quarter of the remainder for transient/activation work).
+    std::size_t w_bytes = align_up(between / 8);
+    if (req.weights_band != 0) {
+        w_bytes = align_up(std::min(req.weights_band, between - between / 4));
+    }
     weights_ = Band(Span{lo, w_bytes}, "weights");
     lo += w_bytes;
 

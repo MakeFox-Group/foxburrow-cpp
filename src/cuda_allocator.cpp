@@ -1588,6 +1588,20 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             req.job_band     = std::min<std::size_t>(req.capacity / 48,  192ull << 20);
             req.pool_reserve = std::min<std::size_t>(req.capacity / 96,  128ull << 20);
             req.workspace    = std::min<std::size_t>(req.capacity / 96,  128ull << 20);
+
+            // VIDEO-CLASS card: only a large card can host an H3/LTX DiT
+            // (~12-15 GiB, loaded per-tensor). Give it a weights band big
+            // enough to hold the whole DiT contiguously, so the text encoder's
+            // load/evict churn in the middle can't fragment away the run the
+            // DiT's slot needs (run240: video starved, DiT scattered to 928
+            // chunks, dit_sample OOM'd every time). Half the card fits the
+            // largest DiT with margin; the DiT's own activation + a resident
+            // image UNet still fit the middle, so image is not starved. Small
+            // cards (which can't run video) keep the auto between/8 share.
+            if (req.capacity >= (std::size_t(24) << 30)) {
+                req.weights_band = std::min<std::size_t>(req.capacity / 2,
+                                                         std::size_t(15872) << 20);
+            }
         }
 
         void* base = nullptr;

@@ -964,6 +964,34 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                             || ot.find("sample")  != std::string_view::npos;
             if (heavy) {
                 const int dev = g.cuda_index();
+                // CROSS-CLASS EXCLUSION (mirror of co_resident_admit / slot_groups):
+                // never place a heavy VIDEO stage on a card holding big-image
+                // work, nor a heavy IMAGE stage on a card running video. A video
+                // DiT needs a contiguous ~14 GiB slot that co-resident image work
+                // fragments away (run236). A mobile stage bypasses co_resident_admit,
+                // so it is re-checked here. Defer → the stage re-pools and lands on
+                // a same-class (or empty) card; the video job's own stages stay on
+                // its dedicated home card and are never deferred by this.
+                {
+                    const auto sfam = sch.model_ref.family;
+                    if (sfam != ModelFamily::Unknown) {
+                        const bool s_video = family_is_video(sfam);
+                        bool card_video = false, card_big_image = false;
+                        for (const auto& [cf, cm] : g.committed_slots()) {
+                            (void)cm;
+                            const auto cfam = family_from_string(cf);
+                            if (cfam == ModelFamily::Unknown) continue;
+                            if (family_is_video(cfam)) card_video = true;
+                            else                       card_big_image = true;
+                        }
+                        if ((s_video && card_big_image) || (!s_video && card_video)) {
+                            deferred_busy = true;
+                            last_reason = lane_tag(gpus, static_cast<int>(i))
+                                        + " video/image class exclusion (transient)";
+                            continue;
+                        }
+                    }
+                }
                 const std::size_t ceil = foxburrow::planner_discounted_ceiling(dev);
                 if (ceil > 0) {
                     // Headroom = discounted ceiling less one working set per

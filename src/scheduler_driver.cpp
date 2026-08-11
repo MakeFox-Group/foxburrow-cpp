@@ -243,6 +243,46 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         }
     }
 
+    // ---- VIDEO / BIG-IMAGE CARD EXCLUSION --------------------------------
+    //
+    // A video DiT loads ~12-15 GiB as ONE contiguous slot (begin_weight_fill).
+    // Co-resident big-image work (an SDXL/anima UNet, ~10 GiB) fragments the
+    // card so plan_fill can't reserve that span — the DiT then scatters into
+    // hundreds of pinned chunks and OOMs on its own activation (run236). Video
+    // and big generate work therefore MAY NOT share a card: a video job needs
+    // the card free of big-image work, and big-image is kept off a card running
+    // video. The drain rule stops feeding big-image to a card a queued video
+    // needs, so it clears and the video admits; existing work finishes on its
+    // own. Small ops (upscale/bgremove/vlm/tag — Unknown family, <1 GiB) don't
+    // fragment and are exempt. Reject-not-defer: the job returns to the bot.
+    {
+        const auto inc_fam = family_from_string(fam);
+        if (inc_fam != ModelFamily::Unknown) {   // a real generate family, not a small op
+            const bool inc_video = family_is_video(inc_fam);
+            bool has_video = false, has_big_image = false;
+            for (const auto& [cf, cm] : card.committed_slots()) {
+                (void)cm;
+                const auto cfam = family_from_string(cf);
+                if (cfam == ModelFamily::Unknown) continue;   // small op — ignore
+                if (family_is_video(cfam)) has_video = true;
+                else                       has_big_image = true;
+            }
+            if (inc_video && has_big_image) {
+                spdlog::info("[co-residency] reject VIDEO job {} on cuda:{} — card "
+                             "holds big-image work; a video DiT needs a dedicated "
+                             "card (reassign, drain will clear it)",
+                             pj->id(), card.cuda_index());
+                return false;
+            }
+            if (!inc_video && has_video) {
+                spdlog::info("[co-residency] reject image job {} on cuda:{} — card "
+                             "is running video (reassign)",
+                             pj->id(), card.cuda_index());
+                return false;
+            }
+        }
+    }
+
     // ---- THE BYTE GATE (plan step 6, item 6) -----------------------------
     //
     // The per-type caps above bound each FAMILY and nothing bounds their SUM.

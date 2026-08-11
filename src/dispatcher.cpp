@@ -2496,6 +2496,21 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
             headroom = ceil > used ? ceil - used : 0;
         }
 
+        // VIDEO / BIG-IMAGE EXCLUSION (mirror of co_resident_admit): a card
+        // committed to a video job advertises NO big-image caps and vice versa,
+        // so the bot never offers work admission will bounce — video and big
+        // generate work must not share a card (a video DiT needs a contiguous
+        // ~14 GiB slot that co-resident image work fragments away, run236).
+        // Small ops (Unknown family, <1 GiB) don't fragment and are exempt.
+        bool card_has_video = false, card_has_big_image = false;
+        for (const auto& [cf, cm] : card.committed_slots()) {
+            (void)cm;
+            const auto cfam = family_from_string(cf);
+            if (cfam == ModelFamily::Unknown) continue;
+            if (family_is_video(cfam)) card_has_video = true;
+            else                       card_has_big_image = true;
+        }
+
         std::vector<std::string> caps;
         for (const auto& cap : foxburrow::slot_capabilities()) {
             if (foxburrow::conditional_capabilities().count(cap)
@@ -2527,6 +2542,13 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
                 continue;
             // Video GROUP cap: one video job per card across engines.
             const auto famv = family_from_string(fam_key);
+            // Cross-class exclusion: no big-image on a video card, no video on a
+            // big-image card (small ops — Unknown — are exempt).
+            if (famv != ModelFamily::Unknown) {
+                const bool cap_video = family_is_video(famv);
+                if (cap_video && card_has_big_image) continue;
+                if (!cap_video && card_has_video)    continue;
+            }
             if (family_is_video(famv)) {
                 const int glim = card.max_parallel_for("video");
                 if (glim >= 0) {

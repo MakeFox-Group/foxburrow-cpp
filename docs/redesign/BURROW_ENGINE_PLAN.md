@@ -1371,8 +1371,10 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    prefetch, per-family advertisement (D14).
 5. DONE (ba92be8): host-pool eviction score carries restore cost —
    prio x age_rank x log2(1 + bytes/64MiB).
-6. §5.4 TransferEngine: per-lane copy streams (D24), coalesced
-   super-block uploads.
+6. §5.4 TransferEngine — D24 DONE (42f41cb: load_into rides a pool
+   copy stream, proven end-to-end on run180). REMAINING: D25 coalesced
+   super-block uploads (one DMA per staged super-block instead of one
+   copy_h2d per named tensor, src/weights.cpp copy loop).
 7. §10 replay harness: mock-kernel executor over prod queue_stages at
    1000×, every §6/§7 incident a named regression test.
 8. Fleet flip (operator-paired): deploy this binary to sucrose/maltose

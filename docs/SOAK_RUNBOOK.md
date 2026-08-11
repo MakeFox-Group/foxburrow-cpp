@@ -1,0 +1,95 @@
+# Soak runbook — driving and judging a foxburrowd stress soak
+
+For any operator (human or model) running bulk soak/stress testing on
+glucose. Everything here is the distilled practice of runs 167–208.
+
+## Start a soak
+
+```bash
+# daemon (always a fresh runNNN.log; never reuse a log)
+cd ~/dev/foxburrow-cpp && nohup ./build/foxburrowd --config foxburrow.ini > ~/dev/tmp/runNNN.log 2>&1 &
+
+# load — ONLY through the WebSocket harness (owner doctrine: never via
+# makefoxsrv or the shared MariaDB)
+cd ~/dev/tmp && nohup python3 wsmix.py --minutes 240 --parallel 4 --video-share 0.12 --seed NNNN > wsmixNNN.out 2>&1 &
+```
+
+Boot is healthy when `grep -c "cuBLAS workspace warmed" runNNN.log` prints 5.
+
+## The health check (run every few minutes)
+
+```bash
+L=~/dev/tmp/runNNN.log; echo "jobs=$(grep -c '\[rtt\]' $L) \
+NaN=$(grep -c 'mean=nan' $L) OVERLAP=$(grep -c 'OVERLAP' $L) \
+OOM=$(grep -ciE 'CUDA out of memory|ALLOCATOR OOM about to throw' $L) \
+dead=$(grep -c 'failing with the OOM error' $L) \
+div=$(grep -c 'DIVERGENCE' $L) tripwire=$(grep -c 'tripwire' $L) \
+stall=$(grep -c 'STALL' $L)"
+```
+
+Full gate ruling: `bash bin/window_verdict.sh` (exit 0 = all gates pass).
+A background recorder appends verdicts to `~/dev/tmp/window_verdicts.log`
+every 15 min — its FAIL on a <10-job young log is a floor artifact, not a
+finding.
+
+## Reading the counters
+
+STOP-AND-ESCALATE immediately (do not keep soaking, do not "fix" unless
+you are equipped for allocator surgery — owner rule: issues must be
+FIXED, and a wrong fix here is corruption):
+
+- `NaN > 0` or `tripwire > 0` — corruption class. The enforcement makes
+  the stage fail and retry; ANY occurrence is still a finding.
+- `OVERLAP > 0` — the arena handed the same bytes to two tensors
+  (arena_verify assertion; currently armed via `arena_verify = true` in
+  foxburrow.ini).
+- `div > 0` — shadow-ledger structural divergence (double-serve or
+  missed free).
+- `dead > 0` — a job failed to the wire.
+- jobs flat for >10 min with GPUs <5% util AND no checkpoint
+  parse/load lines at the log tail — wedge. Grab stacks BEFORE killing:
+  `eu-stack -p $(pgrep -x foxburrowd) > wedge.txt`.
+- Stage watchdog "force-failed wedged job" or denoise `done in` over
+  ~120 s repeatedly — throughput collapse class.
+
+KNOWN-ABSORBED (note, keep soaking; only escalate if the RATE grows
+run-over-run):
+
+- OOM throws with `dead=0` — decode-tile churn races; the ladder
+  re-selects against fresh contiguity (308db54) so expect ~1 throw per
+  saturation event, not bursts.
+- `STALL` warnings that clear while jobs progress — video grants
+  serializing on the single video card; topology, not defect.
+- SLOW rtt during video windows — priority classes make image jobs wait.
+
+## Expectations under the power caps (5090 400 W, 4070S 100 W)
+
+- sdxl denoise ~7–35 s; checkpoint load ~1.4–2.5 s; video dit 1.5–4 min.
+- Timing budgets in the log ("<<< SLOW") predate the caps; ignore the
+  label, watch the trend.
+
+## After a crash or power event
+
+`find build -name "*.o" -size 0 -delete` before rebuilding — a
+mid-write power loss leaves zero-byte objects ninja will trust
+(happened 2026-08-11, sdxl_helpers.cpp.o).
+
+## Current instrumentation state
+
+- `arena_verify = true` and the [place-ab] 1-in-256 sampler are armed
+  (test knobs; revert `arena_verify` before perf-baseline runs).
+- Stream-affinity is recorded on EVERY arena serve path; the vram
+  endpoint's `stream.immediate` should stay ~0. If it climbs, a serve
+  path is missing `record_use` — that exact gap caused the NaN class
+  (25c038e).
+
+## What extensive testing still owes (as of 2026-08-11 07:00)
+
+1. Long-horizon churn past 2.5 h (the compaction fix's untested
+   boundary — run201 collapsed there).
+2. Few-hundred-job NaN exposure with verify armed.
+3. Tile-ladder throw-rate under saturation (expect ~1/event).
+4. fb_arena_weights (weights-from-carve) beyond its first hour.
+5. Dozens of video storms over the grant-exclusion + priority +
+   death-door stack.
+6. Re-baselined timings under the power caps.

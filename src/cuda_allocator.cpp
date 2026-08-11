@@ -1017,6 +1017,38 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // the measurement that decides who is right at THIS call
                 // site: [settle-rescue] logs every recovery, and zero
                 // recoveries across clean windows deletes the block.
+                // DEATH-DOOR BLOCKING SETTLE for large asks. The
+                // non-blocking sweep below only queries retired events; the
+                // burst class measured on runs 201-203 is a decode tile
+                // ~10 MiB short of the largest run while GIGABYTES sit
+                // parked behind kernels that are still running (5440 MiB
+                // ledger vs 1134 servable). settle_pending's refuted
+                // hypothesis was about blocking at RECLAIM time — on every
+                // reclaim, holding the arena lock. This is the last
+                // instruction before an OOM throw, it is bounded (one
+                // sync per stream front, lock released across the wait),
+                // and the alternative is a stage failure.
+                if (n >= (std::size_t(256) << 20)) {
+                    if (const std::size_t waited = a->settle_wait();
+                        waited > 0) {
+                        if (auto sp = a->allocate(n, lt, current_lane())) {
+                            spdlog::info(
+                                "[settle-rescue] dev={} lane={} {} MiB served "
+                                "after BLOCKING settle of {} MiB (the throw "
+                                "was one kernel away)",
+                                dev, current_lane(), n >> 20, waited >> 20);
+                            Tracer::instance().on_alloc(dev, current_lane(),
+                                                        lt, sp->base, n);
+                            shadow_mint(a, sp->base, sp->bytes, lt,
+                                        current_lane());
+                            return c10::DataPtr(
+                                sp->ptr(), sp->ptr(),
+                                &FbCudaAllocator::release_arena,
+                                c10::Device(c10::DeviceType::CUDA,
+                                            static_cast<c10::DeviceIndex>(dev)));
+                        }
+                    }
+                }
                 if (const std::size_t rescued = a->settle_pending();
                     rescued > 0) {
                     if (auto sp = a->allocate(n, lt, current_lane())) {

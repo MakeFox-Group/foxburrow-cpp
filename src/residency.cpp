@@ -430,6 +430,26 @@ std::uint64_t CardResidency::tenant_generation(TenantId t) const {
         if (it == s.rows.end()) return 0;
         tenant = it->second.e.tenant;
     }
+    // Third read transfer (P6 slot authority): under fb_slot_pins=ledger the
+    // refill-detection generation comes from the Ledger (bumped by
+    // mark_refilled at the wholesale mirror), with the slot's own gen as
+    // scoring shadow — a disagreement is a refill one side missed.
+    if (fb::FbCudaAllocator::slot_authority_ledger()) {
+        const auto led =
+            fb::FbCudaAllocator::shadow_tenant_generation(device_, tenant);
+        if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
+            const auto slot = a->tenant_generation(tenant);
+            static std::atomic<std::uint64_t> disagreements{0};
+            if (led != slot && slot != 0) {
+                const auto n = ++disagreements;
+                if (n <= 8 || (n & 0x3Fu) == 0)
+                    spdlog::warn("[derive-ab] dev={} GENERATION "
+                                 "DISAGREEMENT on '{}': ledger={} slot={}",
+                                 device_, tenant, led, slot);
+            }
+        }
+        return led;
+    }
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_))
         return a->tenant_generation(tenant);
     return 0;

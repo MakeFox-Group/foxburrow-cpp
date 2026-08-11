@@ -113,6 +113,16 @@ public:
                                                    const std::string& tenant);
     [[nodiscard]] static std::uint64_t
     shadow_tenant_bytes(int device, const std::string& tenant);
+    [[nodiscard]] static std::uint64_t
+    shadow_tenant_generation(int device, const std::string& tenant);
+    // Whether the slot-authority family (fb_slot_pins=ledger) is armed —
+    // residency's generation read consults this to pick its source.
+    [[nodiscard]] static bool slot_authority_ledger() noexcept {
+        return slot_auth_ledger_;
+    }
+    static void set_slot_authority_ledger(bool on) noexcept {
+        slot_auth_ledger_ = on;
+    }
     // P6 §5.5 LaneHeap shadow score: {served, escalated} transient replays —
     // escalated = the heap (at today's lane-band size) would have needed a
     // Ledger re-grant. The binding's go/no-go number.
@@ -256,6 +266,7 @@ private:
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_falls_{};
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_bytes_{};
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_ledger_would_fit_{};
+    static inline std::atomic<bool> slot_auth_ledger_{false};
     ArenaTable                           table_;
     tc::CUDAAllocator*                   fallback_ = nullptr;
     std::array<std::size_t, kMaxDevices> workspace_grant_{};

@@ -288,8 +288,14 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
                     }
                     s.tombstones.emplace(va, r.len);
                 }
-                for (const auto t : victims)
+                for (const auto t : victims) {
                     (void)s.led->retire_tenant(t);
+                    // Generation continuity for the third read transfer:
+                    // the refill is exactly what mark_refilled records, and
+                    // the tenant row survives retire (bytes zero, id kept),
+                    // so ledger generations track refills like slot gens.
+                    s.led->mark_refilled(t);
+                }
                 if (vt != 0) {
                     const auto post = s.led->tenant_bytes(vt);
                     spdlog::info("[slot-ab] dev={} refill: tenant {} "
@@ -484,6 +490,16 @@ std::uint64_t FbCudaAllocator::shadow_tenant_bytes(int device,
     if (!s.led) return 0;
     auto it = s.tenants_by_name.find(tenant);
     return it != s.tenants_by_name.end() ? s.led->tenant_bytes(it->second) : 0;
+}
+
+std::uint64_t
+FbCudaAllocator::shadow_tenant_generation(int device,
+                                          const std::string& tenant) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) return 0;
+    auto it = s.tenants_by_name.find(tenant);
+    return it != s.tenants_by_name.end() ? s.led->generation(it->second) : 0;
 }
 
 bool FbCudaAllocator::shadow_tenant_pinned(int device,

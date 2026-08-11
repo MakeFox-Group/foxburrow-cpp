@@ -57,6 +57,14 @@ public:
     const std::string& label() const noexcept { return label_; }
     c10::ScalarType    dtype() const noexcept { return dtype_; }
 
+    // ONE key space (mirrors ComponentModel's override): the owner name is
+    // the residency composition from the registration strings, so Ledger
+    // lookups keyed by residency tenants ('label.clip_l') hit these
+    // components instead of missing on the enum spelling.
+    [[nodiscard]] std::string alloc_owner_name() const override {
+        return component_tenant(label_, subkind_);
+    }
+
 protected:
     DeviceCopy materialise(Gpu& g) override;
 
@@ -121,6 +129,12 @@ public:
 
     const std::string& label() const noexcept { return label_; }
     const std::string& bake_sig() const noexcept { return bake_sig_; }
+
+    // ONE key space — see ClipModel above; a UNet's subkind is always
+    // 'unet', the same string residency registers.
+    [[nodiscard]] std::string alloc_owner_name() const override {
+        return component_tenant(label_, "unet");
+    }
 
 protected:
     DeviceCopy materialise(Gpu& g) override;

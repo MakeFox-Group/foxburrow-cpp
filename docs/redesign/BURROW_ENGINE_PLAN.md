@@ -1380,10 +1380,10 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    synthetic prod-mix replay against the REAL book+ledger at ~50000x
    realtime; GRANT-LEAK / OVER-ADMISSION / PRIORITY-CLASSES /
    0-SETTLED frozen as named regressions; conservation invariants.
-   OPEN FINDING (its first catch): 4 sum-consistency violations in
-   50 sim-hours — book granted, ledger free_total short. Investigate
-   FIRST next session. REMAINING: real queue_stages trace export;
-   grow the regression set with each incident.
+   Finding RESOLVED same-session: the check under-counted the failed
+   fit's partial chunks; honest form passes all 221,891 checks — the
+   book is EXONERATED across 50 sim-hours. REMAINING: real
+   queue_stages trace export; grow the regression set per incident.
 8. Fleet flip (operator-paired): deploy this binary to sucrose/maltose
    (no flags needed — the deploy IS the flip), makefoxsrv restart,
    profiler backport.

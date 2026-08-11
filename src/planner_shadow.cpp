@@ -14,6 +14,7 @@
 #include "foxburrow/planner_shadow.hpp"
 
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/profile_store.hpp"
 #include "foxburrow/reservation.hpp"
 
@@ -124,7 +125,16 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
     // the sum-of-reservations check could never fire. The whole point is to
     // let granted_ (measured peaks) accumulate against a fixed ceiling and
     // catch the over-commit the per-instant `available` view hides.
-    const std::size_t ceiling = card.arena_total_vram();
+    std::size_t ceiling = card.arena_total_vram();
+    // Settle-discount at ADMISSION (the taxonomy's standing lesson, applied
+    // at the gate itself): bytes whose DataPtr died but whose stream events
+    // have not retired are NOT servable this instant, and admitting against
+    // them is how a granted stage still OOMs (run183: 31 MiB ask, arena 18
+    // MiB real, ledger claiming 1641 MiB — all parked). The book's contract
+    // makes the shrink safe: grants already made are never revoked.
+    const std::size_t unsettled =
+        fb::FbCudaAllocator::shadow_unsettled_bytes(device);
+    ceiling -= std::min(ceiling, unsettled);
     s.book.set_budget({ceiling, ceiling});
 
     // Reserve against the MEASURED peak, not the declared figure. The live

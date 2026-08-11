@@ -408,14 +408,12 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
         }
         return;
     }
-    // PARK at death, SETTLE on notify — now with FULL settle coverage:
-    // per-address notifies at both deallocate legs AND the span notify at
-    // every span-shaped return (slot reap, ring release), which is the
-    // coverage whose absence refuted this twice (runs 176/192). Parked
-    // bytes are neither free nor peekable, so hints answer claimable
-    // bytes only.
-    (void)s.led->park_free(it->second.ext,
-                           static_cast<std::uint64_t>(addr));
+    // DEATH-TIME led frees — final, by measurement three times over:
+    // strict settle (run176), park/settle (run192), park with span
+    // coverage (run195: corruption — 4 NaN + tripwire). The led's placer
+    // view over-promises only inside the settle window; claims refuse
+    // there and the ladder serves. That trade is the measured optimum.
+    s.led->free(it->second.ext);
     s.settle_wait[addr] = it->second.ext;
     if (const auto ln = static_cast<std::size_t>(it->second.lane);
         ln < ShadowDomain::kWmLanes)
@@ -488,27 +486,22 @@ void shadow_settle_span(int device, std::uintptr_t base, std::size_t len) {
     for (auto it = s.settle_wait.begin(); it != s.settle_wait.end();) {
         const auto a = s.base + it->second.off;
         if (a >= base && a < end) {
-            (void)s.led->settle(static_cast<std::uint64_t>(it->first));
             it = s.settle_wait.erase(it);
         } else ++it;
     }
-    for (auto it = s.live.begin(); it != s.live.end();) {
-        if (it->first >= base && it->first < end) {
-            s.led->free(it->second.ext);
-            ++s.tombstones[it->first];
-            it = s.live.erase(it);
-        } else ++it;
-    }
+    // LIVE extents in a returned span are NOT force-freed: run195 measured
+    // the consequence as corruption (4 NaN + a tripwire in 10 jobs — hints
+    // re-served bytes residual readers still held). A live extent under a
+    // reaped span surfaces later as a divergence log, which is a tripwire,
+    // not a corruption.
 }
 
 void shadow_settle(int device, std::uintptr_t base) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) return;
-    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end()) {
-        (void)s.led->settle(static_cast<std::uint64_t>(base));
+    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end())
         s.settle_wait.erase(it);
-    }
 }
 
 }  // namespace

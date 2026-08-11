@@ -72,5 +72,24 @@ earns the seat.
 3. MEASURED (run197): 10 jobs, ZERO OOM / dead / claim-miss /
    divergence / NaN / tripwire — better than the pre-deletion
    baseline. Windows banking under the verdict recorder.
-4. Remaining polish: the led-peek tripwire ([place-ab] scored) and the
-   dead hint-claim-miss loop removal ride the next natural commit.
+4. DONE (c69445f): [place-ab] tripwire — the led's placement opinion
+   sampled 1-in-256 against the band's, logged, never served.
+
+## Convergence: the allocator's cost and fragmentation bills (runs 198-204)
+
+Making the band the placer moved TWO properties the deleted search had
+been carrying silently. Both were found by soak and closed forward:
+
+| run | symptom | cause | fix |
+|-----|---------|-------|-----|
+| 198–200 | ready-pool stalls, 120 s gate timeouts on an idle card | `live_peak_carve` measures co-resident carve live, so text_encode "measured" 12.4 GiB vs 1.9 declared and book-filled the card | image-class measured ws capped at 3x declared (6acfe47); video keeps uncapped (D55) |
+| 199 | same stalls under long video | uncapped settle-discount collapsed the admission budget for a video stage's whole runtime | discount capped at ¼ card (7825d2e) |
+| 201 | denoise 79–568 s, watchdog-failed job | `Band::place` scanned every freed block in every bucket, and `rebuild_index_` ran O(blocks_) per free over a vector that only grew | first-fit (ddd81e6), then compaction when tombstones dominate (40642a0) |
+| 202 | 65 OOM throws in 10 jobs, middle's largest run down to 450 MiB | pure first-fit fragments — best-fit was what kept runs whole | bounded best-fit, ≤32 candidates (4a03de5) |
+| 203 | absorbed OOM bursts at saturation, 135+ jobs at the session's best throughput | decode tiles ~10 MiB short while gigabytes sat parked behind running kernels | death-door blocking settle for ≥256 MiB asks (08fb5d0) |
+| 204 | — | — | 37+ jobs, ZERO OOM, zero dead, zero divergence, zero rescues needed |
+
+The lesson worth keeping: a search that is deleted still has to have its
+PROPERTIES re-implemented. Best-fit was fragmentation policy; the
+per-free index rebuild was affordable only while the block vector was
+bounded. Both were invisible until the thing that bounded them was gone.

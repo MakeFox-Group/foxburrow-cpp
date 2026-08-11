@@ -399,9 +399,15 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
         }
         return;
     }
-    // Defer the Ledger free to the arena's settle instant. Everything else
-    // (watermarks, heap replay, live map) still updates at DataPtr death —
-    // those model the GPU-side program, not servable bytes.
+    // The Ledger frees at DataPtr death (program order — the arena's own
+    // evict paths return bytes without a deallocate settle, so a strictly
+    // settle-time mirror double-books; measured live within minutes as
+    // overlap divergences on run176). settle_wait instead MEASURES the
+    // freed-but-unsettled window: the extent stays recorded until the
+    // arena's settle-notify, and shadow_unsettled_bytes() is the exact
+    // discount a Ledger-as-placer must apply to free_contiguous before
+    // admitting against it.
+    s.led->free(it->second.ext);
     s.settle_wait[addr] = it->second.ext;
     if (const auto ln = static_cast<std::size_t>(it->second.lane);
         ln < ShadowDomain::kWmLanes)
@@ -432,10 +438,8 @@ void shadow_settle(int device, std::uintptr_t base) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) return;
-    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end()) {
-        s.led->free(it->second);
+    if (auto it = s.settle_wait.find(base); it != s.settle_wait.end())
         s.settle_wait.erase(it);
-    }
 }
 
 }  // namespace
@@ -447,6 +451,14 @@ FbCudaAllocator& FbCudaAllocator::instance() {
     // allocator would make those frees run against a dead `this`.
     static FbCudaAllocator* p = new FbCudaAllocator();
     return *p;
+}
+
+std::uint64_t FbCudaAllocator::shadow_unsettled_bytes(int device) {
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::uint64_t b = 0;
+    for (const auto& kv : s.settle_wait) b += kv.second.len;
+    return b;
 }
 
 AllocatorMode FbCudaAllocator::mode() noexcept { return g_mode; }

@@ -101,6 +101,10 @@ public:
                 stock_oom_[device].load(std::memory_order_relaxed)};
     }
     static std::uint64_t shadow_free_contiguous(int device);
+    // Freed-but-unsettled bytes (DataPtr dead, stream events not yet
+    // retired): the exact optimism in free_contiguous at this instant, and
+    // the discount a Ledger-as-placer applies before admitting (MUST 1-2).
+    static std::uint64_t shadow_unsettled_bytes(int device);
     // Derived-state prerequisite (P6): residency pins reach the shadow's
     // tenants (same tenant string keys both), so a Ledger-side pin check
     // can answer what the slot table's pins_ answers today. Owner-audited

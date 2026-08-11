@@ -157,11 +157,6 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
     // it would make every future instance of the stage structurally refused
     // forever. Treat it as no-data and fall back to the declared figure; real
     // completable-run samples will displace the residue as they accumulate.
-    if (measured > ceiling) measured = 0;
-    const std::size_t ws = std::max(need_bytes, measured);
-
-    const std::string tag = std::string(family ? family : "?") + "/" +
-                            (stage ? stage : "?");
     // §5.2 priority classes at ADMISSION (replaces the video-preemption
     // special case's justification): a video-class job is atomic and
     // multi-stage — once admitted its stages must keep granting ahead of
@@ -173,6 +168,21 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
         family != nullptr && (std::string_view(family) == "ltx" ||
                               std::string_view(family) == "anima" ||
                               std::string_view(family) == "h3");
+    if (measured > ceiling) measured = 0;
+    // CONTAMINATION GUARD (run199 stall): live_peak_carve measures the
+    // carve's co-resident live, so a small stage bracketed beside a big
+    // neighbour inherits the card — text_encode 'measured' 12.4 GiB
+    // against 1.9 declared, and three such stages book-filled an idle
+    // card into 120 s gate timeouts. Image-class stages cap the measured
+    // override at 3x declared (their declares are honest); video-class
+    // keeps the uncapped measured — D55's under-declaration is exactly
+    // the case the measured figure exists to catch.
+    if (!video_class && need_bytes > 0)
+        measured = std::min(measured, need_bytes * 3);
+    const std::size_t ws = std::max(need_bytes, measured);
+
+    const std::string tag = std::string(family ? family : "?") + "/" +
+                            (stage ? stage : "?");
     auto adm = s.book.request(tag, ws, ws,
                               video_class ? planner::Priority::Video
                                           : planner::Priority::Normal);

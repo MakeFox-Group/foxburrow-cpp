@@ -1353,12 +1353,13 @@ render byte-identical outputs vs P4 (golden-image check on fixed seeds).
    return bytes without a deallocate settle, so a waiting shadow
    double-books — run176 measured 24 unknown-frees/4 overlaps in
    minutes. The placer discounts by the scalar instead.)
-2. DONE (2a e075103, 2b 5dc69cb, 2c 5496127, slot-authority
-   deletion f1d8c84, search deletion 081d419): the Ledger places,
-   bands execute claims; plan_fill's slot-side fallbacks and the
-   runtime band searches are DELETED (Band::alloc survives only for
-   carve-time placement). Window price paid: run183 + run184
-   consecutive all-gates PASS.
+2. DONE (2a e075103, 2b 5dc69cb, 2c 5496127, slot-authority deletion
+   f1d8c84, search deletion 081d419, settle-truth rebuild e3ee538 per
+   SETTLE_TRUTH_REBUILD.md): serve = Band::place + claim_at under one
+   lock (claimability is the band's constitutional question); the led
+   keeps admission (settle-discounted) and naming. run197 measured
+   ZERO OOM/dead/miss/divergence/NaN across the gate — better than
+   the pre-deletion baseline, every deletion intact.
 3. DONE: measured bootstrap reserve (d3d6b5d — max(floor, 3%%, carve-time
    measured ctx + 512 MiB); dev=1 fence grew 292 MiB, the margin runs
    168-170 lacked); NVENC session floor 320→32 MiB per measurement

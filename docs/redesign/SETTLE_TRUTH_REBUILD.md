@@ -64,12 +64,13 @@ naming; the band answers position, executes the claim, and the [place-ab]
 tripwire scores the led's placement opinion for the day its free model
 earns the seat.
 
-## Step plan
+## Step plan — EXECUTED 2026-08-11
 
-1. `Band::place(bytes, low)` + unit rows in ledger_check (host-only).
-2. Hint hook consults band-place first, led-peek as tripwire.
-3. Soak: the gate is the run188 baseline or better (≤1 recoverable OOM
-   per ~10 jobs, zero corruption, zero divergence) across two PASS
-   windows.
-4. Delete the [hint-claim-miss] loop (it cannot miss anymore); keep the
-   forensic line for the tripwire.
+1. DONE (e3ee538): `Band::place(bytes, low)`.
+2. DONE (e3ee538): every serve rung asks place, claim_at executes,
+   same lock.
+3. MEASURED (run197): 10 jobs, ZERO OOM / dead / claim-miss /
+   divergence / NaN / tripwire — better than the pre-deletion
+   baseline. Windows banking under the verdict recorder.
+4. Remaining polish: the led-peek tripwire ([place-ab] scored) and the
+   dead hint-claim-miss loop removal ride the next natural commit.

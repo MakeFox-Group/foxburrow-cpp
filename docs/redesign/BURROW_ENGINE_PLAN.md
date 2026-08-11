@@ -1339,12 +1339,19 @@ tables, and every P1–P4 config switch removed. One path.
 Exit: acceptance suite (§10) green for one production week.
 
 **P6 state (2026-08-10, measured — glucose runs the end-state stack):**
-- LIVE under authority on the test box: ledger map (`fb_map_source`),
-  Tracer retired with carve-sourced journal (`fb_tracer`), LaneHeap v3
-  transient placement (`fb_alloc_source`; v1/v2 failures and their
-  fixes in P6_DEMOLITION_ORDER.md), all three slot reads — pins,
-  occupancy, generation — on ONE unified key space (`fb_slot_pins`;
-  key-mismatch incident and fix in the memory record).
+- UNCONDITIONAL since 2026-08-10 (flags DELETED, not just defaulted):
+  ledger map (Tracer rendering branch deleted), Tracer per-op
+  accounting off at startup, LaneHeap the only lane-transient path
+  (Band lane-serve deleted), all three slot reads Ledger-authoritative
+  on ONE unified key space. fb_map_source / fb_tracer /
+  fb_alloc_source / fb_slot_pins no longer exist; fleet INIs naming
+  them load unchanged (unknown keys ignored), so the next fleet
+  deploy of this binary IS the flip. Orphan sweep: map-ab comparator
+  (tautology), slot_report, Tracer::address_map deleted. First full
+  verdict on the demolition build: all twelve gates PASS (run175).
+  REMAINING in P6: slot-struct deletion + arena placement search
+  (step d — needs Ledger-as-placer with the settle-discount from the
+  saturation taxonomy below).
 - ABSORBED semantically: slot refills mirror as wholesale
   retire_tenant + full tombstoning, scored WHOLESALE-EXACT live.
 - RING BINDING DONE (2026-08-10, run172): RingSlot's inline cursor

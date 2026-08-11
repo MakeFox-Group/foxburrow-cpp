@@ -192,6 +192,18 @@ public:
 
     const std::string& label() const noexcept { return label_; }
 
+    // ONE key space. The base composes its owner name from the SUBKIND ENUM's
+    // spelling ('sdxl_clip_l'); residency composes tenants from the
+    // REGISTRATION string this instance was created with ('clip_l' for SDXL).
+    // The mismatch made every Ledger-side lookup keyed by residency tenants
+    // silently miss SDXL components — measured as GENERATION DISAGREEMENT
+    // ledger=0, which also falsified the pin transfer's clean scores. The
+    // owner name is now the exact residency composition from the exact
+    // registration strings: one spelling, everywhere, for every family.
+    [[nodiscard]] std::string alloc_owner_name() const override {
+        return component_tenant(label_, subkind_);
+    }
+
 protected:
     DeviceCopy materialise(Gpu& g) override {
         fb::AllocOwnerScope _own(this->alloc_owner_ref());

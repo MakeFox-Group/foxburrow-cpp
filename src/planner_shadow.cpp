@@ -22,9 +22,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <algorithm>
 #include <condition_variable>
 #include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace foxburrow {
@@ -33,6 +37,37 @@ namespace {
 
 // authority mode ([defaults] fb_planner = authority): queued admissions WAIT.
 std::atomic<bool> g_authority{false};
+
+// ── Gate hold-down + slot learner (B3 + B5) ─────────────────────────────
+// Per (device, family): the 500 ms hold-down after a bounce (advertisement
+// drops the family from this card until it expires so a boomeranging
+// sibling can't re-enter), and the AIMD learner's working-set inflation
+// (each bounce means we over-promised; grow the effective footprint we
+// require before advertising the family again, decaying back over ~10 min).
+struct GateFamilyState {
+    std::chrono::steady_clock::time_point hold_until{};
+    double ws_inflation = 1.0;
+    std::chrono::steady_clock::time_point inflation_at{};
+};
+std::mutex g_gate_mu;
+std::unordered_map<std::string, GateFamilyState> g_gate;   // "dev/family"
+
+std::string gate_key(int device, const char* family) {
+    return std::to_string(device) + "/" + (family ? family : "?");
+}
+
+// Decay the inflation geometrically toward 1.0 over ~10 min since it was
+// last set. Caller holds g_gate_mu.
+double decayed_inflation_locked(GateFamilyState& st,
+                                std::chrono::steady_clock::time_point now) {
+    if (st.ws_inflation <= 1.0) return 1.0;
+    const double age_s =
+        std::chrono::duration<double>(now - st.inflation_at).count();
+    constexpr double kHalfLifeS = 300.0;   // halve every 5 min
+    const double factor = std::pow(0.5, age_s / kHalfLifeS);
+    const double infl = 1.0 + (st.ws_inflation - 1.0) * factor;
+    return infl < 1.0 ? 1.0 : infl;
+}
 
 struct DomainShadow {
     std::mutex mu;
@@ -94,7 +129,102 @@ std::size_t profiled_working_set(const char* family, const char* stage,
     return fam ? fam->live_peak_p95 : 0;
 }
 
+// Conservative per-family working-set fallback when the profiler has no
+// sample yet — rough measured p95s, deliberately generous so a cold burrow
+// under-advertises rather than over-promises.
+std::size_t default_family_ws(const char* family) {
+    if (family == nullptr) return std::size_t(2) << 30;
+    const std::string_view f(family);
+    if (f == "ltx")   return std::size_t(22) << 30;
+    if (f == "h3")    return std::size_t(16) << 30;
+    if (f == "anima") return std::size_t(10) << 30;
+    if (f == "sdxl" || f == "sd15") return std::size_t(10) << 30;
+    if (f == "zimage" || f == "flux2") return std::size_t(9) << 30;
+    return std::size_t(2) << 30;   // upscale/bgremove/vlm/tag
+}
+
 }  // namespace
+
+// ── Slot-advertisement helpers (B1) ─────────────────────────────────────
+
+std::size_t planner_headroom(int device) {
+    // The discounted ceiling minus what the book has already granted — the
+    // real room a new admission has right now. Mirrors the ceiling math in
+    // planner_shadow_observe so the advertisement promises exactly what the
+    // gate will grant.
+    std::size_t ceiling = 0;
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device))
+        ceiling = a->span().bytes;
+    if (ceiling == 0) return 0;
+    const std::size_t unsettled =
+        fb::FbCudaAllocator::shadow_unsettled_bytes(device);
+    ceiling -= std::min<std::size_t>({ceiling, unsettled, ceiling / 4});
+    DomainShadow& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    const std::size_t granted = s.book.granted_bytes();
+    return ceiling > granted ? ceiling - granted : 0;
+}
+
+std::size_t planner_family_working_set(int device, const char* family) {
+    // Conservative per-family footprint for the advertisement: the profiler's
+    // worst-stage p95 (family default when unmeasured), times the learner's
+    // decayed inflation for (device, family). Residue guard: a peak larger
+    // than the card is failed-run garbage — ignore it.
+    std::size_t ws = profiled_working_set(family, nullptr, 0);
+    std::size_t ceiling = 0;
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device))
+        ceiling = a->span().bytes;
+    if (ceiling != 0 && ws > ceiling) ws = 0;
+    if (ws == 0) ws = default_family_ws(family);
+    const auto now = std::chrono::steady_clock::now();
+    double infl = 1.0;
+    {
+        std::lock_guard<std::mutex> lk(g_gate_mu);
+        auto it = g_gate.find(gate_key(device, family));
+        if (it != g_gate.end()) infl = decayed_inflation_locked(it->second, now);
+    }
+    return static_cast<std::size_t>(static_cast<double>(ws) * infl);
+}
+
+void mark_gate_bounce(int device, const char* family) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(g_gate_mu);
+    auto& st = g_gate[gate_key(device, family)];
+    // B3: 500 ms hold-down — drop this family from the card's advertisement
+    // so a boomeranging sibling can't re-enter before the bot sees the
+    // refreshed slots.
+    st.hold_until = now + std::chrono::milliseconds(500);
+    // B5 AIMD multiplicative decrease: we over-promised, so require a bigger
+    // footprint (× the current decayed value, capped) before re-advertising.
+    const double cur = decayed_inflation_locked(st, now);
+    st.ws_inflation = std::min(4.0, cur * 1.5);
+    st.inflation_at = now;
+    spdlog::info("[slot-learn] dev={} family={} bounce → hold 500ms, "
+                 "ws_inflation={:.2f}", device, family ? family : "?",
+                 st.ws_inflation);
+}
+
+bool gate_family_held_down(int device, const char* family) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(g_gate_mu);
+    auto it = g_gate.find(gate_key(device, family));
+    return it != g_gate.end() && now < it->second.hold_until;
+}
+
+void gate_learn_recover(int device, const char* family) {
+    // B5 additive recovery: demand for `family` persisted while this card sat
+    // idle and un-advertised — we under-promised. Step the inflation down.
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(g_gate_mu);
+    auto it = g_gate.find(gate_key(device, family));
+    if (it == g_gate.end()) return;
+    const double cur = decayed_inflation_locked(it->second, now);
+    if (cur <= 1.0) { it->second.ws_inflation = 1.0; return; }
+    it->second.ws_inflation = std::max(1.0, cur - 0.25);
+    it->second.inflation_at = now;
+    spdlog::info("[slot-learn] dev={} family={} recover → ws_inflation={:.2f}",
+                 device, family ? family : "?", it->second.ws_inflation);
+}
 
 std::size_t planner_measured_feasible_pixels(const char* family,
                                              std::size_t budget_bytes) {
@@ -203,16 +333,18 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
                          s.book.granted_bytes() >> 20, ceiling >> 20,
                          s.observed, s.would_queue, s.would_refuse);
         }
-        // AUTHORITY: wait for the pump to grant before the stage runs.
+        // AUTHORITY: wait briefly for the pump to grant, then BOUNCE.
         //
-        // The wait ceiling is an OWNER REQUIREMENT (2026-08-11): foxburrow
-        // may not hold work in a wait queue for more than 1-2 seconds —
-        // that is a requirements failure, not a tuning choice. The original
-        // 120 s ceiling met real prod hires traffic and every stage paid it
-        // in full; from outside the burrow read as locked up. Two seconds
-        // buys the common case (a peer stage releasing within moments); on
-        // expiry the stage proceeds under the legacy admission net, which
-        // remains the outer safety.
+        // OWNER REQUIREMENT (2026-08-11): foxburrow may not hold work in a
+        // wait queue for more than 1-2 seconds, and a job it cannot seat in
+        // that window must go BACK to the bot for reassignment — NOT run
+        // under a legacy net that could hold or OOM it. Two seconds buys the
+        // common case (a peer stage releasing within moments); on expiry we
+        // throw a Capacity-classified error the runner turns into a
+        // JobFailed{capacity} frame, and the bot re-routes (or re-queues
+        // here after its own cooldown). The B3 hold-down drops our
+        // advertisement for this family first so the same job's siblings
+        // don't boomerang straight back.
         if (allow_wait && g_authority.load(std::memory_order_relaxed)) {
             ++s.gated;
             const auto deadline = std::chrono::steady_clock::now() +
@@ -222,14 +354,27 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
             });
             if (!granted) {
                 ++s.gate_timeouts;
-                spdlog::warn("[plan-gate] dev={} {} waited 2 s without a grant "
-                             "— proceeding under the legacy net ({} gated, {} "
-                             "timeouts)", device, tag, s.gated, s.gate_timeouts);
-            } else {
-                spdlog::info("[plan-gate] dev={} {} granted after wait "
-                             "({} MiB now granted)", device, tag,
-                             s.book.granted_bytes() >> 20);
+                // Release our own queued reservation before throwing — the
+                // throw skips the caller's GrantUnwind (which never receives
+                // our verdict id), so without this the slot leaks. Wake any
+                // peer the release unblocks.
+                const auto woke = s.book.release(adm.id);
+                for (const auto w : woke) s.woke.insert(w);
+                const bool wake = !woke.empty();
+                lk.unlock();
+                if (wake) s.cv.notify_all();
+                mark_gate_bounce(device, family);   // B3 hold-down + B5 learn
+                spdlog::warn("[plan-gate] dev={} {} BOUNCED after 2 s without a "
+                             "grant — returning to the bot ({} timeouts)",
+                             device, tag, s.gate_timeouts);
+                throw std::runtime_error(
+                    "gate admission timeout: no admission grant within 2s on "
+                    "cuda:" + std::to_string(device) +
+                    " — reassign to another burrow");
             }
+            spdlog::info("[plan-gate] dev={} {} granted after wait "
+                         "({} MiB now granted)", device, tag,
+                         s.book.granted_bytes() >> 20);
         }
     } else if (adm.kind == K::Infeasible) {
         ++s.would_refuse;

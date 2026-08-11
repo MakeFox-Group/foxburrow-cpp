@@ -37,6 +37,14 @@ namespace foxburrow {
 //   - GpuFault:         CUDA/PCIe error on the GPU. GPU goes offline;
 //                       job re-queues.
 //   - Cancelled:        user-initiated cancel. Terminal, no retry.
+//   - Capacity:         the burrow ACCEPTED the job but could not seat it
+//                       within the admission-gate ceiling (~2s). Not a
+//                       defect in the job and not this card being broken —
+//                       the card is simply full right now. The bot re-routes
+//                       to another burrow (or re-queues here after a short
+//                       cooldown) with NO retry-count charge, exactly like
+//                       OutOfMemoryHard, but distinguished so the burrow's
+//                       own slot-learning can see how often it over-promised.
 //   - Unknown:          legacy / unclassified — bot treats as Retryable
 //                       once with capped backoff.
 enum class ErrorClass : std::uint8_t {
@@ -47,6 +55,7 @@ enum class ErrorClass : std::uint8_t {
     OutOfMemoryHard  = 4,
     GpuFault         = 5,
     Cancelled        = 6,
+    Capacity         = 7,
 };
 
 inline const char* to_string(ErrorClass ec) {
@@ -57,6 +66,7 @@ inline const char* to_string(ErrorClass ec) {
         case ErrorClass::OutOfMemoryHard:  return "oom_hard";
         case ErrorClass::GpuFault:         return "gpu_fault";
         case ErrorClass::Cancelled:        return "cancelled";
+        case ErrorClass::Capacity:         return "capacity";
         case ErrorClass::Unknown:
         default:                           return "unknown";
     }
@@ -92,6 +102,14 @@ inline bool is_sticky_gpu_fault(const std::string& s) {
 
 inline ErrorClass classify_error(const std::string& s) {
     if (s.find("cancel") != std::string::npos)            return ErrorClass::Cancelled;
+    // ADMISSION-GATE CAPACITY BOUNCE: the job was accepted but the planner
+    // could not seat it within the 2s ceiling — the card is full right now,
+    // not broken. MUST precede every "cuda"/device rule below (the message
+    // names "cuda:N") so a full card never reads as a GpuFault (which would
+    // down the whole burrow) or ParamInvalid (which would terminalize a
+    // perfectly good job). Distinct token so nothing else can collide.
+    if (s.find("gate admission timeout") != std::string::npos)
+                                                          return ErrorClass::Capacity;
     if (s.find("out of memory") != std::string::npos
      || s.find("OOM") != std::string::npos
      || s.find("CUDA out of memory") != std::string::npos

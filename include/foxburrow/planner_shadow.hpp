@@ -61,4 +61,28 @@ std::pair<std::size_t, std::string> planner_largest_grant(int device);
 // grant before their stage runs. Default off (shadow only).
 void planner_set_authority(bool on);
 
+// ── Slot-advertisement / gate-learning surface (Honest Slots plan) ──────
+
+// The real room a new admission has on `device` right now: the settle-
+// discounted arena ceiling minus what the book has already granted. This is
+// exactly what the gate will honour, so the advertisement can promise it.
+std::size_t planner_headroom(int device);
+
+// Conservative per-family working set the advertisement must fit before
+// offering `family` on `device` — profiler p95 (family default when
+// unmeasured), scaled by the learner's decayed over-promise inflation.
+std::size_t planner_family_working_set(int device, const char* family);
+
+// A stage bounced at the 2s gate for (device, family): arm the 500 ms
+// advertisement hold-down and step the learner's over-promise inflation up.
+void mark_gate_bounce(int device, const char* family);
+
+// True while a family is inside its post-bounce 500 ms hold-down on a card
+// (advertisement must not offer it).
+bool gate_family_held_down(int device, const char* family);
+
+// Demand for `family` persisted while `device` sat idle and un-advertised —
+// step the learner's inflation back down (we under-promised).
+void gate_learn_recover(int device, const char* family);
+
 }  // namespace foxburrow

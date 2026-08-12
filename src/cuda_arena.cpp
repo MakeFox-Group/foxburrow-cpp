@@ -1997,7 +1997,11 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     // partition (0), behaviour unchanged.
     if (req.weights_band != 0) {
         const std::size_t midcap = hi - lo;
-        middle_.set_low_reserve(align_up(midcap * 3 / 5));
+        // Measured: H3's big (>=1 GiB) activation transients fill ~9 GiB and the
+        // small churn ~3 GiB, so give the LOW/big side 4/5 of the ~14.6 GiB
+        // middle (~11.7 GiB) — enough for the big peak plus a contiguous run for
+        // the next multi-GiB intermediate — and 1/5 (~2.9 GiB) to the small side.
+        middle_.set_low_reserve(align_up(midcap * 4 / 5));
     }
 
     rep.workspace_bytes = ws.bytes;

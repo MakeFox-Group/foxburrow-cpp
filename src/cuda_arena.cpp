@@ -2084,7 +2084,18 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     // which is what lets a single large scratch request find contiguous room
     // even after gigabytes of weights have landed in the same band.
     const bool is_weighty = (lt == Lifetime::Weights || lt == Lifetime::Ring);
-    const auto grow = is_weighty ? Band::Grow::Low : Band::Grow::High;
+    // SIZE-SEGREGATED TRANSIENTS. A big activation intermediate grows from the
+    // LOW end of the middle, the small-tensor churn from the HIGH end, so the
+    // small traffic physically cannot checkerboard the contiguous run a
+    // multi-GiB tensor needs. (H3 dit_sample OOM, made visible in the transient
+    // map: the "12.6 GiB free" middle was ~11 GiB of live sub-GiB blocks with
+    // every gap < 1 GiB — no 2.4 GiB run, though the card had the room and the
+    // blocks are live tensors that cannot be moved.) Weights also grow Low, but
+    // the dedicated video weights band keeps them from overflowing into it.
+    constexpr std::size_t kBigTransient = std::size_t(1) << 30;   // 1 GiB
+    const bool big_transient = (lt == Lifetime::Transient && bytes >= kBigTransient);
+    const bool low_side = is_weighty || big_transient;
+    const auto grow = low_side ? Band::Grow::Low : Band::Grow::High;
 
     // NO PREFERRED BAND IS NOT A REFUSAL. This used to `return std::nullopt`
     // here, which conceded the request without ever looking at the middle --
@@ -2144,6 +2155,11 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         if (is_weighty) {
             if (auto s = claim_placed(weights_, /*low=*/true)) return s;
             if (auto s = claim_placed(middle_,  /*low=*/true)) return s;
+        } else if (big_transient) {
+            // Middle-first from the LOW end; weights band only if desperate (it
+            // is the DiT's dedicated band and normally full).
+            if (auto s = claim_placed(middle_,  /*low=*/true)) return s;
+            if (auto s = claim_placed(weights_, /*low=*/true)) return s;
         } else {
             if (auto s = claim_placed(middle_,  /*low=*/false)) return s;
             if (auto s = claim_placed(weights_, /*low=*/false)) return s;
@@ -2168,6 +2184,9 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             if (is_weighty) {
                 if (auto s = claim_in(weights_, true)) return s;
                 if (auto s = claim_in(middle_, true)) return s;
+            } else if (big_transient) {
+                if (auto s = claim_in(middle_, true)) return s;
+                if (auto s = claim_in(weights_, true)) return s;
             } else {
                 if (auto s = claim_in(middle_, false)) return s;
                 if (auto s = claim_in(weights_, false)) return s;

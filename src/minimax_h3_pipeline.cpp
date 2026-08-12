@@ -733,20 +733,20 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         dit_weight_bytes_ = file_bytes;
         const std::size_t blocks_bytes = df->sum_bytes_with_prefix("blocks.");
         // Reserve the bytes that ACTUALLY land on the card, not the file size.
-        // sum_bytes_with_prefix counts the unpacked tensor sizes (~19.5 GiB),
-        // but the DiT stays PACKED at ~4 bits on fp4 tensor cores -- 12.2 GiB
-        // resident (kH3DitBytesNvfp4, the same figure the scheduler's cost model
-        // uses at scheduler.cpp:625). Reserving the file figure pushed dit_need
-        // (file + 3.6 GiB activation) to ~23 GiB -- just past the book's
-        // settle-discounted ceiling (~22.5 GiB while the fresh DiT is still
-        // "unsettled") -- so EVERY H3 sample was refused and OOM-looped
-        // (run245), even with a 12+ GiB contiguous hole in the arena. Cost the
-        // card-appropriate packed footprint; a non-fp4 card dequantises to a
-        // figure that will not fit at all, which is correct (it cannot run H3).
-        const bool fp4 = device_.is_cuda()
-                      && foxburrow::nvfp4::has_nvfp4_tensorcores(device_);
-        const std::size_t dit_landed = fp4 ? vram_coeff::kH3DitBytesNvfp4
-                                           : vram_coeff::kH3DitBytesDequant;
+        // The DiT was just made resident (resident_copy above), and its packed
+        // NVFP4 footprint is far smaller than sum_bytes_with_prefix, which
+        // counts the unpacked tensor sizes: 19.5 GiB file vs 11.7 GiB resident.
+        // Reserving the file figure pushed dit_need (file + 3.6 GiB activation)
+        // to ~23 GiB -- just past the book's settle-discounted ceiling (~22.5
+        // GiB while the fresh DiT is still "unsettled") -- so EVERY H3 sample
+        // was refused and OOM-looped (run245), even though the arena had a
+        // 12+ GiB contiguous hole. Measure the resident footprint instead; fall
+        // back to the file size only if it is not yet queryable.
+        const std::size_t resident_dit = device_.is_cuda()
+            ? Gpus::instance().card(device_.index())
+                  .resident_bytes_for("H3-DiT", "h3_dit")
+            : 0;
+        const std::size_t dit_landed = resident_dit > 0 ? resident_dit : file_bytes;
         std::size_t dit_need = dit_landed + vram_coeff::kH3DitActBytes;
         {
             const std::size_t bud = device_.is_cuda()

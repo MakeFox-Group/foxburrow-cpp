@@ -732,22 +732,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         const std::size_t file_bytes = df->sum_bytes_with_prefix("");
         dit_weight_bytes_ = file_bytes;
         const std::size_t blocks_bytes = df->sum_bytes_with_prefix("blocks.");
-        // Reserve the bytes that ACTUALLY land on the card, not the file size.
-        // The DiT was just made resident (resident_copy above), and its packed
-        // NVFP4 footprint is far smaller than sum_bytes_with_prefix, which
-        // counts the unpacked tensor sizes: 19.5 GiB file vs 11.7 GiB resident.
-        // Reserving the file figure pushed dit_need (file + 3.6 GiB activation)
-        // to ~23 GiB -- just past the book's settle-discounted ceiling (~22.5
-        // GiB while the fresh DiT is still "unsettled") -- so EVERY H3 sample
-        // was refused and OOM-looped (run245), even though the arena had a
-        // 12+ GiB contiguous hole. Measure the resident footprint instead; fall
-        // back to the file size only if it is not yet queryable.
-        const std::size_t resident_dit = device_.is_cuda()
-            ? Gpus::instance().card(device_.index())
-                  .resident_bytes_for("H3-DiT", "h3_dit")
-            : 0;
-        const std::size_t dit_landed = resident_dit > 0 ? resident_dit : file_bytes;
-        std::size_t dit_need = dit_landed + vram_coeff::kH3DitActBytes;
+        std::size_t dit_need = file_bytes + vram_coeff::kH3DitActBytes;
         {
             const std::size_t bud = device_.is_cuda()
                 ? Gpus::instance().card(device_.index()).arena_total_vram() : 0;

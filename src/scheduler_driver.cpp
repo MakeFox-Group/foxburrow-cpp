@@ -264,13 +264,20 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         const auto inc_fam = family_from_string(fam);
         if (inc_fam != ModelFamily::Unknown) {   // a real generate family, not a small op
             const bool inc_video = family_is_video(inc_fam);
+            // SDXL sneaks onto a video card to fill its gaps (see
+            // family_shares_video_card): a video job reclaims the card by evicting
+            // the SDXL, and one-active-job-per-GPU already stops SDXL co-running
+            // during an ACTIVE video pipeline. So SDXL is exempt from BOTH
+            // directions of the exclusion; anima/Flux2 stay mutually exclusive.
+            const bool inc_sdxl = family_shares_video_card(inc_fam);
             bool has_video = false, has_big_image = false;
             for (const auto& [cf, cm] : card.committed_slots()) {
                 (void)cm;
                 const auto cfam = family_from_string(cf);
                 if (cfam == ModelFamily::Unknown) continue;   // small op — ignore
-                if (family_is_video(cfam)) has_video = true;
-                else                       has_big_image = true;
+                if (family_is_video(cfam))            has_video = true;
+                else if (family_shares_video_card(cfam)) { /* SDXL: evictable, exempt */ }
+                else                                  has_big_image = true;
             }
             // VIDEO-MODE STICKINESS: a card that just ran video stays in video
             // mode for the dwell so an image job can't grab it in the gap and
@@ -286,7 +293,7 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                              pj->id(), card.cuda_index());
                 return false;
             }
-            if (!inc_video && has_video) {
+            if (!inc_video && !inc_sdxl && has_video) {
                 spdlog::info("[co-residency] reject image job {} on cuda:{} — card "
                              "is running video (reassign)",
                              pj->id(), card.cuda_index());

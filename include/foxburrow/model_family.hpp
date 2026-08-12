@@ -62,6 +62,18 @@ inline bool family_is_video(ModelFamily f) {
     return false;
 }
 
+// May this generate family share a VIDEO card — sneaking into a video card's
+// idle/dwell gaps to lift utilization, while a video job still reclaims the whole
+// card for its DiT? True only for SDXL: it is small (~5-6 GiB) and evictable, so
+// the dit_sample reserve (keep=0) evicts its slot and the ~2 s OOM-reclaim covers
+// an in-flight one. Anima (~18 GiB) and other big-image families (Flux2) are too
+// big to evict cheaply and stay mutually exclusive with video (run236: co-resident
+// big-image fragments the card and the DiT OOMs). Kept next to family_is_video so
+// the exclusion gates in scheduler.cpp and scheduler_driver.cpp cannot drift.
+inline bool family_shares_video_card(ModelFamily f) {
+    return f == ModelFamily::SDXL;
+}
+
 // The cap key a family shares with its group, or empty when it is capped only
 // under its own name. Kept next to family_is_video so the two cannot drift.
 inline std::string_view family_group_key(ModelFamily f) {

@@ -977,13 +977,18 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     const auto sfam = sch.model_ref.family;
                     if (sfam != ModelFamily::Unknown) {
                         const bool s_video = family_is_video(sfam);
+                        // SDXL sneaks onto a video card to fill its gaps and is
+                        // exempt both ways (see family_shares_video_card); anima/
+                        // Flux2 stay mutually exclusive with video.
+                        const bool s_sdxl = family_shares_video_card(sfam);
                         bool card_video = false, card_big_image = false;
                         for (const auto& [cf, cm] : g.committed_slots()) {
                             (void)cm;
                             const auto cfam = family_from_string(cf);
                             if (cfam == ModelFamily::Unknown) continue;
-                            if (family_is_video(cfam)) card_video = true;
-                            else                       card_big_image = true;
+                            if (family_is_video(cfam))            card_video = true;
+                            else if (family_shares_video_card(cfam)) { /* SDXL: exempt */ }
+                            else                                  card_big_image = true;
                         }
                         // Video-mode stickiness: hold image off a card still in
                         // its post-video dwell so it can't re-fragment the card
@@ -991,7 +996,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                         if (!card_video
                             && g.in_video_dwell(foxburrow::runtime_tuning().video_mode_dwell_ms))
                             card_video = true;
-                        if ((s_video && card_big_image) || (!s_video && card_video)) {
+                        if ((s_video && card_big_image) || (!s_video && !s_sdxl && card_video)) {
                             deferred_busy = true;
                             last_reason = lane_tag(gpus, static_cast<int>(i))
                                         + " video/image class exclusion (transient)";

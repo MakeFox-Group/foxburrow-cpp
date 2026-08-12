@@ -1,3 +1,4 @@
+#include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/scheduler_driver.hpp"
 
@@ -267,6 +268,13 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                 if (family_is_video(cfam)) has_video = true;
                 else                       has_big_image = true;
             }
+            // VIDEO-MODE STICKINESS: a card that just ran video stays in video
+            // mode for the dwell so an image job can't grab it in the gap and
+            // re-fragment it before the next queued video lands. Refresh the
+            // stamp while video is committed; honour it while it decays.
+            if (has_video) card.mark_video_active();
+            else if (card.in_video_dwell(foxburrow::runtime_tuning().video_mode_dwell_ms))
+                has_video = true;
             if (inc_video && has_big_image) {
                 spdlog::info("[co-residency] reject VIDEO job {} on cuda:{} — card "
                              "holds big-image work; a video DiT needs a dedicated "

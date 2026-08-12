@@ -53,6 +53,11 @@ struct RuntimeTuning {
     // via the address index, but still off by default: it is a diagnostic, and
     // an assertion that costs nothing to state is one nobody checks.
     bool arena_verify = false;
+    // [defaults] video_mode_dwell_ms: keep a card in video mode (refuse image)
+    // this many ms after its video job leaves, so the next queued video lands on
+    // a clean card. 0 = exclude only while a video is committed.
+    int video_mode_dwell_ms = 1500;
+    int video_oom_reclaim_ms = 2000;
     int test_fault_inject       = 0;   // [defaults] test_fault_inject: FOX_DEBUG-only fault injection (0 = off)
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions: concurrent NVENC encode sessions
     std::string thermal_trace_path;    // [defaults] thermal_trace: per-GPU thermal CSV ('' = off)

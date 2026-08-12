@@ -1,4 +1,5 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
+#include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
@@ -2510,6 +2511,14 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
             if (family_is_video(cfam)) card_has_video = true;
             else                       card_has_big_image = true;
         }
+        // Video-mode stickiness (see co_resident_admit): keep advertising this
+        // card as video-occupied through the dwell so we don't offer image slots
+        // into the gap between two video jobs. Don't refresh the stamp here — the
+        // advertisement path runs far more often than a stage does; refreshing is
+        // the admission/placement path's job.
+        if (!card_has_video
+            && card.in_video_dwell(foxburrow::runtime_tuning().video_mode_dwell_ms))
+            card_has_video = true;
 
         std::vector<std::string> caps;
         for (const auto& cap : foxburrow::slot_capabilities()) {

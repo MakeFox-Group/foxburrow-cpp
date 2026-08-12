@@ -261,6 +261,17 @@ public:
     // How many OTHER jobs of this family hold the card right now.
     [[nodiscard]] std::size_t family_job_count(const std::string& family,
                                                std::string_view except_job = {}) const;
+
+    // VIDEO-MODE STICKINESS. mark_video_active() stamps the card the moment a
+    // video (h3/ltx) stage touches it; in_video_dwell(ms) reports whether that
+    // was within the last `ms`. The class exclusion treats a card in its dwell
+    // as still video-occupied, so image cannot pile into the gap between two
+    // video jobs and re-fragment the card; the OOM-reclaim path also stamps it
+    // to hold image off while a wedged video stage waits for in-flight image to
+    // drain. Lock-free (one relaxed timestamp) — read on the scheduler thread,
+    // written on the scheduler + runner threads.
+    void        mark_video_active();
+    [[nodiscard]] bool in_video_dwell(int dwell_ms) const;
     // Is this exact MODEL already held by another job? Model identity includes
     // the LoRA-stack signature, so a baked stack is a DIFFERENT model from the
     // clean checkpoint (a fused UNet is its own ~5 GiB) while two clean jobs on
@@ -577,6 +588,7 @@ public:
 private:
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
+    std::atomic<std::int64_t> last_video_ms_{0};    // steady-clock ms of last video stage on this card (video-mode dwell)
     // Accept-time whole-job commitments (see commit_job). Its own mutex: the
     // admission path reads it while holding nothing else, and it must not
     // serialise against the residency lock.

@@ -652,6 +652,8 @@ int main(int argc, char** argv) {
             rt.prefetch_depth_override      = ini.defaults.prefetch_depth_override;
             rt.block_probe                  = ini.defaults.block_probe;
             rt.arena_verify                 = ini.defaults.arena_verify;
+            rt.video_mode_dwell_ms          = ini.defaults.video_mode_dwell_ms;
+            rt.video_oom_reclaim_ms         = ini.defaults.video_oom_reclaim_ms;
             rt.test_fault_inject            = ini.defaults.test_fault_inject;
             rt.nvenc_max_sessions           = ini.defaults.nvenc_max_sessions;
             rt.thermal_trace_path           = ini.defaults.thermal_trace;

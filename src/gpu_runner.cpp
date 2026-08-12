@@ -764,6 +764,15 @@ void GpuRunner::loop() {
                 || m.find("out of VRAM headroom") != std::string::npos;
         };
 
+        // VIDEO-MODE STICKINESS: stamp the card the moment a video stage runs on
+        // it, so the class exclusion keeps image off through the post-video dwell
+        // (video_mode_dwell_ms) even if no image job happens to probe admission
+        // in that gap. Authoritative signal — the exclusion also stamps on
+        // committed-video, but only when something checks the card.
+        if (auto* vsp = std::get_if<std::shared_ptr<Stage>>(&w);
+            vsp && *vsp && family_is_video((*vsp)->model_ref().family))
+            lane_.card().mark_video_active();
+
         try {
             run_and_finish();
         } catch (const foxburrow::CancelledSignal&) {
@@ -1018,6 +1027,57 @@ void GpuRunner::loop() {
                 } else if (sp && (*sp)->retriable()
                            && (*sp)->oom_attempts() < kStageOomRetryCap) {
                     (*sp)->note_oom_attempt();
+                    const bool is_video = family_is_video((*sp)->model_ref().family);
+                    const int reclaim_ms = foxburrow::runtime_tuning().video_oom_reclaim_ms;
+                    if (is_video && reclaim_ms > 0) {
+                        // VIDEO OOM REPAIR (owner req). The ~11 GiB activation
+                        // could not get a contiguous run because in-flight SDXL/
+                        // anima is still PINNED on the card — which is why the
+                        // hard-evict above freed 0 MiB. The card is ARMED (above),
+                        // so no NEW work lands; now HOLD and loop: let the running
+                        // image DRAIN out, re-evict every now-unpinned tenant to
+                        // defragment, and retry. Bounce to the bot only if the
+                        // whole window expires still-OOM. mark_video_active keeps
+                        // the card in video mode for the post-success dwell too.
+                        using namespace std::chrono;
+                        // Keep THIS video stage's own components (DiT etc.) — same
+                        // content-keyed keep set the hard-evict above builds, rebuilt
+                        // here because that one is scoped to the has_residency block.
+                        std::unordered_set<TenantId> vkeep;
+                        for (auto t : lane_.card().tokens_for((*sp)->keep_set(lane_.card())))
+                            if (t != kNoTenant) vkeep.insert(t);
+                        const auto deadline = steady_clock::now() + milliseconds(reclaim_ms);
+                        int pass = 0;
+                        while (!recovered && steady_clock::now() < deadline) {
+                            ++pass;
+                            lane_.card().mark_video_active();
+                            std::this_thread::sleep_for(milliseconds(200));  // let a running image finish + release
+                            std::size_t rf = 0;
+                            for (const auto& s : lane_.card().residency_snapshot()) {
+                                if (s.pinned || vkeep.count(s.token) != 0) continue;
+                                rf += lane_.card().unload_model(s.token);     // drained image now unpinned → freed
+                            }
+                            try {
+                                c10::cuda::CUDAGuard cg(lane_.card().device());
+                                c10::cuda::CUDACachingAllocator::emptyCache();
+                            } catch (...) {}
+                            spdlog::warn("[gpu-{}] VIDEO OOM reclaim {} pass {}: freed {:.0f} MiB — retrying",
+                                         lane_.index(), (*sp)->op_tag(), pass, rf / (1024.0 * 1024.0));
+                            try {
+                                run_and_finish();
+                                recovered = true;
+                            } catch (const foxburrow::CancelledSignal&) {
+                                cancelled_in_retry = true;
+                                break;
+                            } catch (const std::exception&) {
+                                // still OOM — more image needs to drain; keep looping
+                            }
+                        }
+                        if (!recovered && !cancelled_in_retry)
+                            spdlog::warn("[gpu-{}] VIDEO OOM reclaim exhausted {} ms on {} — "
+                                         "bouncing to bot as capacity",
+                                         lane_.index(), reclaim_ms, (*sp)->op_tag());
+                    } else {
                     spdlog::warn("[gpu-{}] OOM on retriable stage {} — hard-evicted "
                                  "({:.0f} MiB freed), retrying IN PLACE with cached "
                                  "inputs (attempt {}/{}); the job is NOT re-run",
@@ -1035,6 +1095,7 @@ void GpuRunner::loop() {
                                      "failing so the job re-runs fresh",
                                      lane_.index(), (*sp)->op_tag(),
                                      (*sp)->oom_attempts(), e2.what());
+                    }
                     }
                 } else {
                     spdlog::warn("[gpu-{}] OOM on stage {} — hard-evicted ({:.0f} MiB "

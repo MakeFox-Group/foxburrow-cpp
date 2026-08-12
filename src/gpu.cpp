@@ -778,6 +778,22 @@ std::size_t Gpu::family_job_count(const std::string& family,
     return n;
 }
 
+namespace {
+inline std::int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
+void Gpu::mark_video_active() {
+    last_video_ms_.store(steady_now_ms(), std::memory_order_relaxed);
+}
+bool Gpu::in_video_dwell(int dwell_ms) const {
+    if (dwell_ms <= 0) return false;
+    const std::int64_t last = last_video_ms_.load(std::memory_order_relaxed);
+    if (last == 0) return false;
+    return (steady_now_ms() - last) < static_cast<std::int64_t>(dwell_ms);
+}
+
 void Gpu::set_max_parallel(std::map<std::string, int> caps) {
     std::lock_guard lk(commit_mu_);
     max_parallel_ = std::move(caps);

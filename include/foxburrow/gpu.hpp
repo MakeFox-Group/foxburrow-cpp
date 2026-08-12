@@ -302,6 +302,16 @@ public:
     // Retire the residency entry naming `tenant`. Returns how many were retired.
     std::size_t retire_tenant(const std::string& tenant);
 
+    // Evict any OTHER video engine's warm-resident DiT from this card before a
+    // video DiT loads. The video:1 per-card group cap guarantees no other video
+    // job is RUNNING here, so a foreign DiT (H3 ~12 GiB / LTX ~10 GiB) is a
+    // FINISHED job's warm cache -- unload_model()'s hook grants because nothing
+    // forwards through it, and declines authoritatively if it somehow is held.
+    // Keeps whatever matches `keep_subkind` (the engine about to load). Returns
+    // bytes reclaimed. Without this, the foreign DiT keeps the weights band full
+    // and the incoming DiT spills into the middle, OOMing its own activation.
+    std::size_t evict_foreign_video_dits(const std::string& keep_subkind);
+
     // reclaim_pool_if_tight and peaks() are GONE. The first handed fully-free
     // caching-pool segments back to the driver, because that pool bloated and
     // fragmented across stages -- the "OOM on a roomy card" with 11.5 GB

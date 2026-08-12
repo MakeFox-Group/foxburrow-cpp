@@ -1679,6 +1679,15 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // cannot be swapped underneath the loop, and the store's holder count
         // stays honest for the true duration of use rather than until the next
         // unload_dit(). Same reasoning as the other three loads below.
+        //
+        // EVICT the other video engine's warm DiT first. On a card that
+        // alternates H3 and LTX, H3's finished-job DiT (~12 GiB) sits warm in
+        // the weights band and would push ours into the middle, OOMing its
+        // activation. video:1 means no other video job runs here, so the hook
+        // grants (and declines authoritatively if it somehow does not).
+        if (device_.is_cuda())
+            Gpus::instance().card(device_.index())
+                .evict_foreign_video_dits("ltx_dit");
         auto dit = load_dit(req);
         // PIN THE DiT FOR THE WHOLE SAMPLING BLOCK.
         //

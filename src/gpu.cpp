@@ -234,6 +234,37 @@ std::size_t Gpu::retire_tenant(const std::string& tenant) {
     return residency_of(device().index()).forget_label(tenant) ? 1 : 0;
 }
 
+std::size_t Gpu::evict_foreign_video_dits(const std::string& keep_subkind) {
+    // The video DiT subkinds. A new video engine adds its subkind here the day
+    // it lands -- the same "bound by property, not by a list someone remembers"
+    // rule the scheduler's kVideoFamilies group cap follows.
+    static constexpr std::array<std::string_view, 2> kVideoDitSubkinds{
+        "h3_dit", "ltx_dit"};
+    std::size_t freed = 0;
+    // Snapshot first: unload_model() mutates the residency, so iterate a copy.
+    for (const auto& e : residency_snapshot()) {
+        bool is_video_dit = false;
+        for (const auto sk : kVideoDitSubkinds)
+            if (e.subkind == sk) { is_video_dit = true; break; }
+        if (!is_video_dit || e.subkind == keep_subkind) continue;
+        // Token, not label: forget() runs the unload hook, which drops the
+        // owner's module and frees the bytes -- and DECLINES (returns 0) if a
+        // lane still forwards through it, so this can never free live memory.
+        const std::size_t got = unload_model(e.token);
+        freed += got;
+        if (got > 0)
+            spdlog::info("[video-evict] dev={} retired foreign video DiT "
+                         "'{}.{}' ({} MiB) so '{}' lands in the weights band",
+                         device().index(), e.label, e.subkind, got >> 20,
+                         keep_subkind);
+        else
+            spdlog::info("[video-evict] dev={} foreign video DiT '{}.{}' still "
+                         "held — declined; '{}' may spill to the middle",
+                         device().index(), e.label, e.subkind, keep_subkind);
+    }
+    return freed;
+}
+
 TenancyPins Gpu::pin(const std::vector<TenantId>& tenants) {
     return TenancyPins(device().index(), tenants);
 }

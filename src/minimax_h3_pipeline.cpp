@@ -1221,6 +1221,14 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // host master — ~1 s of pure H2D hidden against a ~30 s sample.
     unload_vvae();
     unload_avae();
+    // EVICT the OTHER video engine's warm DiT before ours loads. On a card that
+    // alternates H3 and LTX, the finished job's ~10-12 GiB DiT sits warm in the
+    // weights band (its own unload_dit keeps it cached), so ours cannot fit the
+    // band and spills into the middle, OOMing its ~9.7 GiB activation (~50% of
+    // alternating jobs, run260). The video:1 group cap means no other video job
+    // is running here, so the foreign DiT is idle and its hook grants.
+    if (device_.is_cuda())
+        Gpus::instance().card(device_.index()).evict_foreign_video_dits("h3_dit");
     // SETTLE the releases before the load. Their frees are deferred behind
     // lane-stream events; unsettled, the DiT cannot reuse the space and the
     // card fills twice (measured: 14,988 MiB pending at this exact point).

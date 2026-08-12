@@ -1046,9 +1046,30 @@ void GpuRunner::loop() {
                         std::unordered_set<TenantId> vkeep;
                         for (auto t : lane_.card().tokens_for((*sp)->keep_set(lane_.card())))
                             if (t != kNoTenant) vkeep.insert(t);
-                        const auto deadline = steady_clock::now() + milliseconds(reclaim_ms);
+                        const auto soft_deadline = steady_clock::now() + milliseconds(reclaim_ms);
+                        // DON'T WASTE DRAINING WORK (owner req). If image work is
+                        // still PINNED (an SDXL that sneaked onto this video card is
+                        // mid-forward), it WILL free its bytes the moment it finishes
+                        // — bouncing the video now throws away both that image job's
+                        // compute AND this video's progress. So keep waiting PAST the
+                        // soft window as long as non-keep work is actively draining;
+                        // only give up when nothing drainable remains (a genuine
+                        // capacity miss) or the hard ceiling trips (a stuck pin).
+                        // The extension is bounded — 10 s, never unlimited — and
+                        // applies ONLY here, while non-keep work is actively
+                        // draining; the general OOM path keeps the plain reclaim_ms.
+                        const auto hard_deadline =
+                            steady_clock::now() + milliseconds(std::max(reclaim_ms, 10000));
+                        auto image_draining = [&]() {
+                            for (const auto& s : lane_.card().residency_snapshot())
+                                if (s.pinned && vkeep.count(s.token) == 0) return true;
+                            return false;
+                        };
                         int pass = 0;
-                        while (!recovered && steady_clock::now() < deadline) {
+                        while (!recovered) {
+                            const auto now = steady_clock::now();
+                            if (now >= hard_deadline) break;
+                            if (now >= soft_deadline && !image_draining()) break;
                             ++pass;
                             lane_.card().mark_video_active();
                             std::this_thread::sleep_for(milliseconds(200));  // let a running image finish + release
@@ -1074,9 +1095,10 @@ void GpuRunner::loop() {
                             }
                         }
                         if (!recovered && !cancelled_in_retry)
-                            spdlog::warn("[gpu-{}] VIDEO OOM reclaim exhausted {} ms on {} — "
-                                         "bouncing to bot as capacity",
-                                         lane_.index(), reclaim_ms, (*sp)->op_tag());
+                            spdlog::warn("[gpu-{}] VIDEO OOM reclaim exhausted on {} "
+                                         "(waited out the drain, still OOM) — bouncing "
+                                         "to bot as capacity",
+                                         lane_.index(), (*sp)->op_tag());
                     } else {
                     spdlog::warn("[gpu-{}] OOM on retriable stage {} — hard-evicted "
                                  "({:.0f} MiB freed), retrying IN PLACE with cached "

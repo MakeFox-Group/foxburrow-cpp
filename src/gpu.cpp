@@ -990,8 +990,25 @@ std::size_t Gpu::unload_model(TenantId t) {
     auto& r = residency_of(device().index());
     const auto snap = r.snapshot();
     std::size_t bytes = 0;
-    for (const auto& e : snap) if (e.token == t) { bytes = e.bytes; break; }
-    return r.forget(t) ? bytes : 0;
+    std::string tenant;
+    for (const auto& e : snap)
+        if (e.token == t) { bytes = e.bytes; tenant = component_tenant(e.label, e.subkind); break; }
+    if (!r.forget(t)) return 0;
+    // RELEASE THE ARENA SLOT the dropped module was filling. forget() drops the
+    // module but leaves the WeightSlot occupied (tenant_ still set), so reap_free_slots
+    // keeps it and its span never returns to the band -- a slot-backed model (H3/LTX
+    // DiT, SDXL components) evicted through ANY path other than the allocator's own
+    // reclaim (LRU cache, drain/reclaim, foreign-DiT eviction, the SDXL/VAE owners)
+    // orphans its slot, which then clogs the weights band and spills the next DiT
+    // into the middle (run261 cold-start: slots=3 (17008MiB) with only 12031 named,
+    // "0 MiB of slot span returned"). Only the two cuda_allocator reclaim sites paired
+    // forget() with evict_tenant(); doing it here fixes every caller at once. Safe:
+    // forget() only GRANTED (returned true) because the unload hook saw holders_on()==0,
+    // so no lane is forwarding through the slot -- and evict_tenant is a no-op for a
+    // band-backed tenant with no slot. The freed span returns on the next reap.
+    if (!tenant.empty())
+        if (auto* a = arena(); a != nullptr) (void)a->evict_tenant(tenant);
+    return bytes;
 }
 
 

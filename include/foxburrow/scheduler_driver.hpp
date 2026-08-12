@@ -143,6 +143,20 @@ private:
     // legitimate overlap — the pinned tagger — runs on a separate direct dispatch
     // path with reserved workspace and never reaches the scheduler stage gate.
 
+    // Cards to hand place() as unavailable for `job`. Base rule: every LANE
+    // another job holds (the per-lane one-active-job hold). PLUS whole-PHYSICAL-
+    // card exclusion for video: a video job's ~23 GiB peak cannot share a card
+    // with image or a second video, and the per-lane rule alone leaves the
+    // sibling lanes of the same physical card open for an opposite-class stage
+    // to RACE onto in the window before a commit is visible (run250: anima_dit
+    // interleaved chunk-for-chunk with the H3 DiT, wedging it in an OOM-retry
+    // loop). So also block ALL lanes of any physical card a VIDEO job holds, and
+    // — when `job` itself is video — of any card another job holds, EXCEPT a card
+    // `job` already owns (blocking that would deadlock its own next stage).
+    // place() skips blocked cards before feasibility/forcing, so this binds the
+    // urgency forced-ladder too. Driver-loop-only, like active_job_.
+    std::set<int> video_aware_blocked(const JobId& job) const;
+
     BondLedger               bond_ledger_;
     TailDrainGrouper         tail_grouper_;
     std::unique_ptr<FeasibilityPredicate> feasibility_;

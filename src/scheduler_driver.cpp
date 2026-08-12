@@ -939,6 +939,38 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
     }
 }
 
+std::set<int> SchedulerDriver::video_aware_blocked(const JobId& job) const {
+    auto& wq = WorkQueue::instance();
+    auto is_video = [&wq](const JobId& j) -> bool {
+        auto pj = wq.get_job(j);
+        if (!pj) return false;
+        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get()))
+            return family_is_video(gj->family());
+        return false;
+    };
+    auto dev_of = [](std::size_t bg) {
+        return foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card().cuda_index();
+    };
+    const bool job_video = is_video(job);
+    std::set<int> blocked, my_devs, exclusive_devs;
+    for (std::size_t bg = 0; bg < active_job_.size(); ++bg) {
+        if (active_job_[bg].empty()) continue;
+        const int dev = dev_of(bg);
+        if (active_job_[bg] == job) { my_devs.insert(dev); continue; }
+        blocked.insert(static_cast<int>(bg));                 // base per-lane hold
+        // A video HOLDER owns its whole physical card; and a video PLACER needs a
+        // whole card, so any other-job card is off-limits to it.
+        if (job_video || is_video(active_job_[bg])) exclusive_devs.insert(dev);
+    }
+    if (!exclusive_devs.empty())
+        for (std::size_t bg = 0; bg < active_job_.size(); ++bg) {
+            const int dev = dev_of(bg);
+            if (exclusive_devs.count(dev) && !my_devs.count(dev))
+                blocked.insert(static_cast<int>(bg));         // sibling lanes of an owned card
+        }
+    return blocked;
+}
+
 void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     prep_pending_.store(false, std::memory_order_release);  // recomputed below: true iff a prep defers
     // §S.2 withdraw-on-terminal: a job that went Done/Failed/Cancelled (or was reaped) must not
@@ -1265,10 +1297,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // every tick, the gate below rejected it, the stage stayed pooled, and the
         // pair span a ~21ms re-place loop with every card idle: observed on an 8-GPU
         // burrow with three stages all pinned to cuda:0 and nothing running.
-        std::set<int> blocked;
-        for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
-            if (!active_job_[bg].empty() && active_job_[bg] != ps.job_id)
-                blocked.insert(static_cast<int>(bg));
+        std::set<int> blocked = video_aware_blocked(ps.job_id);
         auto decision = scheduler_.place(*ps.stage, blocked);
         auto* pl = std::get_if<Placement>(&decision);
         if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) {
@@ -1406,13 +1435,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // same rule the pooled claim-drain applies. Without this the gate reports
     // "placeable" against a held card, the bucket is flushed, and the fallback
     // below used to push it there anyway.
-    auto blocked_for = [&](const JobId& jid) {
-        std::set<int> blocked;
-        for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
-            if (!active_job_[bg].empty() && active_job_[bg] != jid)
-                blocked.insert(static_cast<int>(bg));
-        return blocked;
-    };
+    auto blocked_for = [&](const JobId& jid) { return video_aware_blocked(jid); };
     auto tail_can_place = [&](Stage& lead) -> bool {
         auto d = scheduler_.place(lead, blocked_for(lead.job_id()));
         auto* pl = std::get_if<Placement>(&d);

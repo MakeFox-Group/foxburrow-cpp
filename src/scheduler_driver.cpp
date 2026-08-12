@@ -1299,13 +1299,15 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // GPU (scheduler_.place prices warm-model affinity, transfer, and eviction), then the burrow-local
     // epoch CAS commits it. A transient reject (best GPU busy) leaves the stage Pooled; place()
     // re-evaluates next tick so it tracks the current best free card.
-    // VIDEO MODEL STICKINESS — which video families (H3/LTX) have READY work this
-    // tick. Stickiness only holds a card for a model that actually has a queued job
-    // to keep the batch draining; without ready work we must NOT hold the card idle.
+    // VIDEO DEMAND this tick — which video families (H3/LTX) have work waiting for
+    // a card. Computed from the CLAIMABLE POOL, not ready_stages(): a video stage
+    // that cannot get the video card sits POOLED in all_claimable (state != Ready),
+    // so a ready_stages() scan misses exactly the starved video we must protect.
+    // Used by BOTH the stickiness hold and the video-priority-over-SDXL reservation.
     std::set<ModelFamily> video_ready_families;
-    for (const auto& st : ready_snapshot)
-        if (st && st->state() == StageState::Ready && family_is_video(st->model_ref().family))
-            video_ready_families.insert(st->model_ref().family);
+    for (const auto& ps : ready_pool_.all_claimable())
+        if (ps.stage && family_is_video(ps.stage->model_ref().family))
+            video_ready_families.insert(ps.stage->model_ref().family);
 
     for (auto& ps : ready_pool_.all_claimable()) {
         if (!ps.stage) continue;

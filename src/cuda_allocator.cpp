@@ -1599,10 +1599,18 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             // image UNet still fit the middle, so image is not starved. Small
             // cards (which can't run video) keep the auto between/8 share.
             if (req.capacity >= (std::size_t(24) << 30)) {
-                // Fit the largest DiT (LTX ~14.7 GiB) with margin; cap so a
-                // very large card still leaves a healthy middle.
-                req.weights_band = std::min<std::size_t>(req.capacity * 9 / 16,
-                                                         std::size_t(16384) << 20);
+                // Size the weights band to hold the largest RESIDENT video DiT
+                // contiguously -- but no larger, because the middle must still
+                // hold the DiT's activation. H3 keeps its whole 11.7 GiB DiT
+                // resident AND needs a contiguous ~11.4 GiB activation in the
+                // middle (dit_sample reserve ~23 GiB); LTX streams its DiT
+                // blocks (resident ~12 GiB) so it never needs more band. A
+                // 16 GiB band starved the middle to ~10 GiB and H3's activation
+                // OOM'd every time (run243). 12 GiB fits H3's DiT with margin
+                // and leaves ~12 GiB middle for the activation. The DiT size is
+                // fixed by the model, not the card, so this is a constant, not
+                // a fraction of capacity.
+                req.weights_band = std::size_t(12288) << 20;
             }
         }
 

@@ -264,6 +264,13 @@ public:
     // memory. Anything that sizes ONE allocation must ask this, not free().
     [[nodiscard]] std::size_t largest_free_block() const noexcept;
 
+    // Address-ordered map of this band's LIVE and FREE blocks + the virgin
+    // frontier, for the OOM inventory. The shadow-based dump is blind to
+    // transients (they replay through a shadow lane-heap, never the ledger it
+    // prints), so this is the ONLY way to SEE the activation blocks that
+    // fragment the middle. Appends "  <label> LIVE|FREE|VIRGIN <size>" lines.
+    void append_map(const char* label, std::vector<std::string>& out) const;
+
     // WHICH END VIRGIN SPACE COMES FROM.
     //
     // This is the two-ended geometry the design is built around: weights ascend
@@ -551,6 +558,11 @@ struct FillReport {
 
 class Arena {
 public:
+    // ARENA-TRUTH transient map for the OOM inventory: the middle band's
+    // live/free block layout PLUS the per-lane heap's live transient blocks —
+    // i.e. the activation intermediates the shadow-based dump never shows.
+    [[nodiscard]] std::vector<std::string> transient_map_lines() const;
+
     Arena() = default;
     Arena(const Arena&)            = delete;
     Arena& operator=(const Arena&) = delete;

@@ -249,6 +249,13 @@ void Gpu::log_breakdown(std::string_view label) {
     spdlog::info("[vram] {} — {}", label, a->describe());
     for (const auto& l : fb::FbCudaAllocator::shadow_map_lines(device().index()))
         spdlog::info("[vram]{}", l);
+    // ARENA-TRUTH transient map: the shadow above is blind to activation blocks
+    // (they replay through a shadow lane-heap, never its ledger). This shows the
+    // middle band's real LIVE/FREE layout + the lane heaps' live transients, so
+    // "12.6 GiB free" can be seen for what it is — fragmented free-list vs. live
+    // intermediates that cannot be moved.
+    for (const auto& l : a->transient_map_lines())
+        spdlog::info("[vram-tr]{}", l);
 }
 
 int Gpu::inflight_stages() const {

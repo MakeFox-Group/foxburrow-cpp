@@ -592,6 +592,69 @@ std::size_t Band::largest_free_block() const noexcept {
     return best;
 }
 
+void Band::append_map(const char* label, std::vector<std::string>& out) const {
+    if (span_.bytes == 0) return;
+    const auto fmt = [](std::size_t b) -> std::string {
+        char buf[32];
+        if (b >= (1ull << 30)) std::snprintf(buf, sizeof buf, "%.2fgb", b / double(1ull << 30));
+        else if (b >= (1ull << 20)) std::snprintf(buf, sizeof buf, "%zumb", b >> 20);
+        else std::snprintf(buf, sizeof buf, "%zukb", b >> 10);
+        return buf;
+    };
+    // Address-ordered run-coalesce of live vs free blocks (by_addr_ is sorted).
+    std::size_t run_bytes = 0, run_chunks = 0;
+    bool run_freed = false, have = false;
+    const auto flush = [&] {
+        if (run_chunks == 0) return;
+        std::string line = std::string("  ") + label + (run_freed ? " FREE " : " LIVE ")
+                         + fmt(run_bytes);
+        if (run_chunks > 1) line += " (" + std::to_string(run_chunks) + " blk)";
+        out.push_back(std::move(line));
+        run_bytes = 0; run_chunks = 0;
+    };
+    for (const auto& [base, idx] : by_addr_) {
+        const auto& b = blocks_[static_cast<std::size_t>(idx)];
+        if (b.bytes == 0) continue;                 // tombstone
+        if (have && b.freed != run_freed) flush();
+        run_freed = b.freed; run_bytes += b.bytes; ++run_chunks; have = true;
+    }
+    flush();
+    if (bump_hi_ > bump_lo_)
+        out.push_back(std::string("  ") + label + " VIRGIN " + fmt(bump_hi_ - bump_lo_));
+}
+
+std::vector<std::string> Arena::transient_map_lines() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::string> out;
+    if (!carved_.load(std::memory_order_acquire)) return out;
+    const auto fmt = [](std::uint64_t b) -> std::string {
+        char x[32];
+        if (b >= (1ull << 30)) std::snprintf(x, sizeof x, "%.2fgb", b / double(1ull << 30));
+        else if (b >= (1ull << 20)) std::snprintf(x, sizeof x, "%llumb",
+                                                  (unsigned long long)(b >> 20));
+        else std::snprintf(x, sizeof x, "%llukb", (unsigned long long)(b >> 10));
+        return x;
+    };
+    // The middle band's live/free layout: this is where big transient
+    // activations spill and fragment. LIVE runs here ARE the activation blocks.
+    middle_.append_map("middle", out);
+    // Per-lane HEAP transients (the activation intermediates), aggregated so a
+    // stage that mints thousands does not flood the log.
+    struct LaneAgg { std::uint64_t count = 0, total = 0, largest = 0; };
+    std::map<std::uint32_t, LaneAgg> per_lane;
+    for (const auto& [base, info] : lane_heap_live_) {
+        (void)base;
+        auto& la = per_lane[info.first];
+        la.count += 1; la.total += info.second;
+        la.largest = std::max<std::uint64_t>(la.largest, info.second);
+    }
+    for (const auto& [lane, la] : per_lane)
+        out.push_back("  lane" + std::to_string(lane) + " heap-transient live="
+                      + fmt(la.total) + " (" + std::to_string(la.count) + " blk, largest "
+                      + fmt(la.largest) + ")");
+    return out;
+}
+
 std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
     if (span_.bytes == 0) return std::nullopt;
     const std::size_t need = align_up(bytes);

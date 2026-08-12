@@ -35,6 +35,10 @@
 namespace foxburrow {
 
 namespace {
+inline std::int64_t sched_steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 // §S.2.2 FeasibilityPredicate for the stage-pool-exec DagAcceptGate (LIVE — run_stage_pool_tick is
 // the only execution path post all-stage-mobility cutover). Checks the
 // REAL admission constraints: per-card op-deny (gpu_op_allowed) + quarantine (online / not
@@ -1288,6 +1292,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // GPU (scheduler_.place prices warm-model affinity, transfer, and eviction), then the burrow-local
     // epoch CAS commits it. A transient reject (best GPU busy) leaves the stage Pooled; place()
     // re-evaluates next tick so it tracks the current best free card.
+    // VIDEO MODEL STICKINESS — which video families (H3/LTX) have READY work this
+    // tick. Stickiness only holds a card for a model that actually has a queued job
+    // to keep the batch draining; without ready work we must NOT hold the card idle.
+    std::set<ModelFamily> video_ready_families;
+    for (const auto& st : ready_snapshot)
+        if (st && st->state() == StageState::Ready && family_is_video(st->model_ref().family))
+            video_ready_families.insert(st->model_ref().family);
+
     for (auto& ps : ready_pool_.all_claimable()) {
         if (!ps.stage) continue;
         // Skip + evict a pooled stage whose DAG already went terminal (a sibling structural-reject below
@@ -1306,6 +1318,31 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // pair span a ~21ms re-place loop with every card idle: observed on an 8-GPU
         // burrow with three stages all pinned to cuda:0 and nothing running.
         std::set<int> blocked = video_aware_blocked(ps.job_id);
+        // VIDEO MODEL STICKINESS: hold a video stage off any card that is batching
+        // a DIFFERENT video model, so that model's warm ~12 GiB DiT keeps serving
+        // its queued jobs instead of being evicted+reloaded (~3 s) for a swap. Only
+        // while the warm model still has ready work (else we would idle the card)
+        // and its fairness cap is unmet; auto-releases on drain or cap so the swap
+        // still happens. The blocked-set defer is transient (stage stays Pooled,
+        // retries next tick) — it never bounces the held job.
+        if (const auto sf = ps.stage->model_ref().family;
+            family_is_video(sf) && runtime_tuning().video_model_sticky_jobs > 0) {
+            const auto& tun = runtime_tuning();
+            const std::int64_t now_ms = sched_steady_ms();
+            for (std::size_t bg = 0; bg < active_job_.size(); ++bg) {
+                const int dev =
+                    foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card().cuda_index();
+                auto it = video_batch_.find(dev);
+                if (it == video_batch_.end() || it->second.family < 0) continue;
+                const auto warm = static_cast<ModelFamily>(it->second.family);
+                if (warm == sf) continue;                          // same model: never hold
+                if (!video_ready_families.count(warm)) continue;   // no warm work waiting → don't idle
+                const bool under_cap =
+                    it->second.count < tun.video_model_sticky_jobs &&
+                    (now_ms - it->second.start_ms) < tun.video_model_sticky_ms;
+                if (under_cap) blocked.insert(static_cast<int>(bg));
+            }
+        }
         auto decision = scheduler_.place(*ps.stage, blocked);
         auto* pl = std::get_if<Placement>(&decision);
         if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) {
@@ -1405,6 +1442,22 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             }
             ps.stage->set_state(StageState::Assigned);
             runners_[g]->push(ps.stage);
+            // STAMP video model stickiness on the DiT dispatch (one per video job —
+            // dit_sample is unique per job). A model switch opens a fresh batch
+            // window; a same-model dispatch advances the count toward the cap.
+            if (const auto sf = ps.stage->model_ref().family;
+                family_is_video(sf) &&
+                ps.stage->op_tag().find("dit_sample") != std::string_view::npos) {
+                const int dev = foxburrow::Gpus::instance().lane(g).card().cuda_index();
+                auto& vb = video_batch_[dev];
+                if (vb.family != static_cast<int>(sf)) {
+                    vb.family = static_cast<int>(sf);
+                    vb.start_ms = sched_steady_ms();
+                    vb.count = 1;
+                } else {
+                    ++vb.count;
+                }
+            }
             events_.publish(StageAssigned{ps.stage->id(), ps.job_id, g});
             events_.publish(StageClaimed{ps.stage->id(), ps.job_id, g, ps.enqueued_epoch});
             ready_pool_.withdraw(ps.stage->id());

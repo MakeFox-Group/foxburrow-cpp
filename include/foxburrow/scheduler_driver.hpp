@@ -104,6 +104,14 @@ private:
     // denoise onto a busy card — which on a tight card OOMs both. Empty = free.
     // Driver-loop-only access (same thread as accept_pins_).
     std::vector<JobId>       active_job_;
+    // --- video model stickiness (throughput) --- keep a video card batching ONE
+    // model (H3/LTX) so it does not reload the ~12 GiB DiT (~3 s) on every
+    // H3<->LTX swap. Per physical card (keyed by cuda_index): the video family it
+    // is batching (ModelFamily as int, -1 = none), the steady-ms the batch began,
+    // and how many of its DiT dispatches have fired. Driver-loop-only access, like
+    // active_job_. See runtime_tuning().video_model_sticky_{jobs,ms}.
+    struct VideoBatch { int family = -1; std::int64_t start_ms = 0; int count = 0; };
+    std::unordered_map<int, VideoBatch> video_batch_;
     // Host-limbo bookkeeping (see limbo_count()). Guarded by its own mutex
     // because capacity is read from the status/WS threads, not the driver loop.
     mutable std::mutex       limbo_mu_;

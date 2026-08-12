@@ -417,6 +417,13 @@ struct DefaultsConfig {
     // stage. Only if the whole window expires still-OOM does the job go back to
     // the bot as "unable" (capacity). 0 disables (immediate in-place retry only).
     int video_oom_reclaim_ms    = 2000;
+    // [defaults] video_model_sticky_jobs / video_model_sticky_ms — VIDEO MODEL
+    // STICKINESS. H3 and LTX alternating on one card reload the ~12 GiB DiT
+    // (~3 s) on every swap. Keep dispatching the warm model while same-model work
+    // is queued; swap after this many jobs (primary cap) or _ms on one batch
+    // (stall safety). sticky_jobs=0 disables.
+    int video_model_sticky_jobs = 3;
+    int video_model_sticky_ms   = 45000;
     int test_fault_inject       = 0;   // FOXBURROW_TEST_INJECT → FOX_DEBUG-only fault injection (0 = off)
     // Concurrent NVENC encode sessions. GeForce caps at 8; default 6 leaves room for
     // other processes. Runtime-configurable via the INI (never an env var).

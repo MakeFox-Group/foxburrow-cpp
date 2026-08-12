@@ -58,6 +58,15 @@ struct RuntimeTuning {
     // a clean card. 0 = exclude only while a video is committed.
     int video_mode_dwell_ms = 1500;
     int video_oom_reclaim_ms = 2000;
+    // Video model stickiness (throughput): keep dispatching the SAME video model
+    // (H3/LTX) to a card while its ~12 GiB DiT is warm and same-model work is
+    // queued, so the card batches instead of paying a ~3 s DiT reload on every
+    // H3<->LTX swap. Fairness cap: swap after this many same-model jobs (primary
+    // control), or after _ms of wall-clock on one batch (stall safety, since a
+    // video job is ~15 s the count is what actually bounds a batch). 0 jobs
+    // disables stickiness (revert to per-job model interleave).
+    int video_model_sticky_jobs = 3;
+    int video_model_sticky_ms   = 45000;
     int test_fault_inject       = 0;   // [defaults] test_fault_inject: FOX_DEBUG-only fault injection (0 = off)
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions: concurrent NVENC encode sessions
     std::string thermal_trace_path;    // [defaults] thermal_trace: per-GPU thermal CSV ('' = off)

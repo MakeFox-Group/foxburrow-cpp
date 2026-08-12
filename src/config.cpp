@@ -1095,6 +1095,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.arena_verify            = get_or<bool>(*s, "arena_verify", c.defaults.arena_verify);
         c.defaults.video_mode_dwell_ms     = get_or<int>(*s, "video_mode_dwell_ms", c.defaults.video_mode_dwell_ms);
         c.defaults.video_oom_reclaim_ms    = get_or<int>(*s, "video_oom_reclaim_ms", c.defaults.video_oom_reclaim_ms);
+        c.defaults.video_model_sticky_jobs = get_or<int>(*s, "video_model_sticky_jobs", c.defaults.video_model_sticky_jobs);
+        c.defaults.video_model_sticky_ms   = get_or<int>(*s, "video_model_sticky_ms",   c.defaults.video_model_sticky_ms);
         c.defaults.test_fault_inject     = get_or<int>(*s, "test_fault_inject",     c.defaults.test_fault_inject);
         c.defaults.nvenc_max_sessions    = get_or<int>(*s, "nvenc_max_sessions",    c.defaults.nvenc_max_sessions);
         c.defaults.thermal_trace         = get_or<std::string>(*s, "thermal_trace", c.defaults.thermal_trace);

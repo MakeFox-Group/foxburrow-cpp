@@ -271,6 +271,11 @@ public:
     // fragment the middle. Appends "  <label> LIVE|FREE|VIRGIN <size>" lines.
     void append_map(const char* label, std::vector<std::string>& out) const;
 
+    // Reserve the low `bytes` of this band for LOW-side (big) allocations only;
+    // HIGH-side (small) allocations are confined above it. See low_reserve_.
+    void set_low_reserve(std::size_t bytes) noexcept { low_reserve_ = bytes; }
+    [[nodiscard]] std::size_t low_reserve() const noexcept { return low_reserve_; }
+
     // WHICH END VIRGIN SPACE COMES FROM.
     //
     // This is the two-ended geometry the design is built around: weights ascend
@@ -342,6 +347,12 @@ private:
     // the band is exhausted. bump_hi_ is initialised to span_.bytes by init_().
     std::size_t        bump_lo_ = 0;
     std::size_t        bump_hi_ = 0;
+    // STRICT SIZE PARTITION (0 = off). When set, offsets [0, low_reserve_) are
+    // the LOW side and [low_reserve_, span) the HIGH side, and place()/free()
+    // never let one side reuse or coalesce the other's space. Big transients
+    // grow Low into the reserved run; the small-tensor churn stays High and
+    // physically cannot checkerboard it. Set on the video card's middle.
+    std::size_t        low_reserve_ = 0;
     std::size_t        live_ = 0;
     std::size_t        peak_ = 0;
     std::vector<Block> blocks_;

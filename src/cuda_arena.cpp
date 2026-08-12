@@ -741,8 +741,15 @@ std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
     // best-fit was what kept runs whole. The scan caps at 32 candidates so
     // the run201 quadratic can never return; best-slack within the budget
     // recovers the fragmentation behavior.
+    // STRICT PARTITION (low_reserve_ != 0): LOW allocs live in [bump_lo_, part),
+    // HIGH allocs in [part, bump_hi_). Each side's virgin and free-list are
+    // confined to its own space so the small-tensor churn cannot checkerboard
+    // the big-transient run. Unpartitioned bands keep the old shared bump.
+    const std::size_t part     = low_reserve_;
+    const std::size_t hi_floor = (part > 0) ? std::max(part, bump_lo_) : bump_lo_;
+    const std::size_t lo_cap   = (part > 0) ? std::min(part, bump_hi_) : bump_hi_;
     if (!low) {
-        if (bump_hi_ - bump_lo_ >= need)
+        if (bump_hi_ > hi_floor && bump_hi_ - hi_floor >= need)
             return span_.base + bump_hi_ - need;
     }
     int         best_i     = -1;
@@ -753,6 +760,12 @@ std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
              i = blocks_[static_cast<std::size_t>(i)].next) {
             const auto& blk = blocks_[static_cast<std::size_t>(i)];
             if (blk.bytes < need) continue;
+            if (part > 0) {
+                const std::size_t off = blk.base - span_.base;
+                const bool low_block = off < part;
+                if (low != low_block) continue;          // reuse only your side
+                if (low && off + need > part) continue;  // a big alloc must not cross up
+            }
             ++scanned;
             const std::size_t slack = blk.bytes - need;
             if (slack < best_slack) {
@@ -766,8 +779,13 @@ std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
         return low ? blk.base
                    : blk.base + ((blk.bytes - need) / kAlign) * kAlign;
     }
-    if (bump_hi_ - bump_lo_ >= need)
-        return low ? span_.base + bump_lo_ : span_.base + bump_hi_ - need;
+    if (low) {
+        if (lo_cap > bump_lo_ && lo_cap - bump_lo_ >= need)
+            return span_.base + bump_lo_;
+    } else {
+        if (bump_hi_ > hi_floor && bump_hi_ - hi_floor >= need)
+            return span_.base + bump_hi_ - need;
+    }
     return 0;
 }
 
@@ -973,11 +991,20 @@ bool Band::free(std::uintptr_t base) noexcept {
     // fills with rubble it cannot satisfy a medium request from. Measured
     // before coalescing: 506 allocator OOM throws in one stress run, climbing
     // as the run went on.
+    // Never coalesce ACROSS the strict partition — a merged straddling block
+    // belongs to neither side and both refuse it. `part`-relative side is
+    // decided by a block's start offset.
+    const std::size_t part = low_reserve_;
+    const auto same_side = [&](std::uintptr_t a, std::uintptr_t b) {
+        if (part == 0) return true;
+        return ((a - span_.base) < part) == ((b - span_.base) < part);
+    };
     auto absorb_next = [&](std::size_t i) {
         auto nit = by_addr_.find(blocks_[i].base + blocks_[i].bytes);
         if (nit == by_addr_.end()) return false;
         const auto j = static_cast<std::size_t>(nit->second);
         if (!blocks_[j].freed) return false;
+        if (!same_side(blocks_[i].base, blocks_[j].base)) return false;
         blocks_[i].bytes += blocks_[j].bytes;
         by_addr_.erase(nit);
         blocks_[j].bytes = 0;                    // tombstone; dropped at drain
@@ -989,7 +1016,8 @@ bool Band::free(std::uintptr_t base) noexcept {
     if (pit != by_addr_.begin()) {
         --pit;
         const auto p = static_cast<std::size_t>(pit->second);
-        if (blocks_[p].freed && blocks_[p].base + blocks_[p].bytes == blocks_[idx].base) {
+        if (blocks_[p].freed && blocks_[p].base + blocks_[p].bytes == blocks_[idx].base
+            && same_side(blocks_[p].base, blocks_[idx].base)) {
             blocks_[p].bytes += blocks_[idx].bytes;
             by_addr_.erase(blocks_[idx].base);
             blocks_[idx].bytes = 0;
@@ -1960,6 +1988,17 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     // request that overflows its preferred band -- and to weights, which is why
     // an under-sized weight side costs contiguity rather than a failed load.
     middle_ = Band(Span{lo, hi - lo}, "middle");
+    // VIDEO CARD: strict-partition the middle so a multi-GiB activation
+    // intermediate keeps a contiguous LOW run the small-tensor churn cannot
+    // checkerboard (H3 dit_sample OOM). req.weights_band != 0 marks a video
+    // card. Reserve 3/5 of the middle for big transients: H3's big-transient
+    // peak is ~6 GiB and its small churn ~5 GiB, so 3/5-Low / 2/5-High holds
+    // both with headroom on this ~14.6 GiB middle. Non-video cards: no
+    // partition (0), behaviour unchanged.
+    if (req.weights_band != 0) {
+        const std::size_t midcap = hi - lo;
+        middle_.set_low_reserve(align_up(midcap * 3 / 5));
+    }
 
     rep.workspace_bytes = ws.bytes;
     rep.job_bytes       = jb.bytes;

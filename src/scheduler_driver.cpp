@@ -1350,6 +1350,21 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 if (under_cap) blocked.insert(static_cast<int>(bg));
             }
         }
+        // VIDEO PRIORITY over the SDXL sneak (owner: video is the burrow's top
+        // priority; SDXL fills only WASTED time). SDXL may sneak onto a video card
+        // to fill gaps, but the moment any video family has READY work this tick,
+        // reserve the video-capable cards for it — block SDXL from them so an SDXL
+        // flood can't starve video (run265: h3=2/ltx=0 while sdxl=352 saturated the
+        // 5090). SDXL still runs on non-video cards; it reclaims a video card only
+        // when no video is waiting. Transient defer — SDXL re-pools onto an image
+        // card, never bounced.
+        if (family_shares_video_card(ps.stage->model_ref().family)
+            && !video_ready_families.empty()) {
+            for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
+                if (foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card()
+                        .total_vram_bytes() >= (std::size_t(24) << 30))
+                    blocked.insert(static_cast<int>(bg));
+        }
         auto decision = scheduler_.place(*ps.stage, blocked);
         auto* pl = std::get_if<Placement>(&decision);
         if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) {

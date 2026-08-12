@@ -1611,6 +1611,18 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                 // fixed by the model, not the card, so this is a constant, not
                 // a fraction of capacity.
                 req.weights_band = std::size_t(12288) << 20;
+
+                // ...and shrink the lane bands. Four 1.25 GiB lane bands (5 GiB)
+                // sit BETWEEN the middle and the far-right reserve, splitting
+                // the free run into a ~10 GiB + ~5 GiB pair -- neither big
+                // enough for H3's 11.4 GiB activation, even though their sum is.
+                // A video card runs ONE video job at a time (the group cap) and
+                // the class exclusion keeps image off it while it does, so those
+                // extra lanes are dead weight during video; a transient that
+                // wants more than the small band still spills into the (now
+                // larger, contiguous) middle. 640 MiB keeps a decode tile local
+                // in the common case while coalescing the middle to ~15 GiB.
+                req.lane_band = std::size_t(640) << 20;
             }
         }
 

@@ -112,6 +112,14 @@ private:
     // active_job_. See runtime_tuning().video_model_sticky_{jobs,ms}.
     struct VideoBatch { int family = -1; std::int64_t start_ms = 0; int count = 0; };
     std::unordered_map<int, VideoBatch> video_batch_;
+    // VIDEO RESERVATION HYSTERESIS. The SDXL sneak yields the video card to video,
+    // but video jobs under an SDXL flood bounce fast, so an INSTANTANEOUS video-
+    // demand signal flickers off between bounces and SDXL refills the card before
+    // the next video job can claim it (run269: video won't-fit x1811, 1 text_encode
+    // started). Latch it: once video demand is seen, keep the video card reserved
+    // for ~kVideoReserveMs so SDXL fully drains AND stays off long enough for video
+    // to accept+claim+start its (card-holding) pipeline. Driver-loop-only.
+    std::int64_t video_demand_until_ms_ = 0;
     // Host-limbo bookkeeping (see limbo_count()). Guarded by its own mutex
     // because capacity is read from the status/WS threads, not the driver loop.
     mutable std::mutex       limbo_mu_;

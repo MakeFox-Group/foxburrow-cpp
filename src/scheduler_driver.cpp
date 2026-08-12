@@ -1168,6 +1168,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         for (const auto& j : wq.jobs_needing_placement())
             if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(j.get());
                 gj && family_is_video(gj->family())) { video_demand = true; break; }
+    // Hysteresis latch (see header): hold the video-card reservation for a window
+    // after ANY video demand so a flood of fast-bouncing SDXL can't refill the card
+    // in the gaps between video jobs. video_reserved — not the instantaneous
+    // video_demand — is what gates the SDXL sneak at accept and claim.
+    constexpr std::int64_t kVideoReserveMs = 8000;
+    const std::int64_t tick_ms = sched_steady_ms();
+    if (video_demand) video_demand_until_ms_ = tick_ms + kVideoReserveMs;
+    const bool video_reserved = tick_ms < video_demand_until_ms_;
 
     for (auto& s : ready_snapshot) {
         // §S.2 Finding-4: ready_stages() is a snapshot taken this tick; an ACCEPT failure below cascade-
@@ -1179,7 +1187,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 || pj->state() == JobState::Done) continue;
         if (pj->home_gpu() < 0) {                       // §S.2.2 ACCEPT whole DAG -> one home GPU
             auto dec = accept_gate_->try_accept(pj->id(), /*demotion_D=*/0);
-            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_demand)) {
+            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved)) {
                 // SITTING ON WORK IS NOT AN OPTION -- HAND IT BACK.
                 //
                 // This used to leave the stage Ready and re-offer it on the
@@ -1376,7 +1384,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // 5090). SDXL still runs on non-video cards; it reclaims a video card only
         // when no video is waiting. Transient defer — SDXL re-pools onto an image
         // card, never bounced.
-        if (family_shares_video_card(ps.stage->model_ref().family) && video_demand) {
+        if (family_shares_video_card(ps.stage->model_ref().family) && video_reserved) {
             for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
                 if (foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card()
                         .total_vram_bytes() >= (std::size_t(24) << 30))

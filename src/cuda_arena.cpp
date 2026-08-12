@@ -1247,20 +1247,22 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         auto home = WeightSlot::Home::Weights;
         auto span = weights_.alloc(want);
         if (!span) {
-            span = middle_.alloc(want, Band::Grow::Low);
-            home = WeightSlot::Home::Middle;
+            // Weights band is full for THIS slot -- but before accepting a
+            // middle spill, reap the empty slots. On a shared video card the
+            // fragmenter is a stale SDXL/anima weights slot left in the band
+            // from a non-video window: no tenant wants it, but it splits the
+            // contiguous run so an 11.95 GiB DiT can't land and spills into the
+            // middle, crowding out its own 9.7 GiB activation (run259: H3
+            // dit_sample OOM-bounced on exactly the attempts where the DiT slot
+            // went Home::Middle). Reap FIRST so the DiT gets its band whenever
+            // the band is merely stale rather than genuinely occupied; only
+            // spill to the middle if a LIVE tenant truly holds the room.
+            reap_free_slots_locked_();
+            span = weights_.alloc(want);
         }
         if (!span) {
-            // No room for a new slot. Reap the empty ones and try once more --
-            // a card that has cycled through several layouts can be holding
-            // spans no tenant wants any more.
-            reap_free_slots_locked_();
-            home = WeightSlot::Home::Weights;
-            span = weights_.alloc(want);
-            if (!span) {
-                span = middle_.alloc(want, Band::Grow::Low);
-                home = WeightSlot::Home::Middle;
-            }
+            span = middle_.alloc(want, Band::Grow::Low);
+            home = WeightSlot::Home::Middle;
         }
         if (!span) return std::nullopt;
         slots_.emplace_back(key, *span, home);

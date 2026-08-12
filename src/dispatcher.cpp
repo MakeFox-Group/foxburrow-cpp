@@ -2664,6 +2664,23 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
                 if (ci == dev_caps.end() || !ci->second.count(fam)) continue;  // not F-capable
                 auto& card = Gpus::instance().card(dev);
                 if (!family_cap_ok(card, fam)) continue;   // F can't run here anyway
+                // SINGLE-CAPABLE PRIORITY. Video (h3/ltx) can run ONLY on a video
+                // card; image (sdxl/anima/...) can run on ANY big card. So a video
+                // card must trend toward VIDEO whenever both are demanded — draining
+                // it for image, which has another home, strands single-capable video
+                // (run251: the 5090 drained for 'anima' while H3 bounced ~1600×). If
+                // THIS card can serve a video family that is itself demanded-but-not-
+                // yet-advertised, reserve its drain for that video and skip the image
+                // drain here; the image family drains a non-video card instead.
+                if (!family_is_video(family_from_string(fam))) {
+                    bool reserve_for_video = false;
+                    for (const ModelFamily vf : kVideoFamilies) {
+                        const std::string vn(family_to_string(vf));
+                        if (ci->second.count(vn) && !advertised.count(vn)
+                            && demand_for(vn) > 0) { reserve_for_video = true; break; }
+                    }
+                    if (reserve_for_video) continue;
+                }
                 const std::size_t need =
                     foxburrow::planner_family_working_set(dev, fam.c_str());
                 const std::size_t head = dev_headroom.count(dev) ? dev_headroom[dev] : 0;

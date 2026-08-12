@@ -1600,17 +1600,30 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             // cards (which can't run video) keep the auto between/8 share.
             if (req.capacity >= (std::size_t(24) << 30)) {
                 // Size the weights band to hold the largest RESIDENT video DiT
-                // contiguously -- but no larger, because the middle must still
-                // hold the DiT's activation. H3 keeps its whole 11.7 GiB DiT
-                // resident AND needs a contiguous ~11.4 GiB activation in the
-                // middle (dit_sample reserve ~23 GiB); LTX streams its DiT
-                // blocks (resident ~12 GiB) so it never needs more band. A
-                // 16 GiB band starved the middle to ~10 GiB and H3's activation
-                // OOM'd every time (run243). 12 GiB fits H3's DiT with margin
-                // and leaves ~12 GiB middle for the activation. The DiT size is
-                // fixed by the model, not the card, so this is a constant, not
-                // a fraction of capacity.
-                req.weights_band = std::size_t(12288) << 20;
+                // contiguously ALONGSIDE the persistent encoders that also live
+                // [weights]-lifetime -- but no larger, because the middle must
+                // still hold the DiT's activation.
+                //
+                // run258 exposed the real budget: the band is not just the DiT.
+                // H3 keeps ~2.1 GiB of resident encoders (VAE/text) in the
+                // weights band AND its 11.95 GiB DiT wants it too -- together
+                // ~14.1 GiB. A 12 GiB band held the encoders (2.1) and left only
+                // ~10.1 GiB free, LESS than the 11.95 GiB DiT, so the DiT
+                // overflowed into the middle (dump: middle[11959/15168 live]),
+                // crowding out its own 9.7 GiB activation and OOMing ~50% of
+                // attempts (109 done / 108 bounced, steady across the run). The
+                // ~50% that succeeded were the races where the DiT happened to
+                // win the band first.
+                //
+                // 14.25 GiB holds encoders(2.1) + DiT(11.95) = 14.1 with margin,
+                // and leaves ~12.6 GiB middle -- still > the 9.7 GiB activation.
+                // 12(weights)+9.7(activation) is the "~22 GiB fits flawlessly"
+                // budget; it only fits when the DiT actually lands in its band.
+                // A 16 GiB band starved the middle to ~10 GiB and H3's activation
+                // OOM'd every time (run243), so do not exceed what encoders+DiT
+                // need. The DiT size is fixed by the model, not the card, so this
+                // is a constant, not a fraction of capacity.
+                req.weights_band = std::size_t(14592) << 20;
 
                 // ...and shrink the lane bands. Four 1.25 GiB lane bands (5 GiB)
                 // sit BETWEEN the middle and the far-right reserve, splitting

@@ -147,7 +147,8 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
 // ("TenancyPins handles are filled by the sibling GpuLedger soft-mode
 // integration") while ProvisionalPin carried no such member and reserved
 // nothing.
-static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lane) {
+static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lane,
+                              bool video_demand) {
     // WHAT THIS GATE IS FOR — and what it deliberately does NOT do.
     //
     // It enforces OPERATOR POLICY: the per-job-type lane caps from
@@ -269,7 +270,13 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
             // the SDXL, and one-active-job-per-GPU already stops SDXL co-running
             // during an ACTIVE video pipeline. So SDXL is exempt from BOTH
             // directions of the exclusion; anima/Flux2 stay mutually exclusive.
-            const bool inc_sdxl = family_shares_video_card(inc_fam);
+            // SDXL's exemption is REVOKED while any video work is pending on the
+            // burrow: video is the priority, SDXL fills only wasted time. Without
+            // this, SDXL accepts onto the only video card (home_gpu) faster than
+            // video can and starves it at the accept level (run268 flood: h3=5,
+            // ltx=0). With it, SDXL is treated as ordinary big-image and kept off
+            // the video card until the video queue drains.
+            const bool inc_sdxl = family_shares_video_card(inc_fam) && !video_demand;
             bool has_video = false, has_big_image = false;
             for (const auto& [cf, cm] : card.committed_slots()) {
                 (void)cm;
@@ -1144,6 +1151,24 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             return f == ModelFamily::LTX || f == ModelFamily::Anima ||
                    f == ModelFamily::MinimaxH3;
         });
+
+    // VIDEO DEMAND this tick — used by the accept gate (SDXL yields the video card),
+    // the SDXL-sneak claim reservation, and the model-stickiness hold. Computed ONCE
+    // here, before the accept loop. video_ready_families = pooled video work (warm-
+    // batch signal); video_demand additionally covers video stuck in Queued/
+    // jobs_needing_placement (pre-accept) — the SDXL flood starves video THERE, and a
+    // pool-only signal misses it (run266/267: video ACCEPTED: 0 while SDXL saturated
+    // the 5090).
+    std::set<ModelFamily> video_ready_families;
+    for (const auto& ps : ready_pool_.all_claimable())
+        if (ps.stage && family_is_video(ps.stage->model_ref().family))
+            video_ready_families.insert(ps.stage->model_ref().family);
+    bool video_demand = !video_ready_families.empty();
+    if (!video_demand)
+        for (const auto& j : wq.jobs_needing_placement())
+            if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(j.get());
+                gj && family_is_video(gj->family())) { video_demand = true; break; }
+
     for (auto& s : ready_snapshot) {
         // §S.2 Finding-4: ready_stages() is a snapshot taken this tick; an ACCEPT failure below cascade-
         // fails the WHOLE job, so a later sibling in this same snapshot may already be non-Ready / its job
@@ -1154,7 +1179,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 || pj->state() == JobState::Done) continue;
         if (pj->home_gpu() < 0) {                       // §S.2.2 ACCEPT whole DAG -> one home GPU
             auto dec = accept_gate_->try_accept(pj->id(), /*demotion_D=*/0);
-            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu)) {
+            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_demand)) {
                 // SITTING ON WORK IS NOT AN OPTION -- HAND IT BACK.
                 //
                 // This used to leave the stage Ready and re-offer it on the
@@ -1299,28 +1324,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // GPU (scheduler_.place prices warm-model affinity, transfer, and eviction), then the burrow-local
     // epoch CAS commits it. A transient reject (best GPU busy) leaves the stage Pooled; place()
     // re-evaluates next tick so it tracks the current best free card.
-    // VIDEO DEMAND this tick — which video families (H3/LTX) have work waiting for
-    // a card. Computed from the CLAIMABLE POOL, not ready_stages(): a video stage
-    // that cannot get the video card sits POOLED in all_claimable (state != Ready),
-    // so a ready_stages() scan misses exactly the starved video we must protect.
-    // Used by BOTH the stickiness hold and the video-priority-over-SDXL reservation.
-    std::set<ModelFamily> video_ready_families;
-    for (const auto& ps : ready_pool_.all_claimable())
-        if (ps.stage && family_is_video(ps.stage->model_ref().family))
-            video_ready_families.insert(ps.stage->model_ref().family);
-
-    // VIDEO DEMAND for the SDXL-sneak reservation must also cover video stuck
-    // BEFORE accept: a video job the SDXL flood is starving sits in Queued
-    // (jobs_needing_placement), never entering all_claimable, so a pool-only
-    // signal misses it and SDXL keeps the video card — the accept-level
-    // starvation seen in run266/267 (video ACCEPTED: 0 while SDXL saturated the
-    // 5090). Reserve the video card whenever ANY non-terminal video job exists.
-    bool video_demand = !video_ready_families.empty();
-    if (!video_demand)
-        for (const auto& j : wq.jobs_needing_placement())
-            if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(j.get());
-                gj && family_is_video(gj->family())) { video_demand = true; break; }
-
+    // (video_ready_families / video_demand were computed once before the accept loop.)
     for (auto& ps : ready_pool_.all_claimable()) {
         if (!ps.stage) continue;
         // Skip + evict a pooled stage whose DAG already went terminal (a sibling structural-reject below

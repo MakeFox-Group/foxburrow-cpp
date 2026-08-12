@@ -1500,6 +1500,23 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     a = aconn->forward(a);
     {   auto _fp = torch::cat({v, a}, 2).contiguous();
         fingerprint("connect/ctx", _fp, conn_token_);
+        // Release the connector handles the instant their forwards are done.
+        // The connectors run ONCE per job; nothing downstream touches conn_/
+        // aconn_ (stage_dit_sample takes only the context tensor _fp), so the
+        // member handles serve no purpose after this point except to act as
+        // "live holders no other lane can see" (see load_conn's dead-weights
+        // note) that DECLINE eviction. That is what stranded 3.8 GiB of warm
+        // LTX-Connector + LTX-AudioConnector on the card after the job's rtt
+        // completed and OOM-looped the NEXT video job's heavy stage (H3
+        // dit_sample, run248: ~6 retries/completion). Dropping the handles
+        // leaves the copies warm in the ComponentStore -- a same-lane LTX
+        // follow-up still warm-hits via load_conn's resident_copy when the card
+        // has room -- but now a cross-family make_room can reclaim them under
+        // pressure. The local `conn`/`aconn` strong refs and `_pin` keep the
+        // modules alive until this stage returns; unload_conn only clears the
+        // persistent members. Same release discipline as
+        // MinimaxH3Pipeline::release_vvae/release_avae.
+        unload_conn();
         return _fp;
     }
 }

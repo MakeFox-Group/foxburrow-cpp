@@ -1309,6 +1309,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         if (ps.stage && family_is_video(ps.stage->model_ref().family))
             video_ready_families.insert(ps.stage->model_ref().family);
 
+    // VIDEO DEMAND for the SDXL-sneak reservation must also cover video stuck
+    // BEFORE accept: a video job the SDXL flood is starving sits in Queued
+    // (jobs_needing_placement), never entering all_claimable, so a pool-only
+    // signal misses it and SDXL keeps the video card — the accept-level
+    // starvation seen in run266/267 (video ACCEPTED: 0 while SDXL saturated the
+    // 5090). Reserve the video card whenever ANY non-terminal video job exists.
+    bool video_demand = !video_ready_families.empty();
+    if (!video_demand)
+        for (const auto& j : wq.jobs_needing_placement())
+            if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(j.get());
+                gj && family_is_video(gj->family())) { video_demand = true; break; }
+
     for (auto& ps : ready_pool_.all_claimable()) {
         if (!ps.stage) continue;
         // Skip + evict a pooled stage whose DAG already went terminal (a sibling structural-reject below
@@ -1360,8 +1372,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // 5090). SDXL still runs on non-video cards; it reclaims a video card only
         // when no video is waiting. Transient defer — SDXL re-pools onto an image
         // card, never bounced.
-        if (family_shares_video_card(ps.stage->model_ref().family)
-            && !video_ready_families.empty()) {
+        if (family_shares_video_card(ps.stage->model_ref().family) && video_demand) {
             for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
                 if (foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card()
                         .total_vram_bytes() >= (std::size_t(24) << 30))

@@ -1622,7 +1622,7 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                 // wants more than the small band still spills into the (now
                 // larger, contiguous) middle. 640 MiB keeps a decode tile local
                 // in the common case while coalescing the middle to ~15 GiB.
-                req.lane_band = std::size_t(640) << 20;
+                req.lane_band = std::size_t(512) << 20;
             }
         }
 

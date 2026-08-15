@@ -129,6 +129,17 @@ inline ErrorClass classify_error(const std::string& s) {
     // backs off instead of hammering. MUST precede the "won't fit on cuda"
     // oom_hard rule below (this message also contains "cuda:N").
     if (s.find("co-residency") != std::string::npos)      return ErrorClass::Capacity;
+    // Whole-DAG ACCEPT refusals ("accept: cold_infeasible" and friends) are
+    // ROUTING information: this burrow cannot seat the family right now (or,
+    // under load, ever) -- another burrow or a later moment can. Left
+    // unmatched they fell through to `retryable`, which is the FAULT path:
+    // user-visible error edits, backstop counting, no per-burrow cooldown.
+    // Prod 2026-08-15: an h3 job bounced off the accept gate 24 times in 8
+    // minutes, erroring at the user every cycle, then the backstop forced a
+    // healthy job terminal. Capacity rides the patient bounded path instead.
+    if (s.find("cold_infeasible") != std::string::npos
+     || s.find("accept: ") == 0
+     || s.find("failed: accept: ") != std::string::npos)  return ErrorClass::Capacity;
     if (s.find("out of memory") != std::string::npos
      || s.find("OOM") != std::string::npos
      || s.find("CUDA out of memory") != std::string::npos

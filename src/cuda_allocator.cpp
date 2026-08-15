@@ -1628,14 +1628,29 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                 // ...and shrink the lane bands. Four 1.25 GiB lane bands (5 GiB)
                 // sit BETWEEN the middle and the far-right reserve, splitting
                 // the free run into a ~10 GiB + ~5 GiB pair -- neither big
-                // enough for H3's 11.4 GiB activation, even though their sum is.
-                // A video card runs ONE video job at a time (the group cap) and
-                // the class exclusion keeps image off it while it does, so those
-                // extra lanes are dead weight during video; a transient that
-                // wants more than the small band still spills into the (now
-                // larger, contiguous) middle. 640 MiB keeps a decode tile local
-                // in the common case while coalescing the middle to ~15 GiB.
-                req.lane_band = std::size_t(512) << 20;
+                // enough for H3's activation, even though their sum is. A video
+                // card runs ONE video job at a time (the group cap) and H3's
+                // transients overflow any lane heap into the middle anyway, so
+                // on this card the lane bands are dead weight: measured EMPTY
+                // (0/512 MiB live) through whole H3 jobs. Keep a small heap for
+                // the tiny per-op churn and give the rest to the middle.
+                req.lane_band = std::size_t(128) << 20;
+
+                // THE WORKSPACE BAND MUST HOLD THE WORKSPACES. main.cpp pins
+                // cuBLAS AND cuBLASLt to a workspace_grant-sized workspace each
+                // (= cudnn_workspace_mib, for bit-reproducible renders), and
+                // every lane thread warms both on its stream at start-up: two
+                // 256 MiB workspaces per lane, 2 GiB across four lanes. The ws
+                // band was 128 MiB, so ALL of it fell through the ladder into
+                // the middle -- measured as a persistent 2.02 GiB block at the
+                // top of the middle before the sampler even starts, i.e. 2 GiB
+                // of the activation space gone for the life of the process,
+                // while the lane bands sat empty beside it. Size the band for
+                // every lane's pair (plus a little for the default-stream warm)
+                // so the middle gets that space back.
+                const std::size_t ws_each =
+                    std::max<std::size_t>(instance().workspace_grant(dev), 32ull << 20);
+                req.workspace = std::size_t(req.lanes) * 2 * ws_each + (256ull << 20);
             }
         }
 

@@ -756,6 +756,22 @@ std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
     // wall — a side's own holes come first, then the virgin centre, and only
     // then the far side's holes, so nothing is ever refused while space exists.
     //
+    // SOFT CLASS REGIONS (low_reserve_ != 0, the video card's middle). Address
+    // ordering alone still interleaved the classes: within one forward, big
+    // and medium blocks are allocated and freed in an arbitrary order, so once
+    // the virgin centre is gone a medium block can land in a hole a big block
+    // just vacated, and vice versa -- measured as medium pins scattered through
+    // the low region again. What actually needs protecting is the >=1 GiB
+    // class: H3's per-layer up+gate (2393 MiB), its activation (1196) and the
+    // fused qkv (1818) are few, similar-sized, and allocated/freed LIFO, so a
+    // region of their own is reused with ZERO fragmentation. low_reserve_ is
+    // that region's size, [0, part): big (low) allocs PREFER holes below it,
+    // medium/small (high) allocs PREFER holes above it, and either side may
+    // spill into the other only as a last resort, at the position that pins
+    // least (its top for a spilled medium, its bottom for a spilled big). A
+    // preference, never a wall: the strict version of this refused a 897 MiB
+    // ask with 11.67 GiB free on the far side.
+    //
     // by_addr_ indexes every block, live and freed, so one ordered walk from
     // the relevant end finds the extreme fitting hole. Free() coalesces, so the
     // hole count is ~the number of live runs (tens), not the churn count; the
@@ -763,13 +779,20 @@ std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
     // (every alloc walking thousands of chains under the arena lock) — if it
     // trips, the old bounded best-fit below still serves the ask.
     constexpr int kAddrScan = 512;
+    const std::size_t part = low_reserve_;
+    // Own-side boundaries. Without regions a side owns everything up to its
+    // own frontier; with regions it owns its region AND whatever it has already
+    // grown into past the line (a hole just below the big frontier is a big
+    // hole, whichever side of `part` it sits on).
+    const std::size_t lo_limit = (part > 0) ? std::max(part, bump_lo_) : bump_lo_;
+    const std::size_t hi_limit = (part > 0) ? std::min(part, bump_hi_) : bump_hi_;
     if (low) {
         std::uintptr_t beyond = 0;                    // lowest FAR-side hole that fits
         int seen = 0;
         for (auto it = by_addr_.begin(); it != by_addr_.end() && seen < kAddrScan; ++it, ++seen) {
             const auto& blk = blocks_[static_cast<std::size_t>(it->second)];
             if (!blk.freed || blk.bytes < need) continue;
-            if (blk.base - span_.base < bump_lo_) return blk.base;   // own side: lowest first
+            if (blk.base - span_.base < lo_limit) return blk.base;   // own side: lowest first
             beyond = blk.base;                                          // far side: last resort
             break;
         }
@@ -781,13 +804,19 @@ std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
         for (auto it = by_addr_.rbegin(); it != by_addr_.rend() && seen < kAddrScan; ++it, ++seen) {
             const auto& blk = blocks_[static_cast<std::size_t>(it->second)];
             if (!blk.freed || blk.bytes < need) continue;
-            if (blk.base - span_.base >= bump_hi_)                       // own side: highest first,
+            if (blk.base - span_.base >= hi_limit)                       // own side: highest first,
                 return blk.base + ((blk.bytes - need) / kAlign) * kAlign; // placed at the hole's top
             beyond = blk.base; beyond_bytes = blk.bytes;
             break;
         }
-        if (bump_hi_ - bump_lo_ >= need) return span_.base + bump_hi_ - need;  // virgin tail
+        // Virgin tail: own space if it stays above the line (or there is no
+        // line); otherwise it is a spill into the big region and a far-side
+        // hole at ITS top pins less, so try that first.
+        const bool virgin_fits = bump_hi_ - bump_lo_ >= need;
+        if (virgin_fits && (part == 0 || bump_hi_ - need >= part))
+            return span_.base + bump_hi_ - need;
         if (beyond != 0) return beyond + ((beyond_bytes - need) / kAlign) * kAlign;
+        if (virgin_fits) return span_.base + bump_hi_ - need;
     }
 
     // Guard path only (kAddrScan tripped without a decision): the bounded
@@ -1019,14 +1048,13 @@ bool Band::free(std::uintptr_t base) noexcept {
     // fills with rubble it cannot satisfy a medium request from. Measured
     // before coalescing: 506 allocator OOM throws in one stress run, climbing
     // as the run went on.
-    // Never coalesce ACROSS the strict partition — a merged straddling block
-    // belongs to neither side and both refuse it. `part`-relative side is
-    // decided by a block's start offset.
-    const std::size_t part = low_reserve_;
-    const auto same_side = [&](std::uintptr_t a, std::uintptr_t b) {
-        if (part == 0) return true;
-        return ((a - span_.base) < part) == ((b - span_.base) < part);
-    };
+    // Coalescing crosses the class line. The strict partition forbade it (a
+    // merged straddling block belonged to neither side and both refused it);
+    // the SOFT regions in place() want the opposite -- a hole is claimed by the
+    // side its START falls on, and a bigger merged run only ever helps the big
+    // class find its contiguous ask. Kept as a hook (always true) so the merge
+    // sites read the same as when there was a rule here.
+    const auto same_side = [](std::uintptr_t, std::uintptr_t) { return true; };
     auto absorb_next = [&](std::size_t i) {
         auto nit = by_addr_.find(blocks_[i].base + blocks_[i].bytes);
         if (nit == by_addr_.end()) return false;
@@ -2018,25 +2046,23 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     // request that overflows its preferred band -- and to weights, which is why
     // an under-sized weight side costs contiguity rather than a failed load.
     middle_ = Band(Span{lo, hi - lo}, "middle");
-    // NO STRICT PARTITION. A 4/5-low / 1/5-high split of the middle was tried
-    // here to keep a contiguous LOW run that small-tensor churn could not
-    // checkerboard. It never earned its place -- H3 still bounced 25-56% across
-    // runs 257-267 with it in -- and it introduced a HARD failure mode: the
-    // side of a free block is decided by its start offset, and an allocation may
-    // not cross the line, so once the middle has cycled (virgin 0) a sub-1-GiB
-    // transient is confined to the ~1/5 high side. Measured live: a 897 MiB ask
-    // (just under the 1 GiB "big" threshold, so routed high) was "refused by
-    // carve" against a high side holding ~914 MiB of churn -- while 11.67 GiB
-    // sat FREE on the low side it was forbidden to touch. It then fell through
-    // to the stock pool, exhausted the ~2 GiB outside the carve
-    // (driver_free=183 MiB), and every H3 job livelocked in the OOM-retry loop.
-    //
-    // The middle goes back to ONE shared space with a direction BIAS only
-    // (weights/big grow low, transients grow high, see the is_weighty rule):
-    // a bias costs contiguity under pressure, a partition costs the allocation.
-    // The fixes that actually made H3 fit stay: the weights band sized for
-    // encoders+DiT together, and releasing a slot's span when its module is
-    // evicted (see Gpu::unload_model).
+    // VIDEO CARD: SOFT CLASS REGIONS in the middle (see Band::place). The
+    // >=1 GiB transient class -- H3's per-layer up+gate (2393 MiB @ 44330
+    // tokens), its activation (1196) and the fused qkv (1818) -- is few,
+    // similar-sized and LIFO, so a region of its own at the bottom is reused
+    // with zero fragmentation; the medium/small churn prefers the rest. Peak
+    // big concurrency is up+gate + activation (~3.6 GiB), so 40% of the middle
+    // (~5 GiB here) holds it with a spare slot; larger geometries spill, they
+    // are not refused. History, so nobody re-tries the two failed shapes:
+    //   * a STRICT 4/5 partition refused a 897 MiB ask with 11.67 GiB free on
+    //     the far side (medium confined to a 2.5 GiB side it had filled);
+    //   * NO regions, address-ordered only, left medium pins (897/448) inside
+    //     the low run -- 7.3 GiB free in three ~2 GiB pieces, 2393 refused.
+    // The regions are a preference with spill, never a wall.
+    if (req.weights_band != 0) {
+        const std::size_t midcap = hi - lo;
+        middle_.set_low_reserve(align_up(midcap * 2 / 5));
+    }
 
     rep.workspace_bytes = ws.bytes;
     rep.job_bytes       = jb.bytes;

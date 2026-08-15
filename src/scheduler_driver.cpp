@@ -1187,6 +1187,24 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 || pj->state() == JobState::Done) continue;
         if (pj->home_gpu() < 0) {                       // §S.2.2 ACCEPT whole DAG -> one home GPU
             auto dec = accept_gate_->try_accept(pj->id(), /*demotion_D=*/0);
+            // A home the gate likes but the card POLICY refuses (running video,
+            // big-image exclusion, per-type cap) is not a reason to hand the job
+            // back yet: exclude that whole card and ask the gate for another
+            // home first. Bounce only when no card will take it.
+            {
+                std::set<int> refused;
+                while (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved)) {
+                    const int dev = foxburrow::Gpus::instance().lane(dec.home_gpu).card().cuda_index();
+                    for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
+                        if (foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card().cuda_index() == dev)
+                            refused.insert(static_cast<int>(bg));
+                    if (refused.size() >= active_job_.size()) break;   // every card refused
+                    dec = accept_gate_->try_accept_excluding(pj->id(), /*demotion_D=*/0, refused);
+                }
+                if (dec.accepted && !refused.empty() && !refused.count(dec.home_gpu))
+                    spdlog::debug("[accept] job {} re-homed to lane {} after {} lane(s) refused on policy",
+                                  pj->id(), dec.home_gpu, refused.size());
+            }
             if (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved)) {
                 // SITTING ON WORK IS NOT AN OPTION -- HAND IT BACK.
                 //

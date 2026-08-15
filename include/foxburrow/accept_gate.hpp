@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -122,9 +123,22 @@ public:
     // where possible, otherwise split across any combination of cards that covers
     // every stage. per_stage_gpu carries the assignment.
     AcceptDecision try_accept(const std::string& job, int demotion_D) {
+        return try_accept_excluding(job, demotion_D, {});
+    }
+    // Same, but never homes on (or splits onto) an EXCLUDED lane. The caller
+    // uses it when a feasible home refused on card POLICY (co_resident_admit:
+    // the card is running video, or holds big-image a video needs): the gate
+    // knows bytes, not policy, so it must be asked again with that card off
+    // the table before the job is bounced back to the bot. Measured without
+    // it: with the 5090 on video ~60% of a mixed soak, SDXL jobs homed on an
+    // idle 5090 LANE, were refused, bounced, re-offered, re-homed on the 5090
+    // again -- ~13 round trips per job, 3477 in 20 minutes -- while the 5070
+    // sat free.
+    AcceptDecision try_accept_excluding(const std::string& job, int demotion_D,
+                                        const std::set<int>& excluded_lanes) {
         AcceptDecision d;
         int home = -1; std::vector<int> per; std::string cause;
-        if (whole_dag_feasible_at_D(job, demotion_D, home, per, cause)) {
+        if (whole_dag_feasible_at_D(job, demotion_D, home, per, cause, excluded_lanes)) {
             d.accepted = true; d.home_gpu = home; d.per_stage_gpu = std::move(per);
         } else {
             d.reject_cause = std::move(cause);
@@ -155,13 +169,15 @@ private:
     // cold_infeasible below the forcing band, fleet_infeasible at D>=3 -- reported
     // only when some stage has no feasible card ANYWHERE.
     bool whole_dag_feasible_at_D(const std::string& job, int D, int& home_out,
-                                 std::vector<int>& per_out, std::string& cause) {
+                                 std::vector<int>& per_out, std::string& cause,
+                                 const std::set<int>& excluded = {}) {
         auto stages = stages_of_(job);
         if (stages.empty()) { cause = "no_stages"; return false; }
 
         // PASS 1 -- single home. Still the preferred answer whenever it exists.
         int best = -1; std::size_t best_load = static_cast<std::size_t>(-1);
         for (int g = 0; g < num_gpus_; ++g) {
+            if (excluded.count(g)) continue;
             bool all = true;
             for (const auto& s : stages)
                 if (!s || !pred_->stage_feasible_at_D(*s, g, D)) { all = false; break; }
@@ -184,6 +200,7 @@ private:
                 pick = prev;
             } else {
                 for (int g = 0; g < num_gpus_; ++g) {
+                    if (excluded.count(g)) continue;
                     if (!pred_->stage_feasible_at_D(*s, g, D)) continue;
                     const std::size_t load = gpu_load_(g);
                     if (load < pick_load) { pick_load = load; pick = g; }

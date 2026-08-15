@@ -773,6 +773,12 @@ public:
     };
     [[nodiscard]] Feasibility can_fit(std::size_t bytes) const;
 
+    // Capacity of the band that serves a stage's ACTIVATION (the middle). The
+    // resident-or-stream decision needs this separately from the ceiling: a
+    // DiT sits in the weights band, but its activation must be PLACED in the
+    // middle, and "weights + activation < whole card" says nothing about that.
+    [[nodiscard]] std::size_t scratch_capacity() const noexcept;
+
     // The ceiling on its own: every byte we could hand out if we gave up
     // everything not currently pinned by a running stage.
     [[nodiscard]] std::size_t max_admissible_bytes() const noexcept;

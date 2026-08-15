@@ -2912,6 +2912,12 @@ Arena::Feasibility Arena::can_fit(std::size_t bytes) const {
     return f;
 }
 
+std::size_t Arena::scratch_capacity() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    return middle_.capacity();
+}
+
 std::size_t Arena::headroom_bytes() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);

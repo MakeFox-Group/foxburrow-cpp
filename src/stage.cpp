@@ -427,6 +427,17 @@ void StageBus::publish(const std::string& stage_id, int slot,
             auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
             ev->record(c10::cuda::getCurrentCUDAStream(s.tensor.device().index()));
             s.ready_event = std::move(ev);
+        } else if (s.tensor.defined() && at::cuda::is_available()) {
+            // HOST-RESIDENT PUBLISH. "There is no stream to fence" was wrong:
+            // the bytes may still be in flight from an async D2H the producer
+            // enqueued on ITS lane stream (the hires x_hr park). The producing
+            // stream is exactly this thread's current stream -- record there so
+            // take() can host-wait before touching the bytes. Observed in prod
+            // 2026-08-15: same-card NaN denoise (x_final all-NaN on cuda:2)
+            // fed by an x_hr parked to CPU while its writes were unfenced.
+            auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
+            ev->record(at::cuda::getCurrentCUDAStream());
+            s.ready_event = std::move(ev);
         } else {
             s.ready_event.reset();
         }
@@ -478,6 +489,14 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
     // with it. The event outlives the slot through this shared_ptr.
     auto ready = s.ready_event;
     if (s.refcount == 0) { s.tensor.reset(); s.ready_event.reset(); }
+
+    // HOST-RESIDENT TENSOR: the consumer reads these bytes with host code (or
+    // H2Ds them immediately), so a stream-level block() cannot order the read.
+    // Wait on the producer's event on the HOST. Nearly always already
+    // complete; the wait is the correctness, not the cost.
+    if (ready && t.defined() && !t.device().is_cuda()) {
+        static_cast<c10::cuda::CUDAEvent*>(ready.get())->synchronize();
+    }
 
     // SAME-DEVICE, CROSS-LANE FENCE.
     //

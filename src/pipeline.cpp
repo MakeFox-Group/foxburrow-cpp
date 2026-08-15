@@ -1898,11 +1898,14 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             // lives there). Latent is tiny (~few hundred KiB at hires).
             if (encode_dev != device) {
                 auto t_back = std::chrono::steady_clock::now();
-                z_scaled = z_scaled.to(device, /*non_blocking=*/true);
-                if (device.is_cuda()) {
-                    c10::cuda::CUDAGuard g(device);
-                    at::cuda::getCurrentCUDAStream(device.index()).synchronize();
-                }
+                // BLOCKING copy. The non_blocking form + destination-stream
+                // sync assumed the D2D rides the destination's stream; ATen
+                // issues it on the SOURCE's current stream, so that sync
+                // ordered nothing and every later use of this latent -- the
+                // stats .item() below, and the .cpu() park at the phase-split
+                // exit -- raced the copy. A blocking to() synchronizes the
+                // stream the copy actually used before returning.
+                z_scaled = z_scaled.to(device, /*non_blocking=*/false);
                 const auto ms_back = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_back).count();
                 spdlog::info("hires-fix VAE.encode: latent xfer {} → {} in {:.1f} ms ({:.1f} KiB)",

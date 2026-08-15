@@ -286,11 +286,10 @@ torch::Tensor sdxl_vae_decode_to_image(
         do_local_decode();
     } else {
         const auto t_xfer_start = std::chrono::steady_clock::now();
-        auto x_latent_aux = x_latent.to(decode_device, /*non_blocking=*/true);
-        if (decode_device.is_cuda()) {
-            c10::cuda::CUDAGuard g(decode_device);
-            at::cuda::getCurrentCUDAStream(decode_device.index()).synchronize();
-        }
+        // BLOCKING copy -- see pipeline.cpp hires transfer-back: ATen issues
+        // the D2D on the SOURCE's current stream, so syncing the destination
+        // stream ordered nothing against the copy.
+        auto x_latent_aux = x_latent.to(decode_device, /*non_blocking=*/false);
         const auto ms_xfer = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_xfer_start).count();
         spdlog::info("vae-aux: latent {:.1f} KiB transferred {} → {} in {:.1f} ms",
@@ -369,11 +368,8 @@ torch::Tensor sdxl_vae_decode_to_image(
             // the calling thread's current device which may not be the
             // intended one in a multi-GPU process.
             const auto t_back_start = std::chrono::steady_clock::now();
-            img = img.to(mgr.device(), /*non_blocking=*/true);
-            if (mgr.device().is_cuda()) {
-                c10::cuda::CUDAGuard g(mgr.device());
-                at::cuda::getCurrentCUDAStream(mgr.device().index()).synchronize();
-            }
+            // BLOCKING copy -- same reasoning as the latent transfer above.
+            img = img.to(mgr.device(), /*non_blocking=*/false);
             const auto ms_back = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_back_start).count();
             spdlog::info("vae-aux: image {:.1f} MiB transferred {} → {} in {:.1f} ms",

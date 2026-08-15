@@ -87,9 +87,21 @@ endif()
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-# libtorch — extracted to ~/libtorch by bootstrap. Override with -DTorch_DIR=...
+# libtorch — 2.13 is REQUIRED (the allocator overrides markCaptureBegin /
+# markCaptureEnd / allocateWithAddress, which do not exist before it).
+#
+# Prefer an explicit ~/libtorch-2.13 over the ~/libtorch symlink: the symlink is
+# whatever a given box was last pointed at, and a fleet spanning several boxes
+# WILL drift. Sucrose/glucose were on 2.13 while maltose's symlink still pointed
+# at 2.12, so the same commit built on two machines and not the third, failing
+# deep in unrelated headers rather than saying "wrong libtorch". Override with
+# -DTorch_DIR=... when you genuinely want another one.
 if(NOT DEFINED Torch_DIR)
-    set(Torch_DIR "$ENV{HOME}/libtorch/share/cmake/Torch")
+    if(EXISTS "$ENV{HOME}/libtorch-2.13/share/cmake/Torch")
+        set(Torch_DIR "$ENV{HOME}/libtorch-2.13/share/cmake/Torch")
+    else()
+        set(Torch_DIR "$ENV{HOME}/libtorch/share/cmake/Torch")
+    endif()
 endif()
 # NOTE: the -gencode flags our .cu files are built with come from libtorch, not
 # from CMAKE_CUDA_ARCHITECTURES above. With TORCH_CUDA_ARCH_LIST unset, libtorch
@@ -99,6 +111,27 @@ endif()
 # rebuilt on that machine. Set TORCH_CUDA_ARCH_LIST in the environment to
 # override (e.g. "8.6;8.9;12.0+PTX") when cross-building for other hosts.
 find_package(Torch REQUIRED)
+
+# SAY IT HERE, not 200 compiler errors later. Building against < 2.13 fails in
+# cuda_allocator.hpp ("marked override, but does not override") and, because
+# libtorch's bundled fmt also moves between releases, in the distro's spdlog
+# headers too — neither of which names the actual problem.
+get_filename_component(_fb_torch_root "${Torch_DIR}/../../.." ABSOLUTE)
+set(_fb_torch_ver "unknown")
+if(EXISTS "${_fb_torch_root}/build-version")
+    file(READ "${_fb_torch_root}/build-version" _fb_torch_ver)
+    string(STRIP "${_fb_torch_ver}" _fb_torch_ver)
+endif()
+message(STATUS "libtorch: ${_fb_torch_root} (${_fb_torch_ver})")
+if(_fb_torch_ver MATCHES "^([0-9]+)\\.([0-9]+)")
+    if("${CMAKE_MATCH_1}.${CMAKE_MATCH_2}" VERSION_LESS "2.13")
+        message(FATAL_ERROR
+            "libtorch ${_fb_torch_ver} at ${_fb_torch_root} is too old — 2.13+ required "
+            "(the allocator overrides markCaptureBegin/markCaptureEnd/allocateWithAddress, "
+            "added in 2.13). Install libtorch-2.13 and re-run cmake, or pass "
+            "-DTorch_DIR=<path>/share/cmake/Torch for a newer one.")
+    endif()
+endif()
 
 # libtorch's libkineto.a (profiler) references libcupti. 2.11 bundled cupti
 # in libtorch/lib with a hash suffix; 2.12 dropped the bundle and expects

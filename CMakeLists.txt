@@ -87,6 +87,35 @@ endif()
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
+# CUDA HOST COMPILER. nvcc hard-refuses a gcc newer than it knows (CUDA 13:
+# "gcc versions later than 15 are not supported"), and the fleet spans Fedora
+# 41/42/44 => gcc 14/15/16. On F44 the default g++ is 16 and configure dies, so
+# every box needed a hand-passed -DCMAKE_CUDA_HOST_COMPILER — the kind of
+# per-machine deviation that makes "the same commit" mean different things.
+# Pick it HERE instead: if the default compiler is too new, fall back to the
+# newest installed g++ that nvcc accepts (Fedora ships g++-15 alongside 16 for
+# exactly this). Override with -DCMAKE_CUDA_HOST_COMPILER=... if needed.
+if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER)
+    execute_process(COMMAND ${CMAKE_CXX_COMPILER} -dumpfullversion -dumpversion
+                    OUTPUT_VARIABLE _fb_cxx_ver OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+    string(REGEX MATCH "^[0-9]+" _fb_cxx_major "${_fb_cxx_ver}")
+    if(_fb_cxx_major AND _fb_cxx_major GREATER 15)
+        foreach(_v 15 14 13)
+            find_program(_fb_hostcxx "g++-${_v}")
+            if(_fb_hostcxx)
+                set(CMAKE_CUDA_HOST_COMPILER "${_fb_hostcxx}" CACHE FILEPATH
+                    "host compiler for nvcc (auto: default g++ ${_fb_cxx_ver} is newer than nvcc allows)")
+                message(STATUS "nvcc host compiler: ${_fb_hostcxx} (default g++ ${_fb_cxx_ver} is too new)")
+                break()
+            endif()
+        endforeach()
+        if(NOT _fb_hostcxx)
+            message(WARNING "default g++ ${_fb_cxx_ver} may be too new for nvcc and no older g++-N was found")
+        endif()
+    endif()
+endif()
+
 # libtorch — 2.13 is REQUIRED (the allocator overrides markCaptureBegin /
 # markCaptureEnd / allocateWithAddress, which do not exist before it).
 #

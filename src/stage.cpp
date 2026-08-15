@@ -536,6 +536,22 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
             static_cast<c10::cuda::CUDAEvent*>(ready.get())
                 ->block(c10::cuda::getCurrentCUDAStream(source_device.index()));
         }
+        // ...AND the DESTINATION stream. Which stream ATen enqueues the actual
+        // copy on depends on the path it picks (peer DMA, staged-through-host),
+        // and a peer copy issued on the DESTINATION's stream reads the source
+        // buffer directly -- ordered by NOTHING above, because the block() up
+        // there fences only the source's stream. Measured on the 9-GPU prod
+        // box at cutover (2026-08-15): four `NaN decode output` failures in
+        // 10 minutes, every one a cross-card hires hop whose PRODUCER card was
+        // still deep in denoise work (gpu-1 -> gpu-5/8), and the same job clean
+        // when denoise+decode landed on one card. Fencing both streams on the
+        // producer's ready event makes the handoff correct whichever stream
+        // carries the copy; both waits are async enqueues, no host stall.
+        if (ready && want_device.is_cuda()) {
+            c10::cuda::CUDAGuard dg(want_device);
+            static_cast<c10::cuda::CUDAEvent*>(ready.get())
+                ->block(c10::cuda::getCurrentCUDAStream(want_device.index()));
+        }
         const auto xfer_t0 = std::chrono::steady_clock::now();
         // RESTORE THE SLOT IF THE COPY THROWS.
         //
@@ -553,6 +569,15 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
             if (want_device.is_cuda()) {
                 c10::cuda::CUDAGuard g(want_device);
                 at::cuda::getCurrentCUDAStream(want_device.index()).synchronize();
+            }
+            // Drain the SOURCE side too: if the copy (or its staging D2H leg)
+            // rode the source's stream, returning after only the destination
+            // sync would let the caller free/reuse the source buffer while the
+            // DMA still reads it. One extra host wait on an already-synchronous
+            // path; correctness over microseconds.
+            if (source_device.is_cuda()) {
+                c10::cuda::CUDAGuard g2(source_device);
+                at::cuda::getCurrentCUDAStream(source_device.index()).synchronize();
             }
         } catch (...) {
             lk.lock();

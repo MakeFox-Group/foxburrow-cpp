@@ -1734,6 +1734,15 @@ int main(int argc, char** argv) {
                 if (card.cuda_index() != device) continue;
                 for (const auto& e : card.residency_snapshot()) {
                     if (e.pinned || e.policy_pinned) continue;
+                    // NEVER offer a component that was loaded or used seconds ago:
+                    // it is in (or just past) its load->pin window, about to be
+                    // forwarded through. The cheapest-cover reclaim prefers the
+                    // SMALLEST covering tenant, which made freshly-loaded CLIPs
+                    // the prime victim -- measured on the 3-lane prod 5090:
+                    // 52 "DISPLACED between load and pin" reloads in 31 jobs,
+                    // two escalating to job re-queues. A tenant idle >= 5 s is
+                    // genuinely cold; one younger is somebody's working set.
+                    if (e.idle_s < 5.0) continue;
                     // TENANT, not label. retire_tenant matches on the tenant,
                     // and a label is not unique -- an SDXL checkpoint's three
                     // components share one. Passing the label matched nothing

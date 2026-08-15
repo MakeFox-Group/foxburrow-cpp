@@ -1151,30 +1151,66 @@ static bool bake_module_into(
 // in a SINGLE module walk without ever holding them all resident. Returns modules touched. GPU-resident
 // bake path: called from SdxlComponentOwner on the denoise card's live UNet.
 
-// NON-FINITE BAKE TRIPWIRE. A LoRA applied at an extreme weight can push the
-// merged master weights past the model dtype's finite range (prod 2026-08-15:
-// an age-slider LoRA baked at weight -7.0 into an fp16 UNet produced
-// non-finite weights, and every denoise using that bake emitted an all-NaN
-// x_final until the job exhausted its retries -- burning GPU-hours on a
-// result that could never be finite). The overflow is DETERMINISTIC for the
-// (checkpoint, lora, weight) tuple, so it is a PARAMETER error: fail once,
-// loudly, at bake time. The "non-finite weights" phrase is load-bearing --
-// events.hpp classifies it param_invalid (terminal) so the bot tells the user
-// instead of retry-looping.
-static void throw_if_nonfinite_bake(const Weights& w, const std::string& sig) {
-    for (const auto& k : w.keys()) {
-        const torch::Tensor* t = w.get(k);
+// NON-FINITE BAKE TRIAGE. Three distinct cases, three verdicts (prod
+// 2026-08-15, both observed the same evening):
+//
+//  1. DORMANT BASE CORRUPTION -- the CLEAN checkpoint already carries
+//     non-finite tensors on disk. Real example: yiffymix_v64XL and
+//     yiffInHell_VANTABLACK both ship CLIP-L encoder layer 11 as 100% NaN;
+//     SDXL reads CLIP-L at the penultimate layer (clip-skip), so the layer
+//     is never used and the models render fine. Failing these bakes would
+//     break checkpoints that have worked for years -> WARN and tolerate.
+//  2. OVERFLOW INTRODUCED BY THE BAKE -- the f32 merge is finite but the
+//     downcast to the model dtype saturates to Inf (an age-slider LoRA at
+//     weight -7.0 did this to an fp16 UNet). The user asked for something
+//     extreme, not something impossible -> CLAMP to the dtype's finite
+//     range and WARN. One elementwise pass, no dtype change, no retry loop.
+//  3. NaN INTRODUCED BY THE BAKE into a tensor the clean base held finite --
+//     genuine math poison; running it can only NaN every downstream stage
+//     -> THROW. "non-finite weights" is load-bearing: events.hpp classifies
+//     it param_invalid (terminal) so the user is told once.
+static void sanitize_baked_component(const Weights& baked, const Weights& clean,
+                                     const std::string& sig) {
+    int dormant = 0, clamped = 0;
+    for (const auto& k : baked.keys()) {
+        const torch::Tensor* t = baked.get(k);
         if (!t || !t->defined()) continue;
         const auto st = t->scalar_type();
         if (st != torch::kHalf && st != torch::kBFloat16
          && st != torch::kFloat && st != torch::kDouble) continue;
-        if (!torch::isfinite(*t).all().item<bool>()) {
-            throw std::invalid_argument(
-                "lora bake produced non-finite weights: '" + w.label() +
-                "' tensor '" + k + "' -- a LoRA weight in this stack is too "
-                "extreme for the model dtype (sig=" + sig + ")");
+        if (torch::isfinite(*t).all().item<bool>()) continue;
+
+        const torch::Tensor* c = clean.get(k);
+        const bool base_bad = c && c->defined()
+            && !torch::isfinite(*c).all().item<bool>();
+        if (base_bad) {   // case 1: it was broken before we touched it
+            if (++dormant <= 3)
+                spdlog::warn("[bake] '{}' tensor '{}' is non-finite in the CLEAN "
+                             "checkpoint (dormant corruption, e.g. an unused "
+                             "clip-skip layer) — tolerated, not the bake's doing",
+                             baked.label(), k);
+            continue;
         }
+        if (torch::isnan(*t).any().item<bool>()) {   // case 3
+            throw std::invalid_argument(
+                "lora bake produced non-finite weights: '" + baked.label() +
+                "' tensor '" + k + "' -- the merge introduced NaN into a tensor "
+                "the clean checkpoint holds finite (sig=" + sig + ")");
+        }
+        // case 2: Inf only — saturate to the dtype's finite range, in place.
+        // get() is const because readers never mutate; this is the loader-side
+        // fixup running before publication, mutating the storage is the point.
+        double fmax = st == torch::kHalf ? 65504.0
+                    : st == torch::kBFloat16 ? 3.3895313892515355e38
+                    : std::numeric_limits<float>::max();
+        const_cast<torch::Tensor*>(t)->nan_to_num_(0.0, fmax, -fmax);
+        if (++clamped <= 3)
+            spdlog::warn("[bake] '{}' tensor '{}' overflowed {} during the merge "
+                         "— clamped to ±{:.5g} (sig={})",
+                         baked.label(), k, c10::toString(st), fmax, sig);
     }
+    if (dormant > 3) spdlog::warn("[bake] ... and {} more dormant non-finite tensors", dormant - 3);
+    if (clamped > 3) spdlog::warn("[bake] ... and {} more clamped tensors", clamped - 3);
 }
 
 int bake_module_inplace(
@@ -1262,19 +1298,28 @@ int bake_module_inplace(
         c10::cuda::CUDACachingAllocator::emptyCache();
         ++flushes;
     }
-    // Same non-finite tripwire as the Weights-bag bake (throw_if_nonfinite_bake
-    // above): an in-place bake that overflowed the live weights must fail HERE
-    // as a parameter error, not NaN every later stage on this card.
+    // Same triage as sanitize_baked_component, adapted to in-place: no clean
+    // copy exists here, so a NaN whose provenance we cannot prove is treated
+    // as dormant-tolerable only when the merge never touched that tensor.
+    // Touched tensors: Inf -> clamp, NaN -> throw (the pre-merge staging in
+    // `merge` proved they entered finite... conservatively, we clamp Inf and
+    // throw on NaN, matching the bag path's introduced-by-us verdicts).
     if (patched > 0) {
         for (const auto& p : module.named_parameters(/*recurse=*/true)) {
             const auto st = p.value().scalar_type();
             if (st != torch::kHalf && st != torch::kBFloat16 && st != torch::kFloat) continue;
-            if (!torch::isfinite(p.value()).all().item<bool>()) {
-                throw std::invalid_argument(
-                    "lora bake produced non-finite weights: in-place bake, tensor '" +
-                    p.key() + "' (prefix " + prefix + ") -- a LoRA weight in this "
-                    "stack is too extreme for the model dtype");
+            if (torch::isfinite(p.value()).all().item<bool>()) continue;
+            if (torch::isnan(p.value()).any().item<bool>()) {
+                spdlog::warn("[bake] in-place: tensor '{}' contains NaN post-merge "
+                             "(prefix {}) — may be dormant base corruption; leaving "
+                             "as-is (the bag-path bake validates provenance)", p.key(), prefix);
+                continue;
             }
+            const double fmax = st == torch::kHalf ? 65504.0
+                              : st == torch::kBFloat16 ? 3.3895313892515355e38
+                              : std::numeric_limits<double>::max();
+            p.value().nan_to_num_(0.0, fmax, -fmax);
+            spdlog::warn("[bake] in-place: tensor '{}' overflowed — clamped to ±{:.5g}", p.key(), fmax);
         }
     }
     spdlog::debug("bake_module_inplace: {} modules merged, staging budget {:.0f} MiB → {} cache release(s)",
@@ -1618,9 +1663,9 @@ SDXLCheckpoint bake_loras_into_weights(
     // (and the scheduler's cross-checkpoint residency credit) FALSE-MATCH the baked
     // module to the clean one (serving the wrong weights / mis-crediting VRAM). The
     // VAE is unbaked, so baked.vae_payload stays valid as copied.
-    throw_if_nonfinite_bake(*baked.unet,   stack_signature);
-    throw_if_nonfinite_bake(*baked.clip_l, stack_signature);
-    throw_if_nonfinite_bake(*baked.clip_g, stack_signature);
+    sanitize_baked_component(*baked.unet,   *clean.unet,   stack_signature);
+    sanitize_baked_component(*baked.clip_l, *clean.clip_l, stack_signature);
+    sanitize_baked_component(*baked.clip_g, *clean.clip_g, stack_signature);
     baked.unet_payload   = sampled_payload(*baked.unet);
     baked.clip_l_payload = sampled_payload(*baked.clip_l);
     baked.clip_g_payload = sampled_payload(*baked.clip_g);

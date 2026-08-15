@@ -1990,21 +1990,25 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     // request that overflows its preferred band -- and to weights, which is why
     // an under-sized weight side costs contiguity rather than a failed load.
     middle_ = Band(Span{lo, hi - lo}, "middle");
-    // VIDEO CARD: strict-partition the middle so a multi-GiB activation
-    // intermediate keeps a contiguous LOW run the small-tensor churn cannot
-    // checkerboard (H3 dit_sample OOM). req.weights_band != 0 marks a video
-    // card. Reserve 3/5 of the middle for big transients: H3's big-transient
-    // peak is ~6 GiB and its small churn ~5 GiB, so 3/5-Low / 2/5-High holds
-    // both with headroom on this ~14.6 GiB middle. Non-video cards: no
-    // partition (0), behaviour unchanged.
-    if (req.weights_band != 0) {
-        const std::size_t midcap = hi - lo;
-        // Measured: H3's big (>=1 GiB) activation transients fill ~9 GiB and the
-        // small churn ~3 GiB, so give the LOW/big side 4/5 of the ~14.6 GiB
-        // middle (~11.7 GiB) — enough for the big peak plus a contiguous run for
-        // the next multi-GiB intermediate — and 1/5 (~2.9 GiB) to the small side.
-        middle_.set_low_reserve(align_up(midcap * 4 / 5));
-    }
+    // NO STRICT PARTITION. A 4/5-low / 1/5-high split of the middle was tried
+    // here to keep a contiguous LOW run that small-tensor churn could not
+    // checkerboard. It never earned its place -- H3 still bounced 25-56% across
+    // runs 257-267 with it in -- and it introduced a HARD failure mode: the
+    // side of a free block is decided by its start offset, and an allocation may
+    // not cross the line, so once the middle has cycled (virgin 0) a sub-1-GiB
+    // transient is confined to the ~1/5 high side. Measured live: a 897 MiB ask
+    // (just under the 1 GiB "big" threshold, so routed high) was "refused by
+    // carve" against a high side holding ~914 MiB of churn -- while 11.67 GiB
+    // sat FREE on the low side it was forbidden to touch. It then fell through
+    // to the stock pool, exhausted the ~2 GiB outside the carve
+    // (driver_free=183 MiB), and every H3 job livelocked in the OOM-retry loop.
+    //
+    // The middle goes back to ONE shared space with a direction BIAS only
+    // (weights/big grow low, transients grow high, see the is_weighty rule):
+    // a bias costs contiguity under pressure, a partition costs the allocation.
+    // The fixes that actually made H3 fit stay: the weights band sized for
+    // encoders+DiT together, and releasing a slot's span when its module is
+    // evicted (see Gpu::unload_model).
 
     rep.workspace_bytes = ws.bytes;
     rep.job_bytes       = jb.bytes;

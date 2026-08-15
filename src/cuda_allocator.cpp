@@ -1623,7 +1623,12 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                 // OOM'd every time (run243), so do not exceed what encoders+DiT
                 // need. The DiT size is fixed by the model, not the card, so this
                 // is a constant, not a fraction of capacity.
-                req.weights_band = std::size_t(14592) << 20;
+                // 12.5 GiB, DOWN from 14.25: the pre-sample eviction now clears the
+                // encoders before the DiT loads (measured weights[12031/14592] at
+                // every dit_sample start), so 2.5 GiB of the band sat idle beside a
+                // middle at 90% occupancy. The DiT slot (11948) + its extras (81)
+                // fit with ~770 MiB spare; the difference goes to the activation.
+                req.weights_band = std::size_t(12800) << 20;
 
                 // ...and shrink the lane bands. Four 1.25 GiB lane bands (5 GiB)
                 // sit BETWEEN the middle and the far-right reserve, splitting

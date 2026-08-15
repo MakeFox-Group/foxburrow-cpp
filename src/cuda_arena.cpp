@@ -2047,13 +2047,17 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     // an under-sized weight side costs contiguity rather than a failed load.
     middle_ = Band(Span{lo, hi - lo}, "middle");
     // VIDEO CARD: SOFT CLASS REGIONS in the middle (see Band::place). The
-    // >=1 GiB transient class -- H3's per-layer up+gate (2393 MiB @ 44330
-    // tokens), its activation (1196) and the fused qkv (1818) -- is few,
-    // similar-sized and LIFO, so a region of its own at the bottom is reused
-    // with zero fragmentation; the medium/small churn prefers the rest. Peak
-    // big concurrency is up+gate + activation (~3.6 GiB), so 40% of the middle
-    // (~5 GiB here) holds it with a spare slot; larger geometries spill, they
-    // are not refused. History, so nobody re-tries the two failed shapes:
+    // >=1 GiB transient class -- H3's fused qkv, fp32 q/k/v, up+gate (2393 MiB
+    // @ 44330 tokens) and their activations -- is similar-sized and reused
+    // LIFO, so a region of its own at the bottom is reused with little
+    // fragmentation; the medium/small churn prefers the rest. Larger
+    // geometries spill, they are not refused. MEASURED with the [mid-place] trace at 44330 tokens: the
+    // attention prep holds fused qkv (1795) + fp32 q,k,v (3 x 1196) + rope'd q,k
+    // (2 x 1196) = ~7.8 GiB of bigs at once, with ~3-4 GiB of mediums beside
+    // them; the FFN phase is 2393 + 1196 of bigs with ~5 GiB of mediums. So the
+    // big class peaks near 55% of a ~14 GiB middle and the medium class near
+    // 40% -- at different times, which is why both get a preferred region and
+    // a spill rather than a wall. History, so nobody re-tries the failed shapes:
     //   * a STRICT 4/5 partition refused a 897 MiB ask with 11.67 GiB free on
     //     the far side (medium confined to a 2.5 GiB side it had filled);
     //   * NO regions, address-ordered only, left medium pins (897/448) inside
@@ -2061,7 +2065,7 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     // The regions are a preference with spill, never a wall.
     if (req.weights_band != 0) {
         const std::size_t midcap = hi - lo;
-        middle_.set_low_reserve(align_up(midcap * 2 / 5));
+        middle_.set_low_reserve(align_up(midcap * 11 / 20));   // 55% big / 45% medium
     }
 
     rep.workspace_bytes = ws.bytes;
@@ -2251,7 +2255,26 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                                       led_off ? led_off - span().base : 0,
                                       bytes >> 20);
                 }
-                if (auto s = b.claim_at(off, bytes)) return s;
+                if (auto s = b.claim_at(off, bytes)) {
+                    // [mid-place] DIAGNOSTIC: the first N sizeable middle-band
+                    // placements per process, with lifetime, direction and
+                    // offset -- the sequence the [vram-tr] snapshots cannot
+                    // show. Bounded so it costs nothing after warm-up.
+                    static std::atomic<std::uint32_t> traced{0};
+                    if (&b == &middle_ && bytes >= (std::size_t(256) << 20)) {
+                        const auto k = traced.fetch_add(1, std::memory_order_relaxed);
+                        if (k < 600)
+                            spdlog::info("[mid-place] dev={} lt={} {} MiB {} @+{} MiB "
+                                         "(part {} MiB, lo {} hi {})",
+                                         device_, lifetime_name(lt), bytes >> 20,
+                                         low ? "LOW" : "HIGH",
+                                         (off - middle_.span().base) >> 20,
+                                         middle_.low_reserve() >> 20,
+                                         middle_.bump() >> 20,
+                                         (middle_.bump() + middle_.headroom()) >> 20);
+                    }
+                    return s;
+                }
             }
             return std::nullopt;
         };

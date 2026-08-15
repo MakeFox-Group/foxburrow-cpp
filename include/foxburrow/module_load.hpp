@@ -408,14 +408,16 @@ void load_module_from_weights(Module& m,
     // So the activation must also fit the middle WITH HEADROOM. Live
     // intermediates cannot move, so the free space fragments as the forward
     // runs; kResidentActivationShare is how much of the middle the ESTIMATED
-    // activation may claim and still leave room for that. 70%: measured on the
-    // 5090, the same clip failed every attempt at 79% (12.2 GiB middle) and
-    // completed at 69% (14.0 GiB middle) -- and the estimate itself runs low
-    // (fp32 q/k/v + rope copies are not in it). Above the line the DiT streams
+    // activation may claim and still leave room for that. 65%: measured on the
+    // 5090, the same clip failed every attempt at 79% (12.2 GiB middle) and at
+    // 69% (14.0 GiB middle) completed 3 of 4 first tries -- the fourth
+    // fragmented and bounced -- and the estimate itself runs low (fp32 q/k/v +
+    // rope copies are not in it). Resident at ~70% is a coin with a heavy edge,
+    // not a guarantee, so the line sits below it. Above the line the DiT streams
     // instead: its blocks come through a small ring, the weights band empties,
     // and the activation has the middle plus that band to spread over. Slower
     // per block, but it FINISHES -- "allow streaming for the larger gens".
-    constexpr std::size_t kResidentActivationShareNum = 7, kResidentActivationShareDen = 10;
+    constexpr std::size_t kResidentActivationShareNum = 13, kResidentActivationShareDen = 20;
     const std::size_t scratch = a->scratch_capacity();
     const bool act_fits_scratch =
         scratch == 0 || activation_bytes <= scratch * kResidentActivationShareNum / kResidentActivationShareDen;

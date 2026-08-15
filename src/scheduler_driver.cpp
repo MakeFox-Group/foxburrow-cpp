@@ -1384,7 +1384,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // 5090). SDXL still runs on non-video cards; it reclaims a video card only
         // when no video is waiting. Transient defer — SDXL re-pools onto an image
         // card, never bounced.
-        if (family_shares_video_card(ps.stage->model_ref().family) && video_reserved) {
+        // Only the DENOISE is held off: it is the long, transient-heavy stage
+        // that must not grab a video card ahead of a video accept. A VAE decode
+        // or finalize is sub-second and small, and letting it hop to an idle
+        // 5090 that already holds the VAE is exactly what keeps the 5070 from
+        // evicting its UNet to load one (owner: 'it should jump to the 5090
+        // and NOT evict the model on the 5070').
+        if (family_shares_video_card(ps.stage->model_ref().family) && video_reserved
+            && ps.stage->op_tag().find("denoise") != std::string_view::npos) {
             for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
                 if (foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card()
                         .total_vram_bytes() >= (std::size_t(24) << 30))

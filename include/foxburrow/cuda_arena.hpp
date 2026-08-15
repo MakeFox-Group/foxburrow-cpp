@@ -606,6 +606,12 @@ public:
         // itself must not be, or a 32 GiB card in a box with a 12 GiB one gets
         // a 12 GiB arena and strands the rest.
         std::size_t   auto_reserve = 0;
+            // Per-card lane count (cuda index -> parallel_stages). `lanes` above is
+        // the fleet MAX because the request is shared; a 1-lane image card
+        // carved with the 5090's four lane bands wastes ~1.3 GiB it needs for
+        // its SDXL set (measured: the 5070's UNet evicted for a 577 MiB VAE
+        // tile with 3 x 437 MiB of lane band sitting empty).
+        std::unordered_map<int, std::uint32_t> lanes_by_device;
     };
     struct CarveReport {
         bool        ok = false;
@@ -976,6 +982,9 @@ public:
     [[nodiscard]] bool        evict_tenant(const std::string& tenant) noexcept;
     [[nodiscard]] bool        is_resident(const std::string& tenant) const noexcept;
     [[nodiscard]] std::size_t slot_bytes_for(LayoutKey key) const noexcept;
+    // Capacity of the slot `tenant` occupies (0 if it holds none) -- what a
+    // reclaim gets back by evicting it.
+    [[nodiscard]] std::size_t slot_bytes_for_tenant(const std::string& tenant) const noexcept;
 
     // ---- placement queries -----------------------------------------------
     //

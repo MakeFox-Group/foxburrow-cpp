@@ -1855,6 +1855,14 @@ bool Arena::is_resident(const std::string& tenant) const noexcept {
     return false;
 }
 
+std::size_t Arena::slot_bytes_for_tenant(const std::string& tenant) const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& sl : slots_)
+        if (sl.occupied() && sl.tenant() == tenant) return sl.capacity();
+    return 0;
+}
+
 std::size_t Arena::slot_bytes_for(LayoutKey key) const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);

@@ -786,6 +786,7 @@ int main(int argc, char** argv) {
     // devices/per_gpu vectors are expanded below (they must stay index-aligned:
     // runners_ index by logical Gpu, dispatcher by per_gpu[i]).
     std::unordered_map<std::string, int> split_by_uuid;
+    std::unordered_map<int, std::uint32_t> lanes_by_dev;   // cuda index -> parallel_stages (per-card carve)
 
     // Confine CUDA to ONLY the enabled cards, by UUID, BEFORE the first CUDA
     // call. The UUID is unambiguous across CUDA / NVML / PCI orderings (unlike
@@ -890,6 +891,7 @@ int main(int argc, char** argv) {
             // siblings Gpus::init builds for this cuda_index.
             const int splits = std::max(1, it->second->parallel_stages);
             split_by_uuid[uuid] = splits;
+            lanes_by_dev[i] = static_cast<std::uint32_t>(splits);
             for (int s = 0; s < splits; ++s) {
                 devices.emplace_back(torch::Device(torch::kCUDA, i));
                 per_gpu.push_back(*it->second);
@@ -1636,6 +1638,7 @@ int main(int argc, char** argv) {
                 max_splits = std::max(max_splits, static_cast<std::uint32_t>(std::max(1, n)));
             }
             req.lanes = max_splits;
+            req.lanes_by_device = lanes_by_dev;   // the per-card carve narrows to its own count
         }
         // Lane band cap raised 384 → 1536 MiB. The 384 cap made video decode
         // structurally impossible on the big card: tiled LTX decode allocates

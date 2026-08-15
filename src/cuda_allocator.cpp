@@ -732,6 +732,30 @@ std::size_t FbCudaAllocator::workspace_grant(int device) const noexcept {
 // Allocation
 // ---------------------------------------------------------------------------
 
+// EVICTION ORDER FOR A DEFICIT (shared by both reclaim sites). Every evicted
+// byte is a byte re-bought over PCIe on that tenant's next use, so the victim
+// set is the one that covers the deficit with the LEAST re-buy:
+//   (a) if any single unpinned tenant covers it, the SMALLEST such tenant
+//       first (one displacement; if its owner declines, the next smallest);
+//   (b) only if nothing single covers, largest-first until covered.
+// Over EVERY evictable tenant, slot- or band-backed, from list_evictable --
+// not the slot-only plan_reclaim view. Measured 2026-08-15 on the 5090: an
+// 864 MiB SDXL VAE ask evicted the warm 11.9 GiB H3 DiT (the only unpinned
+// SLOT that covered it; the SDXL components were pinned) and then, credited
+// zero bytes, a 1.3 GiB CLIP as well -- 13.3 GiB re-bought for 864 MiB, and
+// the next H3 job reloaded the DiT. Under this order the CLIP alone goes.
+static std::vector<std::pair<std::string, std::size_t>>
+reclaim_order(std::vector<std::pair<std::string, std::size_t>> all, std::size_t need) {
+    std::vector<std::pair<std::string, std::size_t>> singles, rest;
+    for (auto& t : all) (t.second >= need ? singles : rest).push_back(std::move(t));
+    std::sort(singles.begin(), singles.end(),
+              [](const auto& x, const auto& y) { return x.second < y.second; });
+    std::sort(rest.begin(), rest.end(),
+              [](const auto& x, const auto& y) { return x.second > y.second; });
+    singles.insert(singles.end(), rest.begin(), rest.end());
+    return singles;
+}
+
 std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
     // EVICT AT JOB START, not at the allocation that misses.
     //
@@ -759,20 +783,20 @@ std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
     auto take = [&](const std::string& v) {
         if (notify_slot_evicted(dev, v)) { (void)a->evict_tenant(v); ++retired; }
     };
-    for (const auto& v : a->plan_reclaim(bytes)) {
-        if (a->admissible_bytes() >= bytes) break;
-        take(v);
-    }
-    if (a->admissible_bytes() < bytes) {
-        std::vector<std::pair<std::string, std::size_t>> rest;
-        list_evictable(dev, rest);
-        std::sort(rest.begin(), rest.end(),
-                  [](const auto& x, const auto& y) { return x.second > y.second; });
-        for (const auto& [name, sz] : rest) {
+    // Cheapest cover over EVERY evictable tenant (see reclaim_order); the
+    // slot-only plan_reclaim is the fallback for a slot no residency row names.
+    {
+        std::vector<std::pair<std::string, std::size_t>> all;
+        list_evictable(dev, all);
+        for (const auto& [name, sz] : reclaim_order(std::move(all), bytes)) {
             (void)sz;
             if (a->admissible_bytes() >= bytes) break;
             take(name);
         }
+    }
+    for (const auto& v : a->plan_reclaim(bytes)) {
+        if (a->admissible_bytes() >= bytes) break;
+        take(v);
     }
     // RINGS ARE NOT RECLAIMED HERE. See the note below -- this is a correctness
     // hold, not a tuning choice.
@@ -965,17 +989,24 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                         ++retired;
                         freed_est += bytes;
                     };
-                    for (const auto& v : a->plan_reclaim(n)) take(v, 0);
-                    if (freed_est < n) {
-                        std::vector<std::pair<std::string, std::size_t>> rest;
-                        list_evictable(dev, rest);
-                        std::sort(rest.begin(), rest.end(),
-                                  [](const auto& x, const auto& y) { return x.second > y.second; });
-                        for (const auto& [name, bytes] : rest) {
+                    // Cheapest cover over EVERY evictable tenant (see
+                    // reclaim_order), each victim CREDITED at its real size --
+                    // the slot-only first pass used to be credited zero, so it
+                    // always fell through and evicted more. plan_reclaim stays
+                    // as the fallback for a slot no residency row names.
+                    {
+                        std::vector<std::pair<std::string, std::size_t>> all;
+                        list_evictable(dev, all);
+                        for (const auto& [name, bytes] : reclaim_order(std::move(all), n)) {
                             if (freed_est >= n) break;
                             take(name, bytes);
                         }
                     }
+                    if (freed_est < n)
+                        for (const auto& v : a->plan_reclaim(n)) {
+                            if (freed_est >= n) break;
+                            take(v, a->slot_bytes_for_tenant(v));
+                        }
                     std::size_t reaped = a->reap_free_slots();
                     // Settle the deferred frees the eviction just produced. See
                     // make_room: an evicted module's tensors park behind a CUDA
@@ -1584,6 +1615,11 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             // video decode tile could never land in one, falling through to
             // the stock remainder and OOMing against a carve that had room.
             // Same divisors as the caller, re-derived from THIS card's arena.
+            // THIS card's lane count, not the fleet max: a 1-lane image card
+            // gets one lane band, and the other three's worth goes to its
+            // middle where the SDXL set actually lives.
+            if (auto it = req.lanes_by_device.find(dev); it != req.lanes_by_device.end())
+                req.lanes = std::max<std::uint32_t>(1, it->second);
             req.lane_band    = std::min<std::size_t>(req.capacity / 24, 1536ull << 20);
             req.job_band     = std::min<std::size_t>(req.capacity / 48,  192ull << 20);
             req.pool_reserve = std::min<std::size_t>(req.capacity / 96,  128ull << 20);

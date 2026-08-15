@@ -729,29 +729,70 @@ std::optional<Span> Band::alloc(std::size_t bytes, Grow grow) noexcept {
 std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
     if (span_.bytes == 0) return 0;
     const std::size_t need = align_up(bytes);
-    // FIRST FIT, hard requirement: the exhaustive best-position scan went
-    // quadratic as churn accumulated freed blocks — run200 measured denoise
-    // at 237 s with idle GPUs, every allocation walking every chain under
-    // the arena lock. Direction is a BIAS, honored by scan order: high
-    // prefers the virgin tail then a freed block (placed at its high end);
-    // low prefers freed reuse then the virgin front. Same policy the old
-    // alloc had, at the same O(chain-until-first-fit) cost.
-    // BOUNDED BEST-FIT: pure first-fit fragmented the middle to a 450 MiB
-    // largest run inside ten jobs (run202, 65 OOM throws) — the old alloc's
-    // best-fit was what kept runs whole. The scan caps at 32 candidates so
-    // the run201 quadratic can never return; best-slack within the budget
-    // recovers the fragmentation behavior.
-    // STRICT PARTITION (low_reserve_ != 0): LOW allocs live in [bump_lo_, part),
-    // HIGH allocs in [part, bump_hi_). Each side's virgin and free-list are
-    // confined to its own space so the small-tensor churn cannot checkerboard
-    // the big-transient run. Unpartitioned bands keep the old shared bump.
-    const std::size_t part     = low_reserve_;
-    const std::size_t hi_floor = (part > 0) ? std::max(part, bump_lo_) : bump_lo_;
-    const std::size_t lo_cap   = (part > 0) ? std::min(part, bump_hi_) : bump_hi_;
-    if (!low) {
-        if (bump_hi_ > hi_floor && bump_hi_ - hi_floor >= need)
-            return span_.base + bump_hi_ - need;
+    // History that still binds this function: an exhaustive best-position scan
+    // went quadratic as churn accumulated freed blocks (run200: denoise 237 s
+    // with idle GPUs, every allocation walking every chain under the arena
+    // lock), and pure bucket-order first-fit fragmented the middle to a 450 MiB
+    // largest run inside ten jobs (run202, 65 OOM throws). Bounded best-fit
+    // (32 candidates) fixed both and is kept below as the guard path.
+    //
+    // ADDRESS-ORDERED, TWO-ENDED. Direction is not a bias any more, it is the
+    // rule: a LOW alloc takes the LOWEST free space that fits, a HIGH alloc the
+    // HIGHEST. Two stacks grow toward each other from the band's ends and the
+    // free space stays ONE central run, shrinking as they grow and re-merging
+    // as they free. This is what a multi-GiB contiguous ask needs and what
+    // best-fit could not give: best-fit put a medium (high-class) block into
+    // the smallest fitting hole WHEREVER it was — often a remnant down in the
+    // low region — and when that hole's big neighbours freed, the medium block
+    // was left as an isolated PIN splitting the run. Measured 2026-08-15 on H3
+    // dit_sample: middle 7.3 GiB free in three ~2.1 GiB pieces held apart by a
+    // 448 MiB and two 897 MiB pins, largest run 2244 MiB, and the 2393 MiB
+    // attention intermediate refused every attempt. Stacked at their own end
+    // those three blocks leave a ~6.8 GiB run.
+    //
+    // A strict partition (a hard address line each side may not cross) was
+    // tried first and removed: it hard-refused a 897 MiB ask with 11.67 GiB
+    // free on the far side. Address ordering keeps the segregation without the
+    // wall — a side's own holes come first, then the virgin centre, and only
+    // then the far side's holes, so nothing is ever refused while space exists.
+    //
+    // by_addr_ indexes every block, live and freed, so one ordered walk from
+    // the relevant end finds the extreme fitting hole. Free() coalesces, so the
+    // hole count is ~the number of live runs (tens), not the churn count; the
+    // walk is bounded (kAddrScan) purely as a guard against the run-200 shape
+    // (every alloc walking thousands of chains under the arena lock) — if it
+    // trips, the old bounded best-fit below still serves the ask.
+    constexpr int kAddrScan = 512;
+    if (low) {
+        std::uintptr_t beyond = 0;                    // lowest FAR-side hole that fits
+        int seen = 0;
+        for (auto it = by_addr_.begin(); it != by_addr_.end() && seen < kAddrScan; ++it, ++seen) {
+            const auto& blk = blocks_[static_cast<std::size_t>(it->second)];
+            if (!blk.freed || blk.bytes < need) continue;
+            if (blk.base - span_.base < bump_lo_) return blk.base;   // own side: lowest first
+            beyond = blk.base;                                          // far side: last resort
+            break;
+        }
+        if (bump_hi_ - bump_lo_ >= need) return span_.base + bump_lo_;  // virgin front
+        if (beyond != 0) return beyond;
+    } else {
+        std::uintptr_t beyond = 0; std::size_t beyond_bytes = 0;      // highest FAR-side hole
+        int seen = 0;
+        for (auto it = by_addr_.rbegin(); it != by_addr_.rend() && seen < kAddrScan; ++it, ++seen) {
+            const auto& blk = blocks_[static_cast<std::size_t>(it->second)];
+            if (!blk.freed || blk.bytes < need) continue;
+            if (blk.base - span_.base >= bump_hi_)                       // own side: highest first,
+                return blk.base + ((blk.bytes - need) / kAlign) * kAlign; // placed at the hole's top
+            beyond = blk.base; beyond_bytes = blk.bytes;
+            break;
+        }
+        if (bump_hi_ - bump_lo_ >= need) return span_.base + bump_hi_ - need;  // virgin tail
+        if (beyond != 0) return beyond + ((beyond_bytes - need) / kAlign) * kAlign;
     }
+
+    // Guard path only (kAddrScan tripped without a decision): the bounded
+    // best-fit that served before address ordering. It cannot refuse anything
+    // the walk above would have found; it just may place it less well.
     int         best_i     = -1;
     std::size_t best_slack = SIZE_MAX;
     int         scanned    = 0;
@@ -760,12 +801,6 @@ std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
              i = blocks_[static_cast<std::size_t>(i)].next) {
             const auto& blk = blocks_[static_cast<std::size_t>(i)];
             if (blk.bytes < need) continue;
-            if (part > 0) {
-                const std::size_t off = blk.base - span_.base;
-                const bool low_block = off < part;
-                if (low != low_block) continue;          // reuse only your side
-                if (low && off + need > part) continue;  // a big alloc must not cross up
-            }
             ++scanned;
             const std::size_t slack = blk.bytes - need;
             if (slack < best_slack) {
@@ -778,13 +813,6 @@ std::uintptr_t Band::place(std::size_t bytes, bool low) const noexcept {
         const auto& blk = blocks_[static_cast<std::size_t>(best_i)];
         return low ? blk.base
                    : blk.base + ((blk.bytes - need) / kAlign) * kAlign;
-    }
-    if (low) {
-        if (lo_cap > bump_lo_ && lo_cap - bump_lo_ >= need)
-            return span_.base + bump_lo_;
-    } else {
-        if (bump_hi_ > hi_floor && bump_hi_ - hi_floor >= need)
-            return span_.base + bump_hi_ - need;
     }
     return 0;
 }

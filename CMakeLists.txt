@@ -23,6 +23,41 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 86-real 89-real 120-real 120-virtual)
 endif()
 
+# CUDA HOST COMPILER — decided BEFORE project(), because that is where CMake
+# identifies the CUDA compiler and nvcc hard-refuses a gcc newer than it knows
+# (CUDA 13: "gcc versions later than 15 are not supported"). The fleet spans
+# Fedora 41/42/44 => gcc 14/15/16, so on F44 configure died and that box needed
+# a hand-passed -DCMAKE_CUDA_HOST_COMPILER -- a per-machine deviation, which is
+# exactly what must not exist. Probe the default c++ directly (CMAKE_CXX_COMPILER
+# does not exist yet here) and, if it is too new, use the newest installed g++
+# nvcc accepts for BOTH C++ and the nvcc host pass -- Fedora ships g++-15 beside
+# 16 for this. Override either with -DCMAKE_CXX_COMPILER / -DCMAKE_CUDA_HOST_COMPILER.
+if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER)
+    find_program(_fb_default_cxx NAMES $ENV{CXX} c++ g++)
+    if(_fb_default_cxx)
+        execute_process(COMMAND ${_fb_default_cxx} -dumpversion
+                        OUTPUT_VARIABLE _fb_cxx_ver OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        string(REGEX MATCH "^[0-9]+" _fb_cxx_major "${_fb_cxx_ver}")
+        if(_fb_cxx_major AND _fb_cxx_major GREATER 15)
+            foreach(_v 15 14 13)
+                find_program(_fb_hostcxx "g++-${_v}")
+                find_program(_fb_hostcc  "gcc-${_v}")
+                if(_fb_hostcxx)
+                    set(CMAKE_CUDA_HOST_COMPILER "${_fb_hostcxx}" CACHE FILEPATH "nvcc host compiler")
+                    if(NOT DEFINED CMAKE_CXX_COMPILER)
+                        set(CMAKE_CXX_COMPILER "${_fb_hostcxx}" CACHE FILEPATH "C++ compiler")
+                    endif()
+                    if(_fb_hostcc AND NOT DEFINED CMAKE_C_COMPILER)
+                        set(CMAKE_C_COMPILER "${_fb_hostcc}" CACHE FILEPATH "C compiler")
+                    endif()
+                    message(STATUS "default c++ is ${_fb_cxx_ver} (too new for nvcc) -> using ${_fb_hostcxx}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+    endif()
+endif()
+
 project(foxburrow LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -86,35 +121,6 @@ endif()
 
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-
-# CUDA HOST COMPILER. nvcc hard-refuses a gcc newer than it knows (CUDA 13:
-# "gcc versions later than 15 are not supported"), and the fleet spans Fedora
-# 41/42/44 => gcc 14/15/16. On F44 the default g++ is 16 and configure dies, so
-# every box needed a hand-passed -DCMAKE_CUDA_HOST_COMPILER — the kind of
-# per-machine deviation that makes "the same commit" mean different things.
-# Pick it HERE instead: if the default compiler is too new, fall back to the
-# newest installed g++ that nvcc accepts (Fedora ships g++-15 alongside 16 for
-# exactly this). Override with -DCMAKE_CUDA_HOST_COMPILER=... if needed.
-if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER)
-    execute_process(COMMAND ${CMAKE_CXX_COMPILER} -dumpfullversion -dumpversion
-                    OUTPUT_VARIABLE _fb_cxx_ver OUTPUT_STRIP_TRAILING_WHITESPACE
-                    ERROR_QUIET)
-    string(REGEX MATCH "^[0-9]+" _fb_cxx_major "${_fb_cxx_ver}")
-    if(_fb_cxx_major AND _fb_cxx_major GREATER 15)
-        foreach(_v 15 14 13)
-            find_program(_fb_hostcxx "g++-${_v}")
-            if(_fb_hostcxx)
-                set(CMAKE_CUDA_HOST_COMPILER "${_fb_hostcxx}" CACHE FILEPATH
-                    "host compiler for nvcc (auto: default g++ ${_fb_cxx_ver} is newer than nvcc allows)")
-                message(STATUS "nvcc host compiler: ${_fb_hostcxx} (default g++ ${_fb_cxx_ver} is too new)")
-                break()
-            endif()
-        endforeach()
-        if(NOT _fb_hostcxx)
-            message(WARNING "default g++ ${_fb_cxx_ver} may be too new for nvcc and no older g++-N was found")
-        endif()
-    endif()
-endif()
 
 # libtorch — 2.13 is REQUIRED (the allocator overrides markCaptureBegin /
 # markCaptureEnd / allocateWithAddress, which do not exist before it).

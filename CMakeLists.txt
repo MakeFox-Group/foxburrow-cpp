@@ -150,7 +150,28 @@ endif()
 message(STATUS "fdk-aac: ${FDK_AAC_LIBRARY}")
 
 find_package(Boost REQUIRED COMPONENTS system)
-find_package(spdlog REQUIRED)
+# spdlog is VENDORED, not taken from the distro. libtorch 2.13 bundles fmt v12
+# and its -isystem include ordering makes those headers win over the system
+# fmt (see FMT_HEADER_ONLY below), so spdlog gets compiled against fmt v12 —
+# and spdlog < 1.15 cannot: 1.14's common.h calls fmt::basic_format_string,
+# which v12 moved, so it resolves to std::basic_format_string and the build
+# dies in every TU. That is a property of the DISTRO, and our fleet spans
+# three Fedora releases (41/42/44 => spdlog 1.14.1/1.15.3/1.15.3), so the same
+# commit compiled on two boxes and not the third. Pinning one known-good
+# spdlog here makes the build identical everywhere and independent of what the
+# host happens to ship. Header-only + SPDLOG_FMT_EXTERNAL so it keeps using
+# libtorch's bundled fmt rather than vendoring a second one.
+include(FetchContent)
+set(SPDLOG_FMT_EXTERNAL ON  CACHE BOOL "" FORCE)
+set(SPDLOG_BUILD_SHARED  OFF CACHE BOOL "" FORCE)
+set(SPDLOG_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+set(SPDLOG_BUILD_TESTS   OFF CACHE BOOL "" FORCE)
+set(SPDLOG_INSTALL       OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(spdlog
+    GIT_REPOSITORY https://github.com/gabime/spdlog.git
+    GIT_TAG        v1.15.3
+    GIT_SHALLOW    TRUE)
+FetchContent_MakeAvailable(spdlog)
 find_package(nlohmann_json REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PNG REQUIRED)

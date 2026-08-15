@@ -128,6 +128,10 @@ inline ErrorClass classify_error(const std::string& s) {
     // just the same AND arms the bot's ≥5s per-(job,burrow) cooldown, so it
     // backs off instead of hammering. MUST precede the "won't fit on cuda"
     // oom_hard rule below (this message also contains "cuda:N").
+    // A bake that overflowed the model dtype is a deterministic parameter
+    // error -- retrying re-bakes the same non-finite weights forever. MUST
+    // precede the OOM/cuda rules (the message can mention dtype/device).
+    if (s.find("non-finite weights") != std::string::npos)  return ErrorClass::ParamInvalid;
     if (s.find("co-residency") != std::string::npos)      return ErrorClass::Capacity;
     // Whole-DAG ACCEPT refusals ("accept: cold_infeasible" and friends) are
     // ROUTING information: this burrow cannot seat the family right now (or,

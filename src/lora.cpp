@@ -1150,6 +1150,33 @@ static bool bake_module_into(
 // whole UNet in f32. The transient is bounded to ~one module regardless of stack size, so 20+ LoRAs merge
 // in a SINGLE module walk without ever holding them all resident. Returns modules touched. GPU-resident
 // bake path: called from SdxlComponentOwner on the denoise card's live UNet.
+
+// NON-FINITE BAKE TRIPWIRE. A LoRA applied at an extreme weight can push the
+// merged master weights past the model dtype's finite range (prod 2026-08-15:
+// an age-slider LoRA baked at weight -7.0 into an fp16 UNet produced
+// non-finite weights, and every denoise using that bake emitted an all-NaN
+// x_final until the job exhausted its retries -- burning GPU-hours on a
+// result that could never be finite). The overflow is DETERMINISTIC for the
+// (checkpoint, lora, weight) tuple, so it is a PARAMETER error: fail once,
+// loudly, at bake time. The "non-finite weights" phrase is load-bearing --
+// events.hpp classifies it param_invalid (terminal) so the bot tells the user
+// instead of retry-looping.
+static void throw_if_nonfinite_bake(const Weights& w, const std::string& sig) {
+    for (const auto& k : w.keys()) {
+        const torch::Tensor* t = w.get(k);
+        if (!t || !t->defined()) continue;
+        const auto st = t->scalar_type();
+        if (st != torch::kHalf && st != torch::kBFloat16
+         && st != torch::kFloat && st != torch::kDouble) continue;
+        if (!torch::isfinite(*t).all().item<bool>()) {
+            throw std::invalid_argument(
+                "lora bake produced non-finite weights: '" + w.label() +
+                "' tensor '" + k + "' -- a LoRA weight in this stack is too "
+                "extreme for the model dtype (sig=" + sig + ")");
+        }
+    }
+}
+
 int bake_module_inplace(
     torch::nn::Module& module, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
@@ -1234,6 +1261,21 @@ int bake_module_inplace(
     if (device.is_cuda() && staged_since_release > 0) {
         c10::cuda::CUDACachingAllocator::emptyCache();
         ++flushes;
+    }
+    // Same non-finite tripwire as the Weights-bag bake (throw_if_nonfinite_bake
+    // above): an in-place bake that overflowed the live weights must fail HERE
+    // as a parameter error, not NaN every later stage on this card.
+    if (patched > 0) {
+        for (const auto& p : module.named_parameters(/*recurse=*/true)) {
+            const auto st = p.value().scalar_type();
+            if (st != torch::kHalf && st != torch::kBFloat16 && st != torch::kFloat) continue;
+            if (!torch::isfinite(p.value()).all().item<bool>()) {
+                throw std::invalid_argument(
+                    "lora bake produced non-finite weights: in-place bake, tensor '" +
+                    p.key() + "' (prefix " + prefix + ") -- a LoRA weight in this "
+                    "stack is too extreme for the model dtype");
+            }
+        }
     }
     spdlog::debug("bake_module_inplace: {} modules merged, staging budget {:.0f} MiB → {} cache release(s)",
                   patched, budget / (1024.0 * 1024.0), flushes);
@@ -1576,6 +1618,9 @@ SDXLCheckpoint bake_loras_into_weights(
     // (and the scheduler's cross-checkpoint residency credit) FALSE-MATCH the baked
     // module to the clean one (serving the wrong weights / mis-crediting VRAM). The
     // VAE is unbaked, so baked.vae_payload stays valid as copied.
+    throw_if_nonfinite_bake(*baked.unet,   stack_signature);
+    throw_if_nonfinite_bake(*baked.clip_l, stack_signature);
+    throw_if_nonfinite_bake(*baked.clip_g, stack_signature);
     baked.unet_payload   = sampled_payload(*baked.unet);
     baked.clip_l_payload = sampled_payload(*baked.clip_l);
     baked.clip_g_payload = sampled_payload(*baked.clip_g);

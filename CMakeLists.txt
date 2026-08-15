@@ -106,7 +106,16 @@ endif()
 add_compile_options($<$<CONFIG:Release>:-g1> $<$<CONFIG:Release>:-fno-omit-frame-pointer>)
 
 include(CheckIPOSupported)
+# FB_LTO: opt-out for boxes whose toolchain miscompiles our LTO build.
+# Carbohydrate (Fedora 43, gcc 15.x) dies in lto1 with "decompressed stream:
+# Data corruption detected" at final link -- an internal compiler error, not a
+# code problem. Default ON: every other box keeps the LTO binary.
+option(FB_LTO "Enable LTO/IPO when the toolchain supports it" ON)
 check_ipo_supported(RESULT _has_lto OUTPUT _lto_err)
+if(NOT FB_LTO)
+    set(_has_lto FALSE)
+    set(_lto_err "disabled by -DFB_LTO=OFF")
+endif()
 if(_has_lto)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
     message(STATUS "LTO/IPO enabled")

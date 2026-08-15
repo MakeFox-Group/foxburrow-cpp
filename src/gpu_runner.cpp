@@ -249,6 +249,17 @@ void GpuRunner::loop() {
             // stream). Nothing in VRAM goes unnamed.
             fb::AllocOwnerScope _own(std::string("cublas_workspace lane ") +
                                      std::to_string(lane_.index()));
+            // ROUTE THEM TO THE WORKSPACE BAND. cuBLAS and cuBLASLt each keep the
+            // workspace they allocate here for the life of the (handle, stream) --
+            // 2 x workspace_grant per lane, 2 GiB across a video card's four
+            // lanes. This warm-up runs before any stage, outside every scope, so
+            // those allocations carried no lifetime and fell through the ladder
+            // into the MIDDLE: measured as a persistent 2.02 GiB block at the top
+            // of the activation space, which is exactly what left H3's medium
+            // transients too little room and spilled them into the big class's
+            // region as pins. The carve sizes the ws band for every lane's pair;
+            // this scope is what makes the allocations land there.
+            fb::LifetimeScope _lt(fb::Lifetime::Workspace);
             auto opts = torch::TensorOptions()
                             .dtype(torch::kBFloat16)
                             .device(torch::Device(torch::kCUDA, dev));

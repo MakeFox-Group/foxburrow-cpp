@@ -35,6 +35,10 @@
 
 namespace fb {
 
+// cuBLAS / cuBLASLt workspace, pinned constant (see main.cpp). PyTorch's default;
+// the carve sizes the video card's ws band from it (two per lane thread).
+inline constexpr std::size_t kBlasWorkspaceBytes = std::size_t(32) << 20;
+
 namespace tc = c10::cuda::CUDACachingAllocator;
 
 enum class AllocatorMode {

@@ -1674,12 +1674,24 @@ int main(int argc, char** argv) {
         // bit-differently while a peer lane ran an H3 job. Both levers have to
         // be constant for a render to be reproducible.
         {
-            const auto ws = static_cast<std::size_t>(
-                                std::max(1, ini.defaults.cudnn_workspace_mib)) << 20;
+            // A CONSTANT is what reproducibility needs, not a LARGE one. cuBLAS
+            // and cuBLASLt were pinned to cudnn_workspace_mib (256 MiB) each,
+            // and every lane thread holds both for the process lifetime: 2 GiB
+            // on a four-lane video card. PyTorch's own default is 32 MiB, and
+            // that is what LLM-scale GEMMs run on everywhere else. Pinning to
+            // fb::kBlasWorkspaceBytes keeps kernel choice constant across jobs
+            // and peers (the reproducibility argument, intact) while the carve
+            // sizes the ws band from the same constant -- which is what lets the
+            // lane heaps stay 512 MiB: with 128 MiB heaps every SDXL transient
+            // overflowed into the event-gated middle and each miss blocked in
+            // cudaEventSynchronize (measured: 4-lane 5090 at 25% util, 12 s
+            // denoises against prod's 3-5 s). cuDNN keeps cudnn_workspace_mib.
+            const auto ws = fb::kBlasWorkspaceBytes;
             at::cuda::setChosenWorkspaceSize(ws);
             at::cuda::setCUDABlasLtWorkspaceSize(ws);
-            spdlog::info("[fb-alloc] workspace grants pinned: cuDNN/cuBLAS/cuBLASLt "
-                         "= {} MiB each (constant, not live occupancy)", ws >> 20);
+            spdlog::info("[fb-alloc] workspace grants pinned: cuDNN = {} MiB, "
+                         "cuBLAS/cuBLASLt = {} MiB each (constant, not live occupancy)",
+                         std::max(1, ini.defaults.cudnn_workspace_mib), ws >> 20);
         }
 
         fb::FbCudaAllocator::set_serve_weights(ini.defaults.fb_arena_weights);

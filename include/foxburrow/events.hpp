@@ -132,6 +132,10 @@ inline ErrorClass classify_error(const std::string& s) {
     // error -- retrying re-bakes the same non-finite weights forever. MUST
     // precede the OOM/cuda rules (the message can mention dtype/device).
     if (s.find("non-finite weights") != std::string::npos)  return ErrorClass::ParamInvalid;
+    // Output-edge ceiling refusals are geometry: input_edge * model_scale is
+    // the same on every retry and (today) the ceiling is fleet-uniform, so
+    // retrying anywhere is futile -- terminal, tell the user.
+    if (s.find("exceeds max_output_edge") != std::string::npos) return ErrorClass::ParamInvalid;
     if (s.find("co-residency") != std::string::npos)      return ErrorClass::Capacity;
     // Whole-DAG ACCEPT refusals ("accept: cold_infeasible" and friends) are
     // ROUTING information: this burrow cannot seat the family right now (or,

@@ -6,6 +6,7 @@
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/sage_attention.hpp"   // SageAttention2++ for video self-attn
+#include "foxburrow/fused_norm.hpp"       // fused RMSNorm (H3's kernel, shared)
 #include "foxburrow/runtime_tuning.hpp"   // [ltx] sage toggle
 #include "foxburrow/pinned_staging.hpp"
 #include <ATen/cuda/CUDAContext.h>
@@ -38,6 +39,11 @@ namespace {
 // q_norm/k_norm weight the checkpoint carries. Reduction in fp32 so the scale is
 // stable at 4096 wide.
 torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double eps) {
+    // One fused kernel on CUDA (H3's rms_norm_w_fused: fp32 accumulation, any
+    // leading shape) — the torch chain below materialised three fp32
+    // intermediates per call, ~5 calls per block, 48 blocks per step.
+    if (x.is_cuda())
+        return foxburrow::fused::rms_norm_w_fused(x, w, eps);
     auto xf = x.to(torch::kFloat32);
     auto n  = xf * torch::rsqrt(xf.pow(2).mean(-1, true) + eps);
     auto y  = n.to(x.scalar_type());

@@ -114,7 +114,10 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
-    auto delta_s = at::matmul(qm, k.transpose(-2, -1)).to(torch::kFloat32).contiguous();
+    // delta_s ([B, H, L/128, L] fp32) is computed per HEAD CHUNK below: it is
+    // QUADRATIC in sequence length, and at the 10s/768x768 geometry the full
+    // tensor was a single ~3.1 GiB allocation (plus its bf16 matmul
+    // intermediate) -- the exact ask that OOM-looped that clip.
 
     // FP4 quantisation, mirroring scale_and_quant_fp4{,_permute,_trans}.
     auto quant = [](const torch::Tensor& x, int mode) {
@@ -142,11 +145,39 @@ torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
 
     const float softmax_scale =
         std::pow(static_cast<float>(q4.size(-1) * 2), -0.5f);
-    c10::optional<at::Tensor> out_opt;   // kernel allocates
-    auto outs = mha_fwd(q4, k4, v4, qs, ks, vs, delta_s,
-                        static_cast<int>(KL), out_opt, softmax_scale,
-                        /*is_causal=*/false, /*per_block_mean=*/true, is_bf16);
-    auto o = outs.at(0);
+    // Attention is head-independent, so the kernel runs in head chunks sized
+    // to keep each chunk's delta_s under ~768 MiB. Identical math, same
+    // kernels, a few extra launches; small gens resolve to a single chunk.
+    // Chunking relies on B==1 for contiguous narrows (the H3 pipeline always
+    // calls with B==1); any other batch shape takes the whole-tensor path.
+    const std::size_t ds_per_head = static_cast<std::size_t>(qm.size(2))
+                                  * static_cast<std::size_t>(k.size(2)) * 4;
+    int64_t hc = H;
+    if (B == 1 && ds_per_head > 0) {
+        hc = static_cast<int64_t>((std::size_t(768) << 20) / ds_per_head);
+        hc = std::max<int64_t>(1, std::min<int64_t>(hc, H));
+    }
+    std::vector<torch::Tensor> ochunks;
+    ochunks.reserve(static_cast<std::size_t>((H + hc - 1) / hc));
+    for (int64_t h0 = 0; h0 < H; h0 += hc) {
+        const int64_t hn = std::min<int64_t>(hc, H - h0);
+        auto delta_c = at::matmul(qm.narrow(1, h0, hn),
+                                  k.narrow(1, h0, hn).transpose(-2, -1))
+                           .to(torch::kFloat32)
+                           .contiguous();
+        c10::optional<at::Tensor> out_opt;   // kernel allocates
+        auto q4c = q4.narrow(1, h0, hn);     // mha_fwd takes q by non-const ref
+        auto outs = mha_fwd(q4c, k4.narrow(1, h0, hn),
+                            v4.narrow(1, h0, hn), qs.narrow(1, h0, hn),
+                            ks.narrow(1, h0, hn), vs.narrow(1, h0, hn),
+                            delta_c, static_cast<int>(KL), out_opt,
+                            softmax_scale,
+                            /*is_causal=*/false, /*per_block_mean=*/true,
+                            is_bf16);
+        ochunks.push_back(outs.at(0));
+    }
+    auto o = ochunks.size() == 1 ? ochunks.front()
+                                 : at::cat(ochunks, /*dim=*/1);
     if (o.size(2) != QL) o = o.narrow(2, 0, QL);
     return o;
 }

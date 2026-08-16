@@ -1199,7 +1199,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     && n >= (std::size_t(2) << 30)
                     && big_bt.fetch_add(1) < 8) {
                     spdlog::warn("[big-alloc-bt] dev={} {} MiB:\n{}",
-                                 dev, n >> 20, c10::get_backtrace(0, 16, true));
+                                 dev, n >> 20, c10::get_backtrace(0, 48, true));
                 }
                 static std::atomic<std::uint64_t> misses{0};
                 const auto k = misses.fetch_add(1, std::memory_order_relaxed);

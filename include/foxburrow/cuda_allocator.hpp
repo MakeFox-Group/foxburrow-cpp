@@ -283,4 +283,29 @@ private:
     bool                                 enabled_  = true;
 };
 
+
+// RAII for the elastic big-transient region (Arena::big_region_begin/end).
+// Construct at video-job admission with the job's activation estimate; the
+// destructor closes the region (the backing block returns to the middle when
+// its last inner block settles). A begin that cannot place leaves behavior
+// exactly as before -- the region is an optimization, never a requirement.
+class BigTransientRegion {
+public:
+    BigTransientRegion(int device, std::size_t bytes) : device_(device) {
+        if (auto* a = FbCudaAllocator::instance().arena(device_))
+            active_ = a->big_region_begin(bytes);
+    }
+    ~BigTransientRegion() {
+        if (active_)
+            if (auto* a = FbCudaAllocator::instance().arena(device_))
+                a->big_region_end();
+    }
+    BigTransientRegion(const BigTransientRegion&) = delete;
+    BigTransientRegion& operator=(const BigTransientRegion&) = delete;
+    [[nodiscard]] bool active() const noexcept { return active_; }
+private:
+    int  device_;
+    bool active_ = false;
+};
+
 }  // namespace fb

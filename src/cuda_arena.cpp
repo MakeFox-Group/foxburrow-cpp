@@ -14,6 +14,11 @@
 
 namespace fb {
 
+// >=1 GiB transients form the size class the elastic big region serves
+// (and the class Band::place's low-side preference segregates).
+constexpr std::size_t kBigTransientClass = std::size_t(1) << 30;
+
+
 // ---------------------------------------------------------------------------
 // Lifetime
 // ---------------------------------------------------------------------------
@@ -1656,6 +1661,65 @@ std::size_t Arena::reap_free_slots() noexcept {
     return reap_free_slots_locked_();
 }
 
+bool Arena::big_region_begin(std::size_t bytes) noexcept {
+    if (!carved() || bytes == 0) return false;
+    std::unique_lock<std::mutex> lk(mu_);
+    if (big_region_.bytes != 0) return false;   // one region at a time
+    // Clamp to what the middle can spare: the medium/small churn still needs
+    // its share (measured ~40% peak at 44k tokens), and a region the middle
+    // cannot place is served best by not existing.
+    const std::size_t cap = middle_.span().bytes * 3 / 5;
+    std::size_t want = std::min(align_up(bytes), cap);
+    if (want < kBigTransientClass) return false;
+    // Settle anything parked, then place LOW so the region hugs the weights
+    // side and the remaining middle stays one run.
+    if (!pending_blocks_.empty()) (void)drain_pending_locked_(/*block=*/false);
+    auto off = middle_.place(want, /*low=*/true);
+    if (!off) {
+        // Half measure before giving up: a smaller region still beats none.
+        want = align_up(want / 2);
+        if (want < kBigTransientClass) return false;
+        off = middle_.place(want, /*low=*/true);
+        if (!off) return false;
+    }
+    auto sp = middle_.claim_at(off, want);
+    if (!sp) return false;
+    big_region_ = *sp;
+    big_region_lane_ = current_lane();
+    big_region_closing_ = false;
+    big_heap_.reset_region(sp->bytes);
+    big_heap_live_.clear();
+    spdlog::info("[big-region] dev={} open {} MiB @+{} MiB (lane {}) -- "
+                 "big transients bump-allocate here for this job",
+                 device_, sp->bytes >> 20,
+                 (sp->base - middle_.span().base) >> 20, big_region_lane_);
+    return true;
+}
+
+void Arena::big_region_end() noexcept {
+    if (!carved()) return;
+    std::unique_lock<std::mutex> lk(mu_);
+    if (big_region_.bytes == 0) return;
+    if (!pending_blocks_.empty()) (void)drain_pending_locked_(/*block=*/false);
+    if (big_heap_live_.empty()) {
+        (void)middle_.free(big_region_.base);
+        spdlog::info("[big-region] dev={} closed, {} MiB returned to the middle",
+                     device_, big_region_.bytes >> 20);
+        big_region_ = Span{};
+        big_region_lane_ = ~0u;
+        big_region_closing_ = false;
+        big_heap_.reset_region(0);
+        return;
+    }
+    // Inner blocks still waiting on stream events: close the door to new
+    // allocs and let the last settle return the backing block (see
+    // release_immediate_locked_).
+    big_region_closing_ = true;
+    spdlog::info("[big-region] dev={} closing with {} inner block(s) parked "
+                 "behind events -- backing block returns on the last settle",
+                 device_, big_heap_live_.size());
+}
+
 std::size_t Arena::settle_pending() noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
@@ -2113,6 +2177,18 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             // want_peak measured real demand at 1.0-1.5× band size, so the
             // heap refusing falls through to the very same middle-spill
             // ladder the band used — behavior identical at the edges.
+            // Big-class asks from the region's opener lane ride the elastic
+            // region first (see big_heap_): its holes are same-sized and
+            // same-stream, so reuse cannot fragment and cannot race.
+            if (bytes >= kBigTransientClass && big_region_.bytes != 0
+                && !big_region_closing_ && lane == big_region_lane_) {
+                if (auto off = big_heap_.alloc(bytes)) {
+                    const Span s{big_region_.base + *off, align_up(bytes)};
+                    big_heap_live_[s.base] = s.bytes;
+                    return s;
+                }
+                // Region full: spill to the ladder below -- never a wall.
+            }
             if (lane < lanes_.size() && lane < kMaxLanes) {
                 auto& lh = lane_heap_[lane];
                 if (lh.capacity() == 0)
@@ -2503,6 +2579,24 @@ cudaEvent_t Arena::take_event_locked_() noexcept {
 
 void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
     if (g_settle_notify != nullptr) g_settle_notify(device_, base);
+    // Elastic big-transient region blocks route to its heap; when the region
+    // is closing and this was the last inner block, the backing block goes
+    // home to the middle.
+    if (auto bit = big_heap_live_.find(base); bit != big_heap_live_.end()) {
+        big_heap_live_.erase(bit);
+        (void)big_heap_.free(base - big_region_.base);
+        if (big_region_closing_ && big_heap_live_.empty()) {
+            (void)middle_.free(big_region_.base);
+            spdlog::info("[big-region] dev={} closed (deferred), {} MiB "
+                         "returned to the middle", device_,
+                         big_region_.bytes >> 20);
+            big_region_ = Span{};
+            big_region_lane_ = ~0u;
+            big_region_closing_ = false;
+            big_heap_.reset_region(0);
+        }
+        return;
+    }
     // P6 binding v2: settles of heap-served addresses reach the heap; a
     // post-reset settle inside a lane-band span is forgotten-by-design and
     // must not reach the Band (it did not issue the block).

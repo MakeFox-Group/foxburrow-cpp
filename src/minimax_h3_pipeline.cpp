@@ -1275,6 +1275,18 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     }
 
     const int64_t text_len = text_states.size(1);
+    // JOB-PERSISTENT SETUP GETS WEIGHTS LIFETIME. These tensors -- the pack's
+    // position ids, the rope tables (~1.1 GiB at 44k tokens), the refined text
+    // states, the initial latents -- live for the WHOLE sampling run. Classed
+    // Transient (the stage bracket's default) they landed interleaved with
+    // setup churn at scattered middle-band addresses, and once the churn freed
+    // they remained as PINS: the 04:02 refusal map shows 10.3 GiB of middle
+    // free shredded into <2.9 GiB runs by exactly these blocks, refusing
+    // dit_sample's 4.7 GiB attention transient on a card with room. Weights
+    // lifetime packs them at the band's low edge instead, so the middle's
+    // centre stays one contiguous run for the per-step churn.
+    std::optional<fb::LifetimeScope> _setup_w;
+    if (device_.is_cuda()) _setup_w.emplace(fb::Lifetime::Weights);
     auto pack = MinimaxH3Pack::build(cfg, text_tags, text_len, geo.lat_t, geo.lat_h,
                                      geo.lat_w, geo.audio_t, kf, geo.frames, device_);
     auto rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
@@ -1295,6 +1307,20 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // correlate the two modalities' initial states.
     auto x_a = h3_randn({1, cfg.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t},
                         seed + 1, device_);
+    _setup_w.reset();   // sampling churn below stays Transient
+
+    // ELASTIC BIG-TRANSIENT REGION for the sampling loop: one contiguous
+    // claim, taken NOW while the middle is still one run, serves every
+    // >=1 GiB per-step transient for this job (see Arena::big_region_begin
+    // -- the permanent fix for the 44k-token fragmentation refusals).
+    // +512 MiB of slack over the computed activation estimate; the arena
+    // clamps to what the middle can spare and falls back to old behavior
+    // if it cannot place at all.
+    std::optional<fb::BigTransientRegion> _big_region;
+    if (device_.is_cuda() && job_activation_bytes_ > 0)
+        _big_region.emplace(device_.index(),
+                            job_activation_bytes_ + (std::size_t(512) << 20));
+
 
     // STEP-SCALED SHIFT. The turbo LoRA is distilled on the 4-step ladder, whose
     // FINAL step is 0.8 -> 0. A fixed shift of 12 only produces that at 4 steps:

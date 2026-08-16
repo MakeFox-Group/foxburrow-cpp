@@ -919,6 +919,13 @@ public:
     // a few hundred microseconds is throwing away work that is about to fit.
     std::size_t settle_pending() noexcept;
 
+    // Open/close the elastic big-transient region (see big_heap_ above).
+    // begin clamps `bytes` to what the middle can spare (60% of its capacity)
+    // and returns false -- harmlessly, behavior as before -- if even a clamped
+    // region cannot be placed. Reentrant begin while a region is open fails.
+    bool big_region_begin(std::size_t bytes) noexcept;
+    void big_region_end() noexcept;
+
     // Settle deferred frees by WAITING for their events — step 4's pattern
     // (snapshot the per-stream head events, drop mu_, synchronize, retake,
     // drain non-blocking), packaged for the unload boundary. A big band-backed
@@ -1168,6 +1175,24 @@ private:
     // lane-band spans — the only lane-transient path. Heap-served addresses are tracked so frees
     // route to the heap, never to the Band that did not issue them.
     foxburrow::LaneHeap lane_heap_[kMaxLanes];
+
+    // ELASTIC BIG-TRANSIENT REGION (the "solve it forever" for the 44k-token
+    // class). A video job's >=1 GiB transients are few, similar-sized and
+    // near-LIFO -- but interleaved with the job's persistent tensors they
+    // fragment the middle until no multi-GiB run exists (measured 04:02:
+    // 10.3 GiB free in <=2.9 GiB runs, a 4.7 GiB ask refused, job dead).
+    // The fix: at job admission -- while the middle is still one run -- claim
+    // ONE block sized to the job's activation estimate and serve the big class
+    // from it through a LaneHeap. The region is opened/closed by the lane that
+    // samples; only that lane's big asks ride it (same-stream reuse is what
+    // makes immediate hole reuse safe). Frees arrive through the deferred-
+    // event path like any arena block; the region's backing block returns to
+    // the middle when the last inner block settles after close.
+    foxburrow::LaneHeap big_heap_;
+    Span                big_region_{};
+    std::uint32_t       big_region_lane_ = ~0u;
+    bool                big_region_closing_ = false;
+    std::unordered_map<std::uintptr_t, std::size_t> big_heap_live_;
     // Heap-served address → {lane, aligned length}: length feeds the defer
     // path's pending accounting; lane routes the eventual settle.
     std::unordered_map<std::uintptr_t,

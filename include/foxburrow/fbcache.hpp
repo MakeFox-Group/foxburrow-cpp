@@ -1,4 +1,5 @@
 #pragma once
+#include "foxburrow/cuda_arena.hpp"
 
 // First-Block-Cache (FBCache) for the Anima Cosmos DiT.
 //
@@ -33,6 +34,17 @@ struct FBCacheBranch {
     bool has_full  = false;              // ≥1 real compute happened (hist populated)
 
     void push_computed(const torch::Tensor& r, int step) {
+        // Re-home the retained residual into the Weights lifetime: it persists
+        // across steps, and keeping the Transient-band original alive pinned
+        // the middle's churn space (see minimax_h3_pipeline's setup scope).
+        torch::Tensor kept = r;
+        if (r.defined() && r.is_cuda()) {
+            fb::LifetimeScope _w(fb::Lifetime::Weights);
+            kept = r.clone();
+        }
+        return push_computed_homed(kept, step);
+    }
+    void push_computed_homed(const torch::Tensor& r, int step) {
         hist_r[2] = hist_r[1]; hist_s[2] = hist_s[1];
         hist_r[1] = hist_r[0]; hist_s[1] = hist_s[0];
         hist_r[0] = r;         hist_s[0] = step;

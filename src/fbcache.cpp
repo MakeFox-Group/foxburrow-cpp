@@ -2,6 +2,7 @@
 
 #include "foxburrow/fbcache.hpp"
 #include "foxburrow/runtime_tuning.hpp"
+#include <spdlog/spdlog.h>
 
 namespace foxburrow {
 
@@ -24,6 +25,9 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
         auto mag  = b.prev_first_residual.abs().mean(torch::kFloat32).clamp_min(1e-8);
         const float rel = (diff / mag).item<float>();
         skip = (rel < threshold);
+        spdlog::info("[fbcache] step {}/{} rel={:.4f} thr={:.3f} -> {}",
+                     step, total_steps, rel, threshold,
+                     skip ? "SKIP" : "compute");
     }
 
     // Always track the latest block-0 residual as the next step's comparison baseline.

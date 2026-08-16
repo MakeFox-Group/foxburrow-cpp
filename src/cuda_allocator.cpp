@@ -1128,6 +1128,41 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     }
                 }
 
+                // LAST-CHANCE for a BIG ask: the non-blocking settle above is
+                // free but toothless when the parked frees' events simply have
+                // not retired yet -- 990004277 died with 2954 MiB parked in 41
+                // blocks while dit_sample's 4.7 GiB transient fell to stock and
+                // OOM'd on the arena's 1 GiB remainder. settle_wait() is the
+                // bounded blocking drain built for exactly this boundary (head
+                // events only, off the arena lock). Gated to >=256 MiB asks so
+                // the hot path never blocks -- the historical serialization
+                // disaster this file documents came from blocking EVERY alloc.
+                if (n >= (std::size_t(256) << 20)) {
+                    if (const std::size_t waited = a->settle_wait(); waited > 0) {
+                        if (auto sp = a->allocate(n, lt, current_lane())) {
+                            spdlog::info(
+                                "[settle-wait-rescue] dev={} lane={} {} MiB "
+                                "served after WAITING out {} MiB of parked "
+                                "frees (ask was headed to stock OOM)",
+                                dev, current_lane(), n >> 20, waited >> 20);
+                            Tracer::instance().on_alloc(dev, current_lane(), lt,
+                                                        sp->base, n);
+                            shadow_mint(a, sp->base, sp->bytes, lt,
+                                        current_lane());
+                            a->record_use(
+                                sp->base,
+                                at::cuda::getCurrentCUDAStream(
+                                    static_cast<c10::DeviceIndex>(dev))
+                                    .stream());
+                            return c10::DataPtr(
+                                sp->ptr(), sp->ptr(),
+                                &FbCudaAllocator::release_arena,
+                                c10::Device(c10::DeviceType::CUDA,
+                                            static_cast<c10::DeviceIndex>(dev)));
+                        }
+                    }
+                }
+
                 // Still nothing. Fall through to stock.
                 //
                 // This remains the designed net for loaders that do not route

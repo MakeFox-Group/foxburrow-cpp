@@ -20,4 +20,8 @@ torch::Tensor rms_norm_mod_fused(const torch::Tensor& x, const torch::Tensor& w,
                                  const torch::Tensor& shift_rows,
                                  const torch::Tensor& row_map);
 
+// SwiGLU: out = silu(h[..., :ffn]) * h[..., ffn:]. One kernel, one read of
+// h, one write. bf16/f16, fp32 math.
+torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn);
+
 }  // namespace foxburrow::fused

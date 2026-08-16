@@ -210,6 +210,61 @@ torch::Tensor rms_norm_mod_fused(const torch::Tensor& x, const torch::Tensor& w,
     return out.view(xc.sizes());
 }
 
+namespace {
+
+// SwiGLU in one pass: out[i, j] = silu(h[i, j]) * h[i, F + j]. The torch
+// version (silu kernel + in-place mul) launches twice and traverses [S, F]
+// three times; this reads h once and writes once. fp32 math on bf16 values,
+// matching torch's opmath behaviour for silu on reduced dtypes.
+template <typename T>
+__global__ void swiglu_kernel(const T* __restrict__ h, T* __restrict__ out,
+                              long long rows, long long f)
+{
+    const long long total = rows * f;
+    const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const long long r = i / f, c = i - r * f;
+        const float g = to_f32<T>(h[r * (2 * f) + c]);
+        const float v = to_f32<T>(h[r * (2 * f) + f + c]);
+        const float sg = g / (1.f + expf(-g));   // precise expf: matches torch opmath, keeps the trajectory near reference
+        out[i] = from_f32<T>(sg * v);
+    }
+}
+
+}  // namespace
+
+torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn)
+{
+    TORCH_CHECK(h.is_cuda() && h.size(-1) == 2 * ffn,
+                "swiglu_fused: expected [..., 2*ffn] CUDA tensor");
+    c10::cuda::CUDAGuard guard(h.device());
+    auto hc = h.contiguous();
+    auto h2d = hc.view({-1, 2 * ffn});
+    const long long rows = h2d.size(0);
+    auto out = at::empty({rows, ffn}, h.options());
+    auto stream = at::cuda::getCurrentCUDAStream(h.device().index());
+    const long long total = rows * ffn;
+    const int blocks = static_cast<int>(std::min<long long>(
+        (total + kThreads - 1) / kThreads, 65535));
+    switch (h.scalar_type()) {
+        case torch::kBFloat16:
+            swiglu_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream.stream()>>>(
+                reinterpret_cast<const __nv_bfloat16*>(h2d.const_data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(out.mutable_data_ptr()), rows, ffn);
+            break;
+        case torch::kHalf:
+            swiglu_kernel<__half><<<blocks, kThreads, 0, stream.stream()>>>(
+                reinterpret_cast<const __half*>(h2d.const_data_ptr()),
+                reinterpret_cast<__half*>(out.mutable_data_ptr()), rows, ffn);
+            break;
+        default: TORCH_CHECK(false, "swiglu_fused: unsupported dtype");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    auto sizes = hc.sizes().vec(); sizes.back() = ffn;
+    return out.view(sizes);
+}
+
 torch::Tensor rms_norm_w_fused(const torch::Tensor& x, const torch::Tensor& w,
                                double eps)
 {

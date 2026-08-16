@@ -268,13 +268,13 @@ void H3MLPImpl::reset() {
 
 torch::Tensor H3MLPImpl::forward(const torch::Tensor& x) {
     auto h = fc1->forward(x);
+    if (h.is_cuda()) {
+        // One fused pass: silu(gate) * val reads h once and writes [S, ffn]
+        // once, vs the silu-then-mul_ pair's two launches and three passes.
+        return fc2->forward(foxburrow::fused::swiglu_fused(h, ffn_));
+    }
     auto gate = h.narrow(-1, 0, ffn_);
     auto val  = h.narrow(-1, ffn_, ffn_);
-    // silu(gate) * val allocated TWICE -- once for the activation, once for the
-    // product -- and each is [S, ffn], ~1.2 GiB at 768²/3s. Multiplying in place
-    // folds the product into the activation's buffer: one allocation per block
-    // instead of two, ~1.2 TB less written across a 20-step run. `val` is a
-    // disjoint slice of `h`, so the in-place write cannot alias its own input.
     auto act = torch::silu(gate);
     act.mul_(val);
     return fc2->forward(act);

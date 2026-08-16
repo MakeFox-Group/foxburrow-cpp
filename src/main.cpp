@@ -1464,34 +1464,12 @@ int main(int argc, char** argv) {
                                 : ini.defaults.cudnn_workspace_mib;
         const std::size_t cudnn_ws_bytes =
             static_cast<std::size_t>(ws_mib) * 1024ULL * 1024ULL;
-        // RE-ANCHOR the context figure HERE, not at the pre-carve measurement
-        // above. per_device_ctx_bytes was taken before the Dispatcher existed —
-        // but the Dispatcher ctor (line ~1335) eager-loads and WARMS the pinned
-        // taggers, and that first forward makes the driver materialise cubins /
-        // cuDNN plans / graph internals OUTSIDE any allocator (~1.5 GiB for
-        // JTP-3 on a 5070). Storing the stale pre-tagger number modeled the
-        // card as if that startup work never happened, and the foreign-fence
-        // watchdog then reported our own tagger as FOREIGN DRIFT every 2
-        // minutes. Everything driver-side that startup has cost by THIS point
-        // is total − free − carve: measure that and keep whichever figure is
-        // larger (a failed query falls back to the early number).
-        std::size_t ctx_bytes = (i < per_device_ctx_bytes.size())
+        // This is the PRE-warm figure; the post-warm re-anchor below the carve
+        // raises it to whatever startup actually cost driver-side.
+        const std::size_t ctx_bytes = (i < per_device_ctx_bytes.size())
             ? per_device_ctx_bytes[i] : 0;
-        {
-            const auto* ar = fb::FbCudaAllocator::instance().arena(
-                enabled_cuda_index[i]);
-            const std::size_t carve =
-                (ar != nullptr && ar->carved()) ? ar->span().bytes : 0;
-            std::size_t free_b = 0, total_b = 0;
-            if (cudaSetDevice(enabled_cuda_index[i]) == cudaSuccess &&
-                cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                total_b > free_b + carve) {
-                ctx_bytes = std::max(ctx_bytes, total_b - free_b - carve);
-            }
-        }
         g.set_reserved_overhead(cudnn_ws_bytes, ctx_bytes);
-        spdlog::info("gpu[{}] reserved overhead: cuDNN={:.0f} MiB, CUDA ctx+startup={:.0f} MiB "
-                     "(re-anchored post tagger warmup)",
+        spdlog::info("gpu[{}] reserved overhead: cuDNN={:.0f} MiB, CUDA ctx={:.0f} MiB",
                      i, cudnn_ws_bytes / (1024.0 * 1024.0),
                      ctx_bytes / (1024.0 * 1024.0));
 
@@ -1704,6 +1682,9 @@ int main(int argc, char** argv) {
         req.job_band     = std::min<std::size_t>(arena_bytes / 48, 192ull << 20);
         req.pool_reserve = std::min<std::size_t>(arena_bytes / 96, 128ull << 20);
         req.workspace    = std::min<std::size_t>(arena_bytes / 96, 128ull << 20);
+        // Cards whose pool/weights bands must hold a pinned tagger — see the
+        // carve_all floors. The dispatcher knows which pins name a tagger.
+        req.tagger_devices = dispatcher.devices_with_pinned_tagger();
 
         // Pin cacheInfo to a CONSTANT before the first conv runs.
         //
@@ -1889,9 +1870,9 @@ int main(int argc, char** argv) {
     // node — now that Gpus are initialised (nodes known) and before the
     // SchedulerDriver starts the GpuRunners. These fixed buffers are the only
     // pinned host memory in the process; the hot H2D path indexes them
-    // lock-free. (The tagger eager-loads in the Dispatcher ctor above ran
-    // before this point and used the direct-copy fallback — one-time, fine.
-    // The diffusion checkpoints that the node-affinity scheduler actually
+    // lock-free. (The pinned-tagger warm now runs AFTER this block — see
+    // warm_pinned_models below — so its load uses the rings too. The
+    // diffusion checkpoints that the node-affinity scheduler actually
     // routes are loaded later on the node-bound GpuRunner threads.)
     {
         // Index by PHYSICAL cuda_index, not by logical-lane position: ring_for() is
@@ -1920,6 +1901,43 @@ int main(int argc, char** argv) {
         } catch (const std::exception& e) {
             spdlog::error("PinnedStagingRing::preallocate failed: {} — H2D falls back "
                           "to pageable copies", e.what());
+        }
+    }
+
+    // Warm the pinned aux models NOW — after the carve and the staging rings,
+    // before anything can submit work. Moved out of the Dispatcher ctor: run
+    // there (pre-carve) the pinned tagger's weights and retained MemPool
+    // landed in STOCK and stayed outside the arena for the process lifetime
+    // (2.5 GiB unaccounted on the 5070, mis-reported as FOREIGN DRIFT).
+    dispatcher.warm_pinned_models();
+
+    // RE-ANCHOR each card's reserved overhead now that the pinned models are
+    // warm: everything startup has cost driver-side — context plus the
+    // cubins/cuDNN plans the warmup forwards made the driver materialise —
+    // is total − free − carve at this instant. The per-card wiring above
+    // stored the pre-warm figure; ratchet up to the measurement so the
+    // foreign-fence watchdog charges our own startup to the reserve.
+    if (foxburrow::Gpus::initialised()) {
+        const auto ncards = foxburrow::Gpus::instance().card_count();
+        for (std::size_t ci = 0; ci < ncards; ++ci) {
+            auto& g = foxburrow::Gpus::instance().card(static_cast<int>(ci));
+            const int d = g.cuda_index();
+            if (d < 0) continue;
+            const auto* ar = fb::FbCudaAllocator::instance().arena(d);
+            const std::size_t carve =
+                (ar != nullptr && ar->carved()) ? ar->span().bytes : 0;
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaSetDevice(d) != cudaSuccess ||
+                cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                cudaGetLastError();
+                continue;
+            }
+            if (total_b <= free_b + carve) continue;
+            const std::size_t measured = total_b - free_b - carve;
+            g.raise_ctx_overhead(measured);
+            spdlog::info("gpu[cuda:{}] post-warm reserve re-anchor: {} MiB "
+                         "driver-side outside the carve (ctx+cubins+plans)",
+                         d, measured >> 20);
         }
     }
 

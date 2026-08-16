@@ -29,6 +29,7 @@
 #include "foxburrow/unet.hpp"
 #include "foxburrow/upscale_op.hpp"
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope/WeightTenantScope for warm_pinned_models
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/joycaption.hpp"
 #include "foxburrow/vlm_model.hpp"
@@ -261,12 +262,26 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // on the runner thread, and Generate calls Dispatcher::generate_direct
     // which runs the pipeline on the caller (runner) thread.
 
+    // Eager-load of the pinned/preload aux models is NOT done here any more:
+    // the ctor runs BEFORE the arena carve, so everything a pinned tagger
+    // allocated landed in STOCK and stayed there for the process lifetime.
+    // main calls warm_pinned_models() after the carve so the tagger lands in
+    // the weights/pool bands instead.
+
+    // Legacy central tagger dispatch thread retired — TagJob::run
+    // calls foxburrow::run_tag directly on the GpuRunner thread.
+}
+
+// See the ctor note: runs post-carve from main, before the HTTP/WS servers
+// accept work. The body is the ctor's old eager-load block, unchanged except
+// the tagger load now runs under an explicit Weights lifetime + tenant scope.
+void Dispatcher::warm_pinned_models() {
     // Eager-load pinned + preload models on each worker. A name is routed
     // to whichever cache claims it (upscaler / tagger / bgremover) — the
     // operator names the model and the dispatcher picks the cache. The two
-    // lists differ only in eviction policy: pinned was pin_model()'d above
-    // so the LRU treats it as never-evict; preload is evictable when VRAM
-    // gets tight. Both share the same load path here.
+    // lists differ only in eviction policy: pinned was pin_model()'d in the
+    // ctor so the LRU treats it as never-evict; preload is evictable when
+    // VRAM gets tight. Both share the same load path here.
     //
     // Taggers run a tiny warmup forward to allocate cuDNN/SDPA workspaces
     // before any real request lands (otherwise a workspace alloc can race
@@ -317,7 +332,17 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                 try {
                     {
                         c10::cuda::CUDAGuard g(w->device);
-                        auto tagger = global_tagger_cache().get(m, w->device);
+                        // Weights lifetime + tenant name: the model's tensors
+                        // go to the weights band (left edge, fixed block)
+                        // under the tagger's own slot label, instead of riding
+                        // whatever lifetime this thread happens to carry
+                        // (Bootstrap → middle, i.e. permanent mid-arena pins
+                        // wedging the frontiers apart).
+                        auto tagger = [&] {
+                            fb::WeightTenantScope tenant(m);
+                            fb::LifetimeScope weights(fb::Lifetime::Weights);
+                            return global_tagger_cache().get(m, w->device);
+                        }();
                         at::cuda::getCurrentCUDAStream(w->device.index()).synchronize();
                         auto dummy = torch::zeros({64, 64, 4},
                             torch::TensorOptions().dtype(at::kByte).device(torch::kCPU));
@@ -426,9 +451,24 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                          mode, m, w->device.str());
         }
     }
+}
 
-    // Legacy central tagger dispatch thread retired — TagJob::run
-    // calls foxburrow::run_tag directly on the GpuRunner thread.
+std::set<int> Dispatcher::devices_with_pinned_tagger() const {
+    std::set<int> out;
+    std::set<std::string> taggers;
+    try {
+        for (auto& n : global_tagger_cache().available_names()) taggers.insert(n);
+    } catch (...) {}
+    for (const auto& w : workers_) {
+        if (!w->device.is_cuda()) continue;
+        for (const auto& m : w->gpu.pinned_models) {
+            if (taggers.count(m)) {
+                out.insert(w->device.index());
+                break;
+            }
+        }
+    }
+    return out;
 }
 
 Dispatcher::~Dispatcher() {

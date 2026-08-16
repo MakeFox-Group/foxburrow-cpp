@@ -38,6 +38,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <deque>
 #include <unordered_map>
@@ -612,6 +613,17 @@ public:
         // its SDXL set (measured: the 5070's UNet evicted for a 577 MiB VAE
         // tile with 3 x 437 MiB of lane band sitting empty).
         std::unordered_map<int, std::uint32_t> lanes_by_device;
+        // Devices with a PINNED tagger. Their pool band must hold the
+        // tagger's retained MemPool (Pool NEVER spills to the middle — an
+        // undersized band silently sends the pool to STOCK, i.e. back
+        // outside the arena) and their weights band must hold the tagger's
+        // weights. Filled by main from the dispatcher's workers.
+        std::set<int> tagger_devices;
+        // Middle soft class regions (big/medium transient split, the video
+        // tuning). Previously keyed off weights_band != 0 as a video-card
+        // proxy; explicit now, so a tagger card can pin its weights band
+        // without inheriting the video middle layout.
+        bool middle_class_regions = false;
     };
     struct CarveReport {
         bool        ok = false;

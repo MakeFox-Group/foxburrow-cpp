@@ -1726,6 +1726,10 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                 // middle at 90% occupancy. The DiT slot (11948) + its extras (81)
                 // fit with ~770 MiB spare; the difference goes to the activation.
                 req.weights_band = std::size_t(12800) << 20;
+                // The video middle tuning (big/medium soft regions) rides its
+                // own flag now, not weights_band != 0 — a tagger card also
+                // pins its weights band and must not inherit this layout.
+                req.middle_class_regions = true;
 
                 // ...and shrink the lane bands. Four 1.25 GiB lane bands (5 GiB)
                 // sit BETWEEN the middle and the far-right reserve, splitting
@@ -1752,6 +1756,25 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                 // default-stream warm) so they land here instead.
                 req.workspace = std::size_t(req.lanes) * 2 * kBlasWorkspaceBytes + (256ull << 20);
             }
+        }
+
+        // PINNED-TAGGER CARD: its retained MemPool must land in the pool band
+        // — Pool deliberately never spills to the middle (an unbounded-
+        // lifetime block parked mid-arena wedges the frontiers apart), so an
+        // undersized band silently sends the pool through the STOCK fallback
+        // and the tagger is right back outside the arena, which is the
+        // run302 state this exists to end (956 MiB of weights + 454 MiB of
+        // pool stock-resident on the 5070). JTP-3 measures 454 MiB retained
+        // + capture headroom → 640 MiB floor. Weights: 956 MiB of model +
+        // load staging → 1536 MiB explicit band where the auto between/8
+        // share (~1.1 GiB here) would leave no margin. max() keeps a video
+        // card's 12.8 GiB band when a card is both.
+        if (per_device.tagger_devices.count(dev)) {
+            req.pool_reserve = std::max<std::size_t>(req.pool_reserve, 640ull << 20);
+            req.weights_band = std::max<std::size_t>(req.weights_band, 1536ull << 20);
+            spdlog::info("[fb-carve] dev={} pinned-tagger floors: pool {} MiB, "
+                         "weights band {} MiB",
+                         dev, req.pool_reserve >> 20, req.weights_band >> 20);
         }
 
         void* base = nullptr;

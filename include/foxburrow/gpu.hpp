@@ -152,6 +152,13 @@ public:
     std::size_t         total_vram_bytes()       const;
     std::size_t         free_vram_bytes()        const;
     std::size_t         reserved_vram_bytes()    const;  // cuDNN ws + ctx
+    // Ratchet the measured context/overhead term upward (never down): used by
+    // the post-warm re-anchor in main so the reserve reflects what startup
+    // actually cost driver-side, not the pre-warm estimate.
+    void raise_ctx_overhead(std::size_t measured) {
+        if (measured > cuda_ctx_bytes_.load(std::memory_order_acquire))
+            cuda_ctx_bytes_.store(measured, std::memory_order_release);
+    }
     // Sum of bytes for every model currently resident on this device,
     // sourced from the per-device GpuLedger. EXPECTATIONS §1.14
     // "trivially observable which models AND which Jobs/Stages are

@@ -2230,7 +2230,7 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     //   * NO regions, address-ordered only, left medium pins (897/448) inside
     //     the low run -- 7.3 GiB free in three ~2 GiB pieces, 2393 refused.
     // The regions are a preference with spill, never a wall.
-    if (req.weights_band != 0) {
+    if (req.middle_class_regions) {
         const std::size_t midcap = hi - lo;
         middle_.set_low_reserve(align_up(midcap * 11 / 20));   // 55% big / 45% medium
     }

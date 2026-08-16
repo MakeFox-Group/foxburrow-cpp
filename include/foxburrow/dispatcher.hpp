@@ -230,6 +230,22 @@ public:
     // for that first, deliberately-premature pass.
     void finalize_model_gates(bool warn = true);
 
+    // Eager-load of pinned/preload aux models (taggers / upscalers /
+    // bgremovers) — MOVED OUT OF THE CTOR. It must run AFTER the arena carve
+    // so the pinned tagger's weights land in the weights band and its
+    // retained MemPool in the pool band; loading before the carve put the
+    // whole tagger in STOCK for the life of the process (956 MiB weights +
+    // 454 MiB pool outside the arena on the 5070, run302). Called once from
+    // main, post-carve and post-staging-rings, before the HTTP/WS servers
+    // accept work.
+    void warm_pinned_models();
+
+    // CUDA device indices with a pinned tagger configured. The carve sizes
+    // those cards' pool/weights bands to hold the tagger — Pool deliberately
+    // never spills to the middle, so an undersized pool band would silently
+    // send the retained MemPool back to stock.
+    std::set<int> devices_with_pinned_tagger() const;
+
     // The model groups the ModelRegistry does not index — upscalers, taggers,
     // bgremovers, vlms, standalone_vaes. Each is discovered from its own global
     // cache or from a configured directory, so model_groups_for() (which takes

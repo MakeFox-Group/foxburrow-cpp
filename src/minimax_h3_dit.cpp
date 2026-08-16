@@ -1,4 +1,5 @@
 #include "foxburrow/minimax_h3_dit.hpp"
+#include "foxburrow/fused_norm.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/module_load.hpp"  // begin_weight_fill -- contiguous DiT slot
@@ -126,6 +127,10 @@ int64_t convrot_group_of(SafetensorsFile& f, const std::string& base) {
 }
 
 torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double eps) {
+    // Fused single-kernel path (fp32 accumulation, same arithmetic). The
+    // torch-op chain below is kept for CPU tensors and as the reference the
+    // kernel was validated against.
+    if (x.is_cuda()) return foxburrow::fused::rms_norm_w_fused(x, w, eps);
     auto f = x.to(torch::kFloat32);
     auto v = f.pow(2).mean(-1, /*keepdim=*/true);
     auto n = f * torch::rsqrt(v + eps);

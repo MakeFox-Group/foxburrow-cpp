@@ -329,6 +329,7 @@ add_library(foxburrow_core STATIC
     src/nf4.cpp
     src/fbcache.cpp
     src/runtime_tuning.cpp
+    src/fused_norm.cu
     src/nf4_kernel.cu
     src/nvfp4_quant.cu
     src/rgb_to_nv12.cu

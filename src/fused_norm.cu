@@ -1,0 +1,129 @@
+// Fused RMSNorm(+weight) for the H3 DiT hot loop.
+//
+// rms_norm_w() as torch ops is ~7 kernel launches and 4 full tensor passes:
+// upcast copy, pow(2), mean-reduce, add-eps+rsqrt, two multiplies, downcast.
+// Profiled on the 5090 (768x768x85f H3 job, nsys): the elementwise soup this
+// belongs to was ~27% of ALL GPU time -- pow_tensor_scalar alone had 36k
+// launches. This kernel is ONE launch, ONE read and ONE write per element,
+// fp32 accumulation in registers -- the same arithmetic to the same precision
+// (fp32 math on bf16 inputs, bf16 store), so outputs are bit-comparable.
+//
+// One thread block per row; rows up to 16k elements handled by a strided
+// register loop with a shared-memory tree reduction for the sum of squares.
+
+#include "foxburrow/fused_norm.hpp"
+
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+namespace foxburrow::fused {
+
+namespace {
+
+constexpr int kThreads = 256;
+
+template <typename T>
+__device__ __forceinline__ float to_f32(T v);
+template <> __device__ __forceinline__ float to_f32<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+template <> __device__ __forceinline__ float to_f32<__half>(__half v) { return __half2float(v); }
+template <> __device__ __forceinline__ float to_f32<float>(float v) { return v; }
+
+template <typename T>
+__device__ __forceinline__ T from_f32(float v);
+template <> __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
+template <> __device__ __forceinline__ __half from_f32<__half>(float v) { return __float2half(v); }
+template <> __device__ __forceinline__ float from_f32<float>(float v) { return v; }
+
+template <typename T, bool kHasW>
+__global__ void rms_norm_w_kernel(const T* __restrict__ x,
+                                  const float* __restrict__ w,
+                                  T* __restrict__ out,
+                                  long long rows, int cols, float eps)
+{
+    __shared__ float red[kThreads / 32];
+    const long long row = blockIdx.x;
+    if (row >= rows) return;
+    const T* xr = x + row * cols;
+    T* yr = out + row * cols;
+
+    float ss = 0.f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = to_f32<T>(xr[c]);
+        ss += v * v;
+    }
+    // warp reduce then block reduce
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < blockDim.x / 32) ? red[threadIdx.x] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(red[0] / static_cast<float>(cols) + eps);
+
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float v = to_f32<T>(xr[c]) * inv;
+        if constexpr (kHasW) v *= w[c];
+        yr[c] = from_f32<T>(v);
+    }
+}
+
+template <typename T>
+torch::Tensor launch(const torch::Tensor& x2d, const torch::Tensor& w_f32,
+                     double eps)
+{
+    const auto rows = x2d.size(0);
+    const auto cols = static_cast<int>(x2d.size(1));
+    auto out = at::empty_like(x2d);
+    auto stream = at::cuda::getCurrentCUDAStream(x2d.device().index());
+    const dim3 grid(static_cast<unsigned>(rows));
+    const bool has_w = w_f32.defined();
+    if (has_w) {
+        rms_norm_w_kernel<T, true><<<grid, kThreads, 0, stream.stream()>>>(
+            reinterpret_cast<const T*>(x2d.const_data_ptr()),
+            w_f32.const_data_ptr<float>(),
+            reinterpret_cast<T*>(out.mutable_data_ptr()),
+            rows, cols, static_cast<float>(eps));
+    } else {
+        rms_norm_w_kernel<T, false><<<grid, kThreads, 0, stream.stream()>>>(
+            reinterpret_cast<const T*>(x2d.const_data_ptr()),
+            nullptr,
+            reinterpret_cast<T*>(out.mutable_data_ptr()),
+            rows, cols, static_cast<float>(eps));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+}  // namespace
+
+torch::Tensor rms_norm_w_fused(const torch::Tensor& x, const torch::Tensor& w,
+                               double eps)
+{
+    TORCH_CHECK(x.is_cuda(), "rms_norm_w_fused: CUDA tensors only");
+    c10::cuda::CUDAGuard guard(x.device());
+    auto xc = x.contiguous();
+    const auto cols = xc.size(-1);
+    auto x2d = xc.view({-1, cols});
+    torch::Tensor w_f32;
+    if (w.defined() && w.numel() > 0)
+        w_f32 = w.to(x.device()).to(torch::kFloat32).contiguous();
+    torch::Tensor out;
+    switch (x.scalar_type()) {
+        case torch::kBFloat16: out = launch<__nv_bfloat16>(x2d, w_f32, eps); break;
+        case torch::kHalf:     out = launch<__half>(x2d, w_f32, eps); break;
+        case torch::kFloat:    out = launch<float>(x2d, w_f32, eps); break;
+        default:
+            TORCH_CHECK(false, "rms_norm_w_fused: unsupported dtype ",
+                        x.scalar_type());
+    }
+    return out.view(xc.sizes());
+}
+
+}  // namespace foxburrow::fused

@@ -315,6 +315,16 @@ public:
     // they fall to use_count==1 (warm in the content caches, but now evictable).
     bool any_component_pinned();
 
+    // Release this manager's own LOAD-TIME pin holds (the get_unet/get_clip/
+    // get_vae handoff pins). The shed loop calls this BEFORE the
+    // any_component_pinned() test: a dormant manager's leftover load pin
+    // otherwise reports the pipeline pinned, the shed skips it, and the pin
+    // that only the shed would have released lives forever — measured on
+    // maltose 2026-08-16 as a 21-deep pin stack on the shared standalone VAE
+    // and as warm components no eviction could ever take. Any pin still
+    // standing afterwards belongs to a genuine concurrent holder.
+    void release_load_pins();
+
     // Set the human-readable label registered alongside each component (the
     // checkpoint short-name, e.g. "xavier_v10"). Used by /vram + /gpus.
     void set_label(std::string label);

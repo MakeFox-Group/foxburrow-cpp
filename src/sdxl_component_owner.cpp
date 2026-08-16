@@ -658,6 +658,16 @@ AutoencoderKL SDXLPipeline::get_vae() {
 // stop-the-world event on that card, but it is a real gap if GPU-split is
 // enabled. Closing it needs the OOM path to escalate the guard, which cannot be
 // done while the impl holds it.
+void SDXLPipeline::release_load_pins() {
+    // Load-time holds only — the module handles, tokens and loaded flags all
+    // stay. No life_->m needed: TenancyPins release takes the residency lock
+    // only, same as the first line of release_unet_handle below.
+    load_pin_unet_   = TenancyPins{};
+    load_pin_clip_l_ = TenancyPins{};
+    load_pin_clip_g_ = TenancyPins{};
+    load_pin_vae_    = TenancyPins{};
+}
+
 void SDXLPipeline::release_unet_handle() {
     // Pin handoff: the handle is going away, so the load-time hold goes
     // first — released BEFORE life_->m for the same lock-order reason it

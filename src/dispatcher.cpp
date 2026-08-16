@@ -517,10 +517,29 @@ std::size_t evictable_bytes_on(const Gpu& card,
                                std::size_t target_resident_bytes)
 {
     if (!card.has_residency()) return 0;
-    std::size_t evictable = 0;
+    // GROUP BY CONTENT, NOT BY ROW (content_key.hpp's own warning, previously
+    // ignored here): rows sharing a payload digest are ONE set of bytes on the
+    // card — the stock CLIP-L/G shared across dozens of SDXL merges is the
+    // live case (maltose 2026-08-16: 23 clip_g rows summing 30 GiB for far
+    // fewer physical copies). Summing per row over-credits evict-to-fit,
+    // admits placements the card cannot actually clear for, and every one of
+    // those lands as displacement churn — the amplifier behind the NaN storm.
+    // A digest group with ANY pinned row contributes NOTHING: evicting the
+    // unpinned aliases frees no bytes while a pinned holder remains.
+    std::unordered_map<std::uint64_t, std::pair<std::size_t, bool>> groups;
+    std::uint64_t synth = 0;   // rows with no content identity stay per-row
     for (const auto& e : card.residency_snapshot()) {
-        if (e.pinned) continue;
-        evictable += e.bytes;
+        const std::uint64_t g = e.payload.valid()
+            ? (e.payload.digest.hi ^ (e.payload.digest.lo * 0x9e3779b97f4a7c15ull))
+            : ++synth;
+        auto& [bytes, any_pinned] = groups[g];
+        bytes = std::max(bytes, e.bytes);
+        any_pinned = any_pinned || e.pinned;
+    }
+    std::size_t evictable = 0;
+    for (const auto& [g, v] : groups) {
+        (void)g;
+        if (!v.second) evictable += v.first;
     }
     // Don't propose evicting the model we're trying to place: subtract its
     // resident footprint so the evict-to-fit math can't claim to "make room"
@@ -1150,7 +1169,18 @@ Pipeline* ensure_pipeline(WorkerT* w,
             std::vector<std::pair<std::chrono::steady_clock::time_point, std::string>> cold;
             for (auto& [stem, pipe] : w->sdxl_pipelines) {
                 if (stem == checkpoint_label) continue;
-                if (!pipe || pipe->any_component_pinned()) continue;
+                if (!pipe) continue;
+                // Drop OUR OWN load-time holds before asking "is it pinned":
+                // a dormant manager's leftover load pin otherwise reports the
+                // pipeline pinned, the shed skips it, and the pin that only
+                // the shed would have released lives forever (maltose: 21
+                // stacked pins on the shared standalone VAE, warm components
+                // no eviction could take). If a stage of this manager's model
+                // is still pending on another lane, its own manager/pins and
+                // the displaced-guard + pin-or-retry reload path keep it
+                // correct — worst case is one warm reload, not corruption.
+                pipe->release_load_pins();
+                if (pipe->any_component_pinned()) continue;
                 auto it = w->sdxl_pipeline_last_used.find(stem);
                 cold.emplace_back(it != w->sdxl_pipeline_last_used.end()
                                       ? it->second

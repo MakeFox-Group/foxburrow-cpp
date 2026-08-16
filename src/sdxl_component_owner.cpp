@@ -364,6 +364,16 @@ namespace {
 }  // namespace
 
 CLIPLEncoder& SDXLPipeline::get_clip_l() {
+  // PIN-OR-RETRY (prod 2026-08-16 NaN storm). This pin used to be taken
+  // blind: when the row retired between copy_on and here, the encoder ran
+  // UNPINNED, a concurrent same-layout load could refill its slot mid-encode,
+  // and the context came out NaN/garbage — feeding the denoise a NaN latent
+  // (the run226 class) or silently wrong conditioning. ensure_vram's
+  // displaced-guard cannot catch this: it runs BEFORE the stage's cold loads.
+  // A missed pin here re-acquires a FRESH copy (the master re-materialises
+  // once the raced eviction completes, and the new row's pin lands); after 3
+  // misses fail honestly-retriable, same as the displaced-guard's fatal path.
+  for (int attempt = 0; ; ++attempt) {
     if (!clip_l_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_l: no SDXLCheckpoint bound");
@@ -396,17 +406,27 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         clip_l_sig_    = copy.applied_lora_sig_ptr();
         clip_l_loaded_ = true;
     }
-    if (tok_clip_l_) {
-        card().touch_model(tok_clip_l_);
-        // Pin handoff (see load_pin_unet_): outside life_->m, released when
-        // a stage pin covering CLIP_L lands.
-        load_pin_clip_l_ = Gpus::instance().card(device_.index()).pin(
-            std::vector<TenantId>{tok_clip_l_});
-    }
-    return clip_l_;
+    if (!tok_clip_l_) return clip_l_;
+    card().touch_model(tok_clip_l_);
+    // Pin handoff (see load_pin_unet_): outside life_->m, released when
+    // a stage pin covering CLIP_L lands.
+    load_pin_clip_l_ = Gpus::instance().card(device_.index()).pin(
+        std::vector<TenantId>{tok_clip_l_});
+    if (load_pin_clip_l_.count() > 0) return clip_l_;
+    spdlog::warn("[{}] CLIP-L load pin did NOT land on token {} — row retired "
+                 "at load ({} of 3)", device_.str(), tok_clip_l_, attempt + 1);
+    if (attempt >= 2)
+        throw std::runtime_error(
+            "CLIP_L weights displaced during load (slot refilled by a "
+            "concurrent load) — retriable, reload on retry");
+    release_clip_handles();
+  }
 }
 
 CLIPGEncoder& SDXLPipeline::get_clip_g() {
+  // PIN-OR-RETRY — see get_clip_l. A displaced CLIP-G is the WORST of the
+  // four: wrong conditioning at a valid-looking output, no tripwire.
+  for (int attempt = 0; ; ++attempt) {
     if (!clip_g_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_g: no SDXLCheckpoint bound");
@@ -433,15 +453,34 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         clip_g_sig_    = copy.applied_lora_sig_ptr();
         clip_g_loaded_ = true;
     }
-    if (tok_clip_g_) {
-        card().touch_model(tok_clip_g_);
-        load_pin_clip_g_ = Gpus::instance().card(device_.index()).pin(
-            std::vector<TenantId>{tok_clip_g_});
-    }
-    return clip_g_;
+    if (!tok_clip_g_) return clip_g_;
+    card().touch_model(tok_clip_g_);
+    load_pin_clip_g_ = Gpus::instance().card(device_.index()).pin(
+        std::vector<TenantId>{tok_clip_g_});
+    if (load_pin_clip_g_.count() > 0) return clip_g_;
+    spdlog::warn("[{}] CLIP-G load pin did NOT land on token {} — row retired "
+                 "at load ({} of 3)", device_.str(), tok_clip_g_, attempt + 1);
+    if (attempt >= 2)
+        throw std::runtime_error(
+            "CLIP_G weights displaced during load (slot refilled by a "
+            "concurrent load) — retriable, reload on retry");
+    release_clip_handles();
+  }
 }
 
 SDXLUNet& SDXLPipeline::get_unet() {
+  // PIN-OR-RETRY (prod 2026-08-16 NaN storm, maltose: 4,508 missed pins /
+  // 3,047 NaN decode failures in one day). The miss path here used to WARN
+  // AND PROCEED: the retiring copy was published, the denoise ran on an
+  // unpinned slot, and the next same-layout cold load REFILLED it mid-forward
+  // — x_final NaN, the exact run121 mechanism, at storm scale because the
+  // displacement churn keeps every card evicting. The displaced-guard in
+  // ensure_vram_for_stage cannot catch this case: it runs BEFORE the stage's
+  // cold load. A missed pin now re-acquires a fresh copy — after the raced
+  // eviction completes, the master re-materialises and the new row's pin
+  // lands — and after 3 misses fails honestly-retriable instead of ever
+  // sampling foreign bytes.
+  for (int attempt = 0; ; ++attempt) {
     // GPU-RESIDENT bake: if the stack pending for this request differs from what is currently merged into
     // the resident unet_ (a different LoRA set, or clean vs baked), the resident weights are dirty for this
     // job — drop them so the block below reloads the CLEAN UNet and re-bakes. A matching sig reuses the
@@ -489,10 +528,19 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // to the copy_on return itself.
         load_pin_unet_ = Gpus::instance().card(device_.index()).pin(
             std::vector<TenantId>{copy.token()});
-        if (load_pin_unet_.count() == 0)
+        if (load_pin_unet_.count() == 0) {
             spdlog::warn("[{}] UNet load pin did NOT land on token {} — the "
-                         "row was already retiring at copy_on return",
-                         device_.str(), copy.token());
+                         "row was already retiring at copy_on return "
+                         "({} of 3)",
+                         device_.str(), copy.token(), attempt + 1);
+            if (attempt >= 2)
+                throw std::runtime_error(
+                    "UNet weights displaced during load (slot refilled by a "
+                    "concurrent load) — retriable, reload on retry");
+            // NOT published: `copy` destructs here, the master re-materialises
+            // on the next pass, and the fresh row's pin can land.
+            continue;
+        }
         // Publish under life_->m — the LoRA unload hook reads these exact
         // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
         // across the load above, so an evictor is not blocked for seconds.
@@ -516,8 +564,23 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // prior load pin on this lane.
         load_pin_unet_ = Gpus::instance().card(device_.index()).pin(
             std::vector<TenantId>{tok_unet_});
+        if (load_pin_unet_.count() == 0) {
+            // WARM-handle twin of the miss above: the copy this manager cached
+            // retired between jobs (inter-job gap — nothing holds a pin then).
+            // Proceeding would run the denoise on an unpinned, refillable slot.
+            spdlog::warn("[{}] warm UNet re-pin did NOT land on token {} — "
+                         "copy retired between jobs ({} of 3)",
+                         device_.str(), tok_unet_, attempt + 1);
+            if (attempt >= 2)
+                throw std::runtime_error(
+                    "UNet weights displaced during load (slot refilled by a "
+                    "concurrent load) — retriable, reload on retry");
+            release_unet_handle();
+            continue;
+        }
     }
     return unet_;
+  }
 }
 
 // A guard over a component that is not loaded has nothing to protect, but must
@@ -547,6 +610,10 @@ AutoencoderKL SDXLPipeline::get_vae() {
     // the source (SafetensorsFile or SDXLCheckpoint shared_ptr) is held in
     // the entry so the VAE stays valid even if the upstream cache evicts
     // the checkpoint while this VAE is still resident.
+  // PIN-OR-RETRY — see get_clip_l. A displaced VAE decodes a wrong-but-
+  // plausible image the tripwire cannot see; the retry re-fetches from the
+  // cache (fresh copy once the raced eviction completes).
+  for (int attempt = 0; ; ++attempt) {
     LoadedVAE handle;
     if (vae_override_) {
         // Name the VAE timing rows by the forced VAE itself (not the checkpoint) — the gpu_runner
@@ -564,10 +631,18 @@ AutoencoderKL SDXLPipeline::get_vae() {
             "want_embedded_vae=false; ad-hoc embedded reload NYI)");
     }
     tok_vae_ = handle.token;   // remember for ensure_vram_for_stage / OOM active
-    if (tok_vae_)
-        load_pin_vae_ = Gpus::instance().card(device_.index()).pin(
-            std::vector<TenantId>{tok_vae_});
-    return handle.model;
+    if (!tok_vae_) return handle.model;
+    load_pin_vae_ = Gpus::instance().card(device_.index()).pin(
+        std::vector<TenantId>{tok_vae_});
+    if (load_pin_vae_.count() > 0) return handle.model;
+    spdlog::warn("[{}] VAE load pin did NOT land on token {} — row retired "
+                 "at load ({} of 3)", device_.str(), tok_vae_, attempt + 1);
+    if (attempt >= 2)
+        throw std::runtime_error(
+            "VAE weights displaced during load (slot refilled by a "
+            "concurrent load) — retriable, reload on retry");
+    tok_vae_ = kNoTenant;   // stale token names nothing we own
+  }
 }
 
 // LOCKING CONTRACT: this MUTATES the shared device copy (clear_loras below), so

@@ -110,6 +110,15 @@ struct RuntimeTuning {
     int    h3_fbcache_warmup           = 4;
     int    h3_fbcache_max_consec_skips = 2;
     int    h3_fbcache_taylor_order     = 1;
+    // LTX First-Block-Cache — engages only for the NON-DISTILLED schedule
+    // (the pipeline requires steps > 12, so the distilled 8-step ladder never
+    // installs a cache). Defaults-on with the H3-proven parameters; INI
+    // plumbing can follow if per-burrow tuning is ever needed.
+    bool   ltx_fbcache                  = true;
+    double ltx_fbcache_threshold        = 0.15;
+    int    ltx_fbcache_warmup           = 4;
+    int    ltx_fbcache_max_consec_skips = 2;
+    int    ltx_fbcache_taylor_order     = 1;
     std::set<std::string> always_stream;
     bool stream_always(const std::string& label) const {
         return always_stream.count(label) != 0;

@@ -2,6 +2,7 @@
 #include "foxburrow/ltx_pipeline.hpp"
 
 #include "foxburrow/progress.hpp"   // report_step: per-step progress + cancel poll
+#include "foxburrow/fbcache.hpp"    // First-Block-Cache (dev schedule only)
 #include "foxburrow/noise_blend.hpp"   // build_init_noise_for (variation seed)
 
 #include "foxburrow/video_encoder.hpp"
@@ -1807,11 +1808,27 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                          lt.ltx_sched_base_shift, lt.ltx_sched_max_shift,
                          lt.ltx_sched_terminal, lt.ltx_sched_stretch, lad);
         }
+        // First-Block-Cache — NON-DISTILLED schedule only. The distilled 8-step
+        // ladder is below the warmup+final rails and every step changes a lot,
+        // so a cache there is pure overhead; the dev schedule (24 steps × cfg)
+        // is the regime step-skipping was built for. The DiT's joint AV forward
+        // consumes this via current_fbcache(); batched CFG means one branch.
+        // (named fbcache_, not fb — `fb` is the allocator namespace.)
+        foxburrow::FBCache fbcache_;
+        fbcache_.active           = runtime_tuning().ltx_fbcache && req.steps > 12;
+        fbcache_.threshold        = static_cast<float>(runtime_tuning().ltx_fbcache_threshold);
+        fbcache_.warmup_steps     = runtime_tuning().ltx_fbcache_warmup;
+        fbcache_.max_consec_skips = runtime_tuning().ltx_fbcache_max_consec_skips;
+        fbcache_.taylor_order     = runtime_tuning().ltx_fbcache_taylor_order;
+        fbcache_.total_steps      = req.steps;
+        foxburrow::FBCacheScope _fbscope(&fbcache_);
+
         for (int i = 0; i < req.steps; ++i) {
             // Per-step progress AND the cancellation poll (report_step does both
             // -- see progress.cpp). Without this a cancelled LTX job kept its GPU
             // lane until every step finished.
             report_step(i, req.steps);
+            fbcache_.step = i;
             const double s_i = sig[static_cast<std::size_t>(i)], s_n = sig[static_cast<std::size_t>(i) + 1];
             // Guide blends into the model INPUT and back onto the denoised
             // OUTPUT; the running x stays unmasked (KSamplerX0Inpaint).
@@ -1891,6 +1908,10 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 if (a.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a.alpha_t * a.sigma_up);
             }
         }
+        if (fbcache_.active)
+            spdlog::info("[ltx] fbcache: skipped {}/{} steps ({}% of the stack avoided)",
+                         fbcache_.skipped, req.steps,
+                         req.steps > 0 ? fbcache_.skipped * 100 / req.steps : 0);
         latent = ltx_unpatchify(x.to(dtype_), geo.lt, geo.blh, geo.blw);
     }
 

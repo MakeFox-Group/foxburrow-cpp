@@ -6,6 +6,7 @@
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/sage_attention.hpp"   // SageAttention2++ for video self-attn
+#include "foxburrow/fbcache.hpp"          // First-Block-Cache (dev schedule only)
 #include "foxburrow/fused_norm.hpp"       // fused RMSNorm (H3's kernel, shared)
 #include "foxburrow/runtime_tuning.hpp"   // [ltx] sage toggle
 #include "foxburrow/pinned_staging.hpp"
@@ -1485,16 +1486,57 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     TORCH_CHECK(stream_src_ != nullptr || !cfg_.stream_blocks, "ltx-dit: no stream source");
     const int depth = (cfg_.stream_blocks && ltx_prefetch_depth(cfg_.prefetch_depth) > 0)
                           ? prime_prefetch_() : 0;
+
+    // FIRST-BLOCK CACHE (installed by the pipeline only for the NON-distilled
+    // schedule; the 8-step distilled ladder never sees one). The joint AV
+    // forward carries TWO streams, so residuals are cached as one flattened
+    // concat [video || audio] and split back on forecast. Batched CFG (row 0
+    // cond, row 1 uncond) rides inside the same tensors, so ONE decision
+    // covers both branches — conservatively: if either branch moves, the
+    // relative-L1 is elevated and the step computes. On a RESIDENT card a
+    // skip step costs block 0 only; when streaming, the walk (wait/issue/
+    // free, no forward) is preserved so the prefetch pairing stays even.
+    auto* fbc = foxburrow::current_fbcache();
+    const bool fb_on = fbc && fbc->active && cfg_.num_layers > 1;
+    bool fb_skipped = false;
+    torch::Tensor after0_x, after0_ax;
+
     for (int i = 0; i < cfg_.num_layers; ++i) {
         auto& b = blocks_[static_cast<std::size_t>(i)];
         if (depth > 0) { prefetcher_->wait_for_next(); issue_prefetch_(i + depth); }
         else if (cfg_.stream_blocks) {
             load_block(*stream_src_, i, stream_device_, stream_dtype_);
         }
-        auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av,
-                                 cond_tokens);
-        x = out.first; ax = out.second;
+        if (!fb_skipped) {
+            auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av,
+                                     cond_tokens);
+            if (fb_on && i == 0) {
+                auto res = at::cat({(out.first - x).flatten(),
+                                    (out.second - ax).flatten()}, 0);
+                after0_x  = out.first;
+                after0_ax = out.second;
+                fb_skipped = fbc->decide_skip(res);
+                x = out.first; ax = out.second;
+                if (fb_skipped && !cfg_.stream_blocks) break;
+                // streaming: fall through and keep walking the queue
+            } else {
+                x = out.first; ax = out.second;
+            }
+        }
         if (cfg_.stream_blocks) free_block(i);
+    }
+    if (fb_on) {
+        if (fb_skipped) {
+            auto fc = fbc->cur().forecast(fbc->step, fbc->taylor_order)
+                          .to(x.scalar_type());
+            const auto nv = x.numel();
+            x  = x  + fc.narrow(0, 0, nv).view_as(x);
+            ax = ax + fc.narrow(0, nv, ax.numel()).view_as(ax);
+        } else {
+            fbc->cur().push_computed(
+                at::cat({(x - after0_x).flatten(), (ax - after0_ax).flatten()}, 0),
+                fbc->step);
+        }
     }
 
     // Output modulation (video), same form as forward().
@@ -1626,8 +1668,13 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
                                double sigma, const torch::Tensor& pos, double frame_rate,
                                int64_t cond_tokens, double cond_sigma) {
     // Streaming does per-step H2D + alloc/free → never capturable. Also bail if the
-    // toggle is off or a prior attempt permanently disabled the graph.
-    if (graph_disabled_ || cfg_.stream_blocks || !ltx_cuda_graph_enabled())
+    // toggle is off or a prior attempt permanently disabled the graph — and when a
+    // First-Block-Cache is active: a captured graph replays ALL blocks and cannot
+    // skip, and the cache's ~40% step-skip is worth far more than the graph's
+    // launch-overhead savings.
+    auto* fb_ = foxburrow::current_fbcache();
+    if (graph_disabled_ || cfg_.stream_blocks || !ltx_cuda_graph_enabled()
+        || (fb_ && fb_->active))
         return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate,
                           cond_tokens, cond_sigma);
 

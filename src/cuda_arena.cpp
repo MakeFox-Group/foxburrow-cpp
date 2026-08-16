@@ -2279,7 +2279,30 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                     big_heap_live_[s.base] = BigLive{s.bytes, nullptr};
                     return s;
                 }
-                // Region full: spill to the ladder below -- never a wall.
+                // Region "full" is usually event-parked corpses, not live
+                // tensors: the sampling phases hand blocks across lanes, so
+                // a block freed after a foreign-stream touch parks behind
+                // its events and cannot re-serve until they retire — the
+                // host runs a step ahead, so gigabytes sit parked at the
+                // moment of the next big ask (run271: 3123 MiB spilled out
+                // of a 13.5 GiB region into 2.9 GiB of band scraps and
+                // died). Wait the queue out and retry ONCE before spilling.
+                // Blocking under mu_ is deliberate: this device is running
+                // one video job, and the alternative to the stall is a
+                // stock OOM.
+                if (!pending_blocks_.empty()) {
+                    (void)drain_pending_locked_(/*block=*/true);
+                    if (auto off = big_heap_.alloc(bytes)) {
+                        const Span s{big_region_.base + *off, align_up(bytes)};
+                        big_heap_live_[s.base] = BigLive{s.bytes, nullptr};
+                        spdlog::info("[big-region] dev={} {} MiB served after "
+                                     "waiting out parked frees",
+                                     device_, bytes >> 20);
+                        return s;
+                    }
+                }
+                // Region full of LIVE blocks: spill to the ladder below --
+                // never a wall.
             }
             if (lane < lanes_.size() && lane < kMaxLanes) {
                 auto& lh = lane_heap_[lane];

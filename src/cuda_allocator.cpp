@@ -1196,7 +1196,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // tokens is what must shrink for the 768x768x10s requirement.
                 static std::atomic<int> big_bt{0};
                 if (lt == fb::Lifetime::Transient
-                    && n >= (std::size_t(2) << 30)
+                    && n >= (std::size_t(512) << 20)
                     && big_bt.fetch_add(1) < 8) {
                     spdlog::warn("[big-alloc-bt] dev={} {} MiB:\n{}",
                                  dev, n >> 20, c10::get_backtrace(0, 48, true));

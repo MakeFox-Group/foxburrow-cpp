@@ -1493,6 +1493,16 @@ void MinimaxH3DiTImpl::free_block(int i) {
         drop((*l)->weight_scale_plain);
         drop((*l)->weight_int8);
         drop((*l)->weight_int8_scale);
+        // W4A8 + streamed-FP8 storage was MISSING from this list: free_block
+        // freed nothing for those formats, so every streamed block's packed
+        // weights stayed live in the weights band — 50 x ~219 MiB ≈ 10.9 GiB
+        // by the end of one pass, which is the band-full state every
+        // w4a8 240f attempt died in (run281 misses climbed ~207 MiB/block).
+        drop((*l)->weight_w4);
+        drop((*l)->weight_w4_srel);
+        drop((*l)->weight_w4_schannel);
+        drop((*l)->weight_w4_codebook);
+        drop((*l)->weight_fp8);
         drop((*l)->weight);
     }
 }

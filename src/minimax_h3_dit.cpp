@@ -1204,12 +1204,10 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         // the other 49 will change enough to be worth computing. H3's shift-12
         // ladder is extremely top-heavy, so the flat early region skips itself.
         //
-        // RESIDENT PATH ONLY. The streamed loop below pairs every
-        // prefetch_via_loader() with exactly one wait_for_next(); jumping over
-        // blocks 1..N-1 would strand those events and desynchronise the
-        // prefetcher. Skipping there needs the queue drained block by block,
-        // which saves the compute but not the PCIe transfer -- a separate change,
-        // and not one to make blind while every live job runs RESIDENT.
+        // The streamed loop below has its own skip variant: it keeps the
+        // prefetch/wait pairing (one event per block) and omits only the
+        // forwards, since jumping the walk entirely would strand the
+        // prefetcher's queued events.
         auto* fb = foxburrow::current_fbcache();
         auto* pf0 = foxburrow::current_h3_attn_profile();
         const int64_t n_blocks = static_cast<int64_t>(blocks_.size());
@@ -1269,6 +1267,18 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         for (int j = 0; j < D; ++j)
             prefetch_->prefetch_via_loader([this, j] { load_block(j); });
 
+        // STREAMED First-Block-Cache. The resident path's skip could not be
+        // copied blind: every prefetch_via_loader() is paired with exactly one
+        // wait_for_next(), and jumping over blocks 1..N-1 strands those
+        // events. So a skip step keeps the WALK — schedule, wait, free, one
+        // event per block, identical to the compute walk — and only omits the
+        // forward. The PCIe transfer still happens (~0.5 s for the ring
+        // cycle) but the ~7 s of block math does not; at 240f that is the
+        // difference between 148 s and ~85 s of sampling.
+        auto* fbs = foxburrow::current_fbcache();
+        const bool fb_on = fbs && fbs->active && N > 1;
+        torch::Tensor after0;
+        bool fb_skipped = false;
         for (int i = 0; i < N; ++i) {
             // PER-BLOCK cancel poll, not per-step. A step at 1024x1024 is ~14.6 s
             // but a block is ~95 ms, so this is the difference between a cancel
@@ -1277,7 +1287,14 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             // and the whole tensor is discarded on unwind anyway.
             foxburrow::throw_if_cancelled();
             prefetch_->wait_for_next();
-            h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, silu_temb);
+            if (fb_on && i == 0) {
+                auto in0 = h;
+                h = blocks_[0]->forward(h, t_emb, segs, rope, silu_temb);
+                after0 = h;
+                fb_skipped = fbs->decide_skip(h - in0);
+            } else if (!fb_skipped) {
+                h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, silu_temb);
+            }
             if (i + D < N) {
                 const int nx = i + D;
                 prefetch_->prefetch_via_loader([this, nx] { load_block(nx); });
@@ -1288,6 +1305,12 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             free_block(i);
         }
         prefetch_->synchronize();
+        if (fb_on) {
+            if (fb_skipped)
+                h = after0 + fbs->cur().forecast(fbs->step, fbs->taylor_order);
+            else
+                fbs->cur().push_computed(h - after0, fbs->step);
+        }
     }
 
     // ---- final layer -----------------------------------------------------

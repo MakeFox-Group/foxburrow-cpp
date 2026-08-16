@@ -1190,9 +1190,11 @@ private:
     // the middle when the last inner block settles after close.
     foxburrow::LaneHeap big_heap_;
     Span                big_region_{};
+    Band*               big_region_band_ = nullptr;   // owning band for the close
     std::uint32_t       big_region_lane_ = ~0u;
     bool                big_region_closing_ = false;
-    std::unordered_map<std::uintptr_t, std::size_t> big_heap_live_;
+    struct BigLive { std::size_t bytes = 0; cudaStream_t stream = nullptr; };
+    std::unordered_map<std::uintptr_t, BigLive> big_heap_live_;
     // Heap-served address → {lane, aligned length}: length feeds the defer
     // path's pending accounting; lane routes the eventual settle.
     std::unordered_map<std::uintptr_t,

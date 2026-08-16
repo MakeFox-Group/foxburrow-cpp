@@ -1668,31 +1668,41 @@ bool Arena::big_region_begin(std::size_t bytes) noexcept {
     // Clamp to what the middle can spare: the medium/small churn still needs
     // its share (measured ~40% peak at 44k tokens), and a region the middle
     // cannot place is served best by not existing.
-    const std::size_t cap = middle_.span().bytes * 3 / 5;
+    const std::size_t cap = middle_.span().bytes * 19 / 20;   // 95%: measured concurrent bigs at 40k tokens reach ~11.5 GiB; mediums are sub-GiB and live happily in the weights band's holes (streamed mode) or the 5% remainder
     std::size_t want = std::min(align_up(bytes), cap);
     if (want < kBigTransientClass) return false;
-    // Settle anything parked, then place LOW so the region hugs the weights
-    // side and the remaining middle stays one run.
+    // Settle anything parked, then take the region from whichever band can
+    // host the bigger one. In STREAMED-DiT mode the weights band is ~virgin at
+    // open time (only the streamed resident remainder lives there), and taking
+    // the region from it leaves the WHOLE middle for the medium churn and any
+    // big spill -- measured at 40k tokens the bigs peak ~13.9 GiB, more than
+    // any middle-only region can hold alongside the mediums.
     if (!pending_blocks_.empty()) (void)drain_pending_locked_(/*block=*/false);
-    auto off = middle_.place(want, /*low=*/true);
-    if (!off) {
-        // Half measure before giving up: a smaller region still beats none.
-        want = align_up(want / 2);
-        if (want < kBigTransientClass) return false;
-        off = middle_.place(want, /*low=*/true);
-        if (!off) return false;
+    Band* home = nullptr;
+    std::uintptr_t off = 0;
+    for (std::size_t attempt_want = std::min(align_up(bytes),
+                                             std::max(middle_.span().bytes,
+                                                      weights_.span().bytes));
+         attempt_want >= kBigTransientClass; attempt_want = align_up(attempt_want / 2)) {
+        if (auto o = weights_.place(attempt_want, /*low=*/false)) {
+            home = &weights_; off = o; want = attempt_want; break;
+        }
+        if (auto o = middle_.place(attempt_want, /*low=*/true)) {
+            home = &middle_; off = o; want = attempt_want; break;
+        }
     }
-    auto sp = middle_.claim_at(off, want);
+    if (home == nullptr) return false;
+    auto sp = home->claim_at(off, want);
     if (!sp) return false;
+    big_region_band_ = home;
     big_region_ = *sp;
     big_region_lane_ = current_lane();
     big_region_closing_ = false;
     big_heap_.reset_region(sp->bytes);
     big_heap_live_.clear();
-    spdlog::info("[big-region] dev={} open {} MiB @+{} MiB (lane {}) -- "
-                 "big transients bump-allocate here for this job",
-                 device_, sp->bytes >> 20,
-                 (sp->base - middle_.span().base) >> 20, big_region_lane_);
+    spdlog::info("[big-region] dev={} open {} MiB in '{}' -- big transients "
+                 "bump-allocate here for this job",
+                 device_, sp->bytes >> 20, home->name());
     return true;
 }
 
@@ -1702,7 +1712,7 @@ void Arena::big_region_end() noexcept {
     if (big_region_.bytes == 0) return;
     if (!pending_blocks_.empty()) (void)drain_pending_locked_(/*block=*/false);
     if (big_heap_live_.empty()) {
-        (void)middle_.free(big_region_.base);
+        (void)(big_region_band_ ? big_region_band_ : &middle_)->free(big_region_.base);
         spdlog::info("[big-region] dev={} closed, {} MiB returned to the middle",
                      device_, big_region_.bytes >> 20);
         big_region_ = Span{};
@@ -2177,14 +2187,18 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             // want_peak measured real demand at 1.0-1.5× band size, so the
             // heap refusing falls through to the very same middle-spill
             // ladder the band used — behavior identical at the edges.
-            // Big-class asks from the region's opener lane ride the elastic
-            // region first (see big_heap_): its holes are same-sized and
-            // same-stream, so reuse cannot fragment and cannot race.
+            // Big-class asks ride the elastic region first (see big_heap_).
+            // ANY lane may use it: holes only return to the heap through
+            // release_immediate_locked_, i.e. AFTER their stream events have
+            // retired, so reuse is ordered against every producer regardless
+            // of which lane/stream asks next. (An opener-lane-only guard was
+            // tried first and starved the region: H3's phases issue big asks
+            // from several lane indices of the same job.)
             if (bytes >= kBigTransientClass && big_region_.bytes != 0
-                && !big_region_closing_ && lane == big_region_lane_) {
+                && !big_region_closing_) {
                 if (auto off = big_heap_.alloc(bytes)) {
                     const Span s{big_region_.base + *off, align_up(bytes)};
-                    big_heap_live_[s.base] = s.bytes;
+                    big_heap_live_[s.base] = BigLive{s.bytes, nullptr};
                     return s;
                 }
                 // Region full: spill to the ladder below -- never a wall.
@@ -2531,6 +2545,18 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
 }
 
 void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
+    // Elastic-region blocks remember their (single) using stream: a free whose
+    // only toucher is that stream returns to the heap IMMEDIATELY -- in-order
+    // execution makes same-stream reuse safe without an event, and event-gated
+    // reuse is what made the region's live-set look like the SUM of a step's
+    // bigs instead of the true concurrent peak (measured: a 13.5 GiB "demand"
+    // whose real peak was ~8).
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = big_heap_live_.find(base); it != big_heap_live_.end())
+            if (it->second.stream == nullptr) it->second.stream = stream;
+    }
+
     if (!carved()) return;
     std::lock_guard<std::mutex> lk(mu_);
     ++sstats_.attempted;
@@ -2586,7 +2612,7 @@ void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
         big_heap_live_.erase(bit);
         (void)big_heap_.free(base - big_region_.base);
         if (big_region_closing_ && big_heap_live_.empty()) {
-            (void)middle_.free(big_region_.base);
+            (void)(big_region_band_ ? big_region_band_ : &middle_)->free(big_region_.base);
             spdlog::info("[big-region] dev={} closed (deferred), {} MiB "
                          "returned to the middle", device_,
                          big_region_.bytes >> 20);
@@ -2801,6 +2827,25 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     // band a block it never issued.
     for (const auto& r : rings_) if (r.owns(base)) return true;
 
+    // ELASTIC-REGION FAST PATH: a region block touched by exactly its home
+    // stream frees straight back to the heap -- no event. Reuse lands on the
+    // same stream behind the old reader's kernels, so ordering is the fence.
+    {
+        auto bit = big_heap_live_.find(base);
+        if (bit != big_heap_live_.end()) {
+            auto su = stream_uses_.find(base);
+            const bool single_home =
+                su == stream_uses_.end()
+                || (su->second.size() == 1
+                    && bit->second.stream != nullptr
+                    && su->second.front() == bit->second.stream);
+            if (single_home) {
+                if (su != stream_uses_.end()) stream_uses_.erase(su);
+                release_immediate_locked_(base);
+                return true;
+            }
+        }
+    }
     // DEFER if another stream has touched these bytes. The CPU being done with
     // a block says nothing about the copy stream that is still reading it.
     if (auto it = stream_uses_.find(base); it != stream_uses_.end()) {

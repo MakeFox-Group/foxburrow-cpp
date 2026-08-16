@@ -679,7 +679,25 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // the FIRST run at an unseen geometry -- unavoidable, since nothing has
     // measured it yet -- but it self-corrects from then on instead of trusting
     // a constant forever.
-    const std::size_t job_act_bytes = act_seed;
+    // SUPERLINEAR CORRECTION beyond the calibration point. The analytic
+    // formula is calibrated at 25,752 tokens and UNDERESTIMATES as tokens
+    // grow -- documented at 41,472 (predicted 14.8 GiB, still overshot) and
+    // measured again 2026-08-16 at 40,350: analytic 8.8 GiB against a
+    // >=12.9 GiB real concurrent big-transient peak, which sized the elastic
+    // region short AND let the fit choose resident -- the job then died in
+    // the OOM-retry ladder at 16 attempts. Attention workspace is not linear
+    // in tokens; until the per-geometry probe has measured a shape, scale the
+    // seed by the token ratio past calibration. The honest larger figure is
+    // what flips big geometries to the STREAMED DiT (weights band freed,
+    // transients get middle + weights spill), which is the mode that fits.
+    constexpr std::size_t kActCalibratedRows = 25752;
+    std::size_t act_corrected = act_seed;
+    if (act_rows > kActCalibratedRows)
+        act_corrected = static_cast<std::size_t>(
+            static_cast<double>(act_seed)
+            * (static_cast<double>(act_rows)
+               / static_cast<double>(kActCalibratedRows)));
+    const std::size_t job_act_bytes = act_corrected;
     job_activation_bytes_ = job_act_bytes;
     spdlog::info("[minimax-h3] DiT activation: {} MiB computed for {} tokens "
                  "(hidden {} inner {} ffn {} @ {}B, sage={})",

@@ -592,7 +592,12 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_file(SafetensorsFile& f) {
     const auto fc2 = f.get("blocks.0.mlp.fc2.weight");
     if (!fc2) throw std::runtime_error("minimax-h3: checkpoint missing "
                                        "'blocks.0.mlp.fc2.weight'");
-    const bool packed_in = (fc2->dtype == "U8");
+    // U8 = NVFP4 nibbles. I8 WITH a weight_s_rel sibling = W4A8 nibbles (the
+    // asym_w4a8_int8 export carries no dtype distinction from plain int8 --
+    // the grouped-scale tensor is its signature). Plain I8/BF16 stay unpacked.
+    const bool packed_in = (fc2->dtype == "U8")
+        || (fc2->dtype == "I8"
+            && f.get("blocks.0.mlp.fc2.weight_s_rel").has_value());
     c.ffn            = dim("blocks.0.mlp.fc2.weight", 1) * (packed_in ? 2 : 1);
     c.time_embed_dim = dim("adaln_t_table", 1);
     c.adaln_grid     = dim("adaln_t_table", 0);
@@ -683,11 +688,33 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
     // exactly as stored — that is the layout the tensor cores read.
     auto put_lin = [&](nn::Linear& l, const std::string& base,
                        std::optional<c10::ScalarType> force = std::nullopt) {
+        l->debug_name = base;
         const std::string wk = base + ".weight";
         auto we  = f.get(wk);
         auto se  = f.get(base + ".weight_scale");
         auto se2 = f.get(base + ".weight_scale_2");
-        if (we && se && se2 && we->dtype == "U8"
+        auto srl = f.get(base + ".weight_s_rel");
+        if (we && srl && foxburrow::int8cr::has_int8_tensorcores(device)) {
+            // W4A8 (asym_w4a8_int8). Distinguished by weight_s_rel -- this
+            // format carries NO comfy_quant blob at all (Kijai's experimental
+            // exports), so detection is by sibling keys and the group size is
+            // recovered from the shapes: K / s_rel_groups. ConvRot group stays
+            // the format default (256); there is no metadata to say otherwise.
+            auto qd   = f.materialize(wk).to(device);                       // I8 [N, K/2]
+            auto srel = f.materialize(base + ".weight_s_rel").to(device);   // fp8 e4m3
+            auto sch  = f.materialize(base + ".weight_s_channel")
+                            .to(torch::kFloat32).to(device);
+            torch::Tensor cb;
+            if (f.get(base + ".weight_codebook"))
+                cb = f.materialize(base + ".weight_codebook")
+                         .to(torch::kFloat32).to(device);
+            const int64_t gs = (qd.size(1) * 2) / srel.size(1);
+            l->use_w4a8(std::move(qd), std::move(srel), std::move(sch),
+                        std::move(cb), gs, foxburrow::int8cr::kGroupSize);
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++quantised;
+        } else if (we && se && se2 && we->dtype == "U8"
             && foxburrow::nvfp4::has_nvfp4_tensorcores(device)) {
             auto packed = f.materialize(wk).to(device);
             auto g2     = f.materialize(base + ".weight_scale_2").to(torch::kFloat32).to(device);
@@ -1290,10 +1317,27 @@ void MinimaxH3DiTImpl::load_block(int i) {
     auto& b = blocks_[static_cast<std::size_t>(i)];
 
     auto put_one = [&](nn::Linear& l, const std::string& base) {
+        l->debug_name = base;
         auto we  = f.get(base + ".weight");
         auto se  = f.get(base + ".weight_scale");
         auto se2 = f.get(base + ".weight_scale_2");
-        if (we && se && se2 && we->dtype == "U8"
+        auto srl = f.get(base + ".weight_s_rel");
+        if (we && srl && foxburrow::int8cr::has_int8_tensorcores(device_)) {
+            // W4A8 -- MUST mirror put_lin's branch (same reasoning as the FP8
+            // mirror below: this dispatch is separate and a block streamed
+            // through it must land on the same arithmetic).
+            auto qd   = f.materialize(base + ".weight").to(device_);
+            auto srel = f.materialize(base + ".weight_s_rel").to(device_);
+            auto sch  = f.materialize(base + ".weight_s_channel")
+                            .to(torch::kFloat32).to(device_);
+            torch::Tensor cb;
+            if (f.get(base + ".weight_codebook"))
+                cb = f.materialize(base + ".weight_codebook")
+                         .to(torch::kFloat32).to(device_);
+            const int64_t gs = (qd.size(1) * 2) / srel.size(1);
+            l->use_w4a8(std::move(qd), std::move(srel), std::move(sch),
+                        std::move(cb), gs, foxburrow::int8cr::kGroupSize);
+        } else if (we && se && se2 && we->dtype == "U8"
             && foxburrow::nvfp4::has_nvfp4_tensorcores(device_)) {
             l->use_nvfp4(f.materialize(base + ".weight").to(device_),
                          f.materialize(base + ".weight_scale").to(device_),

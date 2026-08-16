@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include <spdlog/spdlog.h>
 
@@ -412,6 +413,80 @@ torch::Tensor dequantize_weight(const torch::Tensor& weight_i8,
     const auto& h = hadamard_regular(group_size, weight_i8.device(), torch::kFloat32);
     return at::matmul(w.reshape({N, K / group_size, group_size}), h)
                .reshape({N, K}).to(dtype);
+}
+
+
+namespace {
+
+// W4A8 dequant: two output columns per byte. Bandwidth-bound; the LUT lives in
+// shared memory (16 floats), the fp8 group scale is decoded in-register. rintf
+// is round-half-to-even, matching comfy_kitchen's libdevice.rint exactly.
+__global__ void w4_dequant_kernel(const std::uint8_t* __restrict__ q,
+                                  const __nv_fp8_e4m3* __restrict__ srel,
+                                  const float* __restrict__ cb,
+                                  bool has_cb,
+                                  std::int8_t* __restrict__ out,
+                                  long long n, long long k_half,
+                                  long long groups_per_row, long long group_size)
+{
+    __shared__ float lut[16];
+    if (threadIdx.x < 16)
+        lut[threadIdx.x] = has_cb ? cb[threadIdx.x]
+                                  : static_cast<float>(static_cast<int>(threadIdx.x) - 8);
+    __syncthreads();
+    const long long total = n * k_half;
+    const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+    for (long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += stride) {
+        const long long row = idx / k_half;
+        const long long col = idx - row * k_half;          // packed byte column
+        const std::uint8_t byte = q[idx];
+        const float s = static_cast<float>(srel[row * groups_per_row
+                                                + (2 * col) / group_size]);
+        const float vl = lut[byte & 0xF] * s;
+        const float vh = lut[(byte >> 4) & 0xF] * s;
+        const long long o = row * (2 * k_half) + 2 * col;
+        out[o]     = static_cast<std::int8_t>(fminf(fmaxf(rintf(vl), -127.f), 127.f));
+        out[o + 1] = static_cast<std::int8_t>(fminf(fmaxf(rintf(vh), -127.f), 127.f));
+    }
+}
+
+}  // namespace
+
+torch::Tensor dequant_w4_grouped_to_int8(const torch::Tensor& qdata,
+                                         const torch::Tensor& s_rel,
+                                         const torch::Tensor& codebook,
+                                         int64_t group_size)
+{
+    TORCH_CHECK(qdata.is_cuda() && qdata.dim() == 2 && qdata.dtype() == torch::kInt8,
+                "w4a8: qdata must be CUDA int8 [N, K/2]");
+    TORCH_CHECK(s_rel.is_cuda() && s_rel.dim() == 2
+                && s_rel.scalar_type() == at::kFloat8_e4m3fn,
+                "w4a8: s_rel must be CUDA float8_e4m3fn [N, K/group]");
+    TORCH_CHECK(group_size > 0 && (group_size % 2) == 0,
+                "w4a8: group_size must be even (nibbles of one byte share a group)");
+    const auto n = qdata.size(0), k_half = qdata.size(1);
+    TORCH_CHECK(s_rel.size(0) == n && s_rel.size(1) == (2 * k_half) / group_size,
+                "w4a8: s_rel shape mismatch");
+    const bool has_cb = codebook.defined() && codebook.numel() == 16;
+    c10::cuda::CUDAGuard guard(qdata.device());
+    auto qc = qdata.contiguous();
+    auto sc = s_rel.contiguous();
+    auto cb = has_cb ? codebook.to(torch::kFloat32).contiguous() : torch::Tensor();
+    auto out = at::empty({n, 2 * k_half}, qdata.options());
+    const long long total = static_cast<long long>(n) * k_half;
+    const int blocks = static_cast<int>(std::min<long long>(
+        (total + kThreads - 1) / kThreads, 65535));
+    auto stream = at::cuda::getCurrentCUDAStream(qdata.device().index());
+    w4_dequant_kernel<<<blocks, kThreads, 0, stream.stream()>>>(
+        reinterpret_cast<const std::uint8_t*>(qc.data_ptr<std::int8_t>()),
+        reinterpret_cast<const __nv_fp8_e4m3*>(sc.data_ptr()),
+        has_cb ? cb.data_ptr<float>() : nullptr,
+        has_cb,
+        out.data_ptr<std::int8_t>(),
+        n, k_half, s_rel.size(1), group_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
 }
 
 }  // namespace foxburrow::int8cr

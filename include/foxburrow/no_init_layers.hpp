@@ -113,12 +113,39 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // Empty on every layer that does not carry one.
     torch::Tensor pre_quant_scale;   // [in_features]
 
+    // Set by the H3 loaders for diagnostics; empty elsewhere.
+    std::string debug_name;
+
     torch::Tensor forward(const torch::Tensor& input_raw) {
+      try {
+        return forward_impl(input_raw);
+      } catch (const std::exception& e) {
+        if (!debug_name.empty())
+            throw std::runtime_error(debug_name + ": " + e.what());
+        throw;
+      }
+    }
+
+    torch::Tensor forward_impl(const torch::Tensor& input_raw) {
         const torch::Tensor input = pre_quant_scale.defined()
             ? input_raw * pre_quant_scale.to(input_raw.scalar_type())
             : input_raw;
         torch::Tensor out;
-        if (int8_convrot_ && weight_int8.defined() && weight_int8.numel() > 0) {
+        if (w4a8_ && weight_w4.defined() && weight_w4.numel() > 0) {
+            TORCH_CHECK(input.size(-1) == weight_w4.size(1) * 2,
+                "w4a8 linear wiring: input K=", input.size(-1),
+                " vs qdata [", weight_w4.size(0), ",", weight_w4.size(1),
+                "] (expects K=", weight_w4.size(1) * 2,
+                "), s_rel [", weight_w4_srel.size(0), ",", weight_w4_srel.size(1),
+                "], group=", w4a8_group_);
+            // Expand 4-bit -> int8 (transient), then the standard ConvRot W8A8
+            // linear. The file's rotation convention matches int8_tensorwise, so
+            // the activation-side Hadamard is identical.
+            auto w8 = foxburrow::int8cr::dequant_w4_grouped_to_int8(
+                weight_w4, weight_w4_srel, weight_w4_codebook, w4a8_group_);
+            out = foxburrow::int8cr::int8_convrot_linear(
+                input, w8, weight_w4_schannel, bias, int8_convrot_group_);
+        } else if (int8_convrot_ && weight_int8.defined() && weight_int8.numel() > 0) {
             // W8A8 with an online group-wise Hadamard on the activation. The
             // rotation is not optional: the stored weight was rotated offline, so
             // multiplying an unrotated activation against it computes a different
@@ -655,6 +682,52 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         int8_convrot_group_ = group_size;
         int8_convrot_       = true;
     }
+
+    // W4A8 (asym_w4a8_int8, symmetric): packed nibbles stay RESIDENT at 4 bits;
+    // every forward expands them into a transient int8 [N, K] (caching-allocator
+    // recycled) and rides the int8_convrot path. The expansion is bandwidth-only
+    // -- unlike the nvfp4 weight-only path this never re-materialises bf16, so
+    // resident execution does not carry that path's 12-GiB-per-step cost.
+    void use_w4a8(torch::Tensor qdata, torch::Tensor s_rel,
+                  torch::Tensor s_channel, torch::Tensor codebook,
+                  int64_t group_size, int64_t convrot_group) {
+        auto adopt = [](torch::Tensor& dst, const torch::Tensor& src) {
+            if (dst.defined() && src.defined()
+                && dst.scalar_type() == src.scalar_type()
+                && dst.device() == src.device()) {
+                dst.set_data(src);
+            } else {
+                dst = src;
+            }
+        };
+        if (!w4a8_registered_) {
+            weight_w4          = register_buffer("weight_w4",          qdata);
+            weight_w4_srel     = register_buffer("weight_w4_srel",     s_rel);
+            weight_w4_schannel = register_buffer("weight_w4_schannel", s_channel);
+            // codebook may be undefined (uniform levels); register_buffer on an
+            // undefined tensor is fine and keeps reload symmetry.
+            weight_w4_codebook = register_buffer("weight_w4_codebook", codebook);
+            w4a8_registered_ = true;
+        } else {
+            adopt(weight_w4,          qdata);
+            adopt(weight_w4_srel,     s_rel);
+            adopt(weight_w4_schannel, s_channel);
+            adopt(weight_w4_codebook, codebook);
+        }
+        w4a8_group_         = group_size;
+        int8_convrot_group_ = convrot_group;
+        w4a8_               = true;
+    }
+
+    bool is_w4a8() const { return w4a8_; }
+
+    torch::Tensor weight_w4;               // [N, K/2] int8 storage, packed nibbles
+    torch::Tensor weight_w4_srel;          // [N, K/group] fp8 e4m3 group scales
+    torch::Tensor weight_w4_schannel;      // [N] fp32 per-output-channel
+    torch::Tensor weight_w4_codebook;      // [16] fp32 or undefined
+    bool w4a8_registered_ = false;
+    bool w4a8_ = false;
+    int64_t w4a8_group_ = 16;
 
     bool is_int8_convrot() const { return int8_convrot_; }
     bool is_nvfp4() const { return nvfp4_gemm_ || nvfp4_w4a16_; }

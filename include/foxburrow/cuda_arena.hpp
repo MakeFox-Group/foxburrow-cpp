@@ -936,6 +936,15 @@ public:
     // unloads, before the next load enqueues), the waits are near-free.
     std::size_t settle_wait() noexcept;
 
+    // settle_wait, iterated to EXHAUSTION. One head-sync tranche is routinely
+    // not enough on a big-ask miss: run269 refused a 3123 MiB ask with
+    // 8286 MiB parked in 28 deferred blocks — one pass left the largest hole
+    // 300 MiB short. This waits out every event that guards a pending free,
+    // blocking the caller until the GPU retires the work that pins them.
+    // Rare path only (big-ask miss headed for a stock OOM): there the trade
+    // is hundreds of milliseconds of host stall against a dead job.
+    std::size_t settle_wait_all() noexcept;
+
     // Spans of blocks freed-but-parked behind stream events — the memory map
     // labels them "pending_free" rather than live or hole.
     [[nodiscard]] std::vector<Span> pending_spans() const noexcept;

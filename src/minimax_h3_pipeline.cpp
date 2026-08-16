@@ -1334,10 +1334,16 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // +512 MiB of slack over the computed activation estimate; the arena
     // clamps to what the middle can spare and falls back to old behavior
     // if it cannot place at all.
+    // BigTransientRegion DISABLED pending shadow-mint integration: its backing
+    // claims bypass the ledger's accounting (shadow_mint runs only on the
+    // allocator serve path), and the drifted book then refuses placements the
+    // card can serve -- observed 05:09: a 3.1 GiB ask refused against 8.4 GiB
+    // of middle free. Streamed mode + the corrected activation estimate is the
+    // configuration the 10s/768x768 clip historically completes in.
     std::optional<fb::BigTransientRegion> _big_region;
-    if (device_.is_cuda() && job_activation_bytes_ > 0)
-        _big_region.emplace(device_.index(),
-                            job_activation_bytes_ + (std::size_t(512) << 20));
+    // if (device_.is_cuda() && job_activation_bytes_ > 0)
+    //     _big_region.emplace(device_.index(),
+    //                         job_activation_bytes_ + (std::size_t(512) << 20));
 
 
     // STEP-SCALED SHIFT. The turbo LoRA is distilled on the 4-step ladder, whose

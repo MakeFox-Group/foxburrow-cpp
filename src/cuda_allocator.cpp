@@ -9,6 +9,7 @@
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
+#include <c10/util/Backtrace.h>
 
 #include <atomic>
 #include <memory>
@@ -1138,29 +1139,44 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // the hot path never blocks -- the historical serialization
                 // disaster this file documents came from blocking EVERY alloc.
                 if (n >= (std::size_t(256) << 20)) {
-                    if (const std::size_t waited = a->settle_wait(); waited > 0) {
-                        if (auto sp = a->allocate(n, lt, current_lane())) {
-                            spdlog::info(
-                                "[settle-wait-rescue] dev={} lane={} {} MiB "
-                                "served after WAITING out {} MiB of parked "
-                                "frees (ask was headed to stock OOM)",
-                                dev, current_lane(), n >> 20, waited >> 20);
-                            Tracer::instance().on_alloc(dev, current_lane(), lt,
-                                                        sp->base, n);
-                            shadow_mint(a, sp->base, sp->bytes, lt,
-                                        current_lane());
-                            a->record_use(
-                                sp->base,
-                                at::cuda::getCurrentCUDAStream(
-                                    static_cast<c10::DeviceIndex>(dev))
-                                    .stream());
-                            return c10::DataPtr(
-                                sp->ptr(), sp->ptr(),
-                                &FbCudaAllocator::release_arena,
-                                c10::Device(c10::DeviceType::CUDA,
-                                            static_cast<c10::DeviceIndex>(dev)));
-                        }
-                    }
+                    const auto rescue =
+                        [&](std::size_t waited,
+                            const char* how) -> std::optional<c10::DataPtr> {
+                        if (waited == 0) return std::nullopt;
+                        auto sp = a->allocate(n, lt, current_lane());
+                        if (!sp) return std::nullopt;
+                        spdlog::info(
+                            "[settle-wait-rescue] dev={} lane={} {} MiB "
+                            "served after {} {} MiB of parked "
+                            "frees (ask was headed to stock OOM)",
+                            dev, current_lane(), n >> 20, how, waited >> 20);
+                        Tracer::instance().on_alloc(dev, current_lane(), lt,
+                                                    sp->base, n);
+                        shadow_mint(a, sp->base, sp->bytes, lt,
+                                    current_lane());
+                        a->record_use(
+                            sp->base,
+                            at::cuda::getCurrentCUDAStream(
+                                static_cast<c10::DeviceIndex>(dev))
+                                .stream());
+                        return c10::DataPtr(
+                            sp->ptr(), sp->ptr(),
+                            &FbCudaAllocator::release_arena,
+                            c10::Device(c10::DeviceType::CUDA,
+                                        static_cast<c10::DeviceIndex>(dev)));
+                    };
+                    if (auto dp = rescue(a->settle_wait(), "WAITING out"))
+                        return std::move(*dp);
+                    // One head-sync tranche is routinely not enough for the
+                    // 44330-token big asks: run269 refused 3123 MiB with
+                    // 8286 MiB parked in 28 blocks — the single pass above
+                    // left the largest hole 300 MiB short. Waiting out the
+                    // WHOLE pending queue stalls this thread until the GPU
+                    // retires the work guarding those frees; the moment the
+                    // alternative is a stock OOM, that stall is the cheap
+                    // side of the trade.
+                    if (auto dp = rescue(a->settle_wait_all(), "FULLY draining"))
+                        return std::move(*dp);
                 }
 
                 // Still nothing. Fall through to stock.
@@ -1175,6 +1191,16 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // emitted 261,928 lines in one H3 job and buried everything
                 // else. Step 5 gives those loaders a Weights lifetime, at which
                 // point a miss here becomes genuinely interesting again.
+                // TEMPORARY DIAGNOSTIC (2026-08-16): name the owners of the
+                // >=2 GiB transient class -- the concurrent-bigs peak at 41k
+                // tokens is what must shrink for the 768x768x10s requirement.
+                static std::atomic<int> big_bt{0};
+                if (lt == fb::Lifetime::Transient
+                    && n >= (std::size_t(2) << 30)
+                    && big_bt.fetch_add(1) < 8) {
+                    spdlog::warn("[big-alloc-bt] dev={} {} MiB:\n{}",
+                                 dev, n >> 20, c10::get_backtrace(0, 16, true));
+                }
                 static std::atomic<std::uint64_t> misses{0};
                 const auto k = misses.fetch_add(1, std::memory_order_relaxed);
                 // A LARGE miss is reported at warn, because on a card where the

@@ -1073,6 +1073,7 @@ bool Band::free(std::uintptr_t base) noexcept {
     };
     while (absorb_next(idx)) {}
     // Merge backwards too: find the block that ends where this one starts.
+    std::size_t surv = idx;
     auto pit = by_addr_.lower_bound(base);
     if (pit != by_addr_.begin()) {
         --pit;
@@ -1082,8 +1083,32 @@ bool Band::free(std::uintptr_t base) noexcept {
             blocks_[p].bytes += blocks_[idx].bytes;
             by_addr_.erase(blocks_[idx].base);
             blocks_[idx].bytes = 0;
-            rebuild_index_();
-            return true;
+            surv = p;
+        }
+    }
+    // FRONTIER RETRACTION: a freed run that touches the virgin gap rejoins it
+    // instead of surviving as a hole. Without this the gap only ever shrinks
+    // (the bump frontiers move toward each other and never back), so one
+    // churny step permanently converts the band's largest contiguous
+    // reservoir into a hole population: run269 refused a 3123 MiB ask with
+    // ~9 GiB free spread across frontier-adjacent holes, virgin 0.
+    // Coalescing above already merged every adjacent freed neighbour, so the
+    // block now bordering the retracted frontier is live (or absent) and one
+    // absorption per free suffices. `straddle` covers the empty-gap case
+    // where a merged run crosses the point the frontiers met at.
+    {
+        Block&               sv   = blocks_[surv];
+        const std::uintptr_t vlo  = span_.base + bump_lo_;
+        const std::uintptr_t vhi  = span_.base + bump_hi_;
+        const std::uintptr_t send = sv.base + sv.bytes;
+        const bool touch_lo = send == vlo;
+        const bool touch_hi = sv.base == vhi;
+        const bool straddle = sv.base < vlo && send > vhi;
+        if (touch_lo || touch_hi || straddle) {
+            if (touch_lo || straddle) bump_lo_ = sv.base - span_.base;
+            if (touch_hi || straddle) bump_hi_ = send - span_.base;
+            by_addr_.erase(sv.base);
+            sv.bytes = 0;
         }
     }
     rebuild_index_();
@@ -1766,6 +1791,25 @@ std::size_t Arena::settle_wait() noexcept {
         lk.lock();
     }
     return drain_pending_locked_(/*block=*/false);
+}
+
+std::size_t Arena::settle_wait_all() noexcept {
+    if (!carved()) return 0;
+    std::size_t total = 0;
+    // Each settle_wait pass retires at least the head block of every stream
+    // queue, so the pass count is bounded by the deepest queue; the cap is a
+    // backstop against a stream whose heads never resolve (quarantined
+    // events release no bytes and would otherwise read as progress-less).
+    for (int pass = 0; pass < 64; ++pass) {
+        const std::size_t got = settle_wait();
+        total += got;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (pending_blocks_.empty()) return total;
+        }
+        if (got == 0) break;
+    }
+    return total;
 }
 
 std::vector<Span> Arena::pending_spans() const noexcept {

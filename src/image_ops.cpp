@@ -71,6 +71,19 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
                      "interpreted in THAT model's score convention)",
                      mname, params.threshold);
 
+    // PIN-OR-NOTHING. Taggers serve ONLY where explicitly pinned in the GPU
+    // section: pinning is what guarantees the model was loaded at startup
+    // with its workspace reserved and cannot be evicted out from under the
+    // parallel tag path mid-forward. Without this gate, get() below would
+    // lazily load an unpinned model at request time — racing a live
+    // generation for VRAM and serving from a card the operator never
+    // dedicated to tagging.
+    if (!global_tagger_cache().is_pinned(mname, device))
+        throw std::runtime_error(
+            "tagger '" + mname + "' is not pinned on " + device.str()
+            + " — taggers serve only where explicitly pinned (GPU section: pinned = "
+            + mname + ")");
+
     auto img_hwc = decode_image_bytes(params.input, /*prefer_rgba=*/true);
     auto tagger  = global_tagger_cache().get(mname, device);
     // The tagger shares the GPU with generation; on a full card its forward

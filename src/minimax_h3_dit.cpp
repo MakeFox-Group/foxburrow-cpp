@@ -1264,21 +1264,23 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         }
         prefetch_->reset();
         const int D = std::min(prefetch_->lookahead(), N);
-        for (int j = 0; j < D; ++j)
-            prefetch_->prefetch_via_loader([this, j] { load_block(j); });
 
         // STREAMED First-Block-Cache. The resident path's skip could not be
         // copied blind: every prefetch_via_loader() is paired with exactly one
         // wait_for_next(), and jumping over blocks 1..N-1 strands those
-        // events. So a skip step keeps the WALK — schedule, wait, free, one
-        // event per block, identical to the compute walk — and only omits the
-        // forward. The PCIe transfer still happens (~0.5 s for the ring
-        // cycle) but the ~7 s of block math does not; at 240f that is the
-        // difference between 148 s and ~85 s of sampling.
+        // events. With the cache active, only block 0 is scheduled up front;
+        // the decision after its forward either schedules the remaining walk
+        // (compute step — the pipeline spins up one transfer late, ~50 ms) or
+        // schedules nothing and a skip step costs one block of PCIe + math
+        // (~0.35 s vs ~7 s at 240f: sampling 148 s -> ~85 s).
         auto* fbs = foxburrow::current_fbcache();
         const bool fb_on = fbs && fbs->active && N > 1;
         torch::Tensor after0;
         bool fb_skipped = false;
+        const int up_front = fb_on ? 1 : D;
+        for (int j = 0; j < up_front; ++j)
+            prefetch_->prefetch_via_loader([this, j] { load_block(j); });
+
         for (int i = 0; i < N; ++i) {
             // PER-BLOCK cancel poll, not per-step. A step at 1024x1024 is ~14.6 s
             // but a block is ~95 ms, so this is the difference between a cancel
@@ -1292,9 +1294,13 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                 h = blocks_[0]->forward(h, t_emb, segs, rope, silu_temb);
                 after0 = h;
                 fb_skipped = fbs->decide_skip(h - in0);
-            } else if (!fb_skipped) {
-                h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, silu_temb);
+                free_block(0);
+                if (fb_skipped) break;   // nothing else scheduled; queue is even
+                for (int j = 1; j <= std::min(D, N - 1); ++j)
+                    prefetch_->prefetch_via_loader([this, j] { load_block(j); });
+                continue;
             }
+            h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, silu_temb);
             if (i + D < N) {
                 const int nx = i + D;
                 prefetch_->prefetch_via_loader([this, nx] { load_block(nx); });

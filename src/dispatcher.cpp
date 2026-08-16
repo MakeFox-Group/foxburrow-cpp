@@ -1773,6 +1773,17 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         bundle.vae          = SafetensorsFile::open(foxburrow::h3_video_vae_path());
         bundle.audio_vae    = SafetensorsFile::open(foxburrow::h3_audio_vae_path());
     } else if (family == ModelFamily::LTX) {
+        // LoRAs are a NON-DISTILLED-only feature (owner policy): the distilled
+        // checkpoint's 8-step guidance-free ladder is not what these LoRAs
+        // were trained against. The bot enforces this with a friendly error
+        // before submit; this is the authoritative backstop for anything that
+        // reaches the daemon another way.
+        if (!req.resolved_loras.empty() &&
+            entry->name.find("distill") != std::string::npos) {
+            throw std::runtime_error(
+                "LoRAs are not supported on the distilled LTX checkpoint ('"
+                + entry->name + "') — use the non-distilled (high quality) model");
+        }
         // ALL FOUR LTX weight files, out of LTX's OWN pool.
         //
         // Previously only the DiT was cached; the other three were opened per job

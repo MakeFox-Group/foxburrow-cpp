@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -57,6 +58,7 @@ public:
         free_heads_.fill(-1);
         blocks_.clear();
         by_offset_ = {};
+        free_by_off_.clear();
     }
 
     [[nodiscard]] std::optional<std::uint64_t> alloc(std::uint64_t bytes) {
@@ -78,14 +80,17 @@ public:
                 i = blk.next;
             }
             if (best < 0) continue;
-            auto& blk = blocks_[static_cast<std::size_t>(best)];
+            // Copy off/len out BEFORE push_free_: it push_backs into blocks_
+            // and can reallocate, so holding a reference across it is UB.
+            const std::uint64_t off  = blocks_[static_cast<std::size_t>(best)].off;
+            const std::uint64_t blen = blocks_[static_cast<std::size_t>(best)].len;
             unlink_(b, best, best_prev);
-            const std::uint64_t off = blk.off;
-            if (blk.len > bytes) {
+            blocks_[static_cast<std::size_t>(best)].len = 0;   // retired record
+            free_by_off_.erase(off);
+            if (blen > bytes) {
                 // Split: the remainder goes back as its own free block.
-                push_free_(off + bytes, blk.len - bytes);
+                push_free_(off + bytes, blen - bytes);
             }
-            blk.len = 0;   // retired record; by_offset_ rewritten below
             note_live_(off, bytes);
             return off;
         }
@@ -103,9 +108,33 @@ public:
     bool free(std::uint64_t off) {
         auto it = by_offset_.find(off);
         if (it == by_offset_.end()) return false;
-        const std::uint64_t len = it->second;
+        std::uint64_t len = it->second;
         by_offset_.erase(it);
         live_ -= len;
+        // COALESCE with free neighbours, then rejoin the bump tail when the
+        // merged run touches it. Without this the heap only ever splits;
+        // that was invisible for lane stages (reset() per stage) but the
+        // elastic big-transient region lives across a whole sampling stage,
+        // and mixed-size churn shattered a 13.5 GiB region until a 2.3 GiB
+        // ask failed with gigabytes free (run274).
+        for (;;) {
+            auto nit = free_by_off_.find(off + len);
+            if (nit == free_by_off_.end()) break;
+            len += take_free_(nit);
+        }
+        if (!free_by_off_.empty()) {
+            auto pit = free_by_off_.lower_bound(off);
+            if (pit != free_by_off_.begin()) {
+                --pit;
+                const auto plen =
+                    blocks_[static_cast<std::size_t>(pit->second)].len;
+                if (pit->first + plen == off) {
+                    off = pit->first;
+                    len += take_free_(pit);
+                }
+            }
+        }
+        if (off + len == cur_) { cur_ = off; return true; }
         push_free_(off, len);
         return true;
     }
@@ -137,6 +166,24 @@ private:
         blocks_.push_back({off, len, free_heads_[static_cast<std::size_t>(b)]});
         free_heads_[static_cast<std::size_t>(b)] =
             static_cast<int>(blocks_.size() - 1);
+        free_by_off_[off] = static_cast<int>(blocks_.size() - 1);
+    }
+    // Unlink a known-free block from its bucket list and the offset index;
+    // returns its length. The caller owns the merged extent.
+    std::uint64_t take_free_(std::map<std::uint64_t, int>::iterator it) {
+        const int i = it->second;
+        const std::uint64_t len = blocks_[static_cast<std::size_t>(i)].len;
+        const int b = bucket_for_free_(len);
+        int prev = -1;
+        for (int j = free_heads_[static_cast<std::size_t>(b)]; j >= 0;) {
+            if (j == i) break;
+            prev = j;
+            j = blocks_[static_cast<std::size_t>(j)].next;
+        }
+        unlink_(b, i, prev);
+        blocks_[static_cast<std::size_t>(i)].len = 0;   // retired record
+        free_by_off_.erase(it);
+        return len;
     }
     // A free block must land in a bucket whose SEARCH will find it: bucket_of
     // rounds a request UP, so a 768B block in bucket_of(768)=bucket(1024)
@@ -170,6 +217,8 @@ private:
     std::array<int, kBuckets> free_heads_{};
     std::vector<Block> blocks_;
     std::unordered_map<std::uint64_t, std::uint64_t> by_offset_;
+    // Offset-ordered index of FREE blocks, for neighbour coalescing in free().
+    std::map<std::uint64_t, int> free_by_off_;
 };
 
 }  // namespace foxburrow

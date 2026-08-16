@@ -1693,7 +1693,14 @@ bool Arena::big_region_begin(std::size_t bytes) noexcept {
     // Clamp to what the middle can spare: the medium/small churn still needs
     // its share (measured ~40% peak at 44k tokens), and a region the middle
     // cannot place is served best by not existing.
-    const std::size_t cap = middle_.span().bytes * 19 / 20;   // 95%: measured concurrent bigs at 40k tokens reach ~11.5 GiB; mediums are sub-GiB and live happily in the weights band's holes (streamed mode) or the 5% remainder
+    // Leave a MEDIUM RESERVE in the middle. The 95% cap this replaces bet
+    // the whole medium class on weights-band spare -- true for nvfp4
+    // (~8 GiB spare) and fatally false for w4a8, which keeps ~11 GiB live
+    // in weights (dequant buffers + rings): run276 died on a 582 MiB medium
+    // with 277 MiB of middle remainder and weights virgin 0.
+    const std::size_t midspan = middle_.span().bytes;
+    const std::size_t med_rsv = std::min(midspan / 2, std::size_t(2816) << 20);
+    const std::size_t cap     = midspan - med_rsv;
     std::size_t want = std::min(align_up(bytes), cap);
     if (want < kBigTransientClass) return false;
     // Settle anything parked, then take the region from whichever band can

@@ -759,6 +759,18 @@ struct LtxConfig {
     double sched_max_shift  = 2.05;
     double sched_terminal   = 0.10;
     bool   sched_stretch    = true;
+
+    // [ltx] fbcache — First-Block-Cache step skipping for the NON-distilled
+    // schedule (the pipeline additionally requires steps > 12, so the 8-step
+    // distilled ladder never installs a cache regardless). Same knobs as
+    // [minimax_h3]. NOTE: threshold 0.15 was tuned on 20-24-step schedules;
+    // on a 50-step dev ladder the per-step rel sits at 0.03-0.07 and 0.15
+    // skips 60% of the run — retune (~0.04) before enabling at high steps.
+    bool   fbcache                  = true;
+    double fbcache_threshold        = 0.15;
+    int    fbcache_warmup           = 4;
+    int    fbcache_max_consec_skips = 2;
+    int    fbcache_taylor_order     = 1;
 };
 
 // Scheduler weights — INI knobs surfacing the Scheduler scoring

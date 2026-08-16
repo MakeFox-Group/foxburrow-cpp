@@ -1829,11 +1829,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // consumes this via current_fbcache(); batched CFG means one branch.
         // (named fbcache_, not fb — `fb` is the allocator namespace.)
         foxburrow::FBCache fbcache_;
-        // FOXBURROW_LTX_FBCACHE=0 kills the cache for A/B isolation runs.
-        const char* fbenv = std::getenv("FOXBURROW_LTX_FBCACHE");
-        const bool fb_env_off = fbenv && fbenv[0] == '0';
-        fbcache_.active           = runtime_tuning().ltx_fbcache && !fb_env_off
-                                  && req.steps > 12;
+        fbcache_.active           = runtime_tuning().ltx_fbcache && req.steps > 12;
         fbcache_.threshold        = static_cast<float>(runtime_tuning().ltx_fbcache_threshold);
         fbcache_.warmup_steps     = runtime_tuning().ltx_fbcache_warmup;
         fbcache_.max_consec_skips = runtime_tuning().ltx_fbcache_max_consec_skips;

@@ -191,6 +191,28 @@ int main(int argc, char** argv) {
         spdlog::set_level(spdlog::level::from_str(lvl));
     }
 
+    // ---- ENV-VAR TUNABLE BAN (owner rule: INI tunes ONLY) ------------------
+    // FOXBURROW_LOG above is the single grandfathered exception (a log level,
+    // not a tunable). Any other FOXBURROW_* in the environment is someone
+    // sneaking a config knob past the INI; this happened once (an fbcache
+    // kill-switch) and the owner's response was unambiguous. Die loudly at
+    // startup so the sneak is caught in testing, never silently steering prod.
+    {
+        extern char** environ;
+        for (char** e = environ; e && *e; ++e) {
+            const std::string_view v(*e);
+            if (v.rfind("FOXBURROW_", 0) == 0
+                && v.rfind("FOXBURROW_LOG=", 0) != 0) {
+                spdlog::critical(
+                    "NO. BAD. NO FUCKING ENV VARS. '{}' is not a config "
+                    "mechanism — INI tunes ONLY (owner rule). Remove it and "
+                    "add a proper key to foxburrow.ini instead.",
+                    std::string(v.substr(0, v.find('='))));
+                return 1;
+            }
+        }
+    }
+
     // StageProfile journal (redesign P1): every stage execution persists its
     // measured working set to data/profiles/, which is what the Planner's
     // cost model reads instead of static constants. Relative to the launch
@@ -665,6 +687,11 @@ int main(int argc, char** argv) {
             rt.h3_sage3                     = ini.minimax_h3.sage3;
             rt.ltx_sage                     = ini.ltx.sage;
             rt.ltx_eta                      = ini.ltx.eta;
+            rt.ltx_fbcache                  = ini.ltx.fbcache;
+            rt.ltx_fbcache_threshold        = ini.ltx.fbcache_threshold;
+            rt.ltx_fbcache_warmup           = ini.ltx.fbcache_warmup;
+            rt.ltx_fbcache_max_consec_skips = ini.ltx.fbcache_max_consec_skips;
+            rt.ltx_fbcache_taylor_order     = ini.ltx.fbcache_taylor_order;
             rt.ltx_sched_base_shift         = ini.ltx.sched_base_shift;
             rt.ltx_sched_max_shift          = ini.ltx.sched_max_shift;
             rt.ltx_sched_terminal           = ini.ltx.sched_terminal;

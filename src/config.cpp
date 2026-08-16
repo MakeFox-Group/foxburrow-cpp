@@ -1183,6 +1183,11 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.ltx.sched_max_shift  = get_or<double>(*s, "sched_max_shift",  c.ltx.sched_max_shift);
         c.ltx.sched_terminal   = get_or<double>(*s, "sched_terminal",   c.ltx.sched_terminal);
         c.ltx.sched_stretch    = get_or<bool>(*s, "sched_stretch",      c.ltx.sched_stretch);
+        c.ltx.fbcache                  = get_or<bool>(*s, "fbcache", c.ltx.fbcache);
+        c.ltx.fbcache_threshold        = get_or<double>(*s, "fbcache_threshold", c.ltx.fbcache_threshold);
+        c.ltx.fbcache_warmup           = get_or<int>(*s, "fbcache_warmup", c.ltx.fbcache_warmup);
+        c.ltx.fbcache_max_consec_skips = get_or<int>(*s, "fbcache_max_consec_skips", c.ltx.fbcache_max_consec_skips);
+        c.ltx.fbcache_taylor_order     = get_or<int>(*s, "fbcache_taylor_order", c.ltx.fbcache_taylor_order);
     }
 
     if (auto* s = find_section(ini, "scheduler")) {

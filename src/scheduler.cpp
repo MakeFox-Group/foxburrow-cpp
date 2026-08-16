@@ -1029,9 +1029,23 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     const std::string fam =
                         std::string(family_to_string(sch.model_ref.family));
                     // A job already committed HERE is paid for — don't double
-                    // charge it against its own placement.
-                    const bool self_committed = distinct.count(
-                        sch.model_ref.label.empty() ? fam : sch.model_ref.label) > 0;
+                    // charge it against its own placement. Compare BASE names
+                    // (up to '#'): the commit key is decorated "model#bake=<sig>"
+                    // while a LoRA'd denoise stage's ref is decorated
+                    // "model#lora:name@scale" — two spellings for the same job,
+                    // and exact-match comparison double-charged a lora'd LTX
+                    // job against its own ~21 GiB commitment, leaving headroom
+                    // 8985 < need 20966 and the stage pooled until the 300s
+                    // watchdog killed it.
+                    const auto base_of = [](const std::string& s) {
+                        return s.substr(0, s.find('#'));
+                    };
+                    const std::string self_key =
+                        sch.model_ref.label.empty() ? fam : sch.model_ref.label;
+                    const std::string self_base = base_of(self_key);
+                    bool self_committed = false;
+                    for (const auto& k : distinct)
+                        if (base_of(k) == self_base) { self_committed = true; break; }
                     const std::size_t need = self_committed ? 0 :
                         foxburrow::planner_family_working_set(dev, fam.c_str());
                     if (head < need) {

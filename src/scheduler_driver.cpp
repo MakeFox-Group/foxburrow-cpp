@@ -1552,11 +1552,26 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         if (rep.stale > 0 && (last_stale_warn_.time_since_epoch().count() == 0
                               || now - last_stale_warn_ >= kWarnEvery)) {
             last_stale_warn_ = now;
+            // SAY WHY. The reject reason exists inside place() every tick and
+            // was thrown away, which made every stall a guessing game — the
+            // lora'd-LTX wedge sat for 300s with nothing but "unplaceable" in
+            // the log. place() is pure (no claim), so re-asking it for the
+            // oldest stuck stage costs one scoring pass per warning.
+            std::string why = "(stage not found)";
+            for (auto& ps : ready_pool_.all_claimable()) {
+                if (!ps.stage || ps.job_id != rep.oldest_job) continue;
+                auto dec = scheduler_.place(*ps.stage, {});
+                if (auto* rj = std::get_if<RejectReason>(&dec))
+                    why = rj->text;
+                else
+                    why = "(place() now succeeds — racing a claim)";
+                break;
+            }
             spdlog::warn("ready-pool STALL: {}/{} pooled stage(s) unplaceable for >={}s — fleet may be "
-                         "idling with un-evictable models. Oldest: job {} model '{}' stuck {:.0f}s.",
+                         "idling with un-evictable models. Oldest: job {} model '{}' stuck {:.0f}s — {}",
                          rep.stale, rep.pooled,
                          std::chrono::duration_cast<std::chrono::seconds>(kStaleAfter).count(),
-                         rep.oldest_job, rep.oldest_cg, rep.oldest_ms / 1000.0);
+                         rep.oldest_job, rep.oldest_cg, rep.oldest_ms / 1000.0, why);
         }
     }
 

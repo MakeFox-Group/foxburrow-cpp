@@ -1260,7 +1260,10 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     if (device_.is_cuda()) {
         if (auto* card = Gpus::instance().card(device_.index()).arena();
             card != nullptr) {
-            const auto settled = card->settle_wait();
+            // FULL drain, not one head-sync tranche: the region claim below
+            // wants the bands at their cleanest, and the stream is quiet here
+            // so waiting out the whole queue is near-free.
+            const auto settled = card->settle_wait_all();
             spdlog::info("[h3-dit] pre-sample releases settled ({} MiB) — arena {}",
                          settled >> 20, card->occupancy());
         }
@@ -1334,16 +1337,16 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // +512 MiB of slack over the computed activation estimate; the arena
     // clamps to what the middle can spare and falls back to old behavior
     // if it cannot place at all.
-    // BigTransientRegion DISABLED pending shadow-mint integration: its backing
-    // claims bypass the ledger's accounting (shadow_mint runs only on the
-    // allocator serve path), and the drifted book then refuses placements the
-    // card can serve -- observed 05:09: a 3.1 GiB ask refused against 8.4 GiB
-    // of middle free. Streamed mode + the corrected activation estimate is the
-    // configuration the 10s/768x768 clip historically completes in.
+    // (Re-enabled 2026-08-16: the "ledger poisoning" the earlier disable
+    // blamed reproduced identically WITH the region off -- run270 refused a
+    // 3123 MiB ask at 2696 MiB largest hole with 16.5 GiB free across the
+    // bands -- so the refusals were live-block fragmentation all along, the
+    // exact disease the region cures. The placement book stays shadow-mode
+    // (advisory); region-vs-book divergence is tracked, not enforced.)
     std::optional<fb::BigTransientRegion> _big_region;
-    // if (device_.is_cuda() && job_activation_bytes_ > 0)
-    //     _big_region.emplace(device_.index(),
-    //                         job_activation_bytes_ + (std::size_t(512) << 20));
+    if (device_.is_cuda() && job_activation_bytes_ > 0)
+        _big_region.emplace(device_.index(),
+                            job_activation_bytes_ + (std::size_t(512) << 20));
 
 
     // STEP-SCALED SHIFT. The turbo LoRA is distilled on the 4-step ladder, whose

@@ -1705,10 +1705,44 @@ bool Arena::big_region_begin(std::size_t bytes) noexcept {
     if (!pending_blocks_.empty()) (void)drain_pending_locked_(/*block=*/false);
     Band* home = nullptr;
     std::uintptr_t off = 0;
+    // Size against what each band can ACTUALLY give. The halving ladder this
+    // replaces stepped from a 17 GiB ask straight past the ~10.5 GiB run the
+    // streamed-mode weights band held (17 -> 8.6), and an undersized region
+    // exhausts mid-step -- the spilled bigs then fragment the bands exactly
+    // as if there were no region. Measure each band's largest free run under
+    // the lock we already hold, take the bigger offer (weights preferred on
+    // ties: streamed mode leaves it near-virgin, and the whole middle then
+    // serves the medium churn).
+    {
+        const std::size_t w_run = weights_.largest_free_block();
+        const std::size_t m_run = middle_.largest_free_block();
+        const std::size_t w_try =
+            std::min(align_up(bytes), (w_run / kAlign) * kAlign);
+        const std::size_t m_try =
+            std::min({align_up(bytes), (m_run / kAlign) * kAlign, cap});
+        const bool w_first = w_try >= m_try;
+        if (w_first && w_try >= kBigTransientClass) {
+            if (auto o = weights_.place(w_try, /*low=*/false)) {
+                home = &weights_; off = o; want = w_try;
+            }
+        }
+        if (home == nullptr && m_try >= kBigTransientClass) {
+            if (auto o = middle_.place(m_try, /*low=*/true)) {
+                home = &middle_; off = o; want = m_try;
+            }
+        }
+        if (home == nullptr && !w_first && w_try >= kBigTransientClass) {
+            if (auto o = weights_.place(w_try, /*low=*/false)) {
+                home = &weights_; off = o; want = w_try;
+            }
+        }
+    }
+    // Halving backstop only if the measured placements all refused.
     for (std::size_t attempt_want = std::min(align_up(bytes),
                                              std::max(middle_.span().bytes,
                                                       weights_.span().bytes));
-         attempt_want >= kBigTransientClass; attempt_want = align_up(attempt_want / 2)) {
+         home == nullptr && attempt_want >= kBigTransientClass;
+         attempt_want = align_up(attempt_want / 2)) {
         if (auto o = weights_.place(attempt_want, /*low=*/false)) {
             home = &weights_; off = o; want = attempt_want; break;
         }

@@ -240,4 +240,10 @@ JTP3Patches jtp3_preprocess(const torch::Tensor& rgba_or_rgb_u8_hwc,
                             int max_seq_len = kJTP3MaxSeqLen,
                             int patch_size = kJTP3PatchSize);
 
+// NaFleX sizing rule (get_image_size_for_seq): the largest (Hp, Wp) patch grid
+// with Hp*Wp <= max_seq_len preserving the source aspect. Shared by JTP-3 and
+// Hydra 3.5, whose preprocessing differs only in kernel and compositing.
+std::pair<int, int> jtp3_grid_for_image(int h, int w,
+                                        int patch_size, int max_seq_len);
+
 }  // namespace foxburrow

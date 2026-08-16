@@ -434,12 +434,11 @@ LoadedJTP3 build_jtp3_tagger(const std::filesystem::path& weights_path,
 
 // ---------- Preprocessing ----------
 
-namespace {
-
 // Equivalent of get_image_size_for_seq in model.py — binary-search the
 // largest scale ratio s ∈ (eps, 1] such that
 //   ceil(h*s/16) * ceil(w*s/16) ≤ max_seq_len
 // Returns (Hp, Wp) = (target_h / 16, target_w / 16).
+// Non-static: Hydra 3.5 (hydra35.cpp) shares the identical sizing rule.
 std::pair<int, int> jtp3_grid_for_image(int h, int w,
                                         int patch_size, int max_seq_len)
 {
@@ -471,8 +470,6 @@ std::pair<int, int> jtp3_grid_for_image(int h, int w,
     }
     return {py, px};
 }
-
-}  // namespace
 
 JTP3Patches jtp3_preprocess(const torch::Tensor& rgba_or_rgb_u8_hwc,
                             torch::Device device, c10::ScalarType dtype,

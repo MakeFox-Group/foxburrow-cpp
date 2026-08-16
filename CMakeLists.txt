@@ -379,6 +379,7 @@ add_library(foxburrow_core STATIC
     src/siglip2.cpp
     src/image_io.cpp
     src/jtp3.cpp
+    src/hydra35.cpp
     src/state_dict_loader.cpp
     src/tagger.cpp
     src/tagger_cache.cpp

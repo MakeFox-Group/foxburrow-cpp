@@ -215,6 +215,40 @@ torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
     return probs;
 }
 
+// ---------- Hydra 3.5 wrapper ----------
+
+Hydra35Tagger::Hydra35Tagger(LoadedHydra35&& inner)
+    : model_(std::move(inner.model)), tags_(std::move(inner.tags)) {
+    bytes_ = loaded_module_bytes(model_);
+}
+
+torch::Tensor Hydra35Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
+                                           torch::Device device,
+                                           c10::ScalarType /*requested_dtype*/)
+{
+    // Same thread-safety shape as JTP3Tagger: pin the current device for the
+    // whole forward (asio-pool threads have an undefined current device) and
+    // route allocations into the retained tagger pool.
+    c10::cuda::OptionalCUDAGuard dev_guard;
+    if (device.is_cuda())
+        dev_guard.set_index(static_cast<c10::DeviceIndex>(device.index()));
+    ScopedTaggerPool pool_scope(device, tagger_pool_for(device));
+
+    auto p = hydra35_preprocess(rgba_u8_hwc, device, c10::kBFloat16);
+    torch::Tensor logits;
+    {
+        torch::NoGradGuard ng;
+        logits = model_->forward(p.patches, p.patch_coord, p.patch_valid,
+                                 /*grid_h=*/p.Hp, /*grid_w=*/p.Wp)[0];
+        if (device.is_cuda())
+            at::cuda::getCurrentCUDAStream(device.index()).synchronize();
+    }
+    // Hydra 3.5 scores are plain sigmoid(logit) — the axis its own
+    // calibration (classification.py) thresholds on. Deliberately NO JTP-3
+    // 2σ−1 rescale: that convention was JTP-3's "logit 0 = absent" baseline.
+    return logits.to(torch::kFloat32).cpu().contiguous().sigmoid_();
+}
+
 // ---------- Cache ----------
 
 namespace {
@@ -360,8 +394,23 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
             auto loaded = build_jtp_tagger(resolved.weights, resolved.tags_json, dev, c10::kHalf);
             tagger = std::make_shared<PILOT2Tagger>(std::move(loaded));
         } else if (resolved.kind == "jtp3") {
-            auto loaded = build_jtp3_tagger(resolved.weights, dev, c10::kBFloat16);
-            tagger = std::make_shared<JTP3Tagger>(std::move(loaded));
+            // Same single-file layout serves both JTP generations; the
+            // architecture metadata says which head the file carries.
+            //   +rr_hydra  → JTP-3 Hydra
+            //   +rr_hydra2 → Hydra 3.5
+            std::string arch;
+            {
+                auto probe = SafetensorsFile::open(resolved.weights);
+                auto it = probe->metadata().find("modelspec.architecture");
+                if (it != probe->metadata().end()) arch = it->second;
+            }
+            if (arch == "naflexvit_so400m_patch16_siglip+rr_hydra2") {
+                auto loaded = build_hydra35_tagger(resolved.weights, dev, c10::kBFloat16);
+                tagger = std::make_shared<Hydra35Tagger>(std::move(loaded));
+            } else {
+                auto loaded = build_jtp3_tagger(resolved.weights, dev, c10::kBFloat16);
+                tagger = std::make_shared<JTP3Tagger>(std::move(loaded));
+            }
         } else {
             throw std::runtime_error("internal: unknown tagger kind '" + resolved.kind + "'");
         }

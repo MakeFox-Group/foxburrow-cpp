@@ -2,6 +2,7 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/device_module_cache.hpp"
+#include "foxburrow/hydra35.hpp"
 #include "foxburrow/jtp3.hpp"
 #include "foxburrow/tagger.hpp"
 
@@ -66,6 +67,24 @@ private:
     NaFlexViTHydra model_;
     std::vector<std::string> tags_;
     std::string arch_ = "jtp3_hydra";
+    std::size_t bytes_ = 0;
+};
+
+// Hydra 3.5 wrapper (+rr_hydra2 head). Scores are plain sigmoid(logit) —
+// 3.5's own calibration axis — with NO JTP-3-style 2σ−1 rescale, so a
+// caller's threshold is interpreted in 3.5's convention.
+class Hydra35Tagger : public Tagger {
+public:
+    Hydra35Tagger(LoadedHydra35&& inner);
+    const std::vector<std::string>& tags() const override { return tags_; }
+    const std::string& architecture() const override { return arch_; }
+    torch::Tensor forward_image(const torch::Tensor& rgba, torch::Device d,
+                                c10::ScalarType dt) override;
+    std::size_t parameter_bytes() const override { return bytes_; }
+private:
+    Hydra35 model_;
+    std::vector<std::string> tags_;
+    std::string arch_ = "hydra35";
     std::size_t bytes_ = 0;
 };
 

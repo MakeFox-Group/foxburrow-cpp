@@ -1,4 +1,5 @@
 #include "foxburrow/minimax_h3_vae.hpp"
+#include "foxburrow/int8_convrot.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 
@@ -382,6 +383,31 @@ void MinimaxH3VideoVAEImpl::load(SafetensorsFile& f, torch::Device device,
         ++loaded;
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
+        // INT8+ConvRot VAE (minimax_h3_video_vae_int8_convrot): the decoder's
+        // 144 transformer-block linears ship as int8_tensorwise + convrot --
+        // the same format the Qwen3VL text encoder runs in prod, on the same
+        // machinery. Convs and everything else stay at their stored dtype.
+        auto we = f.get(base + ".weight");
+        auto se = f.get(base + ".weight_scale");
+        if (we && se && we->dtype == "I8"
+            && foxburrow::int8cr::has_int8_tensorcores(device)) {
+            int64_t gs = foxburrow::int8cr::kGroupSize;
+            if (f.get(base + ".comfy_quant")) {
+                auto blob = f.materialize(base + ".comfy_quant")
+                                .to(torch::kCPU).contiguous();
+                gs = foxburrow::int8cr::convrot_group_from_json(
+                    reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
+                    static_cast<std::size_t>(blob.numel()), base);
+            }
+            l->use_int8_convrot(f.materialize(base + ".weight").to(device),
+                                f.materialize(base + ".weight_scale")
+                                    .to(torch::kFloat32).to(device), gs);
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            if (l->bias.defined()) put(l->bias, base + ".bias", dtype);
+            ++loaded;
+            return;
+        }
         put(l->weight, base + ".weight", dtype);
         if (l->bias.defined()) put(l->bias, base + ".bias", dtype);
     };
@@ -475,8 +501,26 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_chunk(const torch::Tensor& z_raw) {
     return out.reshape({B, cfg_.out_ch, T * cfg_.patch_t, H * cfg_.patch, W * cfg_.patch});
 }
 
+namespace {
+// Scoped cuDNN autotune for the H3 VAE only. main.cpp disables benchmark mode
+// GLOBALLY because SDXL-hires convs under full residency picked multi-GB
+// workspaces and OOM'd; that policy stands. The H3 decode is the one conv-heavy
+// path where the trade flips: its tile shapes are FIXED (256px spatial tiles,
+// 17-frame temporal chunks), so autotune runs once per shape and every later
+// tile hits the cache — and nsys showed the heuristic choice landing on
+// sm80-era cutlass f16 kernels (5.7s/job of a ~9s decode) on a Blackwell card.
+struct ScopedCudnnBenchmark {
+    bool prev;
+    ScopedCudnnBenchmark() : prev(at::globalContext().benchmarkCuDNN()) {
+        at::globalContext().setBenchmarkCuDNN(true);
+    }
+    ~ScopedCudnnBenchmark() { at::globalContext().setBenchmarkCuDNN(prev); }
+};
+}  // namespace
+
 torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in) {
     torch::NoGradGuard ng;
+    ScopedCudnnBenchmark _bench;
     // Undo the sampler's normalisation before the decoder sees the latents.
     auto lm = latents_mean.view({1, -1, 1, 1, 1}).to(z_in.options());
     auto ls = latents_std.view({1, -1, 1, 1, 1}).to(z_in.options());

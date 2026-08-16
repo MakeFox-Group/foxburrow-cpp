@@ -385,6 +385,31 @@ std::size_t H3DiTBlockImpl::vram_bytes() const {
     return total;
 }
 
+namespace {
+// Per-token adaLN row index for the fused norm+modulate kernel. Segments and
+// token count are constant for a whole job, so the map is built once per lane
+// thread and reused across all 50 blocks x 20 steps (the cache key is the
+// exact seg list). Tokens outside every segment (there are none in practice)
+// read row 0.
+torch::Tensor seg_row_map(const std::vector<std::array<int64_t, 3>>& segs,
+                          int64_t tokens, torch::Device dev) {
+    thread_local std::vector<std::array<int64_t, 3>> k_segs;
+    thread_local int64_t k_tokens = -1;
+    thread_local torch::Tensor cached;
+    if (k_tokens == tokens && k_segs == segs && cached.defined()
+        && cached.device() == dev)
+        return cached;
+    auto cpu = torch::zeros({tokens}, torch::kInt);
+    auto* p = cpu.data_ptr<int>();
+    for (const auto& sg : segs)
+        for (int64_t i = sg[0]; i < sg[1] && i < tokens; ++i)
+            p[i] = static_cast<int>(sg[2]);
+    cached = cpu.to(dev);
+    k_segs = segs; k_tokens = tokens;
+    return cached;
+}
+}  // namespace
+
 torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& t_emb,
                                       const std::vector<std::array<int64_t, 3>>& segs,
                                       const std::vector<torch::Tensor>& rope,
@@ -407,11 +432,21 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
         return slot;
     };
 
-    auto h = rms_norm_w(x_in, norm1_w, cfg_.norm_eps);
-    for (const auto& s : segs) {
-        const auto& R = rows_for(s[2]);
-        h.narrow(0, s[0], s[1] - s[0]).mul_(1.0 + R[1]).add_(R[0]);   // scale, shift
-    }
+    // Norm + modulate fused into one kernel per site: the per-segment
+    // mul_/add_ chains this replaces were 4-6 extra full passes per block --
+    // part of the elementwise soup nsys measured at ~27% of GPU time. The
+    // adaLN matrices m[i] are indexed per token through seg_row_map, so the
+    // modulate rides the norm's single write. Gates below stay as addcmul_
+    // (already one kernel per segment).
+    const auto rm = seg_row_map(segs, x_in.size(0), x_in.device());
+    auto h = x_in.is_cuda()
+        ? foxburrow::fused::rms_norm_mod_fused(x_in, norm1_w, cfg_.norm_eps,
+                                               m[1], m[0], rm)
+        : [&]{ auto t = rms_norm_w(x_in, norm1_w, cfg_.norm_eps);
+               for (const auto& s : segs) {
+                   const auto& R = rows_for(s[2]);
+                   t.narrow(0, s[0], s[1] - s[0]).mul_(1.0 + R[1]).add_(R[0]);
+               } return t; }();
     auto attn_out = attn->forward(h, rope);
     auto x = x_in.clone();
     for (const auto& s : segs) {
@@ -420,11 +455,14 @@ torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Te
          .addcmul_(attn_out.narrow(0, s[0], s[1] - s[0]), R[2]);      // gate
     }
 
-    h = rms_norm_w(x, norm2_w, cfg_.norm_eps);
-    for (const auto& s : segs) {
-        const auto& R = rows_for(s[2]);
-        h.narrow(0, s[0], s[1] - s[0]).mul_(1.0 + R[4]).add_(R[3]);
-    }
+    h = x.is_cuda()
+        ? foxburrow::fused::rms_norm_mod_fused(x, norm2_w, cfg_.norm_eps,
+                                               m[4], m[3], rm)
+        : [&]{ auto t = rms_norm_w(x, norm2_w, cfg_.norm_eps);
+               for (const auto& s : segs) {
+                   const auto& R = rows_for(s[2]);
+                   t.narrow(0, s[0], s[1] - s[0]).mul_(1.0 + R[4]).add_(R[3]);
+               } return t; }();
     auto ff = mlp->forward(h);
     for (const auto& s : segs) {
         const auto& R = rows_for(s[2]);

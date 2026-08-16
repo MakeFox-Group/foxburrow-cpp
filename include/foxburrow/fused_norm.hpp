@@ -12,4 +12,12 @@ namespace foxburrow::fused {
 torch::Tensor rms_norm_w_fused(const torch::Tensor& x, const torch::Tensor& w,
                                double eps);
 
+// Norm + adaLN modulate in one pass: y = rmsnorm(x)[*w] * (1 + scale[m]) +
+// shift[m], m = row_map[row]. scale/shift are [M, cols] (any float dtype),
+// row_map int32 [rows] on device.
+torch::Tensor rms_norm_mod_fused(const torch::Tensor& x, const torch::Tensor& w,
+                                 double eps, const torch::Tensor& scale_rows,
+                                 const torch::Tensor& shift_rows,
+                                 const torch::Tensor& row_map);
+
 }  // namespace foxburrow::fused

@@ -74,6 +74,52 @@ __global__ void rms_norm_w_kernel(const T* __restrict__ x,
     }
 }
 
+// Variant with the adaLN modulate fused as an epilogue: after the norm (and
+// optional affine), y = y * (1 + scale[m, c]) + shift[m, c] where m =
+// row_map[row] selects the segment's adaLN row. This removes the per-segment
+// mul_/add_ passes entirely -- the modulate rides the norm's single write.
+template <typename T, bool kHasW>
+__global__ void rms_norm_mod_kernel(const T* __restrict__ x,
+                                    const float* __restrict__ w,
+                                    const float* __restrict__ scale,   // [M, cols]
+                                    const float* __restrict__ shift,   // [M, cols]
+                                    const int* __restrict__ row_map,   // [rows]
+                                    T* __restrict__ out,
+                                    long long rows, int cols, float eps)
+{
+    __shared__ float red[kThreads / 32];
+    const long long row = blockIdx.x;
+    if (row >= rows) return;
+    const T* xr = x + row * cols;
+    T* yr = out + row * cols;
+    const int m = row_map[row];
+    const float* sc = scale + static_cast<long long>(m) * cols;
+    const float* sh = shift + static_cast<long long>(m) * cols;
+
+    float ss = 0.f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = to_f32<T>(xr[c]);
+        ss += v * v;
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < blockDim.x / 32) ? red[threadIdx.x] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(red[0] / static_cast<float>(cols) + eps);
+
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float v = to_f32<T>(xr[c]) * inv;
+        if constexpr (kHasW) v *= w[c];
+        v = v * (1.f + sc[c]) + sh[c];
+        yr[c] = from_f32<T>(v);
+    }
+}
+
 template <typename T>
 torch::Tensor launch(const torch::Tensor& x2d, const torch::Tensor& w_f32,
                      double eps)
@@ -101,7 +147,68 @@ torch::Tensor launch(const torch::Tensor& x2d, const torch::Tensor& w_f32,
     return out;
 }
 
+template <typename T>
+torch::Tensor launch_mod(const torch::Tensor& x2d, const torch::Tensor& w_f32,
+                         const torch::Tensor& sc, const torch::Tensor& sh,
+                         const torch::Tensor& row_map, double eps)
+{
+    const auto rows = x2d.size(0);
+    const auto cols = static_cast<int>(x2d.size(1));
+    auto out = at::empty_like(x2d);
+    auto stream = at::cuda::getCurrentCUDAStream(x2d.device().index());
+    const dim3 grid(static_cast<unsigned>(rows));
+    if (w_f32.defined()) {
+        rms_norm_mod_kernel<T, true><<<grid, kThreads, 0, stream.stream()>>>(
+            reinterpret_cast<const T*>(x2d.const_data_ptr()),
+            w_f32.const_data_ptr<float>(),
+            sc.const_data_ptr<float>(), sh.const_data_ptr<float>(),
+            row_map.const_data_ptr<int>(),
+            reinterpret_cast<T*>(out.mutable_data_ptr()),
+            rows, cols, static_cast<float>(eps));
+    } else {
+        rms_norm_mod_kernel<T, false><<<grid, kThreads, 0, stream.stream()>>>(
+            reinterpret_cast<const T*>(x2d.const_data_ptr()),
+            nullptr,
+            sc.const_data_ptr<float>(), sh.const_data_ptr<float>(),
+            row_map.const_data_ptr<int>(),
+            reinterpret_cast<T*>(out.mutable_data_ptr()),
+            rows, cols, static_cast<float>(eps));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
 }  // namespace
+
+torch::Tensor rms_norm_mod_fused(const torch::Tensor& x, const torch::Tensor& w,
+                                 double eps, const torch::Tensor& scale_rows,
+                                 const torch::Tensor& shift_rows,
+                                 const torch::Tensor& row_map)
+{
+    TORCH_CHECK(x.is_cuda(), "rms_norm_mod_fused: CUDA only");
+    c10::cuda::CUDAGuard guard(x.device());
+    auto xc = x.contiguous();
+    const auto cols = xc.size(-1);
+    auto x2d = xc.view({-1, cols});
+    TORCH_CHECK(row_map.dtype() == torch::kInt && row_map.is_cuda()
+                && row_map.numel() == x2d.size(0),
+                "rms_norm_mod_fused: row_map must be int32 [rows] on device");
+    auto sc = scale_rows.to(torch::kFloat32).contiguous();
+    auto sh = shift_rows.to(torch::kFloat32).contiguous();
+    TORCH_CHECK(sc.size(-1) == cols && sh.size(-1) == cols,
+                "rms_norm_mod_fused: scale/shift width mismatch");
+    torch::Tensor w_f32;
+    if (w.defined() && w.numel() > 0)
+        w_f32 = w.to(x.device()).to(torch::kFloat32).contiguous();
+    torch::Tensor out;
+    switch (x.scalar_type()) {
+        case torch::kBFloat16: out = launch_mod<__nv_bfloat16>(x2d, w_f32, sc, sh, row_map, eps); break;
+        case torch::kHalf:     out = launch_mod<__half>(x2d, w_f32, sc, sh, row_map, eps); break;
+        case torch::kFloat:    out = launch_mod<float>(x2d, w_f32, sc, sh, row_map, eps); break;
+        default: TORCH_CHECK(false, "rms_norm_mod_fused: unsupported dtype");
+    }
+    return out.view(xc.sizes());
+}
 
 torch::Tensor rms_norm_w_fused(const torch::Tensor& x, const torch::Tensor& w,
                                double eps)

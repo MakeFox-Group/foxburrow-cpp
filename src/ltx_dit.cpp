@@ -1761,9 +1761,31 @@ int LtxDiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device
             add(b + an + "to_k",   (*ap)->to_k);
             add(b + an + "to_v",   (*ap)->to_v);
             add(b + an + "to_out.0", (*ap)->to_out0);
+            add(b + an + "to_gate_logits", (*ap)->to_gate_logits);
         }
         add(b + "ff.net.0.proj", blk->ff_in);
         add(b + "ff.net.2",      blk->ff_out);
+        // AUDIO BRANCH. Sulphur-era LoRAs train the audio and cross-modal
+        // attentions too — the furry/physics community LoRAs carry ~65% of
+        // their tensors here, and before these entries existed apply_lora
+        // silently dropped every one of them ("864 unmatched keys" on a
+        // 2-LoRA job): a partially-applied LoRA reads as broken output, not
+        // as a weaker effect. Names mirror load_block's checkpoint spelling.
+        if (cfg_.audio_branch) {
+            auto add_attn = [&](LtxAttention& a, const std::string& an2) {
+                add(b + an2 + "to_q",   a->to_q);
+                add(b + an2 + "to_k",   a->to_k);
+                add(b + an2 + "to_v",   a->to_v);
+                add(b + an2 + "to_out.0", a->to_out0);
+                add(b + an2 + "to_gate_logits", a->to_gate_logits);
+            };
+            add_attn(blk->audio_attn1, "audio_attn1.");
+            add_attn(blk->audio_attn2, "audio_attn2.");
+            add_attn(blk->a2v_attn,    "audio_to_video_attn.");
+            add_attn(blk->v2a_attn,    "video_to_audio_attn.");
+            add(b + "audio_ff.net.0.proj", blk->audio_ff_in);
+            add(b + "audio_ff.net.2",      blk->audio_ff_out);
+        }
     }
 
     int applied = 0, unmatched = 0;

@@ -287,6 +287,32 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         for (const auto& m : w->gpu.pinned_models)  to_load.emplace_back(m, "pinned");
         for (const auto& m : w->gpu.preload_models) to_load.emplace_back(m, "preload");
 
+        // TAG-CAPABLE ⇒ TAGGER WARM, automatically. The tagger serves a SIDE
+        // path (the WS asio pool) that runs in parallel with the workqueue, so
+        // it must be resident with its workspace reserved BEFORE real work
+        // lands — lazy first-request loading raced generation for VRAM, and a
+        // card that allowed tag but pinned nothing also advertised tag_slots=0
+        // (total_for_kind counts LOADED taggers), so the count was permanently
+        // off on every such card. If the operator pinned a tagger explicitly
+        // it is already in the list; otherwise load the same model run_tag's
+        // resolver would pick, and PIN it — the parallel tag path must not
+        // have its model evicted out from under it by generation pressure.
+        //
+        // Operator contract made literal: a card that must NOT spend ~2 GiB
+        // on a warm tagger must deny the `tag` op in its GPU section.
+        if (!taggers_avail.empty() && gpu_allows_op(w->gpu, "tag")) {
+            bool listed = false;
+            for (const auto& [m, mode] : to_load)
+                if (taggers_avail.count(m)) { listed = true; break; }
+            if (!listed) {
+                auto it = taggers_avail.find("JTP-3");
+                const std::string def =
+                    (it != taggers_avail.end()) ? *it : *taggers_avail.begin();
+                global_tagger_cache().pin_model(def, w->device);
+                to_load.emplace_back(def, "auto: tag-capable card");
+            }
+        }
+
         for (const auto& [m, mode] : to_load) {
             if (taggers_avail.count(m)) {
                 spdlog::info("dispatcher: eager-loading tagger '{}' on {} ({})",

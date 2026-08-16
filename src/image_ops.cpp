@@ -33,7 +33,13 @@ std::string resolve_tagger(const std::string& requested) {
     if (names.empty()) {
         throw std::runtime_error("no tagger models found in --taggers-dir");
     }
-    auto it = std::find(names.begin(), names.end(), std::string("JTP_PILOT2"));
+    // Default preference is JTP-3, matching the FLEET contract: the bot cut
+    // over on 2026-07-18 — its moderation vocabulary, thresholds and the
+    // images.tags_tagger stamp all assume JTP-3's names and score convention.
+    // The old PILOT2-first default only ever worked because every serving
+    // burrow pinned JTP-3 explicitly; an unpinned tag-capable card silently
+    // answered with the WRONG vocabulary. PILOT2 stays requestable by name.
+    auto it = std::find(names.begin(), names.end(), std::string("JTP-3"));
     return (it != names.end()) ? *it : names.front();
 }
 

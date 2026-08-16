@@ -80,6 +80,8 @@ struct RuntimeTuning {
     std::string h3_text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
     // [minimax_h3] sage — SageAttention2++ for the H3 DiT's packed self-attention.
     bool h3_sage = true;
+    // [minimax_h3] sage3 -- FP4 attention on non-edge steps (hybrid recipe).
+    bool h3_sage3 = false;
     // [ltx] sage — SageAttention2++ for the LTX DiT's video self-attention only.
     bool ltx_sage = true;
     // [ltx] LTXVScheduler ladder parameters — distilled and dev checkpoints want

@@ -650,6 +650,10 @@ struct MinimaxH3Config_ {
     // Requires sm_89+ (see sage_fp8_supported); on older cards the call falls
     // back to SDPA rather than faulting the context.
     bool sage = true;
+    // [minimax_h3] sage3 -- SageAttention3 FP4 attention (Blackwell only) for
+    // the NON-edge denoise steps; first/last steps stay on the int8 path per
+    // the authors' lossless-hybrid recipe. Default off until frame-validated.
+    bool sage3 = false;
 
     // [minimax_h3] fbcache — First-Block-Cache step skipping for the DiT.
     //

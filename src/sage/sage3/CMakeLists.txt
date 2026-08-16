@@ -1,0 +1,55 @@
+# SageAttention3 (Blackwell FP4 attention) -- its own target because the
+# kernels REQUIRE compute_120a (tcgen05); the libtorch-injected plain
+# -gencode sm_120 in CMAKE_CUDA_FLAGS would fail on them, so this directory
+# scrubs those flags and pins CUDA_ARCHITECTURES to 120a. Compiles on any
+# box with CUDA >= 12.8; at runtime foxburrow::sage3::available() gates on
+# an actual sm120/121 device.
+
+# Directory-scoped: strip -gencode/-arch tokens libtorch pushed into the
+# global CUDA flags. Shadowing the variable here does not affect the parent.
+string(REGEX REPLACE "-gencode[= ]arch=[^ ]+" "" _sage3_cuda_flags "${CMAKE_CUDA_FLAGS}")
+set(CMAKE_CUDA_FLAGS "${_sage3_cuda_flags}")
+
+include(FetchContent)
+FetchContent_Declare(cutlass_sage3
+    GIT_REPOSITORY https://github.com/NVIDIA/cutlass.git
+    GIT_TAG        v4.7.0
+    GIT_SHALLOW    TRUE
+)
+FetchContent_GetProperties(cutlass_sage3)
+if(NOT cutlass_sage3_POPULATED)
+    FetchContent_Populate(cutlass_sage3)
+endif()
+
+add_library(foxburrow_sage3 OBJECT
+    api.cu
+    fp4_quantization_4d.cu
+    sage3_glue.cu
+)
+set_target_properties(foxburrow_sage3 PROPERTIES
+    CUDA_ARCHITECTURES "120a"
+    CXX_STANDARD 17
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(foxburrow_sage3 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
+    ${cutlass_sage3_SOURCE_DIR}/include
+    ${cutlass_sage3_SOURCE_DIR}/tools/util/include
+)
+target_compile_options(foxburrow_sage3 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>
+    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
+    $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_HALF_OPERATORS__>
+    $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_HALF_CONVERSIONS__>
+    $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT16_OPERATORS__>
+    $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT16_CONVERSIONS__>
+    $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT162_OPERATORS__>
+    $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT162_CONVERSIONS__>
+)
+target_compile_definitions(foxburrow_sage3 PRIVATE
+    QBLKSIZE=128 KBLKSIZE=128 CTA256 DQINRMEM EXECMODE=0 NDEBUG
+)
+target_link_libraries(foxburrow_sage3 PRIVATE torch ${TORCH_LIBRARIES})

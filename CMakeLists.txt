@@ -514,3 +514,10 @@ target_compile_options(replay_harness PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
+
+# SageAttention3 (see src/sage/sage3/CMakeLists.txt for why it is its own
+# target: compute_120a). Objects are linked into the daemon; the driver
+# library provides cuTensorMapEncodeTiled for the TMA descriptors.
+add_subdirectory(src/sage/sage3)
+target_sources(foxburrow_core PRIVATE $<TARGET_OBJECTS:foxburrow_sage3>)
+target_link_libraries(foxburrow_core PUBLIC cuda)

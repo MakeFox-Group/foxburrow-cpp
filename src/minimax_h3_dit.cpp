@@ -5,7 +5,9 @@
 #include "foxburrow/module_load.hpp"  // begin_weight_fill -- contiguous DiT slot
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/progress.hpp"   // throw_if_cancelled: per-block cancel poll
-#include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn
+#include "foxburrow/sage_attention.hpp"
+#include "foxburrow/sage3.hpp"
+#include "foxburrow/fbcache.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn
 #include "foxburrow/runtime_tuning.hpp"  // [minimax_h3] sage / fbcache toggles
 #include "foxburrow/fbcache.hpp"         // First-Block-Cache step skipping
 #include "foxburrow/h3_attn_profile.hpp" // sparse-attention feasibility probe
@@ -237,6 +239,30 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
 
     torch::Tensor o;
     const bool want_sage = runtime_tuning().h3_sage;
+    // SageAttention3: FP4 attention on Blackwell's fp4 tensor cores. HYBRID by
+    // design (the authors' lossless recipe): the first and last denoise steps
+    // -- where the trajectory is most sensitive -- stay on the int8 path; FP4
+    // takes the bulk in between. Step identity comes from the FBCache
+    // per-forward context, which the sampler populates whether or not caching
+    // is enabled; if it is absent, be conservative and skip FP4.
+    if (runtime_tuning().h3_sage3
+        && foxburrow::sage3::available(q.device())
+        && (q.scalar_type() == torch::kBFloat16 || q.scalar_type() == torch::kHalf)
+        && head_dim_ == 128) {
+        auto* fb = foxburrow::current_fbcache();
+        const bool edge = !fb || fb->total_steps <= 0
+            || fb->step <= 0 || fb->step >= fb->total_steps - 1;
+        if (!edge) {
+            static std::once_flag s3_log;
+            std::call_once(s3_log, [&] {
+                spdlog::info("[minimax-h3] attention: sage3 FP4 active on "
+                             "non-edge steps (hybrid; int8 on first/last)");
+            });
+            o = foxburrow::sage3::attention(q, k, v);
+            o = o.squeeze(0).transpose(0, 1).reshape({s, inner});
+            return out_proj->forward(o);
+        }
+    }
     static std::once_flag sage_log;
     std::call_once(sage_log, [&] {
         spdlog::info("[minimax-h3] attention: sage={} (supported={}, dtype={}, head_dim={}, S={})",

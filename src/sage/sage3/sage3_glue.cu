@@ -1,0 +1,154 @@
+// SageAttention3 orchestration -- C++ port of sageattn3/api.py's
+// sageattn3_blackwell(). See include/foxburrow/sage3.hpp.
+
+#include "foxburrow/sage3.hpp"
+
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/nn/functional.h>
+
+#include <cuda_bf16.h>
+
+#include <vector>
+
+// Vendored entry points (api.cu / fp4_quantization_4d.cu).
+std::vector<at::Tensor>
+mha_fwd(at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+        const at::Tensor& sfq, const at::Tensor& sfk, const at::Tensor& sfv,
+        const at::Tensor& delta_s, int unpadded_k,
+        c10::optional<at::Tensor>& out_, const float softmax_scale,
+        bool is_causal, bool per_block_mean, bool is_bf16);
+void scaled_fp4_quant(torch::Tensor const& input, torch::Tensor const& output,
+                      torch::Tensor const& output_sf, int tensor_layout);
+void scaled_fp4_quant_permute(torch::Tensor const& input, torch::Tensor const& output,
+                              torch::Tensor const& output_sf, int tensor_layout);
+void scaled_fp4_quant_trans(torch::Tensor const& input, torch::Tensor const& output,
+                            torch::Tensor const& output_sf, int tensor_layout);
+
+namespace foxburrow::sage3 {
+
+namespace {
+
+constexpr int kGroup = 128;   // token group for Q smoothing (their GROUP_SIZE)
+
+// Per-128-token-group mean removal for Q: one block per (b, h, group); each
+// thread owns one of the D channels, walks the 128 tokens, writes the mean to
+// qm and the centred values back to q_out. Mirrors their triton group_mean.
+template <typename T>
+__global__ void group_mean_kernel(const T* __restrict__ q,
+                                  T* __restrict__ q_out,
+                                  T* __restrict__ qm,
+                                  long long H, long long L, int D,
+                                  long long groups)
+{
+    const long long bh = blockIdx.x;          // b * H + h
+    const long long g  = blockIdx.y;          // token group
+    const int d = threadIdx.x;
+    if (d >= D) return;
+    const long long base = (bh * L + g * kGroup) * D + d;
+    float sum = 0.f;
+    for (int t = 0; t < kGroup; ++t)
+        sum += static_cast<float>(q[base + static_cast<long long>(t) * D]);
+    const float mean = sum / kGroup;
+    qm[(bh * groups + g) * D + d] = static_cast<T>(mean);
+    for (int t = 0; t < kGroup; ++t) {
+        const long long i = base + static_cast<long long>(t) * D;
+        q_out[i] = static_cast<T>(static_cast<float>(q[i]) - mean);
+    }
+}
+
+torch::Tensor pad128(const torch::Tensor& x) {
+    const auto L = x.size(2);
+    const auto pad = (kGroup - L % kGroup) % kGroup;
+    if (pad == 0) return x.contiguous();
+    namespace F = torch::nn::functional;
+    return F::pad(x, F::PadFuncOptions({0, 0, 0, pad}).value(0)).contiguous();
+}
+
+}  // namespace
+
+bool available(torch::Device device) {
+    if (!device.is_cuda()) return false;
+    const auto* p = at::cuda::getDeviceProperties(device.index());
+    return p->major == 12 && (p->minor == 0 || p->minor == 1);
+}
+
+torch::Tensor attention(const torch::Tensor& q_in, const torch::Tensor& k_in,
+                        const torch::Tensor& v_in)
+{
+    TORCH_CHECK(q_in.dim() == 4 && q_in.size(-1) <= 128,
+                "sage3: expected [B, H, L, D<=128]");
+    c10::cuda::CUDAGuard guard(q_in.device());
+    const auto QL = q_in.size(2);
+    const auto KL = k_in.size(2);
+    const bool is_bf16 = q_in.scalar_type() == torch::kBFloat16;
+
+    // preprocess_qkv: centre K along tokens, pad everything to 128.
+    auto k = k_in - k_in.mean(-2, /*keepdim=*/true);
+    auto q = pad128(q_in);
+    k = pad128(k);
+    auto v = pad128(v_in);
+
+    // Q group-mean smoothing (their triton_group_mean).
+    const auto B = q.size(0), H = q.size(1), L = q.size(2);
+    const int D = static_cast<int>(q.size(3));
+    const auto groups = L / kGroup;
+    auto q_out = at::empty_like(q);
+    auto qm = at::empty({B, H, groups, D}, q.options());
+    {
+        dim3 grid(static_cast<unsigned>(B * H), static_cast<unsigned>(groups));
+        auto stream = at::cuda::getCurrentCUDAStream(q.device().index());
+        if (is_bf16) {
+            group_mean_kernel<__nv_bfloat16><<<grid, 128, 0, stream.stream()>>>(
+                reinterpret_cast<const __nv_bfloat16*>(q.const_data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(q_out.mutable_data_ptr()),
+                reinterpret_cast<__nv_bfloat16*>(qm.mutable_data_ptr()),
+                H, L, D, groups);
+        } else {
+            group_mean_kernel<__half><<<grid, 128, 0, stream.stream()>>>(
+                reinterpret_cast<const __half*>(q.const_data_ptr()),
+                reinterpret_cast<__half*>(q_out.mutable_data_ptr()),
+                reinterpret_cast<__half*>(qm.mutable_data_ptr()),
+                H, L, D, groups);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    auto delta_s = at::matmul(qm, k.transpose(-2, -1)).to(torch::kFloat32).contiguous();
+
+    // FP4 quantisation, mirroring scale_and_quant_fp4{,_permute,_trans}.
+    auto quant = [](const torch::Tensor& x, int mode) {
+        const auto b = x.size(0), h = x.size(1), n = x.size(2), d = x.size(3);
+        torch::Tensor packed, sf;
+        if (mode == 2) {   // transpose layout for V
+            packed = at::empty({b, h, d, n / 2},
+                               x.options().dtype(torch::kUInt8));
+            sf     = at::empty({b, h, d, n / 16},
+                               x.options().dtype(at::kFloat8_e4m3fn));
+        } else {
+            packed = at::empty({b, h, n, d / 2},
+                               x.options().dtype(torch::kUInt8));
+            sf     = at::empty({b, h, n, d / 16},
+                               x.options().dtype(at::kFloat8_e4m3fn));
+        }
+        if (mode == 0)      scaled_fp4_quant(x, packed, sf, 1);
+        else if (mode == 1) scaled_fp4_quant_permute(x, packed, sf, 1);
+        else                scaled_fp4_quant_trans(x, packed, sf, 1);
+        return std::make_pair(packed, sf);
+    };
+    auto [q4, qs] = quant(q_out, 0);
+    auto [k4, ks] = quant(k, 1);
+    auto [v4, vs] = quant(v, 2);
+
+    const float softmax_scale =
+        std::pow(static_cast<float>(q4.size(-1) * 2), -0.5f);
+    c10::optional<at::Tensor> out_opt;   // kernel allocates
+    auto outs = mha_fwd(q4, k4, v4, qs, ks, vs, delta_s,
+                        static_cast<int>(KL), out_opt, softmax_scale,
+                        /*is_causal=*/false, /*per_block_mean=*/true, is_bf16);
+    auto o = outs.at(0);
+    if (o.size(2) != QL) o = o.narrow(2, 0, QL);
+    return o;
+}
+
+}  // namespace foxburrow::sage3

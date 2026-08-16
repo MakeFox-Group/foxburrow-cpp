@@ -1163,6 +1163,14 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                                            file->path().filename().string());
                     m->apply_lora(*file, scale, dev, dt);
                 }
+                // Stack compaction: merge each linear's N at-output records
+                // into one (A's concatenated, scales folded into B) so the
+                // per-forward cost of a stack equals a single LoRA's 2 GEMMs.
+                // Measured before this: a 3-stack added ~11% to the denoise.
+                if (loras.size() > 1)
+                    for (const auto& mod : m->modules(/*include_self=*/false))
+                        if (auto* l = dynamic_cast<foxburrow::nn::LinearImpl*>(mod.get()))
+                            l->compact_loras();
             },
             /*family=*/"ltx", resident_floor,
             // STREAM TOTAL, MEASURED FROM THE FILE. This is the one component in

@@ -99,6 +99,48 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         int row_size   = 0;         // 0 = full out; else this many rows
     };
 
+    // STACKED-LORA COMPACTION. N full-output low-rank records cost 2N GEMMs
+    // per forward (measured ~11% of a 3-stack LTX denoise); merging them into
+    // ONE record — A's concatenated along rank, scales folded into B — makes
+    // the existing fused path serve the whole stack with the same 2 GEMMs it
+    // uses for a single LoRA. Math-identical: the deltas were summed into
+    // `out` anyway, and a block-diagonal-free concat computes the same sum in
+    // one accumulate. Row-sliced records, D-form records and bias deltas are
+    // left as-is (bias deltas from merged records are re-emitted as bias-only
+    // records so nothing is dropped). Call after ALL apply_lora() calls for a
+    // stack; safe to call with 0 or 1 record (no-op).
+    void compact_loras() {
+        const auto mergeable = [](const LoraRec& l) {
+            return l.row_size == 0 && l.A.defined() && l.B.defined()
+                && !l.D.defined();
+        };
+        std::size_t n_merge = 0;
+        for (const auto& l : loras) n_merge += mergeable(l) ? 1 : 0;
+        if (n_merge < 2) return;   // nothing to merge; loras untouched
+
+        std::vector<torch::Tensor> as, bs;
+        std::vector<LoraRec> keep;
+        for (auto& l : loras) {
+            if (!mergeable(l)) { keep.push_back(std::move(l)); continue; }
+            const auto adt = as.empty() ? l.A.scalar_type() : as[0].scalar_type();
+            const auto bdt = bs.empty() ? l.B.scalar_type() : bs[0].scalar_type();
+            as.push_back(l.A.to(adt));
+            bs.push_back(l.B.to(torch::kFloat32).mul_(l.scale).to(bdt));
+            if (l.bias_delta.defined()) {
+                LoraRec bias_only;
+                bias_only.bias_delta = std::move(l.bias_delta);
+                bias_only.scale      = l.scale;
+                keep.push_back(std::move(bias_only));
+            }
+        }
+        LoraRec cat;
+        cat.A     = at::cat(as, 0).contiguous();   // [sum(r), in]
+        cat.B     = at::cat(bs, 1).contiguous();   // [out, sum(r)]
+        cat.scale = 1.0f;                          // folded into B above
+        keep.insert(keep.begin(), std::move(cat));
+        loras = std::move(keep);
+    }
+
     // AWQ PRE-QUANT SCALE. Activation-aware quantisation moves per-input-channel
     // scale OUT of the weight and into the activation: the checkpoint stores
     // W' = W * s and expects x' = x / s, so the product is unchanged while the

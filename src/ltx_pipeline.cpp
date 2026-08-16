@@ -248,6 +248,20 @@ namespace {
 // [ltx] eta; default 0.0 keeps the distilled behaviour unchanged.
 inline double ltx_eta() { return runtime_tuning().ltx_eta; }
 
+// Per-REQUEST eta: the sampler string finally means something. A non-ancestral
+// request ("euler") runs deterministic (eta 0); ancestral spellings — and the
+// empty/legacy default — keep the [ltx] eta, so the distilled path's behaviour
+// is bit-for-bit unchanged. This exists because the dev schedule is extremely
+// top-heavy (most steps make tiny sigma decrements) and ancestral noise
+// re-injects nearly everything those steps remove; the HIGH-quality path
+// therefore requests "euler" while distilled keeps euler_ancestral_cfg_pp.
+inline double ltx_eta_for(const GenerateParams& req) {
+    if (!req.sampler.empty()
+        && req.sampler.find("ancestral") == std::string::npos)
+        return 0.0;
+    return ltx_eta();
+}
+
 // Set once from main() out of [dirs].ltx. A process-wide value rather than a
 // constructor argument because pipelines are built per-GPU by the dispatcher,
 // which has no reason to know about a family's file layout.
@@ -1815,7 +1829,11 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // consumes this via current_fbcache(); batched CFG means one branch.
         // (named fbcache_, not fb — `fb` is the allocator namespace.)
         foxburrow::FBCache fbcache_;
-        fbcache_.active           = runtime_tuning().ltx_fbcache && req.steps > 12;
+        // FOXBURROW_LTX_FBCACHE=0 kills the cache for A/B isolation runs.
+        const char* fbenv = std::getenv("FOXBURROW_LTX_FBCACHE");
+        const bool fb_env_off = fbenv && fbenv[0] == '0';
+        fbcache_.active           = runtime_tuning().ltx_fbcache && !fb_env_off
+                                  && req.steps > 12;
         fbcache_.threshold        = static_cast<float>(runtime_tuning().ltx_fbcache_threshold);
         fbcache_.warmup_steps     = runtime_tuning().ltx_fbcache_warmup;
         fbcache_.max_consec_skips = runtime_tuning().ltx_fbcache_max_consec_skips;
@@ -1849,7 +1867,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                     den0.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
                 if (s_n <= 0.0) { x = den0; }
                 else {
-                    const auto a0 = ltx_ancestral_step(s_i, s_n, ltx_eta());
+                    const auto a0 = ltx_ancestral_step(s_i, s_n, ltx_eta_for(req));
                     auto d0 = (x - den0 * a0.alpha_s) / s_i;
                     x = den0 * a0.alpha_t + d0 * a0.sigma_down;
                     if (a0.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a0.alpha_t * a0.sigma_up);
@@ -1892,7 +1910,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 auto a_den = ax - av_out * s_i;
                 if (s_n <= 0.0) ax = a_den;
                 else {
-                    const auto aa = ltx_ancestral_step(s_i, s_n, ltx_eta());
+                    const auto aa = ltx_ancestral_step(s_i, s_n, ltx_eta_for(req));
                     auto ad = (ax - a_den * aa.alpha_s) / s_i;
                     ax = a_den * aa.alpha_t + ad * aa.sigma_down;
                 }
@@ -1902,7 +1920,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 den.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
             if (s_n <= 0.0) { x = den; }
             else {
-                const auto a = ltx_ancestral_step(s_i, s_n, ltx_eta());
+                const auto a = ltx_ancestral_step(s_i, s_n, ltx_eta_for(req));
                 auto d = (x - den * a.alpha_s) / s_i;
                 x = den * a.alpha_t + d * a.sigma_down;
                 if (a.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a.alpha_t * a.sigma_up);

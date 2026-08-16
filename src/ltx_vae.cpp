@@ -347,26 +347,17 @@ torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
     return out / wsum.clamp_min(1e-6);
 }
 
-namespace {
-// Scoped cuDNN autotune, same trade as the H3 VAE (minimax_h3_vae.cpp): the
-// global benchmark mode stays OFF (SDXL-hires convs picked multi-GB
-// workspaces under full residency), but a conv-heavy video decode with a
-// small set of recurring shapes flips it — the prod LTX geometries are a
-// handful of fixed sizes, so each shape autotunes once and every later
-// decode of that shape hits the plan cache instead of cuDNN's heuristic
-// pick. First decode of a NEW shape pays the benchmark pass.
-struct ScopedCudnnBenchmark {
-    bool prev;
-    ScopedCudnnBenchmark() : prev(at::globalContext().benchmarkCuDNN()) {
-        at::globalContext().setBenchmarkCuDNN(true);
-    }
-    ~ScopedCudnnBenchmark() { at::globalContext().setBenchmarkCuDNN(prev); }
-};
-}  // namespace
+// NOTE on cuDNN autotune: the H3 VAE's ScopedCudnnBenchmark was tried here
+// (2026-08-16) and REVERTED. H3's decode is tiled at fixed shapes, so its
+// autotune runs once and caches; the LTX decode is deliberately UNTILED
+// (quality), which means dozens of distinct conv shapes per geometry — the
+// first 768x768x105f decode paid a 39s benchmark pass (baseline 9.5s), and
+// its workspace spike made concurrent admissions read cold_infeasible and
+// hard-fail. Re-attempt only with load-time warmup or plan-cache
+// persistence, not blind.
 
 torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
     torch::NoGradGuard ng;
-    ScopedCudnnBenchmark _bench;
     TORCH_CHECK(z.dim() == 5, "ltx-vae: expected [B,T,C,h,w]");
 
     // [B,T,C,h,w] -> [B,C,T,h,w]; the decoder is channel-first in 3D.

@@ -2838,12 +2838,17 @@ std::set<std::string> Dispatcher::capabilities_union() const {
 
 std::string Dispatcher::resolve_pinned_tagger(const std::string& requested) const {
     if (!requested.empty()) return requested;
-    // Union of all pinned taggers, alphabetical for deterministic default.
     std::set<std::string> all;
     for (const auto& w : workers_) {
         for (const auto& m : w->tagger_models_loaded) all.insert(m);
     }
     if (all.empty()) return "";
+    // The unnamed default is the FLEET-CONTRACT tagger, not alphabetical
+    // luck: the bot's moderation vocabulary, thresholds and tags_tagger
+    // stamp all assume JTP-3, and pinning a second tagger for evaluation
+    // (Hydra-3.5 sorts BEFORE JTP-3) must not silently switch what every
+    // unnamed request gets. Evaluation traffic names its model explicitly.
+    if (all.count("JTP-3")) return "JTP-3";
     return *all.begin();
 }
 

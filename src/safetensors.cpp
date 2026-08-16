@@ -274,6 +274,42 @@ void SafetensorsFile::prefetch_data() {
     if (data_off < 0 || static_cast<std::size_t>(data_off) >= map_size_) return;
     const std::size_t data_bytes = map_size_ - static_cast<std::size_t>(data_off);
 
+    // DISK vs PAGE-CACHE, told apart. The throughput this function used to
+    // print divided the whole data section by wall time, so a file already
+    // hot in RAM read as "6 GB/s" and a cold one from the same array as
+    // "0.3 GB/s" -- one number, two unrelated things, and no way to answer
+    // "is the storage the bottleneck" from the log. mincore() reports which
+    // pages are resident BEFORE we touch them, so the read is split into
+    // cold bytes (genuinely fetched from the device) and warm bytes (served
+    // from cache), and the GB/s below is the COLD figure -- comparable
+    // straight against a drive spec. Measured on maltose (7-wide RAIDZ2 of
+    // 12 Gb SAS SSDs): 0.27-0.56 GB/s cold, a 6.5 GiB checkpoint in 12-25 s.
+    //
+    // A page's residency is a byte-in-a-vector after the syscall; the probe
+    // costs ~one bit per 4 KiB page (1.6 MiB of vector for a 6.5 GiB file),
+    // and it runs once per cold load. Failure of the probe (ENOMEM on a huge
+    // mapping, EINVAL on an unaligned base) just leaves cold_bytes at 0 and
+    // the report says so rather than inventing a split.
+    std::size_t cold_bytes = 0;
+    bool probed = false;
+    {
+        const long pg = ::sysconf(_SC_PAGESIZE);
+        if (pg > 0) {
+            const std::uintptr_t page = static_cast<std::uintptr_t>(pg);
+            const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(data_section_) & ~(page - 1);
+            const std::uintptr_t end   = reinterpret_cast<std::uintptr_t>(data_section_) + data_bytes;
+            const std::size_t npages = (end - start + page - 1) / page;
+            std::vector<unsigned char> vec(npages);
+            if (::mincore(reinterpret_cast<void*>(start), end - start, vec.data()) == 0) {
+                probed = true;
+                std::size_t resident = 0;
+                for (const unsigned char v : vec) resident += (v & 1u);
+                const std::size_t resident_bytes = std::min(data_bytes, resident * page);
+                cold_bytes = data_bytes - resident_bytes;
+            }
+        }
+    }
+
     // pread the data section linearly into a small reusable bounce buffer.
     // This forces a sequential disk read at native bandwidth (the kernel
     // serves it from the pool's prefetcher) and populates the page cache,
@@ -299,10 +335,51 @@ void SafetensorsFile::prefetch_data() {
     }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
-    const double gbps = ms > 0 ? (done / 1e9) / (ms / 1000.0) : 0.0;
-    spdlog::info("safetensors[{}] prefetch_data: {:.2f} GiB in {} ms ({:.2f} GB/s) — bytes now in page cache",
-                 source_path_.filename().string(),
-                 done / (1024.0 * 1024.0 * 1024.0), ms, gbps);
+    const double secs = ms / 1000.0;
+    // Wall throughput (whatever mix of disk and cache this call saw) and the
+    // cold-only figure, which is the one that means "how fast is the storage".
+    // A read that was >90% warm has no meaningful disk number; say so instead
+    // of printing a cache-hit rate as if it were device bandwidth.
+    const double wall_gbps = ms > 0 ? (done / 1e9) / secs : 0.0;
+    const bool mostly_cold = probed && data_bytes > 0 && cold_bytes * 10 >= data_bytes * 9;
+    const double disk_gbps = (probed && ms > 0 && cold_bytes > 0)
+        ? (std::min(cold_bytes, done) / 1e9) / secs : 0.0;
+    // PROCESS-WIDE running totals of the COLD reads only, so the log answers
+    // "how much did this burrow pull off disk since boot, and at what rate"
+    // without a script over every per-file line. Warm reads are excluded --
+    // they say nothing about the storage.
+    static std::atomic<std::uint64_t> g_cold_bytes{0};
+    static std::atomic<std::uint64_t> g_cold_ms{0};
+    static std::atomic<std::uint64_t> g_cold_files{0};
+    if (mostly_cold) {
+        g_cold_bytes.fetch_add(std::min(cold_bytes, done), std::memory_order_relaxed);
+        g_cold_ms.fetch_add(static_cast<std::uint64_t>(ms), std::memory_order_relaxed);
+        g_cold_files.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto agg_b  = g_cold_bytes.load(std::memory_order_relaxed);
+    const auto agg_ms = g_cold_ms.load(std::memory_order_relaxed);
+    const double agg_gbps = agg_ms > 0 ? (agg_b / 1e9) / (agg_ms / 1000.0) : 0.0;
+    if (!probed) {
+        spdlog::info("safetensors[{}] prefetch_data: {:.2f} GiB in {} ms ({:.2f} GB/s wall; "
+                     "cold/warm split unavailable) — bytes now in page cache",
+                     source_path_.filename().string(),
+                     done / (1024.0 * 1024.0 * 1024.0), ms, wall_gbps);
+    } else if (mostly_cold) {
+        spdlog::info("safetensors[{}] prefetch_data: {:.2f} GiB COLD in {} ms — DISK {:.2f} GB/s "
+                     "(process cold total {:.1f} GiB over {} file(s) @ {:.2f} GB/s) — bytes now in page cache",
+                     source_path_.filename().string(),
+                     done / (1024.0 * 1024.0 * 1024.0), ms, disk_gbps,
+                     agg_b / (1024.0 * 1024.0 * 1024.0),
+                     g_cold_files.load(std::memory_order_relaxed), agg_gbps);
+    } else {
+        spdlog::info("safetensors[{}] prefetch_data: {:.2f} GiB in {} ms ({:.2f} GB/s wall; "
+                     "{:.1f}% warm from page cache, {:.2f} GiB cold{}) — bytes now in page cache",
+                     source_path_.filename().string(),
+                     done / (1024.0 * 1024.0 * 1024.0), ms, wall_gbps,
+                     100.0 * (data_bytes - cold_bytes) / static_cast<double>(data_bytes),
+                     cold_bytes / (1024.0 * 1024.0 * 1024.0),
+                     cold_bytes > 0 ? fmt::format(" @ {:.2f} GB/s disk", disk_gbps) : std::string{});
+    }
 }
 
 std::optional<TensorEntry> SafetensorsFile::get(std::string_view key) const {

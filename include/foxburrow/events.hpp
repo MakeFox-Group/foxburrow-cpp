@@ -132,10 +132,15 @@ inline ErrorClass classify_error(const std::string& s) {
     // error -- retrying re-bakes the same non-finite weights forever. MUST
     // precede the OOM/cuda rules (the message can mention dtype/device).
     if (s.find("non-finite weights") != std::string::npos)  return ErrorClass::ParamInvalid;
-    // Output-edge ceiling refusals are geometry: input_edge * model_scale is
-    // the same on every retry and (today) the ceiling is fleet-uniform, so
-    // retrying anywhere is futile -- terminal, tell the user.
-    if (s.find("exceeds max_output_edge") != std::string::npos) return ErrorClass::ParamInvalid;
+    // Output-edge ceiling refusals REROUTE, they don't terminalize: the
+    // ceiling is PER-BURROW POLICY (carbohydrate's idle 4070 allows 8192; the
+    // busy generation burrows stay at 4096), and the bot cannot route by size
+    // -- the ceilings are not on its wire -- so the only way an oversized
+    // upscale reaches the burrow that CAN serve it is to bounce off the ones
+    // that can't. Same class as "resolution too large" below, for the same
+    // reason. (Was param_invalid for one commit, which would have killed the
+    // job at the first small burrow before the big one ever saw it.)
+    if (s.find("exceeds max_output_edge") != std::string::npos) return ErrorClass::OutOfMemoryHard;
     if (s.find("co-residency") != std::string::npos)      return ErrorClass::Capacity;
     // Whole-DAG ACCEPT refusals ("accept: cold_infeasible" and friends) are
     // ROUTING information: this burrow cannot seat the family right now (or,

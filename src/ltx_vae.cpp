@@ -347,14 +347,17 @@ torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
     return out / wsum.clamp_min(1e-6);
 }
 
-// NOTE on cuDNN autotune: the H3 VAE's ScopedCudnnBenchmark was tried here
-// (2026-08-16) and REVERTED. H3's decode is tiled at fixed shapes, so its
-// autotune runs once and caches; the LTX decode is deliberately UNTILED
-// (quality), which means dozens of distinct conv shapes per geometry — the
-// first 768x768x105f decode paid a 39s benchmark pass (baseline 9.5s), and
-// its workspace spike made concurrent admissions read cold_infeasible and
-// hard-fail. Re-attempt only with load-time warmup or plan-cache
-// persistence, not blind.
+// NOTE on cuDNN autotune: MEASURED TWICE HERE (2026-08-16) and reverted both
+// times — do not re-try blind. The H3 VAE's scoped benchmark won there because
+// its decode is tiled at fixed shapes; the LTX decode is deliberately UNTILED
+// (quality) with an unstable conv-shape set (causal temporal chunking), so:
+//   * unlimited benchmark: first decode 39s vs 9.5s baseline, workspace spike
+//     starved concurrent admissions;
+//   * setBenchmarkLimitCuDNN(2): first decode 26.6s AND warm decodes 13s —
+//     WORSE than the 9.5s heuristic pick, because the truncated trial list
+//     lands on slower plans and the shape churn keeps re-tuning.
+// A decode speedup here needs a different lever (fixed-shape tiled mode,
+// channels-last, or a baked int8 decoder like H3's), not autotune.
 
 torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
     torch::NoGradGuard ng;

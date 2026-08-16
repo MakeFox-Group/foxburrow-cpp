@@ -1267,9 +1267,6 @@ void Gpu::start_nvml_probe() {
         // misses, so only the floor is armed.
         auto last_fence_warn = std::chrono::steady_clock::time_point{};
         auto last_drift_warn = std::chrono::steady_clock::time_point{};
-        // Ratchet for the SELF-overhead notice below: warn once per 256 MiB
-        // step of measured growth, not once per probe cycle.
-        std::size_t last_self_warned = 0;
 
         while (!nvml_stop_.load(std::memory_order_acquire)) {
             unsigned int temp = 0;
@@ -1414,69 +1411,13 @@ void Gpu::start_nvml_probe() {
                     const std::size_t carve =
                         (ar != nullptr && ar->carved()) ? ar->span().bytes : 0;
                     constexpr std::size_t kDriftSlack = 256ull << 20;
-                    // OUR OWN non-arena driver footprint — context, lazily
-                    // loaded cubins, cuDNN plans, CUDA-graph executables —
-                    // keeps growing after the startup baseline that populated
-                    // reserved_vram_bytes(): the first JTP-3 graph-capture
-                    // burst alone adds ~1.5 GiB on a 5070, which this check
-                    // then mis-reported as FOREIGN every 2 minutes, forever.
-                    // Growth of this process is not foreign. Measure it live
-                    // (NVML per-process, same handle as the rest of the
-                    // probe) and model with whichever of {startup reserve,
-                    // measured} is larger, so the error below names only
-                    // genuinely foreign consumers: other processes and
-                    // driver-global growth. A failed query leaves
-                    // self_nonarena at 0 and the arithmetic exactly as
-                    // before.
-                    std::size_t self_nonarena = 0;
-                    {
-                        unsigned int n = 0;
-                        if (nvmlDeviceGetComputeRunningProcesses(dev, &n, nullptr)
-                                == NVML_ERROR_INSUFFICIENT_SIZE && n > 0) {
-                            std::vector<nvmlProcessInfo_t> procs(n + 4);
-                            unsigned int cap =
-                                static_cast<unsigned int>(procs.size());
-                            if (nvmlDeviceGetComputeRunningProcesses(
-                                    dev, &cap, procs.data()) == NVML_SUCCESS) {
-                                const auto self_pid =
-                                    static_cast<unsigned int>(::getpid());
-                                for (unsigned int k = 0; k < cap; ++k) {
-                                    if (procs[k].pid != self_pid) continue;
-                                    const unsigned long long used =
-                                        procs[k].usedGpuMemory;
-                                    // NVML_VALUE_NOT_AVAILABLE on platforms
-                                    // that hide per-process figures.
-                                    if (used == ~0ull) break;
-                                    self_nonarena =
-                                        used > carve
-                                            ? static_cast<std::size_t>(used)
-                                                  - carve
-                                            : 0;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    const std::size_t self_overhead =
-                        std::max(reserved_vram_bytes(), self_nonarena);
+                    // STATIC model. reserved_vram_bytes() is re-anchored at
+                    // startup AFTER the pinned taggers load and warm
+                    // (main.cpp), so everything our own startup costs
+                    // driver-side is in the reserve, not in this check's
+                    // shortfall.
                     const std::size_t modeled =
-                        carve + self_overhead + kDriftSlack;
-                    // Self-growth ratchet: the startup reserve under-modeled
-                    // this process. Say so once per 256 MiB of growth, with
-                    // the measured figure, so the reserve model can be
-                    // corrected — a modeling gap, not an intruder.
-                    if (self_nonarena > reserved_vram_bytes() + kDriftSlack &&
-                        self_nonarena >= last_self_warned + (256ull << 20)) {
-                        last_self_warned = self_nonarena;
-                        spdlog::warn(
-                            "[cuda:{}] SELF OVERHEAD: {} MiB outside the "
-                            "arena vs {} MiB modeled at startup "
-                            "(ctx/cubins/cuDNN plans/graph execs grow with "
-                            "first use). Fence math now uses the measured "
-                            "figure.",
-                            cuda_index_, self_nonarena >> 20,
-                            reserved_vram_bytes() >> 20);
-                    }
+                        carve + reserved_vram_bytes() + kDriftSlack;
                     if (carve > 0 && total_b > modeled &&
                         free_b < total_b - modeled) {
                         const auto tnow = std::chrono::steady_clock::now();
@@ -1484,16 +1425,65 @@ void Gpu::start_nvml_probe() {
                             tnow - last_drift_warn >=
                                 std::chrono::seconds(120)) {
                             last_drift_warn = tnow;
+                            // ATTRIBUTION, not suppression: the shortfall is
+                            // real either way, but "our own process grew
+                            // after startup" (a family's first job lazily
+                            // loading its cubins/plans) and "another process
+                            // moved in" are different pages of the runbook.
+                            // Split the number via NVML per-process usage so
+                            // the line says which it is. A failed query
+                            // reports the split as unknown.
+                            long long self_grow = -1;
+                            {
+                                unsigned int n = 0;
+                                if (nvmlDeviceGetComputeRunningProcesses(
+                                        dev, &n, nullptr)
+                                        == NVML_ERROR_INSUFFICIENT_SIZE
+                                    && n > 0) {
+                                    std::vector<nvmlProcessInfo_t> procs(n + 4);
+                                    unsigned int cap = static_cast<unsigned int>(
+                                        procs.size());
+                                    if (nvmlDeviceGetComputeRunningProcesses(
+                                            dev, &cap, procs.data())
+                                            == NVML_SUCCESS) {
+                                        const auto self_pid =
+                                            static_cast<unsigned int>(::getpid());
+                                        for (unsigned int k = 0; k < cap; ++k) {
+                                            if (procs[k].pid != self_pid)
+                                                continue;
+                                            const unsigned long long used =
+                                                procs[k].usedGpuMemory;
+                                            if (used == ~0ull) break;
+                                            const std::size_t nonarena =
+                                                used > carve
+                                                    ? static_cast<std::size_t>(
+                                                          used) - carve
+                                                    : 0;
+                                            self_grow = nonarena >
+                                                        reserved_vram_bytes()
+                                                ? static_cast<long long>(
+                                                      (nonarena -
+                                                       reserved_vram_bytes())
+                                                      >> 20)
+                                                : 0;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             spdlog::error(
                                 "[cuda:{}] FOREIGN DRIFT: driver-free {} MiB "
                                 "but the model says >= {} MiB should be free "
-                                "(total {} − carve {} − self+slack {}). "
-                                "Un-modeled foreign growth of ~{} MiB is "
-                                "eating the fence.",
+                                "(total {} − carve {} − reserve+slack {}). "
+                                "~{} MiB un-modeled (of which self-process "
+                                "growth: {}) is eating the fence.",
                                 cuda_index_, free_b >> 20,
                                 (total_b - modeled) >> 20, total_b >> 20,
                                 carve >> 20, (modeled - carve) >> 20,
-                                ((total_b - modeled) - free_b) >> 20);
+                                ((total_b - modeled) - free_b) >> 20,
+                                self_grow < 0 ? std::string("unknown")
+                                              : std::to_string(self_grow)
+                                                    + " MiB");
                         }
                     }
                 }

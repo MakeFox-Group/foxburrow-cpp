@@ -1464,10 +1464,34 @@ int main(int argc, char** argv) {
                                 : ini.defaults.cudnn_workspace_mib;
         const std::size_t cudnn_ws_bytes =
             static_cast<std::size_t>(ws_mib) * 1024ULL * 1024ULL;
-        const std::size_t ctx_bytes = (i < per_device_ctx_bytes.size())
+        // RE-ANCHOR the context figure HERE, not at the pre-carve measurement
+        // above. per_device_ctx_bytes was taken before the Dispatcher existed —
+        // but the Dispatcher ctor (line ~1335) eager-loads and WARMS the pinned
+        // taggers, and that first forward makes the driver materialise cubins /
+        // cuDNN plans / graph internals OUTSIDE any allocator (~1.5 GiB for
+        // JTP-3 on a 5070). Storing the stale pre-tagger number modeled the
+        // card as if that startup work never happened, and the foreign-fence
+        // watchdog then reported our own tagger as FOREIGN DRIFT every 2
+        // minutes. Everything driver-side that startup has cost by THIS point
+        // is total − free − carve: measure that and keep whichever figure is
+        // larger (a failed query falls back to the early number).
+        std::size_t ctx_bytes = (i < per_device_ctx_bytes.size())
             ? per_device_ctx_bytes[i] : 0;
+        {
+            const auto* ar = fb::FbCudaAllocator::instance().arena(
+                enabled_cuda_index[i]);
+            const std::size_t carve =
+                (ar != nullptr && ar->carved()) ? ar->span().bytes : 0;
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaSetDevice(enabled_cuda_index[i]) == cudaSuccess &&
+                cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                total_b > free_b + carve) {
+                ctx_bytes = std::max(ctx_bytes, total_b - free_b - carve);
+            }
+        }
         g.set_reserved_overhead(cudnn_ws_bytes, ctx_bytes);
-        spdlog::info("gpu[{}] reserved overhead: cuDNN={:.0f} MiB, CUDA ctx={:.0f} MiB",
+        spdlog::info("gpu[{}] reserved overhead: cuDNN={:.0f} MiB, CUDA ctx+startup={:.0f} MiB "
+                     "(re-anchored post tagger warmup)",
                      i, cudnn_ws_bytes / (1024.0 * 1024.0),
                      ctx_bytes / (1024.0 * 1024.0));
 

@@ -395,6 +395,19 @@ bool CardResidency::pin(TenantId t) {
     return true;
 }
 
+// Retirement is a THREE-STATE answer and callers need all three: absent (the
+// row is gone -- reload), retiring (the hook is running -- wait, the answer is
+// about to change), live (pinnable). Collapsing the last two into pin()'s
+// single false is what made the pin-or-retry loop useless: it re-asked the same
+// question three times inside one millisecond, before the hook it was racing
+// could possibly have finished.
+bool CardResidency::is_retiring(TenantId t) const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    return it != s.rows.end() && it->second.retiring;
+}
+
 void CardResidency::unpin(TenantId t) {
     std::string tenant;
     {

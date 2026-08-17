@@ -203,6 +203,15 @@ public:
     // takes no pin at all, and the caller must not record one: releasing a pin
     // that never landed is how "unpin found no row" stopped meaning anything.
     [[nodiscard]] bool pin(TenantId t);
+    // True only while a row for t EXISTS and its unload hook is in flight.
+    //
+    // The distinction a missed pin cannot make on its own: pin() returns false
+    // both for a stale token (row long gone -- reload and move on) and for a
+    // row whose retirement is happening RIGHT NOW. Only the second is worth
+    // waiting on, and waiting is the difference between a retry that acquires
+    // something new and one that spins on the same doomed row. See
+    // await_retire in sdxl_component_owner.cpp.
+    [[nodiscard]] bool is_retiring(TenantId t) const;
     // Occupancy generation of this token's slot, 0 if it holds none (a
     // band-backed component, or a row with no slot). Used by TenancyPins to
     // detect a refill that happened under a live stage.

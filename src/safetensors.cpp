@@ -24,10 +24,11 @@
 
 namespace foxburrow {
 
-// When false (DEFAULT), a loaded model's data section is left in its mmap
-// The data section stays in its mmap (OS page-cache / ZFS-ARC backed,
-// pageable); every H2D copy runs from pageable memory through the
-// PinnedStagingRing. No per-model page-locking at all.
+// A SafetensorsFile is a RAM-resident copy of a file's data section, not a
+// view of the file. open() reads everything into a buffer this object owns and
+// closes the descriptor before returning; no fd and no mmap survive it. H2D
+// copies run out of that buffer through the PinnedStagingRing (or, after
+// pin_host(), straight from it).
 
 namespace {
 
@@ -43,60 +44,104 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
     self->source_path_ = path;
     const auto t_start = std::chrono::steady_clock::now();
 
-    self->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (self->fd_ < 0) throw_errno("open(" + path.string() + ")");
+    // OPEN ONLY WHILE READING. The descriptor's entire life is the read below:
+    // it is opened here, the bytes are copied into memory WE own, and it is
+    // closed before this function returns. No descriptor and no mapping outlive
+    // open(), so a retained SafetensorsFile costs zero file handles no matter
+    // how many of them the daemon keeps (prod 2026-08-16: 50 retained handles to
+    // one VAE, 35 to a single LoRA, 1022/1024 used, every job failing "Too many
+    // open files").
+    //
+    // WE DO NOT RELY ON THE PAGE CACHE. The previous design mmap'd the file and
+    // let the kernel serve tensor reads as faults, which made every consumer's
+    // correctness and speed depend on cache residency we neither own nor
+    // control. The data section is now copied into our own buffer IN FULL before
+    // anything reads a tensor out of it. Streaming means streaming TO THE GPU,
+    // out of that buffer -- never a stream that faults back into host RAM behind
+    // our back.
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) throw_errno("open(" + path.string() + ")");
+    struct FdCloser {
+        int fd;
+        ~FdCloser() { if (fd >= 0) ::close(fd); }
+    } fd_closer{fd};
 
     struct stat st{};
-    if (::fstat(self->fd_, &st) < 0) throw_errno("fstat");
+    if (::fstat(fd, &st) < 0) throw_errno("fstat");
     self->map_size_ = static_cast<std::size_t>(st.st_size);
 
     if (self->map_size_ < 8) {
         throw std::runtime_error("File too small to be a safetensors archive: " + path.string());
     }
 
-    // Hint the kernel: we will read this file sequentially front-to-back and
-    // then never again — readahead aggressively, evict pages after we drain
-    // them so we don't blow out the page cache with a 7 GB file.
-    ::posix_fadvise(self->fd_, 0, self->map_size_, POSIX_FADV_SEQUENTIAL);
-    ::posix_fadvise(self->fd_, 0, self->map_size_, POSIX_FADV_WILLNEED);
+    // One sequential front-to-back pass. No WILLNEED: we are not asking the
+    // kernel to cache anything for us, we are reading the bytes ourselves.
+    ::posix_fadvise(fd, 0, static_cast<off_t>(self->map_size_), POSIX_FADV_SEQUENTIAL);
 
     const auto t_after_open = std::chrono::steady_clock::now();
 
-    self->map_ = ::mmap(nullptr, self->map_size_, PROT_READ, MAP_SHARED, self->fd_, 0);
-    if (self->map_ == MAP_FAILED) {
-        self->map_ = nullptr;
-        throw_errno("mmap");
-    }
-
-    // Sequential — we're about to stream the whole file front-to-back into
-    // a pinned buffer. MADV_SEQUENTIAL turns on aggressive readahead.
-    ::madvise(self->map_, self->map_size_, MADV_SEQUENTIAL);
-    const auto t_after_mmap = std::chrono::steady_clock::now();
-
-    const auto* bytes = static_cast<const std::byte*>(self->map_);
+    // pread until the requested range is fully in `dst`. A short read is normal
+    // on large requests and is NOT an error; treating one as complete is how a
+    // silently truncated tensor reaches a forward pass.
+    const auto read_exact = [&](void* dst, std::size_t n, off_t off) {
+        auto* p = static_cast<std::byte*>(dst);
+        std::size_t done = 0;
+        while (done < n) {
+            const ssize_t got = ::pread(fd, p + done, n - done,
+                                        off + static_cast<off_t>(done));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                throw_errno("pread(" + path.string() + ")");
+            }
+            if (got == 0)
+                throw std::runtime_error("unexpected EOF reading " + path.string());
+            done += static_cast<std::size_t>(got);
+        }
+    };
 
     // Header length: 8 bytes little-endian u64.
     std::uint64_t header_len = 0;
-    std::memcpy(&header_len, bytes, sizeof(header_len));
+    read_exact(&header_len, sizeof(header_len), 0);
     if (header_len > self->map_size_ - 8) {
         throw std::runtime_error("safetensors header length exceeds file size");
     }
 
     // Parse JSON header.
-    const char* header_begin = reinterpret_cast<const char*>(bytes + 8);
+    std::string header_buf(static_cast<std::size_t>(header_len), '\0');
+    read_exact(header_buf.data(), header_buf.size(), 8);
     nlohmann::json header;
     try {
-        header = nlohmann::json::parse(header_begin, header_begin + header_len);
+        header = nlohmann::json::parse(header_buf.begin(), header_buf.end());
     } catch (const nlohmann::json::parse_error& e) {
         throw std::runtime_error(std::string("safetensors header JSON parse error: ") + e.what());
     }
 
-    const std::byte* mmap_data_section = bytes + 8 + header_len;
-    const std::size_t data_section_bytes = self->map_size_ - 8 - header_len;
-    // Initially point at mmap; we'll redirect to the pinned buffer after the copy.
-    self->data_section_ = mmap_data_section;
-
     const auto t_after_header = std::chrono::steady_clock::now();
+
+    // THE DATA SECTION, IN FULL, IN RAM WE OWN, BEFORE ANYONE READS A TENSOR.
+    // Every TensorEntry::data below points in here, so once this returns the
+    // file is finished with -- materialize(), materialize_ready() and the
+    // block-streamers all read RAM, never a page fault, never the disk.
+    const std::size_t data_section_bytes =
+        self->map_size_ - 8 - static_cast<std::size_t>(header_len);
+    if (data_section_bytes > 0) {
+        self->resident_buffer_ = std::malloc(data_section_bytes);
+        if (self->resident_buffer_ == nullptr)
+            throw std::runtime_error(
+                "out of memory reserving " + std::to_string(data_section_bytes) +
+                " bytes of host RAM for " + path.string());
+        self->resident_size_ = data_section_bytes;
+        read_exact(self->resident_buffer_, data_section_bytes,
+                   static_cast<off_t>(8 + header_len));
+    }
+    self->data_section_ = static_cast<const std::byte*>(self->resident_buffer_);
+
+    // DONE WITH THE FILE. Closed here rather than at scope exit so the handle is
+    // not held across index construction below.
+    ::close(fd);
+    fd_closer.fd = -1;
+
+    const auto t_after_data = std::chrono::steady_clock::now();
     {   // Phase breakdown for the open. These four timestamps had lost their log
         // line and sat unread (four -Wunused-but-set warnings that only surfaced
         // when this TU was next recompiled). Restored rather than deleted: which
@@ -104,36 +149,17 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
         // parse on a multi-GiB file, and that is exactly what gets asked when a
         // cold load is unexpectedly expensive.
         using ms = std::chrono::duration<double, std::milli>;
-        spdlog::debug("safetensors[{}]: open={:.1f} ms mmap={:.1f} ms header={:.1f} ms "
-                      "(total {:.1f} ms, {:.1f} MiB)",
+        const double read_ms = ms(t_after_data - t_after_header).count();
+        spdlog::debug("safetensors[{}]: open={:.1f} ms header={:.1f} ms read={:.1f} ms "
+                      "(total {:.1f} ms, {:.1f} MiB, {:.2f} GB/s)",
                       self->debug_name_,
                       ms(t_after_open   - t_start).count(),
-                      ms(t_after_mmap   - t_after_open).count(),
-                      ms(t_after_header - t_after_mmap).count(),
-                      ms(t_after_header - t_start).count(),
-                      self->map_size_ / (1024.0 * 1024.0));
+                      ms(t_after_header - t_after_open).count(),
+                      read_ms,
+                      ms(t_after_data   - t_start).count(),
+                      self->map_size_ / (1024.0 * 1024.0),
+                      read_ms > 0.0 ? (data_section_bytes / 1e6) / read_ms : 0.0);
     }
-
-    // The mmap is a TRANSIENT read source, not a cache. The model cache is the
-    // LOADED, post-math tensors (materialize_ready -> our malloc, evicted only by
-    // the FileCache LRU, never by the kernel) — not the on-disk file.
-    // materialize_ready FADV_DONTNEEDs each range right after consuming it, so the
-    // raw bytes never accumulate in RAM: no raw+converted double-cache, and the
-    // discarded parts (e.g. the embedded VAE when a standalone override is
-    // configured) are never cached at all. data_section_ already points at the
-    // mmap (set above); hint sequential readahead so the first cold materialize
-    // streams from disk instead of seeking.
-    //
-    // The page-locked alternative to this — pin_model_cache: cudaHostAlloc the
-    // whole data section plus a bilateral NUMA mirror — has been REMOVED. It was
-    // off by default and had been for a long time, so all of it was dead code. It
-    // was also the wrong trade: a host memcpy runs at ~15 GB/s against a ~5.7 GB/s
-    // PCIe ceiling, so copying from pageable cache into a small pinned staging
-    // buffer is fully hidden by double-buffering. Pinning the whole cache bought
-    // no throughput while locking tens of GB away from the page cache and ZFS ARC
-    // that make the NEXT cold load fast. Pin the transfer WINDOW
-    // (PinnedStagingRing), never the cache.
-    ::madvise(self->map_, self->map_size_, MADV_WILLNEED);
 
     self->index_.reserve(header.size());
     for (auto it = header.begin(); it != header.end(); ++it) {
@@ -210,29 +236,33 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
 }
 
 SafetensorsFile::~SafetensorsFile() {
-    if (resident_buffer_) {
-        std::free(resident_buffer_);
-    }
-    if (map_ && map_ != MAP_FAILED) {
+    // Nothing to unmap and nothing to close: open() returns with the descriptor
+    // already closed and no mapping ever created. The data buffer is the only
+    // resource this object owns.
+    if (resident_buffer_ != nullptr) {
+        // Unregister BEFORE freeing. The old order freed first and unregistered
+        // after, which was undefined the moment the registration moved onto this
+        // buffer (it used to name the mapping, which outlived the free).
         if (host_registered_) {
-            cudaHostUnregister(map_);
+            cudaHostUnregister(resident_buffer_);
+            host_registered_ = false;
         }
-        ::munmap(map_, map_size_);
-    }
-    if (fd_ >= 0) {
-        ::close(fd_);
+        std::free(resident_buffer_);
+        resident_buffer_ = nullptr;
     }
 }
 
 bool SafetensorsFile::pin_host() {
     if (host_registered_) return true;
-    if (!map_ || map_ == MAP_FAILED) return false;
+    // Page-locks OUR data buffer. It used to register the mapping; there is no
+    // mapping now, and the buffer is the only thing an upload ever reads from.
+    if (resident_buffer_ == nullptr || resident_size_ == 0) return false;
     const auto t0 = std::chrono::steady_clock::now();
-    if (auto e = cudaHostRegister(map_, map_size_, cudaHostRegisterDefault);
+    if (auto e = cudaHostRegister(resident_buffer_, resident_size_, cudaHostRegisterDefault);
         e != cudaSuccess) {
         cudaGetLastError();   // clear the sticky error; the pageable path still works
         spdlog::warn("[safetensors] cudaHostRegister({} MiB) failed: {} — "
-                     "uploads stay pageable", map_size_ / (1024 * 1024),
+                     "uploads stay pageable", resident_size_ / (1024 * 1024),
                      cudaGetErrorString(e));
         return false;
     }
@@ -240,7 +270,7 @@ bool SafetensorsFile::pin_host() {
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
     spdlog::info("[safetensors] page-locked {} MiB of {} in {:.0f} ms",
-                 map_size_ / (1024 * 1024), source_path_.filename().string(), ms);
+                 resident_size_ / (1024 * 1024), source_path_.filename().string(), ms);
     return true;
 }
 
@@ -260,126 +290,17 @@ std::size_t SafetensorsFile::sum_bytes_with_prefix(std::string_view prefix) cons
 }
 
 void SafetensorsFile::prefetch_data() {
-    // When the data already lives in an owned buffer (pinned / resident
-    // pageable copy filled by pread at open), the bytes are already in RAM
-    // — nothing to do.
-    if (resident_buffer_) return;
-    if (!data_section_ || map_size_ <= 8) return;
-
-    // Compute data section size. data_section_ points 8+header_len bytes
-    // into the mmap, but we don't have header_len cached on `this` — derive
-    // from the offset.
-    const auto* base = static_cast<const std::byte*>(map_);
-    const std::ptrdiff_t data_off = data_section_ - base;
-    if (data_off < 0 || static_cast<std::size_t>(data_off) >= map_size_) return;
-    const std::size_t data_bytes = map_size_ - static_cast<std::size_t>(data_off);
-
-    // DISK vs PAGE-CACHE, told apart. The throughput this function used to
-    // print divided the whole data section by wall time, so a file already
-    // hot in RAM read as "6 GB/s" and a cold one from the same array as
-    // "0.3 GB/s" -- one number, two unrelated things, and no way to answer
-    // "is the storage the bottleneck" from the log. mincore() reports which
-    // pages are resident BEFORE we touch them, so the read is split into
-    // cold bytes (genuinely fetched from the device) and warm bytes (served
-    // from cache), and the GB/s below is the COLD figure -- comparable
-    // straight against a drive spec. Measured on maltose (7-wide RAIDZ2 of
-    // 12 Gb SAS SSDs): 0.27-0.56 GB/s cold, a 6.5 GiB checkpoint in 12-25 s.
+    // NOTHING TO DO, BY CONSTRUCTION. open() reads the entire data section into
+    // resident_buffer_ before it returns, so by the time any caller can reach
+    // this method every byte is already in RAM we own. This used to be the
+    // pread-through-the-page-cache warmup that made the first materialise fast;
+    // the design that needed it -- an mmap faulted on demand -- is gone. The
+    // disk-throughput instrumentation it carried moved into open(), where the
+    // read actually happens now.
     //
-    // A page's residency is a byte-in-a-vector after the syscall; the probe
-    // costs ~one bit per 4 KiB page (1.6 MiB of vector for a 6.5 GiB file),
-    // and it runs once per cold load. Failure of the probe (ENOMEM on a huge
-    // mapping, EINVAL on an unaligned base) just leaves cold_bytes at 0 and
-    // the report says so rather than inventing a split.
-    std::size_t cold_bytes = 0;
-    bool probed = false;
-    {
-        const long pg = ::sysconf(_SC_PAGESIZE);
-        if (pg > 0) {
-            const std::uintptr_t page = static_cast<std::uintptr_t>(pg);
-            const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(data_section_) & ~(page - 1);
-            const std::uintptr_t end   = reinterpret_cast<std::uintptr_t>(data_section_) + data_bytes;
-            const std::size_t npages = (end - start + page - 1) / page;
-            std::vector<unsigned char> vec(npages);
-            if (::mincore(reinterpret_cast<void*>(start), end - start, vec.data()) == 0) {
-                probed = true;
-                std::size_t resident = 0;
-                for (const unsigned char v : vec) resident += (v & 1u);
-                const std::size_t resident_bytes = std::min(data_bytes, resident * page);
-                cold_bytes = data_bytes - resident_bytes;
-            }
-        }
-    }
-
-    // pread the data section linearly into a small reusable bounce buffer.
-    // This forces a sequential disk read at native bandwidth (the kernel
-    // serves it from the pool's prefetcher) and populates the page cache,
-    // so subsequent mmap reads during materialize_ready hit RAM. We discard
-    // the bounce buffer — we don't need to OWN the bytes, just need the
-    // kernel page cache hot. ~64 MiB chunks balance syscall overhead vs
-    // stack footprint.
-    const auto t0 = std::chrono::steady_clock::now();
-    constexpr std::size_t kChunk = 64ULL * 1024 * 1024;
-    std::vector<std::byte> bounce(kChunk);
-    std::size_t done = 0;
-    while (done < data_bytes) {
-        const std::size_t want = std::min(kChunk, data_bytes - done);
-        const ssize_t got = ::pread(fd_, bounce.data(), want,
-                                    static_cast<off_t>(data_off + done));
-        if (got <= 0) {
-            spdlog::warn("safetensors[{}] prefetch_data: pread stalled at {}/{} (errno={})",
-                         source_path_.filename().string(),
-                         done, data_bytes, errno);
-            break;
-        }
-        done += static_cast<std::size_t>(got);
-    }
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0).count();
-    const double secs = ms / 1000.0;
-    // Wall throughput (whatever mix of disk and cache this call saw) and the
-    // cold-only figure, which is the one that means "how fast is the storage".
-    // A read that was >90% warm has no meaningful disk number; say so instead
-    // of printing a cache-hit rate as if it were device bandwidth.
-    const double wall_gbps = ms > 0 ? (done / 1e9) / secs : 0.0;
-    const bool mostly_cold = probed && data_bytes > 0 && cold_bytes * 10 >= data_bytes * 9;
-    const double disk_gbps = (probed && ms > 0 && cold_bytes > 0)
-        ? (std::min(cold_bytes, done) / 1e9) / secs : 0.0;
-    // PROCESS-WIDE running totals of the COLD reads only, so the log answers
-    // "how much did this burrow pull off disk since boot, and at what rate"
-    // without a script over every per-file line. Warm reads are excluded --
-    // they say nothing about the storage.
-    static std::atomic<std::uint64_t> g_cold_bytes{0};
-    static std::atomic<std::uint64_t> g_cold_ms{0};
-    static std::atomic<std::uint64_t> g_cold_files{0};
-    if (mostly_cold) {
-        g_cold_bytes.fetch_add(std::min(cold_bytes, done), std::memory_order_relaxed);
-        g_cold_ms.fetch_add(static_cast<std::uint64_t>(ms), std::memory_order_relaxed);
-        g_cold_files.fetch_add(1, std::memory_order_relaxed);
-    }
-    const auto agg_b  = g_cold_bytes.load(std::memory_order_relaxed);
-    const auto agg_ms = g_cold_ms.load(std::memory_order_relaxed);
-    const double agg_gbps = agg_ms > 0 ? (agg_b / 1e9) / (agg_ms / 1000.0) : 0.0;
-    if (!probed) {
-        spdlog::info("safetensors[{}] prefetch_data: {:.2f} GiB in {} ms ({:.2f} GB/s wall; "
-                     "cold/warm split unavailable) — bytes now in page cache",
-                     source_path_.filename().string(),
-                     done / (1024.0 * 1024.0 * 1024.0), ms, wall_gbps);
-    } else if (mostly_cold) {
-        spdlog::info("safetensors[{}] prefetch_data: {:.2f} GiB COLD in {} ms — DISK {:.2f} GB/s "
-                     "(process cold total {:.1f} GiB over {} file(s) @ {:.2f} GB/s) — bytes now in page cache",
-                     source_path_.filename().string(),
-                     done / (1024.0 * 1024.0 * 1024.0), ms, disk_gbps,
-                     agg_b / (1024.0 * 1024.0 * 1024.0),
-                     g_cold_files.load(std::memory_order_relaxed), agg_gbps);
-    } else {
-        spdlog::info("safetensors[{}] prefetch_data: {:.2f} GiB in {} ms ({:.2f} GB/s wall; "
-                     "{:.1f}% warm from page cache, {:.2f} GiB cold{}) — bytes now in page cache",
-                     source_path_.filename().string(),
-                     done / (1024.0 * 1024.0 * 1024.0), ms, wall_gbps,
-                     100.0 * (data_bytes - cold_bytes) / static_cast<double>(data_bytes),
-                     cold_bytes / (1024.0 * 1024.0 * 1024.0),
-                     cold_bytes > 0 ? fmt::format(" @ {:.2f} GB/s disk", disk_gbps) : std::string{});
-    }
+    // Kept as a callable no-op so the disk-loader gate's callers need no change:
+    // "prefetch under the gate, materialise outside it" is still the sequence,
+    // it is just that the prefetch has already happened.
 }
 
 std::optional<TensorEntry> SafetensorsFile::get(std::string_view key) const {

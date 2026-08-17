@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <thread>   // await_retire polls out an in-flight retirement
 #include <unordered_set>
 
 #include "foxburrow/module_load.hpp"
@@ -361,6 +362,47 @@ namespace {
 // stays per-pipeline (its payload is unique — never shares). NOTE deviation from
 // register_load: no with_oom_recovery wrapper here (mirrors VAECache — the placement
 // reservation covers the load; a true OOM propagates to the caller's recovery).
+
+// WAIT OUT AN IN-FLIGHT RETIREMENT before retrying a missed load pin.
+//
+// The bug this fixes (prod 2026-08-16: maltose 8,124 misses, every one of them
+// bouncing a job back to the bot as retryable). CardResidency::forget() sets
+// retiring=true, drops the row lock, runs the owner's unload hook, and only
+// THEN erases the row. pin() refuses a retiring row, and copy_on() keeps
+// handing back that same row for as long as it exists — so the retry loop
+// re-acquired the identical doomed token and burned all three attempts inside
+// a single millisecond (the logs show three (N of 3) lines sharing one
+// timestamp to the ms), then threw. The retry was structurally incapable of
+// succeeding: nothing it did could change the answer in the time it allowed.
+//
+// Waiting makes the retry mean something, and BOTH ways the hook can end are
+// good outcomes for us:
+//   released  -> the row is erased, copy_on materialises a fresh copy, and the
+//                new row's pin lands.
+//   declined  -> the owner still holds the module, retiring goes back to false,
+//                and the SAME token becomes pinnable again.
+// Absent (already erased) returns immediately — that is the stale-token case,
+// which wants a reload, not a wait.
+//
+// Bounded because an unload hook is not required to be prompt and a wedged one
+// must not wedge a stage. On expiry we retry anyway: the caller still has its
+// attempt budget, and a genuinely stuck row will exhaust it and fail retriable,
+// which is the honest answer.
+void await_retire(int dev, TenantId t) {
+    using namespace std::chrono;
+    constexpr auto kBudget = milliseconds(2000);
+    constexpr auto kPoll   = milliseconds(2);
+    const auto deadline = steady_clock::now() + kBudget;
+    CardResidency& r = residency_of(dev);
+    if (!r.is_retiring(t)) return;
+    while (steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(kPoll);
+        if (!r.is_retiring(t)) return;
+    }
+    spdlog::warn("[residency] dev={} token={} still retiring after {} ms — "
+                 "retrying anyway", dev, static_cast<unsigned long long>(t),
+                 kBudget.count());
+}
 }  // namespace
 
 CLIPLEncoder& SDXLPipeline::get_clip_l() {
@@ -419,6 +461,7 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         throw std::runtime_error(
             "CLIP_L weights displaced during load (slot refilled by a "
             "concurrent load) — retriable, reload on retry");
+    await_retire(device_.index(), tok_clip_l_);
     release_clip_handles();
   }
 }
@@ -464,6 +507,7 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         throw std::runtime_error(
             "CLIP_G weights displaced during load (slot refilled by a "
             "concurrent load) — retriable, reload on retry");
+    await_retire(device_.index(), tok_clip_g_);
     release_clip_handles();
   }
 }
@@ -538,7 +582,11 @@ SDXLUNet& SDXLPipeline::get_unet() {
                     "UNet weights displaced during load (slot refilled by a "
                     "concurrent load) — retriable, reload on retry");
             // NOT published: `copy` destructs here, the master re-materialises
-            // on the next pass, and the fresh row's pin can land.
+            // on the next pass, and the fresh row's pin can land -- but only
+            // AFTER the retirement we just lost to has actually finished.
+            // Without the wait, copy_on() hands back this very row again and
+            // the loop spins out its whole budget inside one millisecond.
+            await_retire(device_.index(), copy.token());
             continue;
         }
         // Publish under life_->m — the LoRA unload hook reads these exact
@@ -575,6 +623,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
                 throw std::runtime_error(
                     "UNet weights displaced during load (slot refilled by a "
                     "concurrent load) — retriable, reload on retry");
+            await_retire(device_.index(), tok_unet_);
             release_unet_handle();
             continue;
         }
@@ -641,6 +690,7 @@ AutoencoderKL SDXLPipeline::get_vae() {
         throw std::runtime_error(
             "VAE weights displaced during load (slot refilled by a "
             "concurrent load) — retriable, reload on retry");
+    await_retire(device_.index(), tok_vae_);
     tok_vae_ = kNoTenant;   // stale token names nothing we own
   }
 }

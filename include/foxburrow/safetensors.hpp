@@ -15,18 +15,21 @@
 namespace foxburrow {
 
 // A single tensor entry parsed from a safetensors file header.
-// Points into the mmap'd data region of the owning SafetensorsFile.
+// Points into the owning SafetensorsFile's RAM-resident data buffer.
 struct TensorEntry {
     std::string dtype;             // raw safetensors string, e.g. "F16", "BF16"
     std::vector<int64_t> shape;
-    const std::byte* data;         // start of tensor bytes (in mmap region)
+    const std::byte* data;         // start of tensor bytes (in resident buffer)
     std::size_t bytes;             // length in bytes
 };
 
-// Read-only view of a safetensors file backed by mmap.
+// A safetensors file's data section, read IN FULL into host RAM this object
+// owns. The file descriptor is opened, read, and closed inside open(); nothing
+// is mmap'd and no handle outlives the constructor. Consumers stream from this
+// buffer to the GPU; they never touch the file again.
 //
 // Thread-safety: const methods are safe to call concurrently after construction.
-// The mmap region lives as long as the SafetensorsFile, so torch::Tensors
+// The buffer lives as long as the SafetensorsFile, so torch::Tensors
 // materialized from it must not outlive the file. To enforce, materialize()
 // returns a tensor whose deleter retains a shared_ptr<SafetensorsFile>.
 //
@@ -108,7 +111,7 @@ public:
     // Optional __metadata__ JSON object if present (key/value strings).
     const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
 
-    // Total bytes of the mmap'd file.
+    // Total bytes of the source file (header + data).
     std::size_t file_size() const { return map_size_; }
 
     // Number of tensor entries (excludes __metadata__).
@@ -121,18 +124,15 @@ public:
 private:
     SafetensorsFile() = default;
 
-    int fd_ = -1;
-    void* map_ = nullptr;
-    std::size_t map_size_ = 0;
+    std::size_t map_size_ = 0;          // whole-file size (header + data), for file_size()
     bool host_registered_ = false;
 
     std::string debug_name_;
     std::filesystem::path source_path_;
 
-    // Resident pageable cache of the data section. Filled once with a single
-    // pread() pass at open() so the bytes are actually in RAM — parsed once,
-    // never re-read — without page-locking. NULL on the mmap-only path. Freed in
-    // the destructor.
+    // THE data section: filled by one pread() pass in open(), owned here, freed
+    // in the destructor. Every TensorEntry::data points into it. Always set for
+    // a file with a non-empty data section.
     void* resident_buffer_ = nullptr;
     std::size_t resident_size_ = 0;
 

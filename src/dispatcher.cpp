@@ -1854,6 +1854,12 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         } else {
             bundle.text_encoder = ModelSource(foxburrow::h3_text_path());
         }
+        // Say which one, every job. "Which encoder did this clip use" was
+        // unanswerable from the log (the load line prints the label, and an
+        // embedding-cache hit prints nothing at all).
+        spdlog::info("[h3] text encoder for this job: {} ({})",
+                     bundle.text_encoder.path().filename().string(),
+                     req.text_encoder_override.empty() ? "INI default" : "per-request override");
         bundle.vae          = ModelSource(foxburrow::h3_video_vae_path());
         bundle.audio_vae    = ModelSource(foxburrow::h3_audio_vae_path());
     } else if (family == ModelFamily::LTX) {

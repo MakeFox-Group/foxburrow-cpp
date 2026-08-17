@@ -1295,7 +1295,13 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                                     const torch::Tensor& text_tags,
                                     const torch::Tensor& cond_rows) {
     torch::NoGradGuard ng;
-    set_stage_model(h3_dit_path().filename().string());
+    // Name the DiT this job ACTUALLY samples with: the bundle's primary is the
+    // registry entry the request named (w4a8_mixed, nvfp4, ...). This used to
+    // report h3_dit_path() -- the hard-coded nvfp4 default -- so every
+    // queue_stages DIT_SAMPLE row said "nvfp4" while the job ran w4a8_mixed
+    // (verified against the load path: load_dit reads bundle_.primary).
+    set_stage_model((bundle_.primary ? bundle_.primary.path() : h3_dit_path())
+                        .filename().string());
     // RELEASE THE TEXT ENCODER before the DiT lands. The conditioning tensors
     // are already in hand (they are this stage's inputs); the encoder will not
     // run again this job, but its handle keeps the unload hook DECLINING every

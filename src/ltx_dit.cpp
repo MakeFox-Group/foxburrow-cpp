@@ -918,53 +918,31 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
     // master exists. A miss against a present master is a REAL miss -- falling
     // back to the file would silently reintroduce the disk read the master
     // exists to remove and hide a mis-built master.
+    // ONE source abstraction (weight_source.hpp) -- master first, file only
+    // when there is no master. This used to be a private struct here that
+    // duplicated WeightSource line for line; two copies of a hot per-block
+    // lookup are two places for the same bug. The thin adapter keeps the
+    // call sites below (S.has / S.raw / S.ready with value-typed Info)
+    // exactly as they were.
     struct Src {
-        SafetensorsFile* f; const foxburrow::Weights* h;
+        WeightSource ws;
         struct Info {
             bool                 ok = false;
             std::vector<int64_t> shape;
-            std::string          dtype;      // safetensors spelling, e.g. "U8"
+            std::string          dtype;
             explicit operator bool() const { return ok; }
         };
-        static std::string st_dtype(c10::ScalarType t) {
-            switch (t) {
-                case torch::kUInt8:         return "U8";
-                case torch::kFloat8_e4m3fn: return "F8_E4M3";
-                case torch::kBFloat16:      return "BF16";
-                case torch::kFloat16:       return "F16";
-                case torch::kFloat32:       return "F32";
-                default:                    return "OTHER";
-            }
-        }
         Info has(const std::string& k) const {
             Info o;
-            if (h) {
-                const torch::Tensor* t = h->get(k);
-                if (!t || !t->defined()) return o;
-                o.ok = true;
-                o.shape.assign(t->sizes().begin(), t->sizes().end());
-                o.dtype = st_dtype(t->scalar_type());
-                return o;
-            }
-            if (auto e = f->get(k)) {
-                o.ok = true;
-                o.shape.assign(e->shape.begin(), e->shape.end());
-                o.dtype = e->dtype;
-            }
+            if (auto e = ws.get(k)) { o.ok = true; o.shape = e->shape; o.dtype = e->dtype; }
             return o;
         }
-        torch::Tensor raw(const std::string& k) const {
-            if (!h) return f->materialize(k);
-            const torch::Tensor* t = h->get(k);
-            return t ? *t : torch::Tensor{};
-        }
+        torch::Tensor raw(const std::string& k) const { return ws.materialize(k); }
         torch::Tensor ready(const std::string& k, c10::ScalarType dt) const {
-            if (!h) return f->materialize_ready(k, dt);
-            const torch::Tensor* t = h->get(k);
-            return t ? t->to(dt) : torch::Tensor{};
+            return ws.materialize_ready(k, dt);
         }
-    } S{f, stream_host_.get()};
-    TORCH_CHECK(S.h != nullptr || S.f != nullptr, "ltx-dit load_block: no source");
+    } S{WeightSource(stream_host_.get(), f)};
+    TORCH_CHECK(stream_host_ || f != nullptr, "ltx-dit load_block: no source");
 
     torch::NoGradGuard ng;
     const std::string P = "model.diffusion_model.";

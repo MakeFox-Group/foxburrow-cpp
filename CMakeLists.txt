@@ -516,6 +516,19 @@ target_compile_options(replay_harness PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
+# convrot_check — the int8-ConvRot row quantiser's two kernels (whole-row smem
+# fast path vs the grouped large-K path) must be byte-identical, and both must
+# match a scalar reference. Needs a CUDA device; links the core like layout_check.
+add_executable(convrot_check tools/convrot_check.cpp)
+target_link_libraries(convrot_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(convrot_check PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
 
 # SageAttention3 (see src/sage/sage3/CMakeLists.txt for why it is its own
 # target: compute_120a). Objects are linked into the daemon; the driver

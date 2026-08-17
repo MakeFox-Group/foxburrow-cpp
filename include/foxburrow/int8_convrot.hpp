@@ -101,6 +101,12 @@ inline int64_t convrot_group_from_json(const char* data, std::size_t len,
 std::pair<torch::Tensor, torch::Tensor>
 rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size = kGroupSize);
 
+// TEST HOOK. Force the grouped (large-K, two-pass) quantise kernel regardless
+// of whether the row would fit whole-row shared memory, so the two kernels can
+// be run on the same input and diffed. Off by default; nothing in production
+// sets it. See tools/convrot_check.cpp.
+void set_convrot_force_grouped(bool on);
+
 // y = (x @ R) @ W^T * (row_scale (x) col_scale) + bias
 //
 // `weight` is the stored I8 [N, K] (already rotated offline), `weight_scale` its

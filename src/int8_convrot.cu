@@ -29,6 +29,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -39,6 +40,10 @@ namespace foxburrow::int8cr {
 namespace {
 
 constexpr int kThreads = 256;
+// The grouped (large-K) quantise kernel maps ONE thread to ONE element of a
+// 256-wide ConvRot group and loads a whole group per iteration; both facts
+// require this equality. Compile-time so it cannot drift silently.
+static_assert(kThreads == kGroupSize, "convrot grouped kernel assumes kThreads == kGroupSize");
 
 // One radix-4 butterfly against the REGULAR Hadamard h4:
 //
@@ -87,6 +92,57 @@ __device__ __forceinline__ float from_f<float>(float v) { return v; }
 // carrying 8 mantissa bits through four accumulate stages before an 8-bit
 // quantisation throws away precision for nothing. The rotation is orthogonal, so
 // this cannot change magnitudes; it only stops rounding from compounding.
+// Per-group ConvRot on one 256-float tile held in shared memory. The transform
+// is a Kronecker product of four radix-4 stages and is INDEPENDENT per 256-wide
+// group -- only the row's absmax couples groups -- which is what makes the
+// large-K path below possible without staging the whole row.
+__device__ __forceinline__ void convrot_group_tile(float* tile) {
+    #pragma unroll
+    for (int stride = 1; stride <= 64; stride <<= 2) {
+        // 64 quads per group; each of the first 64 threads takes one.
+        if (threadIdx.x < 64) {
+            const int r   = threadIdx.x;
+            const int lo  = r % stride;
+            const int hi  = r / stride;
+            const int base = hi * (stride << 2) + lo;
+            float a = tile[base];
+            float b = tile[base + stride];
+            float c = tile[base + 2 * stride];
+            float d = tile[base + 3 * stride];
+            butterfly4(a, b, c, d);
+            tile[base]              = a;
+            tile[base + stride]     = b;
+            tile[base + 2 * stride] = c;
+            tile[base + 3 * stride] = d;
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ float block_max(float v, float* red) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < kThreads / 32) ? red[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            w = fmaxf(w, __shfl_down_sync(0xffffffffu, w, off));
+        if (lane == 0) red[0] = w;
+    }
+    __syncthreads();
+    return red[0];
+}
+
+// One block per row, the whole row staged in dynamic shared memory (K floats).
+// This is the fast path and it is byte-identical to what shipped; it needs
+// K*4 bytes of opt-in smem, which every model here fits EXCEPT the 32B text
+// encoder's down_proj (K = 25600 -> 100 KiB), which is over sm_120's opt-in
+// ceiling (~99 KiB) and made cudaFuncSetAttribute fail with invalid argument.
 template <typename T>
 __global__ void convrot_quantize_rows_kernel(
     const T* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ scale,
@@ -107,8 +163,6 @@ __global__ void convrot_quantize_rows_kernel(
     #pragma unroll
     for (int stride = 1; stride <= 64; stride <<= 2) {
         for (int64_t t = threadIdx.x; t < quads; t += kThreads) {
-            // Decompose the quad index into (group, hi, lo) so the four members
-            // sit at lo + {0,1,2,3}*stride inside their 256-wide group.
             const int64_t per_group = 64;                 // quads per group
             const int64_t g   = t / per_group;
             const int64_t r   = t - g * per_group;
@@ -128,49 +182,75 @@ __global__ void convrot_quantize_rows_kernel(
         __syncthreads();
     }
 
-    // Normalisation: the stages computed the UNSCALED Kronecker product, and the
-    // reference matrix is divided by sqrt(256) = 16.
     constexpr float kNorm = 1.0f / 16.0f;
-
     float amax = 0.0f;
     for (int64_t i = threadIdx.x; i < K; i += kThreads) {
         const float v = row[i] * kNorm;
         row[i] = v;
         amax = fmaxf(amax, fabsf(v));
     }
-
-    // Block reduction over the row.
     __shared__ float red[kThreads / 32];
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, off));
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    if (lane == 0) red[warp] = amax;
-    __syncthreads();
-    if (warp == 0) {
-        float v = (lane < kThreads / 32) ? red[lane] : 0.0f;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
-        if (lane == 0) red[0] = v;
-    }
-    __syncthreads();
+    const float rmax = block_max(amax, red);
 
-    // Matches the reference: scale = absmax/127, floored so an all-zero row does
-    // not divide by zero.
-    const float s = fmaxf(red[0] / 127.0f, 1e-30f);
+    const float s = fmaxf(rmax / 127.0f, 1e-30f);
     if (threadIdx.x == 0) scale[m] = s;
     const float inv = 1.0f / s;
 
     int8_t* __restrict__ qr = q + m * K;
     for (int64_t i = threadIdx.x; i < K; i += kThreads) {
-        // rintf is round-half-to-EVEN, which is what torch.round does. roundf
-        // (half away from zero) would disagree with the reference on exact .5.
         const float v = fminf(fmaxf(rintf(row[i] * inv), -128.0f), 127.0f);
         qr[i] = static_cast<int8_t>(v);
     }
     (void)groups;
+}
+
+// LARGE-K path: one block per row, NO whole-row staging. Two passes over the
+// row's 256-wide groups through a single 1 KiB static tile:
+//   pass 1: transform each group, accumulate the row absmax;
+//   pass 2: transform each group AGAIN and quantise with the row scale.
+// The transform is recomputed rather than stored because storing it IS the
+// whole-row buffer this path exists to avoid. It is four radix-4 stages over
+// 256 floats per group -- trivially cheap next to the GEMM it feeds. Numerics
+// are identical to the fast path: same butterflies, same normalisation, same
+// absmax->scale->rint, in the same order per element.
+template <typename T>
+__global__ void convrot_quantize_rows_grouped_kernel(
+    const T* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ scale,
+    int64_t K, int64_t groups)
+{
+    __shared__ float tile[kGroupSize];
+    __shared__ float red[kThreads / 32];
+    const int64_t m = blockIdx.x;
+    const T* __restrict__ xr = x + m * K;
+    constexpr float kNorm = 1.0f / 16.0f;
+
+    // Pass 1: absmax over the transformed row.
+    float amax = 0.0f;
+    for (int64_t g = 0; g < groups; ++g) {
+        const int64_t base = g * kGroupSize;
+        // kThreads == kGroupSize == 256: one element per thread.
+        tile[threadIdx.x] = to_f<T>(xr[base + threadIdx.x]);
+        __syncthreads();
+        convrot_group_tile(tile);
+        amax = fmaxf(amax, fabsf(tile[threadIdx.x] * kNorm));
+        __syncthreads();
+    }
+    const float rmax = block_max(amax, red);
+    const float s = fmaxf(rmax / 127.0f, 1e-30f);
+    if (threadIdx.x == 0) scale[m] = s;
+    const float inv = 1.0f / s;
+
+    // Pass 2: recompute and quantise.
+    int8_t* __restrict__ qr = q + m * K;
+    for (int64_t g = 0; g < groups; ++g) {
+        const int64_t base = g * kGroupSize;
+        tile[threadIdx.x] = to_f<T>(xr[base + threadIdx.x]);
+        __syncthreads();
+        convrot_group_tile(tile);
+        const float v = fminf(fmaxf(rintf(tile[threadIdx.x] * kNorm * inv), -128.0f), 127.0f);
+        qr[base + threadIdx.x] = static_cast<int8_t>(v);
+        __syncthreads();
+    }
 }
 
 // acc[M,N] int32 -> out[M,N] T, applying the rank-1 rescale and bias.
@@ -243,6 +323,11 @@ bool has_int8_tensorcores(torch::Device device) {
     return p->major > 7 || (p->major == 7 && p->minor >= 5);
 }
 
+namespace {
+std::atomic<bool> g_force_grouped{false};
+}
+void set_convrot_force_grouped(bool on) { g_force_grouped.store(on, std::memory_order_relaxed); }
+
 std::pair<torch::Tensor, torch::Tensor>
 rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
     TORCH_CHECK(x.dim() == 2, "int8-convrot: expected a 2-D activation, got ", x.dim(), "-D");
@@ -262,8 +347,37 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
     const std::size_t smem = static_cast<std::size_t>(K) * sizeof(float);
     const int64_t groups = K / group_size;
 
+    // Whole-row staging needs K*4 bytes of opt-in dynamic smem. Ask the DEVICE
+    // what it allows rather than assuming: sm_120 consumer parts cap opt-in at
+    // ~99 KiB, so the 32B text encoder's K = 25600 down_proj (100 KiB) failed
+    // cudaFuncSetAttribute with "invalid argument" and killed every H3 HIGH
+    // job that selected the int8_convrot encoder. Past the ceiling, use the
+    // grouped two-pass kernel (1 KiB static smem, any K). Cached per device.
+    static std::mutex cap_mu;
+    static std::map<int, std::size_t> smem_cap;
+    std::size_t cap = 0;
+    {
+        std::lock_guard<std::mutex> lk(cap_mu);
+        auto it = smem_cap.find(xc.device().index());
+        if (it == smem_cap.end()) {
+            int v = 0;
+            if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                                       xc.device().index()) != cudaSuccess || v <= 0)
+                v = 48 * 1024;   // conservative if the query fails
+            it = smem_cap.emplace(xc.device().index(), static_cast<std::size_t>(v)).first;
+        }
+        cap = it->second;
+    }
+    const bool grouped = smem > cap || g_force_grouped.load(std::memory_order_relaxed);
+
     AT_DISPATCH_SWITCH(xc.scalar_type(), "int8_convrot_quantize",
         AT_DISPATCH_CASE(at::ScalarType::BFloat16, [&] {
+            if (grouped) {
+                convrot_quantize_rows_grouped_kernel<__nv_bfloat16><<<M, kThreads, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
+                    q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
+                return;
+            }
             auto fn = convrot_quantize_rows_kernel<__nv_bfloat16>;
             ensure_dynamic_smem(reinterpret_cast<const void*>(fn), xc.device().index(), smem);
             fn<<<M, kThreads, smem, stream>>>(
@@ -271,6 +385,12 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
                 q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
         })
         AT_DISPATCH_CASE(at::ScalarType::Half, [&] {
+            if (grouped) {
+                convrot_quantize_rows_grouped_kernel<__half><<<M, kThreads, 0, stream>>>(
+                    reinterpret_cast<const __half*>(xc.data_ptr()),
+                    q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
+                return;
+            }
             auto fn = convrot_quantize_rows_kernel<__half>;
             ensure_dynamic_smem(reinterpret_cast<const void*>(fn), xc.device().index(), smem);
             fn<<<M, kThreads, smem, stream>>>(
@@ -278,6 +398,12 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
                 q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
         })
         AT_DISPATCH_CASE(at::ScalarType::Float, [&] {
+            if (grouped) {
+                convrot_quantize_rows_grouped_kernel<float><<<M, kThreads, 0, stream>>>(
+                    xc.data_ptr<float>(),
+                    q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
+                return;
+            }
             auto fn = convrot_quantize_rows_kernel<float>;
             ensure_dynamic_smem(reinterpret_cast<const void*>(fn), xc.device().index(), smem);
             fn<<<M, kThreads, smem, stream>>>(

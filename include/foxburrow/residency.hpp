@@ -245,6 +245,12 @@ private:
 // One per CUDA device, created on first use.
 CardResidency& residency_of(int device);
 
+// Is there a LIVE residency row for `token` on `device`? False for a token whose
+// row was erased (retired and forgotten) or that never existed. This is the
+// probe a master uses to notice that a DeviceCopy it still holds has been
+// evicted underneath it -- see Model<>::ensure_locked_.
+[[nodiscard]] bool residency_row_alive(int device, std::uint64_t token);
+
 // Where ModelLoaded / ModelEvicted go. Set once at startup and cleared at
 // shutdown; null means nobody is listening, which is the correct state during
 // teardown rather than a reason to skip publishing.

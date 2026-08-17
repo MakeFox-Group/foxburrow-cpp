@@ -401,6 +401,11 @@ bool CardResidency::pin(TenantId t) {
 // single false is what made the pin-or-retry loop useless: it re-asked the same
 // question three times inside one millisecond, before the hook it was racing
 // could possibly have finished.
+bool residency_row_alive(int device, std::uint64_t token) {
+    if (device < 0 || token == 0) return false;
+    return residency_of(device).is_resident(static_cast<TenantId>(token));
+}
+
 bool CardResidency::is_retiring(TenantId t) const {
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);

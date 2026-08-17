@@ -25,6 +25,8 @@
 #include "foxburrow/shared_module_guard.hpp"   // fence_acquire/fence_release
 #include "foxburrow/weights.hpp"       // §2 Model<Module>::master_
 
+namespace foxburrow { bool residency_row_alive(int device, std::uint64_t token); }
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -861,6 +863,11 @@ public:
         std::lock_guard<std::mutex> lk(copies_mu_);
         auto it = copies_.find(slot_of(g, lane_slot));
         if (it == copies_.end() || !it->second.valid()) return {};
+        // Same staleness rule as ensure_locked_: a copy whose residency row is
+        // gone is not warm, whatever the map says. Reported cold; the next
+        // copy_on() erases and re-materialises it.
+        if (it->second.token() != 0 && !residency_row_alive(g.cuda_index(), it->second.token()))
+            return {};
         return it->second;
     }
 
@@ -891,7 +898,29 @@ private:
         // copy. Different cards never touch each other's latch.
         while (loading_.count(idx) != 0) loading_cv_.wait(lk);
         auto it = copies_.find(idx);
-        if (it != copies_.end() && it->second.valid()) return it->second;
+        if (it != copies_.end() && it->second.valid()) {
+            // A COPY IS ONLY WARM IF ITS RESIDENCY ROW IS. valid() says the copy
+            // holds a module; it says nothing about whether the arena still holds
+            // the BYTES. When residency retires and forgets the row (a refill,
+            // an eviction whose unload hook could not reach this map) the copy
+            // here becomes a stale handle to a dead token: every copy_on() hands
+            // it back, every pin() on its token refuses, and a pin-or-retry loop
+            // spins its whole budget in one millisecond re-acquiring the same
+            // corpse. Measured (maltose 2026-08-17 01:27, cuda:5 token 543):
+            // 84 misses / 28 job bounces in a 3-second wedge on the fixed
+            // daemon. So: token registered but no live row -> the copy is
+            // gone; erase it and materialise fresh, exactly as if it had never
+            // been here. A tokenless copy (band-backed component) has no row
+            // to check and is trusted as before.
+            const bool stale = it->second.token() != 0
+                            && !residency_row_alive(g.cuda_index(), it->second.token());
+            if (!stale) return it->second;
+            spdlog::warn("[model] {} on cuda:{}: dropping STALE device copy (token {} has no "
+                         "live residency row) — re-materialising",
+                         key().describe(), g.cuda_index(), it->second.token());
+            copies_.erase(it);
+            on_copy_dropped(g.cuda_index());
+        }
 
         loading_.insert(idx);
         lk.unlock();

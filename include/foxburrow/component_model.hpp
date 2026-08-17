@@ -494,10 +494,21 @@ protected:
             // memory on the next eviction. See ModelBase's enable_shared_from_this.
             std::weak_ptr<ModelBase> wself = this->weak_from_this();
             re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
-                auto sp = weak.lock();
-                if (!sp) return true;
                 auto self = wself.lock();
                 if (!self) return true;   // master reaped; the copy went with it
+                auto sp = weak.lock();
+                if (!sp) {
+                    // The inner module is already gone but the master may still
+                    // hold the DeviceCopy shell in its map -- and it did: this
+                    // returned true WITHOUT dropping the copy, residency erased
+                    // the row, and every later copy_on() handed back a valid()-
+                    // looking corpse whose token no pin could land on (maltose
+                    // 2026-08-17 01:27, cuda:5 token 543: 84 misses in 3 s).
+                    // ensure_locked_ now also detects that state, but the hook
+                    // must not create it in the first place.
+                    self->drop_copy_idx(idx);
+                    return true;
+                }
                 // ONE NAMED TEST. This was an open-coded `(*sp).ptr().use_count()
                 // > 1`, one of six such comparisons whose polarity had to be
                 // re-derived at every site. holders_on() is ModelBase's, and

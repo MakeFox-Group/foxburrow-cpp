@@ -210,7 +210,20 @@ DeviceCopy UnetModel::materialise(Gpu& g)
 
     auto model = std::make_shared<SDXLUNet>();
     const auto before = allocated_bytes_on(dev);
-    load_module_from_weights(*model, *this->master(), dev, dtype_, "UNet");
+    // A BAKED variant fills the slot under ITS OWN tenant name, not the clean
+    // checkpoint's. The bake below rewrites the slot's bytes in place after
+    // this returns; under the clean name that window read as "clean model,
+    // unpinned" and a concurrent clean load of the same checkpoint on another
+    // lane matched the occupant by name and re-walked the very bytes being
+    // baked (sucrose 2026-08-17 12:59:51-54: five NaN jobs followed). Under
+    // the baked name the clean occupant, if any, is displaced through the
+    // normal refill path -- evicted for real, its owner's copy dropped -- and
+    // a concurrent clean load sees a foreign tenant and takes the guarded
+    // path. The rename block further down then finds slot and row already
+    // carrying the baked name and does nothing.
+    const std::string fill_tenant =
+        bake_stack_.empty() ? std::string{} : component_tenant(label_, "unet");
+    load_module_from_weights(*model, *this->master(), dev, dtype_, "UNet", fill_tenant);
 
     if (!bake_stack_.empty()) {
         // GPU-RESIDENT bake: merge W += delta straight into the freshly-loaded CLEAN

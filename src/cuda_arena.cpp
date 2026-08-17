@@ -1408,11 +1408,47 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         if (refuse) return std::nullopt;
     }
 
+    // A SECOND FILL OF A LIVE TENANT IS A REWRITE, NOT A REUSE.
+    //
+    // "resident" used to be handed back as a plan, and the caller then
+    // commit_fill'd it: cursor reset, and the walk wrote this checkpoint's
+    // weights over bytes a module of the SAME tenant was already holding --
+    // possibly mid-forward on another lane, possibly mid-BAKE. Measured
+    // (sucrose 2026-08-17 12:59:51-54, cuda:0, 3 lanes): lane 0 filled the
+    // UNet slot for yiffInHell_VANTABLACK and began an in-place LoRA bake on
+    // it; lane 1 loaded the CLEAN yiffInHell_VANTABLACK 1.7 s later, matched
+    // the occupant by name, got this "resident" plan, and re-walked the same
+    // bytes while the bake was mutating them. Both copies came out torn:
+    // every clean job that card ran afterwards sampled to x_final=nan
+    // (five in a row, 13:00:47..13:01:02), and the identical race is the
+    // overnight indigoFurryMixXL#bake NaN.
+    //
+    // A live occupant of this exact tenant means the master's own copy map
+    // should have served the caller and did not (a renamed slot, a copy
+    // dropped without clearing the slot). Whatever the cause, writing into
+    // it cannot be right. Refuse; the caller serves this load from the bands
+    // -- real memory instead of a free refill, and nobody else's bytes.
+    // Slot-side occupancy is the test, not the ledger's: the ledger had NO
+    // row for the clean tenant in the measured case (that is the
+    // "OCCUPANCY DISAGREEMENT ledger=false slot=true" line 4 ms before the
+    // torn load), while the slot very much held the bytes.
+    if (sl.occupied() && sl.tenant() == tenant) {
+        static std::atomic<std::uint64_t> dup{0};
+        const auto k = dup.fetch_add(1, std::memory_order_relaxed);
+        if (k < 16 || (k & 0x3Fu) == 0)
+            spdlog::warn("[fb-slot] dev={} key=0x{:x} slot already holds a LIVE "
+                         "copy of '{}' -- refusing a second fill (it would rewrite "
+                         "bytes a module of that tenant is holding); this load "
+                         "serves from the bands (occurrence {})",
+                         device_, key, tenant, k + 1);
+        return std::nullopt;
+    }
+
     p.slot       = idx;
     p.slot_bytes = sl.capacity();
     p.base       = sl.span().base;
-    p.resident   = sl.occupied() && sl.tenant() == tenant;
-    p.refill     = sl.occupied() && sl.tenant() != tenant;
+    p.resident   = false;
+    p.refill     = sl.occupied();
     if (p.refill) p.must_evict = sl.tenant();
     return p;
 }

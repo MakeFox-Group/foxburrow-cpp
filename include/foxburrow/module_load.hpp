@@ -296,7 +296,8 @@ void load_module_from_weights(Module& m,
                               const Weights& weights,
                               torch::Device device,
                               c10::ScalarType dtype,
-                              const char* name)
+                              const char* name,
+                              const std::string& tenant_override = std::string{})
 {
     auto t0 = std::chrono::steady_clock::now();
     // The tenant must identify the CHECKPOINT, not the component. `name` is the
@@ -304,9 +305,20 @@ void load_module_from_weights(Module& m,
     // same tenant and a swap would be reported as already-resident.
     // Weights::label() is "<checkpoint>.<component>", which is exactly the
     // identity a slot's occupancy is about.
+    //
+    // tenant_override: a VARIANT of these weights that will be mutated in place
+    // after the fill (a GPU-resident LoRA bake) must occupy the slot under its
+    // OWN name from the first byte, never the clean checkpoint's. Filling under
+    // the clean name and renaming afterwards left a window in which the slot
+    // read "clean, unpinned" while its bytes were being rewritten -- and a
+    // concurrent clean load matched it by name and re-walked the same bytes
+    // (the sucrose 2026-08-17 12:59 torn-UNet NaN). Under its own name the
+    // clean occupant is DISPLACED through the ordinary refill path (evict for
+    // real, then fill), and a concurrent clean load sees a different tenant.
     fb::WeightTenantScope _fb_tenant(
-        !weights.label().empty() ? weights.label()
-                                 : std::string(name != nullptr ? name : ""));
+        !tenant_override.empty() ? tenant_override
+        : !weights.label().empty() ? weights.label()
+                                   : std::string(name != nullptr ? name : ""));
     // CURRENT STREAM, NOT THE DEVICE -- on both of these.
     //
     // These two brackets exist to make the alloc/load timings below mean

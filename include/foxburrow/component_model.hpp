@@ -27,6 +27,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <type_traits>
+#include <vector>
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -144,13 +146,15 @@ public:
                    double evict_priority, std::shared_ptr<const void> src_pin,
                    LoadFn loader, std::shared_ptr<std::size_t> min_bytes,
                    BuildFn builder = {}, FinishFn finish = {},
-                   std::size_t stream_total_bytes = 0, HostFn host_fn = {})
+                   std::size_t stream_total_bytes = 0, HostFn host_fn = {},
+                   std::shared_ptr<const SafetensorsFile> src_file = nullptr)
         : Model<HolderT>(std::move(key)), payload_(payload), label_(std::move(label)),
           family_(std::move(family)), subkind_(std::move(subkind)), dtype_(dtype),
           evict_priority_(evict_priority), src_pin_(std::move(src_pin)),
           loader_(std::move(loader)), min_bytes_(std::move(min_bytes)),
           builder_(std::move(builder)), finish_(std::move(finish)),
-          stream_total_bytes_(stream_total_bytes), host_fn_(std::move(host_fn)) {}
+          stream_total_bytes_(stream_total_bytes), host_fn_(std::move(host_fn)),
+          src_file_(std::move(src_file)) {}
 
     // A component that BLOCK-STREAMS says so once, here, and every residency
     // consumer can then tell its working set from its weight total.
@@ -222,7 +226,7 @@ protected:
         const auto& min_bytes = lp.min_bytes;
         // Bind the source to THIS card's copy before the load, so it cannot be
         // released between here and publication.
-        retain_pin_for_(g.cuda_index(), lp.pin);
+        retain_pin_for_(g.cuda_index(), lp.pin, lp.file);
         const auto before = allocated_bytes_on(device);
         // DISK-LOADER GATE. `loader` is the multi-GiB read off the mmap, and this
         // is the path EVERY non-SDXL family materialises through — Z-Image,
@@ -554,11 +558,13 @@ public:
     // content would break it silently.
     void refresh_loader(const LoadFn& loader,
                         std::shared_ptr<std::size_t> min_bytes,
-                        std::shared_ptr<const void>  src_pin) {
+                        std::shared_ptr<const void>  src_pin,
+                        std::shared_ptr<const SafetensorsFile> src_file = nullptr) {
         std::lock_guard<std::mutex> lk(load_mu_);
-        loader_      = loader;
-        min_bytes_   = std::move(min_bytes);
-        pending_pin_ = std::move(src_pin);
+        loader_       = loader;
+        min_bytes_    = std::move(min_bytes);
+        pending_pin_  = std::move(src_pin);
+        pending_file_ = std::move(src_file);
     }
 
     // Called by Model<> when a card's copy is actually erased — release the
@@ -568,13 +574,42 @@ public:
     void on_copy_dropped(int cuda_index) override {
         std::lock_guard<std::mutex> lk(load_mu_);
         live_pins_.erase(cuda_index);
+        live_files_.erase(cuda_index);
+    }
+
+    // HOST RAM THIS MODEL IS RESPONSIBLE FOR: the master (as Model<> reports)
+    // PLUS every SafetensorsFile it is pinning. A SafetensorsFile now holds its
+    // whole data section in RAM (no mmap, no fd), so a streamed family's pinned
+    // source is tens of GiB of real host memory that a pool summing only masters
+    // could not see -- and a budget that cannot see 18 GiB of DiT file next to a
+    // 12 GiB Gemma file evicts far too late. Reported by (pointer, bytes) so the
+    // pool's identity-dedup charges a file shared by several models exactly once.
+    //
+    // Copies the pointers out under load_mu_ and calls fn afterwards, for the
+    // same lock-order reason Model<>::for_each_host_alloc gives.
+    void for_each_host_alloc(
+        const std::function<void(const void*, std::size_t)>& fn) const override {
+        Model<HolderT>::for_each_host_alloc(fn);
+        std::vector<std::pair<const void*, std::size_t>> files;
+        {
+            std::lock_guard<std::mutex> lk(load_mu_);
+            files.reserve(live_files_.size() + 2);
+            const auto add = [&](const std::shared_ptr<const SafetensorsFile>& f) {
+                if (f) files.push_back(f->host_alloc());
+            };
+            add(src_file_);
+            add(pending_file_);
+            for (const auto& [card, f] : live_files_) { (void)card; add(f); }
+        }
+        for (const auto& [p, n] : files) if (p && n) fn(p, n);
     }
 
 private:
     struct LoadParams {
-        LoadFn                       loader;
-        std::shared_ptr<std::size_t> min_bytes;
-        std::shared_ptr<const void>  pin;
+        LoadFn                                 loader;
+        std::shared_ptr<std::size_t>           min_bytes;
+        std::shared_ptr<const void>            pin;
+        std::shared_ptr<const SafetensorsFile> file;   // typed view of `pin`, if it is one
     };
     // Snapshot under load_mu_ — materialise() runs outside the store's map lock,
     // so a concurrent get() may be refreshing these while we read them. The pin
@@ -582,12 +617,15 @@ private:
     // source freed out from under it mid-load.
     LoadParams load_params_() const {
         std::lock_guard<std::mutex> lk(load_mu_);
-        return {loader_, min_bytes_, pending_pin_ ? pending_pin_ : src_pin_};
+        return {loader_, min_bytes_, pending_pin_ ? pending_pin_ : src_pin_,
+                pending_pin_ ? pending_file_ : src_file_};
     }
     // Bind the pin that produced this card's copy to that copy's lifetime.
-    void retain_pin_for_(int cuda_index, std::shared_ptr<const void> pin) {
+    void retain_pin_for_(int cuda_index, std::shared_ptr<const void> pin,
+                         std::shared_ptr<const SafetensorsFile> file) {
         std::lock_guard<std::mutex> lk(load_mu_);
-        live_pins_[cuda_index] = std::move(pin);
+        live_pins_[cuda_index]  = std::move(pin);
+        live_files_[cuda_index] = std::move(file);
     }
 
     ComponentPayloadHash         payload_;
@@ -619,8 +657,15 @@ private:
     // Source held per resident copy, released by on_copy_dropped. Bounded by the
     // number of cards, not by uptime — which matters because the dispatcher
     // mints a fresh SafetensorsFile per submission, so retaining every pin ever
-    // seen would be an unbounded pile of mmaps.
+    // seen would be an unbounded pile of resident file buffers.
     std::unordered_map<int, std::shared_ptr<const void>> live_pins_;
+    // TYPED twins of src_pin_ / pending_pin_ / live_pins_, populated when the
+    // pin handed in IS a SafetensorsFile (every streamed family's is). Same
+    // lifetime, same slots -- these exist only so for_each_host_alloc can ask a
+    // file how big it is, which a shared_ptr<const void> cannot answer.
+    std::shared_ptr<const SafetensorsFile>                    src_file_;
+    std::shared_ptr<const SafetensorsFile>                    pending_file_;
+    std::unordered_map<int, std::shared_ptr<const SafetensorsFile>> live_files_;
 };
 
 // One store per component slot, keyed by content. Mirrors
@@ -695,7 +740,12 @@ public:
                // whose forward runs CONCURRENTLY across lanes — model_base.hpp
                // makes sharing conditional on the family's guard serialising the
                // forward, and a Shared-mode guard does not.
-               bool private_copy = false)
+               bool private_copy = false,
+               // TYPED view of src_pin when it is a SafetensorsFile, so the
+               // master can charge the file's RAM against its pool. Callers
+               // that pass a shared_ptr<SafetensorsFile> as src_pin get this
+               // filled in by the overload below and need not touch it.
+               std::shared_ptr<const SafetensorsFile> src_file = nullptr)
     {
         remember_slot(subkind);
         const ContentKey key = key_for(payload, dtype, subkind, family, label, src_pin.get());
@@ -714,7 +764,7 @@ public:
             return std::make_shared<ComponentModel<HolderT>>(
                 key, payload, label, family, subkind, dtype,
                 evict_priority, src_pin, loader, min_bytes, builder, finish,
-                stream_total_bytes, host_fn);
+                stream_total_bytes, host_fn, src_file);
         });
         auto master = std::dynamic_pointer_cast<ComponentModel<HolderT>>(base);
         if (!master) {
@@ -734,7 +784,7 @@ public:
         // ADOPT THIS CALLER'S loader + floor (see refresh_loader). Unconditional:
         // on a hit this replaces the previous job's captures, and on a miss the
         // producer just installed exactly these, so it is a no-op.
-        master->refresh_loader(loader, min_bytes, src_pin);
+        master->refresh_loader(loader, min_bytes, src_pin, src_file);
 
         Gpu& card = Gpus::instance().card(device.index());
         // OWNING copy. This used to hold `HolderT& m = master->module_on(card)`
@@ -764,6 +814,41 @@ public:
         if (token) card.touch_model(token);
         return {copy.template as<HolderT>(), token,
                 copy.mutation_mu_ptr(), copy.applied_lora_sig_ptr()};
+    }
+
+    // SAME CALL, with a SafetensorsFile as the source pin. Every streamed family
+    // hands its file in as src_pin, and that file now holds its whole data
+    // section in host RAM -- so the master must know it is a file, and how big,
+    // to charge the pool honestly. This overload is what lets `get(..., df,
+    // ...)` at forty call sites keep compiling unchanged while the typed view
+    // travels alongside the erased pin. Constness of the file is irrelevant to
+    // the accounting, so both flavours resolve here.
+    template <class F,
+              class = std::enable_if_t<
+                  std::is_same_v<std::remove_const_t<F>, SafetensorsFile>>>
+    Loaded get(const ComponentPayloadHash& payload,
+               torch::Device device,
+               c10::ScalarType dtype,
+               const char* subkind,
+               std::string label,
+               double evict_priority,
+               std::shared_ptr<F> src_file,
+               const LoadFn& loader,
+               const char* family = "sdxl",
+               std::shared_ptr<std::size_t> min_bytes = nullptr,
+               BuildFn builder = {},
+               FinishFn finish = {},
+               std::size_t stream_total_bytes = 0,
+               HostFn host_fn = {},
+               int lane_slot = 0,
+               bool private_copy = false)
+    {
+        std::shared_ptr<const SafetensorsFile> typed = src_file;
+        return get(payload, device, dtype, subkind, std::move(label), evict_priority,
+                   std::shared_ptr<const void>(typed), loader, family,
+                   std::move(min_bytes), std::move(builder), std::move(finish),
+                   stream_total_bytes, std::move(host_fn), lane_slot, private_copy,
+                   std::move(typed));
     }
 
     // The device copy already resident for `payload` on `device`, or an INVALID

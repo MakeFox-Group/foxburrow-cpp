@@ -114,6 +114,15 @@ public:
     // Total bytes of the source file (header + data).
     std::size_t file_size() const { return map_size_; }
 
+    // The host allocation this object owns: the RAM-resident data section, as
+    // (base pointer, bytes). Exposed so a cache pool that PINS this file can
+    // charge it -- a streamed family holds its whole file in RAM for the life
+    // of the master, and a pool that only summed masters was blind to it.
+    // Identity by pointer so several holders of one file are charged once.
+    std::pair<const void*, std::size_t> host_alloc() const noexcept {
+        return {resident_buffer_, resident_size_};
+    }
+
     // Number of tensor entries (excludes __metadata__).
     std::size_t tensor_count() const { return index_.size(); }
 

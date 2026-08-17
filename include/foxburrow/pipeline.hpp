@@ -77,6 +77,12 @@ struct GenerateParams {
     // the video pool. The HTTP layer rejects path separators. H3 only today.
     std::string text_encoder_override;
 
+    // Per-request First-Block-Cache override: -1 = unset (use the family's INI
+    // default), 0 = force off, 1 = force on. Lets the bot turn step-skipping
+    // off for HIGH quality (where a 40-step budget should be 40 real steps)
+    // while keeping it on for FAST. Wire param "fbcache" (bool). H3 today.
+    int fbcache_override = -1;
+
     // LoRAs to apply on top of the base for this request. SDXL-only for now;
     // ignored by Z-Image. Names are resolved by the dispatcher before pipeline.
     std::vector<LoraRequest> loras;

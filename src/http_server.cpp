@@ -2822,6 +2822,14 @@ GenerateParams parse_generate_query(
             g.text_encoder_override = std::move(te);
         }
     }
+    // Per-request First-Block-Cache override: "fbcache" = true|1|on|yes or
+    // false|0|off|no. Absent or unrecognised = unset (family INI default).
+    {
+        std::string v = get_or<std::string>(q, "fbcache", "");
+        for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v == "true" || v == "1" || v == "on" || v == "yes")        g.fbcache_override = 1;
+        else if (v == "false" || v == "0" || v == "off" || v == "no")  g.fbcache_override = 0;
+    }
     // Per-request VAE compute dtype override (benchmarking knob):
     //   ?vae_dtype=fp16|bf16|fp32   (empty = use [vae] config default)
     g.vae_dtype = get_or<std::string>(q, "vae_dtype", "");

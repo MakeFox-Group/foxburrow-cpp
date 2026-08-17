@@ -1485,7 +1485,11 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // streamed DiT computes every block regardless, so enabling this on a job
     // that streams costs nothing and changes nothing.
     foxburrow::FBCache fb;
-    fb.active           = runtime_tuning().h3_fbcache;
+    // Per-request override wins over the INI default: the bot sends fbcache=off
+    // for HIGH quality (a 40-step budget should be 40 real steps) and on for
+    // FAST. -1 = the bot said nothing -> [minimax_h3] fbcache as before.
+    fb.active           = req.fbcache_override >= 0 ? (req.fbcache_override == 1)
+                                                    : runtime_tuning().h3_fbcache;
     fb.threshold        = static_cast<float>(runtime_tuning().h3_fbcache_threshold);
     fb.warmup_steps     = runtime_tuning().h3_fbcache_warmup;
     fb.max_consec_skips = runtime_tuning().h3_fbcache_max_consec_skips;
@@ -1511,8 +1515,12 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                      "not speed.", apf.sim_window);
     foxburrow::H3AttnProfileScope _apfscope(&apf);
     if (fb.active)
-        spdlog::info("[minimax-h3] fbcache ON (thr={:.3f} warmup={} maxskip={} taylor={})",
-                     fb.threshold, fb.warmup_steps, fb.max_consec_skips, fb.taylor_order);
+        spdlog::info("[minimax-h3] fbcache ON (thr={:.3f} warmup={} maxskip={} taylor={}) [{}]",
+                     fb.threshold, fb.warmup_steps, fb.max_consec_skips, fb.taylor_order,
+                     req.fbcache_override >= 0 ? "per-request override" : "INI default");
+    else
+        spdlog::info("[minimax-h3] fbcache OFF [{}] — every step computes",
+                     req.fbcache_override >= 0 ? "per-request override" : "INI default");
 
     // ER SDE, the reference workflow's choice. It is a single-tensor sampler, so
     // the pack is flattened to [video | audio] and handed over as one state --

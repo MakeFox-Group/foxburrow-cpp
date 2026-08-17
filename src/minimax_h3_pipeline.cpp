@@ -1419,28 +1419,25 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                             job_activation_bytes_ + (std::size_t(512) << 20));
 
 
-    // STEP-SCALED SHIFT. The turbo LoRA is distilled on the 4-step ladder, whose
-    // FINAL step is 0.8 -> 0. A fixed shift of 12 only produces that at 4 steps:
-    // at 8 the last step becomes 0.632 -> 0 with an extra 0.8 -> 0.632 hop before
-    // it, so a model trained to take one big jump takes two and over-denoises --
-    // which is why more steps looked WORSE, not better.
+    // FIXED SHIFT, 12/3, at every step count -- with or without a LoRA.
     //
-    // Solving sigma(1/N) = 0.8 for the shift gives s = 4(N-1), and at N = 4 that
-    // is exactly the reference's 12 -- the published constant is this rule, never
-    // generalised. Larger N then spends its extra steps at high sigma (finer
-    // early refinement) while the final jump stays where the distillation put it:
-    //   N=8, s=28 -> [1.0, .995, .988, .979, .966, .944, .903, .800, 0]
+    // A previous revision scaled the shift with the step count whenever a LoRA
+    // was attached (s = 4(N-1): 28 at 8 steps, 44 at 12) on the theory that the
+    // turbo LoRA wanted its final 0.8 -> 0 jump preserved. Nothing else does
+    // that: the LoRA author's own reference sampler builds shift_sigma(1-i/n, 12)
+    // for any n, ComfyUI's model default is 12/3, and every published turbo
+    // workflow (4 to 12 steps) runs a fixed shift. The rule also fired on LoRA
+    // PRESENCE, so a LoRA at weight 0.1 -- effectively the base model -- ran the
+    // undistilled model on a ladder with 11 of 12 sigmas above 0.8 and one giant
+    // last step, which is where the "artifacts even at 0.1" came from.
     //
-    // The audio shift tracks it so audio_scale = shift_v/shift_a stays 4 (3 at
-    // N=4, 7 at N=8); decoupling them would re-scale the carried audio variable.
-    //
-    // Only for the step-distilled path: an undistilled 30-step render wants the
-    // plain shift, not s = 116. An explicit request flow_shift always wins.
+    // The audio shift keeps the 4:1 ratio (audio_scale = shift_v/shift_a) the
+    // DiT's carried-audio variable is defined around; an explicit request
+    // flow_shift moves both together, as ComfyUI's SigmaShift node does.
     const int    n_steps  = std::max(1, req.steps);
-    const bool   turbo    = !req.loras.empty() && n_steps <= 12;
     const double shift_v = req.flow_shift > 0.0f
         ? static_cast<double>(req.flow_shift)
-        : (turbo ? 4.0 * (n_steps - 1) : MinimaxH3Geom::kSigmaShiftVideo);
+        : MinimaxH3Geom::kSigmaShiftVideo;
     const double shift_a = shift_v / 4.0;
     // SCHEDULER. `simple` (the uniform-in-t ladder) is the default and is what
     // both ComfyUI workflows select; `beta` is what the LoRA's own CivitAI notes
@@ -1453,28 +1450,49 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         return s.rfind("beta", 0) == 0;
     }();
-    const auto sig = use_beta ? h3_sigmas_beta(std::max(1, req.steps), shift_v)
-                              : h3_sigmas(std::max(1, req.steps), shift_v);
+    const auto sig = use_beta ? h3_sigmas_beta(n_steps, shift_v)
+                              : h3_sigmas(n_steps, shift_v);
+
+    // INTEGRATOR. Three are implemented: res_multistep (the default; what
+    // ComfyUI's official templates and the NVFP4 release specify), euler (what
+    // the turbo LoRA's author ships and validates), and er_sde. All are ONE
+    // model eval per step, so the choice does not affect timing.
+    //
+    // Resolved HERE, before the ladder log, so the log names the integrator
+    // that actually runs. Previously an unrecognised name ("euler_a", "dpm++")
+    // fell through to res_multistep silently while the log echoed the request
+    // string -- A/B renders labelled "euler_a" were res_multistep.
+    const std::string samp_key = normalize_sampler_key(req.sampler);
+    const bool use_euler  = samp_key == "euler";
+    const bool use_ersde  = samp_key == "ersde";
+    const bool samp_known = samp_key.empty() || use_euler || use_ersde
+                         || samp_key == "resmultistep";
+    if (!samp_known)
+        spdlog::warn("[minimax-h3] sampler '{}' is not implemented for this family "
+                     "(euler | res_multistep | er_sde) -- running res_multistep",
+                     req.sampler);
+    const char* samp_name = use_euler ? "euler" : use_ersde ? "er_sde" : "res_multistep";
     {
         std::string lad;
         for (double s : sig) {
             if (!lad.empty()) lad += ", ";
             char b[16]; std::snprintf(b, sizeof(b), "%.4f", s); lad += b;
         }
-        spdlog::info("[minimax-h3] sampler={} scheduler={} steps={} ladder=[{}]",
-                     req.sampler.empty() ? "euler" : req.sampler,
-                     use_beta ? "beta" : "simple", req.steps, lad);
+        // Every knob that shapes the trajectory on ONE line, so a bad clip's log
+        // answers "what exactly ran" without cross-referencing: integrator (as
+        // resolved), scheduler, steps, both shifts, and the LoRA stack with the
+        // scale each entry was applied at.
+        std::string lstack;
+        for (const auto& lr : req.loras) {
+            if (!lstack.empty()) lstack += ",";
+            char b[32]; std::snprintf(b, sizeof(b), "@%.3f", lr.scale);
+            lstack += lr.name + b;
+        }
+        spdlog::info("[minimax-h3] sampler={} scheduler={} steps={} shift={:.1f}/{:.2f} "
+                     "loras={}[{}] ladder=[{}]",
+                     samp_name, use_beta ? "beta" : "simple", req.steps, shift_v, shift_a,
+                     req.loras.size(), lstack, lad);
     }
-
-    // RES_MULTISTEP (eta = 0) is what H3 is meant to be sampled with: ComfyUI's
-    // official templates and the NVFP4 release both specify it, and it is
-    // second-order, so it resolves more per step than Euler.
-    //
-    // Euler is selectable as the control. Both are ONE model eval per step, so
-    // the choice does not affect timing — only the integrator.
-    const std::string samp_key = normalize_sampler_key(req.sampler);
-    const bool use_euler  = samp_key == "euler";
-    const bool use_ersde  = samp_key == "ersde";
 
     // First-Block-Cache. Off unless [minimax_h3] fbcache is set; when on, the DiT
     // runs block 0 and decides from its residual whether to compute the other 49.

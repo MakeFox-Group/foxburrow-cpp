@@ -1332,13 +1332,18 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     const int64_t arow = row_of[MinimaxH3Pack::kTAudio];
     (void)n_t;
 
+    // Modulate in fp32, the way the reference does (bf16 norm * fp32 scale
+    // promotes, then the head runs in fp32). Rounding scale/shift to bf16 first
+    // put ~2^-8 relative error directly on the tensor that becomes the velocity
+    // -- harmless over 40 steps, not obviously so on a 4-8 step distilled ladder.
+    // Peak memory is unchanged: the fp32 copy existed anyway for the head.
     auto normed = rms_norm_w(h, final_norm_w, cfg_.final_norm_eps);
-    auto hv = normed.narrow(0, pack.video_start, pack.video_rows)
-                    * (1.0 + scale[vrow].to(dtype)) + shift[vrow].to(dtype);
-    auto ha = normed.narrow(0, pack.audio_start, pack.audio_rows)
-                    * (1.0 + scale[arow].to(dtype)) + shift[arow].to(dtype);
-    auto v = video_out->forward(hv.to(torch::kFloat32));
-    auto a = audio_out->forward(ha.to(torch::kFloat32));
+    auto hv = normed.narrow(0, pack.video_start, pack.video_rows).to(torch::kFloat32)
+                    * (1.0 + scale[vrow].to(torch::kFloat32)) + shift[vrow].to(torch::kFloat32);
+    auto ha = normed.narrow(0, pack.audio_start, pack.audio_rows).to(torch::kFloat32)
+                    * (1.0 + scale[arow].to(torch::kFloat32)) + shift[arow].to(torch::kFloat32);
+    auto v = video_out->forward(hv);
+    auto a = audio_out->forward(ha);
 
     auto video_o = minimax_h3_unpatchify_video(v, pack.lat_t,
                                                pack.lat_h / cfg_.patch_h,

@@ -2811,6 +2811,17 @@ GenerateParams parse_generate_query(
         }
         // (silent drop on path-shaped values — log-only would be noisy)
     }
+    // Per-request TEXT ENCODER override (H3): bare filename only, same
+    // sanitisation as `vae` -- no path separators, so a caller cannot reach
+    // arbitrary files. Empty / absent = INI default.
+    {
+        auto te = get_or<std::string>(q, "text_encoder", "");
+        if (!te.empty() && te.find('/') == std::string::npos &&
+            te.find('\\') == std::string::npos && te.find("..") == std::string::npos)
+        {
+            g.text_encoder_override = std::move(te);
+        }
+    }
     // Per-request VAE compute dtype override (benchmarking knob):
     //   ?vae_dtype=fp16|bf16|fp32   (empty = use [vae] config default)
     g.vae_dtype = get_or<std::string>(q, "vae_dtype", "");

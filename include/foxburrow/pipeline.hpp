@@ -68,6 +68,15 @@ struct GenerateParams {
     // default). Threaded into SdxlComponentOwner::set_vae_dtype_override.
     std::string vae_dtype;
 
+    // Per-request TEXT ENCODER override, as a bare FILENAME inside the family's
+    // text_encoders/ directory (H3: models/minimax_h3/text_encoders/). Empty =
+    // the [minimax_h3] text_encoder INI default. Lets the bot pick the encoder
+    // per job -- e.g. the stock nvfp4_awq build for HIGH quality and the
+    // abliterated build otherwise -- without a burrow restart. Distinct files
+    // are distinct ModelSources and so distinct host masters; both stay warm in
+    // the video pool. The HTTP layer rejects path separators. H3 only today.
+    std::string text_encoder_override;
+
     // LoRAs to apply on top of the base for this request. SDXL-only for now;
     // ignored by Z-Image. Names are resolved by the dispatcher before pipeline.
     std::vector<LoraRequest> loras;

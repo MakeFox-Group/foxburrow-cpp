@@ -287,10 +287,13 @@ std::filesystem::path h3_dir() { return g_h3_dir; }
 std::filesystem::path h3_dit_path() {
     return g_h3_dir / "minimax_h3_fl2va_pruned_nvfp4.safetensors";
 }
+std::filesystem::path h3_text_dir() { return g_h3_dir / "text_encoders"; }
 std::filesystem::path h3_text_path() {
     // [minimax_h3] text_encoder, defaulting to the Comfy-Org build. Was hardcoded,
     // so swapping encoders meant renaming a file and losing which one was running.
-    return g_h3_dir / "text_encoders" / runtime_tuning().h3_text_encoder;
+    // A job may override this per request (GenerateParams::text_encoder_override,
+    // resolved in the dispatcher's bundle build); this is the default only.
+    return h3_text_dir() / runtime_tuning().h3_text_encoder;
 }
 std::filesystem::path h3_video_vae_path() {
     // Prefer the INT8+ConvRot decoder when it is present: same architecture,
@@ -360,8 +363,13 @@ std::uint64_t h3_fnv1a(const std::vector<std::uint8_t>& b) {
 
 std::string h3_text_cache_key(const GenerateParams& req) {
     // content_tag is size+mtime of the encoder file, so replacing or editing the
-    // encoder invalidates every entry.
-    std::string k = content_tag(h3_text_path());
+    // encoder invalidates every entry. The encoder ACTUALLY USED, override
+    // included: with per-request text encoders, keying on the default would
+    // hand a prompt encoded by one model to a job that asked for the other.
+    const std::filesystem::path te = req.text_encoder_override.empty()
+        ? h3_text_path()
+        : h3_text_dir() / req.text_encoder_override;
+    std::string k = content_tag(te);
     k += '\x1f';
     k += req.positive_prompt;
     k += '\x1f';
@@ -1157,7 +1165,11 @@ void MinimaxH3Pipeline::unload_avae() {
 MinimaxH3Pipeline::TextOut
 MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard ng;
-    set_stage_model(h3_text_path().filename().string());
+    // Name the encoder that ACTUALLY runs -- the bundle's, which may be a
+    // per-request override -- so the queue_stages row says which TE this job
+    // used, not the INI default.
+    set_stage_model((bundle_.text_encoder ? bundle_.text_encoder.path() : h3_text_path())
+                        .filename().string());
 
     // EXACT-MATCH EMBEDDING CACHE. Re-rolling a prompt at a new seed, or
     // comparing two sampler settings, re-encodes conditioning that cannot have

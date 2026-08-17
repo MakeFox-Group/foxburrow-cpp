@@ -1842,7 +1842,18 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         // any of them per job puts a cold disk read on the critical path, and
         // the set is ~34 GiB — the video VAE alone is 5.2.
         bundle.primary      = ModelSource(entry->path);
-        bundle.text_encoder = ModelSource(foxburrow::h3_text_path());
+        // Per-request text encoder (bot-selected, e.g. by video quality), else
+        // the INI default. A different file is a different ModelSource, so the
+        // two encoders keep separate host masters and both stay warm.
+        if (!req.text_encoder_override.empty()) {
+            const auto te = foxburrow::h3_text_dir() / req.text_encoder_override;
+            if (!std::filesystem::exists(te))
+                throw std::runtime_error("h3: requested text_encoder not found: " +
+                                         req.text_encoder_override);
+            bundle.text_encoder = ModelSource(te);
+        } else {
+            bundle.text_encoder = ModelSource(foxburrow::h3_text_path());
+        }
         bundle.vae          = ModelSource(foxburrow::h3_video_vae_path());
         bundle.audio_vae    = ModelSource(foxburrow::h3_audio_vae_path());
     } else if (family == ModelFamily::LTX) {

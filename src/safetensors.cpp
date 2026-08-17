@@ -1,6 +1,7 @@
 #include "foxburrow/safetensors.hpp"
 
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/model_cache.hpp"   // emergency_release when RAM is gone
 #include "foxburrow/numa.hpp"
 
 #include <fcntl.h>
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <system_error>
@@ -39,7 +41,17 @@ namespace {
 }  // namespace
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path) {
+    return open_impl(path, /*read_data=*/true);
+}
+
+std::shared_ptr<SafetensorsFile> SafetensorsFile::open_header(const std::filesystem::path& path) {
+    return open_impl(path, /*read_data=*/false);
+}
+
+std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesystem::path& path,
+                                                            bool read_data) {
     auto self = std::shared_ptr<SafetensorsFile>(new SafetensorsFile());
+    self->header_only_ = !read_data;
     self->debug_name_ = path.filename().string();
     self->source_path_ = path;
     const auto t_start = std::chrono::steady_clock::now();
@@ -124,16 +136,74 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
     // block-streamers all read RAM, never a page fault, never the disk.
     const std::size_t data_section_bytes =
         self->map_size_ - 8 - static_cast<std::size_t>(header_len);
-    if (data_section_bytes > 0) {
-        self->resident_buffer_ = std::malloc(data_section_bytes);
-        if (self->resident_buffer_ == nullptr)
-            throw std::runtime_error(
-                "out of memory reserving " + std::to_string(data_section_bytes) +
-                " bytes of host RAM for " + path.string());
+    if (data_section_bytes > 0 && read_data) {
+        // IF THIS ALLOCATION FAILS, THE BURROW IS NOT A BURROW. A model it was
+        // just handed cannot be loaded, and there is no fallback that makes that
+        // acceptable: reading it through the page cache is the thing this file
+        // exists not to do. So the answer to "no RAM" is "make RAM": evict host
+        // masters -- across every pool, forever pools included, the requesting
+        // family's own warm set included -- coldest first, until this read fits.
+        // Only when every pool is empty and it STILL does not fit is it fatal,
+        // and by then the message says so precisely.
+        //
+        // malloc failure is the signal for PHYSICAL exhaustion; the pool budgets
+        // are a separate, softer thing that ModelPool handles on its own. Both
+        // are honoured, in the order they matter: physical first.
+        // MemAvailable is the honest signal, NOT malloc's return. Every burrow
+        // runs vm.overcommit_memory=0, under which an 18 GiB malloc succeeds on
+        // an exhausted box and the process is OOM-killed part-way through the
+        // read that follows. So room is made BEFORE the allocation, against a
+        // kernel figure that already nets out reclaimable cache; the malloc
+        // check below stays as the backstop for whatever that figure misses.
+        // The margin keeps a floor for the daemon's own transients and the
+        // pinned staging rings, so "it fit" does not become "and then the next
+        // small allocation died".
+        {
+            constexpr std::size_t kMargin = 4ULL << 30;   // 4 GiB
+            const auto avail = [] () -> std::size_t {
+                std::ifstream mi("/proc/meminfo");
+                std::string line;
+                while (std::getline(mi, line))
+                    if (line.rfind("MemAvailable:", 0) == 0)
+                        return std::stoull(line.substr(13)) * 1024ULL;
+                return 0;   // unreadable: skip the pre-check, backstop stays armed
+            };
+            std::size_t have = avail();
+            while (have > 0 && have < data_section_bytes + kMargin) {
+                const std::size_t need = data_section_bytes + kMargin - have;
+                const std::size_t freed = ModelCache::initialised()
+                    ? ModelCache::system().emergency_release(need) : 0;
+                spdlog::warn("[host-oom] {} needs {} MiB, MemAvailable {} MiB — "
+                             "emergency-evicted {} MiB of host masters",
+                             path.filename().string(), data_section_bytes >> 20,
+                             have >> 20, freed >> 20);
+                if (freed == 0) break;   // nothing left; let the read try anyway
+                have = avail();
+            }
+        }
+        for (int attempt = 0; ; ++attempt) {
+            self->resident_buffer_ = std::malloc(data_section_bytes);
+            if (self->resident_buffer_ != nullptr) break;
+            const std::size_t freed = ModelCache::initialised()
+                ? ModelCache::system().emergency_release(data_section_bytes)
+                : 0;
+            spdlog::error("[host-oom] cannot allocate {} MiB for {} (attempt {}); "
+                          "emergency-evicted {} MiB of host masters",
+                          data_section_bytes >> 20, path.filename().string(),
+                          attempt + 1, freed >> 20);
+            if (freed == 0)
+                throw std::runtime_error(
+                    "out of host RAM: " + std::to_string(data_section_bytes >> 20) +
+                    " MiB for " + path.string() +
+                    " and nothing left to evict from any host pool");
+        }
         self->resident_size_ = data_section_bytes;
         read_exact(self->resident_buffer_, data_section_bytes,
                    static_cast<off_t>(8 + header_len));
     }
+    // Header-only: no buffer, and every entry's `data` below is computed
+    // relative to a null base -- an OFFSET wearing a pointer's type. Nothing
+    // may read through it; materialize() and friends check header_only_.
     self->data_section_ = static_cast<const std::byte*>(self->resident_buffer_);
 
     // DONE WITH THE FILE. Closed here rather than at scope exit so the handle is
@@ -200,7 +270,11 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
             throw std::runtime_error("safetensors data_offsets out of range for: " + key);
         }
 
-        e.data = self->data_section_ + start;
+        // Header-only opens have NO data section, and a null-plus-offset
+        // pointer that looks valid is exactly the kind of thing that gets
+        // dereferenced later without anyone noticing. Keep it null so a
+        // misuse faults immediately instead of reading garbage.
+        e.data  = read_data ? self->data_section_ + start : nullptr;
         e.bytes = static_cast<std::size_t>(end - start);
 
         // Cross-check: expected size from dtype × shape == declared range.
@@ -310,6 +384,9 @@ std::optional<TensorEntry> SafetensorsFile::get(std::string_view key) const {
 }
 
 torch::Tensor SafetensorsFile::materialize(std::string_view key) {
+    if (header_only_)
+        throw std::logic_error("SafetensorsFile::materialize on a header-only open of " +
+                               source_path_.string() + " (key " + std::string(key) + ")");
     auto it = index_.find(std::string(key));
     if (it == index_.end()) {
         throw std::out_of_range("safetensors key not found: " + std::string(key));
@@ -332,6 +409,9 @@ torch::Tensor SafetensorsFile::materialize(std::string_view key) {
 
 const torch::Tensor& SafetensorsFile::materialize_ready(std::string_view key,
                                                         c10::ScalarType dtype) {
+    if (header_only_)
+        throw std::logic_error("SafetensorsFile::materialize_ready on a header-only open of " +
+                               source_path_.string() + " (key " + std::string(key) + ")");
     auto it = index_.find(std::string(key));
     if (it == index_.end()) {
         throw std::out_of_range("safetensors key not found: " + std::string(key));

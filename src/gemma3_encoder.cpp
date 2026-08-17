@@ -195,7 +195,7 @@ torch::Tensor Gemma3EncoderImpl::encode_all_hidden(const torch::Tensor& ids,
 }
 
 // ---------------------------------------------------------------------------
-Gemma3Config Gemma3EncoderImpl::config_from(SafetensorsFile& f) {
+Gemma3Config Gemma3EncoderImpl::config_from(const WeightSource& f) {
     Gemma3Config c;
     if (auto e = f.get("model.embed_tokens.weight"); e && e->shape.size() == 2) {
         c.vocab  = e->shape[0];
@@ -215,7 +215,7 @@ Gemma3Config Gemma3EncoderImpl::config_from(SafetensorsFile& f) {
     return c;
 }
 
-void Gemma3EncoderImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
+void Gemma3EncoderImpl::load(const WeightSource& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1). LTX's Gemma 3 12B text encoder, the
     // second-largest resident object the fleet loads, built per-tensor because

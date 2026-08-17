@@ -311,6 +311,7 @@ add_library(foxburrow_core STATIC
     src/llama3_tokenizer.cpp
     src/llava_projector.cpp
     src/lora.cpp
+    src/lora_master.cpp
     src/model_registry.cpp
     src/noise_blend.cpp
     src/flow_match_sampler.cpp

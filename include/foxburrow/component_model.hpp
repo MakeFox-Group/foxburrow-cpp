@@ -62,12 +62,22 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
         if (k.size() < prefix.size() || k.compare(0, prefix.size(), prefix) != 0) continue;
         // materialize(), NOT materialize_ready(): the latter converts to an
         // inference dtype, which would unpack NVFP4/fp8 and defeat the point.
-        w.insert(k, ready ? f.materialize_ready(k, dt).clone() : f.materialize(k));
+        //
+        // .clone() ON BOTH BRANCHES, and it is the whole point. materialize()
+        // returns a from_blob VIEW into the file's buffer whose deleter holds
+        // the SafetensorsFile alive; inserting that view made the "master" a
+        // hat on the file -- ~1,600 tensor deleters keeping a multi-GiB
+        // SafetensorsFile resident for as long as the master lived, which is
+        // exactly the retained-file design the master exists to replace. The
+        // master OWNS its bytes. The file is transient input to this call and
+        // dies when the caller drops it.
+        w.insert(k, ready ? f.materialize_ready(k, dt).clone()
+                          : f.materialize(k).clone());
         ++n;
     }
     w.finalize();
     spdlog::info("weights: captured {} tensor(s) under '{}' -> {:.0f} MiB host master "
-                 "(streaming will read RAM, not the mmap)",
+                 "(owned RAM; the source file is released)",
                  n, prefix, w.bytes() / (1024.0 * 1024.0));
     return w;
 }
@@ -141,13 +151,13 @@ public:
 
     ComponentModel(ContentKey key, ComponentPayloadHash payload, std::string label,
                    std::string family, std::string subkind, c10::ScalarType dtype,
-                   double evict_priority, std::shared_ptr<const void> src_pin,
+                   double evict_priority,
                    LoadFn loader, std::shared_ptr<std::size_t> min_bytes,
                    BuildFn builder = {}, FinishFn finish = {},
                    std::size_t stream_total_bytes = 0, HostFn host_fn = {})
         : Model<HolderT>(std::move(key)), payload_(payload), label_(std::move(label)),
           family_(std::move(family)), subkind_(std::move(subkind)), dtype_(dtype),
-          evict_priority_(evict_priority), src_pin_(std::move(src_pin)),
+          evict_priority_(evict_priority),
           loader_(std::move(loader)), min_bytes_(std::move(min_bytes)),
           builder_(std::move(builder)), finish_(std::move(finish)),
           stream_total_bytes_(stream_total_bytes), host_fn_(std::move(host_fn)) {}
@@ -220,9 +230,6 @@ protected:
         const LoadParams lp = load_params_();
         const auto& loader    = lp.loader;
         const auto& min_bytes = lp.min_bytes;
-        // Bind the source to THIS card's copy before the load, so it cannot be
-        // released between here and publication.
-        retain_pin_for_(g.cuda_index(), lp.pin);
         const auto before = allocated_bytes_on(device);
         // DISK-LOADER GATE. `loader` is the multi-GiB read off the mmap, and this
         // is the path EVERY non-SDXL family materialises through — Z-Image,
@@ -528,19 +535,12 @@ public:
     // ledger floor — which evictable_bytes_on sums into the can-host view,
     // advertising headroom the card does not have.
     //
-    // THE SOURCE PIN MOVES WITH THE LOADER. Replacing loader_ destroys the
-    // previous std::function and with it every shared_ptr it captured —
-    // including the SafetensorsFile the streaming families keep only as a RAW
-    // pointer minted inside the loader (zimage/flux2/ltx do
-    // `ssrc.file = src.get()`). Refreshing the loader alone therefore freed the
-    // mmap that an already-resident copy was still streaming blocks from: the
-    // dispatcher re-opens every bundle file on every submission, so the previous
-    // file's last non-loader reference is dropped each job, and content_tag
-    // (size+mtime) hashes each fresh object to the same store key.
-    //
-    // The ctor's src_pin_ protects only the FIRST loader's file, which is why
-    // this went unnoticed — the hazard needs a re-materialise after an eviction
-    // followed by another get() for the same key.
+    // NO SOURCE TRAVELS WITH THE LOADER. A loader captures a ModelSource (a
+    // path + header, never bytes) and calls .read() for a transient file that
+    // dies when the loader returns; a streamed component streams from its host
+    // master. So replacing loader_ frees nothing anyone is reading -- the
+    // "refresh freed the mmap under a live streamer" hazard this comment used
+    // to describe cannot occur, because nothing streams from a file any more.
     // builder_ and finish_ are deliberately NOT refreshed, and that is an
     // invariant rather than an oversight: a ContentKey identifies CONTENT, so
     // every get() for one key must describe the same module shape and the same
@@ -553,41 +553,28 @@ public:
     // its own master with its own builder. Keying on anything coarser than file
     // content would break it silently.
     void refresh_loader(const LoadFn& loader,
-                        std::shared_ptr<std::size_t> min_bytes,
-                        std::shared_ptr<const void>  src_pin) {
+                        std::shared_ptr<std::size_t> min_bytes) {
         std::lock_guard<std::mutex> lk(load_mu_);
-        loader_      = loader;
-        min_bytes_   = std::move(min_bytes);
-        pending_pin_ = std::move(src_pin);
+        loader_    = loader;
+        min_bytes_ = std::move(min_bytes);
     }
 
-    // Called by Model<> when a card's copy is actually erased — release the
-    // source that copy was streaming from. Keyed per card because two cards can
-    // hold copies built by DIFFERENT loaders, so a single "live pin" slot would
-    // free one card's file while the other still reads it.
-    void on_copy_dropped(int cuda_index) override {
-        std::lock_guard<std::mutex> lk(load_mu_);
-        live_pins_.erase(cuda_index);
-    }
+    // Called by Model<> when a card's copy is actually erased. There is no
+    // per-copy source to release any more: a loader reads its file transiently
+    // (ModelSource::read()) and drops it before returning, and a streamed
+    // component streams from its host master. Nothing outlives the load.
+    void on_copy_dropped(int) override {}
 
 private:
     struct LoadParams {
         LoadFn                       loader;
         std::shared_ptr<std::size_t> min_bytes;
-        std::shared_ptr<const void>  pin;
     };
     // Snapshot under load_mu_ — materialise() runs outside the store's map lock,
-    // so a concurrent get() may be refreshing these while we read them. The pin
-    // travels in the snapshot so the loader we are about to run cannot have its
-    // source freed out from under it mid-load.
+    // so a concurrent get() may be refreshing these while we read them.
     LoadParams load_params_() const {
         std::lock_guard<std::mutex> lk(load_mu_);
-        return {loader_, min_bytes_, pending_pin_ ? pending_pin_ : src_pin_};
-    }
-    // Bind the pin that produced this card's copy to that copy's lifetime.
-    void retain_pin_for_(int cuda_index, std::shared_ptr<const void> pin) {
-        std::lock_guard<std::mutex> lk(load_mu_);
-        live_pins_[cuda_index] = std::move(pin);
+        return {loader_, min_bytes_};
     }
 
     ComponentPayloadHash         payload_;
@@ -596,7 +583,6 @@ private:
     std::string                  subkind_;
     c10::ScalarType              dtype_;
     double                       evict_priority_;
-    std::shared_ptr<const void>  src_pin_;      // the FIRST loader's source
     mutable std::mutex           load_mu_;
     LoadFn                       loader_;
     std::shared_ptr<std::size_t> min_bytes_;
@@ -615,12 +601,6 @@ private:
     // concurrently across lanes rather than under an exclusive guard.
     bool                         private_copy_ = false;
     HostFn                       host_fn_;
-    std::shared_ptr<const void>  pending_pin_;  // source for the NEXT materialise
-    // Source held per resident copy, released by on_copy_dropped. Bounded by the
-    // number of cards, not by uptime — which matters because the dispatcher
-    // mints a fresh SafetensorsFile per submission, so retaining every pin ever
-    // seen would be an unbounded pile of mmaps.
-    std::unordered_map<int, std::shared_ptr<const void>> live_pins_;
 };
 
 // One store per component slot, keyed by content. Mirrors
@@ -657,7 +637,9 @@ public:
                const char* subkind,
                std::string label,
                double evict_priority,
-               std::shared_ptr<const void> src_pin,
+               // Identity of the source file. Used ONLY as the fallback key
+               // when the payload hash is invalid; nothing is pinned or held.
+               const std::filesystem::path& src_path,
                const LoadFn& loader,
                const char* family = "sdxl",
                std::shared_ptr<std::size_t> min_bytes = nullptr,
@@ -698,7 +680,7 @@ public:
                bool private_copy = false)
     {
         remember_slot(subkind);
-        const ContentKey key = key_for(payload, dtype, subkind, family, label, src_pin.get());
+        const ContentKey key = key_for(payload, dtype, subkind, family, label, src_path);
 
         // ONE master store, for every family.
         //
@@ -713,7 +695,7 @@ public:
         auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
             return std::make_shared<ComponentModel<HolderT>>(
                 key, payload, label, family, subkind, dtype,
-                evict_priority, src_pin, loader, min_bytes, builder, finish,
+                evict_priority, loader, min_bytes, builder, finish,
                 stream_total_bytes, host_fn);
         });
         auto master = std::dynamic_pointer_cast<ComponentModel<HolderT>>(base);
@@ -734,7 +716,7 @@ public:
         // ADOPT THIS CALLER'S loader + floor (see refresh_loader). Unconditional:
         // on a hit this replaces the previous job's captures, and on a miss the
         // producer just installed exactly these, so it is a no-op.
-        master->refresh_loader(loader, min_bytes, src_pin);
+        master->refresh_loader(loader, min_bytes);
 
         Gpu& card = Gpus::instance().card(device.index());
         // OWNING copy. This used to hold `HolderT& m = master->module_on(card)`
@@ -848,14 +830,15 @@ private:
 
     static ContentKey key_for(const ComponentPayloadHash& payload, c10::ScalarType dtype,
                               const char* subkind, const char* family,
-                              const std::string& label, const void* src)
+                              const std::string& label, const std::filesystem::path& src)
     {
         ComponentPayloadHash base = payload;
         if (!base.valid()) {
-            // No content handle -- fall back to the source pointer so distinct
-            // sources still get distinct masters rather than colliding into one.
-            base = payload_hash_of(std::to_string(reinterpret_cast<std::uintptr_t>(src)) +
-                                   ":" + subkind);
+            // No content handle -- fall back to the source PATH so distinct
+            // sources still get distinct masters rather than colliding into
+            // one. This used to be the pointer of a per-job SafetensorsFile,
+            // which changed on every submission and so never matched itself.
+            base = payload_hash_of(src.string() + ":" + subkind);
         }
         ContentKey k;
         // The ref carries the FAMILY, which is what ModelType::of() reads to

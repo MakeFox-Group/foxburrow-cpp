@@ -116,7 +116,7 @@ torch::Tensor video_grid(int64_t vt, const torch::Tensor& frame, double cursor) 
 // Defaulting silently would be the dangerous failure: the group size decides
 // WHICH 256 channels get mixed together, so a wrong one produces a model that
 // loads, runs, and emits noise.
-int64_t convrot_group_of(SafetensorsFile& f, const std::string& base) {
+int64_t convrot_group_of(const WeightSource& f, const std::string& base) {
     if (!f.get(base + ".comfy_quant")) {
         spdlog::warn("[minimax-h3] {} has no comfy_quant blob; assuming convrot "
                      "group {}", base, foxburrow::int8cr::kGroupSize);
@@ -126,6 +126,9 @@ int64_t convrot_group_of(SafetensorsFile& f, const std::string& base) {
     return foxburrow::int8cr::convrot_group_from_json(
         reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
         static_cast<std::size_t>(blob.numel()), base);
+}
+int64_t convrot_group_of(SafetensorsFile& f, const std::string& base) {
+    return convrot_group_of(WeightSource(f), base);
 }
 
 torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double eps) {
@@ -632,7 +635,7 @@ std::size_t MinimaxH3Config::activation_bytes(std::int64_t tokens,
     return block_peak + fbcache_hist + (256ull << 20);
 }
 
-MinimaxH3Config MinimaxH3DiTImpl::config_from_file(SafetensorsFile& f) {
+MinimaxH3Config MinimaxH3DiTImpl::config_from_file(const WeightSource& f) {
     MinimaxH3Config c;
     auto dim = [&](const std::string& k, int axis) -> int64_t {
         auto e = f.get(k);
@@ -692,7 +695,8 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_file(SafetensorsFile& f) {
     return c;
 }
 
-void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
+void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
+                            torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1).
     //
@@ -717,7 +721,7 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
     // pins for this module's lifetime.
     device_ = device;
     dtype_  = dtype;
-    if (cfg_.stream_blocks) stream_src_ = &f;
+    if (cfg_.stream_blocks) stream_path_ = path;
 
     // CONTIGUOUS SLOT for the whole resident DiT. Without it the 900+ per-tensor
     // .to(device) loads below each take an independent Band::alloc that
@@ -1246,7 +1250,8 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         const int N = cfg_.num_layers;
         if (!prefetch_) {
             prefetch_ = std::make_shared<BlockPrefetcher>(device_, dtype_);
-            prefetch_->configure(stream_src_, /*mapper=*/{});
+            if (stream_host_) prefetch_->configure_host(stream_host_.get(), /*mapper=*/{});
+            else              prefetch_->configure(stream_path_, /*mapper=*/{});
             // SIZE THE LOOKAHEAD FROM A REAL BLOCK, once per pipeline. Load
             // block 0 synchronously and ask it how big it is: vram_bytes()
             // measures its own tensors at their own dtypes, so a packed NVFP4
@@ -1389,7 +1394,7 @@ std::string h3_lora_base(const std::string& k) {
     return {};
 }
 
-std::optional<std::string> h3_find_up(SafetensorsFile& f, const std::string& base) {
+std::optional<std::string> h3_find_up(const WeightSource& f, const std::string& base) {
     for (const char* suf : {".lora_B.weight", ".lora_up.weight", ".lora_B.default.weight"})
         if (f.get(base + suf)) return base + suf;
     return std::nullopt;
@@ -1403,14 +1408,19 @@ MinimaxH3DiTImpl::~MinimaxH3DiTImpl() = default;
 // exactly as the bulk loader does, so a streamed block is byte-identical to a
 // resident one in either format.
 void MinimaxH3DiTImpl::load_block(int i) {
-    if (!stream_src_) return;
+    if (!stream_host_ && stream_path_.empty()) return;
     torch::NoGradGuard ng;
     // A streamed block is still WEIGHTS. Its bytes outlive the allocation that
     // made them -- the block is read by every step until it is freed again --
     // so inheriting the enclosing stage's Transient lifetime would put them in
     // a lane band that resets at the stage boundary.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
-    auto& f = *stream_src_;
+    // MASTER FIRST. Without one, open the file for THIS block and drop it at
+    // the end of this function -- the fallback re-reads the file every block
+    // and that cost is why a master always exists.
+    std::shared_ptr<SafetensorsFile> fallback;
+    if (!stream_host_) fallback = SafetensorsFile::open(stream_path_);
+    const WeightSource f{stream_host_.get(), fallback.get()};
     const std::string p = "blocks." + std::to_string(i) + ".";
     auto& b = blocks_[static_cast<std::size_t>(i)];
 
@@ -1527,7 +1537,7 @@ void MinimaxH3DiTImpl::clear_loras() {
     }
 }
 
-int MinimaxH3DiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device,
+int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device device,
                                  c10::ScalarType dtype,
                                  const torch::Tensor& adaln_curve_grid) {
     torch::NoGradGuard ng;

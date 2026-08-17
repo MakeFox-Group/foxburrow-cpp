@@ -397,9 +397,9 @@ struct ZImagePipeline::Impl {
                 "model.layers.0.mlp.gate_proj.weight_scale").has_value();
             const double resident_inflate = fp8_mixed ? 2.0 : 1.0;
             std::size_t resident = sum_file_bytes_excluding_prefixes(
-                *bundle.text_encoder, {"model.layers."}, resident_inflate);
+                bundle.text_encoder.header(), {"model.layers."}, resident_inflate);
             std::size_t layer = sum_file_bytes_with_prefix(
-                *bundle.text_encoder, "model.layers.0.");
+                bundle.text_encoder.header(), "model.layers.0.");
             // fp8 layers are bf16 once on GPU (we GPU-dequant); double them.
             if (fp8_mixed) layer *= 2;
             expected_qwen_bytes = resident + conc * layer;
@@ -420,17 +420,17 @@ struct ZImagePipeline::Impl {
             }();
             const double resident_inflate = fp8 ? 2.0 : 1.0;
             std::size_t resident = sum_file_bytes_excluding_prefixes(
-                *bundle.primary,
+                bundle.primary.header(),
                 { file_prefix + "layers.",
                   file_prefix + "context_refiner.",
                   file_prefix + "noise_refiner." },
                 resident_inflate);
             std::size_t block = std::max({
-                sum_file_bytes_with_prefix(*bundle.primary,
+                sum_file_bytes_with_prefix(bundle.primary.header(),
                                            file_prefix + "layers.0."),
-                sum_file_bytes_with_prefix(*bundle.primary,
+                sum_file_bytes_with_prefix(bundle.primary.header(),
                                            file_prefix + "context_refiner.0."),
-                sum_file_bytes_with_prefix(*bundle.primary,
+                sum_file_bytes_with_prefix(bundle.primary.header(),
                                            file_prefix + "noise_refiner.0."),
             });
             if (fp8) block *= 2;
@@ -493,9 +493,14 @@ struct ZImagePipeline::Impl {
         auto loaded = qwen_module_cache().get(
             payload, device, inference_dtype, "qwen3",
             stage_model_or("Qwen3-4B"), /*evict_priority=*/1.0,
-            bundle.text_encoder,   // src_pin (type-erased; lifetime only)
+            bundle.text_encoder.path(),
             [src = bundle.text_encoder, is_fp8_mixed, prefetch_depth](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 m = Qwen3Model();
+                // TRANSIENT READ. `src` is a path; the bytes live in `f` for
+                // exactly this call. The resident params are copied to the GPU
+                // below and the streamed layers come from host_w -- so when
+                // this returns nothing references the file and it is freed.
+                auto f = src.read();
 
                 // Resident-load embeddings + final norm only. The 36 decoder layers
                 // (~200 MiB each at bf16) are streamed per-forward, keeping peak GPU
@@ -519,13 +524,13 @@ struct ZImagePipeline::Impl {
                     if (kv.key().rfind("layers.", 0) == 0) continue;  // streamed later
 
                     const std::string file_key = "model." + kv.key();
-                    auto entry = src->get(file_key);
+                    auto entry = f->get(file_key);
                     if (!entry) {
                         spdlog::warn("Qwen3: missing eager param {}", file_key);
                         continue;
                     }
 
-                    auto cpu = src->materialize(file_key);
+                    auto cpu = f->materialize(file_key);
                     if (cpu.scalar_type() != dst.scalar_type()) {
                         cpu = cpu.to(dst.scalar_type());
                     }
@@ -550,7 +555,7 @@ struct ZImagePipeline::Impl {
                 // fresh disk read of a multi-GiB encoder. The file pointer stays
                 // as the fallback for the pre-master path.
                 ssrc.host = host_w;
-                ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
+                ssrc.file = src.path();   // fallback path only; the master (host) is the source
                 ssrc.prefetch_depth = prefetch_depth;
                 ssrc.is_fp8_mixed = is_fp8_mixed;
                 ssrc.device = dev;
@@ -575,7 +580,8 @@ struct ZImagePipeline::Impl {
             // Every `model.layers.*` tensor at file dtype, so packed NVFP4/fp8
             // stay packed and the GPU-side dequant is untouched.
             /*host_fn=*/[src = bundle.text_encoder](torch::Device, c10::ScalarType dt) {
-                return capture_file_to_host(*src, "model.layers.", "zimage:qwen3", dt);
+                auto f = src.read();   // transient: the master clones, the file dies here
+                return capture_file_to_host(*f, "model.layers.", "zimage:qwen3", dt);
             },
             // Lane identity for the device-copy slot. Streamed components get
             // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
@@ -634,9 +640,10 @@ struct ZImagePipeline::Impl {
         auto loaded = zimage_dit_cache().get(
             payload, device, inference_dtype, "s3_dit",
             stage_model_or("S3-DiT"), /*evict_priority=*/1.0,
-            bundle.primary,   // src_pin (type-erased; lifetime only)
+            bundle.primary.path(),
             [src = bundle.primary, file_prefix, prefetch_depth](S3DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 m = S3DiT();
+                auto f = src.read();   // transient: resident params copied out below, then freed
                 auto base_mapper = make_dit_key_mapper();
                 auto mapper = [file_prefix, base_mapper](const std::string& name)
                     -> std::optional<std::string> {
@@ -667,7 +674,7 @@ struct ZImagePipeline::Impl {
                     if (zdit_is_streamable_param(name)) return std::nullopt;
                     return mapper(name);
                 };
-                auto stats = load_state_dict(*m, *src, filtered, dev, dt);
+                auto stats = load_state_dict(*m, *f, filtered, dev, dt);
                 if (dev.is_cuda()) {
                     c10::cuda::CUDAGuard g(dev);
                     at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
@@ -679,8 +686,8 @@ struct ZImagePipeline::Impl {
                              stats.bytes_copied / (1024.0 * 1024.0));
 
                 DiTStreamingSource ssrc;
-                ssrc.host = host_w;      // stream from RAM, not the mmap
-                ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
+                ssrc.host = host_w;      // stream from RAM
+                ssrc.file = src.path();  // fallback path only; the master (host) is the source
                 ssrc.mapper = mapper;    // shares the same prefix-aware mapper
                 ssrc.device = dev;
                 ssrc.dtype = dt;
@@ -694,7 +701,8 @@ struct ZImagePipeline::Impl {
             // file for. Whole file (empty prefix): the DiT's streamed keys go
             // through a `mapper`, not a fixed prefix, and this file holds only
             // the DiT.
-            /*host_fn=*/[f = bundle.primary](torch::Device, c10::ScalarType dt) {
+            /*host_fn=*/[src = bundle.primary](torch::Device, c10::ScalarType dt) {
+                auto f = src.read();
                 return capture_file_to_host(*f, "", "zimage:s3_dit", dt, /*ready=*/true);
             },
             // Lane identity for the device-copy slot. Streamed components get
@@ -723,13 +731,14 @@ struct ZImagePipeline::Impl {
         auto loaded = zimage_vae_cache().get(
             payload, device, c10::kFloat, "vae",
             stage_model_or("Z-Image VAE"), /*evict_priority=*/1.0,
-            bundle.vae,   // src_pin (type-erased; lifetime only)
+            bundle.vae.path(),
             [src = bundle.vae](FluxAutoencoderKL& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = FluxAutoencoderKL();
+                auto f = src.read();   // transient; the master is captured from the module after
                 // No prefix — Flux VAE keys are bare `decoder.*` etc.
                 auto mapper = [](const std::string& name)
                     -> std::optional<std::string> { return name; };
-                load_with_mapper(m, *src, mapper, dev, dt, "Flux-VAE");
+                load_with_mapper(m, *f, mapper, dev, dt, "Flux-VAE");
             },
             /*family=*/"zimage", /*min_bytes=*/nullptr,
             // Host master (plan §2): fixed architecture, no LoRA, no
@@ -761,13 +770,16 @@ void ZImagePipeline::set_lane_slot(int s) noexcept {
 ZImagePipeline::~ZImagePipeline() = default;
 
 void ZImagePipeline::set_bundle(Bundle bundle) {
-    // Fast path: identical files (shared_ptr identity) → bundle unchanged,
-    // keep loaded components warm. The dispatcher's worker_loop calls
-    // set_bundle on EVERY job submission, even back-to-back gens against
-    // the same checkpoint; without this check, every gen wipes Qwen3 /
-    // DiT / VAE via unload_all() and pays a ~6 s cold-reload tax.
-    // Stage-DAG workflows re-submit each stage as a fresh worker_loop
-    // job, so the check fires once per stage too.
+    // Fast path: identical files (PATH identity) → bundle unchanged, keep
+    // loaded components warm. The dispatcher's worker_loop calls set_bundle
+    // on EVERY job submission, even back-to-back gens against the same
+    // checkpoint; without this check every gen wipes Qwen3 / DiT / VAE via
+    // unload_all() and pays a ~6 s cold-reload tax.
+    //
+    // This used to compare shared_ptr identity of per-job SafetensorsFile
+    // objects, and the dispatcher minted fresh ones every submission -- so
+    // the fast path could never fire and every job paid the tax it describes.
+    // ModelSource compares by path, so it fires when it should.
     const bool same =
         bundle.primary      == impl_->bundle.primary &&
         bundle.vae          == impl_->bundle.vae &&
@@ -1077,7 +1089,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
         dit_loras.reserve(req.resolved_loras.size());
         for (std::size_t i = 0; i < req.resolved_loras.size(); ++i) {
             ZImageLora L;
-            L.file  = req.resolved_loras[i].first;
+            L.bag   = req.resolved_loras[i].first;
             L.scale = req.resolved_loras[i].second;
             L.name  = (i < req.loras.size()) ? req.loras[i].name : ("lora#" + std::to_string(i));
             dit_loras.emplace_back(std::move(L));

@@ -177,6 +177,75 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     }
 }
 
+std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
+    std::size_t freed = 0;
+    while (freed < want_bytes) {
+        ContentKey victim_key;
+        std::shared_ptr<ModelBase> victim;
+        {
+            std::unique_lock lk(mu_);
+            if (lru_.empty()) break;
+            // Coldest first, host-weightless skipped (they free nothing).
+            // No priority weighting and no forever check: this is the last
+            // resort and it wants bytes, not policy.
+            auto victim_it = lru_.end();
+            for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+                auto m = map_.find(*it);
+                if (m == map_.end() || !m->second.model) continue;
+                if (m->second.model->host_bytes() == 0) continue;
+                victim_it = std::next(it).base();
+                break;
+            }
+            if (victim_it == lru_.end()) break;
+            victim_key = *victim_it;
+            auto m = map_.find(victim_key);
+            victim = m->second.model;
+            const std::size_t before = resident_bytes_locked_();
+            if (victim.use_count() <= 2 && Gpus::initialised()) {   // map + ours
+                for (Gpu* g : Gpus::instance().all()) {
+                    if (!g) continue;
+                    if (const auto tok = victim->device_token_on(*g))
+                        g->unload_model(tok);
+                }
+            }
+            map_.erase(m);
+            lru_.erase(victim_it);
+            const std::size_t after = resident_bytes_locked_();
+            freed += (before > after) ? before - after : 0;
+        }
+        spdlog::warn("[host-oom] pool '{}': emergency-evicted {} ({} MiB) — "
+                     "{} MiB of {} MiB target freed",
+                     id_, victim_key.describe(), victim->host_bytes() >> 20,
+                     freed >> 20, want_bytes >> 20);
+        if (on_evict_) on_evict_(victim_key);
+        // The master itself dies when `victim` goes out of scope here -- OUTSIDE
+        // the pool lock, so its destructor (device drops, Weights free) cannot
+        // deadlock against a concurrent get_or_produce.
+        victim.reset();
+    }
+    return freed;
+}
+
+std::size_t ModelCache::emergency_release(std::size_t want_bytes) {
+    std::size_t freed = 0;
+    // Round-robin one victim per pool per pass so no single pool is emptied
+    // while another still holds a colder, larger entry. Ends when a full pass
+    // frees nothing -- every pool is empty or holds only weightless masters.
+    while (freed < want_bytes) {
+        std::size_t this_pass = 0;
+        for (auto& p : pools_) {
+            if (freed >= want_bytes) break;
+            // Ask each pool for ONE step: pass the remaining want, but a pool
+            // that has a bigger coldest entry frees more than asked -- fine.
+            const std::size_t got = p->emergency_release(1);
+            this_pass += got;
+            freed     += got;
+        }
+        if (this_pass == 0) break;
+    }
+    return freed;
+}
+
 ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes) {
     if (bytes == 0 || max_bytes_ == 0) return {};
     std::unique_lock lk(mu_);

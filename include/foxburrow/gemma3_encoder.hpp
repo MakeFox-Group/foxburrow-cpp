@@ -34,6 +34,7 @@
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/weight_source.hpp"
 
 #include <torch/torch.h>
 
@@ -116,8 +117,10 @@ public:
     torch::Tensor encode_all_hidden(const torch::Tensor& ids, const torch::Tensor& mask,
                                     torch::Device device, c10::ScalarType dtype);
 
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
-    static Gemma3Config config_from(SafetensorsFile& f);
+    // Reads through a WeightSource: the file on the cold load, the host
+    // master on every re-materialise. Same code, either source.
+    void load(const WeightSource& f, torch::Device device, c10::ScalarType dtype);
+    static Gemma3Config config_from(const WeightSource& f);
     const Gemma3Config& config() const { return cfg_; }
 
 private:

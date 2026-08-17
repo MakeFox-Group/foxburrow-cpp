@@ -663,14 +663,14 @@ void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
 // SharedModuleGuard is now foxburrow::SharedModuleGuard (shared_module_guard.cpp).
 
 LtxTextEncoder& LtxPipeline::load_text() {
-    // Cached handles: opening these per job re-read ~14 GiB from disk on
-    // the critical path. The cache keeps the parsed file (and its host
-    // buffer) alive across jobs, so a warm load is a header lookup.
-    auto gf = bundle_.text_encoder ? bundle_.text_encoder
-                                   : SafetensorsFile::open(ltx_gemma_path());
-    auto pf = bundle_.text_projection ? bundle_.text_projection
-                                      : SafetensorsFile::open(ltx_proj_path());
-    const auto payload = payload_hash_of(content_tag(gf->path()) + ":ltx_text");
+    // Sources are PATHS + headers (ModelSource); nothing is opened here. The
+    // cold load reads the files transiently inside the loader; every later
+    // re-materialise reads the HOST MASTER and never touches the disk.
+    const ModelSource gs = bundle_.text_encoder ? bundle_.text_encoder
+                                                : ModelSource(ltx_gemma_path());
+    const ModelSource ps = bundle_.text_projection ? bundle_.text_projection
+                                                   : ModelSource(ltx_proj_path());
+    const auto payload = payload_hash_of(content_tag(gs.path()) + ":ltx_text");
     // Store, not handle — see load_conn().
     if (const auto warm = ltx_text_cache().resident_copy(payload, device_, dtype_, lane_slot());
         text_ && warm.valid()) {
@@ -682,51 +682,41 @@ LtxTextEncoder& LtxPipeline::load_text() {
     if (!text_) {
         auto loaded = ltx_text_cache().get(
             payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
-            /*evict_priority=*/1.0, gf,
-            [gf, pf](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
+            /*evict_priority=*/1.0, gs.path(),
+            [gs, ps](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt,
+                     const std::shared_ptr<const Weights>& host_w) {
                 // Cold disk read + H2D of the Gemma text encoder — its own timed
                 // LOAD_TEXT_ENCODER row, named by the actual file so the queue log
                 // shows which encoder (nvfp4 vs fp8) this job used.
                 ComponentLoadScope _ls(StageKind::LOAD_TEXT_ENCODER,
-                                       gf->path().filename().string());
+                                       gs.path().filename().string());
                 m = LtxTextEncoder();
-                m->load(*gf, *pf, dev, dt);
+                // MASTER FIRST. host_w is the whole Gemma file at file dtype
+                // (host_fn below); load() reads through a WeightSource so it is
+                // the same code either way. Only when there is no master yet --
+                // the very first cold load -- is the file read, and it dies at
+                // the end of this call. The 2.2 GiB projection is small enough
+                // to read transiently every time.
+                std::shared_ptr<SafetensorsFile> gf;
+                if (!host_w) gf = gs.read();
+                auto pf = ps.read();
+                const WeightSource gsrc = host_w ? WeightSource(*host_w) : WeightSource(*gf);
+                m->load(gsrc, WeightSource(*pf), dev, dt);
             },
             /*family=*/"ltx", /*min_bytes=*/nullptr,
             /*builder=*/{}, /*finish=*/{}, /*stream_total_bytes=*/0,
             // HOST MASTER for Gemma at FILE dtype -- it is packed NVFP4 and the
             // per-arch dequant-vs-packed fork happens inside load(), so the
             // master must hold the file's own bytes and let that fork run per
-            // card. Same rule as the LTX DiT.
-            //
-            // NOTE: LtxTextEncoder::load() reads it directly rather than through
-            // a streaming source, so this master makes the RELOAD cheap (no disk,
-            // no re-parse) even though there is no per-block fetch to redirect.
-            // That is still the point: 11.6 GiB re-read from disk on every load.
-            /*host_fn=*/[f = gf](torch::Device, c10::ScalarType dt) {
+            // card. Same rule as the LTX DiT. The master OWNS its bytes
+            // (capture_file_to_host clones), so the file dies right here.
+            /*host_fn=*/[gs](torch::Device, c10::ScalarType dt) {
+                auto f = gs.read();
                 return capture_file_to_host(*f, "", "ltx:gemma", dt);
             },
             // Lane identity for the device-copy slot. Streamed components get
             // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
             /*lane_slot=*/lane_slot());
-        // NO HOST MASTER, and unlike the streamed families this one is not
-        // structurally impossible -- it is blocked on a fork that lives in the
-        // wrong place, which is worth stating precisely so it is not mistaken
-        // for either.
-        //
-        // LtxTextEncoder::load decides NVFP4-packed vs dequantised INSIDE the
-        // load, from the card: ~8.9 GiB packed on Blackwell against ~24.5 GiB
-        // dequantised on Ada. That is a 2.76x difference that flips feasibility,
-        // so the two are not the same bytes and a master captured on one arch is
-        // wrong for the other -- and ContentKey carries no architecture.
-        //
-        // The fix is the same shape as Anima's DiT: split load() into an
-        // arch-neutral fill and an arch-dependent FinishFn, then master the
-        // neutral half. That is real work inside the LTX module, on a path this
-        // box cannot run (>12 GiB) and that is user-tested only. This plan's own
-        // record of the LTX active sets is what argues against doing it blind:
-        // the previous "obviously right" LTX fix was inert for months because it
-        // was written without a card that could execute it. Recorded, not guessed.
         text_ = loaded.model;
         text_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
         publish_writer_fence(text_mu_, device_);
@@ -745,9 +735,8 @@ LtxConnector& LtxPipeline::load_conn() {
     // untracked memory it has no handle on (that is exactly what
     // "tracked=0 | UNTRACKED-live=14719 MiB" in the OOM diagnostic meant).
     // Releasing explicitly, in stage order, is what makes the DAG fit.
-    auto df = bundle_.primary ? bundle_.primary
-                              : SafetensorsFile::open(ltx_dit_path());
-    const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_conn");
+    const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(ltx_dit_path());
+    const auto payload = payload_hash_of(content_tag(ds.path()) + ":ltx_conn");
     // THE PIPELINE HANDLE IS NOT A RESIDENCY ANSWER.
     //
     // `if (!conn_)` trusted this lane's local holder. The STORE owns residency,
@@ -783,20 +772,21 @@ LtxConnector& LtxPipeline::load_conn() {
             payload, device_, dtype_, "ltx_connector", "LTX-Connector",
             // Lowest retention of the four: 1.9 GiB that runs ONCE per job, so
             // it is the cheapest thing on the card to give up.
-            /*evict_priority=*/0.25, df,
-            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
+            /*evict_priority=*/0.25, ds.path(),
+            [ds](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 ComponentLoadScope _ls(StageKind::LOAD_CONNECTOR, "LTX-Connector");
+                // Cold path only (the builder below serves every restore). The
+                // DiT file is read transiently for the connector's tensors and
+                // dies at the end of this call.
+                auto df = ds.read();
                 m = LtxConnector(LtxDiTImpl::config_from(*df));
                 m->load(*df, dev, dt);
             },
             /*family=*/"ltx", /*min_bytes=*/nullptr,
             // Host master (plan §2). The shape comes from the checkpoint, so the
-            // builder captures the CONFIG BY VALUE rather than the
-            // SafetensorsFile: capturing the file would pin its mmap for the
-            // master's whole life, which is exactly the raw-file retention §6
-            // says must stay transient. config_from reads already-parsed header
-            // metadata, not tensor data, so this costs nothing.
-            /*builder=*/[cfg = LtxDiTImpl::config_from(*df)](
+            // builder captures the CONFIG BY VALUE. config_from reads the parsed
+            // header only, so this costs nothing and pins nothing.
+            /*builder=*/[cfg = LtxDiTImpl::config_from(ds.header())](
                 LtxConnector& m, torch::Device, c10::ScalarType) {
                 m = LtxConnector(cfg);
             });
@@ -815,9 +805,8 @@ void LtxPipeline::unload_conn() {
 // The audio connector is the 2048-wide twin of load_conn(). It is a quarter the
 // size and runs in the same stage, so it shares the connector's retention.
 LtxConnector& LtxPipeline::load_audio_conn() {
-    auto df = bundle_.primary ? bundle_.primary
-                              : SafetensorsFile::open(ltx_dit_path());
-    const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_aconn");
+    const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(ltx_dit_path());
+    const auto payload = payload_hash_of(content_tag(ds.path()) + ":ltx_aconn");
     // Store, not handle — see load_conn(). This one was evicted in the same
     // sweep as the video connector on job 30890266.
     if (const auto warm = ltx_audio_conn_cache().resident_copy(payload, device_, dtype_, lane_slot());
@@ -831,15 +820,16 @@ LtxConnector& LtxPipeline::load_audio_conn() {
     if (!aconn_) {
         auto loaded = ltx_audio_conn_cache().get(
             payload, device_, dtype_, "ltx_audio_connector", "LTX-AudioConnector",
-            /*evict_priority=*/0.25, df,
-            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
+            /*evict_priority=*/0.25, ds.path(),
+            [ds](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 ComponentLoadScope _ls(StageKind::LOAD_CONNECTOR, "LTX-AudioConnector");
+                auto df = ds.read();   // cold path only; transient
                 m = LtxConnector(LtxDiTImpl::config_from(*df), kLtxAudioDim, /*audio=*/true);
                 m->load(*df, dev, dt);
             },
             /*family=*/"ltx", /*min_bytes=*/nullptr,
             // Config BY VALUE, same reasoning as the video connector above.
-            /*builder=*/[cfg = LtxDiTImpl::config_from(*df)](
+            /*builder=*/[cfg = LtxDiTImpl::config_from(ds.header())](
                 LtxConnector& m, torch::Device, c10::ScalarType) {
                 m = LtxConnector(cfg, kLtxAudioDim, /*audio=*/true);
             });
@@ -873,7 +863,7 @@ bool LtxPipeline::conn_loaded() const { return static_cast<bool>(conn_); }
 //
 // Returns 0 if the files are not present or not yet configured, so the caller
 // can fall back rather than declaring a bogus zero-footprint family.
-static std::size_t ltx_block_resident_bytes(SafetensorsFile& f);
+static std::size_t ltx_block_resident_bytes(const SafetensorsFile& f);
 
 std::size_t ltx_measured_keep_bytes(bool fp4_cores) {
     static std::mutex mu;
@@ -891,7 +881,7 @@ std::size_t ltx_measured_keep_bytes(bool fp4_cores) {
         // tensor, so only the blocks are a sound measured floor. The ~2% head
         // allowance is what the registry consistently records above the block
         // total (9.8 GiB blocks -> 10011 MiB resident).
-        auto df = SafetensorsFile::open(ltx_dit_path());
+        auto df = SafetensorsFile::open_header(ltx_dit_path());
         const std::size_t blocks = ltx_block_resident_bytes(*df);
         if (blocks == 0) return 0;
         total += blocks + blocks / 50;
@@ -900,7 +890,7 @@ std::size_t ltx_measured_keep_bytes(bool fp4_cores) {
         // is dequantised at load where there are not. Measure the packed file
         // and scale by the ratio the existing calibrated constants encode, so
         // the arch fork keeps its measured basis instead of being re-guessed.
-        auto gf = SafetensorsFile::open(ltx_gemma_path());
+        auto gf = SafetensorsFile::open_header(ltx_gemma_path());
         const std::size_t gemma_packed = gf->sum_bytes_with_prefix("");
         if (gemma_packed == 0) return 0;
         total += fp4_cores
@@ -911,7 +901,7 @@ std::size_t ltx_measured_keep_bytes(bool fp4_cores) {
                      / static_cast<double>(vram_coeff::kLtxGemmaBytesNvfp4)));
 
         // VAE: loaded wholesale, so the file total IS the resident total.
-        auto tf = SafetensorsFile::open(ltx_vae_path());
+        auto tf = SafetensorsFile::open_header(ltx_vae_path());
         total += tf->sum_bytes_with_prefix("");
 
         // Connectors live inside the DiT file under their own prefixes and are
@@ -931,7 +921,7 @@ std::size_t ltx_measured_keep_bytes(bool fp4_cores) {
     return total;
 }
 
-static std::size_t ltx_block_resident_bytes(SafetensorsFile& f) {
+static std::size_t ltx_block_resident_bytes(const SafetensorsFile& f) {
     std::size_t total = 0;
     for (const auto& k : f.keys())
         if (k.find("transformer_blocks.") != std::string::npos)
@@ -945,7 +935,7 @@ static std::size_t ltx_block_resident_bytes(SafetensorsFile& f) {
 // resident at a time, and that window is the whole of its block-side footprint.
 // Counting distinct `transformer_blocks.<N>.` indices rather than assuming a
 // count keeps this honest if the architecture changes.
-static std::size_t ltx_block_unit_bytes(SafetensorsFile& f) {
+static std::size_t ltx_block_unit_bytes(const SafetensorsFile& f) {
     std::set<std::string> idx;
     for (const auto& k : f.keys()) {
         const auto p = k.find("transformer_blocks.");
@@ -985,10 +975,9 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             keep_vae = residency_of(device_.index())
                            .token_for_tenant(component_tenant("LTX-VAE", "ltx_tae"));
         unload_text(); unload_conn(); unload_tae();
-        auto df = bundle_.primary ? bundle_.primary
-                                  : SafetensorsFile::open(ltx_dit_path());
+        const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(ltx_dit_path());
         auto loras = req.resolved_loras;
-        const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_dit" + key);
+        const auto payload = payload_hash_of(content_tag(ds.path()) + ":ltx_dit" + key);
 
         // Activation the DiT will actually need at THIS job's geometry (tokens × ~200 KiB — the
         // same calibration as kLtxDitGateBpp / ltx_dit_activation_bytes). The resident-vs-stream
@@ -1047,7 +1036,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         const bool cached_resident =
             warm_dit.valid() && !warm_dit.as<LtxDiT>()->config().stream_blocks;
         const std::size_t dit_need =
-            cached_resident ? (ltx_block_resident_bytes(*df) + job_act_bytes)
+            cached_resident ? (ltx_block_resident_bytes(ds.header()) + job_act_bytes)
                             : std::max<std::size_t>(vram_coeff::kLtxDitBytes, job_act_bytes);
         // The warm DiT is HARD-active for this reserve. Without it the `tight`
         // branch could pick the resident DiT as its min-subset victim
@@ -1095,9 +1084,16 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         auto resident_floor = std::make_shared<std::size_t>(0);
         auto loaded = ltx_dit_cache().get(
             payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
-            /*evict_priority=*/1.0, df,
-            [df, loras, keep_vae, job_act_bytes, resident_floor](LtxDiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
-                auto cfg = LtxDiTImpl::config_from(*df);
+            /*evict_priority=*/1.0, ds.path(),
+            [ds, loras, keep_vae, job_act_bytes, resident_floor](LtxDiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+                // MASTER FIRST. host_w is the whole DiT file at file dtype
+                // (host_fn below). Only the very first cold load, before a master
+                // exists, reads the file -- transiently, dying at the end of this
+                // call. Every re-materialise after an eviction is RAM->VRAM.
+                std::shared_ptr<SafetensorsFile> df;
+                if (!host_w) df = ds.read();
+                const WeightSource src = host_w ? WeightSource(*host_w) : WeightSource(*df);
+                auto cfg = LtxDiTImpl::config_from(src);
                 // RESIDENT-OR-STREAM, via the ONE shared decision (section 0.2).
                 //
                 // Prefer resident -- all blocks on-card, no per-step streaming
@@ -1116,7 +1112,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 // alongside and the answer was read off a card the question
                 // itself had emptied.
                 (void)keep_vae;
-                const std::size_t block_bytes = ltx_block_resident_bytes(*df);
+                const std::size_t block_bytes = ltx_block_resident_bytes(ds.header());
                 cfg.stream_blocks =
                     stream_component(dev, block_bytes, job_act_bytes, "ltx_dit");
                 // Publish the true resident footprint so the registry entry cannot
@@ -1146,7 +1142,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 // mid-sample instead of a clean placement refusal.
                 const std::size_t window_bytes =
                     static_cast<std::size_t>(std::max(1, cfg.prefetch_depth))
-                    * ltx_block_unit_bytes(*df);
+                    * ltx_block_unit_bytes(ds.header());
                 *resident_floor = cfg.stream_blocks ? window_bytes : block_bytes;
                 spdlog::info("[ltx-dit] {} load: blocks {:.1f} GiB "
                              "(declared resident {:.2f} GiB) + {:.1f} GiB "
@@ -1157,26 +1153,26 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                              job_act_bytes / 1073741824.0,
                              (block_bytes + job_act_bytes) / 1073741824.0);
                 m = LtxDiT(cfg);
+                // Stream blocks from the HOST MASTER. Set BEFORE load() so a
+                // resident (non-streaming) reload pulls its blocks from RAM
+                // too; with the master installed no per-block fetch ever opens
+                // a file. load() records only the path, as the fallback.
+                if (host_w) m->set_stream_host(host_w);
                 {
                     // Cold DiT disk read + H2D — its own LOAD_DIT row named by the
                     // checkpoint file. For a streamed DiT this is the resident head
                     // (embeddings/projections/first block); the per-step block
                     // streaming is not a one-shot load and is not timed here.
                     ComponentLoadScope _ls(StageKind::LOAD_DIT,
-                                           df->path().filename().string());
-                    m->load(*df, dev, dt);
+                                           ds.path().filename().string());
+                    m->load(src, ds.path(), dev, dt);
                 }
-                // Stream blocks from the HOST MASTER, not the mmap. Set AFTER
-                // load() because load() installs stream_src_; this overrides the
-                // source for every subsequent per-block fetch.
-                if (host_w) m->set_stream_host(host_w);
                 // One APPLY_LORA row per LoRA, named by its file, so the queue log
                 // shows each LoRA that was applied and how long it took. LTX
                 // applies at-output (not baked into weights), hence APPLY_LORA.
-                for (const auto& [file, scale] : loras) {
-                    ComponentLoadScope _ls(StageKind::APPLY_LORA,
-                                           file->path().filename().string());
-                    m->apply_lora(*file, scale, dev, dt);
+                for (const auto& [bag, scale] : loras) {
+                    ComponentLoadScope _ls(StageKind::APPLY_LORA, bag->label());
+                    m->apply_lora(WeightSource(*bag), scale, dev, dt);
                 }
                 // Stack compaction: merge each linear's N at-output records
                 // into one (A's concatenated, scales folded into B) so the
@@ -1205,11 +1201,13 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             // rather than block-streaming"), so for them bytes() already IS the
             // total and Form::Full is the honest answer.
             /*builder=*/{}, /*finish=*/{},
-            /*stream_total_bytes=*/df->sum_bytes_with_prefix(""),
+            /*stream_total_bytes=*/ds->sum_bytes_with_prefix(""),
             // HOST MASTER at FILE dtype: the DiT is packed NVFP4 and load_block
             // dequants on the GPU, so the master must keep it packed. Whole file
-            // (empty prefix) -- it holds only the DiT.
-            /*host_fn=*/[f = df](torch::Device, c10::ScalarType dt) {
+            // (empty prefix) -- it holds only the DiT. The master OWNS its bytes;
+            // the file read here dies when this returns.
+            /*host_fn=*/[ds](torch::Device, c10::ScalarType dt) {
+                auto f = ds.read();
                 return capture_file_to_host(*f, "", "ltx:dit", dt);
             },
             // Lane identity for the device-copy slot. Streamed components get
@@ -1264,8 +1262,8 @@ void LtxPipeline::unload_dit() {
 bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
 LtxLatentUpsampler& LtxPipeline::load_ups() {
-    auto uf = SafetensorsFile::open(g_ltx_dir / kUpsFile);
-    const auto payload = payload_hash_of(content_tag(uf->path()) + ":ltx_ups");
+    const ModelSource us(g_ltx_dir / kUpsFile);
+    const auto payload = payload_hash_of(content_tag(us.path()) + ":ltx_ups");
     // Store, not handle — see load_conn().
     if (const auto warm = ltx_ups_cache().resident_copy(payload, device_, dtype_, lane_slot());
         ups_ && warm.valid()) {
@@ -1278,9 +1276,10 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
         ltx_ensure_vram(device_, 1200ull * 1024 * 1024, {}, "upsample");
         auto loaded = ltx_ups_cache().get(
             payload, device_, dtype_, "ltx_ups", "LTX-Upsampler",
-            /*evict_priority=*/0.3, uf,
-            [uf](LtxLatentUpsampler& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
+            /*evict_priority=*/0.3, us.path(),
+            [us](LtxLatentUpsampler& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = LtxLatentUpsampler();
+                auto uf = us.read();   // cold path only (builder serves restores); transient
                 m->load(*uf, dev, dt);
             },
             /*family=*/"ltx",
@@ -1307,8 +1306,8 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     // no-op, but the caller's working set still has to be made room for.
     unload_text(); unload_conn(); unload_dit(); unload_ups();
 
-    auto tf = bundle_.vae ? bundle_.vae : SafetensorsFile::open(ltx_vae_path());
-    const auto payload = payload_hash_of(content_tag(tf->path()) + ":ltx_vae");
+    const ModelSource vs = bundle_.vae ? bundle_.vae : ModelSource(ltx_vae_path());
+    const auto payload = payload_hash_of(content_tag(vs.path()) + ":ltx_vae");
     // Store, not handle — see load_conn(). This is the same defect that made a
     // VAE_DECODE complete in 35 ms with no reload on job 30886666.
     // ...AND REFRESH THE TOKEN FROM THAT COPY.
@@ -1347,12 +1346,13 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
         ltx_ensure_vram(device_, vram_coeff::kLtxTaeBytes, {}, "vae");
         auto loaded = ltx_vae_cache().get(
             payload, device_, dtype_, "ltx_tae", "LTX-VAE",
-            /*evict_priority=*/0.5, tf,
-            [tf](LtxVideoVAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
+            /*evict_priority=*/0.5, vs.path(),
+            [vs](LtxVideoVAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 // Cold VAE disk read + H2D — its own LOAD_VAE row named by the file.
                 ComponentLoadScope _ls(StageKind::LOAD_VAE,
-                                       tf->path().filename().string());
+                                       vs.path().filename().string());
                 m = LtxVideoVAE();
+                auto tf = vs.read();   // cold path only (builder serves restores); transient
                 m->load(*tf, dev, dt);
             },
             /*family=*/"ltx", /*min_bytes=*/nullptr,
@@ -1412,8 +1412,8 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // STORE whether we are resident, never the pipeline handle. If Gemma is already
     // warm we must declare it HARD-ACTIVE, or the planner is free to evict the very
     // encoder it is making room for -- a ~9 GiB cold reload to satisfy itself.
-    auto gf_adm = bundle_.text_encoder ? bundle_.text_encoder
-                                       : SafetensorsFile::open(ltx_gemma_path());
+    const ModelSource gf_adm = bundle_.text_encoder ? bundle_.text_encoder
+                                                    : ModelSource(ltx_gemma_path());
     const DeviceCopy warm_text = ltx_text_cache().resident_copy(
         payload_hash_of(content_tag(gf_adm->path()) + ":ltx_text"), device_, dtype_,
         lane_slot());

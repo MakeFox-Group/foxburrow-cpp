@@ -33,6 +33,8 @@
 
 #include <torch/torch.h>
 
+#include <filesystem>
+
 #include <utility>
 #include <vector>
 
@@ -49,7 +51,8 @@ namespace foxburrow {
 // component cache's src_pin (the bundle's DiT SafetensorsFile shared_ptr).
 // Flux2 has NO LoRA path, so there is no per-block LoRA merge here.
 struct Flux2DiTStreamingSource {
-    SafetensorsFile* file = nullptr;
+    // FALLBACK ONLY -- see Qwen3StreamingSource::file.
+    std::filesystem::path file;
     // HOST MASTER: every streamed block at the ready dtype. Set => blocks come
     // from RAM and the mmap is never touched on the hot path.
     // OWNING — see ComponentModel::LoadFn. Read per block per step, so its
@@ -57,7 +60,7 @@ struct Flux2DiTStreamingSource {
     std::shared_ptr<const Weights> host;
     torch::Device    device{torch::kCPU};
     c10::ScalarType  dtype = c10::kBFloat16;
-    bool enabled() const { return file != nullptr; }
+    bool enabled() const { return host != nullptr || !file.empty(); }
 };
 
 // ---------------------------------------------------------------------------

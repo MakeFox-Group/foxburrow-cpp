@@ -17,6 +17,7 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/content_key.hpp"
+#include "foxburrow/model_source.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/vae.hpp"
 
@@ -60,7 +61,13 @@ public:
     // `dtype_override` (nullopt = use configured default for the prefix)
     // selects the compute dtype; cache entries are keyed by dtype so
     // fp16/fp32/bf16 variants of the same VAE coexist.
-    LoadedVAE get(const std::shared_ptr<SafetensorsFile>& weights,
+    // `weights` is a ModelSource: a PATH plus header, never bytes. The loader
+    // reads the file transiently on a cold load and drops it. Identity is the
+    // path, so the same override VAE asked for by fifty checkpoints across a
+    // thousand jobs is ONE entry per (device, dtype) -- pointer identity on a
+    // per-job SafetensorsFile never matched itself, and each miss pinned another
+    // full copy of the file in RAM (fifty resident copies of one 161 MiB VAE).
+    LoadedVAE get(const ModelSource& weights,
                   const std::string& prefix,
                   torch::Device device,
                   std::string label,
@@ -83,22 +90,31 @@ public:
     // it evicts). The opaque-identity overload covers both the
     // SafetensorsFile (qualifier == prefix) and SDXLCheckpoint embedded
     // (qualifier == "embedded") flavors.
-    void drop(const void* identity, const std::string& qualifier,
+    void drop(const std::string& identity, const std::string& qualifier,
               torch::Device device);
-    void drop(SafetensorsFile* file_ptr, const std::string& prefix,
+    void drop(const ModelSource& file, const std::string& prefix,
               torch::Device device) {
-        drop(static_cast<const void*>(file_ptr), prefix, device);
+        drop(identity_of(file), prefix, device);
+    }
+    // Embedded flavour: identity is the checkpoint's VAE bag address, spelled
+    // as a string so both flavours share one key type. Stable for the life of
+    // the cached SDXLCheckpoint, which the entry pins.
+    static std::string identity_of(const void* embedded_bag) {
+        return "embedded@" + std::to_string(reinterpret_cast<std::uintptr_t>(embedded_bag));
+    }
+    static std::string identity_of(const ModelSource& file) {
+        return file.path().string();
     }
 
     // Cheap query: is the (identity, qualifier, device) entry currently
     // loaded? The cross-GPU VAE handoff picker uses this to prefer aux
     // devices that already have the requested VAE resident — saving the
     // 320 MiB load that would otherwise hit PCIe.
-    bool has_entry(const void* identity, const std::string& qualifier,
+    bool has_entry(const std::string& identity, const std::string& qualifier,
                    torch::Device device) const;
-    bool has_entry(SafetensorsFile* file_ptr, const std::string& prefix,
+    bool has_entry(const ModelSource& file, const std::string& prefix,
                    torch::Device device) const {
-        return has_entry(static_cast<const void*>(file_ptr), prefix, device);
+        return has_entry(identity_of(file), prefix, device);
     }
 
     // Configure the compute dtype for loaded VAEs. `standalone` applies
@@ -118,7 +134,7 @@ private:
     // a keying change risks a double-load (PCIe ~320 MiB) or serving the
     // wrong-dtype/wrong-identity VAE.
     struct Key {
-        const void*            identity;   // SafetensorsFile* OR &SDXLCheckpoint::vae
+        std::string            identity;   // override: file path; embedded: identity_of(bag)
         std::string            qualifier;  // safetensors prefix OR "embedded"
         std::string            device_str;
         int                    dtype;      // static_cast<int>(ScalarType)
@@ -129,7 +145,7 @@ private:
     };
     struct KeyHash {
         std::size_t operator()(const Key& k) const noexcept {
-            return std::hash<const void*>{}(k.identity)
+            return std::hash<std::string>{}(k.identity)
                  ^ (std::hash<std::string>{}(k.qualifier) << 1)
                  ^ (std::hash<std::string>{}(k.device_str) << 2)
                  ^ (std::hash<int>{}(k.dtype) << 3);
@@ -150,12 +166,14 @@ public:
     // closure encapsulates which source (SafetensorsFile vs Weights bag)
     // the caller is loading from.
     LoadedVAE load_or_get_internal(
-        const void* identity,
+        const std::string& identity,
         const std::string& qualifier,
         torch::Device device,
         std::string label,
         c10::ScalarType vae_dtype,
-        std::shared_ptr<SafetensorsFile> sft_pin,
+        // Content handle for the override flavour (path -> content_tag).
+        // Empty for embedded. Nothing is pinned by this.
+        const std::filesystem::path& src_path,
         std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
         const VaeLoadFn& loader);
 

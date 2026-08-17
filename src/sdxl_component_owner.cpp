@@ -136,7 +136,7 @@ void SDXLPipeline::set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoint> ckp
     }
 }
 
-void SDXLPipeline::set_vae_override(std::shared_ptr<SafetensorsFile> vae) {
+void SDXLPipeline::set_vae_override(ModelSource vae) {
     if (vae_override_ == vae) return;
     // VAE residency is the VAECache's concern; we just record which file
     // should be served next time get_vae() is called. If a previous load
@@ -865,9 +865,9 @@ void SDXLPipeline::unload_vae() {
     //   override → SafetensorsFile* + qualifier=""
     //   embedded → &SDXLCheckpoint::vae (Weights*) + qualifier="embedded"
     if (vae_override_) {
-        global_vae_cache().drop(vae_override_.get(), "", device_);
+        global_vae_cache().drop(vae_override_, "", device_);
     } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {
-        global_vae_cache().drop(sdxl_ckpt_->vae.get(), "embedded", device_);
+        global_vae_cache().drop(VAECache::identity_of(sdxl_ckpt_->vae.get()), "embedded", device_);
     }
     tok_vae_ = kNoTenant;
 }
@@ -907,7 +907,7 @@ std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
     // standalone .safetensors file is still the source.
     if (k == ComponentKind::VAE && vae_override_) {
         const std::size_t total = sdxl_component_bytes_on_device(
-            *vae_override_, k, inference_dtype_, /*vae_from_override=*/true);
+            vae_override_.header(), k, inference_dtype_, /*vae_from_override=*/true);
         if (total == 0) return fallback_size(k);
         cached = total;
         return cached;

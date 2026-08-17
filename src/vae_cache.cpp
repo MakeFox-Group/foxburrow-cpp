@@ -29,7 +29,7 @@ namespace {
 
 }  // namespace
 
-LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
+LoadedVAE VAECache::get(const ModelSource& weights,
                         const std::string& prefix,
                         torch::Device device,
                         std::string label,
@@ -42,20 +42,22 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
         : (prefix.empty() ? standalone_dtype_ : embedded_dtype_);
 
     return load_or_get_internal(
-        /*identity=*/ weights.get(),
+        /*identity=*/ identity_of(weights),
         /*qualifier=*/ prefix,
         device,
         std::move(label),
         vae_dtype,
-        /*sft_pin=*/ weights,
+        /*src_path=*/ weights.path(),
         /*ckpt_pin=*/ nullptr,
         // BY VALUE, not by reference. The master STORES this closure and
         // re-invokes it every time the device copy is re-materialised after an
-        // eviction -- long after this frame is gone. A [&] capture here dangles
-        // on the second load, not the first, so it survives any test that only
-        // exercises a cold load.
+        // eviction -- long after this frame is gone. It captures the SOURCE
+        // (a path), not a file: the file is read here, transiently, and dies
+        // when this lambda returns. Nothing keeps ~161 MiB of VAE bytes in
+        // host RAM between loads -- the master's device copy is the cache.
         [weights, prefix](AutoencoderKL& model, torch::Device dev, c10::ScalarType dt) {
-            return load_state_dict_with_prefix(*model, *weights, prefix, dev, dt);
+            auto f = weights.read();
+            return load_state_dict_with_prefix(*model, *f, prefix, dev, dt);
         });
 }
 
@@ -77,12 +79,12 @@ LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ck
     }
     const Weights* vae_bag = ckpt->vae.get();
     return load_or_get_internal(
-        /*identity=*/ vae_bag,
+        /*identity=*/ identity_of(vae_bag),
         /*qualifier=*/ "embedded",
         device,
         std::move(label),
         vae_dtype,
-        /*sft_pin=*/ nullptr,
+        /*src_path=*/ {},
         /*ckpt_pin=*/ ckpt,
         [vae_bag](AutoencoderKL& model, torch::Device dev, c10::ScalarType dt) {
             return vae_bag->load_into(*model, dev, dt);
@@ -103,15 +105,17 @@ LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ck
 class VaeModel final : public Model<AutoencoderKL> {
 public:
     VaeModel(ContentKey key, std::string label, c10::ScalarType dtype,
-             std::shared_ptr<SafetensorsFile> sft_pin,
              std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
              const char* subkind, VAECache::VaeLoadFn loader)
         : Model<AutoencoderKL>(std::move(key)), label_(std::move(label)),
-          dtype_(dtype), sft_pin_(std::move(sft_pin)), ckpt_pin_(std::move(ckpt_pin)),
+          dtype_(dtype), ckpt_pin_(std::move(ckpt_pin)),
           subkind_(subkind), loader_(std::move(loader)) {}
 
-    // The weights are materialised straight onto the device; the pins keep the
-    // upstream source alive but are not a host-side copy this pool budgets.
+    // The weights are materialised straight onto the device. The override
+    // flavour holds NO host bytes between loads (its loader reads the file
+    // transiently); the embedded flavour's bag belongs to the SDXLCheckpoint,
+    // which its own pool budgets. So this master's own host cost is zero,
+    // and that is now true rather than a convenient fiction.
     std::size_t host_bytes() const noexcept override { return 0; }
     // INNER refcount: VAE callers retain only the AutoencoderKL holder out of
     // the copy, so the outer shared_ptr is always unique and Model<>'s generic
@@ -229,19 +233,18 @@ protected:
 private:
     std::string                           label_;
     c10::ScalarType                       dtype_;
-    std::shared_ptr<SafetensorsFile>      sft_pin_;
     std::shared_ptr<const SDXLCheckpoint> ckpt_pin_;
     const char*                           subkind_;
     VAECache::VaeLoadFn                   loader_;
 };
 
 LoadedVAE VAECache::load_or_get_internal(
-    const void* identity,
+    const std::string& identity,
     const std::string& qualifier,
     torch::Device device,
     std::string label,
     c10::ScalarType vae_dtype,
-    std::shared_ptr<SafetensorsFile> sft_pin,
+    const std::filesystem::path& src_path,
     std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
     const VaeLoadFn& loader)
 {
@@ -258,12 +261,12 @@ LoadedVAE VAECache::load_or_get_internal(
     ComponentPayloadHash payload;
     if (ckpt_pin && ckpt_pin->vae_payload.valid()) {
         payload = ckpt_pin->vae_payload;
-    } else if (sft_pin && !sft_pin->path().empty()) {
-        payload = payload_hash_of(content_tag(sft_pin->path()) + ":vae");
+    } else if (!src_path.empty()) {
+        payload = payload_hash_of(content_tag(src_path) + ":vae");
     } else {
-        // No content handle (shouldn't happen) -- fall back to the pointer so
-        // distinct sources still get distinct masters.
-        payload = payload_hash_of(std::to_string(reinterpret_cast<std::uintptr_t>(identity)));
+        // No content handle (shouldn't happen) -- fall back to the identity
+        // string so distinct sources still get distinct masters.
+        payload = payload_hash_of(identity);
     }
     ContentKey ckey;
     ckey.ref  = ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, label};
@@ -273,7 +276,7 @@ LoadedVAE VAECache::load_or_get_internal(
     auto& gpu = Gpus::instance().card(device.index());
     auto master = ModelCache::system().pool_for(ckey.type()).get_or_produce(
         ckey, [&]() -> std::shared_ptr<ModelBase> {
-            return std::make_shared<VaeModel>(ckey, label, vae_dtype, sft_pin,
+            return std::make_shared<VaeModel>(ckey, label, vae_dtype,
                                               ckpt_pin, subkind, loader);
         });
 
@@ -314,7 +317,7 @@ LoadedVAE VAECache::load_or_get_internal(
 }
 
 
-bool VAECache::has_entry(const void* identity, const std::string& qualifier,
+bool VAECache::has_entry(const std::string& identity, const std::string& qualifier,
                           torch::Device device) const
 {
     // Resident on THIS card, for any dtype variant of (identity, qualifier).
@@ -330,7 +333,7 @@ bool VAECache::has_entry(const void* identity, const std::string& qualifier,
     return false;
 }
 
-void VAECache::drop(const void* identity, const std::string& qualifier,
+void VAECache::drop(const std::string& identity, const std::string& qualifier,
                     torch::Device device)
 {
     // Drop every dtype variant of (identity, qualifier) on this device. Route

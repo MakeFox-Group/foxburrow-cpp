@@ -335,7 +335,7 @@ void MinimaxH3VideoVAEImpl::reset() {
         torch::tensor({0.229, 0.224, 0.225}, torch::kFloat32).view({1, 3, 1, 1, 1}));
 }
 
-MinimaxH3VaeConfig MinimaxH3VideoVAEImpl::config_from_file(SafetensorsFile& f) {
+MinimaxH3VaeConfig MinimaxH3VideoVAEImpl::config_from_file(const WeightSource& f) {
     MinimaxH3VaeConfig c;
     auto dim = [&](const std::string& k, int axis) -> int64_t {
         auto e = f.get(k);
@@ -367,7 +367,7 @@ MinimaxH3VaeConfig MinimaxH3VideoVAEImpl::config_from_file(SafetensorsFile& f) {
     return c;
 }
 
-void MinimaxH3VideoVAEImpl::load(SafetensorsFile& f, torch::Device device,
+void MinimaxH3VideoVAEImpl::load(const WeightSource& f, torch::Device device,
                                  c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1) -- see ltx_vae.cpp for the failure

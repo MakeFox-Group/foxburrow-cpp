@@ -129,6 +129,19 @@ public:
     void trim_to_budget(const ContentKey* keep = nullptr);
     void set_on_evict(OnEvict cb);
 
+    // EMERGENCY HOST EVICTION. Release at least `want_bytes` of this pool's
+    // host masters, coldest first, IGNORING the budget and IGNORING forever.
+    //
+    // This exists for one situation: a model file cannot be read into RAM
+    // because the box has run out. A burrow that cannot load the model it was
+    // just handed is not a burrow, so at that point nothing resident is worth
+    // more than the read that is failing -- not the always-on tools, not the
+    // other family's warm set. Everything is fair game and the pool that made
+    // the request is not spared. Returns bytes actually released (dedup'd by
+    // allocation identity, same as resident_bytes()). Fires on_evict_ so the
+    // pipelines holding an evicted checkpoint are shed as usual.
+    std::size_t emergency_release(std::size_t want_bytes);
+
     // Drop masters that are DEAD: no host bytes, no device copy left on any
     // card, and nobody but this pool holding them. Returns how many went.
     //
@@ -246,6 +259,13 @@ public:
 
     [[nodiscard]] std::size_t host_bytes_total() const;
     [[nodiscard]] std::vector<ModelPool*> pools();
+
+    // Cross-pool emergency host release -- see ModelPool::emergency_release.
+    // Drains pools round-robin, coldest entry per pool per pass, until
+    // `want_bytes` are freed or every pool is empty. Returns bytes freed.
+    // Safe to call from a loader thread: takes no pool lock across the whole
+    // sweep, only per-eviction.
+    std::size_t emergency_release(std::size_t want_bytes);
 
     // Find a master by CONTENT alone, across every pool. Does not bump LRU and
     // never produces.

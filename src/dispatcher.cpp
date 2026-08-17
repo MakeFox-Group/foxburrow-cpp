@@ -2,6 +2,7 @@
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/lora_master.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
 
 #include "foxburrow/clip_g.hpp"
@@ -749,7 +750,7 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
 std::optional<torch::Device> Dispatcher::find_vae_aux_device(
     torch::Device local_device,
     std::size_t predicted_bytes,
-    const void* vae_identity,
+    const std::string& vae_identity,
     const std::string& vae_qualifier) const
 {
     // Wrap the unified placement picker for the SDXL pipeline's VAE
@@ -758,7 +759,7 @@ std::optional<torch::Device> Dispatcher::find_vae_aux_device(
         predicted_bytes,
         /*capability=*/"sdxl",   // any SDXL-capable card can decode the VAE
         [vae_identity, vae_qualifier](torch::Device d) {
-            return vae_identity && global_vae_cache().has_entry(
+            return !vae_identity.empty() && global_vae_cache().has_entry(
                 vae_identity, vae_qualifier, d);
         },
         local_device);
@@ -1220,7 +1221,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
             // (prefers siblings with the VAE already cached, falls back to
             // most-free-VRAM). Pipeline supplies the per-request VAE file.
             p->set_vae_aux_finder([w](std::size_t predicted_bytes,
-                                     const void* vae_identity,
+                                     const std::string& vae_identity,
                                      const std::string& vae_qualifier) {
                 return w->parent->find_vae_aux_device(
                     w->device, predicted_bytes, vae_identity, vae_qualifier);
@@ -1525,7 +1526,7 @@ std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
 std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     const std::filesystem::path& base_path,
     SdxlCheckpointLoader clean_loader,
-    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
+    std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack,
     const std::vector<LoraRequest>& loras,
     torch::Device bake_dev)
 {
@@ -1537,7 +1538,7 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     lora_rows.reserve(loras.size());
     for (std::size_t i = 0; i < loras.size(); ++i)
         lora_rows.emplace_back(loras[i].name,
-                               (i < stack.size() && stack[i].first) ? stack[i].first->file_size() : 0);
+                               (i < stack.size() && stack[i].first) ? stack[i].first->bytes() : 0);
     // Baked variant: same base weights, own key via the canonical stack sig, so
     // clean and each stack coexist in the pool and evict independently. The
     // Bake subkind gives it the sdxl-bakes evict priority (was `ephemeral`).
@@ -1579,8 +1580,8 @@ void Dispatcher::bake_loras_for(GenerateParams& req)
     if (entry->status != HashStatus::Ready) return;
     if (family_of(entry->kind) != ModelFamily::SDXL || req.loras.empty()) return;
 
-    // Resolve the LoRA stack (mirrors prepare's resolve loop; cached_open only mmaps + parses the header).
-    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack;
+    // Resolve the LoRA stack (mirrors prepare's resolve loop): RAM-resident masters, read once.
+    std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack;
     for (const auto& lreq : req.loras) {
         auto le = registry_->find_lora(lreq.name);
         if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
@@ -1593,7 +1594,7 @@ void Dispatcher::bake_loras_for(GenerateParams& req)
             throw std::runtime_error("lora not ready: " + lreq.name);
         if (!le->lora_arch.empty() && le->lora_arch != "sdxl")
             throw std::runtime_error("lora '" + lreq.name + "' arch=" + le->lora_arch + " != sdxl");
-        stack.emplace_back(SafetensorsFile::open(le->path), lreq.scale);
+        stack.emplace_back(lora_master(le->path, "sdxl", lreq.name), lreq.scale);
     }
 
     // want_embedded_vae mirrors prepare's decision; the clean checkpoint is cached by base_path, so the
@@ -1764,7 +1765,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
       : (family == ModelFamily::MinimaxH3) ? "h3"
       : "sdxl";
     {
-        std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> loras_resolved;
+        std::vector<std::pair<std::shared_ptr<const Weights>, float>> loras_resolved;
         std::vector<LoraRequest> loras_kept;
         for (const auto& lreq : req.loras) {
             auto le = registry_->find_lora(lreq.name);
@@ -1787,12 +1788,14 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                 throw std::runtime_error("lora '" + lreq.name +
                     "' arch=" + le->lora_arch + " doesn't match " + want_arch);
             }
-            // NO LOAD_LORA row here: cached_open only mmaps the file + parses its header — it reads ZERO
-            // tensor bytes, so it's a trivial ~constant open regardless of LoRA size, and prepare_pipeline
-            // re-runs it per stage (cache hits → bogus 0ms rows). The REAL LoRA delta read is timed inside
-            // the host-bake (the materialize there), emitted as the LOAD_LORA row.
-            auto lsft = SafetensorsFile::open(le->path);
-            loras_resolved.emplace_back(std::move(lsft), lreq.scale);
+            // RAM-RESIDENT LoRA MASTER. lora_master() reads the file ONCE into
+            // an owned Weights bag in the family's LoRA pool and returns the
+            // shared bag; every later request for the same content is a pool
+            // hit and no file is touched. prepare_pipeline runs per stage, so
+            // this is called per stage -- and it is a map lookup then. The
+            // read itself logs its own [lora] line; the LOAD_LORA row stays
+            // where the delta is consumed (the bake / at-output apply).
+            loras_resolved.emplace_back(lora_master(le->path, want_arch, lreq.name), lreq.scale);
             loras_kept.push_back(lreq);
         }
         req.loras          = std::move(loras_kept);
@@ -1801,7 +1804,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
 
     Pipeline::Bundle bundle;
     if (family == ModelFamily::ZImage) {
-        bundle.primary = SafetensorsFile::open(entry->path);
+        bundle.primary = ModelSource(entry->path);
         auto vae_e = registry_->first_zimage_vae();
         auto te_pref = ModelRegistry::ZImageTEPref::Smallest;
         {
@@ -1816,32 +1819,32 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         auto te_e = registry_->first_zimage_text_encoder(te_pref);
         if (!vae_e) throw std::runtime_error("Z-Image: no VAE file in registry");
         if (!te_e)  throw std::runtime_error("Z-Image: no text encoder in registry");
-        bundle.vae          = SafetensorsFile::open(vae_e->path);
-        bundle.text_encoder = SafetensorsFile::open(te_e->path);
+        bundle.vae          = ModelSource(vae_e->path);
+        bundle.text_encoder = ModelSource(te_e->path);
     } else if (family == ModelFamily::Flux2) {
-        bundle.primary = SafetensorsFile::open(entry->path);
+        bundle.primary = ModelSource(entry->path);
         auto vae_e = registry_->first_flux2_vae();
         auto te_e  = registry_->first_flux2_text_encoder();
         if (!vae_e) throw std::runtime_error("Flux2: no VAE file in registry");
         if (!te_e)  throw std::runtime_error("Flux2: no text encoder in registry");
-        bundle.vae          = SafetensorsFile::open(vae_e->path);
-        bundle.text_encoder = SafetensorsFile::open(te_e->path);
+        bundle.vae          = ModelSource(vae_e->path);
+        bundle.text_encoder = ModelSource(te_e->path);
     } else if (family == ModelFamily::Anima) {
-        bundle.primary = SafetensorsFile::open(entry->path);
+        bundle.primary = ModelSource(entry->path);
         auto vae_e = registry_->first_anima_vae();
         auto te_e  = registry_->first_anima_text_encoder();
         if (!vae_e) throw std::runtime_error("Anima: no Qwen-Image VAE file in registry");
         if (!te_e)  throw std::runtime_error("Anima: no Qwen3-0.6B text encoder in registry");
-        bundle.vae          = SafetensorsFile::open(vae_e->path);
-        bundle.text_encoder = SafetensorsFile::open(te_e->path);
+        bundle.vae          = ModelSource(vae_e->path);
+        bundle.text_encoder = ModelSource(te_e->path);
     } else if (family == ModelFamily::MinimaxH3) {
         // ALL FOUR H3 weight files out of the shared checkpoint cache. Opening
         // any of them per job puts a cold disk read on the critical path, and
         // the set is ~34 GiB — the video VAE alone is 5.2.
-        bundle.primary      = SafetensorsFile::open(entry->path);
-        bundle.text_encoder = SafetensorsFile::open(foxburrow::h3_text_path());
-        bundle.vae          = SafetensorsFile::open(foxburrow::h3_video_vae_path());
-        bundle.audio_vae    = SafetensorsFile::open(foxburrow::h3_audio_vae_path());
+        bundle.primary      = ModelSource(entry->path);
+        bundle.text_encoder = ModelSource(foxburrow::h3_text_path());
+        bundle.vae          = ModelSource(foxburrow::h3_video_vae_path());
+        bundle.audio_vae    = ModelSource(foxburrow::h3_audio_vae_path());
     } else if (family == ModelFamily::LTX) {
         // LoRAs are a NON-DISTILLED-only feature (owner policy): the distilled
         // checkpoint's 8-step guidance-free ladder is not what these LoRAs
@@ -1864,10 +1867,10 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         // A separate pool because the set is ~39 GiB and a video burrow wants all
         // of it hot for the life of the process. Sharing the checkpoint cache
         // would let SDXL traffic evict it by LRU and hand the cold read back.
-        bundle.primary         = SafetensorsFile::open(entry->path);
-        bundle.text_encoder    = SafetensorsFile::open(foxburrow::ltx_gemma_path());
-        bundle.text_projection = SafetensorsFile::open(foxburrow::ltx_proj_path());
-        bundle.vae             = SafetensorsFile::open(foxburrow::ltx_vae_path());
+        bundle.primary         = ModelSource(entry->path);
+        bundle.text_encoder    = ModelSource(foxburrow::ltx_gemma_path());
+        bundle.text_projection = ModelSource(foxburrow::ltx_proj_path());
+        bundle.vae             = ModelSource(foxburrow::ltx_vae_path());
     } else if (family == ModelFamily::SDXL) {
         // VAE-override decision FIRST — it controls whether the
         // SDXLCheckpoint loader bothers materialising the embedded
@@ -1884,7 +1887,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         if (!chosen.empty()) {
             auto path = resolve_vae_path(chosen, config_.vaes_dir);
             if (!path.empty() && std::filesystem::exists(path)) {
-                bundle.vae = SafetensorsFile::open(path);
+                bundle.vae = ModelSource(path);
             }
         }
 

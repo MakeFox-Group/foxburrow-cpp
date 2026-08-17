@@ -44,7 +44,7 @@ torch::Tensor linear_streamed(nn::Linear& l, const torch::Tensor& x) {
 
 LtxTextEncoderImpl::LtxTextEncoderImpl() = default;
 
-void LtxTextEncoderImpl::load(SafetensorsFile& gemma_f, SafetensorsFile& proj_f,
+void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& proj_f,
                               torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1). The nested gemma->load() carries its
@@ -59,8 +59,12 @@ void LtxTextEncoderImpl::load(SafetensorsFile& gemma_f, SafetensorsFile& proj_f,
 
     auto sp = gemma_f.get("spiece_model");
     if (!sp) throw std::runtime_error("ltx-text: no spiece_model in the text encoder file");
+    // The tokenizer proto is a U8 blob in the file; it rides in the master
+    // like any other tensor (capture_file_to_host takes the whole file), so
+    // this works from either source. Contiguous CPU bytes either way.
+    auto sp_t = gemma_f.materialize("spiece_model").contiguous();
     tok_ = Gemma3Tokenizer::from_spiece_proto(
-        reinterpret_cast<const uint8_t*>(sp->data), sp->bytes);
+        reinterpret_cast<const uint8_t*>(sp_t.data_ptr()), static_cast<std::size_t>(sp_t.nbytes()));
 
     const std::string base = "text_embedding_projection.video_aggregate_embed";
     auto we = proj_f.get(base + ".weight");

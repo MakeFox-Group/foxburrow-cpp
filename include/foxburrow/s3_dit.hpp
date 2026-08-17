@@ -9,6 +9,8 @@
 
 #include <torch/torch.h>
 
+#include <filesystem>
+
 #include <functional>
 #include <memory>
 #include <optional>
@@ -19,7 +21,7 @@ namespace foxburrow {
 
 // One Z-Image LoRA to apply on top of the base DiT block weights.
 struct ZImageLora {
-    std::shared_ptr<SafetensorsFile> file;
+    std::shared_ptr<const Weights> bag;   // RAM-resident delta (LoraMasterModel); read per block
     float scale = 1.0f;       // user weight (alpha/rank baked in separately)
     std::string name;         // for logging
 };
@@ -31,7 +33,9 @@ struct ZImageLora {
 // PCIe transfer per generation for the ability to run the bf16 DiT on a
 // card that can't hold all 11.46 GiB of params at once (e.g. RTX 4070 12GB).
 struct DiTStreamingSource {
-    SafetensorsFile* file = nullptr;
+    // FALLBACK ONLY -- see Qwen3StreamingSource::file. Path, re-opened per
+    // block only when no host master is set.
+    std::filesystem::path file;
     // HOST MASTER holding every streamed block at the ready dtype. When set the
     // prefetcher reads RAM and never touches the mmap -- see BlockPrefetcher::
     // configure_host. Without it these multi-GiB DiTs re-read from DISK on every
@@ -59,7 +63,7 @@ struct DiTStreamingSource {
     // eviction correctly: dropping this DiT returns its slot bytes AND its ring
     // span, and those rings are gigabytes.
     std::string tenant;
-    bool enabled() const { return file != nullptr; }
+    bool enabled() const { return host != nullptr || !file.empty(); }
 };
 
 }  // namespace foxburrow

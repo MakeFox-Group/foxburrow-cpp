@@ -667,7 +667,7 @@ LtxDiTImpl::LtxDiTImpl(const LtxDiTConfig& cfg) : cfg_(cfg) {
     }
 }
 
-LtxDiTConfig LtxDiTImpl::config_from(SafetensorsFile& f) {
+LtxDiTConfig LtxDiTImpl::config_from(const WeightSource& f) {
     LtxDiTConfig c;
     const std::string P = "model.diffusion_model.";
     auto shape = [&](const std::string& k) -> std::vector<int64_t> {
@@ -860,12 +860,12 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
         // Stream with lookahead: block i+depth is pulled over PCIe on a copy
         // stream while the compute stream is still forwarding block i, so the
         // bus and the SMs are busy at the same time instead of taking turns.
-        TORCH_CHECK(stream_src_ != nullptr, "ltx-dit: streaming without a source");
+        TORCH_CHECK(stream_host_ || !stream_path_.empty(), "ltx-dit: streaming without a source");
         const int depth = ltx_prefetch_depth(cfg_.prefetch_depth) > 0 ? prime_prefetch_() : 0;
         for (int i = 0; i < cfg_.num_layers; ++i) {
             auto& b = blocks_[static_cast<std::size_t>(i)];
             if (depth > 0) { prefetcher_->wait_for_next(); issue_prefetch_(i + depth); }
-            else load_block(*stream_src_, i, stream_device_, stream_dtype_);
+            else load_block_streamed_(i);
             x = b->forward(x, context, ts, prompt_ts, pe, cond_tokens);
             free_block(i);
         }
@@ -898,7 +898,16 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
 // streaming path can pull a block on demand and drop it again — the full model
 // is 25 GiB of fp8 against a 15.4 GiB card once the audio branch exists, so
 // holding all 48 resident is not an option.
-void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
+void LtxDiTImpl::load_block_streamed_(int idx) {
+    if (stream_host_) { load_block(nullptr, idx, stream_device_, stream_dtype_); return; }
+    // NO MASTER: open for this block, load, drop. Loud, because this is the
+    // path a missing master degrades to and it re-reads the file every block.
+    TORCH_CHECK(!stream_path_.empty(), "ltx-dit: streaming without a source");
+    auto f = SafetensorsFile::open(stream_path_);
+    load_block(f.get(), idx, stream_device_, stream_dtype_);
+}
+
+void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
                             c10::ScalarType dtype) {
     // A streamed block is still WEIGHTS -- it is read by every step until it is
     // freed again, so it must not sit in a band that resets at the stage
@@ -954,7 +963,8 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
             const torch::Tensor* t = h->get(k);
             return t ? t->to(dt) : torch::Tensor{};
         }
-    } S{&f, stream_host_.get()};
+    } S{f, stream_host_.get()};
+    TORCH_CHECK(S.h != nullptr || S.f != nullptr, "ltx-dit load_block: no source");
 
     torch::NoGradGuard ng;
     const std::string P = "model.diffusion_model.";
@@ -1131,7 +1141,7 @@ LtxDiTImpl::~LtxDiTImpl() = default;
 void LtxDiTImpl::issue_prefetch_(int idx) {
     if (idx < 0 || idx >= cfg_.num_layers) return;
     prefetcher_->prefetch_via_loader(
-        [this, idx] { load_block(*stream_src_, idx, stream_device_, stream_dtype_); });
+        [this, idx] { load_block_streamed_(idx); });
 }
 
 // Create the prefetcher on first use and fill the pipeline with `depth` blocks
@@ -1233,7 +1243,8 @@ void LtxDiTImpl::free_block(int idx) {
     }
 }
 
-void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
+void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
+                      torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1). This loader builds its device
     // tensors per-tensor rather than through allocate_storage_on -- the file is
@@ -1332,11 +1343,16 @@ void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
     // Streaming keeps the per-block weights on the host and pulls them in
     // during forward. The non-block parameters above are small and stay
     // resident.
-    stream_src_    = &f;
+    stream_path_   = path;
     stream_device_ = device;
     stream_dtype_  = dtype;
     if (!cfg_.stream_blocks) {
-        for (int i = 0; i < cfg_.num_layers; ++i) load_block(f, i, device, dtype);
+        // RESIDENT: all blocks land now. load_block reads the master when
+        // stream_host_ is set (the pipeline installs it BEFORE calling load()
+        // on a master-driven reload) and the file pointer otherwise -- which
+        // is the cold path, where `f` wraps the transient file.
+        SafetensorsFile* ff = stream_host_ ? nullptr : &f.file_or_throw("ltx-dit resident load");
+        for (int i = 0; i < cfg_.num_layers; ++i) load_block(ff, i, device, dtype);
     } else {
         spdlog::info("[ltx-dit] block streaming ENABLED ({} blocks held on host)",
                      cfg_.num_layers);
@@ -1379,7 +1395,7 @@ std::string lora_base(const std::string& k) {
     return {};
 }
 
-std::optional<std::string> find_up(SafetensorsFile& f, const std::string& base) {
+std::optional<std::string> find_up(const WeightSource& f, const std::string& base) {
     for (const char* suf : {".lora_B.weight", ".lora_up.weight", ".lora_B.default.weight"})
         if (f.get(base + suf)) return base + suf;
     return std::nullopt;
@@ -1483,7 +1499,7 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     av.v_cross_pe = ltx_split_rope(vt, cfg_.audio_dim, cfg_.audio_heads, 10000.0, x.device(), dt);
     av.a_cross_pe = av.a_pe;
 
-    TORCH_CHECK(stream_src_ != nullptr || !cfg_.stream_blocks, "ltx-dit: no stream source");
+    TORCH_CHECK(stream_host_ || !stream_path_.empty() || !cfg_.stream_blocks, "ltx-dit: no stream source");
     const int depth = (cfg_.stream_blocks && ltx_prefetch_depth(cfg_.prefetch_depth) > 0)
                           ? prime_prefetch_() : 0;
 
@@ -1505,7 +1521,7 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
         auto& b = blocks_[static_cast<std::size_t>(i)];
         if (depth > 0) { prefetcher_->wait_for_next(); issue_prefetch_(i + depth); }
         else if (cfg_.stream_blocks) {
-            load_block(*stream_src_, i, stream_device_, stream_dtype_);
+            load_block_streamed_(i);
         }
         if (!fb_skipped) {
             auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av,
@@ -1743,7 +1759,7 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     return { g_v_out_.clone(), g_a_out_.clone() };
 }
 
-int LtxDiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device,
+int LtxDiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device device,
                            c10::ScalarType dtype) {
     torch::NoGradGuard ng;
 

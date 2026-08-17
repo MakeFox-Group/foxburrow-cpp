@@ -136,16 +136,16 @@ torch::Tensor sdxl_vae_decode_to_image(
 
     torch::Device decode_device = mgr.device();
     if (vae_aux_finder) {
-        const void* vae_identity = nullptr;
+        std::string vae_identity;
         std::string vae_qualifier;
         if (mgr.current_vae_override()) {
-            vae_identity  = mgr.current_vae_override().get();
+            vae_identity  = VAECache::identity_of(mgr.current_vae_override());
             vae_qualifier = "";
         } else if (auto ck = mgr.current_sdxl_checkpoint(); ck && ck->vae) {
-            vae_identity  = ck->vae.get();
+            vae_identity  = VAECache::identity_of(ck->vae.get());
             vae_qualifier = "embedded";
         }
-        if (vae_identity) {
+        if (!vae_identity.empty()) {
             if (auto aux = vae_aux_finder(predicted_vae_bytes, vae_identity, vae_qualifier); aux) {
                 decode_device = *aux;
             }

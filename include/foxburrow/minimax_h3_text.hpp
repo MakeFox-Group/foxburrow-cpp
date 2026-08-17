@@ -44,6 +44,7 @@
 // vision block INCLUDING its flanking start/end tokens. The DiT needs them to
 // modulate those rows as video rather than text.
 
+#include "foxburrow/weight_source.hpp"
 #include "foxburrow/minimax_h3_dit.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
@@ -58,6 +59,8 @@
 #include <vector>
 
 namespace foxburrow {
+
+class Weights;
 
 struct MinimaxH3TextConfig {
     // ---- LLM ----
@@ -139,7 +142,7 @@ class MinimaxH3VisionImpl : public torch::nn::Cloneable<MinimaxH3VisionImpl> {
 public:
     explicit MinimaxH3VisionImpl(const MinimaxH3TextConfig& cfg);
     void reset() override;
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+    void load(const WeightSource& f, torch::Device device, c10::ScalarType dtype);
 
     // `patches` is [grid_h*grid_w, 3*temporal_patch*patch*patch] as produced by
     // preprocess(); `grid_h`/`grid_w` are the patch grid.
@@ -171,7 +174,10 @@ public:
     explicit MinimaxH3TextEncoderImpl(const MinimaxH3TextConfig& cfg = {});
     void reset() override;
 
-    static MinimaxH3TextConfig config_from_file(SafetensorsFile& f);
+    static MinimaxH3TextConfig config_from_file(const WeightSource& f);
+    static MinimaxH3TextConfig config_from_file(const SafetensorsFile& f) {
+        return config_from_file(WeightSource(const_cast<SafetensorsFile&>(f)));
+    }
 
     // The 50 decoder layers hold ~14 GiB PACKED (not the ~50 GiB they would want
     // dequantised, which is why nothing here ever dequantises them).
@@ -185,8 +191,14 @@ public:
     // Either way the weights stay PACKED and go through the W4A16 kernel:
     // streaming does not mean dequantising. `f` must outlive a streamed encoder,
     // which reads from it on every forward.
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype,
-              bool stream = false, int prefetch_depth = 0);
+    // `f` is the file on the cold load and the host master on every
+    // re-materialise (the master covers the WHOLE file, so the resident
+    // embedding + vision tower restore from RAM too). `path` is the streamed
+    // layers' fallback only.
+    void load(const WeightSource& f, const std::filesystem::path& path,
+              torch::Device device, c10::ScalarType dtype,
+              bool stream = false, int prefetch_depth = 0,
+              std::shared_ptr<const Weights> stream_host = nullptr);
 
     struct Encoded {
         torch::Tensor states;   // [1, L, 5120] unnormalized layer-50 output
@@ -210,13 +222,14 @@ public:
 private:
     torch::Tensor embed_ids(const torch::Tensor& ids) const;
     // Loads the 50 decoder layers RESIDENT with packed NVFP4 weights.
-    void load_llm_resident(SafetensorsFile& f, torch::Device device,
+    void load_llm_resident(const WeightSource& f, torch::Device device,
                            c10::ScalarType dtype);
     // Arms per-forward streaming of the 50 decoder layers instead. Leaves the
     // layer parameters CPU-empty and hands Qwen3Model a streaming source; the
     // BlockPrefetcher in encode_embeds_mrope does the rest.
-    void load_llm_streaming(SafetensorsFile& f, torch::Device device,
-                            c10::ScalarType dtype, int prefetch_depth);
+    void load_llm_streaming(const WeightSource& f, const std::filesystem::path& path,
+                            torch::Device device, c10::ScalarType dtype, int prefetch_depth,
+                            std::shared_ptr<const Weights> stream_host);
 
     MinimaxH3TextConfig cfg_;
     torch::Device  device_{torch::kCPU};

@@ -670,7 +670,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 foxburrow::clear_loras(**clip_l_ptr);   // ptr -> holder -> Impl& (torch::nn::Module&)
                 for (const auto& [lfile, lscale] : req.resolved_loras) {
                     if (!lfile) continue;
-                    nl += apply_lora(**clip_l_ptr, *lfile, "lora_te1_text_model_", lscale);
+                    nl += apply_lora(**clip_l_ptr, WeightSource(*lfile), "lora_te1_text_model_", lscale);
                 }
                 clip_l_access.mark_applied();
             }
@@ -678,7 +678,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 foxburrow::clear_loras(**clip_g_ptr);
                 for (const auto& [lfile, lscale] : req.resolved_loras) {
                     if (!lfile) continue;
-                    ng += apply_lora_clip_g(**clip_g_ptr, *lfile, lscale);
+                    ng += apply_lora_clip_g(**clip_g_ptr, WeightSource(*lfile), lscale);
                 }
                 clip_g_access.mark_applied();
             }
@@ -1350,7 +1350,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             const std::size_t before = allocated_bytes_on(device);
             for (const auto& [lfile, lscale] : req.resolved_loras) {
                 if (!lfile) continue;
-                apply_lora(*unet, *lfile, "lora_unet_", lscale);
+                apply_lora(*unet, WeightSource(*lfile), "lora_unet_", lscale);
             }
             const std::size_t after = allocated_bytes_on(device);
             mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet,
@@ -2102,7 +2102,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 if (!unet_at_output_sig.empty()) {
                     for (const auto& [lfile, lscale] : req.resolved_loras) {
                         if (!lfile) continue;
-                        apply_lora(*unet, *lfile, "lora_unet_", lscale);
+                        apply_lora(*unet, WeightSource(*lfile), "lora_unet_", lscale);
                     }
                 }
                 const std::size_t after = allocated_bytes_on(device);
@@ -2362,7 +2362,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         foxburrow::clear_loras(*clip_l);  // apply exactly this batch's set
         for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
             if (!lfile) continue;
-            int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
+            int n = apply_lora(*clip_l, WeightSource(*lfile), "lora_te1_text_model_", lscale);
             if (n > 0) spdlog::info("[batch] lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
         }
         clip_l_access.mark_applied();
@@ -2373,7 +2373,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             if (!lfile) continue;
             // CLIP-G (text-encoder 2) — SDXL LoRAs target BOTH encoders; A1111/Forge
             // apply lora_te2_ as well. Omitting it changed every such LoRA's result.
-            int g = apply_lora_clip_g(*clip_g, *lfile, lscale);
+            int g = apply_lora_clip_g(*clip_g, WeightSource(*lfile), lscale);
             if (g > 0) spdlog::info("[batch] lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
         }
         clip_g_access.mark_applied();
@@ -2541,7 +2541,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         if (!mgr.has_pending_bake()) {
             for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
                 if (!lfile) continue;
-                int n = apply_lora(*unet, *lfile, "lora_unet_", lscale);
+                int n = apply_lora(*unet, WeightSource(*lfile), "lora_unet_", lscale);
                 spdlog::info("[batch] lora: applied {} UNet params (scale={:.2f})", n, lscale);
             }
         }
@@ -2827,7 +2827,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
         foxburrow::clear_loras(*clip_l);  // apply exactly this request's set
         for (const auto& [lfile, lscale] : req.resolved_loras) {
             if (!lfile) continue;
-            int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
+            int n = apply_lora(*clip_l, WeightSource(*lfile), "lora_te1_text_model_", lscale);
             if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
         }
         clip_l_access.mark_applied();
@@ -2837,7 +2837,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
         for (const auto& [lfile, lscale] : req.resolved_loras) {
             if (!lfile) continue;
             // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
-            int g = apply_lora_clip_g(*clip_g, *lfile, lscale);
+            int g = apply_lora_clip_g(*clip_g, WeightSource(*lfile), lscale);
             if (g > 0) spdlog::info("lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
         }
         clip_g_access.mark_applied();

@@ -37,6 +37,7 @@
 // token_drop of 3, so long clips decode in overlapping windows rather than one
 // allocation. clip_length 17 is the same 17n+5 constraint the sampler enforces.
 
+#include "foxburrow/weight_source.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
 
@@ -219,8 +220,13 @@ public:
     explicit MinimaxH3VideoVAEImpl(const MinimaxH3VaeConfig& cfg = {});
     void reset() override;
 
-    static MinimaxH3VaeConfig config_from_file(SafetensorsFile& f);
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+    // Both read through a WeightSource: the file on the cold load, the host
+    // master on every re-materialise.
+    static MinimaxH3VaeConfig config_from_file(const WeightSource& f);
+    static MinimaxH3VaeConfig config_from_file(const SafetensorsFile& f) {
+        return config_from_file(WeightSource(const_cast<SafetensorsFile&>(f)));
+    }
+    void load(const WeightSource& f, torch::Device device, c10::ScalarType dtype);
 
     // z: [B, 24, T_lat, H_lat, W_lat] NORMALISED latents (the sampler's output
     // space) -> pixels [B, 3, T, H, W] in [-1, 1].

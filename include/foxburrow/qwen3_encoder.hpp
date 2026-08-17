@@ -7,6 +7,8 @@
 
 #include <torch/torch.h>
 
+#include <filesystem>
+
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -88,7 +90,11 @@ TORCH_MODULE(Qwen3DecoderLayer);
 // dequant) just before its forward, then freed afterwards. Lets the 8 GB
 // 4060 Ti run Qwen3-4B which doesn't fit at bf16 (~8 GiB params).
 struct Qwen3StreamingSource {
-    SafetensorsFile* file = nullptr;
+    // FALLBACK ONLY: the file's PATH. Re-opened per layer when (and only when)
+    // no host master is set; nothing stays open between layers. The master is
+    // the source; this is what a missing master degrades to, and it costs a
+    // full read every layer, which is exactly why a master always exists.
+    std::filesystem::path file;
     // HOST MASTER holding every streamed block at file dtype. When set, blocks are
     // fetched from RAM and the mmap is never touched on the hot path -- which is
     // the whole point: these are the largest models on the box and they were
@@ -125,7 +131,7 @@ struct Qwen3StreamingSource {
     // supplied by callers -- the prefetcher is built lazily in forward() where
     // that scope is long gone. See DiTStreamingSource::tenant.
     std::string tenant;
-    bool enabled() const { return file != nullptr; }
+    bool enabled() const { return host != nullptr || !file.empty(); }
 };
 
 // ---------- Qwen3 model (text encoder for Z-Image) ----------

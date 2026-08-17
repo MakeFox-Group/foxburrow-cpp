@@ -197,7 +197,7 @@ void MinimaxH3AudioVAEImpl::reset() {
     latents_std  = register_buffer("latents_std",  torch::ones({cfg_.latent_ch}));
 }
 
-MinimaxH3AudioVaeConfig MinimaxH3AudioVAEImpl::config_from_file(SafetensorsFile& f) {
+MinimaxH3AudioVaeConfig MinimaxH3AudioVAEImpl::config_from_file(const WeightSource& f) {
     MinimaxH3AudioVaeConfig c;
     auto dim = [&](const std::string& k, int axis) -> int64_t {
         auto e = f.get(k);
@@ -216,7 +216,7 @@ MinimaxH3AudioVaeConfig MinimaxH3AudioVAEImpl::config_from_file(SafetensorsFile&
     return c;
 }
 
-void MinimaxH3AudioVAEImpl::load(SafetensorsFile& f, torch::Device device,
+void MinimaxH3AudioVAEImpl::load(const WeightSource& f, torch::Device device,
                                  c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1) -- same rule as the video VAE beside

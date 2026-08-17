@@ -32,6 +32,8 @@
 
 namespace foxburrow {
 
+class Weights;
+
 class Gpu;
 
 // One master per (payload, dtype) for a single encoder slot.
@@ -115,7 +117,7 @@ ClipStore<CLIPGEncoder>& clip_g_store();
 // stacks two resident 5 GiB copies where they can share one.
 class UnetModel final : public Model<SDXLUNet> {
 public:
-    using BakeStack = std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>;
+    using BakeStack = std::vector<std::pair<std::shared_ptr<const Weights>, float>>;
 
     UnetModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
               std::shared_ptr<const SDXLCheckpoint> ckpt_pin,

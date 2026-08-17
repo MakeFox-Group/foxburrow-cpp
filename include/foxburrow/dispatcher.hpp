@@ -35,6 +35,8 @@
 
 namespace foxburrow {
 
+class Weights;
+
 // One-job-per-GPU dispatcher.
 //
 // Architecture:
@@ -306,7 +308,7 @@ public:
     std::optional<torch::Device> find_vae_aux_device(
         torch::Device local_device,
         std::size_t predicted_bytes,
-        const void* vae_identity,
+        const std::string& vae_identity,
         const std::string& vae_qualifier) const;
 
     // Snapshot for /status.
@@ -376,7 +378,7 @@ private:
     std::shared_ptr<const SDXLCheckpoint> bake_sdxl_variant(
         const std::filesystem::path& base_path,
         SdxlCheckpointLoader clean_loader,
-        std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
+        std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack,
         const std::vector<LoraRequest>& loras,
         torch::Device bake_dev);
 

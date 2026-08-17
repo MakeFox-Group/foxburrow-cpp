@@ -480,6 +480,7 @@ torch::Tensor Flux2DiTImpl::forward(
 void Flux2DiTImpl::stream_load_block(torch::nn::Module& block,
                                      const std::string& block_prefix) {
     torch::NoGradGuard ng;
+    std::shared_ptr<SafetensorsFile> fallback;   // opened only if no master
     for (auto& kv : block.named_parameters(/*recurse=*/true)) {
         auto& dst = kv.value();
         if (!dst.defined()) continue;
@@ -497,9 +498,15 @@ void Flux2DiTImpl::stream_load_block(torch::nn::Module& block,
             }
             cpu = *ht;
         } else {
-            auto entry = streamer_.file->get(fkey);
+            // NO MASTER: open the file for this block, read, drop.
+            if (!fallback) {
+                TORCH_CHECK(!streamer_.file.empty(),
+                            "flux2 dit stream: no host master and no fallback path");
+                fallback = SafetensorsFile::open(streamer_.file);
+            }
+            auto entry = fallback->get(fkey);
             if (!entry) { spdlog::warn("flux2 dit block missing: {}", fkey); continue; }
-            cpu = streamer_.file->materialize(fkey);
+            cpu = fallback->materialize(fkey);
         }
         dst.set_data(at::empty(cpu.sizes(),
             at::TensorOptions().device(streamer_.device).dtype(streamer_.dtype)));

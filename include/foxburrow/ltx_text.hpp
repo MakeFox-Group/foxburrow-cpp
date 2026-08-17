@@ -20,6 +20,7 @@
 // 188160 width of the concatenated vector. Reading it as the latter is an easy
 // mistake that quietly shrinks the conditioning by a factor of 7.
 
+#include "foxburrow/weight_source.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/no_init_layers.hpp"
@@ -37,7 +38,7 @@ public:
 
     // Gemma weights and tokenizer come from the text-encoder file; the
     // projection is a separate checkpoint.
-    void load(SafetensorsFile& gemma, SafetensorsFile& projection,
+    void load(const WeightSource& gemma, const WeightSource& projection,
               torch::Device device, c10::ScalarType dtype);
 
     // Returns { [1, T, 4096] context tokens for the DiT, the [B,49,T,3840]

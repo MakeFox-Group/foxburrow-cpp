@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/weight_source.hpp"
 #include "foxburrow/weights.hpp"
 
 // LtxDiT — the LTX-2.3 22B video transformer.
@@ -37,6 +38,8 @@
 #include "foxburrow/safetensors.hpp"
 
 #include <torch/torch.h>
+
+#include <filesystem>
 
 #include <cmath>
 #include <memory>
@@ -233,10 +236,15 @@ public:
                double sigma, const torch::Tensor& pos, double frame_rate,
                int64_t cond_tokens = 0, double cond_sigma = 0.0);
 
+    // Cold-path loader (the connector has a builder, so restores never run
+    // this): reads the transient file the pipeline opened for this call.
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
-    // Per-block load/free, used by the streaming forward.
-    void load_block(SafetensorsFile& f, int idx, torch::Device device,
+    // Per-block load/free, used by the streaming forward. `f` may be null:
+    // with a host master installed (set_stream_host) the block is read from
+    // RAM and no file is touched; without one the caller opens the file for
+    // this block and passes it in.
+    void load_block(SafetensorsFile* f, int idx, torch::Device device,
                     c10::ScalarType dtype);
     void free_block(int idx);
 
@@ -305,7 +313,12 @@ public:
                        double sigma, const torch::Tensor& pos, double frame_rate,
                        int64_t cond_tokens, double cond_sigma);
 
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+    // Resident (non-block) parameters from `f` -- the file on the cold load,
+    // the host master on every re-materialise (same code either way). `path`
+    // is remembered as the streaming FALLBACK only; with the master installed
+    // (set_stream_host) no per-block fetch opens a file.
+    void load(const WeightSource& f, const std::filesystem::path& path,
+              torch::Device device, c10::ScalarType dtype);
 
     // Per-block load/free, used by the streaming forward.
     // Block streaming with lookahead: issue_prefetch_ queues a block's H2D on the
@@ -314,9 +327,12 @@ public:
     int  prime_prefetch_();
     std::unique_ptr<class BlockPrefetcher> prefetcher_;
 
-    void load_block(SafetensorsFile& f, int idx, torch::Device device,
+    void load_block(SafetensorsFile* f, int idx, torch::Device device,
                     c10::ScalarType dtype);
     void free_block(int idx);
+    // Streaming step without the prefetcher: master path reads RAM; fallback
+    // opens stream_path_ for this block, loads, drops.
+    void load_block_streamed_(int idx);
 
     // Single-block entry point, for the numerical diff against ComfyUI.
     torch::Tensor block0_forward(const torch::Tensor& x, const torch::Tensor& ctx,
@@ -333,7 +349,7 @@ public:
                                       const torch::Tensor& ts, const torch::Tensor& pts,
                                       const std::vector<torch::Tensor>& pe, int64_t cond_tokens);
 
-    int apply_lora(SafetensorsFile& f, float scale, torch::Device device,
+    int apply_lora(const WeightSource& f, float scale, torch::Device device,
                    c10::ScalarType dtype);
 
     const LtxDiTConfig& config() const { return cfg_; }
@@ -341,7 +357,10 @@ public:
     // Derive the architecture from the checkpoint (dim/layers/heads/latent),
     // mirroring wan_dit_config_from — a new LTX revision should load without a
     // new code path just to be read.
-    static LtxDiTConfig config_from(SafetensorsFile& f);
+    static LtxDiTConfig config_from(const WeightSource& f);
+    static LtxDiTConfig config_from(const SafetensorsFile& f) {
+        return config_from(WeightSource(const_cast<SafetensorsFile&>(f)));
+    }
 
 private:
     LtxDiTConfig cfg_;
@@ -417,9 +436,10 @@ private:
                                 int64_t cond_tokens, double cond_sigma,
                                 const std::pair<torch::Tensor, torch::Tensor>& eager_ref);
 
-    // Streaming source. The safetensors mapping stays alive for the pipeline's
-    // lifetime, so blocks can be pulled per forward without re-opening.
-    SafetensorsFile* stream_src_ = nullptr;
+    // Streaming source, FALLBACK ONLY: the file's path. The host master
+    // (stream_host_) is the source; when it is absent a block load re-opens
+    // this path, reads its block, and drops the file. Nothing stays open.
+    std::filesystem::path stream_path_;
     // HOST MASTER for the streamed blocks, at FILE dtype (packed NVFP4 stays
     // u8). When set, load_block reads RAM and never touches the mmap -- the DiT
     // is the largest model in the fleet and was re-reading it from DISK on every
@@ -439,7 +459,7 @@ private:
 };
 TORCH_MODULE(LtxDiT);
 
-inline int ltx_apply_lora(LtxDiTImpl& dit, SafetensorsFile& f, float scale,
+inline int ltx_apply_lora(LtxDiTImpl& dit, const WeightSource& f, float scale,
                           torch::Device device, c10::ScalarType dtype) {
     return dit.apply_lora(f, scale, device, dtype);
 }

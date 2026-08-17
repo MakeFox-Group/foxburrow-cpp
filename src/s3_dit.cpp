@@ -1,4 +1,5 @@
 #include "foxburrow/s3_dit.hpp"
+#include "foxburrow/weight_source.hpp"
 #include "foxburrow/runtime_tuning.hpp"   // block_probe diagnostic gate
 
 #include "foxburrow/dit_common.hpp"
@@ -61,7 +62,7 @@ std::array<LoraTargetMap, 8> zimage_block_lora_targets(int dim) {
 
 // Read a tensor entry from the LoRA file to a CPU tensor in fp32.
 // Returns an undefined tensor if the key is missing.
-torch::Tensor lora_get_f32(SafetensorsFile& f, const std::string& key) {
+torch::Tensor lora_get_f32(const WeightSource& f, const std::string& key) {
     auto entry = f.get(key);
     if (!entry) return {};
     auto t = f.materialize(key);
@@ -77,7 +78,7 @@ torch::Tensor lora_get_f32(SafetensorsFile& f, const std::string& key) {
 // returns; it's a no-op on the current hot path.
 void apply_one_zimage_lora_to_block(torch::nn::Module& block,
                                     const std::string& lora_block_prefix,
-                                    SafetensorsFile& lora_file,
+                                    const WeightSource& lora_file,
                                     float user_scale,
                                     torch::Device device,
                                     int dim,
@@ -366,7 +367,14 @@ void stream_load_block(torch::nn::Module& block,
     auto block_mapper = [&](const std::string& name) -> std::optional<std::string> {
         return src.mapper(block_prefix + name);
     };
-    auto stats = load_state_dict(block, *src.file, block_mapper, src.device, src.dtype);
+    // NO CALLERS TODAY: every S3 block load goes through BlockPrefetcher
+    // (configure_host with the master, or configure(path) without one). This
+    // is kept as the depth-0 direct loader; if it is ever reached it MUST obey
+    // the same rule as everything else -- open the file for THIS block, read,
+    // drop, never hold it.
+    TORCH_CHECK(!src.file.empty(), "s3 dit stream: no host master and no fallback path");
+    auto fallback = SafetensorsFile::open(src.file);
+    auto stats = load_state_dict(block, *fallback, block_mapper, src.device, src.dtype);
 
     // Phase 3 was the fp8-native promotion path. Removed 2026-05-22:
     // MXFP8 (the only fp8 path that beat bf16 GEMM in production) didn't
@@ -416,7 +424,7 @@ void apply_block_loras(torch::nn::Module& block,
     if (dim <= 0) return;
     const std::string lora_prefix = "diffusion_model." + block_prefix;
     for (const auto& lora : src.loras) {
-        apply_one_zimage_lora_to_block(block, lora_prefix, *lora.file,
+        apply_one_zimage_lora_to_block(block, lora_prefix, WeightSource(*lora.bag),
                                        lora.scale, src.device, dim, lora.name);
     }
 }

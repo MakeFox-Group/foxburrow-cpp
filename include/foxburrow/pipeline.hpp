@@ -3,6 +3,7 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/model_family.hpp"
+#include "foxburrow/model_source.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
 
@@ -15,6 +16,8 @@
 #include <vector>
 
 namespace foxburrow {
+
+class Weights;
 
 // ---------- Common request/response types (family-agnostic) ----------
 
@@ -68,7 +71,7 @@ struct GenerateParams {
     // LoRAs to apply on top of the base for this request. SDXL-only for now;
     // ignored by Z-Image. Names are resolved by the dispatcher before pipeline.
     std::vector<LoraRequest> loras;
-    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> resolved_loras;
+    std::vector<std::pair<std::shared_ptr<const Weights>, float>> resolved_loras;
 
     int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
     int height = 1024;
@@ -355,23 +358,26 @@ public:
     struct Bundle {
         // ZImage / Flux2: { "primary"=DiT-file, "vae"=VAE-file, "text_encoder"=TE-file }
         // SDXL          : { "sdxl_ckpt"=parsed checkpoint, "vae"=optional override file }
-        std::shared_ptr<SafetensorsFile>        primary;       // ZImage/Flux2 DiT (NOT used by SDXL)
-        std::shared_ptr<SafetensorsFile>        vae;           // ZImage/Flux2 VAE — OR — SDXL standalone override
-        std::shared_ptr<SafetensorsFile>        text_encoder;  // ZImage/Flux2/LTX
-        // LTX only: the 49-state text projection. LTX is the one family with
-        // FOUR weight files, and every one of them has to come from the cache --
-        // opening any of them per job costs a cold disk read on the critical
-        // path (the video VAE alone measured 10.8s of a 64s job).
-        std::shared_ptr<SafetensorsFile>        text_projection;
-        // MiniMax-H3 only: the audio autoencoder. It gets its own slot rather
-        // than sharing `vae` because H3 has TWO autoencoders and they are
-        // separately evictable components with different sizes and lifetimes.
-        std::shared_ptr<SafetensorsFile>        audio_vae;
+        // IDENTITY + HEADER, never bytes. These used to be shared_ptr<
+        // SafetensorsFile>, opened for every file on every job in the
+        // dispatcher; when SafetensorsFile stopped being an mmap and became a
+        // full RAM read that meant ~34 GiB read per H3 submission just to
+        // carry four handles around. A ModelSource is a path with a lazily
+        // parsed header (no data read, no fd kept). Loaders that go cold call
+        // .read() for a transient full read and let it die. See model_source.hpp.
+        ModelSource                             primary;       // ZImage/Flux2/LTX/H3 DiT (NOT used by SDXL)
+        ModelSource                             vae;           // ZImage/Flux2/LTX/H3 VAE — OR — SDXL standalone override
+        ModelSource                             text_encoder;  // ZImage/Flux2/LTX/H3
+        // LTX only: the 49-state text projection.
+        ModelSource                             text_projection;
+        // MiniMax-H3 only: the audio autoencoder. Its own slot because H3 has
+        // TWO autoencoders that are separately evictable components.
+        ModelSource                             audio_vae;
         std::shared_ptr<const SDXLCheckpoint>   sdxl_ckpt;     // SDXL only; const is load-bearing
         // GPU-RESIDENT bake (bake_backend=gpu): the LoRA stack (+ canonical sig) to merge W+=Δ straight
         // into the resident device UNet in get_unet, on the denoise card — no host bag, no D2H/H2D
         // round-trip. Empty = clean UNet (no LoRAs) or a cpu-baked variant already folded into sdxl_ckpt.
-        std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> pending_bake_stack;
+        std::vector<std::pair<std::shared_ptr<const Weights>, float>> pending_bake_stack;
         std::string                             pending_bake_sig;
     };
     virtual void set_bundle(Bundle bundle) = 0;

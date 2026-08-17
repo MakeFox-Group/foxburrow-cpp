@@ -58,19 +58,19 @@ BlockPrefetcher::~BlockPrefetcher() {
                      device_.str(), freed >> 20);
 }
 
-void BlockPrefetcher::configure(SafetensorsFile* file, KeyMapper mapper) {
-    file_ = file;
-    host_ = nullptr;
+void BlockPrefetcher::configure(std::filesystem::path file, KeyMapper mapper) {
+    file_   = std::move(file);
+    host_   = nullptr;
     mapper_ = std::move(mapper);
 }
 
 void BlockPrefetcher::configure_host(const Weights* host, KeyMapper mapper) {
     // Same mapper, same copy loop, same pinned staging ring -- only the byte
-    // source changes. file_ is left null on purpose: with a master present the
-    // mmap must not be touched on the hot path, and a null here makes that a
-    // crash rather than a silent fallback to disk.
+    // source changes. file_ is cleared on purpose: with a master present no
+    // file may be touched on the hot path, and an empty path makes that a
+    // hard error rather than a silent fallback to disk.
     host_   = host;
-    file_   = nullptr;
+    file_.clear();
     mapper_ = std::move(mapper);
 }
 
@@ -372,6 +372,7 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
     // to GPU storage. The CUDAStreamGuard above this scope has redirected
     // the current stream to copy_stream_ so libtorch's at::Tensor::copy_
     // and any aten ops we hit (dtype conversions) all run on copy_stream_.
+    std::shared_ptr<SafetensorsFile> fallback;   // opened only if a block needs it
     for (auto& kv : block.named_parameters(/*recurse=*/true)) {
         auto& dst = kv.value();
         if (!dst.defined() || dst.numel() == 0) continue;
@@ -390,17 +391,22 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
                                                    device_.index());
             continue;
         }
-        auto entry = file_->get(*mapped);
+        // FALLBACK, no master: open the file for THIS block, read, drop. One
+        // open per block rather than per tensor -- opened lazily on the first
+        // tensor this block actually needs, released when the loop ends.
+        if (!fallback) {
+            TORCH_CHECK(!file_.empty(),
+                        "BlockPrefetcher: no host master and no fallback path");
+            fallback = SafetensorsFile::open(file_);
+        }
+        auto entry = fallback->get(*mapped);
         if (!entry) continue;
         const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
-        // No same-dtype special case any more: materialize_ready() handles the
-        // convert and the same-dtype case identically, so the dtype comparison
-        // that used to branch here has no reader.
-        // Default path: source from our malloc'd, dest-dtype cache tensor
-        // (materialize_ready) for BOTH convert and same-dtype, so the block
-        // weights live in our LRU-controlled RAM (raw file never retained) and
-        // each upload is a single staged byte copy through the pinned ring.
-        const torch::Tensor& ready = file_->materialize_ready(*mapped, dst.scalar_type());
+        // materialize_ready() handles convert and same-dtype identically. The
+        // upload is synchronous relative to the fallback's lifetime: the ring
+        // copy completes into pinned staging before copy_h2d returns, so the
+        // file can be dropped at the end of this call.
+        const torch::Tensor& ready = fallback->materialize_ready(*mapped, dst.scalar_type());
         PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ready.data_ptr(),
                                                ready.nbytes(), stream.stream(),
                                                device_.index());
@@ -411,7 +417,7 @@ void BlockPrefetcher::prefetch(torch::nn::Module& block,
                                const std::string& block_prefix,
                                std::function<void()> post_load_hook)
 {
-    if (!file_ && !host_) return;
+    if (file_.empty() && !host_) return;
 
     // Lazy stream creation — needs a CUDA context, which only exists
     // after the first CUDAGuard has run on this device.

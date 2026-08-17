@@ -289,8 +289,9 @@ struct Flux2Pipeline::Impl {
         auto loaded = qwen_module_cache().get(
             payload, device, inference_dtype, "qwen3",
             stage_model_or("Qwen3-8B"), /*evict_priority=*/1.0,
-            bundle.text_encoder,   // src_pin (type-erased; lifetime only)
+            bundle.text_encoder.path(),
             [src = bundle.text_encoder, prefetch_depth](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+                auto f = src.read();   // transient: resident params copied out below, then freed
                 m = Qwen3Model(
                     /*vocab=*/151936, /*hidden=*/4096, /*num_layers=*/36,
                     /*num_heads=*/32, /*num_kv=*/8, /*head_dim=*/128,
@@ -313,9 +314,9 @@ struct Flux2Pipeline::Impl {
                     if (!dst.defined() || dst.numel() == 0) continue;
                     if (kv.key().rfind("layers.", 0) == 0) continue;
                     const std::string file_key = "model." + kv.key();
-                    auto entry = src->get(file_key);
+                    auto entry = f->get(file_key);
                     if (!entry) { spdlog::warn("Qwen3-8B missing: {}", file_key); continue; }
-                    auto cpu = src->materialize(file_key);
+                    auto cpu = f->materialize(file_key);
                     if (cpu.scalar_type() != dst.scalar_type()) cpu = cpu.to(dst.scalar_type());
                     dst.data().copy_(cpu, /*non_blocking=*/true);
                     resident_bytes += entry->bytes;
@@ -332,9 +333,9 @@ struct Flux2Pipeline::Impl {
 
                 // Streaming source — layers load per-forward through BlockPrefetcher.
                 Qwen3StreamingSource ssrc;
-                ssrc.host = host_w;      // stream from RAM, not the mmap
-                ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
-                ssrc.is_fp8_mixed = src->get(
+                ssrc.host = host_w;      // stream from RAM
+                ssrc.file = src.path();  // fallback path only; the master (host) is the source
+                ssrc.is_fp8_mixed = f->get(
                     "model.layers.0.mlp.gate_proj.weight_scale").has_value();
                 ssrc.device = dev;
                 ssrc.dtype = dt;
@@ -355,7 +356,8 @@ struct Flux2Pipeline::Impl {
             // given a guessed total.
             /*stream_total_bytes=*/bundle.text_encoder->sum_bytes_with_prefix("model.layers."),
             /*host_fn=*/[src = bundle.text_encoder](torch::Device, c10::ScalarType dt) {
-                return capture_file_to_host(*src, "model.layers.", "flux2:qwen3", dt);
+                auto f = src.read();
+                return capture_file_to_host(*f, "model.layers.", "flux2:qwen3", dt);
             },
             // Lane identity for the device-copy slot. Streamed components get
             // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
@@ -389,8 +391,9 @@ struct Flux2Pipeline::Impl {
         auto loaded = flux2_dit_cache().get(
             payload, device, inference_dtype, "flux2_dit",
             stage_model_or("Flux2 DiT"), /*evict_priority=*/1.0,
-            bundle.primary,   // src_pin (type-erased; lifetime only)
+            bundle.primary.path(),
             [src = bundle.primary](Flux2DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+                auto f = src.read();   // transient
                 Klein9BParams params;   // klein-9b-kv has identical arch to klein-9b
                 m = Flux2DiT(params);
                 auto is_block = [](const std::string& k) {
@@ -417,9 +420,9 @@ struct Flux2Pipeline::Impl {
                         auto& dst = kv.value();
                         if (!dst.defined() || dst.numel() == 0) continue;
                         if (is_block(kv.key())) continue;
-                        auto entry = src->get(kv.key());
+                        auto entry = f->get(kv.key());
                         if (!entry) { spdlog::warn("Flux2 DiT missing resident: {}", kv.key()); continue; }
-                        auto cpu = src->materialize(kv.key());
+                        auto cpu = f->materialize(kv.key());
                         if (cpu.scalar_type() != dst.scalar_type()) cpu = cpu.to(dst.scalar_type());
                         dst.data().copy_(cpu, /*non_blocking=*/true);
                         ++resident_count;
@@ -434,12 +437,11 @@ struct Flux2Pipeline::Impl {
                                  resident_count);
                 }
 
-                // Install the block-streaming source ONTO the module. The raw
-                // SafetensorsFile* is kept alive by the cache's src_pin (= the same
-                // bundle.primary shared_ptr passed above).
+                // Install the block-streaming source ONTO the module. Blocks
+                // stream from the host master; the path is only the fallback.
                 Flux2DiTStreamingSource ssrc;
-                ssrc.host = host_w;      // stream from RAM, not the mmap
-                ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
+                ssrc.host = host_w;      // stream from RAM
+                ssrc.file = src.path();  // fallback path only; the master (host) is the source
                 ssrc.device = dev;
                 ssrc.dtype = dt;
                 m->set_streaming_source(std::move(ssrc));
@@ -449,7 +451,8 @@ struct Flux2Pipeline::Impl {
             /*stream_total_bytes=*/0,
             // Whole file (empty prefix): this file holds only the DiT, and its
             // streamed keys are block-prefixed rather than sharing one prefix.
-            /*host_fn=*/[f = bundle.primary](torch::Device, c10::ScalarType dt) {
+            /*host_fn=*/[src = bundle.primary](torch::Device, c10::ScalarType dt) {
+                auto f = src.read();
                 return capture_file_to_host(*f, "", "flux2:dit", dt, /*ready=*/true);
             },
             // Lane identity for the device-copy slot. Streamed components get
@@ -479,12 +482,13 @@ struct Flux2Pipeline::Impl {
         auto loaded = flux2_vae_cache().get(
             payload, device, torch::kFloat32, "vae",
             stage_model_or("Flux2 VAE"), /*evict_priority=*/1.0,
-            bundle.vae,   // src_pin (type-erased; lifetime only)
+            bundle.vae.path(),
             [src = bundle.vae](Flux2VAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = Flux2VAE();
                 m->to(dev);
+                auto f = src.read();   // transient
                 auto stats = load_state_dict_with_prefix(
-                    *m, *src, /*prefix=*/"", dev, dt);
+                    *m, *f, /*prefix=*/"", dev, dt);
                 for (const auto& miss : stats.missing)
                     spdlog::warn("Flux2 VAE missing: {}", miss);
             },

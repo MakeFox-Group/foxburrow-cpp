@@ -8,6 +8,8 @@
 
 namespace foxburrow {
 
+class Weights;
+
 // fwd (defined in cache.hpp / checkpoint.hpp; the .cpp includes them). A pointer to the
 // shared host checkpoint pool is all this interface needs.
 template <typename> class Cache;
@@ -71,7 +73,7 @@ public:
     // of folding the LoRA at-output on every step. `lora_reqs` supplies the per-LoRA names
     // for the LOAD_LORA/BAKE_LORA stage rows (parallel to `loras`).
     AnimaDiT&      load_dit(
-        const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& loras = {},
+        const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& loras = {},
         const std::vector<LoraRequest>& lora_reqs = {});
     void unload_dit();   bool dit_loaded()  const;
 

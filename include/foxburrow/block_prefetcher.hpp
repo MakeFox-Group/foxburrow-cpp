@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -40,7 +41,6 @@
 
 namespace foxburrow {
 
-class SafetensorsFile;
 
 class BlockPrefetcher {
 public:
@@ -52,13 +52,16 @@ public:
     BlockPrefetcher(const BlockPrefetcher&) = delete;
     BlockPrefetcher& operator=(const BlockPrefetcher&) = delete;
 
-    // Tell the prefetcher about the data source. `mapper` translates
-    // (block_prefix + relative_param_name) → full safetensors key.
-    void configure(SafetensorsFile* file, KeyMapper mapper);
-    // Stream blocks from a HOST MASTER instead of the mmap. Same mapper, same
-    // copy loop; only the byte source changes. Passing a non-null host makes the
-    // file unnecessary on the hot path -- which is the point, these are the
-    // largest models in the fleet and were re-reading from disk every load.
+    // FALLBACK source: a PATH, not an open file. When no host master exists
+    // (it always should -- see configure_host) each block load re-opens this
+    // file, reads what it needs, and lets it go. Nothing stays open between
+    // blocks. `mapper` translates (block_prefix + relative_param_name) -> full
+    // safetensors key.
+    void configure(std::filesystem::path file, KeyMapper mapper);
+    // Stream blocks from a HOST MASTER. Same mapper, same copy loop; only the
+    // byte source changes. This is THE source: these are the largest models in
+    // the fleet and the master exists precisely so no per-step read ever goes
+    // near a file. A missing key against a present master is a real miss.
     void configure_host(const Weights* host, KeyMapper mapper);
 
     // Pre-flight: pick a lookahead depth. Resolution order:
@@ -165,8 +168,8 @@ private:
 
     torch::Device      device_;
     c10::ScalarType    dtype_;
-    SafetensorsFile*   file_ = nullptr;
-    const Weights*     host_ = nullptr;
+    std::filesystem::path file_;            // fallback only; opened per load
+    const Weights*        host_ = nullptr;
     KeyMapper          mapper_;
     int                lookahead_ = 2;
     std::size_t        largest_block_bytes_ = 0;

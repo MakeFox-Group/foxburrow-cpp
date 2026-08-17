@@ -10,6 +10,8 @@
 
 namespace foxburrow {
 
+class Weights;
+
 // Produce a NEW SDXLCheckpoint with the LoRA `stack` baked into the unet, clip_l
 // and clip_g weights (A1111-style W += scale·Δ), reusing the same key-convention
 // + per-module-type math as at-output `apply_lora`. The LoRAs are applied
@@ -28,7 +30,7 @@ namespace foxburrow {
 // SDXL (bf16) only — fp8 families (Z-Image/Flux2) keep at-output.
 SDXLCheckpoint bake_loras_into_weights(
     const SDXLCheckpoint& clean,
-    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     const std::string& stack_signature,
     torch::Device device);
 

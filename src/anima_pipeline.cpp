@@ -446,14 +446,16 @@ const Pipeline::Bundle&  AnimaPipeline::current_bundle()  const { return impl_->
 void AnimaPipeline::set_bundle(Bundle bundle) {
     // WARM FAST-PATH (mirrors ZImagePipeline::set_bundle): there is ONE Anima pipeline
     // per worker (dispatcher keeps `pipelines[family]`), so set_bundle() is called on
-    // EVERY job. If the three source files are the same shared_ptr as the current
-    // bundle (same model — the dispatcher's FileCache hands back the identical handle),
-    // do NOT invalidate: keep the resident DiT/Qwen/VAE warm instead of cold-reloading
-    // the ~6 GB stack per generation. Only a genuine model switch invalidates.
+    // EVERY job. If the three source files are the SAME PATHS as the current bundle
+    // (same model), do NOT invalidate: keep the resident DiT/Qwen/VAE warm instead of
+    // cold-reloading the ~6 GB stack per generation. Only a genuine model switch
+    // invalidates. (This compared shared_ptr identity of per-job SafetensorsFile
+    // objects, which the dispatcher minted fresh every submission -- so `same` was
+    // never true and every job cold-reloaded. ModelSource compares by path.)
     const auto& cur = impl_->bundle;
-    const bool same = cur.primary.get()      == bundle.primary.get()
-                   && cur.vae.get()          == bundle.vae.get()
-                   && cur.text_encoder.get() == bundle.text_encoder.get();
+    const bool same = cur.primary      == bundle.primary
+                   && cur.vae          == bundle.vae
+                   && cur.text_encoder == bundle.text_encoder;
     impl_->bundle = std::move(bundle);
     if (!same) invalidate_loaded();
 }
@@ -494,12 +496,13 @@ Qwen3Model& AnimaPipeline::load_qwen() {
         auto loaded = qwen_module_cache().get(
             payload, impl_->device, impl_->dtype, "qwen3",
             stage_model_or("Anima-Qwen3"), /*evict_priority=*/1.0,
-            impl_->bundle.text_encoder,   // src_pin (type-erased; lifetime only)
+            impl_->bundle.text_encoder.path(),
             [src = impl_->bundle.text_encoder](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = anima_qwen3_structure();
                 // LOAD_TEXT_ENCODER queue_stages row: the Qwen3 disk-read + H2D (cold miss only).
                 ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Anima-Qwen3"));
-                load_resident(*m, *src, "model.", dev, dt);
+                auto f = src.read();   // transient; the master is captured from the module after
+                load_resident(*m, *f, "model.", dev, dt);
             },
             /*family=*/"anima",
             /*min_bytes=*/nullptr,
@@ -532,7 +535,7 @@ void AnimaPipeline::unload_qwen() {
 bool AnimaPipeline::qwen_loaded() const { return impl_->qwen_loaded; }
 
 AnimaDiT& AnimaPipeline::load_dit(
-    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& loras,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& loras,
     const std::vector<LoraRequest>& lora_reqs)
 {
     if (!impl_->bundle.primary) throw std::runtime_error("anima: no primary (DiT) in bundle");
@@ -541,7 +544,7 @@ AnimaDiT& AnimaPipeline::load_dit(
     // hits the SAME baked variant. "" = clean DiT.
     std::string lora_sig;
     for (const auto& [f, s] : loras)
-        if (f) lora_sig += content_tag(f->path()) + "@" + std::to_string(s) + ";";
+        if (f) lora_sig += f->label() + "@" + std::to_string(s) + ";";
 
     // Already holding the DiT for this exact stack (warm) → reuse.
     if (impl_->dit_loaded && impl_->dit_lora_sig == lora_sig) return impl_->dit;
@@ -562,13 +565,7 @@ AnimaDiT& AnimaPipeline::load_dit(
     for (std::size_t i = 0; i < loras.size(); ++i) {
         std::string nm = (i < lora_reqs.size() && !lora_reqs[i].name.empty())
                              ? lora_reqs[i].name : ("lora#" + std::to_string(i));
-        std::size_t by = 0;
-        if (loras[i].first) {
-            std::error_code ec;
-            by = static_cast<std::size_t>(
-                std::filesystem::file_size(loras[i].first->path(), ec));
-            if (ec) by = 0;
-        }
+        const std::size_t by = loras[i].first ? loras[i].first->bytes() : 0;
         lora_named.emplace_back(std::move(nm), by);
     }
 
@@ -606,13 +603,14 @@ AnimaDiT& AnimaPipeline::load_dit(
         // plan gives sdxl-bakes. This used to come from the AnimaCheckpoint bag's
         // type priority; it moves here with the master.
         /*evict_priority=*/lora_sig.empty() ? 1.0 : 0.10,
-        impl_->bundle.primary,   // src_pin
+        impl_->bundle.primary.path(),
         [src = impl_->bundle.primary, loras, lora_named](AnimaDiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
             m = AnimaDiT();
 
             {   // LOAD_DIT queue_stages row: the DiT disk-read + H2D (only on a cold cache miss).
                 ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
-                load_resident(*m, *src, "model.diffusion_model.", dev, dt);
+                auto f = src.read();   // transient
+                load_resident(*m, *f, "model.diffusion_model.", dev, dt);
             }
             if (!loras.empty()) {
                 // GPU-resident bake: merge the stack W+=Δ into the freshly-loaded clean DiT on
@@ -717,13 +715,14 @@ QwenImageVAE& AnimaPipeline::load_vae() {
         auto loaded = anima_vae_cache().get(
             payload, impl_->device, torch::kFloat32, "anima_vae",
             stage_model_or("Anima-VAE"), /*evict_priority=*/1.0,
-            impl_->bundle.vae,   // src_pin
+            impl_->bundle.vae.path(),
             [src = impl_->bundle.vae](QwenImageVAE& m, torch::Device dev, c10::ScalarType /*dt*/,
                                       const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = QwenImageVAE();
                 // LOAD_VAE queue_stages row: the Qwen-Image VAE disk-read + H2D (cold miss only).
                 ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Anima-VAE"));
-                m->load(*src, dev, torch::kFloat32);
+                auto f = src.read();   // transient
+                m->load(*f, dev, torch::kFloat32);
             },
             /*family=*/"anima", /*min_bytes=*/nullptr,
             // HOST MASTER opt-in (plan §2). The VAE is the safe first conversion
@@ -846,7 +845,7 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
             // when nothing was patched.)
             te_guard.impl = impl_.get();
             for (const auto& [lfile, lscale] : req.resolved_loras)
-                if (lfile) te_patched += foxburrow::apply_lora(*q, *lfile, "lora_te_", lscale);
+                if (lfile) te_patched += foxburrow::apply_lora(*q, WeightSource(*lfile), "lora_te_", lscale);
         }
         if (te_patched > 0)
             spdlog::info("[anima] text-encoder LoRA: patched {} Qwen3 module(s) at-output", te_patched);
@@ -1126,7 +1125,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
             te_reencode_guard.impl = impl_.get();   // arm BEFORE attaching (throw-safe revert)
             int te_patched = 0;
             for (const auto& [lfile, lscale] : req.resolved_loras)
-                if (lfile) te_patched += foxburrow::apply_lora(*q, *lfile, "lora_te_", lscale);
+                if (lfile) te_patched += foxburrow::apply_lora(*q, WeightSource(*lfile), "lora_te_", lscale);
             if (te_patched > 0)
                 spdlog::info("[anima] re-encode: re-applied text-encoder LoRA to {} Qwen3 "
                              "module(s) so edited/regional segments match the primary cond",

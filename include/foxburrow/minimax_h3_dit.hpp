@@ -44,10 +44,13 @@
 // {"format":"nvfp4"}. Everything else (adaLN, norms, embedders, token_refiner,
 // all biases, the fp32 output heads) is stored at source precision.
 
+#include "foxburrow/weight_source.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
 
 #include <torch/torch.h>
+
+#include <filesystem>
 
 #include <cmath>
 #include <cstdint>
@@ -57,6 +60,8 @@
 #include <vector>
 
 namespace foxburrow {
+
+class Weights;
 
 // Frame-count geometry. H3 accepts 17n+5 latent-domain frames; the VAE is 4x
 // temporally causal, so this is the constraint the caller must satisfy.
@@ -287,9 +292,15 @@ public:
     // Read the config back off a checkpoint rather than trusting defaults: the
     // pruned/curve form differs from the reference defaults in time_embed_dim
     // (8, not 2688) and carries adaln_t_table instead of a time embedder.
-    static MinimaxH3Config config_from_file(SafetensorsFile& f);
+    static MinimaxH3Config config_from_file(const WeightSource& f);
+    static MinimaxH3Config config_from_file(const SafetensorsFile& f) {
+        return config_from_file(WeightSource(const_cast<SafetensorsFile&>(f)));
+    }
 
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+    // Resident params from `f` -- the file on the cold load, the host master
+    // on every re-materialise. `path` is the streaming FALLBACK only.
+    void load(const WeightSource& f, const std::filesystem::path& path,
+              torch::Device device, c10::ScalarType dtype);
 
     // ── block streaming ────────────────────────────────────────────────────
     //
@@ -308,7 +319,14 @@ public:
     // ring), for the same reason and with the same ordering rules.
     void load_block(int i);
     void free_block(int i);
-    bool streaming() const { return cfg_.stream_blocks && stream_src_ != nullptr; }
+    bool streaming() const {
+        return cfg_.stream_blocks && (stream_host_ != nullptr || !stream_path_.empty());
+    }
+    // HOST MASTER for the streamed blocks, at FILE dtype (packed NVFP4 / int8
+    // stay packed). Once set, load_block reads RAM and never opens a file.
+    // OWNING: held for the module's life because load_block reads it per block
+    // per step. Set by the pipeline right after load().
+    void set_stream_host(std::shared_ptr<const Weights> w) { stream_host_ = std::move(w); }
 
     // Attach a LoRA AT OUTPUT and return how many modules it hit.
     //
@@ -327,7 +345,7 @@ public:
     // ONLY to evaluate a LoRA's adaLN adapters against this pruned checkpoint.
     // Pass an undefined tensor when the file has none; adaLN adapters are then
     // skipped loudly rather than silently dropped.
-    int apply_lora(SafetensorsFile& f, float scale, torch::Device device,
+    int apply_lora(const WeightSource& f, float scale, torch::Device device,
                    c10::ScalarType dtype,
                    const torch::Tensor& adaln_curve_grid = {});
 
@@ -375,11 +393,11 @@ public:
     // path is skipped.
     torch::Tensor adaln_curve_grid_;
 
-    // Streaming source. A RAW pointer deliberately: the pipeline pins the
-    // SafetensorsFile shared_ptr for the module's whole lifetime (the same
-    // contract Qwen3StreamingSource has), and a streamed DiT reads from it on
-    // every forward, so it must outlive this module.
-    SafetensorsFile* stream_src_ = nullptr;
+    // Streaming source, FALLBACK ONLY: the file's path. stream_host_ is the
+    // source; without it a block load re-opens this path for that one block
+    // and drops it. Nothing is kept open, and nothing pins the file.
+    std::filesystem::path stream_path_;
+    std::shared_ptr<const Weights> stream_host_;
     // shared_ptr, not unique_ptr: Cloneable requires the impl to be
     // copy-assignable and a unique_ptr member deletes that outright.
     std::shared_ptr<class BlockPrefetcher> prefetch_;

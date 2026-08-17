@@ -82,6 +82,10 @@ struct SrcTensor {
     std::size_t          bytes = 0;
     std::vector<int64_t> shape;
     std::string          dtype;          // safetensors spelling, e.g. "U8"
+    // Owner of `data` on the fallback path (a self-owned copy made before the
+    // transient SafetensorsFile is dropped). Empty on the master path, where
+    // `data` points into the Weights bag that outlives this struct.
+    torch::Tensor        keepalive;
     explicit operator bool() const { return data != nullptr; }
 };
 
@@ -112,11 +116,20 @@ static SrcTensor src_fetch(const Qwen3StreamingSource& src, const std::string& k
                     // the file here would silently reintroduce the disk read the
                     // master exists to remove, and hide a mis-built master.
     }
-    if (auto e = src.file->get(key)) {
-        o.data  = e->data;
-        o.bytes = e->bytes;
-        o.shape.assign(e->shape.begin(), e->shape.end());
+    // NO MASTER: this is the degraded path and it says so. A SafetensorsFile
+    // is opened for this ONE lookup and dropped -- nothing is kept open, and
+    // the returned view is only valid until `f` dies, so we copy the entry's
+    // bytes out into a tensor the caller owns (see src_cpu).
+    TORCH_CHECK(!src.file.empty(), "qwen3 stream: no host master and no fallback path");
+    auto f = SafetensorsFile::open(src.file);
+    if (auto e = f->get(key)) {
+        // Materialise a self-owned copy so the fallback file can close.
+        auto t = f->materialize(key).clone();
+        o.data  = t.data_ptr();
+        o.bytes = static_cast<std::size_t>(t.nbytes());
+        o.shape.assign(t.sizes().begin(), t.sizes().end());
         o.dtype = e->dtype;
+        o.keepalive = std::move(t);
     }
     return o;
 }
@@ -126,7 +139,9 @@ static torch::Tensor src_cpu(const Qwen3StreamingSource& src, const std::string&
         if (const torch::Tensor* t = src.host->get(key)) return *t;
         return {};
     }
-    return src.file->materialize(key);
+    TORCH_CHECK(!src.file.empty(), "qwen3 stream: no host master and no fallback path");
+    auto f = SafetensorsFile::open(src.file);
+    return f->materialize(key).clone();   // owned; `f` may die
 }
 
 void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,

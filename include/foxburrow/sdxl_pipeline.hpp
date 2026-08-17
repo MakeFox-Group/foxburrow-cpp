@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/model_source.hpp"
 #include "foxburrow/sdxl_component_owner.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/tokenization.hpp"
@@ -11,6 +12,8 @@
 #include <string>
 
 namespace foxburrow {
+
+class Weights;
 
 // Callback the pipeline uses to find an aux GPU where a given model is
 // pinned/warm — typically supplied by the Dispatcher so the SDXL hires-fix
@@ -26,15 +29,14 @@ using AuxDeviceFinder =
 //   - whether local has the room without evicting (cheapest of all)
 //   - free VRAM on other siblings (fallback)
 // `vae_identity` + `vae_qualifier` identify the desired VAE in the global
-// VAECache. The finder uses these only as an opaque cache key — never
-// dereferenced. SafetensorsFile-backed (override) and SDXLCheckpoint-backed
-// (embedded) VAEs share the same key shape:
-//   override:  identity = SafetensorsFile* , qualifier = ""
-//   embedded:  identity = &SDXLCheckpoint::vae (Weights*) , qualifier = "embedded"
+// VAECache. The finder uses these only as an opaque cache key. Both flavours
+// spell identity as a string (VAECache::identity_of):
+//   override:  identity = the VAE file's path , qualifier = ""
+//   embedded:  identity = "embedded@<bag address>" , qualifier = "embedded"
 // Returns std::nullopt for "stay local"; otherwise the target device.
 using VAEAuxFinder = std::function<std::optional<torch::Device>(
     std::size_t predicted_bytes,
-    const void* vae_identity,
+    const std::string& vae_identity,
     const std::string& vae_qualifier)>;
 
 // Callback the hires-fix path uses BEFORE running ESRGAN. Same unified
@@ -77,8 +79,8 @@ public:
     // Bind an override VAE file. When non-null, get_vae() loads weights from
     // this file with empty prefix instead of the checkpoint's
     // `first_stage_model.*` keys. Setting to nullptr reverts to embedded.
-    void set_vae_override(std::shared_ptr<SafetensorsFile> vae);
-    std::shared_ptr<SafetensorsFile> current_vae_override() const { return vae_override_; }
+    void set_vae_override(ModelSource vae);
+    const ModelSource& current_vae_override() const { return vae_override_; }
 
     // Per-request VAE compute-dtype override. nullopt → use the
     // VAECache's configured default (fp16 standalone / bf16 embedded).
@@ -341,7 +343,7 @@ public:
     // with no host round-trip. Empty stack/sig = clean UNet (no bake). If the new sig differs from what is
     // currently merged into the resident unet_, get_unet reloads the clean UNet and re-bakes.
     void set_pending_bake(
-        std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
+        std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack,
         std::string sig) {
         pending_bake_stack_ = std::move(stack);
         pending_bake_sig_   = std::move(sig);
@@ -378,7 +380,7 @@ private:
     struct Life { std::mutex m; bool alive = true; };
     std::shared_ptr<Life> life_ = std::make_shared<Life>();
     std::shared_ptr<const SDXLCheckpoint> sdxl_ckpt_;
-    std::shared_ptr<SafetensorsFile> vae_override_;
+    ModelSource vae_override_;
     std::optional<c10::ScalarType>   vae_dtype_override_;
     std::string label_;   // e.g. checkpoint short-name
     double baked_evict_priority_ = 1.0;   // <1.0 → baked variants evict first
@@ -388,7 +390,7 @@ private:
     // in get_unet, on the denoise card. The CM binds the CLEAN checkpoint and records here what stack is
     // pending (to bake on the next unet load) and what is currently merged into the resident unet_, so a
     // repeat same-stack request REUSES the resident baked UNet and a different stack reloads clean + rebakes.
-    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> pending_bake_stack_;
+    std::vector<std::pair<std::shared_ptr<const Weights>, float>> pending_bake_stack_;
     std::string pending_bake_sig_;   // sig to bake into unet_ on next (re)load ("" = clean, no bake)
     std::string unet_baked_sig_;     // sig currently merged into the resident unet_ ("" = clean)
 

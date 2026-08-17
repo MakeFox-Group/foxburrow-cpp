@@ -272,7 +272,7 @@ H3VisionOutput MinimaxH3VisionImpl::forward(const torch::Tensor& patches,
     return out;
 }
 
-void MinimaxH3VisionImpl::load(SafetensorsFile& f, torch::Device device,
+void MinimaxH3VisionImpl::load(const WeightSource& f, torch::Device device,
                                c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1) -- same rule as load_llm_resident
@@ -349,7 +349,7 @@ void MinimaxH3TextEncoderImpl::reset() {
     visual = register_module("visual", MinimaxH3Vision(cfg_));
 }
 
-MinimaxH3TextConfig MinimaxH3TextEncoderImpl::config_from_file(SafetensorsFile& f) {
+MinimaxH3TextConfig MinimaxH3TextEncoderImpl::config_from_file(const WeightSource& f) {
     MinimaxH3TextConfig c;
     auto dim = [&](const std::string& k, int axis) -> int64_t {
         auto e = f.get(k);
@@ -390,7 +390,7 @@ namespace {
 
 // ConvRot group size for one linear, out of its comfy_quant blob. The grammar
 // lives in int8_convrot.hpp so the DiT and the text encoder cannot drift.
-int64_t int8_convrot_group_of(SafetensorsFile& f, const std::string& base) {
+int64_t int8_convrot_group_of(const WeightSource& f, const std::string& base) {
     if (!f.get(base + ".comfy_quant")) {
         spdlog::warn("[h3-text] {} has no comfy_quant blob; assuming convrot "
                      "group {}", base, foxburrow::int8cr::kGroupSize);
@@ -444,7 +444,7 @@ torch::Tensor MinimaxH3TextEncoderImpl::embed_ids(const torch::Tensor& ids) cons
 // Load the 50 decoder layers RESIDENT: NVFP4 weights stay packed, the block
 // scale is unswizzled once here so the kernel can index it per element, and the
 // AWQ pre_quant_scale rides along on the layers that carry one.
-void MinimaxH3TextEncoderImpl::load_llm_resident(SafetensorsFile& f,
+void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
                                                  torch::Device device,
                                                  c10::ScalarType dtype) {
     torch::NoGradGuard ng;
@@ -555,10 +555,12 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(SafetensorsFile& f,
 // nvfp4_weight_only is the load-bearing flag: without it the shared Qwen3 loader
 // would take its dequant-to-bf16 branch, which is both ~4x the PCIe bytes and
 // wrong for a full_precision_matrix_mult checkpoint.
-void MinimaxH3TextEncoderImpl::load_llm_streaming(SafetensorsFile& f,
+void MinimaxH3TextEncoderImpl::load_llm_streaming(const WeightSource& f,
+                                                  const std::filesystem::path& path,
                                                   torch::Device device,
                                                   c10::ScalarType dtype,
-                                                  int prefetch_depth) {
+                                                  int prefetch_depth,
+                                                  std::shared_ptr<const Weights> stream_host) {
     torch::NoGradGuard ng;
     for (auto& kv : llm->named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
@@ -570,10 +572,14 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(SafetensorsFile& f,
     }
 
     Qwen3StreamingSource src;
-    src.file              = &f;
-    // NO HOST MASTER, structurally: `layers.*` are CPU-empty here and refilled
-    // per forward, so a capture would snapshot whichever layer happened to be
-    // seated. The mmap has to stay open for the encoder's lifetime regardless.
+    // THE HOST MASTER IS THE SOURCE. It is built from the FILE (capture_file_to_
+    // host over "model.layers."), not captured from this module -- which is why
+    // the old "no host master, structurally" note here was wrong: `layers.*`
+    // being CPU-empty only rules out a MODULE capture. The path is kept as the
+    // fallback that re-opens per layer if the master is ever absent. Nothing
+    // pins the file: it dies when the pipeline's loader returns.
+    src.host              = std::move(stream_host);
+    src.file              = path;
     src.device            = device;
     src.dtype             = dtype;
     src.prefetch_depth    = prefetch_depth;
@@ -604,9 +610,11 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(SafetensorsFile& f,
                                     : std::string("auto"));
 }
 
-void MinimaxH3TextEncoderImpl::load(SafetensorsFile& f, torch::Device device,
+void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem::path& path,
+                                    torch::Device device,
                                     c10::ScalarType dtype, bool stream,
-                                    int prefetch_depth) {
+                                    int prefetch_depth,
+                                    std::shared_ptr<const Weights> stream_host) {
     torch::NoGradGuard ng;
     device_ = device;
     dtype_  = dtype;
@@ -646,7 +654,7 @@ void MinimaxH3TextEncoderImpl::load(SafetensorsFile& f, torch::Device device,
     // is also the fastest thing available, because a once-per-job encoder is
     // entirely weight-bandwidth bound and this moves ~4.5 bits per parameter
     // against dequant-then-cuBLAS's ~36.
-    if (stream) load_llm_streaming(f, device, dtype, prefetch_depth);
+    if (stream) load_llm_streaming(f, path, device, dtype, prefetch_depth, std::move(stream_host));
     else        load_llm_resident(f, device, dtype);
     spdlog::info("[h3-text] ready on {} — {} layers, hidden {}, vision {}x{}",
                  device.str(), cfg_.num_layers, cfg_.hidden, cfg_.vis_depth,

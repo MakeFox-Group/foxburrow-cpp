@@ -33,6 +33,7 @@
 // linear gives alpha near 1 instead of its true value and flattens the periodic
 // inductive bias the vocoder is built around.
 
+#include "foxburrow/weight_source.hpp"
 #include "foxburrow/safetensors.hpp"
 
 #include <torch/torch.h>
@@ -129,8 +130,13 @@ public:
     explicit MinimaxH3AudioVAEImpl(const MinimaxH3AudioVaeConfig& cfg = {});
     void reset() override;
 
-    static MinimaxH3AudioVaeConfig config_from_file(SafetensorsFile& f);
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+    // Both read through a WeightSource: the file on the cold load, the host
+    // master on every re-materialise.
+    static MinimaxH3AudioVaeConfig config_from_file(const WeightSource& f);
+    static MinimaxH3AudioVaeConfig config_from_file(const SafetensorsFile& f) {
+        return config_from_file(WeightSource(const_cast<SafetensorsFile&>(f)));
+    }
+    void load(const WeightSource& f, torch::Device device, c10::ScalarType dtype);
 
     // z: [B, 32, 2, T] NORMALISED latents -> stereo waveform [B, 2, L] in [-1, 1]
     // at 32 kHz.

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/weight_source.hpp"
+#include "foxburrow/weights.hpp"
 
 #include <torch/torch.h>
 
@@ -36,7 +38,7 @@ namespace foxburrow {
 // the GPU bytes the at-output factors add are ACCUMULATED into it (the caller
 // registers this as the LoRA residency size).
 int apply_lora(torch::nn::Module& module,
-               SafetensorsFile& lora,
+               const WeightSource& lora,
                const std::string& prefix,
                float scale,
                std::size_t* out_bytes = nullptr);
@@ -47,7 +49,7 @@ int apply_lora(torch::nn::Module& module,
 // mlp.fc1/fc2). This remaps the keys and folds the q/k/v deltas onto the fused
 // qkv's row-slices at-output. Returns the number of modules patched.
 int apply_lora_clip_g(torch::nn::Module& module,
-                      SafetensorsFile& lora,
+                      const WeightSource& lora,
                       float scale,
                       std::size_t* out_bytes = nullptr);
 
@@ -72,7 +74,7 @@ int clear_loras(torch::nn::Module& module);
 int bake_module_inplace(
     torch::nn::Module& module,
     const std::string& prefix,
-    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack,
     torch::Device device,
     std::size_t staging_budget = 0);
 

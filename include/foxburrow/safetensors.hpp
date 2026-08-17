@@ -38,6 +38,13 @@ struct TensorEntry {
 class SafetensorsFile : public std::enable_shared_from_this<SafetensorsFile> {
 public:
     static std::shared_ptr<SafetensorsFile> open(const std::filesystem::path& path);
+    // HEADER ONLY: parse the index and metadata, read NO tensor data. For the
+    // callers that only need sizes, keys, dtypes or __metadata__ -- sizing a
+    // resident set, probing an architecture, choosing a checkpoint. open()
+    // reads the whole data section into RAM; doing that to ask "how big is
+    // this file" would be a multi-GiB read per question. Any materialize() on
+    // a header-only object throws.
+    static std::shared_ptr<SafetensorsFile> open_header(const std::filesystem::path& path);
     ~SafetensorsFile();
 
     SafetensorsFile(const SafetensorsFile&) = delete;
@@ -123,6 +130,9 @@ public:
 
 private:
     SafetensorsFile() = default;
+    static std::shared_ptr<SafetensorsFile> open_impl(const std::filesystem::path& path,
+                                                      bool read_data);
+    bool header_only_ = false;
 
     std::size_t map_size_ = 0;          // whole-file size (header + data), for file_size()
     bool host_registered_ = false;

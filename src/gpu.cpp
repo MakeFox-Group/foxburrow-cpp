@@ -375,7 +375,7 @@ std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
     // 600 W card over an hour is ~2e9 mJ; times a 100 ms interval is 2e11).
     std::uint64_t mj = 0;
     std::uint64_t covered_ms = 0;               // window-ms some sample interval spanned
-    std::uint64_t last_dmj = 0, last_dt = 1;   // newest interval, for the tail
+    std::uint64_t last_dmj = 0, last_dt = 0;   // newest real interval, for the tail (dt 0 = none)
     for (std::size_t i = 0; i + 1 < energy_count_; ++i) {
         const EnergySample& a = at(i);
         const EnergySample& b = at(i + 1);
@@ -395,8 +395,11 @@ std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
     // newest sample: cover that sliver at the newest interval's rate rather
     // than drop it. Anything longer than a couple of periods means the
     // sampler is not keeping up, and that tail is left unmetered.
+    // No real interval was ever traversed (every sample shares one wall
+    // ms): there is no rate to extrapolate at, and counting the tail as
+    // covered would answer 0 mWh for a window nothing measured.
     const EnergySample& newest = at(energy_count_ - 1);
-    if (end_ms > newest.wall_ms) {
+    if (last_dt > 0 && end_ms > newest.wall_ms) {
         const std::int64_t tail_end = std::min(end_ms, newest.wall_ms + 250);
         const std::int64_t lo       = std::max(start_ms, newest.wall_ms);
         if (tail_end > lo) {
@@ -1409,10 +1412,11 @@ void Gpu::start_nvml_probe() {
         // counter is mJ since driver load, the integrator is mJ since it
         // started -- and a ring that mixes them reads a zero interval going
         // into the switch and a spurious spike coming out of it. So the
-        // first counter failure latches the fallback for good, and the
-        // sample on which the switch happens is not emitted: the integrator
-        // needs one reading to seed itself, and the ring must never carry
-        // a value from the old baseline next to one from the new.
+        // first counter failure latches the fallback for good and voids the
+        // ring, so no interval ever straddles two baselines. The switching
+        // call then seeds the empty ring with the integrator's first sample
+        // (0 mJ, since it has integrated nothing yet), which is what the
+        // next sample needs as its interval partner.
         auto take_energy_sample = [&]() {
             const std::int64_t wall_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(

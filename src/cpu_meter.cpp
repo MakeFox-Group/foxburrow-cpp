@@ -320,13 +320,18 @@ void CpuMeter::Impl::tick() {
     // as dt^2 and a multi-minute gap would overflow the split below, and a
     // whole gap's energy landing on whoever happens to be running at its end
     // is not attribution anyway. That window is unmetered, honestly.
+    // The thread walk still runs on a late tick -- it is what re-primes every
+    // thread's on-CPU baseline, exactly as the package counters were re-primed
+    // above. Returning before it left those baselines stale across the gap,
+    // and the recovery tick then split its own 200 ms of energy by ratios
+    // built from minutes of old on-CPU time.
     constexpr std::int64_t kMaxAttributableTickMs = 5000;
-    if (dt > kMaxAttributableTickMs) {
+    const bool attribute = dt <= kMaxAttributableTickMs;
+    if (!attribute) {
         static std::atomic<std::uint64_t> late{0};
         const auto n = ++late;
         if (n <= 3 || (n % 1000) == 0)
             spdlog::warn("[cpu-meter] tick {} ms late ({}x); its energy is left unattributed", dt, n);
-        return;
     }
 
     // 2. Registration snapshot, then the thread walk.
@@ -337,9 +342,9 @@ void CpuMeter::Impl::tick() {
             if (!keys.empty()) owner.emplace(tid, keys.back());
     }
     ++gen;
-    // owned[pkg][key] ns, unowned[pkg] ns
+    // owned[pkg][key] ns. Unowned (pool) time is not tallied: it is not
+    // attributed on its own -- it rides with the owners' shares, per the model.
     std::vector<std::unordered_map<std::string, std::uint64_t>> owned(pkgs.size());
-    std::vector<std::uint64_t> unowned(pkgs.size(), 0);
     std::vector<std::uint64_t> owned_total(pkgs.size(), 0);
     if (DIR* d = opendir("/proc/self/task")) {
         char path[128];
@@ -390,8 +395,6 @@ void CpuMeter::Impl::tick() {
             if (auto o = owner.find(tid); o != owner.end()) {
                 owned[static_cast<std::size_t>(pi)][o->second] += dns;
                 owned_total[static_cast<std::size_t>(pi)] += dns;
-            } else {
-                unowned[static_cast<std::size_t>(pi)] += dns;
             }
         }
         closedir(d);
@@ -399,6 +402,7 @@ void CpuMeter::Impl::tick() {
     // Forget threads that no longer exist.
     for (auto it = threads.begin(); it != threads.end();)
         it = it->second.seen_gen == gen ? std::next(it) : threads.erase(it);
+    if (!attribute) return;   // baselines re-primed; the gap's energy stays unattributed
 
     // 2b. THE IDLE FLOOR, per package: the median of trailing one-second
     // mean draws taken over seconds when NO stage was running on that
@@ -448,8 +452,9 @@ void CpuMeter::Impl::tick() {
             // 128-bit intermediate: mJ x ns is ~1e15 at a normal tick and the
             // dt bound above keeps it there, but the product must not be the
             // thing that decides that.
+            __extension__ typedef unsigned __int128 u128;
             const std::uint64_t share_mj = static_cast<std::uint64_t>(
-                (static_cast<unsigned __int128>(dyn_mj) * ns) / owned_total[i]);
+                (static_cast<u128>(dyn_mj) * ns) / owned_total[i]);
             Series& s = series[key];
             s.cum_mj += share_mj;
             s.touched_pkgs |= (1u << (i & 31));

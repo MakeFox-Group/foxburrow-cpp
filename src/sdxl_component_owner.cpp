@@ -1007,24 +1007,61 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     add_hard(ComponentKind::UNet,   tok_unet_);
     add_hard(ComponentKind::VAE,    tok_vae_);
 
-    // PIN BY NAME when the token is blind. A freshly created pipeline has
-    // tok_unet_ == kNoTenant even when THIS checkpoint's UNet is already
+    // PIN BY NAME when the token is blind OR STALE. A freshly created pipeline
+    // has tok_unet_ == kNoTenant even when THIS checkpoint's UNet is already
     // resident from an earlier job — and an unpinned resident UNet is legal
     // prey for a concurrent same-layout load. Measured on the first dense
     // prod-mix soak: novaFurry's denoise placed at .094, its resident UNet
     // REFILLED with bananaSplitz's at .132, output a uniform black 1536x2048
     // at HTTP 200 — the museum's black-render class, and the refill detector
     // was rightly silent because no pin ever landed. Resolve the row by the
-    // tenant name this stage will actually reuse and pin THAT. Skipped when
-    // the variant is changing (the stage will refill the slot itself, and
-    // pinning the old copy would block our own swap).
+    // tenant name this stage will actually reuse and pin THAT.
+    //
+    // STALE is the common warm case, and it used to be excluded. The handle is
+    // dropped after every denoise (release_unet_handle keeps only the token),
+    // so on the next job tok_unet_ names last job's row. If that row was
+    // evicted in the gap and the same variant re-materialised under a NEW token
+    // (a sibling lane loading the same checkpoint), the by-name row is exactly
+    // the copy get_unet() is about to hand back -- and it sat unpinned between
+    // this call and that acquisition. Pinning it here is what the stage pin is
+    // for; the displaced guard below then sees holds(by_name) and stays quiet.
+    // Fleet-measured before this: every "DISPLACED between load and pin" line
+    // (1,700+/day on sucrose) carried `load_pin held 0` -- i.e. the handle was
+    // already released and the "displacement" was this stale-token case.
+    //
+    // THE VARIANT'S OWN NAME. A baked UNet registers under
+    // baked_label(label_, sig), not label_ (see get_unet / UnetModel::
+    // alloc_owner_name), so resolving with the bare label found the CLEAN row
+    // for a LoRA job -- a row this stage was never going to use -- and the
+    // guard's verdict then depended on whether that unrelated copy happened to
+    // be resident. Resolve with the label the stage will actually run under.
+    // A variant change is no longer a reason to skip: with the right label the
+    // by-name row IS the target variant, and pinning it cannot block the swap
+    // (each stack is its own master; nothing is refilled in place).
+    const std::string unet_stage_label = pending_bake_sig_.empty()
+        ? label_ : baked_label(label_, pending_bake_sig_);
     TenantId unet_by_name = kNoTenant;
-    if (keep.count(ComponentKind::UNet) != 0 && !unet_variant_changing) {
+    if (keep.count(ComponentKind::UNet) != 0) {
         unet_by_name = residency_of(device_.index())
-                           .token_for_tenant(component_tenant(label_, "unet"));
-        if (tok_unet_ == kNoTenant && unet_by_name != kNoTenant)
+                           .token_for_tenant(component_tenant(unet_stage_label, "unet"));
+        if (unet_by_name != kNoTenant && unet_by_name != tok_unet_)
             hard_active.insert(unet_by_name);
     }
+    // Same for the encoders and the VAE. Their handles are released the same
+    // way (release_clip_handles keeps tokens; the VAE re-fetches every call),
+    // their by-name row is the copy the getter will return, and their guard
+    // branch below is non-fatal -- so this only turns a logged re-acquire into
+    // a silent hit. Resolved by the same tenant naming each getter registers.
+    auto pin_by_name = [&](ComponentKind k, TenantId tok, const char* subkind) -> TenantId {
+        if (keep.count(k) == 0) return kNoTenant;
+        const TenantId by_name = residency_of(device_.index())
+            .token_for_tenant(component_tenant(label_, subkind));
+        if (by_name != kNoTenant && by_name != tok) hard_active.insert(by_name);
+        return by_name;
+    };
+    const TenantId clip_l_by_name = pin_by_name(ComponentKind::CLIP_L, tok_clip_l_, "clip_l");
+    const TenantId clip_g_by_name = pin_by_name(ComponentKind::CLIP_G, tok_clip_g_, "clip_g");
+    const TenantId vae_by_name    = pin_by_name(ComponentKind::VAE,    tok_vae_,    "vae");
     add_soft(ComponentKind::CLIP_L, tok_clip_l_);
     add_soft(ComponentKind::CLIP_G, tok_clip_g_);
     add_soft(ComponentKind::UNet,   tok_unet_);
@@ -1194,42 +1231,58 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // retry. (VAE deliberately included: a displaced VAE decodes to a
     // wrong-but-plausible image the tripwire cannot see either.)
     const auto displaced = [&](ComponentKind k, TenantId& tok,
-                               const char* subkind, const char* kname,
+                               TenantId by_name, const char* kname,
                                bool fatal) {
         if (keep.count(k) == 0 || tok == kNoTenant) return;
         if (k == ComponentKind::UNet && unet_variant_changing) return;
         if (stage_guard.holds(tok)) return;
-        const TenantId by_name =
-            (k == ComponentKind::UNet && unet_by_name != kNoTenant)
-                ? unet_by_name
-                : residency_of(device_.index())
-                      .token_for_tenant(component_tenant(label_, subkind));
+        // `by_name` was resolved and PINNED above (hard_active) under the name
+        // this stage will actually run -- so a landed pin here means the live
+        // row is ours for the stage and the getter will hand back that copy.
         if (by_name != kNoTenant && stage_guard.holds(by_name)) return;
-        spdlog::error("[{}] ensure_vram: {} '{}' DISPLACED between load and "
-                      "pin (token {} retired, by-name row {}, load_pin held "
-                      "{}) — {}",
-                      device_.str(), kname, label_, tok,
-                      by_name == kNoTenant ? "gone" : "unpinnable",
-                      k == ComponentKind::UNet ? load_pin_unet_.count()
-                                               : std::size_t{0},
-                      fatal && by_name != kNoTenant
-                          ? "failing the stage honestly instead of running "
-                            "on foreign bytes"
-                          : "clearing the stale handle so the stage reloads "
-                            "cold instead of aliasing");
+        // CAN ANYTHING ALIAS? Only a HELD module handle can sample stale
+        // bytes. The UNet handle is dropped after every denoise
+        // (release_unet_handle: unet_ nulled, unet_loaded_ false, token
+        // kept as a hint), so at the next job's ensure there is no module,
+        // no load pin, and get_unet() is about to take its pinned cold path
+        // (copy_on -> pin-or-retry) regardless of what we decide here. In
+        // that state a "displacement" is a stale hint, nothing more.
+        const bool handle_held = (k == ComponentKind::UNet) ? unet_loaded_ : false;
+        const bool will_throw  = fatal && by_name != kNoTenant && handle_held;
+        spdlog::log(will_throw ? spdlog::level::err : spdlog::level::warn,
+                    "[{}] ensure_vram: {} '{}' DISPLACED between load and "
+                    "pin (token {} retired, by-name row {}, load_pin held "
+                    "{}, handle {}) — {}",
+                    device_.str(), kname, label_, tok,
+                    by_name == kNoTenant ? "gone" : "unpinnable",
+                    k == ComponentKind::UNet ? load_pin_unet_.count()
+                                             : std::size_t{0},
+                    handle_held ? "held" : "released",
+                    will_throw
+                        ? "failing the stage honestly instead of running "
+                          "on foreign bytes"
+                        : "clearing the stale handle so the stage reloads "
+                          "cold instead of aliasing");
         tok = kNoTenant;   // the token names nothing we own any more
         if (fatal) {
-            if (by_name == kNoTenant) {
-                // Row fully GONE (probes: pin landed at load, held 0 here —
-                // this is the INTER-JOB warm gap, job A's pins long released,
-                // the idle UNet refilled before job B's ensure). Recoverable
-                // WITHOUT failing: drop the stale handle so the stage's own
-                // access path reloads cold instead of aliasing dead bytes.
+            if (!will_throw) {
+                // Row GONE, or row live but NO HANDLE HELD. Either way there
+                // is nothing that could alias the slot: drop whatever handle
+                // state remains (a no-op when already released) so get_unet()
+                // re-acquires -- a cache hit while the master is resident, a
+                // cold load otherwise -- under its own landed pin. This is
+                // the same recovery the "gone" branch has always taken; the
+                // "unpinnable" split used to throw here, and every such throw
+                // measured in production carried `load_pin held 0`, i.e. this
+                // exact released-handle state -- a re-queue that bought no
+                // safety.
                 release_unet_handle();
                 return;
             }
-            // Row EXISTS under the name but would not pin — ambiguous live
-            // state; failing honestly stays the only safe answer.
+            // Row EXISTS under the name, would not pin, AND this pipeline
+            // still holds a module handle from a load in this job -- the
+            // run121 shape, where the held module aliases a slot another load
+            // just refilled. Failing honestly stays the only safe answer.
             throw std::runtime_error(
                 std::string(kname) +
                 " weights displaced during admission (slot refilled by a "
@@ -1253,10 +1306,10 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // LEGITIMATE eviction (VAE dropped between denoise and decode is normal),
     // where the stage's own reload path is the correct continuation; clearing
     // the stale token forces that path instead of a false-positive failure.
-    displaced(ComponentKind::UNet,   tok_unet_,   "unet",   "UNet",   true);
-    displaced(ComponentKind::CLIP_L, tok_clip_l_, "clip_l", "CLIP_L", false);
-    displaced(ComponentKind::CLIP_G, tok_clip_g_, "clip_g", "CLIP_G", false);
-    displaced(ComponentKind::VAE,    tok_vae_,    "vae",    "VAE",    false);
+    displaced(ComponentKind::UNet,   tok_unet_,   unet_by_name,   "UNet",   true);
+    displaced(ComponentKind::CLIP_L, tok_clip_l_, clip_l_by_name, "CLIP_L", false);
+    displaced(ComponentKind::CLIP_G, tok_clip_g_, clip_g_by_name, "CLIP_G", false);
+    displaced(ComponentKind::VAE,    tok_vae_,    vae_by_name,    "VAE",    false);
     // Pin handoff complete PER KIND: a stage's pin covers only its keep set,
     // so only the load holds whose component this stage declared retire here
     // — dropping the UNet's hold at the text encode would reopen the exact

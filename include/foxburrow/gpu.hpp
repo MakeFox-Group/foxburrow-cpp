@@ -384,16 +384,24 @@ public:
     void note_run_end();
 
     // ------- Energy -------
-    // MILLIWATT-HOURS this card drew inside [start_ms, end_ms) (UTC wall ms,
-    // the same clock queue_stages rows are stamped with), divided at each
-    // sample by the runs live on the card -- so the rows of two concurrent
-    // stages sum to the card's draw, not twice it. Idle draw between runs
-    // belongs to no row. Integer arithmetic throughout: the driver's counter
-    // is millijoules, shares are mJ x overlap-ms / interval-ms / runs, and
-    // mWh = mJ / 3600. nullopt when the window cannot be metered: the card
-    // has no NVML meter, or the window predates what the sampler remembers.
-    std::optional<std::int64_t> energy_mwh_between(std::int64_t start_ms,
-                                                   std::int64_t end_ms) const;
+    // MICROJOULES this card drew inside [start_ms, end_ms) (UTC wall ms, the
+    // same clock queue_stages rows are stamped with), divided at each sample
+    // by the runs live on the card -- so the rows of two concurrent stages
+    // sum to the card's draw, not twice it. Idle draw between runs belongs
+    // to no row.
+    //
+    // MICROJOULES because they are what the hardware counts, so storage
+    // rounds nothing: NVML's counter is millijoules (x1000 exactly), RAPL's
+    // is microjoules, and the fallback integrator's mW x ms IS microjoules.
+    // Watt-hours were the wrong shape -- 1 mWh is 3.6 J, which at 300 W is
+    // 12 ms, and on prod that quantised 30% of sub-5ms rows and (the CPU
+    // share being smaller still) 100% of sub-50ms CPU values to a zero
+    // indistinguishable from "drew nothing". Divide by 3.6e9 for Wh.
+    //
+    // nullopt when the window cannot be metered: the card has no NVML
+    // meter, or the window predates what the sampler remembers.
+    std::optional<std::int64_t> energy_uj_between(std::int64_t start_ms,
+                                                  std::int64_t end_ms) const;
     // The card's configured power cap in watts (what nvidia-smi -pl set),
     // as last read by the sampler. 0 = unknown.
     int power_limit_watts() const {
@@ -734,19 +742,20 @@ private:
     std::chrono::steady_clock::time_point contended_since_{};
 
     // ------- Energy meter -------
-    // A ring of (wall ms, millijoules since the sampler started, runs live),
-    // taken every 100 ms by the NVML thread. Millijoules come from the
-    // driver's own energy counter where the card has one (integrated far
-    // faster than we could sample) and from trapezoid-integrated power draw
-    // where it does not. 36,000 samples = one hour: longer than any single
-    // stage lives between starting and having its row published.
+    // A ring of (wall ms, microjoules since the sampler started, runs live),
+    // taken every 100 ms by the NVML thread. Microjoules come from the
+    // driver's own energy counter where the card has one (millijoules,
+    // integrated far faster than we could sample) and from trapezoid-
+    // integrated power draw where it does not -- mW x ms is exactly uJ.
+    // 36,000 samples = one hour: longer than any single stage lives between
+    // starting and having its row published.
     struct EnergySample {
         std::int64_t  wall_ms;
-        std::uint64_t mj;
+        std::uint64_t uj;
         int           runs;
     };
     static constexpr std::size_t kEnergyRing = 36000;
-    void energy_sample(std::int64_t wall_ms, std::uint64_t mj);
+    void energy_sample(std::int64_t wall_ms, std::uint64_t uj);
     // Size the ring and forget every sample: at probe start, and when the
     // sampler changes source (the two sources' baselines are unrelated).
     void energy_reset();

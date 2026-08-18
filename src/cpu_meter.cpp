@@ -83,9 +83,9 @@ struct ThreadSeen {
 };
 
 struct Series {
-    std::vector<std::pair<std::int64_t, std::uint64_t>> pts;   // (wall ms, cumulative mJ)
+    std::vector<std::pair<std::int64_t, std::uint64_t>> pts;   // (wall ms, cumulative uJ)
     std::vector<std::pair<std::int64_t, std::int64_t>>  gaps;  // coalesced late-tick windows, same horizon as pts: unmetered, not zero
-    std::uint64_t cum_mj          = 0;
+    std::uint64_t cum_uj          = 0;
     std::uint32_t touched_pkgs    = 0;   // bitmask by package index
     std::int64_t  ended_at_ms     = 0;   // 0 while a Scope is live
     int           live_scopes     = 0;
@@ -107,7 +107,7 @@ struct CpuMeter::Impl {
     std::unordered_map<int, ThreadSeen>          threads;
     std::unordered_map<std::string, Series>      series;
     std::uint32_t                                gen = 0;
-    std::uint64_t attributed_mj = 0, unattributed_mj = 0, idle_mj = 0;
+    std::uint64_t attributed_uj = 0, unattributed_uj = 0, idle_uj = 0;
 
     std::thread       th;
     std::atomic<bool> stop{false};
@@ -275,7 +275,7 @@ void CpuMeter::Impl::tick() {
     std::lock_guard<std::mutex> lk(data_mu);
 
     // 1. Package energy this tick, wrap-aware, dram folded in.
-    std::vector<std::uint64_t> dmj(pkgs.size(), 0);
+    std::vector<std::uint64_t> duj(pkgs.size(), 0);   // RAPL counts microjoules; keep them
     std::vector<std::uint32_t> tick_mw(pkgs.size(), 0);
     for (std::size_t i = 0; i < pkgs.size(); ++i) {
         Package& p = pkgs[i];
@@ -314,15 +314,16 @@ void CpuMeter::Impl::tick() {
                 continue;
             }
         }
-        dmj[i] = d_uj / 1000;
-        // Mean draw this tick, for the floor and the observed maximum.
-        const std::uint32_t mw = static_cast<std::uint32_t>(dmj[i] * 1000 / static_cast<std::uint64_t>(dt));
+        duj[i] = d_uj;
+        // Mean draw this tick, for the floor and the observed maximum. uJ/ms
+        // is exactly mW, no scaling either way.
+        const std::uint32_t mw = static_cast<std::uint32_t>(duj[i] / static_cast<std::uint64_t>(dt));
         tick_mw[i] = mw;
         p.observed_max_mw = std::max(p.observed_max_mw, mw);
     }
     if (dt <= 0) return;
     // A tick that arrives late -- the sampler starved for seconds -- still
-    // primes the counters (above) but attributes nothing: dyn_mj x ns grows
+    // primes the counters (above) but attributes nothing: dyn_uj x ns grows
     // as dt^2 and a multi-minute gap would overflow the split below, and a
     // whole gap's energy landing on whoever happens to be running at its end
     // is not attribution anyway. That window is unmetered, honestly.
@@ -415,7 +416,7 @@ void CpuMeter::Impl::tick() {
         // tick's energy interpolated across it.
         for (auto& [key, s] : series) {
             if (s.live_scopes <= 0) continue;
-            s.pts.emplace_back(now, s.cum_mj);
+            s.pts.emplace_back(now, s.cum_uj);
             if (s.pts.size() > kSeriesCap)
                 s.pts.erase(s.pts.begin(), s.pts.begin() + (s.pts.size() - kSeriesCap));
             // Consecutive late ticks are ONE gap: extend the last marker when
@@ -446,7 +447,7 @@ void CpuMeter::Impl::tick() {
     // start nothing is attributed rather than everything.
     for (std::size_t i = 0; i < pkgs.size(); ++i) {
         Package& p = pkgs[i];
-        if (dmj[i] == 0 && tick_mw[i] == 0) continue;
+        if (duj[i] == 0 && tick_mw[i] == 0) continue;
         ++p.ticks;
         if (p.ticks <= kWarmupTicks) { if (p.floor_mw == 0) p.floor_mw = tick_mw[i]; continue; }
         if (owned_total[i] == 0) {
@@ -470,10 +471,11 @@ void CpuMeter::Impl::tick() {
     __extension__ typedef unsigned __int128 u128;
     for (std::size_t i = 0; i < pkgs.size(); ++i) {
         const Package& p = pkgs[i];
-        const std::uint64_t floor_mj = static_cast<std::uint64_t>(p.floor_mw) * static_cast<std::uint64_t>(dt) / 1000;
-        const std::uint64_t dyn_mj   = dmj[i] > floor_mj ? dmj[i] - floor_mj : 0;
-        idle_mj += std::min(dmj[i], floor_mj);
-        if (owned_total[i] == 0 || dyn_mj == 0) { unattributed_mj += dyn_mj; continue; }
+        // mW x ms is uJ, so the floor converts with no scaling at all.
+        const std::uint64_t floor_uj = static_cast<std::uint64_t>(p.floor_mw) * static_cast<std::uint64_t>(dt);
+        const std::uint64_t dyn_uj   = duj[i] > floor_uj ? duj[i] - floor_uj : 0;
+        idle_uj += std::min(duj[i], floor_uj);
+        if (owned_total[i] == 0 || dyn_uj == 0) { unattributed_uj += dyn_uj; continue; }
         // Unowned time on this package rides with the owned shares: it is
         // the pool work the owned runners drove. Only the SPLIT among owners
         // uses the ratio; every dynamic mJ on the package lands somewhere.
@@ -481,12 +483,12 @@ void CpuMeter::Impl::tick() {
             // 128-bit intermediate: mJ x ns is ~1e15 at a normal tick and the
             // dt bound above keeps it there, but the product must not be the
             // thing that decides that.
-            const std::uint64_t share_mj = static_cast<std::uint64_t>(
-                (static_cast<u128>(dyn_mj) * ns) / owned_total[i]);
+            const std::uint64_t share_uj = static_cast<std::uint64_t>(
+                (static_cast<u128>(dyn_uj) * ns) / owned_total[i]);
             Series& s = series[key];
-            s.cum_mj += share_mj;
+            s.cum_uj += share_uj;
             s.touched_pkgs |= (1u << (i & 31));
-            attributed_mj += share_mj;
+            attributed_uj += share_uj;
         }
     }
     // 4. A point per live series this tick (even a zero-growth one, so a
@@ -495,7 +497,7 @@ void CpuMeter::Impl::tick() {
         Series& s = it->second;
         if (s.live_scopes > 0 || s.ended_at_ms == 0 || now - s.ended_at_ms < kRetainMs) {
             if (s.live_scopes > 0) {
-                s.pts.emplace_back(now, s.cum_mj);
+                s.pts.emplace_back(now, s.cum_uj);
                 if (s.pts.size() > kSeriesCap) s.pts.erase(s.pts.begin(), s.pts.begin() + (s.pts.size() - kSeriesCap));
                 while (!s.gaps.empty() && s.gaps.front().second < s.pts.front().first) s.gaps.erase(s.gaps.begin());
             }
@@ -527,7 +529,7 @@ CpuMeter::Scope::Scope(std::string key) : key_(std::move(key)) {
         s.ended_at_ms = 0;
         // Anchor the series at registration so a window that begins now
         // interpolates from a real point rather than from the first tick.
-        s.pts.emplace_back(wall_now_ms(), s.cum_mj);
+        s.pts.emplace_back(wall_now_ms(), s.cum_uj);
     }
     armed_ = true;
 }
@@ -553,7 +555,7 @@ CpuMeter::Scope::~Scope() {
             if (--s.live_scopes <= 0) {
                 s.live_scopes = 0;
                 s.ended_at_ms = wall_now_ms();
-                s.pts.emplace_back(s.ended_at_ms, s.cum_mj);   // close the series
+                s.pts.emplace_back(s.ended_at_ms, s.cum_uj);   // close the series
             }
         }
     }
@@ -562,7 +564,7 @@ CpuMeter::Scope::~Scope() {
 // --- queries --------------------------------------------------------------
 
 std::optional<std::int64_t>
-CpuMeter::energy_mwh_between(const std::string& key, std::int64_t start_ms,
+CpuMeter::energy_uj_between(const std::string& key, std::int64_t start_ms,
                              std::int64_t end_ms) const {
     if (!active() || end_ms <= start_ms) return std::nullopt;
     std::lock_guard<std::mutex> lk(impl_->data_mu);
@@ -590,8 +592,10 @@ CpuMeter::energy_mwh_between(const std::string& key, std::int64_t start_ms,
                                 / static_cast<std::uint64_t>(span);
     };
     const std::uint64_t a = cum_at(start_ms), b = cum_at(end_ms);
-    const std::uint64_t mj = b >= a ? b - a : 0;
-    return static_cast<std::int64_t>((mj + 1800) / 3600);
+    // RAPL's own unit out; nothing rounded. A stage's CPU share is a few
+    // watts, and at 3.6 W one mWh takes a full second -- in mWh every load
+    // and finalize row read zero.
+    return static_cast<std::int64_t>(b >= a ? b - a : 0);
 }
 
 int CpuMeter::power_cap_w(const std::string& key) const {
@@ -616,9 +620,9 @@ CpuMeter::Snapshot CpuMeter::snapshot() const {
     if (!active()) return s;
     std::lock_guard<std::mutex> lk(impl_->data_mu);
     s.packages        = static_cast<int>(impl_->pkgs.size());
-    s.attributed_mj   = impl_->attributed_mj;
-    s.unattributed_mj = impl_->unattributed_mj;
-    s.idle_mj         = impl_->idle_mj;
+    s.attributed_uj   = impl_->attributed_uj;
+    s.unattributed_uj = impl_->unattributed_uj;
+    s.idle_uj         = impl_->idle_uj;
     for (const auto& p : impl_->pkgs)
         s.floors_w += spdlog::fmt_lib::format("{}pkg{}={}", s.floors_w.empty() ? "" : " ", p.id, p.floor_mw / 1000);
     return s;

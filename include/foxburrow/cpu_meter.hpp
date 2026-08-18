@@ -21,9 +21,14 @@
 //     that package, in proportion to their on-CPU time there. Unowned pool
 //     time rides along in the same proportion (a stage's runner is thread 0
 //     of the OpenMP team it drives, so its busy time tracks the pool's). The
-//     idle floor is the package's trailing minimum draw -- the watts it burns
-//     doing nothing -- and is charged to no stage: a stage that touches one
-//     core for a second did not cause the socket's 60 W baseline.
+//     idle floor is charged to no stage: a stage that touches one core for a
+//     second did not cause the socket's 60 W baseline.
+//   * The idle floor is the MEDIAN of trailing one-second means over seconds
+//     when no stage ran on that package -- the socket's operating idle with
+//     the daemon up. Measured, not assumed: on glucose the sockets sit at
+//     44/63 W with pollers awake and fall to ~15 W only when everything
+//     sleeps, and a per-tick minimum took that sleep dip as idle and charged
+//     every later stage the wake-up (8 busy threads read 120 W instead of 62).
 //   * Expect the per-stage split to be within a few tens of percent
 //     (frequency scaling, SMT siblings, uncore, DRAM none of which are
 //     proportional to any thread) and the per-host total to be exact.
@@ -72,27 +77,29 @@ public:
         bool        armed_ = false;
     };
 
-    // Milliwatt-hours attributed to `key` inside [start_ms, end_ms) (UTC
-    // wall ms, the same clock the row is stamped with), interpolated on the
-    // stage's own sample series. nullopt when nothing was attributed to the
-    // key inside the window -- meter inert, stage never sampled, or window
-    // outside the series -- never 0 for "unknown".
+    // MICROJOULES attributed to `key` inside [start_ms, end_ms) (UTC wall
+    // ms, the same clock the row is stamped with), interpolated on the
+    // stage's own sample series. RAPL's own unit, so nothing is rounded on
+    // the way out; divide by 3.6e9 for Wh. nullopt when nothing was
+    // attributed to the key inside the window -- meter inert, stage never
+    // sampled, window outside the series or inside a stall gap -- never 0
+    // for "unknown".
     [[nodiscard]] std::optional<std::int64_t>
-    energy_mwh_between(const std::string& key, std::int64_t start_ms,
-                       std::int64_t end_ms) const;
+    energy_uj_between(const std::string& key, std::int64_t start_ms,
+                      std::int64_t end_ms) const;
 
     // The configured cap, in watts, of the packages `key`'s threads were seen
     // on (RAPL PL1 summed; observed-maximum fallback where no PL is exposed).
     // 0 = unknown / never seen.
     [[nodiscard]] int power_cap_w(const std::string& key) const;
 
-    // Host-level view for diagnostics: packages metered, total dynamic mJ
+    // Host-level view for diagnostics: packages metered, total dynamic uJ
     // attributed vs unattributed since start, current idle floor per package.
     struct Snapshot {
         int           packages       = 0;
-        std::uint64_t attributed_mj  = 0;
-        std::uint64_t unattributed_mj = 0;
-        std::uint64_t idle_mj        = 0;
+        std::uint64_t attributed_uj  = 0;
+        std::uint64_t unattributed_uj = 0;
+        std::uint64_t idle_uj        = 0;
         std::string   floors_w;   // "pkg0=58 pkg1=61"
     };
     [[nodiscard]] Snapshot snapshot() const;

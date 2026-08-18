@@ -341,15 +341,15 @@ void Gpu::energy_reset() {
     energy_count_ = 0;
 }
 
-void Gpu::energy_sample(std::int64_t wall_ms, std::uint64_t mj) {
+void Gpu::energy_sample(std::int64_t wall_ms, std::uint64_t uj) {
     std::lock_guard<std::mutex> lk(energy_mu_);
     energy_ring_[energy_head_] = EnergySample{
-        wall_ms, mj, inflight_stages_.load(std::memory_order_relaxed)};
+        wall_ms, uj, inflight_stages_.load(std::memory_order_relaxed)};
     energy_head_ = (energy_head_ + 1) % kEnergyRing;
     if (energy_count_ < kEnergyRing) ++energy_count_;
 }
 
-std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
+std::optional<std::int64_t> Gpu::energy_uj_between(std::int64_t start_ms,
                                                     std::int64_t end_ms) const {
     if (end_ms <= start_ms) return std::nullopt;
     std::lock_guard<std::mutex> lk(energy_mu_);
@@ -366,29 +366,30 @@ std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
     if (start_ms < at(0).wall_ms) return std::nullopt;
 
     // INTEGER ARITHMETIC, deliberately. Over each pair of consecutive
-    // samples: the millijoules that pair spans, times the milliseconds of
+    // samples: the microjoules that pair spans, times the milliseconds of
     // the pair's interval that fall inside the window, over the interval's
     // milliseconds, over the runs live at the start of the interval. Equal
     // split among concurrent runs: the meter cannot see which kernel drew
     // what, and equal shares are the one attribution whose per-row sum
-    // equals the card's real draw. mJ x ms fits comfortably in 64 bits (a
-    // 600 W card over an hour is ~2e9 mJ; times a 100 ms interval is 2e11).
-    std::uint64_t mj = 0;
+    // equals the card's real draw. uJ x ms fits comfortably in 64 bits (a
+    // 600 W card over a 100 ms sample draws 6e7 uJ; times that interval is
+    // 6e9, and the sample cadence bounds both factors).
+    std::uint64_t uj = 0;
     std::uint64_t covered_ms = 0;               // window-ms some sample interval spanned
-    std::uint64_t last_dmj = 0, last_dt = 0;   // newest real interval, for the tail (dt 0 = none)
+    std::uint64_t last_duj = 0, last_dt = 0;   // newest real interval, for the tail (dt 0 = none)
     for (std::size_t i = 0; i + 1 < energy_count_; ++i) {
         const EnergySample& a = at(i);
         const EnergySample& b = at(i + 1);
         if (b.wall_ms <= a.wall_ms) continue;
-        const std::uint64_t dmj = b.mj >= a.mj ? b.mj - a.mj : 0;
+        const std::uint64_t duj = b.uj >= a.uj ? b.uj - a.uj : 0;
         const std::uint64_t dt  = static_cast<std::uint64_t>(b.wall_ms - a.wall_ms);
-        last_dmj = dmj; last_dt = dt;
+        last_duj = duj; last_dt = dt;
         const std::int64_t lo = std::max(start_ms, a.wall_ms);
         const std::int64_t hi = std::min(end_ms,   b.wall_ms);
         if (hi <= lo) continue;
         const std::uint64_t inside = static_cast<std::uint64_t>(hi - lo);
         const std::uint64_t runs   = static_cast<std::uint64_t>(std::max(1, a.runs));
-        mj += dmj * inside / dt / runs;
+        uj += duj * inside / dt / runs;
         covered_ms += inside;
     }
     // The row is published at stage end, up to one sample period after the
@@ -405,7 +406,7 @@ std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
         if (tail_end > lo) {
             const std::uint64_t inside = static_cast<std::uint64_t>(tail_end - lo);
             const std::uint64_t runs   = static_cast<std::uint64_t>(std::max(1, newest.runs));
-            mj += last_dmj * inside / last_dt / runs;
+            uj += last_duj * inside / last_dt / runs;
             covered_ms += inside;
         }
     }
@@ -415,8 +416,7 @@ std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
     // would file the row as "drew nothing". The contract at the call site
     // is that an unmetered row is NULL.
     if (covered_ms == 0) return std::nullopt;
-    // mWh = mJ / 3600, rounded to nearest.
-    return static_cast<std::int64_t>((mj + 1800) / 3600);
+    return static_cast<std::int64_t>(uj);   // the counter's own unit; nothing rounded
 }
 
 int Gpu::foreign_aux_inflight() const {
@@ -1404,7 +1404,7 @@ void Gpu::start_nvml_probe() {
         if (!energy_counter)
             spdlog::info("nvml: cuda:{} has no energy counter; integrating power draw",
                          cuda_index_);
-        std::uint64_t integ_mj  = 0;
+        std::uint64_t integ_uj  = 0;
         unsigned int  last_mw   = 0;
         auto          last_t    = std::chrono::steady_clock::now();
         bool          have_last = false;
@@ -1424,7 +1424,8 @@ void Gpu::start_nvml_probe() {
             if (energy_counter) {
                 unsigned long long mj = 0;
                 if (nvmlDeviceGetTotalEnergyConsumption(dev, &mj) == NVML_SUCCESS) {
-                    energy_sample(wall_ms, mj >= energy0_mj ? mj - energy0_mj : 0);
+                    // The counter is millijoules; the ring is microjoules.
+                    energy_sample(wall_ms, (mj >= energy0_mj ? mj - energy0_mj : 0) * 1000);
                     return;
                 }
                 energy_counter = false;
@@ -1436,13 +1437,13 @@ void Gpu::start_nvml_probe() {
             if (nvmlDeviceGetPowerUsage(dev, &mw) != NVML_SUCCESS) return;
             const auto now = std::chrono::steady_clock::now();
             if (have_last) {
-                // Trapezoid, in integers: mean mW x ms = uJ; /1000 = mJ.
+                // Trapezoid, in integers: mean mW x ms IS microjoules.
                 const std::uint64_t dt_ms = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(now - last_t).count());
-                integ_mj += (std::uint64_t(mw) + std::uint64_t(last_mw)) * dt_ms / 2000;
+                integ_uj += (std::uint64_t(mw) + std::uint64_t(last_mw)) * dt_ms / 2;
             }
             last_mw = mw; last_t = now; have_last = true;
-            energy_sample(wall_ms, integ_mj);
+            energy_sample(wall_ms, integ_uj);
         };
 
         while (!nvml_stop_.load(std::memory_order_acquire)) {

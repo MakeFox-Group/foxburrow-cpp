@@ -5749,24 +5749,33 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["job_id"]    = ev.job_id;
         f["stage"]     = foxburrow::to_string(ev.kind);
         f["gpu_index"] = ev.gpu_index;
-        // CPU energy for this row's window: the stage's registered thread plus
-        // the pool work it drove, split per package by on-CPU time (an
-        // ESTIMATE, see cpu_meter.hpp), and the configured cap of the
-        // package(s) it ran on. Where the row's device IS the CPU (a prep
-        // stage) these are the row's energy_mwh / power_limit_w; on a GPU row
-        // they ride alongside as cpu_energy_mwh / cpu_power_limit_w, so
-        // SUM(energy_mwh) + SUM(cpu_energy_mwh) is total energy with nothing
-        // counted twice. Absent -- NULL -- when nothing was attributed.
+        // ENERGY, in microjoules -- the unit the hardware counts in, so
+        // nothing is rounded on the way to the row (divide by 3.6e9 for Wh).
+        //
+        // ONE MEANING PER COLUMN: energy_uj is always the GPU's draw and is
+        // absent on a CPU-lane row; cpu_energy_uj is always the CPU's, on
+        // every row. The first cut folded a CPU-lane row's CPU energy into
+        // energy_uj and left cpu_energy_uj null, which made a job's single
+        // biggest CPU consumer -- a 4 s LOAD_CHECKPOINT -- read as "CPU
+        // energy: unmeasured" to anyone scanning that column. Their sum is
+        // still the total, with nothing counted twice.
+        //
+        // The CPU figure is an ESTIMATE (see cpu_meter.hpp): the stage's
+        // registered thread plus the pool work it drove, split per package
+        // by on-CPU time. Absent -- NULL -- when nothing was attributed.
         const auto& cpu = foxburrow::CpuMeter::instance();
-        const auto cpu_mwh = cpu.energy_mwh_between(ev.stage_id, ev.started_at_ms, ev.ended_at_ms);
-        const int  cpu_cap = cpu.power_cap_w(ev.stage_id);
+        if (const auto cpu_uj = cpu.energy_uj_between(ev.stage_id, ev.started_at_ms, ev.ended_at_ms))
+            f["cpu_energy_uj"] = *cpu_uj;
+        if (const int cpu_cap = cpu.power_cap_w(ev.stage_id); cpu_cap > 0)
+            f["cpu_power_limit_w"] = cpu_cap;
         if (ev.gpu_index < 0) {
             // CPU-lane prep stages (off-GPU bake/load) used no card — tag the row CPU so
             // queue_stages records gpu_uuid=gpu_name="CPU" instead of a blank/stale GPU.
             f["gpu_uuid"] = "CPU";
             f["gpu_name"] = "CPU";
-            if (cpu_mwh)    f["energy_mwh"]    = *cpu_mwh;
-            if (cpu_cap > 0) f["power_limit_w"] = cpu_cap;
+            // No energy_uj / power_limit_w: this row touched no card, and a
+            // zero there would read as "the GPU drew nothing" rather than
+            // "there was no GPU".
         } else if (foxburrow::Gpus::initialised()
             && ev.gpu_index < static_cast<int>(foxburrow::Gpus::instance().lane_count())) {
             const foxburrow::Gpu& g = foxburrow::Gpus::instance().lane(ev.gpu_index).card();
@@ -5775,18 +5784,16 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             f["gpu_name"] = (it != gpu_display_names.end() && !it->second.empty())
                                 ? it->second : g.name();
             // Energy this row's window drew on the card, in integer
-            // MILLIWATT-HOURS -- its share of the card's draw when other
+            // MICROWATT-HOURS -- its share of the card's draw when other
             // runs overlapped it -- and the power cap the card was
             // configured to at the time. Both absent, and so NULL in
             // queue_stages, when the card could not be metered; never
             // zero-filled, so old rows and unmetered rows read as "not
             // measured" rather than "drew nothing".
-            if (const auto mwh = g.energy_mwh_between(ev.started_at_ms, ev.ended_at_ms))
-                f["energy_mwh"] = *mwh;
+            if (const auto uj = g.energy_uj_between(ev.started_at_ms, ev.ended_at_ms))
+                f["energy_uj"] = *uj;
             if (const int cap = g.power_limit_watts(); cap > 0)
                 f["power_limit_w"] = cap;
-            if (cpu_mwh)     f["cpu_energy_mwh"]    = *cpu_mwh;
-            if (cpu_cap > 0) f["cpu_power_limit_w"] = cpu_cap;
         }
         if (!ev.model.empty()) {
             // Strip the "#bake=<sig>" baked-LoRA suffix so checkpoint rows show the plain checkpoint

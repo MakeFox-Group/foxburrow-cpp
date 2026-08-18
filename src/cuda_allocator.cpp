@@ -62,6 +62,15 @@ struct ShadowLive {
     foxburrow::ledger::Extent   ext;
     std::int16_t                lane = -1;
     foxburrow::ledger::Lifetime lt   = foxburrow::ledger::Lifetime::Transient;
+    // The arena has RETURNED the span this extent sits in (slot reap, ring
+    // release -- see shadow_settle_span) and the extent's DataPtr has not
+    // died yet. Not freed here, on purpose: the placer must keep steering
+    // hints away from bytes a straggling reader may still hold (run195).
+    // But when the ARENA's own placement lands a block on it, that is the
+    // slot design working as documented -- the displaced module's frees
+    // arrive after the space is reused -- and the mint mirrors it instead
+    // of calling it a double-serve.
+    bool                        returned = false;
 };
 
 struct ShadowDomain {
@@ -114,6 +123,10 @@ struct ShadowDomain {
     std::unordered_map<std::uintptr_t, foxburrow::ledger::Extent> settle_wait;
     std::uint64_t mints = 0, frees = 0, overlap_div = 0, unknown_free = 0,
                   refills = 0, superseded = 0;
+    // Stale extents freed because the arena served over them inside a span
+    // it had already announced returned. A running total, in the heartbeat:
+    // this is the count that used to be a divergence storm.
+    std::uint64_t reused_returned = 0;
 };
 
 ShadowDomain& shadow_of(int device) {
@@ -326,6 +339,51 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
             e = s.led->claim(addr - s.base, bytes, tag);
         }
     }
+    if (!e) {
+        // THE RETURNED-SPAN REUSE, mirrored — for ANY lifetime. The arena
+        // hands a reaped slot's span back to its band (step 3 of the ladder)
+        // and the next ask that fits lands in it, transient or otherwise;
+        // the evicted module's DataPtr frees are still on their way. The
+        // shadow was told about the return (shadow_settle_span marked every
+        // live extent under it) but until now only a WEIGHTS mint could
+        // mirror the overwrite; anything else in the way was called a
+        // double-serve. Same treatment as the slot refill above: free the
+        // stale extents, tombstone them so their late frees are consumed
+        // silently, and claim.
+        //
+        // EVERY in-way extent must carry the mark. One that does not is a
+        // block the arena never announced as returned, and serving over it
+        // is exactly the double-serve this tripwire exists to catch.
+        const auto in_way = s.led->live_in(addr - s.base, bytes);
+        bool all_returned = !in_way.empty();
+        for (const auto& row : in_way) {
+            const auto lv = s.live.find(s.base + row.off);
+            if (lv == s.live.end() || !lv->second.returned) {
+                all_returned = false;
+                break;
+            }
+        }
+        if (all_returned) {
+            for (const auto& row : in_way) {
+                const std::uintptr_t victim = s.base + row.off;
+                s.led->free({row.off, row.len});
+                if (auto lv = s.live.find(victim); lv != s.live.end()) {
+                    if (const auto ln = static_cast<std::size_t>(lv->second.lane);
+                        ln < ShadowDomain::kWmLanes)
+                        s.lane_live[ln] -= std::min<std::uint64_t>(
+                            s.lane_live[ln], lv->second.ext.len);
+                    s.live.erase(lv);
+                }
+                if (auto hb = s.heap_by_addr.find(victim); hb != s.heap_by_addr.end()) {
+                    (void)s.heap[hb->second.first].free(hb->second.second);
+                    s.heap_by_addr.erase(hb);
+                }
+                ++s.tombstones[victim];   // COUNT: the late free consumes one
+                ++s.reused_returned;
+            }
+            e = s.led->claim(addr - s.base, bytes, tag);
+        }
+    }
     if (e) {
         s.live[addr] = ShadowLive{*e, tag.lane, tag.lifetime};
         return;
@@ -429,11 +487,12 @@ void shadow_release(Arena* a, std::uintptr_t addr) {
     // enough to be free.
     if ((s.frees & 0xFFFFFu) == 0) {
         spdlog::info("[fb-shadow] dev={} mints={} frees={} live={} "
-                     "refills={} superseded={} tombstones_out={} "
+                     "refills={} superseded={} reused_returned={} "
+                     "tombstones_out={} "
                      "divergences={{overlap={}, unknown_free={}}}",
                      a->device(), s.mints, s.frees, s.live.size(),
-                     s.refills, s.superseded, s.tombstones.size(),
-                     s.overlap_div, s.unknown_free);
+                     s.refills, s.superseded, s.reused_returned,
+                     s.tombstones.size(), s.overlap_div, s.unknown_free);
     }
 }
 
@@ -492,9 +551,17 @@ void shadow_settle_span(int device, std::uintptr_t base, std::size_t len) {
     }
     // LIVE extents in a returned span are NOT force-freed: run195 measured
     // the consequence as corruption (4 NaN + a tripwire in 10 jobs — hints
-    // re-served bytes residual readers still held). A live extent under a
-    // reaped span surfaces later as a divergence log, which is a tripwire,
-    // not a corruption.
+    // re-served bytes residual readers still held). They are MARKED instead.
+    // The arena reusing a returned span is the slot design as documented
+    // (the displaced module's DataPtr frees arrive after), and without the
+    // mark the shadow read every such reuse by a non-weights block as a
+    // double-serve: sucrose logged 20 paired overlap/unknown-free
+    // divergences per storm, all of them VAE tiles landing in the reaped
+    // slots of the tenants evicted for the DiT eleven seconds earlier. The
+    // mint consults the mark; a hit is mirrored, a miss stays loud.
+    for (auto& [addr, lv] : s.live) {
+        if (addr >= base && addr < end) lv.returned = true;
+    }
 }
 
 void shadow_settle(int device, std::uintptr_t base) {

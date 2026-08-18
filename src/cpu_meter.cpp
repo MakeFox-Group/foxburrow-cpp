@@ -78,6 +78,7 @@ struct Package {
 struct ThreadSeen {
     std::uint64_t oncpu_ns = 0;
     bool          primed   = false;
+    bool          from_schedstat = false;   // which source oncpu_ns came from; a switch re-primes
     std::uint32_t seen_gen = 0;
 };
 
@@ -217,7 +218,10 @@ bool CpuMeter::Impl::discover() {
 }
 
 bool CpuMeter::start() {
+    static std::mutex start_mu;
+    std::lock_guard<std::mutex> lk(start_mu);
     if (impl_->running.load()) return true;
+    impl_->pkgs.clear();
     if (!impl_->discover()) {
         spdlog::info("[cpu-meter] no readable RAPL package on this host; CPU energy off");
         return false;
@@ -270,7 +274,7 @@ void CpuMeter::Impl::tick() {
     for (std::size_t i = 0; i < pkgs.size(); ++i) {
         Package& p = pkgs[i];
         std::uint64_t cur = 0;
-        if (!read_u64(p.energy_path, cur)) continue;
+        if (!read_u64(p.energy_path, cur)) { p.primed = false; continue; }   // re-prime on the next read
         std::uint64_t d_uj = 0;
         if (p.primed) {
             d_uj = cur >= p.last_uj ? cur - p.last_uj
@@ -311,6 +315,19 @@ void CpuMeter::Impl::tick() {
         p.observed_max_mw = std::max(p.observed_max_mw, mw);
     }
     if (dt <= 0) return;
+    // A tick that arrives late -- the sampler starved for seconds -- still
+    // primes the counters (above) but attributes nothing: dyn_mj x ns grows
+    // as dt^2 and a multi-minute gap would overflow the split below, and a
+    // whole gap's energy landing on whoever happens to be running at its end
+    // is not attribution anyway. That window is unmetered, honestly.
+    constexpr std::int64_t kMaxAttributableTickMs = 5000;
+    if (dt > kMaxAttributableTickMs) {
+        static std::atomic<std::uint64_t> late{0};
+        const auto n = ++late;
+        if (n <= 3 || (n % 1000) == 0)
+            spdlog::warn("[cpu-meter] tick {} ms late ({}x); its energy is left unattributed", dt, n);
+        return;
+    }
 
     // 2. Registration snapshot, then the thread walk.
     std::unordered_map<int, std::string> owner;
@@ -353,17 +370,20 @@ void CpuMeter::Impl::tick() {
             // when the kernel has it; utime+stime in clock ticks (10 ms) when
             // it does not -- coarser at a 200 ms tick, still the right shape.
             std::uint64_t oncpu = 0;
+            bool from_schedstat = false;
             std::snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
             if (const std::string ss = slurp(path); !ss.empty()) {
                 oncpu = std::strtoull(ss.c_str(), nullptr, 10);
+                from_schedstat = true;
             } else {
                 static const std::uint64_t ns_per_tick =
                     1'000'000'000ULL / static_cast<std::uint64_t>(std::max(1L, sysconf(_SC_CLK_TCK)));
                 oncpu = (utime + stime) * ns_per_tick;
             }
             ThreadSeen& t = threads[tid];
-            const std::uint64_t dns = t.primed && oncpu >= t.oncpu_ns ? oncpu - t.oncpu_ns : 0;
-            t.oncpu_ns = oncpu; t.primed = true; t.seen_gen = gen;
+            const std::uint64_t dns = t.primed && t.from_schedstat == from_schedstat && oncpu >= t.oncpu_ns
+                                          ? oncpu - t.oncpu_ns : 0;
+            t.oncpu_ns = oncpu; t.primed = true; t.from_schedstat = from_schedstat; t.seen_gen = gen;
             if (dns == 0 || cpu < 0 || static_cast<std::size_t>(cpu) >= pkg_of_cpu.size()) continue;
             const int pi = pkg_of_cpu[static_cast<std::size_t>(cpu)];
             if (pi < 0) continue;
@@ -425,7 +445,11 @@ void CpuMeter::Impl::tick() {
         // the pool work the owned runners drove. Only the SPLIT among owners
         // uses the ratio; every dynamic mJ on the package lands somewhere.
         for (const auto& [key, ns] : owned[i]) {
-            const std::uint64_t share_mj = dyn_mj * ns / owned_total[i];
+            // 128-bit intermediate: mJ x ns is ~1e15 at a normal tick and the
+            // dt bound above keeps it there, but the product must not be the
+            // thing that decides that.
+            const std::uint64_t share_mj = static_cast<std::uint64_t>(
+                (static_cast<unsigned __int128>(dyn_mj) * ns) / owned_total[i]);
             Series& s = series[key];
             s.cum_mj += share_mj;
             s.touched_pkgs |= (1u << (i & 31));
@@ -461,6 +485,10 @@ CpuMeter::Scope::Scope(std::string key) : key_(std::move(key)) {
     {
         std::lock_guard<std::mutex> lk(m.impl_->data_mu);
         Series& s = m.impl_->series[key_];
+        // A key that already ended (a stage retried under the same id inside
+        // the retention window) starts a fresh series; its earlier rows were
+        // published from the earlier run and must not leak into this one.
+        if (s.live_scopes == 0 && s.ended_at_ms != 0) s = Series{};
         ++s.live_scopes;
         s.ended_at_ms = 0;
         // Anchor the series at registration so a window that begins now
@@ -531,13 +559,11 @@ CpuMeter::energy_mwh_between(const std::string& key, std::int64_t start_ms,
 
 int CpuMeter::power_cap_w(const std::string& key) const {
     if (!active()) return 0;
-    std::uint32_t mask = 0;
-    {
-        std::lock_guard<std::mutex> lk(impl_->data_mu);
-        auto it = impl_->series.find(key);
-        if (it == impl_->series.end()) return 0;
-        mask = it->second.touched_pkgs;
-    }
+    // data_mu for the whole read: observed_max_mw is written by tick() under it.
+    std::lock_guard<std::mutex> lk(impl_->data_mu);
+    auto it = impl_->series.find(key);
+    if (it == impl_->series.end()) return 0;
+    const std::uint32_t mask = it->second.touched_pkgs;
     int w = 0;
     for (std::size_t i = 0; i < impl_->pkgs.size() && i < 32; ++i) {
         if (!(mask & (1u << i))) continue;

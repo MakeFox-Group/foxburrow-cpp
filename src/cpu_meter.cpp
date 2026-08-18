@@ -84,6 +84,7 @@ struct ThreadSeen {
 
 struct Series {
     std::vector<std::pair<std::int64_t, std::uint64_t>> pts;   // (wall ms, cumulative mJ)
+    std::vector<std::pair<std::int64_t, std::int64_t>>  gaps;  // late-tick windows: unmetered, not zero
     std::uint64_t cum_mj          = 0;
     std::uint32_t touched_pkgs    = 0;   // bitmask by package index
     std::int64_t  ended_at_ms     = 0;   // 0 while a Scope is live
@@ -402,7 +403,18 @@ void CpuMeter::Impl::tick() {
     // Forget threads that no longer exist.
     for (auto it = threads.begin(); it != threads.end();)
         it = it->second.seen_gen == gen ? std::next(it) : threads.erase(it);
-    if (!attribute) return;   // baselines re-primed; the gap's energy stays unattributed
+    if (!attribute) {
+        // Baselines re-primed; the gap's energy stays unattributed. Every live
+        // series gets a flat point at now and a gap marker, so a window inside
+        // the gap answers "unmetered" rather than a slice of the recovery
+        // tick's energy interpolated across it.
+        for (auto& [key, s] : series) {
+            if (s.live_scopes <= 0) continue;
+            s.pts.emplace_back(now, s.cum_mj);
+            s.gaps.emplace_back(now - dt, now);
+        }
+        return;
+    }
 
     // 2b. THE IDLE FLOOR, per package: the median of trailing one-second
     // mean draws taken over seconds when NO stage was running on that
@@ -439,6 +451,7 @@ void CpuMeter::Impl::tick() {
     }
 
     // 3. Attribution, per package.
+    __extension__ typedef unsigned __int128 u128;
     for (std::size_t i = 0; i < pkgs.size(); ++i) {
         const Package& p = pkgs[i];
         const std::uint64_t floor_mj = static_cast<std::uint64_t>(p.floor_mw) * static_cast<std::uint64_t>(dt) / 1000;
@@ -452,7 +465,6 @@ void CpuMeter::Impl::tick() {
             // 128-bit intermediate: mJ x ns is ~1e15 at a normal tick and the
             // dt bound above keeps it there, but the product must not be the
             // thing that decides that.
-            __extension__ typedef unsigned __int128 u128;
             const std::uint64_t share_mj = static_cast<std::uint64_t>(
                 (static_cast<u128>(dyn_mj) * ns) / owned_total[i]);
             Series& s = series[key];
@@ -543,6 +555,9 @@ CpuMeter::energy_mwh_between(const std::string& key, std::int64_t start_ms,
     if (pts.size() < 2) return std::nullopt;
     // No overlap between the window and the series: unknown, not zero.
     if (end_ms <= pts.front().first || start_ms >= pts.back().first) return std::nullopt;
+    // Wholly inside a late-tick gap: unmetered, not zero.
+    for (const auto& [g0, g1] : it->second.gaps)
+        if (start_ms >= g0 && end_ms <= g1) return std::nullopt;
     auto cum_at = [&](std::int64_t t) -> std::uint64_t {
         if (t <= pts.front().first) return pts.front().second;
         if (t >= pts.back().first)  return pts.back().second;

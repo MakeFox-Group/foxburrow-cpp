@@ -28,7 +28,6 @@ constexpr std::size_t   kFloorSecs     = 300;    // one-second means the idle fl
 constexpr std::uint32_t kWarmupTicks   = 25;     // ticks after start ignored for the floor (5 s)
 constexpr std::int64_t  kRetainMs      = 60'000; // keep a stage's series this long after it ends
 constexpr std::size_t   kSeriesCap     = 20'000; // points per stage (66 min at kTickMs)
-constexpr std::size_t   kGapCap        = 256;    // distinct stall gaps remembered per stage
 
 std::int64_t wall_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -85,7 +84,7 @@ struct ThreadSeen {
 
 struct Series {
     std::vector<std::pair<std::int64_t, std::uint64_t>> pts;   // (wall ms, cumulative mJ)
-    std::vector<std::pair<std::int64_t, std::int64_t>>  gaps;  // coalesced late-tick windows (<= kGapCap): unmetered, not zero
+    std::vector<std::pair<std::int64_t, std::int64_t>>  gaps;  // coalesced late-tick windows, same horizon as pts: unmetered, not zero
     std::uint64_t cum_mj          = 0;
     std::uint32_t touched_pkgs    = 0;   // bitmask by package index
     std::int64_t  ended_at_ms     = 0;   // 0 while a Scope is live
@@ -419,7 +418,11 @@ void CpuMeter::Impl::tick() {
             // as unmetered, and the list stays as short as the stall count.
             if (!s.gaps.empty() && s.gaps.back().second >= now - dt) s.gaps.back().second = now;
             else s.gaps.emplace_back(now - dt, now);
-            if (s.gaps.size() > kGapCap) s.gaps.erase(s.gaps.begin());
+            // Gaps live exactly as long as the points that could be queried
+            // across them: once the point history has moved past a gap, no
+            // window can land inside it, and it goes. Same horizon, so a
+            // remembered point never has a forgotten gap.
+            while (!s.gaps.empty() && s.gaps.front().second < s.pts.front().first) s.gaps.erase(s.gaps.begin());
         }
         return;
     }
@@ -489,6 +492,7 @@ void CpuMeter::Impl::tick() {
             if (s.live_scopes > 0) {
                 s.pts.emplace_back(now, s.cum_mj);
                 if (s.pts.size() > kSeriesCap) s.pts.erase(s.pts.begin(), s.pts.begin() + (s.pts.size() - kSeriesCap));
+                while (!s.gaps.empty() && s.gaps.front().second < s.pts.front().first) s.gaps.erase(s.gaps.begin());
             }
             ++it;
         } else {

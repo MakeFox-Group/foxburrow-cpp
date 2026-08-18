@@ -216,6 +216,12 @@ public:
     // band-backed component, or a row with no slot). Used by TenancyPins to
     // detect a refill that happened under a live stage.
     [[nodiscard]] std::uint64_t tenant_generation(TenantId t) const;
+    // The tenant a token names RIGHT NOW, or "" if the row is gone. A token's
+    // row can be recycled to a different model, and generation is looked up BY
+    // NAME -- so a generation compared across a recycled row is two different
+    // tenants' counters, not evidence of anything. The refill check captures
+    // this alongside the generation and refuses to compare when it changed.
+    [[nodiscard]] std::string tenant_name(TenantId t) const;
     void unpin(TenantId t);
     [[nodiscard]] bool is_pinned(TenantId t) const;
     [[nodiscard]] std::vector<TenantId> pinned_tokens() const;
@@ -288,8 +294,9 @@ public:
         // 'PINNED TENANT WAS REFILLED' detector was dead in every stage.
         // The shadow reservation travels for the same reason.
         device_ = o.device_; held_ = std::move(o.held_); gens_ = std::move(o.gens_);
+        names_ = std::move(o.names_);
         shadow_res_ = o.shadow_res_; shadow_res_dev_ = o.shadow_res_dev_;
-        o.device_ = -1; o.held_.clear(); o.gens_.clear();
+        o.device_ = -1; o.held_.clear(); o.gens_.clear(); o.names_.clear();
         o.shadow_res_ = 0; o.shadow_res_dev_ = -1;
         return *this;
     }
@@ -334,6 +341,11 @@ private:
     // a change proves the slot was refilled under a live stage. Parallel to
     // held_ by index -- both are appended together and cleared together.
     std::vector<std::uint64_t> gens_;
+    // The tenant NAME each held token resolved to at pin time, parallel to
+    // held_ and gens_. Generation is per-name, and a token's row can be
+    // recycled; without this the check compared one tenant's generation
+    // against another's and reported a refill that never happened.
+    std::vector<std::string> names_;
     // P2 shadow reservation riding this guard; 0 = none.
     std::uint64_t shadow_res_     = 0;
     int           shadow_res_dev_ = -1;

@@ -439,6 +439,14 @@ void CardResidency::unpin(TenantId t) {
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) { a->unpin_tenant(tenant); fb::FbCudaAllocator::shadow_pin_tenant(device_, tenant, false); }
 }
 
+std::string CardResidency::tenant_name(TenantId t) const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    if (it == s.rows.end()) return std::string();
+    return it->second.e.tenant;
+}
+
 std::uint64_t CardResidency::tenant_generation(TenantId t) const {
     std::string tenant;
     {
@@ -544,6 +552,7 @@ TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
         // them, which is the failure that reads as healthy inputs and a nan
         // output. See the check in release().
         gens_.push_back(r.tenant_generation(t));
+        names_.push_back(r.tenant_name(t));
     }
 }
 
@@ -563,6 +572,7 @@ void TenancyPins::adopt(int device, TenantId t) {
     // and the LoRA case this method exists for is precisely the tenant whose
     // bytes get rewritten mid-stage.
     gens_.push_back(r.tenant_generation(t));
+    names_.push_back(r.tenant_name(t));
 }
 
 TenancyPins::~TenancyPins() { release(); }
@@ -575,7 +585,7 @@ void TenancyPins::release() noexcept {
         shadow_res_     = 0;
         shadow_res_dev_ = -1;
     }
-    if (device_ < 0 || held_.empty()) { held_.clear(); gens_.clear(); return; }
+    if (device_ < 0 || held_.empty()) { held_.clear(); gens_.clear(); names_.clear(); return; }
     auto& r = residency_of(device_);
     for (std::size_t i = 0; i < held_.size(); ++i) {
         const TenantId t = held_[i];
@@ -589,18 +599,38 @@ void TenancyPins::release() noexcept {
         if (i < gens_.size()) {
             const std::uint64_t before = gens_[i];
             const std::uint64_t now    = r.tenant_generation(t);
-            if (before != 0 && now != 0 && before != now) {
+            // COMPARE LIKE WITH LIKE. Generation is kept per tenant NAME, and
+            // tenant_generation() resolves the name through a row map that can
+            // be recycled to a different model. Comparing across a recycled row
+            // is two unrelated counters: it reported refills that never
+            // happened (a generation running BACKWARDS -- 1806 -> 1 -- is a
+            // fresh tenant's counter, since a real refill only ever bumps up),
+            // and it could equally mask a real one behind a coincidental match.
+            const std::string& was = i < names_.size() ? names_[i] : std::string();
+            const std::string  is  = r.tenant_name(t);
+            if (!was.empty() && !is.empty() && was != is) {
+                // A different condition, and worth its own line: the row this
+                // pin named now belongs to someone else. Whether the stage read
+                // bad bytes depends on whether the pin held the ALLOCATION or
+                // just the row, so this states what is known and nothing more.
+                spdlog::warn("[fb-slot] dev={} pinned token was recycled to another "
+                             "tenant — token={} '{}' -> '{}'. Generations not "
+                             "comparable across the swap; refill check skipped.",
+                             device_, static_cast<unsigned long long>(t), was, is);
+            } else if (before != 0 && now != 0 && before != now) {
                 spdlog::error("[fb-slot] dev={} PINNED TENANT WAS REFILLED UNDER A "
-                              "LIVE STAGE — token={} generation {} -> {}. The stage "
-                              "that held this pin read another model's weights; its "
-                              "output is not trustworthy.",
-                              device_, static_cast<unsigned long long>(t), before, now);
+                              "LIVE STAGE — token={} tenant='{}' generation {} -> {}. "
+                              "The stage that held this pin read another model's "
+                              "weights; its output is not trustworthy.",
+                              device_, static_cast<unsigned long long>(t),
+                              was.empty() ? is : was, before, now);
             }
         }
         r.unpin(t);
     }
     held_.clear();
     gens_.clear();
+    names_.clear();
 }
 
 }  // namespace foxburrow

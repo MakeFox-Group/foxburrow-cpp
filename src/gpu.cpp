@@ -300,7 +300,7 @@ std::int64_t Gpu::contended_ms() const {
     // still contended must see the time already elapsed, or a stage that was
     // contended for its whole life would read a delta of 0.
     std::int64_t ms = contended_ms_.load(std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(occ_mu_));
+    std::lock_guard<std::mutex> lk(occ_mu_);
     if (contended_open_)
         ms += std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::steady_clock::now() - contended_since_).count();
@@ -334,9 +334,15 @@ void Gpu::note_run_end() {
 // Energy meter
 // ---------------------------------------------------------------------------
 
+void Gpu::energy_reset() {
+    std::lock_guard<std::mutex> lk(energy_mu_);
+    energy_ring_.assign(kEnergyRing, EnergySample{});
+    energy_head_  = 0;
+    energy_count_ = 0;
+}
+
 void Gpu::energy_sample(std::int64_t wall_ms, std::uint64_t mj) {
     std::lock_guard<std::mutex> lk(energy_mu_);
-    if (energy_ring_.size() != kEnergyRing) energy_ring_.resize(kEnergyRing);
     energy_ring_[energy_head_] = EnergySample{
         wall_ms, mj, inflight_stages_.load(std::memory_order_relaxed)};
     energy_head_ = (energy_head_ + 1) % kEnergyRing;
@@ -368,6 +374,7 @@ std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
     // equals the card's real draw. mJ x ms fits comfortably in 64 bits (a
     // 600 W card over an hour is ~2e9 mJ; times a 100 ms interval is 2e11).
     std::uint64_t mj = 0;
+    std::uint64_t covered_ms = 0;               // window-ms some sample interval spanned
     std::uint64_t last_dmj = 0, last_dt = 1;   // newest interval, for the tail
     for (std::size_t i = 0; i + 1 < energy_count_; ++i) {
         const EnergySample& a = at(i);
@@ -382,6 +389,7 @@ std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
         const std::uint64_t inside = static_cast<std::uint64_t>(hi - lo);
         const std::uint64_t runs   = static_cast<std::uint64_t>(std::max(1, a.runs));
         mj += dmj * inside / dt / runs;
+        covered_ms += inside;
     }
     // The row is published at stage end, up to one sample period after the
     // newest sample: cover that sliver at the newest interval's rate rather
@@ -395,8 +403,15 @@ std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
             const std::uint64_t inside = static_cast<std::uint64_t>(tail_end - lo);
             const std::uint64_t runs   = static_cast<std::uint64_t>(std::max(1, newest.runs));
             mj += last_dmj * inside / last_dt / runs;
+            covered_ms += inside;
         }
     }
+    // NOTHING COVERED IS "NOT MEASURED", NOT ZERO. A window that begins
+    // after the newest sample plus the tail allowance -- the sampler
+    // stalled, or fell behind -- has no data behind it, and returning 0
+    // would file the row as "drew nothing". The contract at the call site
+    // is that an unmetered row is NULL.
+    if (covered_ms == 0) return std::nullopt;
     // mWh = mJ / 3600, rounded to nearest.
     return static_cast<std::int64_t>((mj + 1800) / 3600);
 }
@@ -1379,6 +1394,7 @@ void Gpu::start_nvml_probe() {
         // reading itself only refreshes every ~100 ms in the driver, so
         // sampling any faster than that buys nothing, and much slower than
         // that misses whole stages: an SDXL VAE decode is a few hundred ms.
+        energy_reset();   // sized once, here; every later sample is a plain store
         unsigned long long energy0_mj = 0;
         bool energy_counter =
             nvmlDeviceGetTotalEnergyConsumption(dev, &energy0_mj) == NVML_SUCCESS;
@@ -1389,6 +1405,14 @@ void Gpu::start_nvml_probe() {
         unsigned int  last_mw   = 0;
         auto          last_t    = std::chrono::steady_clock::now();
         bool          have_last = false;
+        // ONE SOURCE, EVER. The two sources have unrelated baselines -- the
+        // counter is mJ since driver load, the integrator is mJ since it
+        // started -- and a ring that mixes them reads a zero interval going
+        // into the switch and a spurious spike coming out of it. So the
+        // first counter failure latches the fallback for good, and the
+        // sample on which the switch happens is not emitted: the integrator
+        // needs one reading to seed itself, and the ring must never carry
+        // a value from the old baseline next to one from the new.
         auto take_energy_sample = [&]() {
             const std::int64_t wall_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1399,6 +1423,10 @@ void Gpu::start_nvml_probe() {
                     energy_sample(wall_ms, mj >= energy0_mj ? mj - energy0_mj : 0);
                     return;
                 }
+                energy_counter = false;
+                spdlog::warn("nvml: cuda:{} energy counter failed after start; "
+                             "integrating power draw from here on", cuda_index_);
+                energy_reset();   // the ring's old baseline is void from here
             }
             unsigned int mw = 0;
             if (nvmlDeviceGetPowerUsage(dev, &mw) != NVML_SUCCESS) return;

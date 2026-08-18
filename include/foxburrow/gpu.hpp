@@ -723,7 +723,7 @@ private:
     // The contention clock behind contended_ms(): open while >= 2 runs are
     // live, closed (and its span banked into contended_ms_) on the way back
     // down. Same arithmetic GpuLedger::note_inflight_delta had.
-    std::mutex                occ_mu_;
+    mutable std::mutex        occ_mu_;   // locked from const contended_ms()
     bool                      contended_open_ = false;
     std::chrono::steady_clock::time_point contended_since_{};
 
@@ -741,6 +741,9 @@ private:
     };
     static constexpr std::size_t kEnergyRing = 36000;
     void energy_sample(std::int64_t wall_ms, std::uint64_t mj);
+    // Size the ring and forget every sample: at probe start, and when the
+    // sampler changes source (the two sources' baselines are unrelated).
+    void energy_reset();
     mutable std::mutex        energy_mu_;
     std::vector<EnergySample> energy_ring_;
     std::size_t               energy_head_ = 0;   // next write slot

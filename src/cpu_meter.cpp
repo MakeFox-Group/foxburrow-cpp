@@ -480,9 +480,11 @@ void CpuMeter::Impl::tick() {
         // the pool work the owned runners drove. Only the SPLIT among owners
         // uses the ratio; every dynamic mJ on the package lands somewhere.
         for (const auto& [key, ns] : owned[i]) {
-            // 128-bit intermediate: mJ x ns is ~1e15 at a normal tick and the
-            // dt bound above keeps it there, but the product must not be the
-            // thing that decides that.
+            // 128-bit intermediate, and it is LOAD-BEARING at microjoule
+            // scale: a 200 ms tick is ~1e13, but the worst case the dt bound
+            // still admits -- a 5 s tick at the 2 kW plausibility ceiling,
+            // 1e10 uJ, times 5e9 ns -- is ~5e19, past uint64's 1.8e19. The
+            // quotient is bounded by dyn_uj, so the cast back is safe.
             const std::uint64_t share_uj = static_cast<std::uint64_t>(
                 (static_cast<u128>(dyn_uj) * ns) / owned_total[i]);
             Series& s = series[key];

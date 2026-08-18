@@ -5784,7 +5784,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             f["gpu_name"] = (it != gpu_display_names.end() && !it->second.empty())
                                 ? it->second : g.name();
             // Energy this row's window drew on the card, in integer
-            // MICROWATT-HOURS -- its share of the card's draw when other
+            // MICROJOULES (divide by 3.6e9 for Wh) -- its share of the card's draw when other
             // runs overlapped it -- and the power cap the card was
             // configured to at the time. Both absent, and so NULL in
             // queue_stages, when the card could not be metered; never

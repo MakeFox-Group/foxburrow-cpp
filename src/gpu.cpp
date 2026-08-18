@@ -398,7 +398,7 @@ std::optional<std::int64_t> Gpu::energy_uj_between(std::int64_t start_ms,
     // sampler is not keeping up, and that tail is left unmetered.
     // No real interval was ever traversed (every sample shares one wall
     // ms): there is no rate to extrapolate at, and counting the tail as
-    // covered would answer 0 mWh for a window nothing measured.
+    // covered would answer 0 uJ for a window nothing measured.
     const EnergySample& newest = at(energy_count_ - 1);
     if (last_dt > 0 && end_ms > newest.wall_ms) {
         const std::int64_t tail_end = std::min(end_ms, newest.wall_ms + 250);

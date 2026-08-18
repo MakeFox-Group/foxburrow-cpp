@@ -279,6 +279,13 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 if (slot_renamed) {
                     spdlog::debug("[fb-slot] dev={} slot occupant {} -> {} "
                                   "(baked in place)", dev.index(), from, to);
+                    // The shadow Ledger resolves generation BY NAME. Left
+                    // out of the rename, it filed the bytes under the old
+                    // name and minted a fresh tenant for the new one, so a
+                    // stage pinned before this bake read one counter at
+                    // pin and another at release -- reported as a refill
+                    // under a live pin that never happened.
+                    fb::FbCudaAllocator::shadow_rename_tenant(dev.index(), from, to);
                 }
             }
             // The residency ROW must follow the slot, or the two disagree about

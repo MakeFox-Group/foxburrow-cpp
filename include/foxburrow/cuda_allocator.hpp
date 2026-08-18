@@ -153,6 +153,15 @@ public:
     // reset has no per-block frees for the shadow to observe). Called by the
     // runner's stage bracket right after Arena::drain_lane.
     static void shadow_note_lane_drain(int device, std::uint32_t lane);
+    // Mirror a slot occupant's rename (the in-place LoRA bake: same bytes,
+    // same slot, new name). The Ledger keys tenants by id but every read
+    // through residency resolves BY NAME, so a rename the Ledger never heard
+    // of leaves the bytes filed under the old name and hands the new name a
+    // fresh tenant -- whose generation is 1. That is the "PINNED TENANT WAS
+    // REFILLED ... 1806 -> 1" report: the pin read the old name's counter,
+    // the release read the new name's. Called right after Arena::rename_tenant.
+    static void shadow_rename_tenant(int device, const std::string& from,
+                                     const std::string& to);
 
     // The stock fallback allocator (null before install). Read-only access for
     // diagnostics — the OOM inventory prints its allocated/reserved figures.

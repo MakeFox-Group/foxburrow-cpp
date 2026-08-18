@@ -440,6 +440,27 @@ void FbCudaAllocator::shadow_note_lane_drain(int device, std::uint32_t lane) {
     shadow_lane_drain(device, lane);
 }
 
+void FbCudaAllocator::shadow_rename_tenant(int device, const std::string& from,
+                                           const std::string& to) {
+    if (from.empty() || to.empty() || from == to) return;
+    ShadowDomain& s = shadow_of(device);
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.led) return;
+    auto it = s.tenants_by_name.find(from);
+    if (it == s.tenants_by_name.end()) return;   // never minted under that name: nothing to move
+    const auto id = it->second;
+    s.tenants_by_name.erase(it);
+    // THE BYTES KEEP THEIR TENANT. If the target name is already taken (the
+    // same bake signature seen before), the name now answers for the tenant
+    // that actually holds the slot; the previous holder of the name keeps
+    // its id and history but is no longer reachable by name -- which is
+    // what happened to it in the arena too, where a slot has one occupant.
+    // The refill generation follows the bytes, so pin and release, taken
+    // either side of the rename, read one counter.
+    (void)s.led->rename_tenant(id, to);
+    s.tenants_by_name[to] = id;
+}
+
 namespace {
 
 void shadow_release(Arena* a, std::uintptr_t addr) {

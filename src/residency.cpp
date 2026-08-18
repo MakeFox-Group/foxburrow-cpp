@@ -599,31 +599,26 @@ void TenancyPins::release() noexcept {
         if (i < gens_.size()) {
             const std::uint64_t before = gens_[i];
             const std::uint64_t now    = r.tenant_generation(t);
-            // COMPARE LIKE WITH LIKE. Generation is kept per tenant NAME, and
-            // tenant_generation() resolves the name through a row map that can
-            // be recycled to a different model. Comparing across a recycled row
-            // is two unrelated counters: it reported refills that never
-            // happened (a generation running BACKWARDS -- 1806 -> 1 -- is a
-            // fresh tenant's counter, since a real refill only ever bumps up),
-            // and it could equally mask a real one behind a coincidental match.
+            // The token is stable under a pin -- tokens are never reused and
+            // forget() refuses a pinned row -- but its NAME is not: the in-place
+            // LoRA bake renames the slot and row mid-stage. Generation resolves
+            // by name, and until the shadow Ledger followed that rename the two
+            // reads here hit two different tenants' counters and this line
+            // reported "1806 -> 1" refills that never happened (a real refill
+            // only ever bumps UP). The name is carried so a report names the
+            // model, and says so when the rename happened under the pin.
             const std::string& was = i < names_.size() ? names_[i] : std::string();
-            const std::string  is  = r.tenant_name(t);
-            if (!was.empty() && !is.empty() && was != is) {
-                // A different condition, and worth its own line: the row this
-                // pin named now belongs to someone else. Whether the stage read
-                // bad bytes depends on whether the pin held the ALLOCATION or
-                // just the row, so this states what is known and nothing more.
-                spdlog::warn("[fb-slot] dev={} pinned token was recycled to another "
-                             "tenant — token={} '{}' -> '{}'. Generations not "
-                             "comparable across the swap; refill check skipped.",
-                             device_, static_cast<unsigned long long>(t), was, is);
-            } else if (before != 0 && now != 0 && before != now) {
+            if (before != 0 && now != 0 && before != now) {
+                const std::string is = r.tenant_name(t);
                 spdlog::error("[fb-slot] dev={} PINNED TENANT WAS REFILLED UNDER A "
-                              "LIVE STAGE — token={} tenant='{}' generation {} -> {}. "
+                              "LIVE STAGE — token={} tenant='{}'{} generation {} -> {}. "
                               "The stage that held this pin read another model's "
                               "weights; its output is not trustworthy.",
                               device_, static_cast<unsigned long long>(t),
-                              was.empty() ? is : was, before, now);
+                              was.empty() ? is : was,
+                              (!was.empty() && !is.empty() && was != is)
+                                  ? " (renamed to '" + is + "' under the pin)" : "",
+                              before, now);
             }
         }
         r.unpin(t);

@@ -127,12 +127,29 @@ struct ShadowDomain {
     // it had already announced returned. A running total, in the heartbeat:
     // this is the count that used to be a divergence storm.
     std::uint64_t reused_returned = 0;
+    // Ghost extents freed because the arena served over them OUTSIDE any
+    // returned span (the loud path), plus ghosts swept at a clean lane
+    // reset. Non-zero means the shadow lost track of a free somewhere and
+    // was re-synced; the divergence lines say where.
+    std::uint64_t healed = 0;
 };
 
 ShadowDomain& shadow_of(int device) {
     static ShadowDomain doms[16];
     if (device < 0 || device >= 16) device = 0;
     return doms[device];
+}
+
+const char* led_lifetime_name(foxburrow::ledger::Lifetime lt) {
+    using L = foxburrow::ledger::Lifetime;
+    switch (lt) {
+        case L::Transient: return "transient";
+        case L::Stage:     return "stage";
+        case L::Weights:   return "weights";
+        case L::Workspace: return "workspace";
+        case L::Foreign:   return "foreign";
+    }
+    return "?";
 }
 
 foxburrow::ledger::Lifetime shadow_lifetime(Lifetime lt) {
@@ -388,13 +405,68 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
         s.live[addr] = ShadowLive{*e, tag.lane, tag.lifetime};
         return;
     }
+    // LOUD, THEN HEAL. The line below is the tripwire and it stays: it is
+    // how a nan render gets traced to the bytes another block was reading.
+    // But the shadow used to stay wrong after firing it -- the ghost extents
+    // it collided with were left in the Ledger, the served block was never
+    // recorded (so its free arrived "never minted"), and lane_live kept the
+    // mint without ever getting the free. One ghost under a lane's bump
+    // region therefore turned every later mint in that region into a
+    // divergence: maltose dev=5 logged 45,000 in twenty seconds with the
+    // shadow's lane_live reading 1.09 TB on a 12 GB card, and its free
+    // view -- which admission consults -- was fiction. The arena is the
+    // authority; after saying so, the shadow takes its word: free what is
+    // in the way, tombstone it so any late free is consumed, claim.
     ++s.overlap_div;
+    const auto in_way = s.led->live_in(addr - s.base, bytes);
     if (s.overlap_div <= 20 || (s.overlap_div & 0xFFFu) == 0) {
+        std::string what;
+        for (std::size_t i = 0; i < in_way.size() && i < 4; ++i) {
+            const auto& row = in_way[i];
+            const auto lv = s.live.find(s.base + row.off);
+            what += spdlog::fmt_lib::format("{}[+0x{:x} {}MiB {}{}]", i ? " " : "", row.off,
+                                            row.len >> 20, led_lifetime_name(row.tag.lifetime),
+                                            lv == s.live.end() ? " orphan" : "");
+        }
         spdlog::error("[fb-shadow] dev={} DIVERGENCE #{}: arena served {} bytes "
                       "at +0x{:x} but the shadow holds that range non-free — "
-                      "double-serve or missed free (lane={} lifetime={})",
+                      "double-serve or missed free (lane={} lifetime={}); in the "
+                      "way: {}{}. Re-synced to the arena.",
                       a->device(), s.overlap_div, bytes, addr - s.base, lane,
-                      lifetime_name(lt));
+                      lifetime_name(lt), what.empty() ? "nothing (out of domain?)" : what,
+                      in_way.size() > 4 ? spdlog::fmt_lib::format(" +{} more", in_way.size() - 4) : "");
+    }
+    for (const auto& row : in_way) {
+        const std::uintptr_t victim = s.base + row.off;
+        s.led->free({row.off, row.len});
+        if (auto lv = s.live.find(victim); lv != s.live.end()) {
+            if (const auto ln = static_cast<std::size_t>(lv->second.lane);
+                ln < ShadowDomain::kWmLanes)
+                s.lane_live[ln] -= std::min<std::uint64_t>(
+                    s.lane_live[ln], lv->second.ext.len);
+            s.live.erase(lv);
+        }
+        if (auto hb = s.heap_by_addr.find(victim); hb != s.heap_by_addr.end()) {
+            (void)s.heap[hb->second.first].free(hb->second.second);
+            s.heap_by_addr.erase(hb);
+        }
+        ++s.tombstones[victim];
+        ++s.healed;
+    }
+    if (auto e2 = s.led->claim(addr - s.base, bytes, tag)) {
+        s.live[addr] = ShadowLive{*e2, tag.lane, tag.lifetime};
+        return;
+    }
+    // Still refused with nothing in the way: the address is outside the
+    // Ledger's domain, or the claim failed for a reason the free map does
+    // not show. Undo this mint's per-lane accounting so it does not leak
+    // the way every un-recorded mint used to.
+    if (lane < ShadowDomain::kWmLanes) {
+        s.lane_live[lane] -= std::min<std::uint64_t>(s.lane_live[lane], bytes);
+        if (auto hb = s.heap_by_addr.find(addr); hb != s.heap_by_addr.end()) {
+            (void)s.heap[hb->second.first].free(hb->second.second);
+            s.heap_by_addr.erase(hb);
+        }
     }
 }
 
@@ -406,23 +478,69 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
 // drain: force-free every live shadow extent tagged {this lane, Transient} and
 // tombstone the addresses — a straggler DataPtr from the drained stage may
 // still release later and must be consumed silently.
-void shadow_lane_drain(int device, std::uint32_t lane) {
+void shadow_lane_drain(int device, std::uint32_t lane, bool heap_reset,
+                       std::uintptr_t span_base, std::size_t span_bytes) {
     ShadowDomain& s = shadow_of(device);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) return;
-    for (auto it = s.live.begin(); it != s.live.end();) {
-        if (it->second.lane == static_cast<std::int16_t>(lane) &&
-            it->second.lt == foxburrow::ledger::Lifetime::Transient) {
-            s.led->free(it->second.ext);
-            ++s.tombstones[it->first];
-            if (const auto ln = static_cast<std::size_t>(it->second.lane);
+    // MIRROR THE DECISION, NOT THE INTENT. The arena resets a lane's heap
+    // only when nothing in it is live; with residual readers it keeps the
+    // heap and carries on. This used to force-free every (lane, Transient)
+    // extent regardless -- so on a skipped reset the shadow declared blocks
+    // dead that the arena, and their DataPtrs, still held. On a skipped
+    // reset there is nothing to mirror: the frees arrive by DataPtr death
+    // like any other, and the Ledger already tracks those.
+    if (!heap_reset) return;
+
+    // THE SPAN IS EMPTY -- the arena just said so. Anything the shadow still
+    // holds inside it is a ghost, whatever tag it wears: an extent whose free
+    // it missed, or a mint it filed under another lane. Freeing only the
+    // (lane, Transient) extents left every other ghost in place, and one
+    // ghost under the bump region turns the next stage's every mint into a
+    // divergence. Sweep the span; say what was swept, so a recurring source
+    // shows up by tag in the log rather than as a storm.
+    const std::uintptr_t span_end = span_base + span_bytes;
+    std::size_t ghosts = 0, ghost_bytes = 0;
+    std::string ghost_tags;
+    for (const auto& row : s.led->live_in(span_base - s.base, span_bytes)) {
+        const std::uintptr_t va = s.base + row.off;
+        s.led->free({row.off, row.len});
+        ++s.tombstones[va];
+        auto lv = s.live.find(va);
+        const bool expected =
+            lv != s.live.end() &&
+            lv->second.lane == static_cast<std::int16_t>(lane) &&
+            lv->second.lt   == foxburrow::ledger::Lifetime::Transient;
+        if (lv != s.live.end()) {
+            if (const auto ln = static_cast<std::size_t>(lv->second.lane);
                 ln < ShadowDomain::kWmLanes)
                 s.lane_live[ln] -= std::min<std::uint64_t>(
-                    s.lane_live[ln], it->second.ext.len);
-            it = s.live.erase(it);
-        } else {
-            ++it;
+                    s.lane_live[ln], lv->second.ext.len);
+            s.live.erase(lv);
         }
+        if (!expected) {
+            ++ghosts; ghost_bytes += row.len; ++s.healed;
+            if (ghosts <= 4)
+                ghost_tags += spdlog::fmt_lib::format(
+                    "{}[+0x{:x} {}MiB {} lane={}{}]", ghosts > 1 ? " " : "",
+                    row.off, row.len >> 20, led_lifetime_name(row.tag.lifetime),
+                    row.tag.lane, lv == s.live.end() ? " orphan" : "");
+        }
+    }
+    if (ghosts > 0) {
+        static std::atomic<std::uint64_t> reports{0};
+        const auto n = ++reports;
+        if (n <= 20 || (n & 0xFFu) == 0)
+            spdlog::warn("[fb-shadow] dev={} lane={} boundary reset swept {} ghost "
+                         "extent(s), {} MiB, the shadow still held in a span the "
+                         "arena declared empty: {}{}",
+                         device, lane, ghosts, ghost_bytes >> 20, ghost_tags,
+                         ghosts > 4 ? " ..." : "");
+    }
+    // Parked frees inside the span are settled by the reset too.
+    for (auto it = s.settle_wait.begin(); it != s.settle_wait.end();) {
+        const auto va = s.base + it->second.off;
+        it = (va >= span_base && va < span_end) ? s.settle_wait.erase(it) : std::next(it);
     }
     // LaneHeap shadow: the drain IS the stage-boundary reset — O(1) forget,
     // plus purging this lane's replay mappings.
@@ -436,8 +554,11 @@ void shadow_lane_drain(int device, std::uint32_t lane) {
 
 }  // namespace
 
-void FbCudaAllocator::shadow_note_lane_drain(int device, std::uint32_t lane) {
-    shadow_lane_drain(device, lane);
+void FbCudaAllocator::shadow_note_lane_drain(int device, std::uint32_t lane,
+                                             bool heap_reset,
+                                             std::uintptr_t span_base,
+                                             std::size_t span_bytes) {
+    shadow_lane_drain(device, lane, heap_reset, span_base, span_bytes);
 }
 
 void FbCudaAllocator::shadow_rename_tenant(int device, const std::string& from,

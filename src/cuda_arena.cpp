@@ -3084,6 +3084,7 @@ Band::DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     // decode, context poisoned, terminate. With live blocks present the
     // heap simply keeps going: buckets still reuse interior frees, the
     // bump tail stays monotone until a genuinely clean boundary resets it.
+    bool heap_reset = false;
     if (lane < kMaxLanes) {
         if (lane_heap_[lane].live() == 0) {
             lane_heap_[lane].reset();
@@ -3092,13 +3093,18 @@ Band::DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
                 it = (it->second.first == lane)
                          ? lane_heap_live_.erase(it)
                          : std::next(it);
+            heap_reset = true;
         } else {
             spdlog::debug("[laneheap] dev={} lane={} boundary with {} MiB "
                           "live — reset skipped (residual readers)",
                           device_, lane, lane_heap_[lane].live() >> 20);
         }
     }
-    return lanes_[lane].drain();
+    auto r = lanes_[lane].drain();
+    r.heap_reset = heap_reset;
+    r.span_base  = lanes_[lane].span().base;
+    r.span_bytes = lanes_[lane].span().bytes;
+    return r;
 }
 
 std::size_t Arena::weights_live() const noexcept {

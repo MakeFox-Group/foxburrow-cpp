@@ -1348,6 +1348,12 @@ void ws_handle_submit(WSSession& session,
                 const auto tag_t0 = std::chrono::steady_clock::now();
                 try {
                     // Gpus is a process-lifetime singleton — the ref is stable.
+                    // The tagger runs on the asio pool, outside any GpuRunner,
+                    // so it registers its own occupancy: it is exactly the
+                    // "50 ms pinned tagger arriving at the end of a 13 s stage"
+                    // that the contention clock exists to see.
+                    foxburrow::Gpu::Occupancy _occupancy(
+                        foxburrow::Gpus::instance().card(dev_index));
                     tagjob->run(foxburrow::Gpus::instance().lane(
                         foxburrow::Gpus::instance().card(dev_index).lane_indices().front()));
                 } catch (const std::exception& e) { error = e.what(); }
@@ -5754,6 +5760,17 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             auto it = gpu_display_names.find(ev.gpu_index);
             f["gpu_name"] = (it != gpu_display_names.end() && !it->second.empty())
                                 ? it->second : g.name();
+            // Energy this row's window drew on the card, in integer
+            // MILLIWATT-HOURS -- its share of the card's draw when other
+            // runs overlapped it -- and the power cap the card was
+            // configured to at the time. Both absent, and so NULL in
+            // queue_stages, when the card could not be metered; never
+            // zero-filled, so old rows and unmetered rows read as "not
+            // measured" rather than "drew nothing".
+            if (const auto mwh = g.energy_mwh_between(ev.started_at_ms, ev.ended_at_ms))
+                f["energy_mwh"] = *mwh;
+            if (const int cap = g.power_limit_watts(); cap > 0)
+                f["power_limit_w"] = cap;
         }
         if (!ev.model.empty()) {
             // Strip the "#bake=<sig>" baked-LoRA suffix so checkpoint rows show the plain checkpoint

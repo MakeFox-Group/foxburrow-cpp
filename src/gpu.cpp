@@ -296,7 +296,109 @@ int Gpu::inflight_stages() const {
 }
 
 std::int64_t Gpu::contended_ms() const {
-    return contended_ms_.load(std::memory_order_relaxed);
+    // Banked spans plus the OPEN one: a stage sampling this while the card is
+    // still contended must see the time already elapsed, or a stage that was
+    // contended for its whole life would read a delta of 0.
+    std::int64_t ms = contended_ms_.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(occ_mu_));
+    if (contended_open_)
+        ms += std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - contended_since_).count();
+    return ms;
+}
+
+// The card is CONTENDED while two or more runs are live. Open the clock on
+// the way past 2, bank the span and close it on the way back below 2.
+void Gpu::note_run_begin() {
+    std::lock_guard<std::mutex> lk(occ_mu_);
+    const int prev = inflight_stages_.fetch_add(1, std::memory_order_relaxed);
+    if (prev + 1 >= 2 && !contended_open_) {
+        contended_since_ = std::chrono::steady_clock::now();
+        contended_open_  = true;
+    }
+}
+
+void Gpu::note_run_end() {
+    std::lock_guard<std::mutex> lk(occ_mu_);
+    const int prev = inflight_stages_.fetch_sub(1, std::memory_order_relaxed);
+    if (prev - 1 < 2 && contended_open_) {
+        contended_ms_.fetch_add(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - contended_since_).count(),
+            std::memory_order_relaxed);
+        contended_open_ = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Energy meter
+// ---------------------------------------------------------------------------
+
+void Gpu::energy_sample(std::int64_t wall_ms, std::uint64_t mj) {
+    std::lock_guard<std::mutex> lk(energy_mu_);
+    if (energy_ring_.size() != kEnergyRing) energy_ring_.resize(kEnergyRing);
+    energy_ring_[energy_head_] = EnergySample{
+        wall_ms, mj, inflight_stages_.load(std::memory_order_relaxed)};
+    energy_head_ = (energy_head_ + 1) % kEnergyRing;
+    if (energy_count_ < kEnergyRing) ++energy_count_;
+}
+
+std::optional<std::int64_t> Gpu::energy_mwh_between(std::int64_t start_ms,
+                                                    std::int64_t end_ms) const {
+    if (end_ms <= start_ms) return std::nullopt;
+    std::lock_guard<std::mutex> lk(energy_mu_);
+    if (energy_count_ < 2) return std::nullopt;
+    // Oldest sample first. The ring is written head-forward, so the oldest
+    // live entry sits at head when full, at 0 otherwise.
+    const std::size_t oldest =
+        energy_count_ == kEnergyRing ? energy_head_ : 0;
+    auto at = [&](std::size_t i) -> const EnergySample& {
+        return energy_ring_[(oldest + i) % kEnergyRing];
+    };
+    // A window that begins before the sampler's memory cannot be metered
+    // honestly -- refuse rather than under-report.
+    if (start_ms < at(0).wall_ms) return std::nullopt;
+
+    // INTEGER ARITHMETIC, deliberately. Over each pair of consecutive
+    // samples: the millijoules that pair spans, times the milliseconds of
+    // the pair's interval that fall inside the window, over the interval's
+    // milliseconds, over the runs live at the start of the interval. Equal
+    // split among concurrent runs: the meter cannot see which kernel drew
+    // what, and equal shares are the one attribution whose per-row sum
+    // equals the card's real draw. mJ x ms fits comfortably in 64 bits (a
+    // 600 W card over an hour is ~2e9 mJ; times a 100 ms interval is 2e11).
+    std::uint64_t mj = 0;
+    std::uint64_t last_dmj = 0, last_dt = 1;   // newest interval, for the tail
+    for (std::size_t i = 0; i + 1 < energy_count_; ++i) {
+        const EnergySample& a = at(i);
+        const EnergySample& b = at(i + 1);
+        if (b.wall_ms <= a.wall_ms) continue;
+        const std::uint64_t dmj = b.mj >= a.mj ? b.mj - a.mj : 0;
+        const std::uint64_t dt  = static_cast<std::uint64_t>(b.wall_ms - a.wall_ms);
+        last_dmj = dmj; last_dt = dt;
+        const std::int64_t lo = std::max(start_ms, a.wall_ms);
+        const std::int64_t hi = std::min(end_ms,   b.wall_ms);
+        if (hi <= lo) continue;
+        const std::uint64_t inside = static_cast<std::uint64_t>(hi - lo);
+        const std::uint64_t runs   = static_cast<std::uint64_t>(std::max(1, a.runs));
+        mj += dmj * inside / dt / runs;
+    }
+    // The row is published at stage end, up to one sample period after the
+    // newest sample: cover that sliver at the newest interval's rate rather
+    // than drop it. Anything longer than a couple of periods means the
+    // sampler is not keeping up, and that tail is left unmetered.
+    const EnergySample& newest = at(energy_count_ - 1);
+    if (end_ms > newest.wall_ms) {
+        const std::int64_t tail_end = std::min(end_ms, newest.wall_ms + 250);
+        const std::int64_t lo       = std::max(start_ms, newest.wall_ms);
+        if (tail_end > lo) {
+            const std::uint64_t inside = static_cast<std::uint64_t>(tail_end - lo);
+            const std::uint64_t runs   = static_cast<std::uint64_t>(std::max(1, newest.runs));
+            mj += last_dmj * inside / last_dt / runs;
+        }
+    }
+    // mWh = mJ / 3600, rounded to nearest.
+    return static_cast<std::int64_t>((mj + 1800) / 3600);
 }
 
 int Gpu::foreign_aux_inflight() const {
@@ -1268,7 +1370,60 @@ void Gpu::start_nvml_probe() {
         auto last_fence_warn = std::chrono::steady_clock::time_point{};
         auto last_drift_warn = std::chrono::steady_clock::time_point{};
 
+        // ENERGY METER SOURCE. The driver keeps a per-card energy counter
+        // (millijoules since driver load, integrated on the card far faster
+        // than any host sampler could poll) on every architecture this fleet
+        // runs; differencing it is exact to the counter's resolution. Where a
+        // card does not expose it, fall back to trapezoid-integrating the
+        // instantaneous power reading at the sampler's own cadence -- the
+        // reading itself only refreshes every ~100 ms in the driver, so
+        // sampling any faster than that buys nothing, and much slower than
+        // that misses whole stages: an SDXL VAE decode is a few hundred ms.
+        unsigned long long energy0_mj = 0;
+        bool energy_counter =
+            nvmlDeviceGetTotalEnergyConsumption(dev, &energy0_mj) == NVML_SUCCESS;
+        if (!energy_counter)
+            spdlog::info("nvml: cuda:{} has no energy counter; integrating power draw",
+                         cuda_index_);
+        std::uint64_t integ_mj  = 0;
+        unsigned int  last_mw   = 0;
+        auto          last_t    = std::chrono::steady_clock::now();
+        bool          have_last = false;
+        auto take_energy_sample = [&]() {
+            const std::int64_t wall_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+            if (energy_counter) {
+                unsigned long long mj = 0;
+                if (nvmlDeviceGetTotalEnergyConsumption(dev, &mj) == NVML_SUCCESS) {
+                    energy_sample(wall_ms, mj >= energy0_mj ? mj - energy0_mj : 0);
+                    return;
+                }
+            }
+            unsigned int mw = 0;
+            if (nvmlDeviceGetPowerUsage(dev, &mw) != NVML_SUCCESS) return;
+            const auto now = std::chrono::steady_clock::now();
+            if (have_last) {
+                // Trapezoid, in integers: mean mW x ms = uJ; /1000 = mJ.
+                const std::uint64_t dt_ms = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - last_t).count());
+                integ_mj += (std::uint64_t(mw) + std::uint64_t(last_mw)) * dt_ms / 2000;
+            }
+            last_mw = mw; last_t = now; have_last = true;
+            energy_sample(wall_ms, integ_mj);
+        };
+
         while (!nvml_stop_.load(std::memory_order_acquire)) {
+            // The configured power cap (nvidia-smi -pl). Read on the slow pass:
+            // it changes when an operator changes it, not per stage. Recorded
+            // on every queue_stages row so a card's draw can always be read
+            // against what it was allowed to draw at the time.
+            {
+                unsigned int cap_mw = 0;
+                if (nvmlDeviceGetPowerManagementLimit(dev, &cap_mw) == NVML_SUCCESS)
+                    power_limit_w_.store(static_cast<int>(cap_mw / 1000),
+                                         std::memory_order_release);
+            }
             unsigned int temp = 0;
             unsigned long long throttle_reasons = 0;
             unsigned int power_mw = 0;
@@ -1488,7 +1643,10 @@ void Gpu::start_nvml_probe() {
                     }
                 }
             }
+            // The fast pass: an energy sample every 100 ms between the slow
+            // thermal/fence passes above.
             for (int i = 0; i < 50 && !nvml_stop_.load(std::memory_order_acquire); ++i) {
+                take_energy_sample();
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }

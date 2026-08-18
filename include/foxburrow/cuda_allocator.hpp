@@ -152,7 +152,14 @@ public:
     // P1 shadow: mirror a lane's transient-band drain (the wholesale cursor
     // reset has no per-block frees for the shadow to observe). Called by the
     // runner's stage bracket right after Arena::drain_lane.
-    static void shadow_note_lane_drain(int device, std::uint32_t lane);
+    // Carries the arena's actual decision (heap_reset) and the lane's span:
+    // the shadow mirrors a reset that happened, does nothing for one that
+    // was skipped, and sweeps any ghost it still holds inside a span the
+    // arena has just declared empty.
+    static void shadow_note_lane_drain(int device, std::uint32_t lane,
+                                       bool heap_reset,
+                                       std::uintptr_t span_base,
+                                       std::size_t span_bytes);
     // Mirror a slot occupant's rename (the in-place LoRA bake: same bytes,
     // same slot, new name). The Ledger keys tenants by id but every read
     // through residency resolves BY NAME, so a rename the Ledger never heard

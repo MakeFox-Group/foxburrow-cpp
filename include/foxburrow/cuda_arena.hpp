@@ -321,6 +321,14 @@ public:
         std::size_t   residual_bytes  = 0;
         std::uint32_t residual_blocks = 0;
         std::size_t   peak_bytes      = 0;
+        // Filled by Arena::drain_lane, for the shadow's mirror: whether the
+        // lane's transient heap was actually reset (it is skipped while
+        // residual readers hold blocks), and the span it covers. The shadow
+        // mirrors the decision rather than assuming it, and sweeps whatever
+        // it still holds inside a span the arena has just declared empty.
+        bool           heap_reset = false;
+        std::uintptr_t span_base  = 0;
+        std::size_t    span_bytes = 0;
         [[nodiscard]] bool clean() const noexcept { return residual_blocks == 0; }
     };
     DrainReport drain() noexcept;

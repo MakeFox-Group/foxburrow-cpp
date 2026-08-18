@@ -416,6 +416,7 @@ void GpuRunner::loop() {
                 auto& job = **jp;
                 // Non-sharable scratch names its job in the memory map.
                 fb::AllocOwnerScope _fb_owner(std::string("job ") + job.id());
+                Gpu::Occupancy _occupancy(lane_.card());
                 job.run(lane_);
                 WorkQueue::instance().on_job_complete(
                     job.id(), JobResult{job.result()});
@@ -620,7 +621,12 @@ void GpuRunner::loop() {
                             const auto r = a->drain_lane(lane);
                             // Mirror the wholesale transient reset in the P1
                             // shadow — it has no per-block frees to observe.
-                            fb::FbCudaAllocator::shadow_note_lane_drain(dev, lane);
+                            // It gets the arena's DECISION (the reset is
+                            // skipped while residual readers hold blocks) and
+                            // the span, so it mirrors what happened and sweeps
+                            // any ghost inside a span just declared empty.
+                            fb::FbCudaAllocator::shadow_note_lane_drain(
+                                dev, lane, r.heap_reset, r.span_base, r.span_bytes);
                             // A small residual is normal and is COMPACTED, not
                             // leaked: a couple of sub-MiB blocks legitimately
                             // cross a stage boundary (a StageBus payload not yet
@@ -660,6 +666,12 @@ void GpuRunner::loop() {
                 // loads override with their own master object deeper in.
                 fb::AllocOwnerScope _fb_owner(
                     std::weak_ptr<const fb::AllocOwner>(*sp));
+
+                // Occupancy for the contention clock and the energy meter --
+                // held across run() including its throw paths. Taken AFTER
+                // the others_before / contended_ms0 samples above, so this
+                // stage counts everyone else and not itself.
+                Gpu::Occupancy _occupancy(lane_.card());
 
                 try {
                     stage.run(lane_, bus_);

@@ -353,6 +353,46 @@ public:
     // included. Sample before and after a stage; the delta is the time that
     // stage genuinely spent sharing the hardware. See GpuLedger::contended_ms.
     std::int64_t contended_ms() const;
+
+    // WHO IS EXECUTING ON THIS CARD RIGHT NOW. Hold one of these across every
+    // stage or job run on the card: GpuRunner's two run paths and the WS
+    // tagger's direct run. It is what inflight_stages() and contended_ms()
+    // count, and what the energy meter divides the card's draw by.
+    //
+    // These counters used to be maintained by the GpuLedger's reservation
+    // count. 364c1fd retired the ledger and left the two atomics on the card
+    // with nothing writing them, so for nine days inflight_stages() read 0
+    // and contended_ms() never moved: the runner's contention subtraction
+    // was dead and queue_stages compute rows billed other jobs' kernels as
+    // their own again -- exactly the defect b33ef37 had fixed.
+    class Occupancy {
+    public:
+        explicit Occupancy(Gpu& g) : g_(&g) { g.note_run_begin(); }
+        ~Occupancy() { if (g_) g_->note_run_end(); }
+        Occupancy(const Occupancy&)            = delete;
+        Occupancy& operator=(const Occupancy&) = delete;
+    private:
+        Gpu* g_;
+    };
+    void note_run_begin();
+    void note_run_end();
+
+    // ------- Energy -------
+    // MILLIWATT-HOURS this card drew inside [start_ms, end_ms) (UTC wall ms,
+    // the same clock queue_stages rows are stamped with), divided at each
+    // sample by the runs live on the card -- so the rows of two concurrent
+    // stages sum to the card's draw, not twice it. Idle draw between runs
+    // belongs to no row. Integer arithmetic throughout: the driver's counter
+    // is millijoules, shares are mJ x overlap-ms / interval-ms / runs, and
+    // mWh = mJ / 3600. nullopt when the window cannot be metered: the card
+    // has no NVML meter, or the window predates what the sampler remembers.
+    std::optional<std::int64_t> energy_mwh_between(std::int64_t start_ms,
+                                                   std::int64_t end_ms) const;
+    // The card's configured power cap in watts (what nvidia-smi -pl set),
+    // as last read by the sampler. 0 = unknown.
+    int power_limit_watts() const {
+        return power_limit_w_.load(std::memory_order_acquire);
+    }
     // Off-ledger consumers (tagger forward, cross-GPU ESRGAN/VAE) currently
     // allocating on this card. Also must be 0 before a teardown.
     int foreign_aux_inflight() const;
@@ -680,6 +720,32 @@ private:
     std::atomic<int>          inflight_stages_{0};
     std::atomic<std::int64_t> contended_ms_{0};
     std::atomic<int>          foreign_aux_{0};
+    // The contention clock behind contended_ms(): open while >= 2 runs are
+    // live, closed (and its span banked into contended_ms_) on the way back
+    // down. Same arithmetic GpuLedger::note_inflight_delta had.
+    std::mutex                occ_mu_;
+    bool                      contended_open_ = false;
+    std::chrono::steady_clock::time_point contended_since_{};
+
+    // ------- Energy meter -------
+    // A ring of (wall ms, millijoules since the sampler started, runs live),
+    // taken every 100 ms by the NVML thread. Millijoules come from the
+    // driver's own energy counter where the card has one (integrated far
+    // faster than we could sample) and from trapezoid-integrated power draw
+    // where it does not. 36,000 samples = one hour: longer than any single
+    // stage lives between starting and having its row published.
+    struct EnergySample {
+        std::int64_t  wall_ms;
+        std::uint64_t mj;
+        int           runs;
+    };
+    static constexpr std::size_t kEnergyRing = 36000;
+    void energy_sample(std::int64_t wall_ms, std::uint64_t mj);
+    mutable std::mutex        energy_mu_;
+    std::vector<EnergySample> energy_ring_;
+    std::size_t               energy_head_ = 0;   // next write slot
+    std::size_t               energy_count_ = 0;  // <= kEnergyRing
+    std::atomic<int>          power_limit_w_{0};
     // Held EXCLUSIVELY when something must observe the card at rest. Nothing
     // tears the card down any more, but a slot refill still wants to know no
     // foreign forward is mid-flight.

@@ -184,6 +184,11 @@ bool CpuMeter::Impl::discover() {
         const std::string base = std::string(root) + "/" + n;
         // "intel-rapl:N:M" -> parent N
         const int parent = std::atoi(n.c_str() + 11);
+        // Only DRAM is a domain of its own, additive to the package. Intel's
+        // and AMD's other sub-domains -- core, uncore, psys-less parts -- are
+        // SUBSETS of the package counter, and folding one in counts its
+        // energy twice (measured on sucrose's 5800X: package + core).
+        if (slurp((base + "/name").c_str()).rfind("dram", 0) != 0) continue;
         for (auto& p : pkgs) {
             if (p.dir_idx != parent) continue;
             std::uint64_t v = 0;

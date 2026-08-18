@@ -416,7 +416,7 @@ void GpuRunner::loop() {
                 auto& job = **jp;
                 // Non-sharable scratch names its job in the memory map.
                 fb::AllocOwnerScope _fb_owner(std::string("job ") + job.id());
-                Gpu::Occupancy _occupancy(lane_.card());
+                Gpu::Occupancy _occupancy(lane_.card(), job.id());
                 job.run(lane_);
                 WorkQueue::instance().on_job_complete(
                     job.id(), JobResult{job.result()});
@@ -671,7 +671,7 @@ void GpuRunner::loop() {
                 // held across run() including its throw paths. Taken AFTER
                 // the others_before / contended_ms0 samples above, so this
                 // stage counts everyone else and not itself.
-                Gpu::Occupancy _occupancy(lane_.card());
+                Gpu::Occupancy _occupancy(lane_.card(), stage.id());
 
                 try {
                     stage.run(lane_, bus_);

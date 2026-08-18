@@ -13,6 +13,7 @@
 #include "foxburrow/cost_model.hpp"      // §7.8.6 kSdxlUnetSeedBpp (per-sample activation)
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/lora_bake.hpp"       // set_bake_thread_budget (bounded CPU bake lane)
+#include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/stage_bus.hpp"       // stage load-context + publish_stage_timing (run_prep_on_cpu)
 #include "foxburrow/broker.hpp"          // §7.10 speculation pre-warm decision
 #include "foxburrow/ready_pool.hpp"      // §7.2.1 shared-pool vs local stage policy
@@ -951,6 +952,10 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
     wq.on_stage_started(s->id(), -1);
     try {
         Lane& g = Gpus::instance().lane(home);   // passed for API symmetry; the prep ignores it (pure CPU)
+        // A prep touches no card, so no Gpu::Occupancy -- but it IS CPU work,
+        // and the CPU meter needs to know whose thread this is: its LOAD_LORA /
+        // BAKE_LORA child rows carry this stage's id and get its CPU energy.
+        CpuMeter::Scope _cpu(s->id());
         s->run(g, bus_);
         // No publish_stage_timing for the prep stage itself: its pure-compute time is ~0 (the whole bake
         // is billed to its LOAD_LORA + BAKE_LORA child rows by the LoraBakeScope during s->run), and

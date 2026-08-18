@@ -4,6 +4,7 @@
 
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/gpu_class.hpp"   // /vram: per-card capability class
 #include "foxburrow/family_traits.hpp"   // accepts_init_image submit gate
 #include "foxburrow/model_cache.hpp"   // /host_cache: [cache-N] pool state
@@ -1353,7 +1354,7 @@ void ws_handle_submit(WSSession& session,
                     // "50 ms pinned tagger arriving at the end of a 13 s stage"
                     // that the contention clock exists to see.
                     foxburrow::Gpu::Occupancy _occupancy(
-                        foxburrow::Gpus::instance().card(dev_index));
+                        foxburrow::Gpus::instance().card(dev_index), tagjob->id());
                     tagjob->run(foxburrow::Gpus::instance().lane(
                         foxburrow::Gpus::instance().card(dev_index).lane_indices().front()));
                 } catch (const std::exception& e) { error = e.what(); }
@@ -5748,11 +5749,24 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["job_id"]    = ev.job_id;
         f["stage"]     = foxburrow::to_string(ev.kind);
         f["gpu_index"] = ev.gpu_index;
+        // CPU energy for this row's window: the stage's registered thread plus
+        // the pool work it drove, split per package by on-CPU time (an
+        // ESTIMATE, see cpu_meter.hpp), and the configured cap of the
+        // package(s) it ran on. Where the row's device IS the CPU (a prep
+        // stage) these are the row's energy_mwh / power_limit_w; on a GPU row
+        // they ride alongside as cpu_energy_mwh / cpu_power_limit_w, so
+        // SUM(energy_mwh) + SUM(cpu_energy_mwh) is total energy with nothing
+        // counted twice. Absent -- NULL -- when nothing was attributed.
+        const auto& cpu = foxburrow::CpuMeter::instance();
+        const auto cpu_mwh = cpu.energy_mwh_between(ev.stage_id, ev.started_at_ms, ev.ended_at_ms);
+        const int  cpu_cap = cpu.power_cap_w(ev.stage_id);
         if (ev.gpu_index < 0) {
             // CPU-lane prep stages (off-GPU bake/load) used no card — tag the row CPU so
             // queue_stages records gpu_uuid=gpu_name="CPU" instead of a blank/stale GPU.
             f["gpu_uuid"] = "CPU";
             f["gpu_name"] = "CPU";
+            if (cpu_mwh)    f["energy_mwh"]    = *cpu_mwh;
+            if (cpu_cap > 0) f["power_limit_w"] = cpu_cap;
         } else if (foxburrow::Gpus::initialised()
             && ev.gpu_index < static_cast<int>(foxburrow::Gpus::instance().lane_count())) {
             const foxburrow::Gpu& g = foxburrow::Gpus::instance().lane(ev.gpu_index).card();
@@ -5771,6 +5785,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                 f["energy_mwh"] = *mwh;
             if (const int cap = g.power_limit_watts(); cap > 0)
                 f["power_limit_w"] = cap;
+            if (cpu_mwh)     f["cpu_energy_mwh"]    = *cpu_mwh;
+            if (cpu_cap > 0) f["cpu_power_limit_w"] = cpu_cap;
         }
         if (!ev.model.empty()) {
             // Strip the "#bake=<sig>" baked-LoRA suffix so checkpoint rows show the plain checkpoint

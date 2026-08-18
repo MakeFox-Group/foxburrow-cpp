@@ -20,6 +20,7 @@
 #pragma once
 
 #include "foxburrow/residency.hpp"
+#include "foxburrow/cpu_meter.hpp"
 #include <shared_mutex>
 #include <atomic>
 #include <chrono>
@@ -365,14 +366,19 @@ public:
     // and contended_ms() never moved: the runner's contention subtraction
     // was dead and queue_stages compute rows billed other jobs' kernels as
     // their own again -- exactly the defect b33ef37 had fixed.
+    //
+    // `key` is the stage (or job) id: it also registers the calling thread
+    // with the CPU meter for the same span, so the row can carry the CPU
+    // energy the stage's own thread -- and the pool work it drove -- cost.
     class Occupancy {
     public:
-        explicit Occupancy(Gpu& g) : g_(&g) { g.note_run_begin(); }
+        Occupancy(Gpu& g, std::string key) : g_(&g), cpu_(std::move(key)) { g.note_run_begin(); }
         ~Occupancy() { if (g_) g_->note_run_end(); }
         Occupancy(const Occupancy&)            = delete;
         Occupancy& operator=(const Occupancy&) = delete;
     private:
-        Gpu* g_;
+        Gpu*            g_;
+        CpuMeter::Scope cpu_;
     };
     void note_run_begin();
     void note_run_end();

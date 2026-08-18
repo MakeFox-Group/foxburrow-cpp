@@ -45,6 +45,7 @@
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/pcie_topology.hpp"   // §7.6.1 per-GPU PCIe leaf + switch map
 #include "foxburrow/tuning_manifest.hpp" // §D/§18 operator-knob manifest + lints
 
@@ -1393,6 +1394,9 @@ int main(int argc, char** argv) {
         }
         auto& g = *gp;
         g.start_nvml_probe();
+        // Host-wide, idempotent: the CPU meter starts with the first card's
+        // probe and stops with the probes.
+        foxburrow::CpuMeter::instance().start();
 
         // §7.6.1 PCIe topology: per-GPU leaf width/gen (NVML, by canonical UUID) +
         // switch grouping (NUMA node = shared-upstream proxy; GPUs on one node
@@ -1950,6 +1954,7 @@ int main(int argc, char** argv) {
         // running by here (start_nvml_probe ran during per-card wiring) and they
         // publish into `bus`, an automatic in this scope.
         if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
+        foxburrow::CpuMeter::instance().stop();
         return EXIT_FAILURE;
     }
     spdlog::info("[tuning] manifest lints OK (keeper_top_n={} prewarm_top_n={} "
@@ -2187,6 +2192,7 @@ int main(int argc, char** argv) {
     // would keep publishing into a destroyed bus for the whole of that. Joined
     // here, with the other bus detaches.
     if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
+    foxburrow::CpuMeter::instance().stop();
     foxburrow::DemandTracker::instance().detach();
     foxburrow::set_residency_event_bus(nullptr);
     foxburrow::set_stage_bus_event_bus(nullptr);

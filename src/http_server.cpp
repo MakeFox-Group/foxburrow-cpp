@@ -5752,9 +5752,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // ENERGY, in microjoules -- the unit the hardware counts in, so
         // nothing is rounded on the way to the row (divide by 3.6e9 for Wh).
         //
-        // ONE MEANING PER COLUMN: energy_uj is always the GPU's draw and is
-        // absent on a CPU-lane row; cpu_energy_uj is always the CPU's, on
-        // every row. The first cut folded a CPU-lane row's CPU energy into
+        // ONE MEANING PER COLUMN, and the names say which device: the pairs
+        // are gpu_energy_uj / gpu_power_limit_w and cpu_energy_uj /
+        // cpu_power_limit_w. The GPU pair is absent on a CPU-lane row; the
+        // CPU pair is on every row. The first cut folded a CPU-lane row's CPU energy into
         // energy_uj and left cpu_energy_uj null, which made a job's single
         // biggest CPU consumer -- a 4 s LOAD_CHECKPOINT -- read as "CPU
         // energy: unmeasured" to anyone scanning that column. Their sum is
@@ -5773,9 +5774,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             // queue_stages records gpu_uuid=gpu_name="CPU" instead of a blank/stale GPU.
             f["gpu_uuid"] = "CPU";
             f["gpu_name"] = "CPU";
-            // No energy_uj / power_limit_w: this row touched no card, and a
-            // zero there would read as "the GPU drew nothing" rather than
-            // "there was no GPU".
+            // No gpu_energy_uj / gpu_power_limit_w: this row touched no card,
+            // and a zero there would read as "the GPU drew nothing" rather
+            // than "there was no GPU".
         } else if (foxburrow::Gpus::initialised()
             && ev.gpu_index < static_cast<int>(foxburrow::Gpus::instance().lane_count())) {
             const foxburrow::Gpu& g = foxburrow::Gpus::instance().lane(ev.gpu_index).card();
@@ -5791,9 +5792,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             // zero-filled, so old rows and unmetered rows read as "not
             // measured" rather than "drew nothing".
             if (const auto uj = g.energy_uj_between(ev.started_at_ms, ev.ended_at_ms))
-                f["energy_uj"] = *uj;
+                f["gpu_energy_uj"] = *uj;
             if (const int cap = g.power_limit_watts(); cap > 0)
-                f["power_limit_w"] = cap;
+                f["gpu_power_limit_w"] = cap;
         }
         if (!ev.model.empty()) {
             // Strip the "#bake=<sig>" baked-LoRA suffix so checkpoint rows show the plain checkpoint

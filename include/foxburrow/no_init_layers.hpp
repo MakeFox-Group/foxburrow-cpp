@@ -649,11 +649,28 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             x_fp8   = q.x_fp8;
             x_scale = q.scale;
         } else if (load_calibrating_()) {
-            auto amax = at::norm(x, std::numeric_limits<double>::infinity())
-                            .to(torch::kFloat32);                    // fused reduction (calib only)
-            float s = amax.item<float>() / static_cast<float>(foxburrow::fp8::kE4M3Max);
-            if (!(s > 0.0f)) s = 1.0f;
-            record_act_scale_max_(s);   // CAS-max: two lanes both RMW this
+            // CALIBRATION WITHOUT A HOST SYNC.
+            //
+            // This used to do amax.item<float>() -- a blocking device->host read -- on
+            // every forward until the layer left calibration. At 630 promoted linears
+            // and a 64-forward bound that is ~40k stalls, and it showed: the first three
+            // generations after a load measured 4509, 2652 and 2609 ms against a
+            // steady-state 1568 ms. Quantisation work during generation, which is
+            // exactly what must not happen.
+            //
+            // The scale never needed to be on the host to be USED: _scaled_mm takes
+            // x_scale as a device tensor. It is only needed on the host to be PERSISTED
+            // (Anima's RAM calibration store). So calibration now runs the same fused
+            // device-side path as fp8_dynamic_ -- correct, unclamped, no sync -- and
+            // accumulates the running max in a device buffer. finalize_fp8_calibration
+            // does ONE read at the end of the generation instead of 64 per layer.
+            auto qd = foxburrow::fp8::quantize_dynamic(x);
+            x_fp8   = qd.x_fp8;
+            x_scale = qd.scale;
+            // Device-side running max: max(acc, this call's scale), no host round trip.
+            if (!act_scale_dev_.defined() || act_scale_dev_.device() != x.device())
+                act_scale_dev_ = at::zeros({1}, x.options().dtype(torch::kFloat));
+            at::maximum_out(act_scale_dev_, act_scale_dev_, qd.scale);
             // AUTO-FREEZE ON A FORWARD COUNT — never on the headroom value.
             //
             // The .item() above is a blocking host sync, so a layer that never leaves
@@ -674,8 +691,6 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
                 set_calibrating_(false);
             }
-            x_scale = torch::full({1}, s, torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
-            x_fp8 = foxburrow::fp8::quantize_static(x, 1.0f / s);
         } else {
             // Built on the CURRENT stream every call, NOT cached on the module.
             //
@@ -893,7 +908,17 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // Returns the RAW observed maximum, UNPADDED — headroom is applied at use
     // (see fp8_forward), so what Anima persists to its RAM store and reloads through
     // set_fp8_act_scale stays the pure measurement and can never be padded twice.
-    float finalize_fp8_calibration() { set_calibrating_(false); return load_act_scale_(); }
+    float finalize_fp8_calibration() {
+        // THE ONE SYNC. Everything during the generation stayed on device; this is where
+        // the observed maximum finally crosses to the host, once per layer per
+        // calibration, so it can be persisted and reused across evictions.
+        if (act_scale_dev_.defined()) {
+            const float s = act_scale_dev_.max().item<float>();
+            if (s > 0.0f) record_act_scale_max_(s);
+        }
+        set_calibrating_(false);
+        return load_act_scale_();
+    }
     bool  is_fp8()        const { return fp8_gemm_; }
     bool  fp8_calibrating() const { return load_calibrating_(); }
     float fp8_act_scale() const { return load_act_scale_(); }
@@ -1106,6 +1131,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     CopyableAtomic<bool>  fp8_calibrating_{false};  // first-gen calibration in progress
     bool  fp8_dynamic_     = false;   // per-call device-side activation scale
     CopyableAtomic<float> act_scale_host_{0.0f};   // RAM source of truth (eviction-safe)
+    // Device-side running max used DURING calibration so no forward has to sync. Read
+    // to the host exactly once, by finalize_fp8_calibration. Not a cache of
+    // act_scale_host_ (the hazard the deleted act_scale_dev_ comment describes) -- it is
+    // write-only from the forward path and never read back by it.
+    torch::Tensor act_scale_dev_;
     // Multiplier applied AT USE, on every forward that takes the frozen branch --
     // never baked into act_scale_host_, which stays the pure observed maximum with
     // the CAS in record_act_scale_max_ as its only writer. >1 trades unused e4m3

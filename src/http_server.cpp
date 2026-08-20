@@ -4992,11 +4992,25 @@ void handle_one_request(
                     j["uuid"]           = card.uuid();
                     j["arena_bytes"]    = v.arena.bytes;
                     j["admissible"]     = v.admissible;
-                    // free-but-unusable = admissible - max_contiguous. This IS
-                    // fragmentation, stated as a number rather than inferred.
+                    // The largest SINGLE allocation the card can still serve.
+                    // Lower than `admissible` for two unrelated reasons, and
+                    // conflating them is how a metric misleads: the bands are
+                    // DISJOINT REGIONS (no allocation spans two), and each band
+                    // may be internally chopped by churn. Only the second is
+                    // fragmentation.
                     j["max_contiguous"] = v.max_contiguous;
-                    j["fragmented"]     = v.admissible > v.max_contiguous
-                                        ? v.admissible - v.max_contiguous : 0;
+                    // INTRA-BAND fragmentation: free bytes that are not in
+                    // their own band's largest run. Zero on a freshly carved
+                    // card, which admissible-minus-max_contiguous was not -- it
+                    // reported 12800 MiB "fragmented" on an empty 5090, which
+                    // is just the weights band being a separate region.
+                    std::size_t frag = 0;
+                    for (const auto& b : v.bands) {
+                        const std::size_t free_b = b.capacity > b.live
+                                                 ? b.capacity - b.live : 0;
+                        if (free_b > b.largest_free) frag += free_b - b.largest_free;
+                    }
+                    j["fragmented"]     = frag;
                     j["pending_free"]   = v.pending_free;
                     j["poisoned"]       = v.poisoned;
                     j["rings"]          = v.rings;

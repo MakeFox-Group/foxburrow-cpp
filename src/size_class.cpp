@@ -2,6 +2,8 @@
 
 #include "foxburrow/size_class.hpp"
 
+#include "foxburrow/module_load.hpp"   // fb_keeps_own_dtype — ONE copy of the rule
+
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
@@ -45,9 +47,20 @@ inline void hash_u64(std::uint64_t& h, std::uint64_t v) noexcept {
 // normalised to the inference dtype, everything else keeps its own. This
 // mirrors allocate_storage_on exactly -- if the two ever diverge, the hash
 // stops describing the layout it is supposed to enforce.
+//
+// AND THEY DID DIVERGE. allocate_storage_on grew fb_keeps_own_dtype when fp8
+// landed, because Float8 IS a floating type to ATen and a fp8 master was
+// silently coming back as fp16. This copy of the rule was not updated, so it
+// went on sizing every fp8 weight at the inference dtype's 2 bytes: measured
+// on the glucose 5070, a 3204.9 MiB fp8 UNet carved a 4898 MiB slot -- 1693
+// MiB reserved and unusable on a 12 GiB card. fp8 halved the weights and
+// bought no residency, because the arena was never told.
+//
+// Call the predicate, do not restate it. Restating it is what allowed one bug
+// to live in two files.
 inline c10::ScalarType device_dtype(const at::Tensor& t,
                                     c10::ScalarType float_dtype) noexcept {
-    return at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
+    return fb_keeps_own_dtype(t.scalar_type()) ? t.scalar_type() : float_dtype;
 }
 
 inline std::size_t tensor_bytes(const at::Tensor& t,

@@ -49,7 +49,16 @@ struct AnimaTuning {
     // the headroom: how long to MEASURE and how much to PAD are unrelated, and tying
     // them together once made headroom=1.0 silently reinstate a perpetual blocking
     // .item() sync for any caller with no explicit finalize hook.
-    int   fp8_calib_forwards    = 64;
+    //
+    // Anima sets this HIGH on purpose. It has a real end-of-generation hook
+    // (anima_pipeline calls finalize_fp8_calibration), so this bound is only a backstop
+    // against a layer that somehow never reaches it -- and a low bound would do harm: at
+    // 40 sampling steps x {cond, uncond} a generation issues more than 64 forwards per
+    // layer, so a 64 bound would stop calibrating PART WAY THROUGH the very generation
+    // it is measuring and freeze on a max taken from the early, and not necessarily
+    // largest, steps. SDXL, which has no such hook, carries a much lower bound (see
+    // SdxlTuning) because there the bound is the only thing ending the synced path.
+    int   fp8_calib_forwards    = 1024;
     bool  cfg_interval_enabled  = true;    // guidance-interval CFG skip (middle step-fraction only)
     bool  fbcache_enabled       = true;    // First-Block-Cache block-skip
     float fbcache_threshold     = 0.15f;   // FBCache relative-L1 skip threshold
@@ -84,7 +93,10 @@ struct SdxlTuning {
     bool fp8_protect_ffn_down = true;   // keep ff.net.2 (FFN down-proj) in bf16
     float fp8_act_headroom    = 8.0f;   // padding on the frozen activation scale (see AnimaTuning)
     bool fp8_dynamic_act      = false;  // per-call activation amax instead (slower, same quality)
-    int  fp8_calib_forwards   = 64;     // forwards observed before auto-leaving calibration
+    // LOW on purpose, unlike Anima's: SDXL has no end-of-generation finalize hook, so
+    // this bound is the ONLY thing that moves a layer off the blocking .item() path.
+    // ~64 forwards is roughly one job; after that the layer is frozen for good.
+    int  fp8_calib_forwards   = 64;
 };
 
 struct RuntimeTuning {

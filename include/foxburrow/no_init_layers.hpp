@@ -774,10 +774,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // headroom on purpose -- see the auto-freeze comment in fp8_forward.
     void set_fp8_calib_forwards(int n) { act_calib_forwards_ = (n > 0) ? n : 1; }
 
-    // Freeze the recorded calibration scale (end of the first gen). Returns the RAM scale.
-    // Idempotent: the calibration forward may already have auto-frozen it, in which case
-    // the headroom is already applied and must not be applied twice.
-    // Returns the RAW observed maximum scale, unpadded — headroom is applied at use
+    // Leave calibration and return the observed scale.
+    //
+    // Returns the RAW observed maximum, UNPADDED — headroom is applied at use
     // (see fp8_forward), so what Anima persists to its RAM store and reloads through
     // set_fp8_act_scale stays the pure measurement and can never be padded twice.
     float finalize_fp8_calibration() { set_calibrating_(false); return load_act_scale_(); }
@@ -1010,9 +1009,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool  fp8_calibrating_ = false;   // first-gen dynamic-scale calibration in progress
     bool  fp8_dynamic_     = false;   // per-call device-side activation scale
     float act_scale_host_  = 0.0f;    // RAM source of truth (eviction-safe)
-    // Multiplier applied ONCE when the calibrated scale is frozen. >1 trades
-    // unused e4m3 exponent range (free) for immunity to a job running hotter than
-    // the calibration generation (a cliff). See set_fp8_act_headroom.
+    // Multiplier applied AT USE, on every forward that takes the frozen branch --
+    // never baked into act_scale_host_, which stays the pure observed maximum with
+    // the CAS in record_act_scale_max_ as its only writer. >1 trades unused e4m3
+    // exponent range (free) for immunity to a job running hotter than the calibration
+    // generation (a cliff). See set_fp8_act_headroom and fp8_forward's frozen branch.
     float act_headroom_    = 8.0f;
     // Calibration forwards observed so far, and the bound at which the layer stops
     // calibrating on its own. Atomic (via atomic_ref) for the same reason

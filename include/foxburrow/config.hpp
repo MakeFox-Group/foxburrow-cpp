@@ -622,7 +622,7 @@ struct AnimaConfig {
     bool   fp8_protect_ffn_down = true;// keep mlp.layer2 (FFN down-proj) in bf16
     double fp8_act_headroom = 8.0;     // padding on the frozen activation scale (see AnimaTuning)
     bool   fp8_dynamic_act = false;    // per-call activation amax instead (slower, same quality)
-    int    fp8_calib_forwards = 64;    // forwards observed before auto-leaving calibration
+    int    fp8_calib_forwards = 1024;  // backstop only — anima_pipeline finalizes explicitly
     bool   cfg_interval    = true;     // guidance-interval CFG skip
     bool   fbcache         = true;     // First-Block-Cache block-skip
     double fbcache_threshold = 0.15;   // FBCache relative-L1 skip threshold

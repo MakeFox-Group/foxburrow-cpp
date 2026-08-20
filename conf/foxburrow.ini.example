@@ -363,6 +363,9 @@ test_fault_inject = 0
 # trusting it.
 fp8 = false
 fp8_act_headroom = 8.0
+# LOW, unlike [anima]: SDXL has no end-of-generation finalize hook, so this bound is the
+# ONLY thing that moves a layer off the blocking .item() calibration path. ~64 forwards is
+# roughly one job; after that the layer is frozen for the copy's life.
 fp8_calib_forwards = 64
 fp8_dynamic_act = false
 fp8_per_channel = true
@@ -400,12 +403,20 @@ fp8 = true
 # long calibration runs (see fp8_calib_forwards).
 fp8_act_headroom = 8.0
 
-# Forwards a layer observes before it stops calibrating on its own and moves to the frozen
-# scale. Calibration is accurate but does a BLOCKING host sync per forward, so it cannot be
-# left on; this bounds it for callers that have no explicit end-of-generation hook (SDXL
-# has none; Anima calls finalize itself and normally reaches that first). Deliberately
-# independent of fp8_act_headroom -- how long to MEASURE and how much to PAD are unrelated.
-fp8_calib_forwards = 64
+# Forwards a layer observes before it stops calibrating on its own. Calibration is accurate
+# but does a BLOCKING host sync per forward, so it cannot be left on forever.
+#
+# HIGH here on purpose. Anima has a real end-of-generation hook (the pipeline calls
+# finalize), so this is only a backstop -- and a low value would actively hurt: a 40-step
+# schedule x {cond, uncond} issues more than 64 forwards per layer, so a 64 bound would
+# stop calibrating PART WAY THROUGH the generation being measured and freeze on a maximum
+# taken from the early steps only. The [sdxl] section carries a much lower value because
+# there this bound is the only thing that ends the synced path.
+#
+# Deliberately independent of fp8_act_headroom: how long to MEASURE and how much to PAD are
+# unrelated, and tying them together once made headroom=1.0 silently reinstate a permanent
+# blocking sync for SDXL.
+fp8_calib_forwards = 1024
 
 # Per-call activation amax instead of the padded frozen scale. Same accuracy, but measured
 # +13% on a large MLP and +86% on a small projection -- the reduction and its extra kernel

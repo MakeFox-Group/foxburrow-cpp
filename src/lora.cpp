@@ -1277,6 +1277,28 @@ int bake_module_inplace(
         auto* gn  = dynamic_cast<foxburrow::nn::GroupNormImpl*>(kv.value().get());
         if (!lin && !cv && !ln && !gn) continue;
         const std::string& name = kv.key();
+        // A QUANTISED LINEAR HAS NO bf16 WEIGHT TO MERGE INTO — REFUSE, LOUDLY.
+        //
+        // quantize_to_fp8 releases `weight` (sets it to an empty tensor) because the fp8
+        // GEMM reads weight_fp8 and never looks at it again. Merging a LoRA into that
+        // empty tensor is not an error to any code here: `merge` would see numel()==0,
+        // do nothing, and return. The job then renders with the BASE weights and no
+        // LoRA, and nothing anywhere says so — a silently wrong image, which is the
+        // worst failure this codebase has.
+        //
+        // Every caller today is ordered bake-then-quantise (SDXL's promotion runs after
+        // bake_module_inplace in UnetModel::materialise, Anima skips fp8 entirely for a
+        // baked DiT), so this throw is unreachable in the current tree. That is exactly
+        // why it belongs here: the ordering is a property nothing else enforces, and a
+        // future refactor that reorders those two lines would otherwise ship quietly
+        // wrong pictures instead of failing. A job that fails is retried; a job that
+        // silently drops its LoRAs is a support ticket nobody can reproduce.
+        if (lin && lin->is_fp8()) {
+            throw std::runtime_error(
+                "bake_module_inplace: '" + name + "' is already fp8-quantised — its bf16 "
+                "weight has been released, so this merge would be silently dropped. Bake "
+                "BEFORE quantising (see UnetModel::materialise), or dequantise first.");
+        }
         if (lin || cv) {
             merge(lin ? lin->weight : cv->weight, name + ".weight", /*is_wt=*/true, /*is_nw=*/false);
             // Linear/Conv BIAS. diff-style LoRAs carry a bias delta as

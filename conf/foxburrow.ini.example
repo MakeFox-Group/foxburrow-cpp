@@ -368,7 +368,7 @@ fp8_act_headroom = 8.0
 # roughly one job; after that the layer is frozen for the copy's life.
 fp8_calib_forwards = 64
 fp8_dynamic_act = false
-fp8_per_channel = true
+fp8_per_channel = false
 fp8_protect_ffn_down = true
 
 [anima]
@@ -423,11 +423,17 @@ fp8_calib_forwards = 1024
 # launches against a GEMM that can be 0.15 ms. Here for A/B, not recommended.
 fp8_dynamic_act = false
 
-# Per-OUTPUT-CHANNEL fp8 weight scales. MEASURED AS A NO-OP for fp8 (1.0x vs per-tensor):
-# the per-channel rule comes from INT8 recipes, where fixed point means a small-magnitude
-# weight row loses levels to a shared scale; e4m3's exponent absorbs that. Kept on because
-# it costs nothing at inference and bounds the pathological merged/baked checkpoint.
-fp8_per_channel = true
+# Per-OUTPUT-CHANNEL fp8 weight scales. OFF, and both halves are measured.
+#
+# No quality benefit: 1.0x vs per-tensor. The per-channel rule comes from INT8 recipes,
+# where fixed point means a small-magnitude weight row loses levels to a shared scale;
+# e4m3 is floating point and its exponent absorbs that.
+#
+# Real cost: +32.7% on an Anima MLP projection, +8.4% on an SDXL attention projection.
+# It shipped ON briefly with a comment claiming it was free because the residual folds
+# into the bias add -- that was reasoning, not measurement, and every Anima fp8
+# projection is bias=false, so there is no bias epilogue to fold into.
+fp8_per_channel = false
 
 # Hold the FFN down-projection (mlp.layer2) in bf16. Published W8A8 work ranks the
 # down-projections as the most fragility-prone layer class in a diffusion transformer.

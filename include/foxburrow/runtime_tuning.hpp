@@ -14,20 +14,25 @@ namespace foxburrow {
 struct AnimaTuning {
     bool  sage_enabled          = true;    // SageAttention2++ INT8-QK/FP8-PV self-attention
     bool  fp8_enabled           = true;    // static-calibrated fp8 GEMM (no-LoRA hot path)
-    // Per-OUTPUT-CHANNEL weight scales instead of one scale for the whole tensor.
+    // Per-OUTPUT-CHANNEL fp8 weight scales. OFF, and both halves of that are measured.
     //
-    // MEASURED AS A NO-OP FOR fp8, and worth writing down so it is not re-litigated: on
-    // outlier-rowed weights this is 1.0x per-tensor (tools/fp8_scale_check). The
-    // per-channel rule comes from INT8 recipes, where fixed point means a row 40x below
-    // the tensor max gets 40x fewer levels. e4m3 is FLOATING point -- 4 exponent bits --
-    // so that row keeps all 3 mantissa bits and only suffers once it underflows the
-    // exponent range, which needs ~10^4 of spread, not 40x.
+    // NO QUALITY BENEFIT: 1.0x per-tensor on outlier-rowed weights
+    // (tools/fp8_scale_check). The per-channel rule comes from INT8 recipes, where
+    // fixed point means a row 40x below the tensor max gets 40x fewer levels. e4m3 is
+    // FLOATING point -- 4 exponent bits -- so that row keeps all 3 mantissa bits and
+    // only suffers once it underflows the exponent range (~10^4 of spread, not 40x).
     //
-    // Kept, and on, because it costs nothing at inference (the residual folds into the
-    // bias add) and it does bound the pathological case a merged or heavily-baked
-    // checkpoint could still produce. It is insurance, not the quality lever --
-    // fp8_act_headroom below is the lever.
-    bool  fp8_per_channel       = true;
+    // REAL THROUGHPUT COST: +32.7% on an Anima MLP projection, +8.4% on an SDXL
+    // attention projection. This was originally shipped ON with a comment claiming it
+    // "costs nothing at inference" because the residual folds into the bias add. That
+    // was reasoning, not measurement, and it was wrong: EVERY Anima fp8 projection is
+    // bias=false, so there is no bias epilogue to fold into and the residual becomes a
+    // separate elementwise kernel over the output.
+    //
+    // Kept as a knob rather than deleted: it is the correct answer for a genuinely
+    // pathological weight (~10^4 row spread), and the machinery is tested. It is just
+    // not something to pay 33% for by default.
+    bool  fp8_per_channel       = false;
     // Keep the FFN down-projection (mlp.layer2, ffn->dim) in bf16. Published W8A8 recipes
     // for diffusion transformers single this layer class out as the dominant "high
     // fragility" set. It is 1 of the 8 projections quantised per block, so protecting it
@@ -77,19 +82,21 @@ struct AnimaTuning {
 
 // SDXL family knobs — INI [sdxl] section.
 //
-// fp8 here is EXPERIMENTAL and defaults OFF. The published evidence for 8-bit on
-// diffusion models splits hard on scale granularity: per-channel weights land close to
-// the bf16 baseline, per-tensor weights have produced "perceptually unrelated" output on
-// several diffusion transformers. This implementation is per-channel (see
-// LinearImpl::quantize_to_fp8), but SDXL's traffic is community merges whose weight
-// distributions nobody has characterised, so the honest default is off-until-measured.
+// fp8 here is EXPERIMENTAL, defaults OFF, and has never been run end to end. SDXL's
+// traffic is community merges whose weight distributions nobody has characterised, and
+// the published 8-bit quality evidence is all on reference models. Turn it on, generate
+// fixed seeds against bf16, and look before trusting it.
+//
+// The expected win is FOOTPRINT, not arithmetic: the UNet's transformer linears halve,
+// which on a 12 GiB card attacks the weight-load and vram-wait that dominate SDXL there.
+// Nothing about it has been measured on a real checkpoint.
 //
 // What it does NOT touch: the UNet is roughly half convolution by work, and fp8 here is
 // a GEMM path only. Only the linears inside transformer_blocks are promoted; every
 // Conv2d, the time embedding, and the label embedding stay bf16.
 struct SdxlTuning {
     bool fp8_enabled          = false;  // promote UNet transformer linears to fp8 E4M3
-    bool fp8_per_channel      = true;   // per-output-channel weight scales
+    bool fp8_per_channel      = false;  // per-output-channel weight scales (1.0x quality, +8-33% cost)
     bool fp8_protect_ffn_down = true;   // keep ff.net.2 (FFN down-proj) in bf16
     float fp8_act_headroom    = 8.0f;   // padding on the frozen activation scale (see AnimaTuning)
     bool fp8_dynamic_act      = false;  // per-call activation amax instead (slower, same quality)

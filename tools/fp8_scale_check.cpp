@@ -321,9 +321,10 @@ int main() {
     // single bf16->fp8 pass "is what makes fp8 a win instead of a loss". Dynamic adds one
     // amax reduction over the activation. That claim is cheap to check and expensive to
     // get wrong, so check it rather than trade quality for a number nobody measured.
-    std::printf("\n\nthroughput cost of the dynamic scale (steady-state forward, "
-                "median of 50 after 10 warmup)\n\n");
-    std::printf("%-30s %12s %12s %10s\n", "shape", "frozen ms", "dynamic ms", "cost");
+    std::printf("\n\nthroughput: per-tensor vs per-channel vs dynamic (bias=false, as every\n"
+                "Anima fp8 projection is; steady-state forward, median of 50 after 10 warmup)\n\n");
+    std::printf("%-30s %11s %11s %11s %8s %8s\n", "shape",
+                "perTns+frz", "perCh+frz", "perCh+dyn", "ch cost", "dyn cost");
 
     struct Bench { const char* name; int64_t M, N, K; };
     const Bench benches[] = {
@@ -336,15 +337,25 @@ int main() {
         auto x = (torch::randn({b.M, b.K}, torch::TensorOptions()
                                               .dtype(torch::kFloat32).device(dev)) * 0.5)
                      .to(torch::kBFloat16);
-        double ms[2] = {0, 0};
-        for (int mode = 0; mode < 2; ++mode) {           // 0 = frozen, 1 = dynamic
+        // mode 0 = per-TENSOR + frozen   (the pre-change baseline)
+        // mode 1 = per-CHANNEL + frozen  (what ships)
+        // mode 2 = per-CHANNEL + dynamic (the rejected alternative)
+        //
+        // Mode 0 vs 1 is the one that was ASSERTED and never measured. The claim was
+        // that per-channel costs nothing because the residual folds into the bias add
+        // -- but every Anima fp8 projection is bias=false, so there is no bias add to
+        // fold into and the residual becomes a separate elementwise kernel over the
+        // output. If that costs real time it buys nothing, because per-channel measured
+        // as a 1.0x quality no-op for e4m3 in Part 1.
+        double ms[3] = {0, 0, 0};
+        for (int mode = 0; mode < 3; ++mode) {
             foxburrow::nn::Linear lin(b.K, b.N, false);
             lin->to(dev);
             lin->weight.set_data(w_f32.to(torch::kBFloat16));
-            lin->quantize_to_fp8(true);
+            lin->quantize_to_fp8(/*per_channel=*/mode != 0);
             (void)lin->forward(x);                        // calibration gen
             lin->finalize_fp8_calibration();
-            if (mode == 1) lin->set_fp8_dynamic_act(true);
+            if (mode == 2) lin->set_fp8_dynamic_act(true);
             for (int i = 0; i < 10; ++i) (void)lin->forward(x);
             torch::cuda::synchronize();
             std::vector<double> samples;
@@ -359,8 +370,10 @@ int main() {
             std::sort(samples.begin(), samples.end());
             ms[mode] = samples[samples.size() / 2];
         }
-        std::printf("%-30s %12.4f %12.4f %9.1f%%\n", b.name, ms[0], ms[1],
-                    ms[0] > 0 ? 100.0 * (ms[1] - ms[0]) / ms[0] : 0.0);
+        std::printf("%-30s %11.4f %11.4f %11.4f %8.1f%% %8.1f%%\n", b.name,
+                    ms[0], ms[1], ms[2],
+                    ms[0] > 0 ? 100.0 * (ms[1] - ms[0]) / ms[0] : 0.0,
+                    ms[0] > 0 ? 100.0 * (ms[2] - ms[0]) / ms[0] : 0.0);
     }
 
     // ---------------------------------------------------------------------------
@@ -483,6 +496,96 @@ int main() {
                     mx.load(), want, regressions.load(),
                     max_ok ? "exact" : "<-- LOST UPDATES");
         if (!max_ok) ok = false;
+    }
+
+    // ---------------------------------------------------------------------------
+    // PART 5 — LoRAs THROUGH THE fp8 PATH.
+    //
+    // Two ways a LoRA reaches a weight, and fp8 interacts with them differently:
+    //
+    //   AT-OUTPUT (SDXL's runtime mode for a resident UNet): the delta is added to the
+    //   GEMM's bf16 output, out += scale * (x @ A.T) @ B.T. This is the mode that has
+    //   to work, because the fp8 GEMM never sees the delta at all -- and, importantly,
+    //   because per-channel adds its own multiply to that same output, the two have to
+    //   compose in the right ORDER. If the residual were applied AFTER the LoRA add,
+    //   the delta would be scaled by r_n and silently wrong.
+    //
+    //   BAKED: the delta is merged into the bf16 `weight`. quantize_to_fp8 RELEASES
+    //   that storage, so baking into an already-quantised module writes into an empty
+    //   tensor and the LoRA vanishes without an error. SDXL's promotion is ordered
+    //   bake-then-quantise for exactly this reason; this asserts the order is load
+    //   bearing by checking the quantised result actually carries the merge.
+    //
+    // Both are checked against a bf16 reference carrying the same LoRA, so a dropped,
+    // double-applied or mis-scaled delta shows up as error far above the fp8 floor.
+    std::printf("\n\nLoRA correctness through fp8 (vs bf16 + same LoRA)\n\n");
+    {
+        torch::NoGradGuard ng;
+        const int64_t M = 512, N = 1024, K = 1024, R = 16;
+        auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+        auto w_f32 = outlier_rowed_weight(N, K, dev);
+        auto x = (torch::randn({M, K}, opts) * 0.5).to(torch::kBFloat16);
+        auto A = (torch::randn({R, K}, opts) * 0.05).to(torch::kBFloat16);   // (r, in)
+        auto B = (torch::randn({N, R}, opts) * 0.05).to(torch::kBFloat16);   // (out, r)
+        const float lora_scale = 0.8f;
+
+        // Reference: bf16 base + the same delta, computed independently.
+        auto base_ref  = at::linear(x, w_f32.to(torch::kBFloat16), torch::Tensor{});
+        auto delta_ref = at::matmul(at::matmul(x.to(torch::kFloat32), A.t().to(torch::kFloat32)),
+                                    B.t().to(torch::kFloat32)) * lora_scale;
+        auto ref_at_out = (base_ref.to(torch::kFloat32) + delta_ref).to(torch::kBFloat16);
+
+        // --- at-output, per-channel ON (the composition-order check) ---
+        for (int pc = 0; pc < 2; ++pc) {
+            foxburrow::nn::Linear lin(K, N, false);
+            lin->to(dev);
+            lin->weight.set_data(w_f32.to(torch::kBFloat16));
+            lin->quantize_to_fp8(/*per_channel=*/pc == 1);
+            foxburrow::nn::LinearImpl::LoraRec rec;
+            rec.A = A; rec.B = B; rec.scale = lora_scale;
+            lin->loras.push_back(rec);
+            (void)lin->forward(x);
+            auto got = lin->forward(x);
+            const double e = rel_l2_median_col(got, ref_at_out);
+            const bool pass = e < kMaxPerChannelErr;
+            if (!pass) ok = false;
+            std::printf("  at-output LoRA, %-11s  %.4f  %s\n",
+                        pc == 1 ? "per-channel" : "per-tensor", e,
+                        pass ? "ok" : "<-- WRONG");
+        }
+
+        // --- baked BEFORE quantise (SDXL's ordering) ---
+        auto w_baked = (w_f32 + at::matmul(B.to(torch::kFloat32), A.to(torch::kFloat32))
+                                    * lora_scale).contiguous();
+        auto ref_baked = at::linear(x, w_baked.to(torch::kBFloat16), torch::Tensor{});
+        {
+            foxburrow::nn::Linear lin(K, N, false);
+            lin->to(dev);
+            lin->weight.set_data(w_baked.to(torch::kBFloat16));   // merged first...
+            lin->quantize_to_fp8(true);                            // ...then quantised
+            (void)lin->forward(x);
+            auto got = lin->forward(x);
+            const double e = rel_l2_median_col(got, ref_baked);
+            const bool pass = e < kMaxPerChannelErr;
+            if (!pass) ok = false;
+            std::printf("  baked-then-quantised       %.4f  %s\n", e,
+                        pass ? "ok" : "<-- WRONG");
+        }
+
+        // --- the ordering trap: quantise FIRST, then try to bake. The bf16 weight is
+        // gone, so the merge lands nowhere. This must NOT silently look correct.
+        {
+            foxburrow::nn::Linear lin(K, N, false);
+            lin->to(dev);
+            lin->weight.set_data(w_f32.to(torch::kBFloat16));
+            lin->quantize_to_fp8(true);
+            const bool weight_released = (lin->weight.numel() == 0);
+            std::printf("  quantise-then-bake target:  weight released=%s "
+                        "(a bake here would vanish) %s\n",
+                        weight_released ? "yes" : "no",
+                        weight_released ? "ok" : "<-- UNEXPECTED");
+            if (!weight_released) ok = false;
+        }
     }
 
     std::printf("\n%s\n", ok ? "fp8_scale_check: PASS"

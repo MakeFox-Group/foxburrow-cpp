@@ -618,7 +618,7 @@ struct DefaultsConfig {
 struct AnimaConfig {
     bool   sage            = true;     // SageAttention2++ self-attention
     bool   fp8             = true;     // static-fp8 GEMM (no-LoRA hot path)
-    bool   fp8_per_channel = true;     // per-output-channel weight scales (see AnimaTuning)
+    bool   fp8_per_channel = false;    // per-output-channel weight scales (see AnimaTuning)
     bool   fp8_protect_ffn_down = true;// keep mlp.layer2 (FFN down-proj) in bf16
     double fp8_act_headroom = 8.0;     // padding on the frozen activation scale (see AnimaTuning)
     bool   fp8_dynamic_act = false;    // per-call activation amax instead (slower, same quality)
@@ -635,7 +635,7 @@ struct AnimaConfig {
 // fp8 is EXPERIMENTAL and off by default; see SdxlTuning for why.
 struct SdxlConfig {
     bool fp8                  = false;  // promote UNet transformer linears to fp8 E4M3
-    bool fp8_per_channel      = true;   // per-output-channel weight scales
+    bool fp8_per_channel      = false;  // per-output-channel weight scales
     bool fp8_protect_ffn_down = true;   // keep ff.net.2 (FFN down-proj) in bf16
     double fp8_act_headroom   = 8.0;    // padding on the frozen activation scale
     bool fp8_dynamic_act      = false;  // per-call activation amax instead

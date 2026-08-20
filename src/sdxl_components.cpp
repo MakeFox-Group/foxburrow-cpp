@@ -370,6 +370,14 @@ void install_fp8_calibration(torch::nn::Module& m, const SdxlTuning& st,
 
 }  // namespace
 
+std::size_t unet_fp8_master_bytes(const ContentKey& clean_key,
+                                  const torch::Device& dev) {
+    if (!dev.is_cuda()) return 0;
+    if (auto w = fp8_master_of(unet_fp8_key(clean_key, arch_of(dev))))
+        return w->bytes();
+    return 0;
+}
+
 DeviceCopy UnetModel::materialise(Gpu& g)
 {
     fb::AllocOwnerScope _own(this->alloc_owner_ref());

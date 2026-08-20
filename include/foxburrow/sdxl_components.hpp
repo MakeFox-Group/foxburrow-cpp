@@ -173,6 +173,19 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
                             c10::ScalarType dtype,
                             const std::string& label);
 
+// The bytes a UNet will ACTUALLY transfer to `dev`, when that is knowable:
+// the pooled fp8 master's size if this checkpoint has been promoted for this
+// card's architecture, else 0 meaning "nothing measured — use your own bag".
+//
+// Reservation sizing must not read the CLEAN checkpoint bag once fp8 is in
+// play. Measured on the glucose 5070: sdxl_ckpt_->unet->bytes() is 4897 MiB
+// (bf16) while the bag that actually lands is 3204.9 MiB, so every UNet load
+// reserved 1693 MiB it did not need and evicted the VAE and CLIPs to get it —
+// which is what then made them reload. Same class of error as the slot carve
+// that sized an fp8 module at the inference dtype.
+std::size_t unet_fp8_master_bytes(const ContentKey& clean_key,
+                                  const torch::Device& dev);
+
 // ---------------------------------------------------------------------------
 // The materialised SDXL checkpoint as a poolable HOST master.
 //

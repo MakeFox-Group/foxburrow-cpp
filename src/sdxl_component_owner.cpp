@@ -901,6 +901,31 @@ std::size_t sdxl_component_bytes_on_device(
 
 std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
     auto& cached = real_sizes_[static_cast<int>(k)];
+
+    // THE UNet IS ASKED EVERY TIME, AND IS NOT SERVED FROM `cached`.
+    //
+    // The clean checkpoint bag is bf16 and stays bf16 forever; the bag that
+    // actually transfers, once this checkpoint has been promoted for this
+    // card, is the pooled fp8 master. Memoising the first answer pinned the
+    // reservation at the bf16 figure for the life of the pipeline — measured
+    // on the glucose 5070 as `keep={UNet} ... [+unloaded-keep=4897]` for a
+    // UNet that is 3204.9 MiB, so every load reserved 1693 MiB it did not
+    // need and evicted the VAE and both CLIPs to find it. Those evictions are
+    // why they reloaded.
+    //
+    // The lookup is a pool hash lookup, not a file read, and it must stay
+    // per-call: the fp8 master does not exist until the first promotion, so
+    // an answer cached before that point is the wrong one for every job after.
+    if (k == ComponentKind::UNet && sdxl_ckpt_ && device_.is_cuda()) {
+        const ContentKey clean = unet_content_key(
+            sdxl_ckpt_->unet_payload, /*bake_sig=*/std::string(),
+            inference_dtype_, label_);
+        if (const std::size_t fp8 = unet_fp8_master_bytes(clean, device_);
+            fp8 > 0) {
+            return fp8;
+        }
+    }
+
     if (cached > 0) return cached;
 
     // VAE override path keeps the safetensors-based estimator — a

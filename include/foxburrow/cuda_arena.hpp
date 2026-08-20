@@ -583,6 +583,52 @@ public:
     // i.e. the activation intermediates the shadow-based dump never shows.
     [[nodiscard]] std::vector<std::string> transient_map_lines() const;
 
+    // ── The whole VRAM layout, structured ───────────────────────────────
+    //
+    // /api/v1/vram answers "which models are resident", which is a residency
+    // question, not a memory-layout one. Every hard diagnosis this month needed
+    // the layout instead: the weights band being smaller than one CLIP-G, a
+    // 577 MiB ask evicting a 1326 MiB slot because the middle had no run left,
+    // slots carved at a bf16 size for fp8 tenants. All of it was reconstructed
+    // from log archaeology because nothing could be asked directly.
+    //
+    // Bands are the arena's fixed regions; `virgin` is the untouched gap
+    // between a band's two bump frontiers, and `largest_free` is the biggest
+    // single run it can still serve — the number that actually decides whether
+    // an allocation succeeds, which `free` alone never tells you.
+    struct BandView {
+        std::string   name;
+        std::uintptr_t base   = 0;
+        std::size_t   capacity = 0;
+        std::size_t   live     = 0;
+        std::size_t   peak     = 0;
+        std::size_t   virgin   = 0;   // bump_hi - bump_lo
+        std::size_t   largest_free = 0;
+        std::size_t   low_reserve  = 0;   // soft class line, 0 = none
+    };
+    struct SlotView {
+        LayoutKey     key   = 0;
+        std::uintptr_t base = 0;
+        std::size_t   capacity = 0;
+        std::size_t   used     = 0;
+        std::string   tenant;             // empty = free slot holding its span
+        std::uint32_t pins = 0;
+        bool          from_weights_band = false;
+    };
+    struct LayoutView {
+        int         device = 0;
+        Span        arena{};
+        std::size_t admissible = 0;
+        std::size_t max_contiguous = 0;
+        std::size_t pending_free = 0;   // parked behind CUDA events
+        std::size_t poisoned = 0;
+        std::vector<BandView> bands;    // weights, middle, lanes, ws, job, pool
+        std::vector<SlotView> slots;
+        std::size_t rings = 0;
+        std::size_t ring_bytes = 0;
+    };
+    [[nodiscard]] LayoutView layout_view() const;
+
     Arena() = default;
     Arena(const Arena&)            = delete;
     Arena& operator=(const Arena&) = delete;

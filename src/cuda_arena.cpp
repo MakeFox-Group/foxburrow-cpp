@@ -628,6 +628,63 @@ void Band::append_map(const char* label, std::vector<std::string>& out) const {
         out.push_back(std::string("  ") + label + " VIRGIN " + fmt(bump_hi_ - bump_lo_));
 }
 
+Arena::LayoutView Arena::layout_view() const {
+    LayoutView v;
+    v.device = device_;
+    if (!carved_.load(std::memory_order_acquire)) return v;
+    std::lock_guard<std::mutex> lk(mu_);
+    v.arena = span_;
+
+    // The SAME two terms admissible_bytes() reports, so the map and the gate
+    // can never tell different stories about one card.
+    v.admissible   = (middle_.capacity() - middle_.live())
+                   + (weights_.capacity() - weights_.live());
+    v.pending_free = pending_bytes_;
+    v.poisoned     = poisoned_bytes_;
+
+    const auto add = [&v](const Band& b, std::string name) {
+        if (b.capacity() == 0) return;
+        BandView bv;
+        bv.name         = std::move(name);
+        bv.base         = b.span().base;
+        bv.capacity     = b.capacity();
+        bv.live         = b.live();
+        bv.peak         = b.peak();
+        bv.virgin       = b.headroom();
+        bv.largest_free = b.largest_free_block();
+        bv.low_reserve  = b.low_reserve();
+        v.bands.push_back(std::move(bv));
+    };
+    add(weights_,   "weights");
+    add(middle_,    "middle");
+    add(workspace_, "workspace");
+    add(job_,       "job");
+    add(pool_,      "pool");
+    for (std::size_t i = 0; i < lanes_.size(); ++i)
+        add(lanes_[i], "lane" + std::to_string(i));
+
+    // Reported separately from `admissible` because the DIFFERENCE between them
+    // is fragmentation, and that is the number which explains a refusal that
+    // free bytes alone makes look impossible.
+    v.max_contiguous = std::max(weights_.largest_free_block(),
+                                middle_.largest_free_block());
+
+    v.slots.reserve(slots_.size());
+    for (const auto& sl : slots_) {
+        SlotView sv;
+        sv.key      = sl.key();
+        sv.base     = sl.span().base;
+        sv.capacity = sl.capacity();
+        sv.used     = sl.used();
+        sv.tenant   = sl.tenant();
+        sv.pins     = sl.pins();
+        sv.from_weights_band = (sl.home() == WeightSlot::Home::Weights);
+        v.slots.push_back(std::move(sv));
+    }
+    for (const auto& r : rings_) { ++v.rings; v.ring_bytes += r.span().bytes; }
+    return v;
+}
+
 std::vector<std::string> Arena::transient_map_lines() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<std::string> out;

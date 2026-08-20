@@ -4962,6 +4962,83 @@ void handle_one_request(
             // `cuda_index` would mean split-brain residency — N lanes each
             // keeping a private ledger of the same memory, with the allocator
             // fenced at 1/N of the card.
+            // GET /api/v1/vram/map — THE ALLOCATOR'S ACTUAL LAYOUT.
+            //
+            // /vram below answers "which models are resident", a residency
+            // question. This answers "what does the memory look like", which is
+            // what every hard diagnosis this month actually needed: a weights
+            // band smaller than one CLIP-G, a 577 MiB ask evicting a 1326 MiB
+            // slot because the middle had no contiguous run left, slots carved
+            // at a bf16 size for fp8 tenants. All of that was reconstructed
+            // from log archaeology because nothing could be asked directly.
+            //
+            // ONE ENTRY PER PHYSICAL CARD, not per lane: the arena is per
+            // device, and /vram's per-lane shape has already misled a reader
+            // into thinking a 3-lane card held three copies of its weights.
+            if (path_only == "/vram/map") {
+                nlohmann::json arr = nlohmann::json::array();
+                std::set<int> seen_dev;
+                for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
+                    const auto& card =
+                        foxburrow::Gpus::instance().lane(static_cast<int>(i)).card();
+                    const int dev = card.device().index();
+                    if (!seen_dev.insert(dev).second) continue;
+                    auto* a = fb::FbCudaAllocator::instance().arena(dev);
+                    if (a == nullptr) continue;
+                    const auto v = a->layout_view();
+                    nlohmann::json j;
+                    j["device"]         = dev;
+                    j["name"]           = card.name();
+                    j["uuid"]           = card.uuid();
+                    j["arena_bytes"]    = v.arena.bytes;
+                    j["admissible"]     = v.admissible;
+                    // free-but-unusable = admissible - max_contiguous. This IS
+                    // fragmentation, stated as a number rather than inferred.
+                    j["max_contiguous"] = v.max_contiguous;
+                    j["fragmented"]     = v.admissible > v.max_contiguous
+                                        ? v.admissible - v.max_contiguous : 0;
+                    j["pending_free"]   = v.pending_free;
+                    j["poisoned"]       = v.poisoned;
+                    j["rings"]          = v.rings;
+                    j["ring_bytes"]     = v.ring_bytes;
+                    nlohmann::json bands = nlohmann::json::array();
+                    for (const auto& b : v.bands) {
+                        nlohmann::json e;
+                        e["name"]         = b.name;
+                        e["base"]         = b.base;
+                        e["capacity"]     = b.capacity;
+                        e["live"]         = b.live;
+                        e["peak"]         = b.peak;
+                        e["virgin"]       = b.virgin;
+                        e["largest_free"] = b.largest_free;
+                        if (b.low_reserve != 0) e["low_reserve"] = b.low_reserve;
+                        bands.push_back(std::move(e));
+                    }
+                    j["bands"] = std::move(bands);
+                    nlohmann::json slots = nlohmann::json::array();
+                    for (const auto& s : v.slots) {
+                        nlohmann::json e;
+                        e["layout_key"] = s.key;
+                        e["base"]       = s.base;
+                        e["capacity"]   = s.capacity;
+                        e["used"]       = s.used;
+                        e["tenant"]     = s.tenant;
+                        e["pins"]       = s.pins;
+                        e["home"]       = s.from_weights_band ? "weights" : "middle";
+                        // The waste that made fp8 buy no residency: a slot
+                        // carved for a bf16 module still holding an fp8 one.
+                        e["slack"]      = s.capacity > s.used
+                                        ? s.capacity - s.used : 0;
+                        slots.push_back(std::move(e));
+                    }
+                    j["slots"] = std::move(slots);
+                    arr.push_back(std::move(j));
+                }
+                if (!write_json(arr)) break;
+                if (!req.keep_alive()) break;
+                continue;
+            }
+
             if (path_only == "/vram") {
                 nlohmann::json arr = nlohmann::json::array();
                 for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {

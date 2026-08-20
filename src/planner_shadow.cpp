@@ -291,10 +291,22 @@ std::size_t planner_family_working_set(int device, const char* family) {
     // 16 stages is ~4 SDXL jobs: enough for the p95 to have seen a decode and
     // a denoise (the two that dominate) rather than a run of text encodes.
     constexpr std::size_t kMinSamples = 16;
-    const std::size_t base = (meas.samples >= kMinSamples &&
-                              meas.weights_bytes > 0)
-                           ? meas.weights_bytes + meas.workspace_bytes
-                           : default_family_ws(family);
+    std::size_t base = 0;
+    if (meas.samples >= kMinSamples && meas.weights_bytes > 0) {
+        base = meas.weights_bytes + meas.workspace_bytes;
+    } else if (const auto h = admission_hint_get(cuda_uuid_string(device),
+                                                 family ? family : "");
+               h.per_model_bytes > 0) {
+        // THIS RUN has not measured enough yet, but a previous one did. Without
+        // this the warm-up spends its first 16 stages on default_family_ws
+        // (10 GiB for sdxl), clamped to 0.7x span = 7347 MiB on a 12 GiB card,
+        // which reads as `used 7347 + need 7347 > ceiling 10496` and refuses a
+        // SECOND checkpoint until the learner catches up. Every restart re-
+        // entered the exact state the measurement exists to end.
+        base = h.per_model_bytes + h.workspace_bytes;
+    } else {
+        base = default_family_ws(family);
+    }
     const auto now = std::chrono::steady_clock::now();
     double infl = 1.0;
     {
@@ -414,8 +426,16 @@ void planner_note_stage_watermark(int device, const char* family,
     // Carve happens before any load, so this measurement cannot be taken then
     // -- it has to be remembered from the run before. Keyed by UUID, never by
     // index: cuda:0 was the 5090 this morning and the 5070 this afternoon.
-    if (nsamples >= 16 && weights_p95 > 0)
-        band_hint_note(cuda_uuid_string(device), weights_p95);
+    if (nsamples >= 16 && weights_p95 > 0) {
+        const auto uuid = cuda_uuid_string(device);
+        band_hint_note(uuid, weights_p95);
+        // ...and the admission terms, so a restart does not spend its whole
+        // warm-up refusing a second checkpoint against default_family_ws.
+        const auto m = planner_measured_working_set(device, family);
+        if (m.weights_bytes > 0)
+            admission_hint_note(uuid, family,
+                                AdmissionHint{m.weights_bytes, m.workspace_bytes});
+    }
     spdlog::debug("[ws-learn] dev={} family={} stage={} px={} live={}MiB "
                   "ws={}MiB", device, family, stage ? stage : "?", pixels,
                   live_bytes >> 20, ws >> 20);

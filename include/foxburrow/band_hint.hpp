@@ -67,4 +67,24 @@ void band_hint_note(const std::string& gpu_uuid, std::size_t weights_bytes);
 // middle, which is the failure this exists to end.
 [[nodiscard]] std::size_t band_hint_get(const std::string& gpu_uuid);
 
+// ── The admission working set, same problem one layer up ────────────────
+//
+// planner_family_working_set falls back to default_family_ws (10 GiB for sdxl)
+// until the learner has 16 stage samples. On a 12 GiB card that constant is
+// clamped to 0.7x the arena span = 7347 MiB, so `used 7347 + need 7347 >
+// ceiling 10496` and the card refuses a SECOND checkpoint for the whole
+// warm-up -- every restart re-enters the state the measurement exists to end.
+//
+// So persist the two terms per (card, family) exactly as the band hint does:
+// one model's component set, and the workspace its stages actually needed.
+// Both measured, both keyed by UUID.
+struct AdmissionHint {
+    std::size_t per_model_bytes = 0;
+    std::size_t workspace_bytes = 0;
+};
+void admission_hint_note(const std::string& gpu_uuid, const std::string& family,
+                         AdmissionHint h);
+[[nodiscard]] AdmissionHint admission_hint_get(const std::string& gpu_uuid,
+                                               const std::string& family);
+
 }  // namespace foxburrow

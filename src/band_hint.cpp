@@ -107,6 +107,74 @@ void band_hint_note(const std::string& gpu_uuid, std::size_t weights_bytes) {
                  gpu_uuid, weights_bytes >> 20);
 }
 
+namespace {
+
+std::unordered_map<std::string, AdmissionHint>& adm_seen() {
+    static std::unordered_map<std::string, AdmissionHint> m;
+    return m;
+}
+
+std::filesystem::path adm_path(const std::string& uuid, const std::string& fam) {
+    return dir_ref() / ("admhint-" + safe(uuid) + "-" + safe(fam) + ".txt");
+}
+
+}  // namespace
+
+void admission_hint_note(const std::string& gpu_uuid, const std::string& family,
+                         AdmissionHint h) {
+    if (gpu_uuid.empty() || family.empty() || h.per_model_bytes == 0) return;
+    std::filesystem::path p;
+    {
+        std::lock_guard<std::mutex> lk(mu());
+        if (dir_ref().empty()) return;
+        auto& cur = adm_seen()[gpu_uuid + "/" + family];
+        const auto moved = [](std::size_t a, std::size_t b) {
+            return (a > b ? a - b : b - a) >= kWriteThreshold;
+        };
+        if (cur.per_model_bytes != 0 &&
+            !moved(cur.per_model_bytes, h.per_model_bytes) &&
+            !moved(cur.workspace_bytes, h.workspace_bytes)) return;
+        cur = h;
+        p   = adm_path(gpu_uuid, family);
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    const auto tmp = p.string() + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        if (!f) return;
+        f << h.per_model_bytes << ' ' << h.workspace_bytes << '\n';
+        if (!f) return;
+    }
+    std::filesystem::rename(tmp, p, ec);
+    if (ec) { std::filesystem::remove(tmp, ec); return; }
+    spdlog::info("[adm-hint] {} {} per-model {} MiB + workspace {} MiB (persisted)",
+                 gpu_uuid, family, h.per_model_bytes >> 20, h.workspace_bytes >> 20);
+}
+
+AdmissionHint admission_hint_get(const std::string& gpu_uuid,
+                                 const std::string& family) {
+    if (gpu_uuid.empty() || family.empty()) return {};
+    std::filesystem::path p;
+    {
+        std::lock_guard<std::mutex> lk(mu());
+        if (dir_ref().empty()) return {};
+        if (const auto it = adm_seen().find(gpu_uuid + "/" + family);
+            it != adm_seen().end())
+            return it->second;
+        p = adm_path(gpu_uuid, family);
+    }
+    std::ifstream f(p);
+    if (!f) return {};
+    unsigned long long pm = 0, ws = 0;
+    f >> pm >> ws;
+    if (!f || pm == 0) return {};
+    AdmissionHint h{static_cast<std::size_t>(pm), static_cast<std::size_t>(ws)};
+    std::lock_guard<std::mutex> lk(mu());
+    adm_seen()[gpu_uuid + "/" + family] = h;
+    return h;
+}
+
 std::size_t band_hint_get(const std::string& gpu_uuid) {
     if (gpu_uuid.empty()) return 0;
     std::filesystem::path p;

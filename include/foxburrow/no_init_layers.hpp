@@ -534,8 +534,22 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     torch::Tensor fp8_forward(const torch::Tensor& input) {
         const int64_t K = input.size(-1);
         auto sizes = input.sizes().vec();
-        auto x = (input.scalar_type() == torch::kBFloat16 ? input : input.to(torch::kBFloat16))
-                     .reshape({-1, K});
+        // OUTPUT DTYPE FOLLOWS THE CALLER. This used to hardcode bf16 both for the
+        // working copy and for _scaled_mm's out_dtype, which is correct for every
+        // family that reached this path first (Anima, LTX, H3, Gemma are all bf16) and
+        // WRONG for SDXL, which runs fp16. The failure was not in the GEMM: it returned
+        // a perfectly good bf16 tensor into an fp16 graph, and the next LayerNorm --
+        // holding fp16 affine weights -- died in layer_norm_cuda asking for a Float
+        // pointer off a Half tensor. Nothing in between type-checks, so a family whose
+        // dtype differs from the one this was written against fails several ops later
+        // with a message that names neither fp8 nor the layer.
+        //
+        // Half and BFloat16 are both passed through untouched; anything else (fp32
+        // callers, tests) is served in bf16 as before.
+        const auto in_dt  = input.scalar_type();
+        const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16)
+                                 ? in_dt : torch::kBFloat16;
+        auto x = (in_dt == work_dt ? input : input.to(work_dt)).reshape({-1, K});
         at::Tensor x_scale, x_fp8;
         if (fp8_dynamic_) {
             // True per-call dynamic activation scaling, computed ENTIRELY on
@@ -650,14 +664,16 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
 
         std::optional<at::Tensor> bias_opt;
         if (has_bias && !per_ch)
-            bias_opt = bias.scalar_type() == torch::kBFloat16 ? bias : bias.to(torch::kBFloat16);
+            bias_opt = bias.scalar_type() == work_dt ? bias : bias.to(work_dt);
         auto out2 = at::_scaled_mm(x_fp8, weight_fp8.t(), x_scale,
                                    weight_scale.reshape({1}).to(torch::kFloat32),
-                                   bias_opt, std::nullopt, torch::kBFloat16, /*use_fast_accum=*/false);
+                                   bias_opt, std::nullopt, work_dt, /*use_fast_accum=*/false);
         if (per_ch) {
-            auto r = weight_scale_res.reshape({1, -1});          // (1,N), broadcasts over rows
+            auto r = weight_scale_res.scalar_type() == work_dt
+                         ? weight_scale_res.reshape({1, -1})
+                         : weight_scale_res.to(work_dt).reshape({1, -1});   // (1,N)
             if (has_bias) {
-                auto b = (bias.scalar_type() == torch::kBFloat16 ? bias : bias.to(torch::kBFloat16))
+                auto b = (bias.scalar_type() == work_dt ? bias : bias.to(work_dt))
                              .reshape({1, -1});
                 out2 = at::addcmul(b, out2, r);                  // bias + out*r, one kernel
             } else {

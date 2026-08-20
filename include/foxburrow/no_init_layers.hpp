@@ -689,7 +689,32 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // cond half of it), where the old behaviour observed a whole generation.
             // kCalibForwards is sized to cover a normal schedule's steps x {cond,uncond}.
             if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
-                set_calibrating_(false);
+                // MOVE THE OBSERVED MAX TO THE HOST *BEFORE* LEAVING CALIBRATION.
+                //
+                // Getting this wrong shipped noise. The steady-state branch reads
+                // act_scale_host_ and multiplies the GEMM by it; when calibration
+                // stopped writing that value (it accumulates on device now, to avoid a
+                // per-forward sync) and nothing moved it across at the transition, the
+                // frozen scale was 0. x_scale = 0 makes _scaled_mm return zeros from
+                // every promoted linear, and a UNet whose attention and FFN all output
+                // zero produces pure noise.
+                //
+                // It hid because it needs act_calib_forwards_ forwards to trigger --
+                // ~4 generations at 20 steps -- and a three-generation test never
+                // crosses it. SDXL also has no finalize_fp8_calibration() hook to catch
+                // it later, unlike Anima.
+                //
+                // This is ONE sync per layer per load, at the transition, not the ~40k
+                // per-forward syncs the device accumulator exists to remove.
+                if (act_scale_dev_.defined()) {
+                    const float s = act_scale_dev_.max().item<float>();
+                    if (s > 0.0f) record_act_scale_max_(s);
+                }
+                // Refuse to leave calibration with a scale that would zero the GEMM.
+                // If the max never landed, stay dynamic rather than emit zeros: slower
+                // is a tradeoff, silent noise is not.
+                if (load_act_scale_() > 0.0f) set_calibrating_(false);
+                else                          fp8_dynamic_ = true;
             }
         } else {
             // Built on the CURRENT stream every call, NOT cached on the module.
@@ -946,15 +971,19 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // (see fp8_forward), so what Anima persists to its RAM store and reloads through
     // set_fp8_act_scale stays the pure measurement and can never be padded twice.
     float finalize_fp8_calibration() {
-        // THE ONE SYNC. Everything during the generation stayed on device; this is where
-        // the observed maximum finally crosses to the host, once per layer per
-        // calibration, so it can be persisted and reused across evictions.
-        if (act_scale_dev_.defined()) {
-            const float s = act_scale_dev_.max().item<float>();
-            if (s > 0.0f) record_act_scale_max_(s);
-        }
+        freeze_act_scale_from_device_();
         set_calibrating_(false);
         return load_act_scale_();
+    }
+
+    // The device->host handoff, in ONE place so its two callers cannot drift.
+    // Everything during a generation stays on device; this is the only point the
+    // observed maximum crosses to the host, and act_scale_host_ MUST be populated
+    // before any layer takes the frozen path or that path multiplies by zero.
+    void freeze_act_scale_from_device_() {
+        if (!act_scale_dev_.defined()) return;
+        const float s = act_scale_dev_.max().item<float>();
+        if (s > 0.0f) record_act_scale_max_(s);
     }
     bool  is_fp8()        const { return fp8_gemm_; }
     bool  fp8_calibrating() const { return load_calibrating_(); }

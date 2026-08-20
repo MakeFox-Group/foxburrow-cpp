@@ -304,6 +304,17 @@ std::size_t planner_family_working_set(int device, const char* family) {
         // SECOND checkpoint until the learner catches up. Every restart re-
         // entered the exact state the measurement exists to end.
         base = h.per_model_bytes + h.workspace_bytes;
+    } else if (const std::size_t band = band_hint_get(cuda_uuid_string(device));
+               band > 0) {
+        // No admission hint for THIS family yet, but the card has recorded the
+        // weight set it actually held. That is a measured number and it is a
+        // far better cold-start estimate than a per-family constant: on the
+        // 5070 it is 4956 MiB against default_family_ws's 10240, which is the
+        // difference between admitting a second checkpoint and refusing one on
+        // a card with 6677 MiB free. It can OVER-charge on a card that held
+        // several models at once, so it yields to the per-family hint above
+        // and to the live learner as soon as either exists.
+        base = band;
     } else {
         base = default_family_ws(family);
     }

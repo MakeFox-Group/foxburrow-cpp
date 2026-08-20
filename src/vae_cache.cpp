@@ -111,12 +111,25 @@ public:
           dtype_(dtype), ckpt_pin_(std::move(ckpt_pin)),
           subkind_(subkind), loader_(std::move(loader)) {}
 
-    // The weights are materialised straight onto the device. The override
-    // flavour holds NO host bytes between loads (its loader reads the file
-    // transiently); the embedded flavour's bag belongs to the SDXLCheckpoint,
-    // which its own pool budgets. So this master's own host cost is zero,
-    // and that is now true rather than a convenient fiction.
-    std::size_t host_bytes() const noexcept override { return 0; }
+    // HOST MASTER, captured on the first load — this used to return a flat 0.
+    //
+    // Zero host bytes had two costs, both measured on the 5070. The loader read
+    // and re-parsed the safetensors file on EVERY device load: ~645 ms for a
+    // ~160 MiB VAE, which is disk speed, not PCIe speed. And a master reporting
+    // zero bytes is a reap_dead candidate the moment it has no device copy, so
+    // it was also being thrown away between jobs. A single enhance job paid it
+    // twice -- 645 ms at vae_encode_hires and 616 ms again at vae_decode_final,
+    // because the UNet load in between evicted the device copy.
+    //
+    // Once captured, the master is the honest per-entry answer: the pool budgets
+    // it, evicts it by the same rules as everything else, and reap_dead leaves
+    // it alone. Later loads are an H2D from RAM with no disk read, no header
+    // parse and no dtype conversion -- the same conversion upscale, bgremove and
+    // the Anima VAE already had.
+    std::size_t host_bytes() const noexcept override {
+        const auto m = this->master();
+        return m ? m->bytes() : 0;
+    }
     // INNER refcount: VAE callers retain only the AutoencoderKL holder out of
     // the copy, so the outer shared_ptr is always unique and Model<>'s generic
     // reading would free a module still in use mid-decode. See inner_holders_of.
@@ -144,10 +157,24 @@ protected:
         // forever. The same composition as the residency row, so the slot and
         // the row agree on who is in there.
         fb::WeightTenantScope _fb_tenant(component_tenant(label_, subkind_));
-        allocate_storage_on(**model, dev, dtype_);
-        if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
-        auto stats = loader_(*model, dev, dtype_);
-        if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
+        // WARM PATH: restore from the host master. Same tenant scope, same
+        // allocation site -- only the SOURCE of the bytes differs.
+        const auto host = this->master();
+        LoadStats stats;
+        if (host) {
+            load_module_from_weights(*model, *host, dev, dtype_, "VAE",
+                                     component_tenant(label_, subkind_));
+        } else {
+            allocate_storage_on(**model, dev, dtype_);
+            if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
+            stats = loader_(*model, dev, dtype_);
+            if (dev.is_cuda()) { c10::cuda::CUDAGuard gd(dev); at::cuda::getCurrentCUDAStream(dev.index()).synchronize(); }
+            // CAPTURE ONCE, from whatever the loader produced -- so the master
+            // cannot disagree with what a cold load would have built. One D2H of
+            // ~160 MiB buys every later load on this card and every other card.
+            this->set_master(std::make_shared<const Weights>(
+                capture_module_to_host(**model, std::string(subkind_) + ":" + label_, dtype_)));
+        }
         const auto after = allocated_bytes_on(dev);
 
         const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;

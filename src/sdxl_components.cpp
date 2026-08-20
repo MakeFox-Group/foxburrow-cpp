@@ -16,6 +16,7 @@
 #include <spdlog/spdlog.h>
 
 #include "foxburrow/lora.hpp"
+#include "foxburrow/fp8_calib_cache.hpp"  // persisted activation calibration
 #include "foxburrow/lora_master.hpp"   // LoraMasterModel — pooled host-only Weights bag
 
 #include <algorithm>
@@ -257,6 +258,107 @@ int for_each_promotable_linear(torch::nn::Module& m, bool protect_ffn_down, F&& 
     }
     return n;
 }
+
+// Names of the promoted layers, in walk order. The calibration file stores one scale per
+// entry, so the order and the set are part of the cache key's validity, not incidental.
+std::vector<std::string> promoted_layer_names(torch::nn::Module& m, bool protect_ffn_down) {
+    std::vector<std::string> out;
+    for (auto& mk : m.named_modules()) {
+        auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>();
+        if (!lin) continue;
+        if (mk.key().find(".transformer_blocks.") == std::string::npos) continue;
+        if (protect_ffn_down && mk.key().size() >= 8
+            && mk.key().compare(mk.key().size() - 8, 8, "ff.net.2") == 0) continue;
+        out.push_back(mk.key());
+    }
+    return out;
+}
+
+// Fingerprint of everything that changes what a calibration MEANS. A change here lands
+// on a different file rather than reinterpreting an old one.
+std::string calib_policy_fingerprint(const SdxlTuning& t) {
+    return std::string("pc=") + (t.fp8_per_channel ? "1" : "0")
+         + ",ffn=" + (t.fp8_protect_ffn_down ? "1" : "0")
+         + ",hr="  + std::to_string(t.fp8_act_headroom)
+         + ",dyn=" + (t.fp8_dynamic_act ? "1" : "0");
+}
+
+// Fetch the pooled fp8 master for a key, if it is still resident.
+std::shared_ptr<const Weights> fp8_master_of(const ContentKey& k) {
+    auto& pool = ModelCache::system().pool_for(k.type());
+    if (auto base = pool.get(k))
+        if (auto* lm = dynamic_cast<LoraMasterModel*>(base.get())) return lm->bag();
+    return {};
+}
+
+// PERSISTED CALIBRATION: load it if we have it, otherwise arrange to save it once.
+//
+// Reads disk AT MOST ONCE PER LOAD, never per generation -- the scales go straight into
+// each layer's RAM state and every forward thereafter reads only that. On a hit the
+// layers skip calibration entirely, which is the whole point: without it the first ~4
+// generations after any model switch run the slow synced path and their output visibly
+// shifts as the scales settle.
+//
+// BAKED VARIANTS ARE NEVER PERSISTED. A LoRA bake is an ephemeral variant -- one user's
+// stack, quite possibly never requested again -- and writing one file per bake would
+// turn the cache into landfill keyed by combinations that do not recur. They still
+// calibrate normally, in RAM, for as long as that variant stays loaded.
+void install_fp8_calibration(torch::nn::Module& m, const SdxlTuning& st,
+                             const torch::Device& dev, const std::string& label,
+                             const std::string& bake_sig) {
+    if (st.fp8_dynamic_act) return;            // dynamic never freezes a scale
+    if (!bake_sig.empty()) return;             // baked: RAM-only, by design
+
+    auto names = promoted_layer_names(m, st.fp8_protect_ffn_down);
+    if (names.empty()) return;
+    const std::string layout = fp8::layout_digest_of(names);
+
+    // Identity is the CHECKPOINT'S CONTENT, not its name: the sha256 the model registry
+    // already computed and keeps in the directory's .fpcache. Rename the file and this
+    // still hits; change one byte and it cannot.
+    const std::string stem = label.substr(0, label.find('#'));
+    const std::string sha  = fp8::sha_for_checkpoint(runtime_tuning().checkpoints_dir, stem);
+    if (sha.empty()) return;   // not hashed yet — better to recalibrate than to write an
+                               // entry keyed by something that cannot invalidate
+
+    fp8::CalibId id{sha, /*variant=*/"", arch_of(dev), calib_policy_fingerprint(st)};
+
+    std::vector<foxburrow::nn::LinearImpl*> layers;
+    layers.reserve(names.size());
+    for_each_promotable_linear(m, st.fp8_protect_ffn_down,
+        [&](foxburrow::nn::LinearImpl& l) { layers.push_back(&l); });
+    if (layers.size() != names.size()) return;
+
+    if (auto got = fp8::calib_load(id, layout, layers.size())) {
+        for (std::size_t i = 0; i < layers.size(); ++i) layers[i]->set_fp8_act_scale((*got)[i]);
+        spdlog::info("[{}] UNet fp8: calibration restored from cache ({} layers) — no "
+                     "calibration pass, first generation is full speed ({})",
+                     dev.str(), layers.size(), label);
+        return;
+    }
+
+    // Miss: calibrate as usual, and write the set the moment the LAST layer settles.
+    // The counter is shared by every layer's callback; whoever decrements it to zero
+    // does the write, so this costs one file per checkpoint per policy, ever.
+    auto pending = std::make_shared<std::atomic<int>>(static_cast<int>(layers.size()));
+    auto saved   = std::make_shared<std::atomic<bool>>(false);
+    auto keep    = std::make_shared<std::vector<foxburrow::nn::LinearImpl*>>(layers);
+    for (auto* l : layers) {
+        l->set_fp8_calib_frozen_cb([pending, saved, keep, id, layout, dev, label] {
+            if (pending->fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+            if (saved->exchange(true)) return;
+            std::vector<float> scales;
+            scales.reserve(keep->size());
+            for (auto* p : *keep) scales.push_back(p->fp8_act_scale());
+            for (float v : scales) if (!(v > 0.0f)) return;   // never persist a zero
+            fp8::calib_save(id, layout, scales);
+            spdlog::info("[{}] UNet fp8: calibration frozen and persisted ({} layers) — "
+                         "later loads of this checkpoint skip the calibration pass ({})",
+                         dev.str(), scales.size(), label);
+        });
+    }
+}
+
 }  // namespace
 
 DeviceCopy UnetModel::materialise(Gpu& g)
@@ -312,6 +414,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 l.set_fp8_calib_forwards(st_.fp8_calib_forwards);
                 if (st_.fp8_dynamic_act) l.set_fp8_dynamic_act(true);
             });
+        install_fp8_calibration(**model, st_, dev, label_, bake_sig_);
         spdlog::info("[{}] UNet fp8: restored from RAM cache — no bf16 transfer, "
                      "no GPU quantise ({})", dev.str(), label_);
     } else {
@@ -484,6 +587,24 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                              "quantise ({})",
                              dev.str(), cap_bytes / (1024.0 * 1024.0), label_);
             }
+        }
+
+        install_fp8_calibration(**model, runtime_tuning().sdxl, dev, label_, bake_sig_);
+
+        // THE bf16 MASTER GOES. Keeping it would mean this model owns the weights TWICE
+        // -- 4.9 GiB of bf16 nothing will read again beside the 3.2 GiB of fp8 that
+        // replaced it -- in a pool whose whole job is to decide what is worth keeping.
+        // The fp8 form is now this model's master, so materialise() takes the shell path
+        // from here on and the bf16 slice is released to the checkpoint's own pool entry,
+        // which can then be evicted like anything else.
+        //
+        // Safe because a burrow with a card that cannot do fp8 does not turn [sdxl] fp8
+        // on: that is an operator decision, not something guessed here. Maltose's
+        // 3090 Ti (sm_86) is the case in point.
+        if (auto swapped = fp8_master_of(fp8_key)) {
+            this->set_master(swapped);
+            spdlog::info("[{}] UNet fp8: bf16 master released — the fp8 form IS the "
+                         "master now ({})", dev.str(), label_);
         }
     }
 

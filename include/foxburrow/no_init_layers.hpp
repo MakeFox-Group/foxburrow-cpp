@@ -30,6 +30,8 @@
 #include <atomic>
 #include <torch/torch.h>
 
+#include <functional>
+
 #include <cstdint>
 #include <vector>
 
@@ -553,7 +555,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         auto x = (in_dt == work_dt ? input : input.to(work_dt)).reshape({-1, K});
         at::Tensor x_scale, x_fp8;
         quantize_act_(x, x_fp8, x_scale);
-        return fp8_gemm_pre(QuantAct{x_fp8, x_scale, sizes, work_dt});
+        return fp8_gemm_pre_(QuantAct{x_fp8, x_scale, sizes, work_dt}, /*count=*/false);
     }
 
     // A quantised activation, detached from the layer that produced it, so ONE quantise
@@ -592,7 +594,35 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     }
 
     // GEMM + epilogue against an activation someone else already quantised.
-    torch::Tensor fp8_gemm_pre(const QuantAct& q) {
+    torch::Tensor fp8_gemm_pre(const QuantAct& q) { return fp8_gemm_pre_(q, /*count=*/true); }
+
+    // count=false is the path fp8_forward takes: quantize_act_ has ALREADY advanced this
+    // layer's calibration for the call, and counting again here made every forward
+    // increment twice (the guard test caught it as 512 observed against 256 expected).
+    torch::Tensor fp8_gemm_pre_(const QuantAct& q, bool count) {
+        // CALIBRATION STILL HAS TO ADVANCE HERE.
+        //
+        // A layer reached through this entry point never runs quantize_act_, so it never
+        // touched its own counter -- and with the shared-quantise path in attention that
+        // is to_k and to_v on EVERY forward. They stayed in calibration forever: their
+        // frozen scale was never established, and any calibration group waiting on the
+        // whole set never completed, so nothing was ever persisted.
+        //
+        // The scale they should record is exactly the one they were handed, since that
+        // is the scale their GEMM actually uses. Accumulating it here makes them
+        // converge and freeze on the same schedule as the layer that did the quantising.
+        if (count && load_calibrating_() && q.x_scale.defined()) {
+            if (!act_scale_dev_.defined() || act_scale_dev_.device() != q.x_scale.device())
+                act_scale_dev_ = at::zeros({1}, q.x_scale.options());
+            at::maximum_out(act_scale_dev_, act_scale_dev_, q.x_scale);
+            if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
+                freeze_act_scale_from_device_();
+                if (load_act_scale_() > 0.0f) {
+                    set_calibrating_(false);
+                    if (on_calib_frozen_) on_calib_frozen_();
+                }
+            }
+        }
         const auto work_dt = q.work_dt;
         const bool per_ch = weight_scale_res.defined() && weight_scale_res.numel() > 0;
         const bool has_bias = bias.defined() && bias.numel() > 0;
@@ -713,7 +743,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 // Refuse to leave calibration with a scale that would zero the GEMM.
                 // If the max never landed, stay dynamic rather than emit zeros: slower
                 // is a tradeoff, silent noise is not.
-                if (load_act_scale_() > 0.0f) set_calibrating_(false);
+                if (load_act_scale_() > 0.0f) {
+                    set_calibrating_(false);
+                    // Tell whoever owns this layer's calibration group that it settled,
+                    // so the group can persist the whole set once the last one lands.
+                    // Fired exactly once: the branch is unreachable after calibrating_
+                    // goes false.
+                    if (on_calib_frozen_) on_calib_frozen_();
+                }
                 else                          fp8_dynamic_ = true;
             }
         } else {
@@ -964,6 +1001,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // How many forwards to observe before auto-leaving calibration. Independent of the
     // headroom on purpose -- see the auto-freeze comment in fp8_forward.
     void set_fp8_calib_forwards(int n) { act_calib_forwards_ = (n > 0) ? n : 1; }
+    // Callback invoked ONCE, when this layer leaves calibration with a usable scale.
+    // The promotion installs a shared group handle here so the set can be written to
+    // the persistent cache the moment the last layer settles -- there is no
+    // end-of-generation hook in the SDXL pipeline to hang that off instead.
+    void set_fp8_calib_frozen_cb(std::function<void()> cb) { on_calib_frozen_ = std::move(cb); }
 
     // Leave calibration and return the observed scale.
     //
@@ -1202,6 +1244,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // act_scale_host_ (the hazard the deleted act_scale_dev_ comment describes) -- it is
     // write-only from the forward path and never read back by it.
     torch::Tensor act_scale_dev_;
+    // Copy-constructible by construction (std::function is), so Cloneable stays happy.
+    std::function<void()> on_calib_frozen_;
     // Multiplier applied AT USE, on every forward that takes the frozen branch --
     // never baked into act_scale_host_, which stays the pure observed maximum with
     // the CAS in record_act_scale_max_ as its only writer. >1 trades unused e4m3

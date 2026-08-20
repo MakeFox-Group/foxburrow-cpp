@@ -821,6 +821,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     }
 
     if (auto* s = find_section(ini, "dirs")) {
+        if (auto it = s->find("cache"); it != s->end()) c.dirs.cache = it->second;
         if (auto it = s->find("checkpoints"); it != s->end()) c.dirs.checkpoints = it->second;
         if (auto it = s->find("loras");       it != s->end()) c.dirs.loras       = it->second;
         if (auto it = s->find("zimage");      it != s->end()) c.dirs.zimage      = it->second;

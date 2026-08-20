@@ -73,6 +73,13 @@ struct ServerConfig {
 };
 
 struct DirsConfig {
+    // Derived artefacts we compute once and want back after a restart: fp8 activation
+    // calibration today. NOT model inputs -- nothing here is authored by hand, and
+    // deleting the whole directory costs only a recalibration.
+    //
+    // Content-addressed inside (sha256 of the source checkpoint), so a renamed model
+    // still hits and an edited one cannot. Defaults to <checkpoints>/../cache.
+    std::filesystem::path cache;
     std::filesystem::path checkpoints;
     std::filesystem::path loras;
     std::filesystem::path zimage;

@@ -107,6 +107,11 @@ struct SdxlTuning {
 };
 
 struct RuntimeTuning {
+    // [dirs] checkpoints — needed down in the SDXL loader to resolve a checkpoint's
+    // sha256 through its directory's .fpcache, which is the identity the persisted fp8
+    // calibration is keyed by. Deep modules cannot reach the threaded config object,
+    // which is what this struct exists for.
+    std::string checkpoints_dir;
     AnimaTuning anima;
     SdxlTuning  sdxl;
     int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead

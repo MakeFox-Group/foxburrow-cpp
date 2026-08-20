@@ -27,6 +27,7 @@
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
+#include "foxburrow/fp8_calib_cache.hpp"
 #include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cuda_allocator.hpp"
@@ -677,6 +678,21 @@ int main(int argc, char** argv) {
             rt.sdxl.fp8_act_headroom        = static_cast<float>(ini.sdxl.fp8_act_headroom);
             rt.sdxl.fp8_dynamic_act         = ini.sdxl.fp8_dynamic_act;
             rt.sdxl.fp8_calib_forwards      = ini.sdxl.fp8_calib_forwards;
+            rt.checkpoints_dir              = ini.dirs.checkpoints.string();
+            // Where persisted fp8 calibration lives. Default is a `cache` sibling of the
+            // checkpoints directory, so a burrow that never sets [dirs] cache still gets
+            // persistence rather than silently recalibrating forever.
+            {
+                std::filesystem::path cdir = ini.dirs.cache;
+                if (cdir.empty() && !ini.dirs.checkpoints.empty())
+                    cdir = ini.dirs.checkpoints.parent_path() / "cache";
+                if (!cdir.empty()) {
+                    std::error_code _ec;
+                    std::filesystem::create_directories(cdir, _ec);
+                    foxburrow::fp8::set_calib_cache_dir(cdir);
+                    spdlog::info("[fp8] calibration cache: {}", cdir.string());
+                }
+            }
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
             rt.anima.fbcache_enabled        = ini.anima.fbcache;
             rt.anima.fbcache_threshold      = static_cast<float>(ini.anima.fbcache_threshold);

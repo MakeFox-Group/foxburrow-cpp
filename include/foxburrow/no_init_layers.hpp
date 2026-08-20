@@ -825,12 +825,19 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));   // per-channel
         weight.set_data(w.to(dt).contiguous());
         // Drop the fp8 copies: nothing reads them again and they are half a weight each.
-        weight_fp8   = torch::empty({0}, torch::TensorOptions()
-                                             .dtype(torch::kFloat8_e4m3fn).device(dev));
-        weight_scale = torch::empty({0}, torch::TensorOptions()
-                                             .dtype(torch::kFloat32).device(dev));
+        //
+        // set_data, NOT assignment. These are REGISTERED BUFFERS: the module's buffer map
+        // holds the tensor, so rebinding the member leaves the map -- and therefore the
+        // storage -- pointing at the original. Measured the difference: the expanded UNet
+        // came out at 6589.2 MiB instead of 4897.0, which is exactly dense plus the fp8
+        // copy that should have gone. set_data swaps the storage on the SAME TensorImpl
+        // the map references, which is why quantize_to_fp8's adopt8 uses it too.
+        weight_fp8.set_data(torch::empty({0}, torch::TensorOptions()
+                                                  .dtype(torch::kFloat8_e4m3fn).device(dev)));
+        weight_scale.set_data(torch::empty({0}, torch::TensorOptions()
+                                                    .dtype(torch::kFloat32).device(dev)));
         if (weight_scale_res.defined())
-            weight_scale_res = torch::empty({0}, weight_scale_res.options());
+            weight_scale_res.set_data(torch::empty({0}, weight_scale_res.options()));
         fp8_gemm_ = false;
         set_calibrating_(false);
     }

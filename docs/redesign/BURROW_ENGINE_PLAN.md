@@ -1405,7 +1405,7 @@ tiers:
    Post-plan polish only: full job_value_ms tick ordering; a codified
    producer registry.
    HONEST SLOTS SUPERSESSION (2026-08-11, see
-   .claude/plans/reactive-skipping-truffle.md): prod traffic proved the
+   docs/plans/reactive-skipping-truffle.md): prod traffic proved the
    per-capability count advertisement (D14) cannot meet the owner's
    requirements (advertise only what admission grants; ≤2s wait then
    bounce; no starvation). REPLACED by wire v2 slot-groups —

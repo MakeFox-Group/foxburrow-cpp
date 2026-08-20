@@ -517,6 +517,20 @@ target_compile_options(replay_harness PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
+# fp8_scale_check — the per-output-channel fp8 weight scale must (a) reconstruct
+# the bf16 GEMM to within fp8's own error and (b) actually beat the per-tensor
+# scale on outlier-rowed weights, which is the only reason it exists. Needs a
+# CUDA device with fp8 tensor cores; exits 77 when there is none.
+add_executable(fp8_scale_check tools/fp8_scale_check.cpp)
+target_link_libraries(fp8_scale_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(fp8_scale_check PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
 # convrot_check — the int8-ConvRot row quantiser's two kernels (whole-row smem
 # fast path vs the grouped large-K path) must be byte-identical, and both must
 # match a scalar reference. Needs a CUDA device; links the core like layout_check.

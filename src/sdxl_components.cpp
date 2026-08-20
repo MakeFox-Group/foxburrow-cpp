@@ -342,12 +342,25 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 ++protected_;
                 continue;
             }
+            lin->set_fp8_act_headroom(runtime_tuning().sdxl.fp8_act_headroom);
             lin->quantize_to_fp8(per_ch);
-            ++promoted;
+            // SDXL has no calibration generation of its own -- a UNet serves whatever
+            // prompt, resolution and CFG the next job brings, so there is no
+            // "representative" first run to freeze a scale from, and nothing in the SDXL
+            // sampling loop to call finalize_fp8_calibration(). Without this the layer
+            // sits in CALIBRATION forever, and that path does a blocking .item() host
+            // sync on EVERY forward -- fp8 would measure slower than bf16 and the reason
+            // would look like fp8 rather than a missing flag.
+            if (runtime_tuning().sdxl.fp8_dynamic_act) lin->set_fp8_dynamic_act(true);
+            // Count what actually happened. quantize_to_fp8 no-ops on a module that is
+            // already fp8, so counting calls rather than successes would report a
+            // promotion that never occurred.
+            if (lin->is_fp8()) ++promoted;
         }
-        spdlog::info("[{}] UNet fp8: promoted {} transformer linears ({} weight scales), "
-                     "{} FFN down-proj left bf16 — {}",
+        spdlog::info("[{}] UNet fp8: promoted {} transformer linears ({} weight scales, "
+                     "{} activation scale), {} FFN down-proj left bf16 — {}",
                      dev.str(), promoted, per_ch ? "PER-CHANNEL" : "per-tensor",
+                     runtime_tuning().sdxl.fp8_dynamic_act ? "DYNAMIC" : "frozen+headroom",
                      protected_, label_);
     }
 

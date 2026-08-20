@@ -14,11 +14,19 @@ namespace foxburrow {
 struct AnimaTuning {
     bool  sage_enabled          = true;    // SageAttention2++ INT8-QK/FP8-PV self-attention
     bool  fp8_enabled           = true;    // static-calibrated fp8 GEMM (no-LoRA hot path)
-    // Per-OUTPUT-CHANNEL weight scales instead of one scale for the whole tensor. On by
-    // default because per-tensor is the documented cause of the large quality regressions
-    // reported for fp8 on diffusion models — one outlier row sets the scale and every
-    // other row loses precision. Costs nothing at inference (see
-    // LinearImpl::quantize_to_fp8). Set false only to A/B against the old behaviour.
+    // Per-OUTPUT-CHANNEL weight scales instead of one scale for the whole tensor.
+    //
+    // MEASURED AS A NO-OP FOR fp8, and worth writing down so it is not re-litigated: on
+    // outlier-rowed weights this is 1.0x per-tensor (tools/fp8_scale_check). The
+    // per-channel rule comes from INT8 recipes, where fixed point means a row 40x below
+    // the tensor max gets 40x fewer levels. e4m3 is FLOATING point -- 4 exponent bits --
+    // so that row keeps all 3 mantissa bits and only suffers once it underflows the
+    // exponent range, which needs ~10^4 of spread, not 40x.
+    //
+    // Kept, and on, because it costs nothing at inference (the residual folds into the
+    // bias add) and it does bound the pathological case a merged or heavily-baked
+    // checkpoint could still produce. It is insurance, not the quality lever --
+    // fp8_act_headroom below is the lever.
     bool  fp8_per_channel       = true;
     // Keep the FFN down-projection (mlp.layer2, ffn->dim) in bf16. Published W8A8 recipes
     // for diffusion transformers single this layer class out as the dominant "high
@@ -26,6 +34,17 @@ struct AnimaTuning {
     // gives up ~12% of the fp8 weight saving on the DiT for the layer most likely to be
     // the one that hurts.
     bool  fp8_protect_ffn_down  = true;
+    // Headroom multiplier on the frozen activation scale. THIS is the quality fix.
+    // The frozen scale clamps anything above the one calibration generation, costing
+    // 7-15x the fp8 noise floor when a job runs 4-8x hotter. Padding the scale removes
+    // that cliff for free, because e4m3 is floating point and the padding comes out of
+    // unused exponent range, not mantissa bits. Measured flat 1x-8x at headroom 8.
+    // 1.0 disables (the old clipping behaviour).
+    float fp8_act_headroom      = 8.0f;
+    // Per-call activation amax instead of the padded frozen scale. Equivalent quality,
+    // but it measured +13% on a large MLP and +85% on a small projection because of the
+    // reduction and the extra kernel launches. Left available for A/B, not the default.
+    bool  fp8_dynamic_act       = false;
     bool  cfg_interval_enabled  = true;    // guidance-interval CFG skip (middle step-fraction only)
     bool  fbcache_enabled       = true;    // First-Block-Cache block-skip
     float fbcache_threshold     = 0.15f;   // FBCache relative-L1 skip threshold
@@ -58,6 +77,8 @@ struct SdxlTuning {
     bool fp8_enabled          = false;  // promote UNet transformer linears to fp8 E4M3
     bool fp8_per_channel      = true;   // per-output-channel weight scales
     bool fp8_protect_ffn_down = true;   // keep ff.net.2 (FFN down-proj) in bf16
+    float fp8_act_headroom    = 8.0f;   // padding on the frozen activation scale (see AnimaTuning)
+    bool fp8_dynamic_act      = false;  // per-call activation amax instead (slower, same quality)
 };
 
 struct RuntimeTuning {

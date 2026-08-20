@@ -482,16 +482,45 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // No .item() anywhere, so this costs one amax reduction and no
             // host sync; it is also strictly more accurate than a frozen scale
             // because nothing ever clamps at 448.
-            auto amax = x.abs().amax().to(torch::kFloat32).reshape({1});
+            // FUSED abs-max reduction, not x.abs().amax().
+            //
+            // x.abs() materialises a full-size |x| temporary and amax then reads it back:
+            // three passes over the activation plus an allocation, where the reduction
+            // needs one. Measured on a 4096x2048 activation into a 640-wide projection
+            // that chain made the dynamic scale cost +91% against the frozen path -- and
+            // the GEMM it was guarding is 0.15 ms. at::norm(x, inf) is the same maximum
+            // through a fused reduction kernel. Same trap, same fix, as the ~10-op ATen
+            // chain that made the NVFP4 checkpoint run 2.2x slower than the fp8 one
+            // before nvfp4_quant.cu replaced it (see that file's header).
+            auto amax = at::norm(x, std::numeric_limits<double>::infinity())
+                            .to(torch::kFloat32).reshape({1});
             x_scale = amax.clamp_min(1e-12f) / static_cast<float>(foxburrow::fp8::kE4M3Max);
-            x_fp8 = (x / x_scale)
+            // Multiply by the reciprocal rather than divide by the scale, so this is the
+            // SAME fused mul->clamp->cast chain the frozen path runs and the only
+            // remaining difference between the two is the reduction above.
+            auto inv = static_cast<float>(foxburrow::fp8::kE4M3Max) / amax.clamp_min(1e-12f);
+            x_fp8 = x.mul(inv)
                         .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
                         .to(torch::kFloat8_e4m3fn);
         } else if (load_calibrating_()) {
-            auto amax = x.abs().amax().to(torch::kFloat32);          // scalar reduction (calib only)
+            auto amax = at::norm(x, std::numeric_limits<double>::infinity())
+                            .to(torch::kFloat32);                    // fused reduction (calib only)
             float s = amax.item<float>() / static_cast<float>(foxburrow::fp8::kE4M3Max);
             if (!(s > 0.0f)) s = 1.0f;
             record_act_scale_max_(s);   // CAS-max: two lanes both RMW this
+            // AUTO-FREEZE after this one calibration forward, with headroom.
+            //
+            // The .item() above is a blocking host sync, so staying in calibration is
+            // expensive per forward, per layer, forever -- which is exactly what SDXL
+            // did, having no pipeline hook to call finalize_fp8_calibration(). One
+            // synced forward at load, then the fast path for the rest of the module's
+            // life, is the right shape for any caller that has nowhere to put a
+            // finalize. Anima still calls finalize explicitly (it persists the scale to
+            // RAM across evictions); this makes that call idempotent rather than
+            // required.
+            if (act_headroom_ > 1.0f) {
+                freeze_act_scale_with_headroom_();
+            }
             x_scale = torch::full({1}, s, torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
             x_fp8 = (x.to(torch::kFloat32) / x_scale)
                         .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
@@ -646,8 +675,16 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             adopt8(weight_fp8,   w8);
             adopt8(weight_scale, ws);
         }
-        // Registered on the first per-channel quantise. A module that was previously
-        // quantised per-tensor and is re-quantised per-channel registers it here.
+        // Registered on the first per-channel quantise; adopted in place on a reload of
+        // the same module object.
+        //
+        // There is deliberately NO "was per-tensor, now per-channel" transition here. The
+        // fp8_gemm_ early-return above makes this function a no-op on an already-quantised
+        // module, so a mode FLIP in place is unreachable by construction -- every caller
+        // quantises a freshly built module (Anima rebuilds the whole DiT on a cold load,
+        // SDXL materialises a new per-card copy), and a reload recomputes the residual
+        // from the live bf16 weight rather than inheriting a stale one. Code for a
+        // transition that cannot happen would only be code nobody can test.
         if (rowwise) {
             if (!fp8_res_registered_) {
                 weight_scale_res = register_buffer("weight_scale_res", wr);
@@ -655,23 +692,71 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             } else {
                 adopt8(weight_scale_res, wr);
             }
-        } else if (weight_scale_res.defined()) {
-            // Re-quantised per-tensor after a per-channel pass: neutralise the residual
-            // rather than leave a stale one that fp8_forward would still apply.
-            weight_scale_res.set_data(torch::ones_like(weight_scale_res));
         }
         weight_scale_host = static_cast<float>(S);
         fp8_gemm_ = true;
         set_calibrating_(load_act_scale_() <= 0.0f);
         weight.set_data(torch::empty({0}, torch::TensorOptions().dtype(weight.scalar_type()).device(dev)));
     }
+    // DYNAMIC per-call activation scale instead of the frozen calibrated one.
+    //
+    // The frozen path records ONE generation's activation amax, freezes it, caches it in
+    // RAM keyed by (payload|arch) and reuses it for the life of the daemon. Every later
+    // forward then does (x / frozen).clamp(-448, 448) -- so any job whose activations run
+    // larger than that one calibration generation has its outliers CLIPPED, silently, and
+    // keeps being clipped until the daemon restarts. Measured (tools/fp8_scale_check,
+    // median column error against a bf16 reference):
+    //
+    //     inference vs calibration      frozen      dynamic
+    //     same                          0.0377      0.0376
+    //     2x                            0.0542      0.0377
+    //     4x                            0.2768      0.0375
+    //     8x                            0.5677      0.0376
+    //
+    // Dynamic is flat because nothing ever clamps. It costs one extra read of the
+    // activation (an amax reduction) on top of the quantise pass it already does, and no
+    // host sync. That is the trade: a few percent of one stage against a cliff that,
+    // once a model calibrates on an unrepresentative first generation, is permanent.
+    void set_fp8_dynamic_act(bool on) { fp8_dynamic_ = on; if (on) set_calibrating_(false); }
+
     // Apply a persisted (RAM) activation scale — skips calibration on an evicted+reloaded DiT.
     void set_fp8_act_scale(float s) {
         std::atomic_ref<float>(act_scale_host_).store(s, std::memory_order_relaxed);
         set_calibrating_(false);
     }
+    // HEADROOM on the frozen activation scale — the fix for the clipping cliff, and the
+    // reason the frozen path can stay.
+    //
+    // The frozen scale is fast precisely because it is a host float: one fused
+    // mul->clamp->cast, no reduction, no extra launches. Its only defect is that it
+    // CLAMPS anything above the calibrated max, and the calibration is one generation
+    // that may not represent the next prompt, resolution or CFG. Padding the scale fixes
+    // that, and for e4m3 it is FREE: fp8 is floating point, so scaling the tensor down
+    // 8x walks values down the EXPONENT and costs no mantissa precision. (This is the
+    // same property that makes per-channel weight scaling a no-op here -- an int8
+    // quantiser could not do this, because there the padding would eat real levels.)
+    //
+    // Measured, median column error against a bf16 reference, activations run N x hotter
+    // than the calibration generation (tools/fp8_scale_check):
+    //
+    //     N x        frozen    frozen+8x    dynamic
+    //     1          0.0378      0.0378      0.0376
+    //     2          0.0537      0.0377      0.0376
+    //     4          0.2848      0.0377      0.0375
+    //     8          0.5655      0.0376      0.0375
+    //
+    // Flat, matching dynamic, at the frozen path's cost -- where dynamic itself measured
+    // +13% on a large MLP and +85% on a small projection.
+    void set_fp8_act_headroom(float h) { act_headroom_ = (h > 1.0f) ? h : 1.0f; }
+
     // Freeze the recorded calibration scale (end of the first gen). Returns the RAM scale.
-    float finalize_fp8_calibration() { set_calibrating_(false); return load_act_scale_(); }
+    // Idempotent: the calibration forward may already have auto-frozen it, in which case
+    // the headroom is already applied and must not be applied twice.
+    float finalize_fp8_calibration() {
+        if (load_calibrating_()) freeze_act_scale_with_headroom_();
+        set_calibrating_(false);
+        return load_act_scale_();
+    }
     bool  is_fp8()        const { return fp8_gemm_; }
     bool  fp8_calibrating() const { return load_calibrating_(); }
     float fp8_act_scale() const { return load_act_scale_(); }
@@ -688,6 +773,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     }
     void set_calibrating_(bool v) {
         std::atomic_ref<bool>(fp8_calibrating_).store(v, std::memory_order_relaxed);
+    }
+    // Multiply the recorded scale by the headroom ONCE and leave calibration. Everything
+    // downstream (act_scale_host_, the value Anima persists to RAM and reloads through
+    // set_fp8_act_scale) then carries the padded scale, so nothing multiplies twice.
+    void freeze_act_scale_with_headroom_() {
+        std::atomic_ref<float> ref(act_scale_host_);
+        float cur = ref.load(std::memory_order_relaxed);
+        if (cur > 0.0f) ref.store(cur * act_headroom_, std::memory_order_relaxed);
+        set_calibrating_(false);
     }
     void record_act_scale_max_(float s) {
         std::atomic_ref<float> ref(act_scale_host_);
@@ -901,6 +995,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool  fp8_calibrating_ = false;   // first-gen dynamic-scale calibration in progress
     bool  fp8_dynamic_     = false;   // per-call device-side activation scale
     float act_scale_host_  = 0.0f;    // RAM source of truth (eviction-safe)
+    // Multiplier applied ONCE when the calibrated scale is frozen. >1 trades
+    // unused e4m3 exponent range (free) for immunity to a job running hotter than
+    // the calibration generation (a cliff). See set_fp8_act_headroom.
+    float act_headroom_    = 8.0f;
     // (act_scale_dev_ DELETED — a device-side cache of the above, written by
     //  whichever lane found it undefined and read by the other with no ordering
     //  between their streams. It is now built on the current stream per call:

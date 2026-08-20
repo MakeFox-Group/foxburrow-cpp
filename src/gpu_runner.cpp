@@ -724,14 +724,53 @@ void GpuRunner::loop() {
                 // finalize row would be lost if ordered after. PURE compute = stage wall time minus the
                 // component-load time that ran inside it (loads publish their own LOAD_* rows via
                 // ComponentLoadScope). Clamp so an OOM-retried stage (loads counted twice) can't go < 0.
-                const std::int64_t load_ms = foxburrow::stage_load_total_ms();
+                const std::int64_t wall_ms = std::max<std::int64_t>(0, t1_wall - t0_wall);
+                std::int64_t load_ms = foxburrow::stage_load_total_ms();
                 // Contention and VRAM waits come out too — see the audit above.
                 // Without this, a stage that merely landed behind another job
                 // reports that other job's runtime as its own compute.
-                const std::int64_t wait_ms =
+                std::int64_t wait_ms =
                     foxburrow::stage_vram_wait_ms() + overlap_ms;
+
+                // THE PARTS MUST NOT EXCEED THE WHOLE.
+                //
+                // vram-wait and card contention are measured independently and
+                // routinely cover the SAME milliseconds: a stage blocked inside
+                // ensure_vram while another stage holds the card is, at the same
+                // instant, both "waiting for VRAM" and "sharing the card". Adding
+                // them double-counts that overlap. Component loads can overlap
+                // both, and an OOM-retried stage counts its loads twice.
+                //
+                // Left unclamped this is not merely a cosmetic log defect. comp_ms
+                // clamps to 0, and the row published below spans
+                // [t1_wall - comp_ms, t1_wall] — so the stage lands in queue_stages
+                // with started_at == ended_at: duration_ms 0, and a zero-width
+                // window for the GPU/CPU energy lookup, which then reports no
+                // energy for a stage that genuinely burned some. Observed on
+                // glucose 2026-08-19:
+                //   h3_image_encode billed 6038ms wall = 0ms compute
+                //                        + 736ms load + 6037ms contention
+                //   (736 + 6037 = 6773 > 6038)
+                //
+                // The audit comment above records the same symptom being fixed
+                // once before, for the contention CLOCK. This is the remaining
+                // path to it.
+                //
+                // Load is preserved first because it is directly measured against
+                // its own scope and cannot overlap itself; wait takes whatever
+                // wall time is left. The anomaly is logged rather than silently
+                // absorbed, so a future double-count is visible instead of just
+                // producing suspiciously round compute figures.
+                if (load_ms + wait_ms > wall_ms) {
+                    spdlog::debug("[gpu-{}] stage {} timing overlap: wall={}ms but "
+                                  "load={}ms + wait={}ms = {}ms; clamping wait",
+                                  lane_.index(), stage.op_tag(), wall_ms,
+                                  load_ms, wait_ms, load_ms + wait_ms);
+                    load_ms = std::min(load_ms, wall_ms);
+                    wait_ms = wall_ms - load_ms;
+                }
                 const std::int64_t comp_ms =
-                    std::max<std::int64_t>(0, (t1_wall - t0_wall) - load_ms - wait_ms);
+                    std::max<std::int64_t>(0, wall_ms - load_ms - wait_ms);
                 if (wait_ms > 0) {
                     spdlog::info("[gpu-{}] stage {} billed {:.0f}ms wall = {}ms compute "
                                  "+ {}ms load + {}ms contention/vram-wait",

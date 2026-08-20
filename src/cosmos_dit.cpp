@@ -613,19 +613,27 @@ void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
         if (it != fp8_calib_store().end() && it->second.size() == layers.size())
             scales = it->second;
     }
-    const bool have = !scales.empty();
     const auto& at_ = foxburrow::runtime_tuning().anima;
+    // DYNAMIC activation scaling makes the whole calibration apparatus moot: there is no
+    // frozen number to reuse, so nothing to preload and nothing to freeze. Skip the RAM
+    // store entirely rather than maintain a value no forward will read.
+    const bool have = !at_.fp8_dynamic_act && !scales.empty();
     for (size_t i = 0; i < layers.size(); ++i) {
         if (have) layers[i]->set_fp8_act_scale(scales[i]);   // preload → skip calibration
+        layers[i]->set_fp8_act_headroom(at_.fp8_act_headroom);
         layers[i]->quantize_to_fp8(at_.fp8_per_channel);     // weight→fp8 (calibrating iff no preload)
+        if (at_.fp8_dynamic_act) layers[i]->set_fp8_dynamic_act(true);
     }
-    fp8_needs_calib_ = !have;
+    fp8_needs_calib_ = !at_.fp8_dynamic_act && !have;
     spdlog::info("[anima] fp8 promoted {} projections (arch sm_{}) — {} weight scales, "
-                 "FFN down-proj {} — {}",
+                 "FFN down-proj {}, activation scale {} — {}",
                  layers.size(), arch,
                  at_.fp8_per_channel ? "PER-CHANNEL" : "per-tensor",
                  at_.fp8_protect_ffn_down ? "PROTECTED (bf16)" : "quantised",
-                 have ? "reused RAM calibration" : "calibrating on first gen");
+                 at_.fp8_dynamic_act ? "DYNAMIC (per call)" : "frozen + headroom",
+                 at_.fp8_dynamic_act ? "no calibration needed"
+                                     : (have ? "reused RAM calibration"
+                                             : "calibrating on first gen"));
 }
 
 void AnimaDiTImpl::finalize_fp8_calibration() {

@@ -333,6 +333,7 @@ add_library(foxburrow_core STATIC
     src/runtime_tuning.cpp
     src/fused_norm.cu
     src/nf4_kernel.cu
+    src/fp8_quant.cu
     src/nvfp4_quant.cu
     src/rgb_to_nv12.cu
     src/sage/fused/fused.cu

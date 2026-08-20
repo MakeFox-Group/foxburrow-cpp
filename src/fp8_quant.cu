@@ -1,0 +1,172 @@
+// Fused fp8 (E4M3) activation quantisation. See fp8_quant.hpp for why this replaced an
+// ATen chain, and nvfp4_quant.cu for the same story told about NVFP4.
+
+#include <torch/types.h>
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
+#include "foxburrow/fp8_quant.hpp"
+
+namespace foxburrow::fp8 {
+
+namespace {
+
+constexpr float kE4M3Max = 448.0f;
+constexpr int   kThreads = 256;
+
+// Widen either half type to float. Templated rather than overloaded on a generic T so a
+// wrong instantiation is a compile error instead of a silent reinterpret.
+__device__ __forceinline__ float widen(const __nv_bfloat16& v) { return __bfloat162float(v); }
+__device__ __forceinline__ float widen(const __half& v)        { return __half2float(v); }
+
+__device__ __forceinline__ __nv_fp8_storage_t to_e4m3(float v) {
+    // SATFINITE clamps to +-448 in hardware, which is exactly what the .clamp() in the
+    // old chain did, so the clamp is not a separate step here.
+    return __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+}
+
+// ---- static scale: one pass, grid-stride ------------------------------------------
+template <typename T>
+__global__ void quant_static_kernel(const T* __restrict__ x,
+                                    __nv_fp8_storage_t* __restrict__ out,
+                                    float inv, int64_t n) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        out[i] = to_e4m3(widen(x[i]) * inv);
+}
+
+// ---- dynamic: fused abs-max, then quantise with a device-side scale ----------------
+//
+// NO EARLY RETURN BEFORE THE WARP REDUCTION. This is the bug nvfp4_quant.cu's
+// blockamax_kernel documents at length and paid for: a thread that returns early has
+// exited, and __shfl_down_sync naming it in a full mask is undefined behaviour. The
+// result there was not a crash but a too-large amax, every activation quantised toward
+// zero, and a finite, plausible, wrong latent. Inactive lanes carry 0.0 instead, which
+// is the identity for a max over non-negative magnitudes, and every lane reaches the
+// shuffle.
+template <typename T>
+__global__ void amax_kernel(const T* __restrict__ x, int* __restrict__ gmax_bits, int64_t n) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    float a = 0.0f;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        a = fmaxf(a, fabsf(widen(x[i])));
+    for (int off = 16; off > 0; off >>= 1)
+        a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, off));
+    // amax is non-negative, so the int reinterpretation preserves ordering and atomicMax
+    // on the bit pattern is a correct max on the float.
+    if ((threadIdx.x & 31) == 0)
+        atomicMax(gmax_bits, __float_as_int(a));
+}
+
+__global__ void scale_from_amax_kernel(const int* __restrict__ gmax_bits,
+                                       float* __restrict__ scale,
+                                       float* __restrict__ inv) {
+    const float gmax = fmaxf(__int_as_float(*gmax_bits), 1e-12f);
+    const float s    = gmax / kE4M3Max;
+    *scale = s;
+    *inv   = kE4M3Max / gmax;      // == 1/s, computed without a second division
+}
+
+template <typename T>
+__global__ void quant_dynamic_kernel(const T* __restrict__ x,
+                                     __nv_fp8_storage_t* __restrict__ out,
+                                     const float* __restrict__ inv, int64_t n) {
+    const float k = *inv;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        out[i] = to_e4m3(widen(x[i]) * k);
+}
+
+int blocks_for(int64_t n) {
+    const int64_t want = (n + kThreads - 1) / kThreads;
+    return (int)(want < 1 ? 1 : (want > 65535 ? 65535 : want));   // grid-stride handles the rest
+}
+
+at::Tensor make_out(const at::Tensor& x) {
+    return at::empty(x.sizes(), x.options().dtype(at::kFloat8_e4m3fn));
+}
+
+void check_in(const at::Tensor& x) {
+    TORCH_CHECK(x.is_cuda(), "fp8 quantise: input must be CUDA");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kHalf,
+                "fp8 quantise: input must be bf16 or fp16, got ", x.scalar_type());
+}
+
+}  // namespace
+
+at::Tensor quantize_static(const at::Tensor& x_in, float inv_scale) {
+    check_in(x_in);
+    auto x = x_in.contiguous();
+    auto out = make_out(x);
+    const int64_t n = x.numel();
+    if (n == 0) return out;
+    const c10::cuda::CUDAGuard g(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int blocks = blocks_for(n);
+    if (x.scalar_type() == at::kBFloat16) {
+        quant_static_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()),
+            reinterpret_cast<__nv_fp8_storage_t*>(out.data_ptr()), inv_scale, n);
+    } else {
+        quant_static_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __half*>(x.const_data_ptr()),
+            reinterpret_cast<__nv_fp8_storage_t*>(out.data_ptr()), inv_scale, n);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+DynQuant quantize_dynamic(const at::Tensor& x_in) {
+    check_in(x_in);
+    auto x = x_in.contiguous();
+    auto out = make_out(x);
+    auto f32 = x.options().dtype(at::kFloat);
+    auto scale = at::empty({1}, f32);
+    if (x.numel() == 0) { scale.fill_(1.0f); return {out, scale}; }
+
+    const c10::cuda::CUDAGuard g(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int64_t n = x.numel();
+    const int blocks = blocks_for(n);
+
+    // gmax and inv live on device for the whole sequence; nothing crosses to the host.
+    auto gmax = at::zeros({1}, x.options().dtype(at::kInt));
+    auto inv  = at::empty({1}, f32);
+
+    if (x.scalar_type() == at::kBFloat16) {
+        amax_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()),
+            gmax.data_ptr<int>(), n);
+    } else {
+        amax_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __half*>(x.const_data_ptr()),
+            gmax.data_ptr<int>(), n);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    scale_from_amax_kernel<<<1, 1, 0, stream>>>(
+        gmax.const_data_ptr<int>(), scale.data_ptr<float>(), inv.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (x.scalar_type() == at::kBFloat16) {
+        quant_dynamic_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()),
+            reinterpret_cast<__nv_fp8_storage_t*>(out.data_ptr()),
+            inv.const_data_ptr<float>(), n);
+    } else {
+        quant_dynamic_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+            reinterpret_cast<const __half*>(x.const_data_ptr()),
+            reinterpret_cast<__nv_fp8_storage_t*>(out.data_ptr()),
+            inv.const_data_ptr<float>(), n);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out, scale};
+}
+
+}  // namespace foxburrow::fp8

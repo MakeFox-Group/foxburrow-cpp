@@ -588,6 +588,77 @@ int main() {
         }
     }
 
+    // ---------------------------------------------------------------------------
+    // PART 6 — WHY fp8 IS SLOWER ON SDXL, MEASURED AGAINST PLAIN bf16.
+    //
+    // Every other benchmark in this file compares fp8 variants to EACH OTHER, which is
+    // how a 75% end-to-end regression got missed: nothing here ever asked whether fp8
+    // beats the at::linear it replaces. This does.
+    //
+    // The shapes are the real SDXL UNet transformer linears at 832x1216 (latent
+    // 104x152), batch 2 for CFG. SDXL puts its transformer blocks at the /2 and /4
+    // levels, so the token counts are LARGE and the channel dims are SMALL -- the
+    // opposite of the tall-skinny GEMMs fp8 is good at. The activation quantise is
+    // O(M*K) and the GEMM is O(M*K*N), so as N shrinks the quantise stops being
+    // amortised and starts being the bill.
+    std::printf("\n\nfp8 vs plain bf16 on REAL SDXL UNet linear shapes\n"
+                "(832x1216, batch 2 for CFG; median of 50 after 10 warmup)\n\n");
+    std::printf("%-34s %10s %10s %9s\n", "layer (M x K -> N)", "bf16 ms", "fp8 ms", "fp8 vs bf16");
+
+    struct Shape { const char* name; int64_t M, K, N; };
+    const Shape shapes[] = {
+        // /2 level: 52x76 = 3952 tokens x2 (CFG) = 7904, dim 640
+        {"attn /2   (7904, 640->640)",   7904,  640,  640},
+        {"ff.geglu /2 (7904, 640->5120)",7904,  640, 5120},
+        {"ff.out  /2 (7904, 2560->640)", 7904, 2560,  640},
+        // /4 level: 26x38 = 988 tokens x2 = 1976, dim 1280
+        {"attn /4   (1976, 1280->1280)", 1976, 1280, 1280},
+        {"ff.geglu /4 (1976,1280->10240)",1976,1280,10240},
+        {"ff.out  /4 (1976, 5120->1280)",1976, 5120, 1280},
+        // cross-attn K/V run on the 77-token prompt: tiny M, the worst case for fp8.
+        {"xattn kv  (154, 2048->640)",    154, 2048,  640},
+    };
+
+    double tot_bf16 = 0, tot_fp8 = 0;
+    for (const auto& sh : shapes) {
+        torch::NoGradGuard ng;
+        auto w = outlier_rowed_weight(sh.N, sh.K, dev).to(torch::kBFloat16);
+        auto x = (torch::randn({sh.M, sh.K}, torch::TensorOptions()
+                                                 .dtype(torch::kFloat32).device(dev)) * 0.5)
+                     .to(torch::kBFloat16);
+        auto bench = [&](auto&& fn) {
+            for (int i = 0; i < 10; ++i) fn();
+            torch::cuda::synchronize();
+            std::vector<double> t; t.reserve(50);
+            for (int i = 0; i < 50; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                fn();
+                torch::cuda::synchronize();
+                t.push_back(std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count());
+            }
+            std::sort(t.begin(), t.end());
+            return t[t.size() / 2];
+        };
+
+        const double ms_bf16 = bench([&] { (void)at::linear(x, w, torch::Tensor{}); });
+
+        foxburrow::nn::Linear lin(sh.K, sh.N, false);
+        lin->to(dev);
+        lin->weight.set_data(w.clone());
+        lin->quantize_to_fp8(false);
+        (void)lin->forward(x);
+        lin->finalize_fp8_calibration();
+        const double ms_fp8 = bench([&] { (void)lin->forward(x); });
+
+        tot_bf16 += ms_bf16; tot_fp8 += ms_fp8;
+        std::printf("%-34s %10.4f %10.4f %8.2fx%s\n", sh.name, ms_bf16, ms_fp8,
+                    ms_bf16 > 0 ? ms_fp8 / ms_bf16 : 0.0,
+                    ms_fp8 > ms_bf16 ? "  SLOWER" : "  faster");
+    }
+    std::printf("%-34s %10.4f %10.4f %8.2fx\n", "TOTAL", tot_bf16, tot_fp8,
+                tot_bf16 > 0 ? tot_fp8 / tot_bf16 : 0.0);
+
     std::printf("\n%s\n", ok ? "fp8_scale_check: PASS"
                              : "fp8_scale_check: FAIL");
     return ok ? 0 : 1;

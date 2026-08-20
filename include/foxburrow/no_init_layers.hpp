@@ -23,6 +23,7 @@
 // GPU via set_data(), then the safetensors loader writes real weights there.
 
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
@@ -562,26 +563,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // No .item() anywhere, so this costs one amax reduction and no
             // host sync; it is also strictly more accurate than a frozen scale
             // because nothing ever clamps at 448.
-            // FUSED abs-max reduction, not x.abs().amax().
-            //
-            // x.abs() materialises a full-size |x| temporary and amax then reads it back:
-            // three passes over the activation plus an allocation, where the reduction
-            // needs one. Measured on a 4096x2048 activation into a 640-wide projection
-            // that chain made the dynamic scale cost +91% against the frozen path -- and
-            // the GEMM it was guarding is 0.15 ms. at::norm(x, inf) is the same maximum
-            // through a fused reduction kernel. Same trap, same fix, as the ~10-op ATen
-            // chain that made the NVFP4 checkpoint run 2.2x slower than the fp8 one
-            // before nvfp4_quant.cu replaced it (see that file's header).
-            auto amax = at::norm(x, std::numeric_limits<double>::infinity())
-                            .to(torch::kFloat32).reshape({1});
-            x_scale = amax.clamp_min(1e-12f) / static_cast<float>(foxburrow::fp8::kE4M3Max);
-            // Multiply by the reciprocal rather than divide by the scale, so this is the
-            // SAME fused mul->clamp->cast chain the frozen path runs and the only
-            // remaining difference between the two is the reduction above.
-            auto inv = static_cast<float>(foxburrow::fp8::kE4M3Max) / amax.clamp_min(1e-12f);
-            x_fp8 = x.mul(inv)
-                        .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
-                        .to(torch::kFloat8_e4m3fn);
+            // NATIVE FUSED KERNEL — a device-side abs-max then a single quantise pass,
+            // no temporaries and no host sync. See fp8_quant.hpp for what this replaced
+            // and why an ATen chain here is not a small cost.
+            auto q = foxburrow::fp8::quantize_dynamic(x);
+            x_fp8   = q.x_fp8;
+            x_scale = q.scale;
         } else if (load_calibrating_()) {
             auto amax = at::norm(x, std::numeric_limits<double>::infinity())
                             .to(torch::kFloat32);                    // fused reduction (calib only)
@@ -609,9 +596,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 set_calibrating_(false);
             }
             x_scale = torch::full({1}, s, torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
-            x_fp8 = (x.to(torch::kFloat32) / x_scale)
-                        .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
-                        .to(torch::kFloat8_e4m3fn);
+            x_fp8 = foxburrow::fp8::quantize_static(x, 1.0f / s);
         } else {
             // Built on the CURRENT stream every call, NOT cached on the module.
             //
@@ -645,8 +630,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             x_scale = torch::full({1}, host_scale,
                 torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
             const float inv = host_scale > 0.0f ? 1.0f / host_scale : 1.0f;
-            x_fp8 = x.mul(inv).clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
-                        .to(torch::kFloat8_e4m3fn);                  // single bf16 pass → fp8
+            // ONE fused kernel: widen, scale, saturate, convert. The mul->clamp->cast
+            // ATen chain this replaced was three kernels and two full-size temporaries,
+            // executed once per promoted linear per forward (~25k times for a 20-step
+            // SDXL job at 630 linears).
+            x_fp8 = foxburrow::fp8::quantize_static(x, inv);
         }
         // PER-CHANNEL EPILOGUE. weight_scale_res holds r_n = s_n / S (see quantize_to_fp8).
         // When it is present the GEMM has only applied the scalar head S, so the residual

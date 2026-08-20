@@ -1,0 +1,49 @@
+#pragma once
+
+// Fused activation quantisation for the native fp8 (E4M3) GEMM path.
+//
+// WHY THIS EXISTS. fp8_forward used to quantise its activation with an ATen chain:
+//
+//     x_fp8 = x.mul(inv).clamp(-448, 448).to(kFloat8_e4m3fn);
+//
+// which is three kernels and two full-size temporaries per call, on top of whatever
+// the reduction costs on the dynamic path. That is per LINEAR, per forward: an SDXL
+// UNet promotes 630 of them and runs 40 forwards for a 20-step CFG job, so the chain
+// executes ~25k times per image, each pass reading and writing the whole activation.
+//
+// It is the same trap, in the same codebase, that nvfp4_quant.cu was written to get out
+// of — its header records that the equivalent ATen chain "was the whole reason the
+// NVFP4 checkpoint ran 2.2x SLOWER than the fp8 one instead of faster". The fp8 path
+// simply had not been given the same treatment yet.
+//
+// These kernels do it in ONE pass over the activation (two on the dynamic path: a fused
+// abs-max reduction, then the quantise), with no intermediate tensors and no host sync.
+//
+// DTYPE: bf16 and fp16 inputs are both supported and BOTH matter — the DiT families run
+// bf16, SDXL runs fp16. Arithmetic is done in fp32 regardless, which is if anything
+// more accurate than the old chain's bf16-precision multiply; against e4m3's 3 mantissa
+// bits the difference is far below one ulp of the result.
+//
+// MULTI-ARCH: plain CUDA cores plus the cuda_fp8.h conversion intrinsics only, so this
+// builds and runs across CMAKE_CUDA_ARCHITECTURES (86/89/120) rather than needing
+// Blackwell — the same portability constraint nvfp4_w4a16.cu documents.
+
+#include <torch/types.h>
+
+namespace foxburrow::fp8 {
+
+// Quantise with a KNOWN scale (the frozen, headroom-padded calibration scale).
+// `inv_scale` is 448/scale, passed by value as a host float — no device round trip.
+// Returns a contiguous Float8_e4m3fn tensor with x's shape.
+at::Tensor quantize_static(const at::Tensor& x, float inv_scale);
+
+struct DynQuant {
+    at::Tensor x_fp8;    // Float8_e4m3fn, x's shape
+    at::Tensor scale;    // (1,) float32 — amax/448, on x's device
+};
+
+// Quantise with a per-call amax, computed ENTIRELY on device: a fused abs-max reduction
+// then a fused quantise. No .item(), so no host sync anywhere on this path.
+DynQuant quantize_dynamic(const at::Tensor& x);
+
+}  // namespace foxburrow::fp8

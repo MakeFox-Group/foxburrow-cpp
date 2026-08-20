@@ -533,6 +533,15 @@ target_compile_options(fp8_scale_check PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
+# nvfp4_sdxl_probe — exploratory, not a guard: what NVFP4 would do for SDXL's
+# shapes on this card. Always exits 0; fp8_scale_check is the gate.
+add_executable(nvfp4_sdxl_probe tools/nvfp4_sdxl_probe.cpp)
+target_link_libraries(nvfp4_sdxl_probe PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 # convrot_check — the int8-ConvRot row quantiser's two kernels (whole-row smem
 # fast path vs the grouped large-K path) must be byte-identical, and both must
 # match a scalar reference. Needs a CUDA device; links the core like layout_check.

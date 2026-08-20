@@ -26,6 +26,7 @@
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/broker.hpp"
+#include "foxburrow/band_hint.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/fp8_calib_cache.hpp"
 #include <ATen/cuda/CUDAContextLight.h>
@@ -691,6 +692,12 @@ int main(int argc, char** argv) {
                     std::filesystem::create_directories(cdir, _ec);
                     foxburrow::fp8::set_calib_cache_dir(cdir);
                     spdlog::info("[fp8] calibration cache: {}", cdir.string());
+                    // Same directory, same reason: a number we measure once and
+                    // want back after a restart. MUST be set before carve_all()
+                    // further down, which reads it to size the weights band --
+                    // an unset dir makes band_hint_get return 0 and the carve
+                    // silently falls back to capacity/8, which is the bug.
+                    foxburrow::set_band_hint_dir(cdir);
                 }
             }
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;

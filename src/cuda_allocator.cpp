@@ -1,6 +1,7 @@
 // cuda_allocator.cpp — the libtorch binding. Policy lives in cuda_arena.cpp.
 
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/band_hint.hpp"
 
 #include "foxburrow/lane_heap.hpp"   // P6 §5.5 shadow replay
 #include "foxburrow/ledger.hpp"   // P1 shadow: every arena mint/free mirrored
@@ -1984,6 +1985,32 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             spdlog::info("[fb-carve] dev={} pinned-tagger floors: pool {} MiB, "
                          "weights band {} MiB",
                          dev, req.pool_reserve >> 20, req.weights_band >> 20);
+        }
+
+        // MEASURED WEIGHTS BAND. Everything above pins the band for a card
+        // whose ROLE implies a known resident set (video's DiT, the tagger's
+        // JTP-3). Every other card fell through to Arena::carve's `between / 8`
+        // -- a fraction of CAPACITY, sizing a quantity the MODEL decides. On
+        // the glucose 5070 that gave weights=1206 MiB against a CLIP-G of 1325,
+        // so no component could sit in the band at all: they spilled into the
+        // middle as slots, fragmented the space activations allocate from, and
+        // a 577 MiB VAE-decode allocation then had to evict a whole 1326 MiB
+        // CLIP-G to find a run -- five times in ninety seconds, once taking a
+        // 4898 MiB UNet instead. The band was never too small to HOLD the
+        // models, only too small to keep them out of the activation space.
+        //
+        // band_hint carries the previous run's MEASURED resident weight set for
+        // this exact card (the planner's `live` p95 — 4797 MiB on that 5070).
+        // A floor, never a cap: max() keeps a video or tagger card's larger
+        // role-based band, and 0 (first boot on new hardware, or no [dirs]
+        // cache) falls through to the old behaviour untouched.
+        if (const std::size_t hint =
+                foxburrow::band_hint_get(foxburrow::cuda_uuid_string(dev));
+            hint > req.weights_band) {
+            spdlog::info("[fb-carve] dev={} weights band from MEASURED working "
+                         "set: {} MiB (was {} MiB)",
+                         dev, hint >> 20, req.weights_band >> 20);
+            req.weights_band = hint;
         }
 
         void* base = nullptr;

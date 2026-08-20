@@ -13,6 +13,7 @@
 
 #include "foxburrow/planner_shadow.hpp"
 
+#include "foxburrow/band_hint.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/profile_store.hpp"
@@ -355,6 +356,7 @@ void planner_note_stage_watermark(int device, const char* family,
     if (peak_bytes == 0 || peak_bytes < live_bytes) return;
 
     const std::size_t ws = peak_bytes - live_bytes;
+    std::size_t weights_p95 = 0, nsamples = 0;
     {
         std::lock_guard<std::mutex> lk(g_ws_mu);
         auto& st = g_ws[gate_key(device, family)];
@@ -365,7 +367,24 @@ void planner_note_stage_watermark(int device, const char* family,
         if (live_bytes > 0) st.weights.push(live_bytes);
         st.workspace.push(ws);
         ++st.samples;
+        weights_p95 = st.weights.p95();
+        nsamples    = st.samples;
     }
+
+    // CARRY THE WEIGHT SET TO THE NEXT CARVE. Arena::carve sizes the weights
+    // band as `between / 8` for any card that is not video or pinned-tagger --
+    // 1206 MiB on the glucose 5070, which is less than one SDXL CLIP-G. Every
+    // component then lands in the middle as a slot and fragments the space the
+    // activations allocate from, until a 577 MiB decode allocation cannot find
+    // a run and the allocator evicts a 1326 MiB CLIP-G to make one (five times
+    // in ninety seconds, 2026-08-20). The band was never too small to hold the
+    // models, only too small to keep them out of the activation space.
+    //
+    // Carve happens before any load, so this measurement cannot be taken then
+    // -- it has to be remembered from the run before. Keyed by UUID, never by
+    // index: cuda:0 was the 5090 this morning and the 5070 this afternoon.
+    if (nsamples >= 16 && weights_p95 > 0)
+        band_hint_note(cuda_uuid_string(device), weights_p95);
     spdlog::debug("[ws-learn] dev={} family={} stage={} px={} live={}MiB "
                   "ws={}MiB", device, family, stage ? stage : "?", pixels,
                   live_bytes >> 20, ws >> 20);

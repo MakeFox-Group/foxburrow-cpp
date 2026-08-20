@@ -353,6 +353,7 @@ add_library(foxburrow_core STATIC
     src/cuda_arena.cpp
     src/host_monitor.cpp
     src/ledger.cpp
+    src/band_hint.cpp
     src/planner_shadow.cpp
     src/profile_store.cpp
     src/reservation.cpp

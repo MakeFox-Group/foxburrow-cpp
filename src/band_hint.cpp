@@ -1,0 +1,130 @@
+// band_hint.cpp — see the header for why this exists.
+
+#include "foxburrow/band_hint.hpp"
+
+#include <cuda_runtime.h>
+#include <spdlog/spdlog.h>
+
+#include <cctype>
+#include <cstdio>
+#include <fstream>
+#include <mutex>
+#include <unordered_map>
+
+namespace foxburrow {
+
+namespace {
+
+std::mutex& mu() { static std::mutex m; return m; }
+
+std::filesystem::path& dir_ref() {
+    static std::filesystem::path d;
+    return d;
+}
+
+// In-process cache of what is on disk, so note() can skip the write when
+// nothing moved. Also the read path for a card written earlier this run.
+std::unordered_map<std::string, std::size_t>& seen() {
+    static std::unordered_map<std::string, std::size_t> m;
+    return m;
+}
+
+// A UUID is "GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96". Keep it filesystem-safe
+// without hashing it: the file is meant to be readable by a human debugging a
+// carve, and a hash would hide which card it belongs to.
+std::string safe(const std::string& uuid) {
+    std::string s;
+    s.reserve(uuid.size());
+    for (const char c : uuid)
+        s.push_back((std::isalnum(static_cast<unsigned char>(c)) || c == '-') ? c : '_');
+    return s;
+}
+
+std::filesystem::path path_for(const std::string& uuid) {
+    return dir_ref() / ("bandhint-" + safe(uuid) + ".txt");
+}
+
+// Only a move worth re-carving for. A weights band is aligned and sized in
+// hundreds of MiB; rewriting the file because a p95 wobbled by a few hundred
+// KiB would be pure disk churn for a number nobody can act on.
+constexpr std::size_t kWriteThreshold = 64ull << 20;
+
+}  // namespace
+
+void set_band_hint_dir(std::filesystem::path dir) {
+    std::lock_guard<std::mutex> lk(mu());
+    dir_ref() = std::move(dir);
+}
+
+std::string cuda_uuid_string(int device) {
+    if (device < 0) return {};
+    // cudaGetDeviceProperties, exactly as Gpus::init does — the two strings are
+    // compared against the same [GPU-...] INI section names, so they must come
+    // from the same source as well as the same formatter.
+    cudaDeviceProp props{};
+    if (cudaGetDeviceProperties(&props, device) != cudaSuccess) return {};
+    // 8-4-4-4-12, the form nvidia-smi and the [GPU-...] INI sections use.
+    static constexpr char kHex[] = "0123456789abcdef";
+    const auto* b = reinterpret_cast<const unsigned char*>(&props.uuid.bytes[0]);
+    std::string s = "GPU-";
+    s.reserve(4 + 36);
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) s.push_back('-');
+        s.push_back(kHex[(b[i] >> 4) & 0x0f]);
+        s.push_back(kHex[b[i] & 0x0f]);
+    }
+    return s;
+}
+
+void band_hint_note(const std::string& gpu_uuid, std::size_t weights_bytes) {
+    if (gpu_uuid.empty() || weights_bytes == 0) return;
+    std::filesystem::path p;
+    {
+        std::lock_guard<std::mutex> lk(mu());
+        if (dir_ref().empty()) return;            // not configured; stay silent
+        auto& cur = seen()[gpu_uuid];
+        const std::size_t delta = cur > weights_bytes ? cur - weights_bytes
+                                                      : weights_bytes - cur;
+        if (cur != 0 && delta < kWriteThreshold) return;
+        cur = weights_bytes;
+        p   = path_for(gpu_uuid);
+    }
+    // Temp-then-rename: a carve reading a half-written file would parse a
+    // truncated number and size the band to it, which is worse than having no
+    // hint at all.
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    const auto tmp = p.string() + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        if (!f) return;
+        f << weights_bytes << '\n';
+        if (!f) return;
+    }
+    std::filesystem::rename(tmp, p, ec);
+    if (ec) { std::filesystem::remove(tmp, ec); return; }
+    spdlog::info("[band-hint] {} weights working set = {} MiB (persisted)",
+                 gpu_uuid, weights_bytes >> 20);
+}
+
+std::size_t band_hint_get(const std::string& gpu_uuid) {
+    if (gpu_uuid.empty()) return 0;
+    std::filesystem::path p;
+    {
+        std::lock_guard<std::mutex> lk(mu());
+        if (dir_ref().empty()) return 0;
+        if (const auto it = seen().find(gpu_uuid); it != seen().end())
+            return it->second;
+        p = path_for(gpu_uuid);
+    }
+    std::ifstream f(p);
+    if (!f) return 0;
+    unsigned long long v = 0;
+    f >> v;
+    if (!f || v == 0) return 0;
+    std::lock_guard<std::mutex> lk(mu());
+    seen()[gpu_uuid] = static_cast<std::size_t>(v);
+    return static_cast<std::size_t>(v);
+}
+
+}  // namespace foxburrow

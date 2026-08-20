@@ -91,4 +91,39 @@ bool gate_family_held_down(int device, const char* family);
 // step the learner's inflation back down (we under-promised).
 void gate_learn_recover(int device, const char* family);
 
+// ── Measured working set (WE DO NOT GUESS) ──────────────────────────────
+//
+// Every stage already produced both halves of its own footprint and threw
+// both away. `shadow_lane_watermark` returns, per lane and reset per stage:
+//
+//   live — the resident set at the boundary. For an SDXL stage that is the
+//          component weights actually on the card (measured 4797 MiB with an
+//          fp8 UNet: 3204.9 unet + 1326 clip_g + 236 clip_l), so it follows
+//          fp8 by itself. No shape arithmetic, no per-family constant.
+//   peak — the high-water including this stage's transients, so `peak - live`
+//          IS the workspace, per stage and per geometry (measured on the
+//          5070: text_encode 104 MiB, denoise 1326, vae_decode 1441,
+//          finalize 0).
+//
+// The runner's bracket feeds them here. The two are kept SEPARATE on purpose:
+// summed they read as device occupancy and the geometry signal disappears —
+// which is exactly how the journal's live_peak_carve field came to look like
+// a per-job measurement while behaving like a per-card one (a 15403 MiB p95
+// for sdxl_text_encode, and bigger geometries reporting SMALLER peaks).
+void planner_note_stage_watermark(int device, const char* family,
+                                  const char* stage, std::size_t pixels,
+                                  std::size_t live_bytes,
+                                  std::size_t peak_bytes);
+
+// What the learner has actually measured for (device, family): resident
+// weights and workspace, each a p95 over its own decaying sample ring.
+// `samples` is 0 when nothing has been measured yet — the ONLY case in which
+// a caller may fall back to a constant.
+struct MeasuredWorkingSet {
+    std::size_t weights_bytes   = 0;
+    std::size_t workspace_bytes = 0;
+    std::size_t samples         = 0;
+};
+MeasuredWorkingSet planner_measured_working_set(int device, const char* family);
+
 }  // namespace foxburrow

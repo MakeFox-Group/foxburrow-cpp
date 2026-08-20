@@ -30,6 +30,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace foxburrow {
 
@@ -55,6 +56,41 @@ std::unordered_map<std::string, GateFamilyState> g_gate;   // "dev/family"
 std::string gate_key(int device, const char* family) {
     return std::to_string(device) + "/" + (family ? family : "?");
 }
+
+// ── The measured working set ────────────────────────────────────────────
+// Two rings per (device, family), fed from the runner's stage bracket. They
+// are kept apart because they answer different questions and decay at
+// different rates in reality: `weights` is a step function that only moves
+// when a component set changes (an fp8 promotion, a different family), while
+// `workspace` varies per job with geometry.
+//
+// p95 rather than max: a single pathological stage (a hires decode that
+// tiled, an OOM retry) must not pin the advertisement high forever, which is
+// the failure the old AIMD inflation kept re-creating. p95 over a bounded
+// ring is self-healing — a genuine step change washes the ring within
+// kWsRing samples and the number follows.
+struct WsSeries {
+    static constexpr std::size_t kWsRing = 128;
+    std::vector<std::size_t> v;
+    std::size_t next = 0;
+    void push(std::size_t x) {
+        if (v.size() < kWsRing) v.push_back(x);
+        else { v[next] = x; next = (next + 1) % kWsRing; }
+    }
+    [[nodiscard]] std::size_t p95() const {
+        if (v.empty()) return 0;
+        std::vector<std::size_t> s(v);
+        std::sort(s.begin(), s.end());
+        return s[static_cast<std::size_t>(0.95 * static_cast<double>(s.size() - 1))];
+    }
+};
+struct WsFamilyState {
+    WsSeries    weights;     // `live` at the stage boundary
+    WsSeries    workspace;   // `peak - live`
+    std::size_t samples = 0;
+};
+std::mutex g_ws_mu;
+std::unordered_map<std::string, WsFamilyState> g_ws;   // "dev/family"
 
 // Decay the inflation geometrically toward 1.0 over ~10 min since it was
 // last set. Caller holds g_gate_mu.
@@ -219,7 +255,30 @@ std::size_t planner_family_working_set(int device, const char* family) {
     // correct the occasional over-promise. The learner's decayed inflation
     // is the only thing that grows this over time, per card, from real
     // bounces.
-    const std::size_t base = default_family_ws(family);
+    //
+    // THE BASE IS MEASURED, NOT GUESSED. default_family_ws is now only the
+    // cold-start answer, for a (card, family) pair that has never completed a
+    // stage. Once it has, `live` and `peak - live` from the runner's bracket
+    // give the two terms directly — and they track fp8 without being told:
+    // the same UNet measured 4897 MiB in bf16 and 3204.9 in fp8, and the
+    // weights ring follows because it never knew the dtype in the first place.
+    //
+    // What the constant was costing (glucose 5070, 12 GiB, measured
+    // 2026-08-20): default_family_ws("sdxl") = 10240 MiB against a discounted
+    // ceiling of 7872, so `head >= need` could NEVER hold. The drain rule in
+    // Dispatcher::slot_groups therefore cleared the card's whole
+    // advertisement on every pass — 12,456 drains in 17 minutes, zero
+    // successes, and the card offering nothing while idle. The measured
+    // answer for the same card is 4797 + 1441 = 6238 MiB, which fits, so the
+    // drain terminates and the slot is advertised.
+    const auto meas = planner_measured_working_set(device, family);
+    // 16 stages is ~4 SDXL jobs: enough for the p95 to have seen a decode and
+    // a denoise (the two that dominate) rather than a run of text encodes.
+    constexpr std::size_t kMinSamples = 16;
+    const std::size_t base = (meas.samples >= kMinSamples &&
+                              meas.weights_bytes > 0)
+                           ? meas.weights_bytes + meas.workspace_bytes
+                           : default_family_ws(family);
     const auto now = std::chrono::steady_clock::now();
     double infl = 1.0;
     {
@@ -282,6 +341,46 @@ void gate_learn_recover(int device, const char* family) {
     it->second.inflation_at = now;
     spdlog::info("[slot-learn] dev={} family={} recover → ws_inflation={:.2f}",
                  device, family ? family : "?", it->second.ws_inflation);
+}
+
+void planner_note_stage_watermark(int device, const char* family,
+                                  const char* stage, std::size_t pixels,
+                                  std::size_t live_bytes,
+                                  std::size_t peak_bytes) {
+    if (family == nullptr || *family == '\0') return;
+    // peak BELOW live means the watermark was not armed for this stage (the
+    // shadow returns zeros then). Recording it would drag both p95s toward
+    // zero and hand the gate a working set no job could fit inside — the
+    // opposite of the failure being fixed, and just as silent.
+    if (peak_bytes == 0 || peak_bytes < live_bytes) return;
+
+    const std::size_t ws = peak_bytes - live_bytes;
+    {
+        std::lock_guard<std::mutex> lk(g_ws_mu);
+        auto& st = g_ws[gate_key(device, family)];
+        // A stage that loaded nothing and allocated nothing (finalize, whose
+        // measured workspace is exactly 0) still carries a VALID weights
+        // sample, so the two rings are pushed independently rather than
+        // skipping the row.
+        if (live_bytes > 0) st.weights.push(live_bytes);
+        st.workspace.push(ws);
+        ++st.samples;
+    }
+    spdlog::debug("[ws-learn] dev={} family={} stage={} px={} live={}MiB "
+                  "ws={}MiB", device, family, stage ? stage : "?", pixels,
+                  live_bytes >> 20, ws >> 20);
+}
+
+MeasuredWorkingSet planner_measured_working_set(int device, const char* family) {
+    MeasuredWorkingSet out;
+    if (family == nullptr) return out;
+    std::lock_guard<std::mutex> lk(g_ws_mu);
+    auto it = g_ws.find(gate_key(device, family));
+    if (it == g_ws.end()) return out;
+    out.weights_bytes   = it->second.weights.p95();
+    out.workspace_bytes = it->second.workspace.p95();
+    out.samples         = it->second.samples;
+    return out;
 }
 
 std::size_t planner_measured_feasible_pixels(const char* family,

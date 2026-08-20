@@ -542,6 +542,21 @@ target_link_libraries(nvfp4_sdxl_probe PRIVATE
     Threads::Threads
 )
 
+# ws_probe — is the working-set data the admission gate could read actually
+# real? HOST-ONLY (no CUDA, no torch): loads data/profiles and prints the
+# measured p95s beside the hardcoded default_family_ws. Exploratory, exits 0.
+# Written because the journal's own fields disagree: six of the seven
+# per-stage measurement fields are zero in 100% of rows (the Tracer that fills
+# them is disabled unconditionally in main.cpp), and the one field that IS
+# populated sums weights AND workspace, so it reads as device occupancy — a
+# 15403 MiB p95 for sdxl_text_encode, and bigger geometries reporting smaller
+# peaks. Anything that "just uses the measured number" must run this first.
+add_executable(ws_probe tools/ws_probe.cpp src/profile_store.cpp)
+target_include_directories(ws_probe PRIVATE include)
+target_compile_options(ws_probe PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
 # convrot_check — the int8-ConvRot row quantiser's two kernels (whole-row smem
 # fast path vs the grouped large-K path) must be byte-identical, and both must
 # match a scalar reference. Needs a CUDA device; links the core like layout_check.

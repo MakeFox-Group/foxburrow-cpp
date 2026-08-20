@@ -11,6 +11,7 @@
 #include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
 #include "foxburrow/video_preemption.hpp"  // a video stage that OOM'd takes the card
 #include "foxburrow/model_family.hpp"      // family_is_video
+#include "foxburrow/planner_shadow.hpp"    // planner_note_stage_watermark
 
 #include <chrono>
 #include <string>
@@ -534,8 +535,14 @@ void GpuRunner::loop() {
                 struct TraceBracket {
                     int dev;
                     std::uint32_t lane;
-                    TraceBracket(int d, std::uint32_t l, const std::string& tag)
-                        : dev(d), lane(l) {
+                    // Carried so the watermark can be ATTRIBUTED. A peak with
+                    // no family is only a number; the gate needs to know whose
+                    // working set it measured.
+                    std::string family;
+                    std::size_t pixels;
+                    TraceBracket(int d, std::uint32_t l, const std::string& tag,
+                                 std::string fam, std::size_t px)
+                        : dev(d), lane(l), family(std::move(fam)), pixels(px) {
                         fb::set_lane(l);
                         fb::Tracer::instance().stage_begin(d, l, tag);
                     }
@@ -549,6 +556,16 @@ void GpuRunner::loop() {
                                 dev, lane, /*reset_peak=*/true);
                         foxburrow::StageProfiler::instance().stash_carve_peak(
                             dev, lane, speak);
+                        // THE MEASURED WORKING SET. `slive` is the resident
+                        // set (weights) and `speak - slive` the workspace this
+                        // stage actually needed. Fed straight to the planner
+                        // rather than through the journal: the journal is
+                        // disabled when [dirs] profiles is unset, and a gate
+                        // that silently reverts to a hardcoded constant when
+                        // logging is off is exactly the failure mode being
+                        // removed here.
+                        foxburrow::planner_note_stage_watermark(
+                            dev, family.c_str(), nullptr, pixels, slive, speak);
                         fb::Tracer::instance().stage_end(dev, lane);
                         // Info, not debug: the A/B evidence must land in the
                         // default log the soak reads, or step c's gate can
@@ -652,7 +669,10 @@ void GpuRunner::loop() {
                             // when no owner object is in scope) still names
                             // the job it belongs to in the memory map.
                             std::string(stage.op_tag()) + "[job " +
-                                stage.job_id() + "]");
+                                stage.job_id() + "]",
+                            std::string(foxburrow::family_to_string(
+                                stage.model_ref().family)),
+                            stage.footprint_pixels());
 
                 // Transient is the default for everything a stage allocates.
                 // Sites that outlive the stage (StageBus publishes, graph static

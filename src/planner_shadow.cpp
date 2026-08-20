@@ -401,11 +401,26 @@ void planner_note_stage_watermark(int device, const char* family,
     // the number a new admission actually has to find room for. Grouping by
     // label is what makes it per-MODEL: an SDXL checkpoint's unet, clip_l,
     // clip_g and vae all carry the same one.
-    std::size_t one_model = 0;
+    // THE CARD'S WHOLE RESIDENT SET, from the same walk. NOT `live_bytes`.
+    //
+    // `live` is the SHADOW's per-LANE watermark, attributed to whichever lane's
+    // thread minted the extent. On a one-lane card that happens to equal the
+    // card total, which is why it looked right on the 5070 (4797 MiB). On the
+    // three-lane 5090 it is a partial view: measured 5116 MiB recorded against
+    // 11333 MiB actually resident, so the weights band was sized from a third
+    // of the truth and `peak - live` collected the remainder as phantom
+    // workspace (4628 MiB, against the 5070's 1441 for the same geometry).
+    // Both terms wrong, in opposite directions, from the same cause.
+    //
+    // The residency ledger is lane-independent and its byte values are the real
+    // registration measurements, so it answers both questions exactly.
+    std::size_t one_model = 0, card_total = 0;
     if (device >= 0) {
         std::unordered_map<std::string, std::size_t> by_label;
-        for (const auto& e : residency_of(device).snapshot())
+        for (const auto& e : residency_of(device).snapshot()) {
+            card_total += e.bytes;                 // every family: the band spans all of it
             if (e.family == family) by_label[e.label] += e.bytes;
+        }
         for (const auto& [lbl, b] : by_label) { (void)lbl; one_model = std::max(one_model, b); }
     }
 
@@ -418,7 +433,10 @@ void planner_note_stage_watermark(int device, const char* family,
         // measured workspace is exactly 0) still carries a VALID weights
         // sample, so the two rings are pushed independently rather than
         // skipping the row.
-        if (live_bytes > 0) st.weights.push(live_bytes);
+        if (card_total > 0) st.weights.push(card_total);
+        // Workspace stays the LANE's own figure: peak and live are both that
+        // lane's, so their difference is this stage's transient high-water and
+        // is correctly lane-scoped. Only the weights term needed the ledger.
         st.workspace.push(ws);
         ++st.samples;
         weights_p95 = st.weights.p95();

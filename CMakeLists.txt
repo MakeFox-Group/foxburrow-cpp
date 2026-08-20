@@ -354,6 +354,7 @@ add_library(foxburrow_core STATIC
     src/host_monitor.cpp
     src/ledger.cpp
     src/band_hint.cpp
+    src/header_cache.cpp
     src/planner_shadow.cpp
     src/profile_store.cpp
     src/reservation.cpp

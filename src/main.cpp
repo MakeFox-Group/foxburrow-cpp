@@ -27,6 +27,7 @@
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/band_hint.hpp"
+#include "foxburrow/header_cache.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/fp8_calib_cache.hpp"
 #include <ATen/cuda/CUDAContextLight.h>
@@ -699,6 +700,22 @@ int main(int argc, char** argv) {
                     // silently falls back to capacity/8, which is the bug.
                     foxburrow::set_band_hint_dir(cdir);
                 }
+                // EVERY CHECKPOINT HEADER, RESIDENT FOR THE PROCESS (owner,
+                // 2026-08-20). A header answers every sizing question the
+                // daemon has — component footprints, what a model switch costs
+                // — and measures 22.1 MB across the 53 checkpoints here, mean
+                // 407 KB, with NO file descriptors retained (open_header closes
+                // before returning). Held outside the model pool deliberately:
+                // an LRU that evicts a header evicts it exactly when something
+                // is trying to decide whether the weights fit.
+                //
+                // LoRAs are EXCLUDED — ~60k of them on the big burrows, each
+                // tiny and rarely re-asked, so the arithmetic that justifies
+                // checkpoints inverts. Register the exclusion BEFORE warming so
+                // nothing can slip in.
+                foxburrow::header_cache_exclude(ini.dirs.loras);
+                foxburrow::warm_header_cache(ini.dirs.checkpoints);
+                foxburrow::warm_header_cache(ini.dirs.vaes);
             }
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
             rt.anima.fbcache_enabled        = ini.anima.fbcache;

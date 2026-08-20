@@ -15,6 +15,7 @@
 
 #include "foxburrow/band_hint.hpp"
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/profile_store.hpp"
 #include "foxburrow/reservation.hpp"
@@ -86,7 +87,21 @@ struct WsSeries {
     }
 };
 struct WsFamilyState {
-    WsSeries    weights;     // `live` at the stage boundary
+    // THE CARD'S WHOLE RESIDENT WEIGHT SET (`live` at the stage boundary).
+    // This is what the arena's weights BAND must span, because the band holds
+    // every model at once. It is NOT what a single admission costs.
+    WsSeries    weights;
+    // ONE MODEL'S component set — the UNet + both CLIPs + VAE that a single
+    // distinct checkpoint puts on the card.
+    //
+    // These have to be separate and it is not a nicety. The admission gate
+    // charges PER DISTINCT COMMITTED MODEL, so feeding it the card total makes
+    // the charge grow as the card fills: measured 2026-08-20 on the 5090,
+    // three resident models produced `used 24553 MiB + need 8184 MiB >
+    // ceiling 25007` and the card refused a fourth while holding 13877 MiB
+    // admissible. A feedback loop that stops a card filling the moment it
+    // starts succeeding — the opposite of the intent.
+    WsSeries    per_model;
     WsSeries    workspace;   // `peak - live`
     std::size_t samples = 0;
 };
@@ -356,10 +371,26 @@ void planner_note_stage_watermark(int device, const char* family,
     if (peak_bytes == 0 || peak_bytes < live_bytes) return;
 
     const std::size_t ws = peak_bytes - live_bytes;
+
+    // ONE MODEL'S weight set, measured: group the residency ledger by label and
+    // take the largest. The ledger's BYTE values are the real registration
+    // measurements (an fp8 UNet reads 3204.9 MiB, not the bf16 4897), which is
+    // the number a new admission actually has to find room for. Grouping by
+    // label is what makes it per-MODEL: an SDXL checkpoint's unet, clip_l,
+    // clip_g and vae all carry the same one.
+    std::size_t one_model = 0;
+    if (device >= 0) {
+        std::unordered_map<std::string, std::size_t> by_label;
+        for (const auto& e : residency_of(device).snapshot())
+            if (e.family == family) by_label[e.label] += e.bytes;
+        for (const auto& [lbl, b] : by_label) { (void)lbl; one_model = std::max(one_model, b); }
+    }
+
     std::size_t weights_p95 = 0, nsamples = 0;
     {
         std::lock_guard<std::mutex> lk(g_ws_mu);
         auto& st = g_ws[gate_key(device, family)];
+        if (one_model > 0) st.per_model.push(one_model);
         // A stage that loaded nothing and allocated nothing (finalize, whose
         // measured workspace is exactly 0) still carries a VALID weights
         // sample, so the two rings are pushed independently rather than
@@ -396,7 +427,13 @@ MeasuredWorkingSet planner_measured_working_set(int device, const char* family) 
     std::lock_guard<std::mutex> lk(g_ws_mu);
     auto it = g_ws.find(gate_key(device, family));
     if (it == g_ws.end()) return out;
-    out.weights_bytes   = it->second.weights.p95();
+    // PER-MODEL, not the card total — this feeds planner_family_working_set,
+    // which the admission gate multiplies by the number of distinct committed
+    // models. Falls back to the card total only before any per-model sample
+    // exists (a card whose first stage runs before anything is registered),
+    // which is conservative in the safe direction.
+    const std::size_t pm = it->second.per_model.p95();
+    out.weights_bytes   = pm > 0 ? pm : it->second.weights.p95();
     out.workspace_bytes = it->second.workspace.p95();
     out.samples         = it->second.samples;
     return out;

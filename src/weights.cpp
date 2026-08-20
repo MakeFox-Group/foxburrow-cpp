@@ -227,6 +227,15 @@ LoadStats Weights::load_into(torch::nn::Module& module,
     for (const auto& kv : module.named_parameters(/*recurse=*/true)) {
         const std::string& name = kv.key();
         torch::Tensor t = kv.value();
+        // A DELIBERATELY EMPTY parameter is not a missing one.
+        //
+        // allocate_storage_on already skips numel()==0, so nothing was allocated for it
+        // and nothing can be copied into it. The case that matters is an fp8-shelled
+        // Linear: quantize_to_fp8 / prepare_fp8_shell empty `weight` because the GEMM
+        // reads weight_fp8 instead, and an SDXL UNet has 630 of them. Reporting those as
+        // missing buried the one signal this list exists to give -- a weight that really
+        // did fail to load -- under 630 lines of expected noise.
+        if (t.defined() && t.numel() == 0) continue;
         const torch::Tensor* src = get(name);
         if (!src) {
             stats.missing.push_back(name);

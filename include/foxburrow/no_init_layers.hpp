@@ -732,6 +732,43 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         }
     }
 
+    // Shape this Linear for an fp8 restore, WITHOUT ever holding a bf16 weight.
+    //
+    // The point of the whole exercise: when the fp8 form already exists in the host
+    // cache, a load should be a straight fp8 H2D. It cannot be if the module is built
+    // bf16-shaped, because allocate_storage_on runs BEFORE the copy and would allocate
+    // the full bf16 weight on device (4.9 GiB for an SDXL UNet) only for
+    // quantize_to_fp8 to throw it away -- which is also what made the old path peak at
+    // bf16 + fp8 resident simultaneously.
+    //
+    // So: empty `weight` (allocate_storage_on skips numel()==0), and register the fp8
+    // buffers at their real SHAPES so the allocator sizes them correctly and load_into
+    // fills them by key. The CPU placeholders are torch::empty, which this file already
+    // relies on being lazily backed -- shape without resident pages.
+    //
+    // The activation scale is deliberately NOT part of this: it is calibration state,
+    // not a weight, and it re-establishes itself per card.
+    void prepare_fp8_shell(bool per_channel) {
+        if (fp8_gemm_) return;
+        const int64_t N = out_features_, K = in_features_;
+        const auto f8  = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn);
+        const auto f32 = torch::TensorOptions().dtype(torch::kFloat32);
+        if (!fp8_registered_) {
+            weight_fp8   = register_buffer("weight_fp8",   torch::empty({N, K}, f8));
+            weight_scale = register_buffer("weight_scale", torch::empty({1},    f32));
+            fp8_registered_ = true;
+        }
+        if (per_channel && !fp8_res_registered_) {
+            weight_scale_res = register_buffer(
+                "weight_scale_res",
+                torch::empty({N}, torch::TensorOptions().dtype(torch::kBFloat16)));
+            fp8_res_registered_ = true;
+        }
+        weight.set_data(torch::empty({0}, weight.options()));
+        fp8_gemm_ = true;
+        set_calibrating_(load_act_scale_() <= 0.0f);
+    }
+
     // Quantize the bf16 `weight` → E4M3 + scale, enable the fp8 GEMM, and (unless a
     // calibrated activation scale was already supplied via set_fp8_act_scale) enter CALIBRATION.
     // Releases the bf16 weight storage (fp8 GEMM never reads it). Idempotent.

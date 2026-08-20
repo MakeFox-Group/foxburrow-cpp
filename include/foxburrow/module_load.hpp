@@ -35,6 +35,21 @@ namespace foxburrow {
 // dtype (a RoPE cache built in fp32 stays fp32); the resident path converts
 // floating buffers to the model dtype. Unifying those silently would change
 // streamed numerics, so it is named and passed instead.
+
+// fp8 IS a floating type to ATen, and that is a trap here.
+//
+// allocate_storage_on casts every floating tensor to the inference dtype. For a
+// quantised weight that is silently destructive: an E4M3 weight restored from a host
+// master would come back as fp16, the fp8 GEMM would read a tensor of the wrong dtype,
+// and the failure would surface as garbage rather than as a type error. Integer tensors
+// were already excluded for the same class of reason (BiRefNet's index buffers); fp8 is
+// the first FLOATING dtype that must also keep its own.
+inline bool fb_keeps_own_dtype(c10::ScalarType s) {
+    return !at::isFloatingType(s)
+        || s == at::kFloat8_e4m3fn || s == at::kFloat8_e5m2
+        || s == at::kFloat8_e4m3fnuz || s == at::kFloat8_e5m2fnuz;
+}
+
 inline void allocate_storage_on(torch::nn::Module& m,
                                 torch::Device dev,
                                 c10::ScalarType float_dtype,
@@ -181,14 +196,14 @@ inline void allocate_storage_on(torch::nn::Module& m,
     for (auto& kv : m.named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
-        auto target_dtype = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
+        auto target_dtype = fb_keeps_own_dtype(t.scalar_type()) ? t.scalar_type() : float_dtype;
         t.set_data(at::empty(t.sizes(),
                              at::TensorOptions().device(dev).dtype(target_dtype)));
     }
     for (auto& kv : m.named_buffers(/*recurse=*/true)) {
         auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
-        auto target_dtype = (convert_buffers && at::isFloatingType(t.scalar_type()))
+        auto target_dtype = (convert_buffers && !fb_keeps_own_dtype(t.scalar_type()))
                                 ? float_dtype : t.scalar_type();
         t.set_data(at::empty(t.sizes(),
                              at::TensorOptions().device(dev).dtype(target_dtype)));

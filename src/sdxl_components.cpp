@@ -201,6 +201,58 @@ UnetModel::UnetModel(ContentKey key, std::string label, c10::ScalarType dtype,
     }
 }
 
+
+namespace {
+// THE POINT OF THE fp8 PATH: quantise ONCE, keep the result in system RAM, and never
+// convert again at generation time.
+//
+// Before this, every UNet load H2D'd the full bf16 master (4.9 GiB), quantised it on the
+// GPU, and dropped the bf16 -- so each load paid the whole bf16 transfer, a GPU quantise
+// pass, and a transient peak of bf16 + fp8 resident at once. Repeated on every eviction,
+// every card, every bake variant.
+//
+// Now the first load still does that (it is the only place the quantised form can come
+// from), but its result is captured back to host and cached here. Every later load is a
+// straight fp8 H2D: ~2/3 the bytes, no quantise, no transient bf16.
+//
+// KEYED BY ARCH as well as content. fp8 E4M3 is an arch-independent FORMAT, but this
+// cache holds whatever the promotion policy produced, and that policy is per-card
+// (fp8_per_channel, which layers were protected). Keying by arch keeps a 4070S's master
+// from being handed to a 5090 whose config resolved differently -- the same reasoning
+// ComponentModel::FinishFn documents for not putting quantised state in a shared master.
+//
+// Bounded by the checkpoint pool indirectly: entries are only created for UNets that
+// actually loaded, and each replaces ~1.7 GiB of bf16 H2D per load thereafter.
+std::mutex& unet_fp8_mu() { static std::mutex m; return m; }
+std::unordered_map<std::string, std::shared_ptr<const Weights>>& unet_fp8_store() {
+    static std::unordered_map<std::string, std::shared_ptr<const Weights>> s; return s;
+}
+std::string unet_fp8_key(const ContentKey& k, const std::string& bake_sig, int arch) {
+    return k.hash.digest.hex() + "|" + bake_sig + "|" + std::to_string(arch);
+}
+int arch_of(const torch::Device& dev) {
+    if (!dev.is_cuda()) return 0;
+    auto p = at::cuda::getDeviceProperties(dev.index());
+    return p->major * 10 + p->minor;
+}
+
+// Walk the UNet's transformer linears exactly as the promotion does, so the shell pass
+// and the quantise pass can never disagree about WHICH layers are fp8.
+template <class F>
+int for_each_promotable_linear(torch::nn::Module& m, bool protect_ffn_down, F&& fn) {
+    int n = 0;
+    for (auto& mk : m.named_modules()) {
+        auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>();
+        if (!lin) continue;
+        if (mk.key().find(".transformer_blocks.") == std::string::npos) continue;
+        if (protect_ffn_down && mk.key().size() >= 8
+            && mk.key().compare(mk.key().size() - 8, 8, "ff.net.2") == 0) continue;
+        fn(*lin); ++n;
+    }
+    return n;
+}
+}  // namespace
+
 DeviceCopy UnetModel::materialise(Gpu& g)
 {
     fb::AllocOwnerScope _own(this->alloc_owner_ref());
@@ -226,7 +278,37 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     // carrying the baked name and does nothing.
     const std::string fill_tenant =
         bake_stack_.empty() ? std::string{} : component_tenant(label_, "unet");
-    load_module_from_weights(*model, *this->master(), dev, dtype_, "UNet", fill_tenant);
+
+    // FP8 FAST PATH — restore the already-quantised weights straight from system RAM.
+    //
+    // Shapes the linears fp8 BEFORE load_module_from_weights, because that function
+    // allocates storage from the module's own tensors: leave them bf16-shaped and the
+    // card takes 4.9 GiB of weights we would immediately discard.
+    const auto& st_ = runtime_tuning().sdxl;
+    const bool want_fp8 = dev.is_cuda() && st_.fp8_enabled
+                       && foxburrow::fp8::has_fp8_tensorcores(dev);
+    std::shared_ptr<const Weights> fp8_master;
+    if (want_fp8) {
+        std::lock_guard<std::mutex> lk(unet_fp8_mu());
+        auto it = unet_fp8_store().find(unet_fp8_key(this->key(), bake_sig_, arch_of(dev)));
+        if (it != unet_fp8_store().end()) fp8_master = it->second;
+    }
+
+    if (fp8_master) {
+        for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
+            [&](foxburrow::nn::LinearImpl& l) { l.prepare_fp8_shell(st_.fp8_per_channel); });
+        load_module_from_weights(*model, *fp8_master, dev, dtype_, "UNet(fp8)", fill_tenant);
+        for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
+            [&](foxburrow::nn::LinearImpl& l) {
+                l.set_fp8_act_headroom(st_.fp8_act_headroom);
+                l.set_fp8_calib_forwards(st_.fp8_calib_forwards);
+                if (st_.fp8_dynamic_act) l.set_fp8_dynamic_act(true);
+            });
+        spdlog::info("[{}] UNet fp8: restored from RAM cache — no bf16 transfer, "
+                     "no GPU quantise ({})", dev.str(), label_);
+    } else {
+        load_module_from_weights(*model, *this->master(), dev, dtype_, "UNet", fill_tenant);
+    }
 
     if (!bake_stack_.empty()) {
         // GPU-RESIDENT bake: merge W += delta straight into the freshly-loaded CLEAN
@@ -320,7 +402,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     // This is per-CARD, on the per-card copy, never on the shared host master -- same
     // reason ComponentModel::FinishFn exists: an fp8 quantisation carries an
     // architecture and the master carries none.
-    if (dev.is_cuda() && runtime_tuning().sdxl.fp8_enabled
+    if (!fp8_master && dev.is_cuda() && runtime_tuning().sdxl.fp8_enabled
         && foxburrow::fp8::has_fp8_tensorcores(dev)) {
         const bool per_ch  = runtime_tuning().sdxl.fp8_per_channel;
         const bool protect = runtime_tuning().sdxl.fp8_protect_ffn_down;
@@ -363,6 +445,35 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                      dev.str(), promoted, per_ch ? "PER-CHANNEL" : "per-tensor",
                      runtime_tuning().sdxl.fp8_dynamic_act ? "DYNAMIC" : "frozen+headroom",
                      protected_, label_);
+
+        // CAPTURE THE QUANTISED FORM TO SYSTEM RAM, ONCE.
+        //
+        // This is the whole point: the next load of these weights -- another card, or
+        // this one after an eviction -- must not transfer bf16 and must not quantise
+        // again. capture_module_to_host walks parameters AND buffers, so it picks up
+        // weight_fp8 / weight_scale / weight_scale_res (registered buffers) alongside
+        // every still-bf16 conv and norm, and skips the `weight` tensors that
+        // quantize_to_fp8 emptied. That is exactly the set a shell-shaped module needs.
+        //
+        // Done under the promotion branch, so a bf16-configured burrow never pays the
+        // D2H. Guarded so concurrent loads of the same key capture once.
+        {
+            const std::string ck = unet_fp8_key(this->key(), bake_sig_, arch_of(dev));
+            bool need = false;
+            {
+                std::lock_guard<std::mutex> lk(unet_fp8_mu());
+                need = unet_fp8_store().find(ck) == unet_fp8_store().end();
+            }
+            if (need) {
+                auto cap = std::make_shared<const Weights>(
+                    capture_module_to_host(**model, "unet-fp8:" + label_, dtype_));
+                std::lock_guard<std::mutex> lk(unet_fp8_mu());
+                unet_fp8_store().emplace(ck, cap);
+                spdlog::info("[{}] UNet fp8: cached quantised weights in system RAM "
+                             "— later loads skip the bf16 transfer and the quantise ({})",
+                             dev.str(), label_);
+            }
+        }
     }
 
     const auto after = allocated_bytes_on(dev);

@@ -16,6 +16,7 @@
 #include <spdlog/spdlog.h>
 
 #include "foxburrow/lora.hpp"
+#include "foxburrow/lora_master.hpp"   // LoraMasterModel — pooled host-only Weights bag
 
 #include <algorithm>
 #include <chrono>
@@ -208,27 +209,32 @@ namespace {
 //
 // Before this, every UNet load H2D'd the full bf16 master (4.9 GiB), quantised it on the
 // GPU, and dropped the bf16 -- so each load paid the whole bf16 transfer, a GPU quantise
-// pass, and a transient peak of bf16 + fp8 resident at once. Repeated on every eviction,
-// every card, every bake variant.
+// pass, and a transient peak of bf16 + fp8 resident at once, on every eviction, every
+// card, every bake variant.
 //
-// Now the first load still does that (it is the only place the quantised form can come
-// from), but its result is captured back to host and cached here. Every later load is a
-// straight fp8 H2D: ~2/3 the bytes, no quantise, no transient bf16.
+// The quantised form lives in the ORDINARY MODEL POOL, not a private map. A static cache
+// would have been a second, invisible memory owner with no budget and no eviction --
+// growing without bound as a burrow cycled checkpoints and bake variants, and competing
+// for the same RAM the pool is trying to manage. As a pool entry it inherits everything
+// that already exists: the [cache-N] budget, "evict nothing until the budget is actually
+// under pressure, then least-recently-used", and the lower evict_priority that makes
+// baked variants decay before clean ones (the key is derived from the UnetModel's, which
+// already carries the bake signature and its subkind).
 //
-// KEYED BY ARCH as well as content. fp8 E4M3 is an arch-independent FORMAT, but this
-// cache holds whatever the promotion policy produced, and that policy is per-card
-// (fp8_per_channel, which layers were protected). Keying by arch keeps a 4070S's master
-// from being handed to a 5090 whose config resolved differently -- the same reasoning
-// ComponentModel::FinishFn documents for not putting quantised state in a shared master.
+// LoraMasterModel is the host-only ModelBase this needs -- a Weights bag with real
+// host_bytes(), no device copy, budgeted and LRU'd like everything else. Its name says
+// LoRA because that was its first user; the shape is generic.
 //
-// Bounded by the checkpoint pool indirectly: entries are only created for UNets that
-// actually loaded, and each replaces ~1.7 GiB of bf16 H2D per load thereafter.
-std::mutex& unet_fp8_mu() { static std::mutex m; return m; }
-std::unordered_map<std::string, std::shared_ptr<const Weights>>& unet_fp8_store() {
-    static std::unordered_map<std::string, std::shared_ptr<const Weights>> s; return s;
-}
-std::string unet_fp8_key(const ContentKey& k, const std::string& bake_sig, int arch) {
-    return k.hash.digest.hex() + "|" + bake_sig + "|" + std::to_string(arch);
+// KEYED BY ARCH as well as content, and the bf16 master is deliberately LEFT IN PLACE.
+// A burrow can be mixed: maltose has a 3090 Ti (sm_86, no fp8 tensor cores) beside
+// Blackwell cards. Those cards never look this up and never write it -- they load the
+// bf16 master exactly as before -- so replacing the UNet's master with an fp8 one would
+// have broken that card the first time a peer captured.
+ContentKey unet_fp8_key(const ContentKey& base, int arch) {
+    ContentKey k;
+    k.ref  = base.ref;   // same family + subkind => same pool, same evict priority class
+    k.hash = payload_hash_of(base.hash.digest.hex() + ":fp8:" + std::to_string(arch));
+    return k;
 }
 int arch_of(const torch::Device& dev) {
     if (!dev.is_cuda()) return 0;
@@ -288,10 +294,12 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const bool want_fp8 = dev.is_cuda() && st_.fp8_enabled
                        && foxburrow::fp8::has_fp8_tensorcores(dev);
     std::shared_ptr<const Weights> fp8_master;
+    const ContentKey fp8_key = unet_fp8_key(this->key(), arch_of(dev));
     if (want_fp8) {
-        std::lock_guard<std::mutex> lk(unet_fp8_mu());
-        auto it = unet_fp8_store().find(unet_fp8_key(this->key(), bake_sig_, arch_of(dev)));
-        if (it != unet_fp8_store().end()) fp8_master = it->second;
+        auto& fpool = ModelCache::system().pool_for(fp8_key.type());
+        if (auto base = fpool.get(fp8_key)) {
+            if (auto* lm = dynamic_cast<LoraMasterModel*>(base.get())) fp8_master = lm->bag();
+        }
     }
 
     if (fp8_master) {
@@ -458,20 +466,23 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // Done under the promotion branch, so a bf16-configured burrow never pays the
         // D2H. Guarded so concurrent loads of the same key capture once.
         {
-            const std::string ck = unet_fp8_key(this->key(), bake_sig_, arch_of(dev));
-            bool need = false;
-            {
-                std::lock_guard<std::mutex> lk(unet_fp8_mu());
-                need = unet_fp8_store().find(ck) == unet_fp8_store().end();
-            }
-            if (need) {
-                auto cap = std::make_shared<const Weights>(
-                    capture_module_to_host(**model, "unet-fp8:" + label_, dtype_));
-                std::lock_guard<std::mutex> lk(unet_fp8_mu());
-                unet_fp8_store().emplace(ck, cap);
-                spdlog::info("[{}] UNet fp8: cached quantised weights in system RAM "
-                             "— later loads skip the bf16 transfer and the quantise ({})",
-                             dev.str(), label_);
+            auto& fpool = ModelCache::system().pool_for(fp8_key.type());
+            if (!fpool.get(fp8_key)) {
+                auto cap = capture_module_to_host(**model, "unet-fp8:" + label_, dtype_);
+                const std::size_t cap_bytes = cap.bytes();
+                fpool.get_or_produce(fp8_key, [&]() -> std::shared_ptr<ModelBase> {
+                    return std::make_shared<LoraMasterModel>(
+                        fp8_key, "unet-fp8:" + label_, std::move(cap));
+                });
+                // The pool charges host_bytes() live, but nothing has asked it to
+                // reconsider the budget since this entry appeared -- the same gap
+                // trim_to_budget exists for with ComponentModel, whose master is also
+                // built inside materialise(). `keep` protects the entry just built.
+                fpool.trim_to_budget(&fp8_key);
+                spdlog::info("[{}] UNet fp8: cached {:.1f} MiB of quantised weights in the "
+                             "model pool — later loads skip the bf16 transfer and the "
+                             "quantise ({})",
+                             dev.str(), cap_bytes / (1024.0 * 1024.0), label_);
             }
         }
     }

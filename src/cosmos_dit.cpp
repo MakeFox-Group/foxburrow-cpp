@@ -572,7 +572,19 @@ std::string fp8_calib_key(const std::string& payload, int arch) {
 }
 }  // namespace
 
+// THE QUANTISED SET. Order matters and must be STABLE: quantize_fp8 and
+// finalize_fp8_calibration index the RAM calibration vector by position in this list, and
+// the store is only reused when its length still matches (so flipping
+// fp8_protect_ffn_down correctly invalidates a cached calibration rather than
+// misapplying it off-by-one).
 std::vector<foxburrow::nn::LinearImpl*> AnimaDiTImpl::fp8_layers() {
+    // mlp.layer2 is the FFN DOWN-projection (ffn -> dim). Published post-training W8A8
+    // recipes for diffusion transformers rank the down-projections as the dominant
+    // high-fragility layer class -- they see the widest activation distributions in the
+    // block, so they are where 8-bit hurts first. Holding them in bf16 costs ~12% of the
+    // fp8 weight saving and removes the layer most likely to be the one degrading output.
+    const bool protect_down = foxburrow::runtime_tuning().anima.fp8_protect_ffn_down;
+
     std::vector<foxburrow::nn::LinearImpl*> v;
     v.reserve(static_cast<size_t>(blocks->size()) * 8);
     for (int64_t i = 0; i < static_cast<int64_t>(blocks->size()); ++i) {
@@ -584,7 +596,7 @@ std::vector<foxburrow::nn::LinearImpl*> AnimaDiTImpl::fp8_layers() {
         v.push_back(blk->cross_attn->q_proj.get());   // cross Q + out run on image tokens (large M)
         v.push_back(blk->cross_attn->out_proj.get()); // cross K,V are small-M context → left bf16
         v.push_back(blk->mlp->layer1.get());
-        v.push_back(blk->mlp->layer2.get());
+        if (!protect_down) v.push_back(blk->mlp->layer2.get());
     }
     return v;
 }
@@ -602,13 +614,18 @@ void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
             scales = it->second;
     }
     const bool have = !scales.empty();
+    const auto& at_ = foxburrow::runtime_tuning().anima;
     for (size_t i = 0; i < layers.size(); ++i) {
         if (have) layers[i]->set_fp8_act_scale(scales[i]);   // preload → skip calibration
-        layers[i]->quantize_to_fp8();                        // weight→fp8 (calibrating iff no preload)
+        layers[i]->quantize_to_fp8(at_.fp8_per_channel);     // weight→fp8 (calibrating iff no preload)
     }
     fp8_needs_calib_ = !have;
-    spdlog::info("[anima] fp8 promoted {} projections (arch sm_{}) — {}",
-                 layers.size(), arch, have ? "reused RAM calibration" : "calibrating on first gen");
+    spdlog::info("[anima] fp8 promoted {} projections (arch sm_{}) — {} weight scales, "
+                 "FFN down-proj {} — {}",
+                 layers.size(), arch,
+                 at_.fp8_per_channel ? "PER-CHANNEL" : "per-tensor",
+                 at_.fp8_protect_ffn_down ? "PROTECTED (bf16)" : "quantised",
+                 have ? "reused RAM calibration" : "calibrating on first gen");
 }
 
 void AnimaDiTImpl::finalize_fp8_calibration() {

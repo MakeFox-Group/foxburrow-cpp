@@ -2,7 +2,10 @@
 #include "foxburrow/sdxl_components.hpp"
 
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
+#include "foxburrow/fp8_native.hpp"      // has_fp8_tensorcores — UNet fp8 promotion
 #include "foxburrow/model_cache.hpp"     // ModelPool / ModelCache
+#include "foxburrow/no_init_layers.hpp"  // nn::LinearImpl::quantize_to_fp8
+#include "foxburrow/runtime_tuning.hpp"  // INI [sdxl] fp8 toggles
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/module_load.hpp"
@@ -301,6 +304,51 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 foxburrow::residency_of(dev.index()).rename_tenant(from, to);
             }
         }
+    }
+
+    // FP8 PROMOTION — after the bake, before the measurement.
+    //
+    // AFTER the bake because a baked LoRA merges into the bf16 `weight`, and
+    // quantize_to_fp8 releases that storage: quantising first would mean the merge
+    // wrote into a tensor the GEMM no longer reads, silently discarding the LoRA.
+    // Quantising the already-baked weights is the correct order and makes fp8 work for
+    // baked jobs too, which is most of what a LoRA-heavy SDXL burrow serves.
+    //
+    // BEFORE the measurement so residency accounts the real, smaller footprint. The
+    // whole point on a 12 GiB card is that the UNet stops being ~5 GiB.
+    //
+    // This is per-CARD, on the per-card copy, never on the shared host master -- same
+    // reason ComponentModel::FinishFn exists: an fp8 quantisation carries an
+    // architecture and the master carries none.
+    if (dev.is_cuda() && runtime_tuning().sdxl.fp8_enabled
+        && foxburrow::fp8::has_fp8_tensorcores(dev)) {
+        const bool per_ch  = runtime_tuning().sdxl.fp8_per_channel;
+        const bool protect = runtime_tuning().sdxl.fp8_protect_ffn_down;
+        int promoted = 0, protected_ = 0;
+        for (auto& mk : (**model).named_modules()) {
+            auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>();
+            if (!lin) continue;
+            // ONLY the transformer blocks. SDXL's UNet is roughly half convolution by
+            // work and fp8 here is a GEMM path, so the ResBlocks are untouched by
+            // construction. Restricting to ".transformer_blocks." also leaves
+            // time_embed.* and label_emb.* in bf16 -- the timestep embedding is on
+            // every published "high fragility, do not quantise" list, and both are a
+            // rounding error of the weight budget anyway.
+            if (mk.key().find(".transformer_blocks.") == std::string::npos) continue;
+            // "<...>.ff.net.2" is the FFN DOWN-projection (inner -> dim). Same
+            // fragility argument as Anima's mlp.layer2.
+            if (protect && mk.key().size() >= 8
+                && mk.key().compare(mk.key().size() - 8, 8, "ff.net.2") == 0) {
+                ++protected_;
+                continue;
+            }
+            lin->quantize_to_fp8(per_ch);
+            ++promoted;
+        }
+        spdlog::info("[{}] UNet fp8: promoted {} transformer linears ({} weight scales), "
+                     "{} FFN down-proj left bf16 — {}",
+                     dev.str(), promoted, per_ch ? "PER-CHANNEL" : "per-tensor",
+                     protected_, label_);
     }
 
     const auto after = allocated_bytes_on(dev);

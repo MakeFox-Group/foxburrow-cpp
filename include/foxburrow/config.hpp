@@ -618,12 +618,22 @@ struct DefaultsConfig {
 struct AnimaConfig {
     bool   sage            = true;     // SageAttention2++ self-attention
     bool   fp8             = true;     // static-fp8 GEMM (no-LoRA hot path)
+    bool   fp8_per_channel = true;     // per-output-channel weight scales (see AnimaTuning)
+    bool   fp8_protect_ffn_down = true;// keep mlp.layer2 (FFN down-proj) in bf16
     bool   cfg_interval    = true;     // guidance-interval CFG skip
     bool   fbcache         = true;     // First-Block-Cache block-skip
     double fbcache_threshold = 0.15;   // FBCache relative-L1 skip threshold
     int    fbcache_warmup  = 4;        // always compute the first N steps
     int    fbcache_max_consec_skips = 2;  // cap consecutive skips
     int    fbcache_taylor_order = 1;   // TaylorSeer forecast order (0=freeze,1=linear,2=quad)
+};
+
+// SDXL family tunables — INI [sdxl] section. Mirrors SdxlTuning in runtime_tuning.hpp.
+// fp8 is EXPERIMENTAL and off by default; see SdxlTuning for why.
+struct SdxlConfig {
+    bool fp8                  = false;  // promote UNet transformer linears to fp8 E4M3
+    bool fp8_per_channel      = true;   // per-output-channel weight scales
+    bool fp8_protect_ffn_down = true;   // keep ff.net.2 (FFN down-proj) in bf16
 };
 
 struct MinimaxH3Config_ {
@@ -1023,6 +1033,7 @@ struct Config {
     DefaultsConfig   defaults;
     VAEConfig        vae;
     AnimaConfig      anima;                 // [anima] section — Cosmos DiT family tunables
+    SdxlConfig       sdxl;                  // [sdxl] section — SDXL family tunables (fp8, experimental)
     LtxConfig        ltx;                    // [ltx] section — LTX-2.3 video family tunables
     MinimaxH3Config_ minimax_h3;            // [minimax_h3] section — H3 family tunables
     std::vector<GpuConfig> gpus;            // one per [GPU-...] section

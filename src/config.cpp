@@ -1115,10 +1115,19 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             c.defaults.always_stream.insert(m);
     }
 
+    // [sdxl] — SDXL family tunables. fp8 is EXPERIMENTAL and defaults off; see SdxlTuning.
+    if (auto* s = find_section(ini, "sdxl")) {
+        c.sdxl.fp8                    = get_or<bool>(*s, "fp8",                    c.sdxl.fp8);
+        c.sdxl.fp8_per_channel        = get_or<bool>(*s, "fp8_per_channel",        c.sdxl.fp8_per_channel);
+        c.sdxl.fp8_protect_ffn_down   = get_or<bool>(*s, "fp8_protect_ffn_down",   c.sdxl.fp8_protect_ffn_down);
+    }
+
     // [anima] — Cosmos DiT family tunables (all formerly env vars).
     if (auto* s = find_section(ini, "anima")) {
         c.anima.sage                   = get_or<bool>(*s, "sage",                   c.anima.sage);
         c.anima.fp8                    = get_or<bool>(*s, "fp8",                    c.anima.fp8);
+        c.anima.fp8_per_channel        = get_or<bool>(*s, "fp8_per_channel",        c.anima.fp8_per_channel);
+        c.anima.fp8_protect_ffn_down   = get_or<bool>(*s, "fp8_protect_ffn_down",   c.anima.fp8_protect_ffn_down);
         c.anima.cfg_interval           = get_or<bool>(*s, "cfg_interval",           c.anima.cfg_interval);
         c.anima.fbcache                = get_or<bool>(*s, "fbcache",                c.anima.fbcache);
         c.anima.fbcache_threshold      = get_or<double>(*s, "fbcache_threshold",    c.anima.fbcache_threshold);

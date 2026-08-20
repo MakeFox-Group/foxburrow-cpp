@@ -14,6 +14,18 @@ namespace foxburrow {
 struct AnimaTuning {
     bool  sage_enabled          = true;    // SageAttention2++ INT8-QK/FP8-PV self-attention
     bool  fp8_enabled           = true;    // static-calibrated fp8 GEMM (no-LoRA hot path)
+    // Per-OUTPUT-CHANNEL weight scales instead of one scale for the whole tensor. On by
+    // default because per-tensor is the documented cause of the large quality regressions
+    // reported for fp8 on diffusion models — one outlier row sets the scale and every
+    // other row loses precision. Costs nothing at inference (see
+    // LinearImpl::quantize_to_fp8). Set false only to A/B against the old behaviour.
+    bool  fp8_per_channel       = true;
+    // Keep the FFN down-projection (mlp.layer2, ffn->dim) in bf16. Published W8A8 recipes
+    // for diffusion transformers single this layer class out as the dominant "high
+    // fragility" set. It is 1 of the 8 projections quantised per block, so protecting it
+    // gives up ~12% of the fp8 weight saving on the DiT for the layer most likely to be
+    // the one that hurts.
+    bool  fp8_protect_ffn_down  = true;
     bool  cfg_interval_enabled  = true;    // guidance-interval CFG skip (middle step-fraction only)
     bool  fbcache_enabled       = true;    // First-Block-Cache block-skip
     float fbcache_threshold     = 0.15f;   // FBCache relative-L1 skip threshold
@@ -30,8 +42,27 @@ struct AnimaTuning {
 // 9.6 GiB of fp16 weights plus a ~5.2 GiB activation did not fit a 12 GiB card.
 // Any future "just use fp8, it is faster" should be met with a measurement.
 
+// SDXL family knobs — INI [sdxl] section.
+//
+// fp8 here is EXPERIMENTAL and defaults OFF. The published evidence for 8-bit on
+// diffusion models splits hard on scale granularity: per-channel weights land close to
+// the bf16 baseline, per-tensor weights have produced "perceptually unrelated" output on
+// several diffusion transformers. This implementation is per-channel (see
+// LinearImpl::quantize_to_fp8), but SDXL's traffic is community merges whose weight
+// distributions nobody has characterised, so the honest default is off-until-measured.
+//
+// What it does NOT touch: the UNet is roughly half convolution by work, and fp8 here is
+// a GEMM path only. Only the linears inside transformer_blocks are promoted; every
+// Conv2d, the time embedding, and the label embedding stay bf16.
+struct SdxlTuning {
+    bool fp8_enabled          = false;  // promote UNet transformer linears to fp8 E4M3
+    bool fp8_per_channel      = true;   // per-output-channel weight scales
+    bool fp8_protect_ffn_down = true;   // keep ff.net.2 (FFN down-proj) in bf16
+};
+
 struct RuntimeTuning {
     AnimaTuning anima;
+    SdxlTuning  sdxl;
     int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead
     // [defaults] block_probe: log the first parameter of the first few streamed
     // DiT blocks right after the prefetcher's load event retires. Off by

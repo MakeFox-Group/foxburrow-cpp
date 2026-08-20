@@ -518,34 +518,117 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             x_fp8 = x.mul(inv).clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
                         .to(torch::kFloat8_e4m3fn);                  // single bf16 pass → fp8
         }
+        // PER-CHANNEL EPILOGUE. weight_scale_res holds r_n = s_n / S (see quantize_to_fp8).
+        // When it is present the GEMM has only applied the scalar head S, so the residual
+        // still has to land on the output columns -- and the bias with it, AFTER the
+        // scaling rather than inside _scaled_mm's own epilogue.
+        //
+        //     addcmul(bias, out, r)  ==  bias + out * r
+        //
+        // is a single broadcasting TensorIterator kernel: (1,N) + (M,N)*(1,N). That is
+        // the same one elementwise pass over the output that the fused bias add cost
+        // before, so per-channel is free at inference time -- the work is all in
+        // quantize_to_fp8, once, at load.
+        const bool per_ch = weight_scale_res.defined() && weight_scale_res.numel() > 0;
+        const bool has_bias = bias.defined() && bias.numel() > 0;
+
         std::optional<at::Tensor> bias_opt;
-        if (bias.defined() && bias.numel() > 0)
+        if (has_bias && !per_ch)
             bias_opt = bias.scalar_type() == torch::kBFloat16 ? bias : bias.to(torch::kBFloat16);
         auto out2 = at::_scaled_mm(x_fp8, weight_fp8.t(), x_scale,
                                    weight_scale.reshape({1}).to(torch::kFloat32),
                                    bias_opt, std::nullopt, torch::kBFloat16, /*use_fast_accum=*/false);
+        if (per_ch) {
+            auto r = weight_scale_res.reshape({1, -1});          // (1,N), broadcasts over rows
+            if (has_bias) {
+                auto b = (bias.scalar_type() == torch::kBFloat16 ? bias : bias.to(torch::kBFloat16))
+                             .reshape({1, -1});
+                out2 = at::addcmul(b, out2, r);                  // bias + out*r, one kernel
+            } else {
+                out2 = out2.mul_(r);
+            }
+        }
         sizes.back() = weight_fp8.size(0);
         return out2.reshape(sizes);
     }
 
-    // Quantize the bf16 `weight` → E4M3 + per-tensor scale, enable the fp8 GEMM, and (unless a
+    // Quantize the bf16 `weight` → E4M3 + scale, enable the fp8 GEMM, and (unless a
     // calibrated activation scale was already supplied via set_fp8_act_scale) enter CALIBRATION.
     // Releases the bf16 weight storage (fp8 GEMM never reads it). Idempotent.
-    void quantize_to_fp8() {
+    //
+    // PER-OUTPUT-CHANNEL by default, and that is the whole point of this function.
+    //
+    // WHY. The old form took ONE absmax over the entire (N,K) weight. A row whose own
+    // absmax is 10x below the tensor's peak then only ever reaches ~45 of e4m3's ±448,
+    // so it spends 3 mantissa bits describing a tenth of the range -- roughly 3 bits of
+    // real precision thrown away on every such row. Diffusion weights are exactly the
+    // pathological case: a handful of outlier rows set the global scale and crush all
+    // the rest. That is the documented cause of the "fp8 online quantisation produces
+    // catastrophic LPIPS regression" reports on diffusion transformers, and it is the
+    // reason the published W8A8 recipes (Ideogram 4.0, MLSys'24 FP8-formats) all specify
+    // PER-CHANNEL weights + per-token activations rather than per-tensor anything.
+    //
+    // HOW, GIVEN sm_89 HAS NO ROWWISE _scaled_mm. Rather than ask _scaled_mm for a
+    // non-scalar scale_b -- which Ada rejects, and which silently produced black frames
+    // the last time this file reached for a fancier scaled kernel (see the MXFP8 note in
+    // fp8_native.hpp) -- the per-channel scale is SPLIT:
+    //
+    //     s_n  = absmax(W[n,:]) / 448          per-row scale
+    //     S    = max_n(s_n)                    the old per-tensor scale, unchanged
+    //     r_n  = s_n / S   in (0,1]            residual, stored in weight_scale_res
+    //
+    //     W_fp8[n,k] = W[n,k] / s_n            every row now uses the FULL e4m3 range
+    //     out        = scaled_mm(x, W_fp8, x_scale, S) * r_n   (+ bias)
+    //
+    // which is algebraically the per-channel GEMM, because
+    //     x_scale * s_n * SUM = x_scale * S * r_n * SUM.
+    // scale_b stays a scalar, so this runs on sm_89, sm_90 and sm_120 identically and
+    // needs no arch probe. The r_n fold is one broadcast multiply that addcmul fuses
+    // with the bias add -- the same single elementwise pass _scaled_mm's own bias
+    // epilogue was already doing, so it is not a new pass over the output.
+    //
+    // Keeping S in `weight_scale` as a (1,) tensor is deliberate: every existing reader
+    // of that buffer (the checkpoint loaders' use_prequantized_fp8 path, the module
+    // walks) sees exactly what it saw before, and per-channel is carried entirely in the
+    // new, separately-registered weight_scale_res.
+    void quantize_to_fp8(bool per_channel = true) {
         if (fp8_gemm_ || !weight.defined() || weight.numel() == 0) return;
         torch::NoGradGuard ng;
         const auto dev = weight.device();
         auto w32 = weight.to(torch::kFloat32);
-        const double absmax = w32.abs().max().item<double>();
-        const double scale  = (absmax > 0.0) ? absmax / foxburrow::fp8::kE4M3Max : 1.0;
+
+        // Per-row absmax → (N,1). clamp_min keeps an all-zero row (which does exist in
+        // pruned checkpoints) from producing a 0 scale and a 0/0 weight.
+        const bool rowwise = per_channel && w32.dim() == 2 && w32.size(0) > 1;
+        at::Tensor s_row;                       // (N,1) fp32, per-row scale
+        double     S = 1.0;                     // scalar head scale
+        if (rowwise) {
+            s_row = w32.abs().amax(/*dim=*/1, /*keepdim=*/true)
+                        .div_(foxburrow::fp8::kE4M3Max)
+                        .clamp_min(1e-12);
+            S = s_row.max().item<double>();
+            if (!(S > 0.0)) S = 1.0;
+        } else {
+            const double absmax = w32.abs().max().item<double>();
+            S = (absmax > 0.0) ? absmax / foxburrow::fp8::kE4M3Max : 1.0;
+        }
+
         // Registered, for the same reason as use_nvfp4's three: line 251 empties
         // the registered `weight`, so without this the fp8 weights are invisible
         // to every generic walk of the module — including record_module_stream,
         // which is what tells the allocator a peer lane's stream is reading them.
-        auto w8 = (w32 / scale).clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
+        auto w8 = (rowwise ? (w32 / s_row) : (w32 / S))
+                      .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
                       .to(torch::kFloat8_e4m3fn).contiguous();
-        auto ws = torch::full({1}, scale,
+        auto ws = torch::full({1}, S,
                               torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        // bf16 residual: the epilogue runs in bf16 and the output it multiplies is
+        // already bf16, so an fp32 residual would only force a promote-then-cast for a
+        // rounding 30x finer than the e4m3 error it is correcting.
+        at::Tensor wr;
+        if (rowwise)
+            wr = (s_row / S).reshape({-1}).to(torch::kBFloat16).contiguous();  // (N,)
+
         auto adopt8 = [](torch::Tensor& dst, const torch::Tensor& src) {
             if (dst.defined() && src.defined()
                 && dst.scalar_type() == src.scalar_type()
@@ -563,7 +646,21 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             adopt8(weight_fp8,   w8);
             adopt8(weight_scale, ws);
         }
-        weight_scale_host = static_cast<float>(scale);
+        // Registered on the first per-channel quantise. A module that was previously
+        // quantised per-tensor and is re-quantised per-channel registers it here.
+        if (rowwise) {
+            if (!fp8_res_registered_) {
+                weight_scale_res = register_buffer("weight_scale_res", wr);
+                fp8_res_registered_ = true;
+            } else {
+                adopt8(weight_scale_res, wr);
+            }
+        } else if (weight_scale_res.defined()) {
+            // Re-quantised per-tensor after a per-channel pass: neutralise the residual
+            // rather than leave a stale one that fp8_forward would still apply.
+            weight_scale_res.set_data(torch::ones_like(weight_scale_res));
+        }
+        weight_scale_host = static_cast<float>(S);
         fp8_gemm_ = true;
         set_calibrating_(load_act_scale_() <= 0.0f);
         weight.set_data(torch::empty({0}, torch::TensorOptions().dtype(weight.scalar_type()).device(dev)));
@@ -786,6 +883,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
 
     bool  nvfp4_registered_ = false;  // buffers registered once; reloads set_data
     bool  fp8_registered_   = false;  // same, for the fp8 path
+    bool  fp8_res_registered_ = false;  // ditto for the per-channel residual buffer
     bool  nvfp4_gemm_      = false;   // native NVFP4 GEMM path (set by use_nvfp4)
     bool  fp8_gemm_        = false;   // native fp8 GEMM path (set by quantize_to_fp8)
     // Accessed through std::atomic_ref (see the helpers above), NOT declared
@@ -821,7 +919,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     torch::Tensor weight_fp4;
     torch::Tensor weight_scale_blocked;
     torch::Tensor weight_scale_2;
-    torch::Tensor weight_scale;        // per-tensor fp32 scale (fp8 path)
+    torch::Tensor weight_scale;        // per-tensor fp32 scale (fp8 path) — the head scale S
+    // (N,) bf16 per-output-channel residual r_n = s_n / S, or undefined for a per-tensor
+    // weight. Defined ONLY by quantize_to_fp8(per_channel=true); the checkpoint loaders'
+    // use_prequantized_fp8 path leaves it undefined and keeps its historical per-tensor
+    // behaviour untouched. fp8_forward folds it into the output columns. See
+    // quantize_to_fp8 for why the scale is split into S and r rather than handed to
+    // _scaled_mm as a rowwise scale_b (Ada sm_89 has no rowwise scaled GEMM).
+    torch::Tensor weight_scale_res;
     // Host-side cache of the per-tensor scale. Set alongside weight_scale
     // by the loader/promoter so forward() does NOT have to call
     // tensor.item<float>() per call (which forces a D→H cudaMemcpy and

@@ -666,6 +666,11 @@ int main(int argc, char** argv) {
             auto& rt = foxburrow::runtime_tuning();
             rt.anima.sage_enabled           = ini.anima.sage;
             rt.anima.fp8_enabled            = ini.anima.fp8;
+            rt.anima.fp8_per_channel        = ini.anima.fp8_per_channel;
+            rt.anima.fp8_protect_ffn_down   = ini.anima.fp8_protect_ffn_down;
+            rt.sdxl.fp8_enabled             = ini.sdxl.fp8;
+            rt.sdxl.fp8_per_channel         = ini.sdxl.fp8_per_channel;
+            rt.sdxl.fp8_protect_ffn_down    = ini.sdxl.fp8_protect_ffn_down;
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
             rt.anima.fbcache_enabled        = ini.anima.fbcache;
             rt.anima.fbcache_threshold      = static_cast<float>(ini.anima.fbcache_threshold);

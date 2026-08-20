@@ -794,6 +794,47 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         }
     }
 
+    // EXPAND fp8 WEIGHTS BACK TO A DENSE dtype, ONCE, AT LOAD.
+    //
+    // This is what lets a card with no fp8 tensor cores share the fp8 master, so bf16
+    // can leave the pool fleet-wide instead of only on fp8-capable burrows. Maltose's
+    // 3090 Ti (sm_86) is the case: it cannot execute an fp8 GEMM at all.
+    //
+    // AT LOAD, NOT IN THE GEMM, and that distinction is the whole point. Fusing the
+    // dequant into the matmul is the obvious-looking alternative and it is the slow one:
+    // unpacking costs CUDA-core work that cannot keep pace with the tensor cores, which
+    // is why published W4A8 kernels measure SLOWER end-to-end than plain W8A8 in cuBLAS
+    // without a great deal of kernel engineering. Expanding once here leaves an ordinary
+    // dense weight, so the GEMM afterwards IS the bf16/fp16 GEMM -- identical kernel,
+    // identical speed, by construction rather than by hoping.
+    //
+    // What is kept and what is not: the RAM master, the PCIe transfer and the pool
+    // charge all stay halved, because those are fp8 end to end. Only device VRAM returns
+    // to dense, which is unavoidable on a card whose tensor cores cannot read fp8.
+    //
+    // The weights have been through e4m3 rounding, so this card's output matches the
+    // fp8 cards' rather than a pristine bf16 load. That is the intended trade: one set
+    // of weights, one behaviour, across the fleet.
+    void expand_fp8_to_dense(c10::ScalarType dt) {
+        if (!fp8_gemm_ || !weight_fp8.defined() || weight_fp8.numel() == 0) return;
+        torch::NoGradGuard ng;
+        const auto dev = weight_fp8.device();
+        auto w = weight_fp8.to(torch::kFloat32);                       // (N,K)
+        w.mul_(weight_scale.reshape({1}).to(torch::kFloat32).item<float>());
+        if (weight_scale_res.defined() && weight_scale_res.numel() > 0)
+            w.mul_(weight_scale_res.to(torch::kFloat32).reshape({-1, 1}));   // per-channel
+        weight.set_data(w.to(dt).contiguous());
+        // Drop the fp8 copies: nothing reads them again and they are half a weight each.
+        weight_fp8   = torch::empty({0}, torch::TensorOptions()
+                                             .dtype(torch::kFloat8_e4m3fn).device(dev));
+        weight_scale = torch::empty({0}, torch::TensorOptions()
+                                             .dtype(torch::kFloat32).device(dev));
+        if (weight_scale_res.defined())
+            weight_scale_res = torch::empty({0}, weight_scale_res.options());
+        fp8_gemm_ = false;
+        set_calibrating_(false);
+    }
+
     // Shape this Linear for an fp8 restore, WITHOUT ever holding a bf16 weight.
     //
     // The point of the whole exercise: when the fp8 form already exists in the host

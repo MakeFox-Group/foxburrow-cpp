@@ -659,6 +659,53 @@ int main() {
     std::printf("%-34s %10.4f %10.4f %8.2fx\n", "TOTAL", tot_bf16, tot_fp8,
                 tot_bf16 > 0 ? tot_fp8 / tot_bf16 : 0.0);
 
+    // ---------------------------------------------------------------------------
+    // PART 7 — EXPANDING fp8 BACK TO DENSE, for cards with no fp8 tensor cores.
+    //
+    // Once the fp8 form is the only master, an sm_86 card (maltose's 3090 Ti) has
+    // nothing else to load, so it restores the fp8 weights and expands them once at
+    // load. This checks the expansion reconstructs the quantised weight faithfully and
+    // that the layer really does leave the fp8 path afterwards -- if fp8_gemm_ stayed
+    // set, that card would try an fp8 GEMM it cannot execute.
+    //
+    // Expect the dense result to be BETTER than the fp8 one against a bf16 reference:
+    // both carry the same e4m3 weight rounding, but the dense path keeps full-precision
+    // activations. If it is not better, the expansion is wrong.
+    std::printf("\n\nfp8 -> dense expansion (the no-fp8-tensor-core path)\n\n");
+    {
+        torch::NoGradGuard ng;
+        const int64_t M = 1024, N = 1280, K = 2560;
+        auto w_f32 = outlier_rowed_weight(N, K, dev);
+        auto x = (torch::randn({M, K}, torch::TensorOptions()
+                                           .dtype(torch::kFloat32).device(dev)) * 0.5)
+                     .to(torch::kBFloat16);
+        auto ref = at::linear(x, w_f32.to(torch::kBFloat16), torch::Tensor{});
+
+        foxburrow::nn::Linear lf(K, N, false);
+        lf->to(dev); lf->weight.set_data(w_f32.to(torch::kBFloat16));
+        lf->quantize_to_fp8(true);
+        (void)lf->forward(x); lf->finalize_fp8_calibration();
+        const double e_fp8 = rel_l2_median_col(lf->forward(x), ref);
+
+        foxburrow::nn::Linear ld(K, N, false);
+        ld->to(dev); ld->weight.set_data(w_f32.to(torch::kBFloat16));
+        ld->quantize_to_fp8(true);
+        ld->expand_fp8_to_dense(torch::kBFloat16);
+        const bool left_fp8   = !ld->is_fp8();
+        const bool has_dense  = ld->weight.defined() && ld->weight.numel() == N * K;
+        const double e_dense  = rel_l2_median_col(ld->forward(x), ref);
+
+        const bool pass = left_fp8 && has_dense
+                       && e_dense < kMaxPerChannelErr && e_dense < e_fp8;
+        if (!pass) ok = false;
+        std::printf("  fp8 GEMM   vs bf16 ref: %.4f\n", e_fp8);
+        std::printf("  expanded   vs bf16 ref: %.4f  (weights still e4m3-rounded,\n"
+                    "                                  activations full precision)\n", e_dense);
+        std::printf("  left the fp8 path: %s   dense weight restored: %s   %s\n",
+                    left_fp8 ? "yes" : "NO", has_dense ? "yes" : "NO",
+                    pass ? "ok" : "<-- FAIL");
+    }
+
     std::printf("\n%s\n", ok ? "fp8_scale_check: PASS"
                              : "fp8_scale_check: FAIL");
     return ok ? 0 : 1;

@@ -283,6 +283,15 @@ std::string calib_policy_fingerprint(const SdxlTuning& t) {
          + ",dyn=" + (t.fp8_dynamic_act ? "1" : "0");
 }
 
+// Does this master hold QUANTISED weights? One "*.weight_fp8" entry is enough: the
+// capture only ever produces all-or-nothing for the promoted set.
+bool master_holds_fp8(const std::shared_ptr<const Weights>& w) {
+    if (!w) return false;
+    for (const auto& k : w->keys())
+        if (k.size() >= 10 && k.compare(k.size() - 10, 10, "weight_fp8") == 0) return true;
+    return false;
+}
+
 // Fetch the pooled fp8 master for a key, if it is still resident.
 std::shared_ptr<const Weights> fp8_master_of(const ContentKey& k) {
     auto& pool = ModelCache::system().pool_for(k.type());
@@ -393,15 +402,28 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     // allocates storage from the module's own tensors: leave them bf16-shaped and the
     // card takes 4.9 GiB of weights we would immediately discard.
     const auto& st_ = runtime_tuning().sdxl;
-    const bool want_fp8 = dev.is_cuda() && st_.fp8_enabled
-                       && foxburrow::fp8::has_fp8_tensorcores(dev);
+    const bool card_does_fp8 = dev.is_cuda() && foxburrow::fp8::has_fp8_tensorcores(dev);
+    const bool want_fp8 = dev.is_cuda() && st_.fp8_enabled && card_does_fp8;
     std::shared_ptr<const Weights> fp8_master;
     const ContentKey fp8_key = unet_fp8_key(this->key(), arch_of(dev));
-    if (want_fp8) {
+
+    // A CARD WITHOUT fp8 TENSOR CORES STILL HAS TO LOAD.
+    //
+    // Once the fp8 form becomes this model's master the bf16 is gone, so an sm_86 card
+    // (maltose's 3090 Ti) has nothing else to read. It restores the fp8 weights like
+    // everyone else and expands them to the inference dtype ONCE, after the load --
+    // see LinearImpl::expand_fp8_to_dense for why that is at load and not in the GEMM.
+    const bool master_is_fp8 = master_holds_fp8(this->master());
+    const bool expand_after_load = master_is_fp8 && !want_fp8;
+
+    if (want_fp8 || expand_after_load) {
         auto& fpool = ModelCache::system().pool_for(fp8_key.type());
         if (auto base = fpool.get(fp8_key)) {
             if (auto* lm = dynamic_cast<LoraMasterModel*>(base.get())) fp8_master = lm->bag();
         }
+        // The swapped-in master is the same bag; use it directly when the pool entry has
+        // been evicted but this model still holds it.
+        if (!fp8_master && master_is_fp8) fp8_master = this->master();
     }
 
     if (fp8_master) {
@@ -414,9 +436,19 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 l.set_fp8_calib_forwards(st_.fp8_calib_forwards);
                 if (st_.fp8_dynamic_act) l.set_fp8_dynamic_act(true);
             });
-        install_fp8_calibration(**model, st_, dev, label_, bake_sig_);
-        spdlog::info("[{}] UNet fp8: restored from RAM cache — no bf16 transfer, "
-                     "no GPU quantise ({})", dev.str(), label_);
+        if (expand_after_load) {
+            int n = 0;
+            for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
+                [&](foxburrow::nn::LinearImpl& l) { l.expand_fp8_to_dense(dtype_); ++n; });
+            spdlog::info("[{}] UNet fp8: card has no fp8 tensor cores — expanded {} "
+                         "linears to {} once at load; the GEMM is the ordinary dense one "
+                         "from here ({})",
+                         dev.str(), n, c10::toString(dtype_), label_);
+        } else {
+            install_fp8_calibration(**model, st_, dev, label_, bake_sig_);
+            spdlog::info("[{}] UNet fp8: restored from RAM cache — no bf16 transfer, "
+                         "no GPU quantise ({})", dev.str(), label_);
+        }
     } else {
         load_module_from_weights(*model, *this->master(), dev, dtype_, "UNet", fill_tenant);
     }

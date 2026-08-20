@@ -129,6 +129,33 @@ std::size_t profiled_working_set(const char* family, const char* stage,
     return fam ? fam->live_peak_p95 : 0;
 }
 
+// SIZES ARE COMPUTED OR MEASURED — NEVER GUESSED. This function is the standing
+// violation of that rule and is scheduled for replacement; do not tune the
+// constants below, replace them with a computation.
+//
+// All three inputs to an admission decision are knowable:
+//
+//   1. WEIGHTS — the shapes are known at load. Compute the bytes, from the form
+//      actually resident: an fp8 UNet is 3204.9 MiB, not the bf16 4897.0. A
+//      per-family constant cannot see that, so every byte the fp8 work saved is
+//      invisible to the scheduler that decides whether a job fits.
+//   2. THE REQUESTED JOB — the bot sends resolution, steps, batch and hires. The
+//      activation footprint follows from that geometry. Compute it per job; never
+//      gate a 512x512 request on a 2048x2048 estimate.
+//   3. WORKSPACE — the only genuinely variable part, and we own the allocator that
+//      hands it out. MEASURE it, keep a decaying per-(card, family, geometry)
+//      record, and adjust. Learned, not assumed.
+//
+// A guessed constant is wrong in both directions and both are expensive. Too high
+// refuses work the card could do: the flat 10 GiB below, clamped to 0.7x the arena
+// span (7347 MiB on a 12 GiB card), meant such a card admitted exactly ONE SDXL
+// model and bounced every second checkpoint back to the bot. Too low is the OOM
+// avalanche the headroom gate was added for on 2026-08-11. Only a real number is
+// safe in both directions.
+//
+// Weights are DORMANT until a workspace needs the room. Hold them and let the arena
+// evict on demand, rather than pre-charging a worst case at admit time.
+//
 // Conservative per-family working-set fallback when the profiler has no
 // sample yet — rough measured p95s, deliberately generous so a cold burrow
 // under-advertises rather than over-promises.

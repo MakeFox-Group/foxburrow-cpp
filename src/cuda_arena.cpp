@@ -7,6 +7,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
@@ -1373,12 +1374,42 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     FillPlan p;
     p.key = key;
 
-    // An existing slot for this layout IS the slot. No search across unlike
-    // candidates, no scoring: the only possible victim is this slot's own
-    // occupant. That is the entire simplification fixed slots buy.
+    // SEVERAL SLOTS PER LAYOUT, chosen in this order:
+    //
+    //   1. the slot already holding THIS tenant  — a refill in place, free
+    //   2. any UNOCCUPIED slot of this layout    — reuse, no carve, no victim
+    //   3. a NEW slot, while the band can give the span  — accumulation
+    //   4. the LEAST RECENTLY USED occupied slot — eviction, only under pressure
+    //
+    // It used to be "the first slot with this key IS the slot", which made a
+    // card's capacity for models exactly one per layout and made the victim
+    // whoever happened to hold it. Measured across ten checkpoints on the
+    // 29952 MiB 5090: resident plateaued at 11333 MiB with 13858 MiB still
+    // admissible, and 10 of 11 evictions took the model used ONE STEP earlier
+    // while models idle for 300+ s survived. Steps 3 and 4 are the fix: hold
+    // everything that fits, and when it stops fitting give up the coldest.
     int idx = -1;
-    for (std::size_t i = 0; i < slots_.size(); ++i)
-        if (slots_[i].key() == key) { idx = static_cast<int>(i); break; }
+    int lru_idx = -1;                  // coldest evictable slot of this layout
+    {
+        int free_idx = -1;
+        std::uint64_t lru_stamp = std::numeric_limits<std::uint64_t>::max();
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            WeightSlot& sl = slots_[i];
+            if (sl.key() != key) continue;
+            if (sl.occupied() && sl.tenant() == tenant) { idx = static_cast<int>(i); break; }
+            if (!sl.occupied()) { if (free_idx < 0) free_idx = static_cast<int>(i); continue; }
+            // Only an unpinned slot is a candidate victim: a pinned one is
+            // being read by a live stage right now, and taking it is a
+            // use-after-free, not an eviction.
+            if (sl.pins() == 0 && sl.last_use() < lru_stamp) {
+                lru_stamp = sl.last_use();
+                lru_idx   = static_cast<int>(i);
+            }
+        }
+        if (idx < 0 && free_idx >= 0) idx = free_idx;
+        // Otherwise fall through to the carve below; lru_idx is the fallback if
+        // the band has nothing left to give.
+    }
 
     if (idx < 0) {
         const std::size_t want = align_up(bytes, kSlotAlign);
@@ -1407,12 +1438,22 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             span = middle_.alloc(want, Band::Grow::Low);
             home = WeightSlot::Home::Middle;
         }
-        if (!span) return std::nullopt;
-        slots_.emplace_back(key, *span, home);
-        idx = static_cast<int>(slots_.size()) - 1;
-        // Widen the bound the free path tests against. A slot's bytes belong to
-        // the SLOT from here on, never to the band they were carved from.
-        recompute_slot_bounds_locked_();
+        if (!span) {
+            // THE CARD IS FULL FOR THIS LAYOUT. Now — and only now — evict, and
+            // take the coldest slot rather than whichever one we happened to
+            // look at first. When there is no evictable slot either (every one
+            // pinned by a live stage) refuse, exactly as before: the caller
+            // falls back to a band allocation, which is slower and correct.
+            if (lru_idx < 0) return std::nullopt;
+            idx = lru_idx;
+        } else {
+            slots_.emplace_back(key, *span, home);
+            idx = static_cast<int>(slots_.size()) - 1;
+            // Widen the bound the free path tests against. A slot's bytes
+            // belong to the SLOT from here on, never to the band they were
+            // carved from.
+            recompute_slot_bounds_locked_();
+        }
     }
 
     const WeightSlot& sl = slots_[static_cast<std::size_t>(idx)];
@@ -1699,13 +1740,36 @@ std::size_t Arena::ring_bytes_for(LayoutKey key) const noexcept {
 // filling_keys_, the shared set, which is what "somebody is filling this slot"
 // actually means.
 thread_local LayoutKey t_filling_key = 0;
+// ...AND WHICH SLOT OF THAT LAYOUT. With several slots per key the key alone no
+// longer names a slot, and the weight walk in allocate() bumps from whichever
+// one it resolves first: the loader would write this model's tensors into
+// another model's span while commit_fill opened a third. Two corrupt modules,
+// presenting as the NaN / black-render class documented above. The span base is
+// the stable identity — slot INDICES move when reap_free_slots_locked_ compacts
+// the vector.
+thread_local std::uintptr_t t_filling_base = 0;
 
 void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    const int idx = slot_index_(plan.key);
+    // RESOLVE BY SPAN BASE, NOT BY KEY. There are now several slots per layout,
+    // so slot_index_(key) — first match — would begin_fill on a slot the plan
+    // never chose: the bump cursor of one model's slot reset while another
+    // model's weights are written into it. That is two corrupt modules, and it
+    // would look like the NaN/black-render class this file already documents.
+    // The base is the one identity that is stable between plan and commit; the
+    // index is not, because reap_free_slots_locked_ compacts the vector.
+    int idx = -1;
+    for (std::size_t i = 0; i < slots_.size(); ++i)
+        if (slots_[i].key() == plan.key && slots_[i].span().base == plan.base) {
+            idx = static_cast<int>(i);
+            break;
+        }
     if (idx < 0) return;
-    (void)slots_[static_cast<std::size_t>(idx)].begin_fill(tenant);
-    t_filling_key = plan.key;
+    auto& sl = slots_[static_cast<std::size_t>(idx)];
+    (void)sl.begin_fill(tenant);
+    sl.touch(++slot_clock_);        // a fill is a use — seeds the LRU order
+    t_filling_key  = plan.key;
+    t_filling_base = plan.base;
     ++filling_keys_[plan.key];
 }
 
@@ -1715,7 +1779,8 @@ void Arena::end_fill() noexcept {
         auto it = filling_keys_.find(t_filling_key);
         if (it != filling_keys_.end() && --it->second == 0) filling_keys_.erase(it);
     }
-    t_filling_key = 0;
+    t_filling_key  = 0;
+    t_filling_base = 0;
 }
 
 void Arena::recompute_slot_bounds_locked_() noexcept {
@@ -2045,6 +2110,11 @@ void Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
     for (auto& sl : slots_)
         if (sl.occupied() && sl.tenant() == tenant) {
             sl.pin(policy);
+            // A PIN IS A USE, and it is the only signal of one that reaches the
+            // arena: a model can be read by many stages without any allocation
+            // happening, so filling alone would order slots by LOAD time and
+            // call a hot, constantly-pinned model "least recently used".
+            sl.touch(++slot_clock_);
             spdlog::debug("[fb-pin] dev={} PIN {} -> {}", device_, tenant, sl.pins());
             return;
         }
@@ -2465,7 +2535,15 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             // Inside a fill, weights come from THE SLOT, so the walk reproduces
             // the previous layout exactly and a swap costs no allocation.
             if (t_filling_key != 0) {
-                const int fi = slot_index_(t_filling_key);
+                // The exact slot commit_fill opened, by (key, base) — never
+                // first-match-by-key, which now names a sibling.
+                int fi = -1;
+                for (std::size_t i = 0; i < slots_.size(); ++i)
+                    if (slots_[i].key() == t_filling_key &&
+                        slots_[i].span().base == t_filling_base) {
+                        fi = static_cast<int>(i);
+                        break;
+                    }
                 if (fi >= 0) {
                     if (auto s = slots_[static_cast<std::size_t>(fi)].bump(bytes))
                         return s;

@@ -548,6 +548,16 @@ public:
     // produced NaN latents/contexts under concurrent same-layout loads
     // (parallel-4). plan_fill treats a fresh_unpinned occupant as non-evictable.
     [[nodiscard]] bool fresh_unpinned() const noexcept { return fresh_unpinned_; }
+
+    // LRU ORDER. A monotonic stamp from the arena's own counter, bumped every
+    // time this slot is filled or pinned. Needed because there can now be
+    // SEVERAL slots of one layout: with a single slot the victim was whoever
+    // occupied it and no ordering was required, which is exactly why a card
+    // evicted the model it had used one step ago and kept models idle for five
+    // minutes (measured 2026-08-20: 1 of 11 evictions picked the LRU).
+    // A wall clock is deliberately avoided — this only ever needs an ORDER.
+    [[nodiscard]] std::uint64_t last_use() const noexcept { return last_use_; }
+    void touch(std::uint64_t stamp) noexcept { last_use_ = stamp; }
     // Re-label the occupant WITHOUT touching the bytes or the cursor. Used when
     // a fill is mutated in place into something else -- see Arena::rename_tenant.
     void  rename(std::string tenant) noexcept { tenant_ = std::move(tenant); ++gen_; }
@@ -563,6 +573,7 @@ private:
     std::uint32_t policy_pins_ = 0;
     std::uint64_t gen_  = 0;
     bool          fresh_unpinned_ = false;
+    std::uint64_t last_use_ = 0;
     Home          home_ = Home::Weights;
 };
 
@@ -1136,7 +1147,21 @@ private:
     int                device_ = -1;
     Span               span_{};
     std::vector<Band>      lanes_;
-    std::vector<WeightSlot> slots_;    // LEFT edge, fixed, one per layout
+    // LEFT edge. SEVERAL PER LAYOUT, not one.
+    //
+    // It was one per layout, and that made the card's capacity for models equal
+    // to one: every SDXL checkpoint shares five layout keys, so a second model's
+    // UNet had nowhere to go but refill the first one's slot. Measured
+    // 2026-08-20 across ten checkpoints on a 29952 MiB card — resident plateaued
+    // at 11333 MiB with 13858 MiB admissible, and the victim was the model used
+    // one step earlier every time, because "the victim is whoever holds the
+    // slot" is not an eviction policy, it is the absence of one.
+    //
+    // A new slot is now carved while the band can give the span, and only when
+    // it cannot does a load evict — the least recently used slot of that layout.
+    std::vector<WeightSlot> slots_;
+    // Monotonic stamp source for WeightSlot::last_use. Guarded by mu_.
+    std::uint64_t           slot_clock_ = 0;
     // Streaming windows, one per streamed layout. Same left-edge reasoning as
     // slots: long-lived, so they must not sit between two transient regions.
     std::vector<RingSlot>   rings_;

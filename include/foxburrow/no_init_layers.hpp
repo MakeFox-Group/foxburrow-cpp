@@ -508,18 +508,26 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             float s = amax.item<float>() / static_cast<float>(foxburrow::fp8::kE4M3Max);
             if (!(s > 0.0f)) s = 1.0f;
             record_act_scale_max_(s);   // CAS-max: two lanes both RMW this
-            // AUTO-FREEZE after this one calibration forward, with headroom.
+            // AUTO-FREEZE ON A FORWARD COUNT — never on the headroom value.
             //
-            // The .item() above is a blocking host sync, so staying in calibration is
-            // expensive per forward, per layer, forever -- which is exactly what SDXL
-            // did, having no pipeline hook to call finalize_fp8_calibration(). One
-            // synced forward at load, then the fast path for the rest of the module's
-            // life, is the right shape for any caller that has nowhere to put a
-            // finalize. Anima still calls finalize explicitly (it persists the scale to
-            // RAM across evictions); this makes that call idempotent rather than
-            // required.
-            if (act_headroom_ > 1.0f) {
-                freeze_act_scale_with_headroom_();
+            // The .item() above is a blocking host sync, so a layer that never leaves
+            // calibration pays it per forward, per layer, forever. SDXL has no pipeline
+            // hook to call finalize_fp8_calibration() (Anima does), so without a bound
+            // here it would sit in this branch for the module's whole life and fp8 would
+            // measure slower than bf16 for a reason that is not fp8.
+            //
+            // The bound is a COUNT, deliberately: an earlier version gated the freeze on
+            // `act_headroom_ > 1.0f`, which tied "how long do we observe" to "how much do
+            // we pad" -- two unrelated things. It also meant the documented A/B setting
+            // headroom=1.0 silently reinstated the perpetual-calibration stall for SDXL.
+            //
+            // Counting forwards also keeps the running MAX meaningful. Freezing after a
+            // single forward would have calibrated off one denoising step (and only the
+            // cond half of it), where the old behaviour observed a whole generation.
+            // kCalibForwards is sized to cover a normal schedule's steps x {cond,uncond}.
+            if (std::atomic_ref<int>(calib_seen_)
+                    .fetch_add(1, std::memory_order_relaxed) + 1 >= act_calib_forwards_) {
+                set_calibrating_(false);
             }
             x_scale = torch::full({1}, s, torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
             x_fp8 = (x.to(torch::kFloat32) / x_scale)
@@ -540,7 +548,21 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // The cache bought nothing worth that: it is a 4-byte
             // caching-allocator allocation plus one fill launch, against a
             // millisecond-scale GEMM on the very next line.
-            const float host_scale = load_act_scale_();
+            // HEADROOM IS APPLIED HERE, AT USE — not baked into act_scale_host_.
+            //
+            // The first version multiplied the stored scale once at freeze time. That
+            // was wrong three ways and this placement fixes all of them: (1) the freeze
+            // was a load-then-store against a value whose only other writer is a CAS
+            // loop, so two lanes calibrating the same shared per-card module could lose
+            // an update -- and the loser's smaller scale was then PERSISTED to Anima's
+            // RAM store and reused for the daemon's life; (2) it forced the freeze to
+            // happen at a specific moment, which is what pushed calibration down to a
+            // single forward; (3) it meant the persisted scale carried the padding, so
+            // reload paths had to know not to pad again. Applying it here leaves
+            // act_scale_host_ as the pure observed maximum with exactly one writer,
+            // makes the multiply idempotent by construction, and lets the headroom be
+            // retuned without invalidating a cached calibration.
+            const float host_scale = load_act_scale_() * act_headroom_;
             x_scale = torch::full({1}, host_scale,
                 torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
             const float inv = host_scale > 0.0f ? 1.0f / host_scale : 1.0f;
@@ -748,15 +770,17 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // Flat, matching dynamic, at the frozen path's cost -- where dynamic itself measured
     // +13% on a large MLP and +85% on a small projection.
     void set_fp8_act_headroom(float h) { act_headroom_ = (h > 1.0f) ? h : 1.0f; }
+    // How many forwards to observe before auto-leaving calibration. Independent of the
+    // headroom on purpose -- see the auto-freeze comment in fp8_forward.
+    void set_fp8_calib_forwards(int n) { act_calib_forwards_ = (n > 0) ? n : 1; }
 
     // Freeze the recorded calibration scale (end of the first gen). Returns the RAM scale.
     // Idempotent: the calibration forward may already have auto-frozen it, in which case
     // the headroom is already applied and must not be applied twice.
-    float finalize_fp8_calibration() {
-        if (load_calibrating_()) freeze_act_scale_with_headroom_();
-        set_calibrating_(false);
-        return load_act_scale_();
-    }
+    // Returns the RAW observed maximum scale, unpadded — headroom is applied at use
+    // (see fp8_forward), so what Anima persists to its RAM store and reloads through
+    // set_fp8_act_scale stays the pure measurement and can never be padded twice.
+    float finalize_fp8_calibration() { set_calibrating_(false); return load_act_scale_(); }
     bool  is_fp8()        const { return fp8_gemm_; }
     bool  fp8_calibrating() const { return load_calibrating_(); }
     float fp8_act_scale() const { return load_act_scale_(); }
@@ -773,15 +797,6 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     }
     void set_calibrating_(bool v) {
         std::atomic_ref<bool>(fp8_calibrating_).store(v, std::memory_order_relaxed);
-    }
-    // Multiply the recorded scale by the headroom ONCE and leave calibration. Everything
-    // downstream (act_scale_host_, the value Anima persists to RAM and reloads through
-    // set_fp8_act_scale) then carries the padded scale, so nothing multiplies twice.
-    void freeze_act_scale_with_headroom_() {
-        std::atomic_ref<float> ref(act_scale_host_);
-        float cur = ref.load(std::memory_order_relaxed);
-        if (cur > 0.0f) ref.store(cur * act_headroom_, std::memory_order_relaxed);
-        set_calibrating_(false);
     }
     void record_act_scale_max_(float s) {
         std::atomic_ref<float> ref(act_scale_host_);
@@ -999,6 +1014,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // unused e4m3 exponent range (free) for immunity to a job running hotter than
     // the calibration generation (a cliff). See set_fp8_act_headroom.
     float act_headroom_    = 8.0f;
+    // Calibration forwards observed so far, and the bound at which the layer stops
+    // calibrating on its own. Atomic (via atomic_ref) for the same reason
+    // act_scale_host_ is: two lanes forward one shared per-card module concurrently.
+    // The default covers a normal denoise schedule's steps x {cond, uncond}, so a
+    // caller with an explicit finalize (Anima) reaches it only if a generation runs
+    // unusually long, and a caller without one (SDXL) pays the synced path for about a
+    // job and then never again.
+    int   calib_seen_      = 0;
+    int   act_calib_forwards_ = 64;
     // (act_scale_dev_ DELETED — a device-side cache of the above, written by
     //  whichever lane found it undefined and read by the other with no ordering
     //  between their streams. It is now built on the current stream per call:

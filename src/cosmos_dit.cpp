@@ -621,6 +621,7 @@ void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
     for (size_t i = 0; i < layers.size(); ++i) {
         if (have) layers[i]->set_fp8_act_scale(scales[i]);   // preload → skip calibration
         layers[i]->set_fp8_act_headroom(at_.fp8_act_headroom);
+        layers[i]->set_fp8_calib_forwards(at_.fp8_calib_forwards);
         layers[i]->quantize_to_fp8(at_.fp8_per_channel);     // weight→fp8 (calibrating iff no preload)
         if (at_.fp8_dynamic_act) layers[i]->set_fp8_dynamic_act(true);
     }

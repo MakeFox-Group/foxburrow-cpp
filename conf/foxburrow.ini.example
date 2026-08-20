@@ -363,6 +363,7 @@ test_fault_inject = 0
 # trusting it.
 fp8 = false
 fp8_act_headroom = 8.0
+fp8_calib_forwards = 64
 fp8_dynamic_act = false
 fp8_per_channel = true
 fp8_protect_ffn_down = true
@@ -394,8 +395,17 @@ fp8 = true
 #
 # The padding is free: e4m3 is FLOATING point, so scaling down 8x moves values down the
 # exponent and costs no mantissa precision. (An int8 quantiser could not do this -- there
-# the padding would consume real levels.) 1.0 restores the old clipping behaviour.
+# the padding would consume real levels.) 1.0 restores the old clipping behaviour, and is
+# safe to set for an A/B: it changes only how much the frozen scale is padded, never how
+# long calibration runs (see fp8_calib_forwards).
 fp8_act_headroom = 8.0
+
+# Forwards a layer observes before it stops calibrating on its own and moves to the frozen
+# scale. Calibration is accurate but does a BLOCKING host sync per forward, so it cannot be
+# left on; this bounds it for callers that have no explicit end-of-generation hook (SDXL
+# has none; Anima calls finalize itself and normally reaches that first). Deliberately
+# independent of fp8_act_headroom -- how long to MEASURE and how much to PAD are unrelated.
+fp8_calib_forwards = 64
 
 # Per-call activation amax instead of the padded frozen scale. Same accuracy, but measured
 # +13% on a large MLP and +86% on a small projection -- the reduction and its extra kernel

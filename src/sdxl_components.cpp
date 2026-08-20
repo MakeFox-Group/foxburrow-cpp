@@ -343,6 +343,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 continue;
             }
             lin->set_fp8_act_headroom(runtime_tuning().sdxl.fp8_act_headroom);
+            lin->set_fp8_calib_forwards(runtime_tuning().sdxl.fp8_calib_forwards);
             lin->quantize_to_fp8(per_ch);
             // SDXL has no calibration generation of its own -- a UNet serves whatever
             // prompt, resolution and CFG the next job brings, so there is no

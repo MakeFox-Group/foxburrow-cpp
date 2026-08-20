@@ -236,7 +236,6 @@ int main() {
                 "inference vs calib", "frozen (clamps)", "frozen +8x hdr", "dynamic amax", "ratio");
 
     const double ratios[] = {1.0, 1.5, 2.0, 4.0, 8.0};
-    double headroom_err[8] = {0}; int hi = 0;
     bool part2_ok = true;
     for (double ratio : ratios) {
         torch::NoGradGuard ng;
@@ -290,10 +289,16 @@ int main() {
         const double e_frozen = rel_l2_median_col(got_frozen, ref);
         const double e_dyn    = rel_l2_median_col(got_dyn, ref);
         const double e_head   = rel_l2_median_col(got_head, ref);
-        headroom_err[hi++]    = e_head;
-        // Dynamic must never be worse; frozen is allowed to be bad, this is a
-        // measurement of how bad. Flag the point where frozen exceeds 2x dynamic.
+
+        // THE ASSERTION THIS SECTION EXISTS FOR, and which it was missing: the padded
+        // frozen scale must track the dynamic one across the whole range. Without this
+        // the section only PRINTED e_head and gated on a comparison between dynamic and
+        // the deliberately-crippled headroom=1.0 baseline -- a condition that cannot
+        // realistically fail, so a broken headroom (a lost update, a padding applied to
+        // the wrong scale, a knob not wired through) would still report PASS. A test
+        // that cannot fail is worse than no test.
         const bool hurt = e_frozen > e_dyn * 2.0;
+        if (!(e_head <= e_dyn * 1.15) || !(e_head < kMaxPerChannelErr)) part2_ok = false;
         if (e_dyn > e_frozen * 1.05) part2_ok = false;   // dynamic regressing = a real bug
         std::printf("%-26s %14.4f %14.4f %14.4f %7.1fx  %s\n",
                     (ratio == 1.0 ? "same as calibration"

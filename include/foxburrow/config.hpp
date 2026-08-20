@@ -622,6 +622,7 @@ struct AnimaConfig {
     bool   fp8_protect_ffn_down = true;// keep mlp.layer2 (FFN down-proj) in bf16
     double fp8_act_headroom = 8.0;     // padding on the frozen activation scale (see AnimaTuning)
     bool   fp8_dynamic_act = false;    // per-call activation amax instead (slower, same quality)
+    int    fp8_calib_forwards = 64;    // forwards observed before auto-leaving calibration
     bool   cfg_interval    = true;     // guidance-interval CFG skip
     bool   fbcache         = true;     // First-Block-Cache block-skip
     double fbcache_threshold = 0.15;   // FBCache relative-L1 skip threshold
@@ -638,6 +639,7 @@ struct SdxlConfig {
     bool fp8_protect_ffn_down = true;   // keep ff.net.2 (FFN down-proj) in bf16
     double fp8_act_headroom   = 8.0;    // padding on the frozen activation scale
     bool fp8_dynamic_act      = false;  // per-call activation amax instead
+    int  fp8_calib_forwards   = 64;     // forwards observed before auto-leaving calibration
 };
 
 struct MinimaxH3Config_ {

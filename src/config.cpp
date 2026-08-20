@@ -1122,6 +1122,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.sdxl.fp8_protect_ffn_down   = get_or<bool>(*s, "fp8_protect_ffn_down",   c.sdxl.fp8_protect_ffn_down);
         c.sdxl.fp8_act_headroom       = get_or<double>(*s, "fp8_act_headroom",     c.sdxl.fp8_act_headroom);
         c.sdxl.fp8_dynamic_act        = get_or<bool>(*s, "fp8_dynamic_act",        c.sdxl.fp8_dynamic_act);
+        c.sdxl.fp8_calib_forwards     = get_or<int>(*s, "fp8_calib_forwards",      c.sdxl.fp8_calib_forwards);
     }
 
     // [anima] — Cosmos DiT family tunables (all formerly env vars).
@@ -1132,6 +1133,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.anima.fp8_protect_ffn_down   = get_or<bool>(*s, "fp8_protect_ffn_down",   c.anima.fp8_protect_ffn_down);
         c.anima.fp8_act_headroom       = get_or<double>(*s, "fp8_act_headroom",     c.anima.fp8_act_headroom);
         c.anima.fp8_dynamic_act        = get_or<bool>(*s, "fp8_dynamic_act",        c.anima.fp8_dynamic_act);
+        c.anima.fp8_calib_forwards     = get_or<int>(*s, "fp8_calib_forwards",      c.anima.fp8_calib_forwards);
         c.anima.cfg_interval           = get_or<bool>(*s, "cfg_interval",           c.anima.cfg_interval);
         c.anima.fbcache                = get_or<bool>(*s, "fbcache",                c.anima.fbcache);
         c.anima.fbcache_threshold      = get_or<double>(*s, "fbcache_threshold",    c.anima.fbcache_threshold);

@@ -670,11 +670,13 @@ int main(int argc, char** argv) {
             rt.anima.fp8_protect_ffn_down   = ini.anima.fp8_protect_ffn_down;
             rt.anima.fp8_act_headroom       = static_cast<float>(ini.anima.fp8_act_headroom);
             rt.anima.fp8_dynamic_act        = ini.anima.fp8_dynamic_act;
+            rt.anima.fp8_calib_forwards     = ini.anima.fp8_calib_forwards;
             rt.sdxl.fp8_enabled             = ini.sdxl.fp8;
             rt.sdxl.fp8_per_channel         = ini.sdxl.fp8_per_channel;
             rt.sdxl.fp8_protect_ffn_down    = ini.sdxl.fp8_protect_ffn_down;
             rt.sdxl.fp8_act_headroom        = static_cast<float>(ini.sdxl.fp8_act_headroom);
             rt.sdxl.fp8_dynamic_act         = ini.sdxl.fp8_dynamic_act;
+            rt.sdxl.fp8_calib_forwards      = ini.sdxl.fp8_calib_forwards;
             rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
             rt.anima.fbcache_enabled        = ini.anima.fbcache;
             rt.anima.fbcache_threshold      = static_cast<float>(ini.anima.fbcache_threshold);

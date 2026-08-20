@@ -45,6 +45,11 @@ struct AnimaTuning {
     // but it measured +13% on a large MLP and +85% on a small projection because of the
     // reduction and the extra kernel launches. Left available for A/B, not the default.
     bool  fp8_dynamic_act       = false;
+    // Forwards observed before a layer stops calibrating on its own. Independent of
+    // the headroom: how long to MEASURE and how much to PAD are unrelated, and tying
+    // them together once made headroom=1.0 silently reinstate a perpetual blocking
+    // .item() sync for any caller with no explicit finalize hook.
+    int   fp8_calib_forwards    = 64;
     bool  cfg_interval_enabled  = true;    // guidance-interval CFG skip (middle step-fraction only)
     bool  fbcache_enabled       = true;    // First-Block-Cache block-skip
     float fbcache_threshold     = 0.15f;   // FBCache relative-L1 skip threshold
@@ -79,6 +84,7 @@ struct SdxlTuning {
     bool fp8_protect_ffn_down = true;   // keep ff.net.2 (FFN down-proj) in bf16
     float fp8_act_headroom    = 8.0f;   // padding on the frozen activation scale (see AnimaTuning)
     bool fp8_dynamic_act      = false;  // per-call activation amax instead (slower, same quality)
+    int  fp8_calib_forwards   = 64;     // forwards observed before auto-leaving calibration
 };
 
 struct RuntimeTuning {

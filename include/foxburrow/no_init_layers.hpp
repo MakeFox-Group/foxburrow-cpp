@@ -552,6 +552,85 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                                  ? in_dt : torch::kBFloat16;
         auto x = (in_dt == work_dt ? input : input.to(work_dt)).reshape({-1, K});
         at::Tensor x_scale, x_fp8;
+        quantize_act_(x, x_fp8, x_scale);
+        return fp8_gemm_pre(QuantAct{x_fp8, x_scale, sizes, work_dt});
+    }
+
+    // A quantised activation, detached from the layer that produced it, so ONE quantise
+    // can feed SEVERAL linears.
+    //
+    // WHY THIS IS SEPARABLE AT ALL. The scale is only ever used to undo itself:
+    //     out = x_scale * w_scale * (x_fp8 @ w_fp8)
+    // so ANY scale is exact as long as the same value quantises the activation and
+    // rescales the GEMM. It does not have to be the scale this particular layer
+    // calibrated -- that only decides how well the range is used, not correctness.
+    // Which is what makes sharing safe.
+    struct QuantAct {
+        at::Tensor x_fp8;               // (M,K) Float8_e4m3fn
+        at::Tensor x_scale;             // (1,) fp32
+        std::vector<int64_t> sizes;     // caller's original shape
+        c10::ScalarType work_dt = torch::kBFloat16;
+        bool defined() const { return x_fp8.defined() && x_fp8.numel() > 0; }
+    };
+
+    // True when this layer can consume a QuantAct (native fp8 GEMM live).
+    bool fp8_ready() const {
+        return fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel() > 0;
+    }
+
+    // Quantise an activation with THIS layer's scale policy, for reuse across peers.
+    QuantAct fp8_prequantize(const torch::Tensor& input) {
+        const int64_t K = input.size(-1);
+        auto sizes = input.sizes().vec();
+        const auto in_dt = input.scalar_type();
+        const auto work_dt = (in_dt == torch::kHalf || in_dt == torch::kBFloat16)
+                                 ? in_dt : torch::kBFloat16;
+        auto x = (in_dt == work_dt ? input : input.to(work_dt)).reshape({-1, K});
+        QuantAct q; q.sizes = sizes; q.work_dt = work_dt;
+        quantize_act_(x, q.x_fp8, q.x_scale);
+        return q;
+    }
+
+    // GEMM + epilogue against an activation someone else already quantised.
+    torch::Tensor fp8_gemm_pre(const QuantAct& q) {
+        const auto work_dt = q.work_dt;
+        const bool per_ch = weight_scale_res.defined() && weight_scale_res.numel() > 0;
+        const bool has_bias = bias.defined() && bias.numel() > 0;
+
+        std::optional<at::Tensor> bias_opt;
+        if (has_bias && !per_ch)
+            bias_opt = bias.scalar_type() == work_dt ? bias : bias.to(work_dt);
+        auto out2 = at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.x_scale,
+                                   weight_scale.reshape({1}).to(torch::kFloat32),
+                                   bias_opt, std::nullopt, work_dt, /*use_fast_accum=*/false);
+        if (per_ch) {
+            auto r = weight_scale_res.scalar_type() == work_dt
+                         ? weight_scale_res.reshape({1, -1})
+                         : weight_scale_res.to(work_dt).reshape({1, -1});   // (1,N)
+            if (has_bias) {
+                auto b = (bias.scalar_type() == work_dt ? bias : bias.to(work_dt))
+                             .reshape({1, -1});
+                out2 = at::addcmul(b, out2, r);                  // bias + out*r, one kernel
+            } else {
+                out2 = out2.mul_(r);
+            }
+        }
+        auto sizes = q.sizes;
+        sizes.back() = weight_fp8.size(0);
+        return out2.reshape(sizes);
+    }
+
+
+
+    // THE ACTIVATION QUANTISE, factored out so one call can serve several linears.
+    //
+    // Self-attention runs to_q/to_k/to_v against the SAME input and cross-attention runs
+    // to_k/to_v against the same context, so the old shape -- quantise inside each
+    // layer's forward -- produced two or three byte-identical fp8 tensors per attention
+    // block, from separate kernel launches. On a launch-starved card (SDXL measured 47%
+    // GPU utilisation against bf16's 65%) those duplicates are not free; see
+    // CrossAttentionImpl::forward for the caller that now hoists them.
+    void quantize_act_(const torch::Tensor& x, at::Tensor& x_fp8, at::Tensor& x_scale) {
         if (fp8_dynamic_) {
             // True per-call dynamic activation scaling, computed ENTIRELY on
             // device. Used by loaders that install an already-quantised weight
@@ -636,40 +715,6 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // SDXL job at 630 linears).
             x_fp8 = foxburrow::fp8::quantize_static(x, inv);
         }
-        // PER-CHANNEL EPILOGUE. weight_scale_res holds r_n = s_n / S (see quantize_to_fp8).
-        // When it is present the GEMM has only applied the scalar head S, so the residual
-        // still has to land on the output columns -- and the bias with it, AFTER the
-        // scaling rather than inside _scaled_mm's own epilogue.
-        //
-        //     addcmul(bias, out, r)  ==  bias + out * r
-        //
-        // is a single broadcasting TensorIterator kernel: (1,N) + (M,N)*(1,N). That is
-        // the same one elementwise pass over the output that the fused bias add cost
-        // before, so per-channel is free at inference time -- the work is all in
-        // quantize_to_fp8, once, at load.
-        const bool per_ch = weight_scale_res.defined() && weight_scale_res.numel() > 0;
-        const bool has_bias = bias.defined() && bias.numel() > 0;
-
-        std::optional<at::Tensor> bias_opt;
-        if (has_bias && !per_ch)
-            bias_opt = bias.scalar_type() == work_dt ? bias : bias.to(work_dt);
-        auto out2 = at::_scaled_mm(x_fp8, weight_fp8.t(), x_scale,
-                                   weight_scale.reshape({1}).to(torch::kFloat32),
-                                   bias_opt, std::nullopt, work_dt, /*use_fast_accum=*/false);
-        if (per_ch) {
-            auto r = weight_scale_res.scalar_type() == work_dt
-                         ? weight_scale_res.reshape({1, -1})
-                         : weight_scale_res.to(work_dt).reshape({1, -1});   // (1,N)
-            if (has_bias) {
-                auto b = (bias.scalar_type() == work_dt ? bias : bias.to(work_dt))
-                             .reshape({1, -1});
-                out2 = at::addcmul(b, out2, r);                  // bias + out*r, one kernel
-            } else {
-                out2 = out2.mul_(r);
-            }
-        }
-        sizes.back() = weight_fp8.size(0);
-        return out2.reshape(sizes);
     }
 
     // Quantize the bf16 `weight` → E4M3 + scale, enable the fp8 GEMM, and (unless a

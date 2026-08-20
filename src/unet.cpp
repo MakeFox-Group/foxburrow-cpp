@@ -286,9 +286,42 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
     const auto H = num_heads_;
     const auto D = head_dim_;
 
-    auto q = to_q->forward(x).view({B, Tq, H, D}).transpose(1, 2);
-    auto k = to_k->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
-    auto v = to_v->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
+    // QUANTISE ONCE, PROJECT THREE TIMES.
+    //
+    // to_q/to_k/to_v are three GEMMs over at most TWO distinct inputs: in self-attention
+    // ctx IS x, so all three read the same tensor; in cross-attention q reads x while
+    // k and v both read the context. Letting each layer quantise inside its own forward
+    // therefore built two or three BYTE-IDENTICAL fp8 copies per attention block, each
+    // from its own kernel launch.
+    //
+    // That is worth removing because SDXL's fp8 path is launch-bound, not compute-bound:
+    // measured 47% mean GPU utilisation (75% peak) against bf16's 65% (100%) -- the card
+    // is idle waiting for the CPU to issue work, and a 20-step CFG job issues ~25k linear
+    // calls. Sharing the quantised activation deletes one launch per attention block in
+    // cross-attention and two in self-attention, without touching the arithmetic: the
+    // scale only ever undoes itself inside the GEMM, so any consistent scale is exact
+    // (see LinearImpl::QuantAct).
+    //
+    // Skipped when at-output LoRAs are live -- those add their delta inside
+    // LinearImpl::forward, and routing around it would drop them. Baked LoRAs merge into
+    // the weights and leave `loras` empty, so they still take the fast path.
+    torch::Tensor q, k, v;
+    const bool fp8_share = to_q->fp8_ready() && to_k->fp8_ready() && to_v->fp8_ready()
+                        && to_q->loras.empty() && to_k->loras.empty() && to_v->loras.empty();
+    if (fp8_share) {
+        auto qx = to_q->fp8_prequantize(x);
+        // Same storage => same bytes => reuse rather than re-quantise. Self-attention
+        // hits this; cross-attention does not and pays one extra quantise for the context.
+        const bool same = ctx.is_same(x) || ctx.const_data_ptr() == x.const_data_ptr();
+        auto qc = same ? qx : to_k->fp8_prequantize(ctx);
+        q = to_q->fp8_gemm_pre(qx).view({B, Tq, H, D}).transpose(1, 2);
+        k = to_k->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);
+        v = to_v->fp8_gemm_pre(qc).view({B, Tk, H, D}).transpose(1, 2);
+    } else {
+        q = to_q->forward(x).view({B, Tq, H, D}).transpose(1, 2);
+        k = to_k->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
+        v = to_v->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
+    }
 
     auto out = at::scaled_dot_product_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);

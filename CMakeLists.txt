@@ -542,6 +542,21 @@ target_link_libraries(nvfp4_sdxl_probe PRIVATE
     Threads::Threads
 )
 
+# fp8_layout_check — a module's layout must be sized by the dtype its tensors
+# ACTUALLY are. HOST-ONLY (torch, no CUDA device needed), and a real guard:
+# non-zero exit on failure. Guards the bug where Float8 counted as a floating
+# type and an fp8 module was measured at the inference dtype's 2 bytes, so a
+# 3204.9 MiB fp8 UNet carved a 4898 MiB slot and fp8 bought no residency.
+add_executable(fp8_layout_check tools/fp8_layout_check.cpp)
+target_link_libraries(fp8_layout_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(fp8_layout_check PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
 # ws_probe — is the working-set data the admission gate could read actually
 # real? HOST-ONLY (no CUDA, no torch): loads data/profiles and prints the
 # measured p95s beside the hardcoded default_family_ws. Exploratory, exits 0.

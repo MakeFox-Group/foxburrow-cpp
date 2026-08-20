@@ -43,6 +43,9 @@
 #include <vector>
 #include <algorithm>
 #include <chrono>
+#include <thread>
+#include <atomic>
+#include <type_traits>
 
 namespace {
 
@@ -358,6 +361,128 @@ int main() {
         }
         std::printf("%-30s %12.4f %12.4f %9.1f%%\n", b.name, ms[0], ms[1],
                     ms[0] > 0 ? 100.0 * (ms[1] - ms[0]) / ms[0] : 0.0);
+    }
+
+    // ---------------------------------------------------------------------------
+    // PART 4 — THE CONCURRENT STATE, AND THE CLONE.
+    //
+    // The fp8 calibration state lives on a module that is a SHARED per-card copy: two
+    // lanes forward it at once under parallel_stages > 1. It used to be plain members
+    // touched through std::atomic_ref, which gives atomic ACCESS but not an atomic
+    // OBJECT -- so torch::nn::Cloneable's copy constructor, which reads those members
+    // NON-atomically, raced any concurrent forward. Nothing in the tree clones a
+    // LinearImpl, so the hazard was real, dormant, and invisible to the compiler. They
+    // are now CopyableAtomic.
+    //
+    // WHAT THIS SECTION PROVES, AND WHAT IT DOES NOT. Read this before trusting it.
+    //
+    //   PROVEN (compile time): the module is still copy-constructible and
+    //   copy-assignable, so Cloneable still works. This is not a formality -- a plain
+    //   std::atomic member compiles everywhere else and then fails exactly here, and
+    //   the naive "just make it atomic" fix would be caught by these two lines.
+    //
+    //   EXERCISED (runtime): tens of thousands of copy constructions concurrent with
+    //   live forwards -- the interleaving that was undefined behaviour before. It is a
+    //   smoke test: it demonstrates the path runs clean, it does not detect a race.
+    //
+    //   NOT PROVEN: that a lost update would be caught. This was mutation-tested
+    //   honestly and the answer was no. Replacing store_max's CAS with a plain
+    //   load-then-store still passed every check below, at 4 threads and again at 256
+    //   threads on a 72-core box, over a million pushes. The window between the load
+    //   and the store is on the order of a nanosecond and any clobber is repaired by
+    //   the next push ~50ns later, so sampling cannot see it. Recorded rather than
+    //   quietly left as implied coverage: a test that cannot fail is worse than no
+    //   test, and the previous audit already caught one of those in this file. The
+    //   right tool for the data race itself is ThreadSanitizer, which detects it
+    //   directly instead of hoping to observe its effect.
+    static_assert(std::is_copy_constructible_v<foxburrow::nn::LinearImpl>,
+                  "LinearImpl must stay copy-constructible for torch::nn::Cloneable");
+    static_assert(std::is_copy_assignable_v<foxburrow::nn::LinearImpl>,
+                  "LinearImpl must stay copy-assignable for torch::nn::Cloneable");
+
+    std::printf("\n\nconcurrent calibration state + clone under load\n\n");
+    {
+        const int64_t K = 512, N = 512, M = 32;
+        foxburrow::nn::Linear lin(K, N, false);
+        lin->to(dev);
+        lin->weight.set_data(outlier_rowed_weight(N, K, dev).to(torch::kBFloat16));
+        lin->set_fp8_calib_forwards(1 << 30);   // stay in calibration for the whole run
+        lin->quantize_to_fp8(true);
+
+        constexpr int kThreads = 4, kIters = 64;
+        auto x = (torch::randn({M, K}, torch::TensorOptions()
+                                           .dtype(torch::kFloat32).device(dev)) * 0.5)
+                     .to(torch::kBFloat16);
+
+        std::atomic<bool> stop{false};
+        std::atomic<int>  clones{0};
+        // Clone concurrently with the forwards — the exact interleaving that was UB.
+        std::thread cloner([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                foxburrow::nn::LinearImpl copy(*lin);   // Cloneable's copy ctor
+                if (copy.fp8_act_scale() >= 0.0f) clones.fetch_add(1);
+            }
+        });
+
+        std::vector<std::thread> workers;
+        for (int t = 0; t < kThreads; ++t)
+            workers.emplace_back([&] {
+                for (int i = 0; i < kIters; ++i) (void)lin->forward(x);
+            });
+        for (auto& w : workers) w.join();
+        stop.store(true);
+        cloner.join();
+        torch::cuda::synchronize();
+
+        const int seen = lin->calib_seen_.load();
+        const bool exact = (seen == kThreads * kIters);
+        std::printf("  calibration forwards counted: %d (expected %d) %s\n",
+                    seen, kThreads * kIters, exact ? "exact" : "LOST UPDATES");
+        std::printf("  concurrent clones completed:  %d\n", clones.load());
+        if (!exact) ok = false;
+
+        // store_max under contention: every thread pushes a known value, the largest
+        // must survive regardless of interleaving.
+        foxburrow::nn::CopyableAtomic<float> mx{0.0f};
+        std::vector<std::thread> pushers;
+        // store_max's invariant: it must never LOWER the value, and must converge on the
+        // true maximum. Both are checked, with the caveat in the section header --
+        // neither oracle caught a deliberately broken load-then-store implementation,
+        // so treat a pass here as "the contract holds in the common case", not as
+        // proof of atomicity. It still guards the things it can see: an inverted
+        // comparison, a plain unconditional store, a wrong initial value, or a type
+        // whose copy silently drops the payload.
+        std::atomic<bool> mon_stop{false};
+        std::atomic<int>  regressions{0};
+        std::thread monitor([&] {
+            float prev = 0.0f;
+            while (!mon_stop.load(std::memory_order_relaxed)) {
+                const float now = mx.load();
+                if (now < prev) regressions.fetch_add(1, std::memory_order_relaxed);
+                prev = now;
+            }
+        });
+        // Oversubscribed (256 threads on 72 cores) so the scheduler preempts threads
+        // mid-operation and the contention is real rather than nominal. Interleaved
+        // ascending ranges keep the maximum climbing throughout. This was the
+        // configuration the mutation testing above was done under.
+        constexpr int kPushers = 256, kPushes = 4000;
+        for (int t = 0; t < kPushers; ++t)
+            pushers.emplace_back([&, t] {
+                for (int i = 0; i < kPushes; ++i)
+                    mx.store_max(static_cast<float>(i * kPushers + t));
+            });
+        for (auto& w : pushers) w.join();
+        mon_stop.store(true);
+        monitor.join();
+
+        const float want = static_cast<float>(kPushers * kPushes - 1);
+        const bool max_ok = (mx.load() == want) && (regressions.load() == 0);
+        std::printf("  store_max under contention:   %.0f (expected %.0f), "
+                    "%d regressions %s\n",
+                    mx.load(), want, regressions.load(),
+                    max_ok ? "exact" : "<-- LOST UPDATES");
+        if (!max_ok) ok = false;
     }
 
     std::printf("\n%s\n", ok ? "fp8_scale_check: PASS"

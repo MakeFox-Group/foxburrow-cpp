@@ -34,6 +34,72 @@
 
 namespace foxburrow::nn {
 
+// A real std::atomic that a torch::nn::Cloneable can hold as a member.
+//
+// WHY THIS EXISTS. These modules are SHARED per-card copies: under
+// parallel_stages > 1 two lanes forward one object concurrently, so the fp8
+// calibration state (the running activation max, the calibrating flag, the forward
+// counter) genuinely needs atomic access. But torch::nn::Cloneable<Impl> clones by
+// calling Impl's COPY CONSTRUCTOR, and std::atomic is neither copy-constructible nor
+// copy-assignable, so a plain std::atomic member makes the module uncloneable and
+// fails to compile.
+//
+// The previous answer here was std::atomic_ref over plain members. That buys atomic
+// ACCESS but not an atomic OBJECT, and the difference is exactly the case Cloneable
+// creates: the implicitly-generated copy constructor reads the plain member
+// NON-atomically, so cloning a module while a peer lane is mid-forward is a data
+// race on that byte — undefined behaviour, not a benign stale read. Nothing in the
+// tree clones a LinearImpl today, which is precisely the kind of property that stops
+// being true without anyone noticing, and the compiler cannot warn about it.
+//
+// Holding a genuine std::atomic and routing the copy operations through
+// load()/store() fixes both halves at once: every access is atomic, and the copy is
+// a DEFINED atomic read rather than a race. Copies come out independent, which is
+// what a cloned module wants — it calibrates for itself rather than sharing a peer's
+// counter.
+//
+// Relaxed ordering throughout, for the reason the fp8 members always used it: these
+// guard no other memory, they ARE the value, and a lost calibration sample only
+// means a slightly smaller recorded max.
+template <class T>
+class CopyableAtomic {
+public:
+    CopyableAtomic() noexcept = default;
+    explicit CopyableAtomic(T v) noexcept : v_(v) {}
+    CopyableAtomic(const CopyableAtomic& o) noexcept
+        : v_(o.v_.load(std::memory_order_relaxed)) {}
+    CopyableAtomic& operator=(const CopyableAtomic& o) noexcept {
+        if (this != &o) v_.store(o.v_.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+        return *this;
+    }
+
+    T    load()  const noexcept { return v_.load(std::memory_order_relaxed); }
+    void store(T v)    noexcept { v_.store(v, std::memory_order_relaxed); }
+    T    fetch_add(T d) noexcept { return v_.fetch_add(d, std::memory_order_relaxed); }
+
+    // Assignment from / conversion to T, exactly as std::atomic offers them, so this
+    // stays a drop-in for the plain member it replaces and existing direct reads and
+    // writes at call sites (qwen25_vl's loader, for one) keep compiling AND become
+    // atomic rather than needing to be rewritten into setter calls they might be
+    // forgotten in. Note operator=(T) returns T, not a reference: handing back a
+    // reference to the atomic would invite a caller to read it non-atomically, which
+    // is the whole failure this type exists to remove.
+    T operator=(T v) noexcept { store(v); return v; }
+    operator T() const noexcept { return load(); }
+
+    // CAS-max — the one compound operation the calibration path needs, and the
+    // reason these members cannot simply be plain values: two lanes both
+    // read-compare-write the running maximum.
+    void store_max(T v) noexcept {
+        T cur = v_.load(std::memory_order_relaxed);
+        while (v > cur && !v_.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
+    }
+
+private:
+    std::atomic<T> v_{};
+};
+
 // ---------- Linear ----------
 //
 // Forward picks one of two paths at run time based on `weight`'s dtype:
@@ -525,8 +591,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // single forward would have calibrated off one denoising step (and only the
             // cond half of it), where the old behaviour observed a whole generation.
             // kCalibForwards is sized to cover a normal schedule's steps x {cond,uncond}.
-            if (std::atomic_ref<int>(calib_seen_)
-                    .fetch_add(1, std::memory_order_relaxed) + 1 >= act_calib_forwards_) {
+            if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
                 set_calibrating_(false);
             }
             x_scale = torch::full({1}, s, torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
@@ -743,7 +808,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
 
     // Apply a persisted (RAM) activation scale — skips calibration on an evicted+reloaded DiT.
     void set_fp8_act_scale(float s) {
-        std::atomic_ref<float>(act_scale_host_).store(s, std::memory_order_relaxed);
+        act_scale_host_.store(s);
         set_calibrating_(false);
     }
     // HEADROOM on the frozen activation scale — the fix for the clipping cliff, and the
@@ -784,24 +849,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool  fp8_calibrating() const { return load_calibrating_(); }
     float fp8_act_scale() const { return load_act_scale_(); }
 
-    // Atomic access to the two calibration members. std::atomic_ref rather than
-    // std::atomic members because this is a torch::nn::Cloneable, which needs
-    // the impl copy-constructible and copy-assignable; atomic_ref gives the same
-    // guarantee on a plain member that stays trivially copyable.
-    float load_act_scale_() const {
-        return std::atomic_ref<const float>(act_scale_host_).load(std::memory_order_relaxed);
-    }
-    bool load_calibrating_() const {
-        return std::atomic_ref<const bool>(fp8_calibrating_).load(std::memory_order_relaxed);
-    }
-    void set_calibrating_(bool v) {
-        std::atomic_ref<bool>(fp8_calibrating_).store(v, std::memory_order_relaxed);
-    }
-    void record_act_scale_max_(float s) {
-        std::atomic_ref<float> ref(act_scale_host_);
-        float cur = ref.load(std::memory_order_relaxed);
-        while (s > cur && !ref.compare_exchange_weak(cur, s, std::memory_order_relaxed)) {}
-    }
+    // Thin named accessors over the CopyableAtomic members. These are what the rest of
+    // the class calls; the atomicity and the Cloneable-safe copy both live in the type.
+    float load_act_scale_()   const { return act_scale_host_.load(); }
+    bool  load_calibrating_() const { return fp8_calibrating_.load(); }
+    void  set_calibrating_(bool v)  { fp8_calibrating_.store(v); }
+    void  record_act_scale_max_(float s) { act_scale_host_.store_max(s); }
 
     // Enable the native fp8 GEMM for a weight that arrived ALREADY quantised
     // (E4M3 + per-tensor scale straight out of the checkpoint). Selects the
@@ -994,21 +1047,16 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool  fp8_res_registered_ = false;  // ditto for the per-channel residual buffer
     bool  nvfp4_gemm_      = false;   // native NVFP4 GEMM path (set by use_nvfp4)
     bool  fp8_gemm_        = false;   // native fp8 GEMM path (set by quantize_to_fp8)
-    // Accessed through std::atomic_ref (see the helpers above), NOT declared
-    // std::atomic: this module is a torch::nn::Cloneable, which requires the
-    // impl to stay copy-constructible and copy-assignable, and std::atomic is
-    // neither. atomic_ref gives the same guarantees on a plain, trivially
-    // copyable member.
-    //
-    // They need to be atomic because this module is a SHARED per-card copy that
-    // two lanes can forward concurrently under parallel_stages > 1: the
-    // calibration path read-compare-writes the scale and finalize flips the flag
-    // while a peer may be reading it. Relaxed ordering is enough — these guard
-    // no other memory, they ARE the value, and a lost calibration sample only
-    // means a slightly smaller recorded max.
-    bool  fp8_calibrating_ = false;   // first-gen dynamic-scale calibration in progress
+    // CopyableAtomic, not std::atomic and not atomic_ref over a plain member. These
+    // are genuinely concurrent -- this module is a SHARED per-card copy and two lanes
+    // forward it at once under parallel_stages > 1, with the calibration path
+    // read-compare-writing the scale while a peer reads the flag -- and the module
+    // must ALSO stay copy-constructible for torch::nn::Cloneable. See CopyableAtomic
+    // at the top of this header for why atomic_ref satisfied only the first of those
+    // and left the clone path a data race.
+    CopyableAtomic<bool>  fp8_calibrating_{false};  // first-gen calibration in progress
     bool  fp8_dynamic_     = false;   // per-call device-side activation scale
-    float act_scale_host_  = 0.0f;    // RAM source of truth (eviction-safe)
+    CopyableAtomic<float> act_scale_host_{0.0f};   // RAM source of truth (eviction-safe)
     // Multiplier applied AT USE, on every forward that takes the frozen branch --
     // never baked into act_scale_host_, which stays the pure observed maximum with
     // the CAS in record_act_scale_max_ as its only writer. >1 trades unused e4m3
@@ -1016,13 +1064,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // generation (a cliff). See set_fp8_act_headroom and fp8_forward's frozen branch.
     float act_headroom_    = 8.0f;
     // Calibration forwards observed so far, and the bound at which the layer stops
-    // calibrating on its own. Atomic (via atomic_ref) for the same reason
-    // act_scale_host_ is: two lanes forward one shared per-card module concurrently.
-    // The default covers a normal denoise schedule's steps x {cond, uncond}, so a
-    // caller with an explicit finalize (Anima) reaches it only if a generation runs
-    // unusually long, and a caller without one (SDXL) pays the synced path for about a
-    // job and then never again.
-    int   calib_seen_      = 0;
+    // calibrating on its own. Atomic for the same reason act_scale_host_ is: two lanes
+    // forward one shared per-card module concurrently. The bound itself is a plain int
+    // -- it is written once by the loader before the module is published and only read
+    // afterwards, so it never races.
+    CopyableAtomic<int>   calib_seen_{0};
     int   act_calib_forwards_ = 64;
     // (act_scale_dev_ DELETED — a device-side cache of the above, written by
     //  whichever lane found it undefined and read by the other with no ordering

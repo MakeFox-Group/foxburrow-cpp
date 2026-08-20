@@ -347,6 +347,26 @@ prefetch_depth_override = 0
 # 1 = sticky-context fault, 2 = hardware fault, 3 = stage failure, 4 = OOM. Fires once after start.
 test_fault_inject = 0
 
+[sdxl]
+# SDXL family tunables. fp8 here is EXPERIMENTAL and OFF by default.
+#
+# What it does: promotes the linears inside the UNet's transformer_blocks to fp8 E4M3,
+# halving those weights. It does NOT touch convolution -- the SDXL UNet is roughly half
+# conv by work and this is a GEMM path only -- nor the time embedding or label embedding,
+# both of which published recipes keep in higher precision. Promotion runs AFTER any
+# resident LoRA bake (so a baked delta is quantised, not discarded) and before the
+# residency measurement (so the ledger sees the smaller footprint).
+#
+# Why it is off: the published quality evidence for 8-bit diffusion is all on reference
+# models. SDXL traffic here is community merges whose weight distributions nobody has
+# characterised. Turn it on, generate the same seeds against bf16, and look before
+# trusting it.
+fp8 = false
+fp8_act_headroom = 8.0
+fp8_dynamic_act = false
+fp8_per_channel = true
+fp8_protect_ffn_down = true
+
 [anima]
 # Anima (NVIDIA Cosmos-Predict2-2B DiT) family tunables. All training-free speedups are
 # default-ON; every one stacks. (These were formerly ANIMA_* environment variables.)
@@ -357,6 +377,41 @@ sage = true
 
 # Static-calibrated fp8 GEMM on the no-LoRA hot path (first-gen activation calibration).
 fp8 = true
+
+# HEADROOM on that frozen activation scale, and the reason the frozen path is safe.
+#
+# Calibration measures ONE generation's activation maximum and freezes it; every later
+# forward quantises with (x / frozen).clamp(-448, 448). Without padding, any job that runs
+# hotter than the calibration generation gets its outliers clipped -- silently, and for the
+# life of the daemon, since the scale is cached in RAM per (payload|arch). Measured median
+# column error against a bf16 reference (tools/fp8_scale_check):
+#
+#     activations vs calibration    headroom 1.0    headroom 8.0
+#     1x                              0.0377          0.0377
+#     2x                              0.0481          0.0377
+#     4x                              0.2821          0.0376
+#     8x                              0.5403          0.0376
+#
+# The padding is free: e4m3 is FLOATING point, so scaling down 8x moves values down the
+# exponent and costs no mantissa precision. (An int8 quantiser could not do this -- there
+# the padding would consume real levels.) 1.0 restores the old clipping behaviour.
+fp8_act_headroom = 8.0
+
+# Per-call activation amax instead of the padded frozen scale. Same accuracy, but measured
+# +13% on a large MLP and +86% on a small projection -- the reduction and its extra kernel
+# launches against a GEMM that can be 0.15 ms. Here for A/B, not recommended.
+fp8_dynamic_act = false
+
+# Per-OUTPUT-CHANNEL fp8 weight scales. MEASURED AS A NO-OP for fp8 (1.0x vs per-tensor):
+# the per-channel rule comes from INT8 recipes, where fixed point means a small-magnitude
+# weight row loses levels to a shared scale; e4m3's exponent absorbs that. Kept on because
+# it costs nothing at inference and bounds the pathological merged/baked checkpoint.
+fp8_per_channel = true
+
+# Hold the FFN down-projection (mlp.layer2) in bf16. Published W8A8 work ranks the
+# down-projections as the most fragility-prone layer class in a diffusion transformer.
+# Costs ~12% of the fp8 weight saving on the DiT.
+fp8_protect_ffn_down = true
 
 # Guidance-interval CFG skip: run the uncond forward + apply CFG only on the middle
 # step-fraction [0.15, 0.75], deleting ~40% of uncond forwards (often a small quality gain).

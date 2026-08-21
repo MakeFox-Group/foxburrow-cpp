@@ -681,6 +681,7 @@ Arena::LayoutView Arena::layout_view() const {
         sv.tenant   = sl.tenant();
         sv.pins     = sl.pins();
         sv.from_weights_band = (sl.home() == WeightSlot::Home::Weights);
+        sv.last_use = sl.last_use();
         v.slots.push_back(std::move(sv));
     }
     for (const auto& r : rings_) { ++v.rings; v.ring_bytes += r.span().bytes; }

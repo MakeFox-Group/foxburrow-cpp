@@ -630,6 +630,11 @@ public:
         std::string   tenant;             // empty = free slot holding its span
         std::uint32_t pins = 0;
         bool          from_weights_band = false;
+        // The stamp the eviction policy actually orders on. Exposed so a test
+        // can score LRU the way the arena decides it -- PER LAYOUT -- instead
+        // of at model level, where evicting the coldest clip_g while a colder
+        // clip_l survives reads as a miss and is not one.
+        std::uint64_t last_use = 0;
     };
     struct LayoutView {
         int         device = 0;

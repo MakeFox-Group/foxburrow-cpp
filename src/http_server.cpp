@@ -5040,6 +5040,7 @@ void handle_one_request(
                         e["tenant"]     = s.tenant;
                         e["pins"]       = s.pins;
                         e["home"]       = s.from_weights_band ? "weights" : "middle";
+                        e["last_use"]   = s.last_use;
                         // The waste that made fp8 buy no residency: a slot
                         // carved for a bf16 module still holding an fp8 one.
                         e["slack"]      = s.capacity > s.used

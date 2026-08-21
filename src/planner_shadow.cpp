@@ -314,7 +314,21 @@ std::size_t planner_family_working_set(int device, const char* family) {
         // a card with 6677 MiB free. It can OVER-charge on a card that held
         // several models at once, so it yields to the per-family hint above
         // and to the live learner as soon as either exists.
-        base = band;
+        //
+        // AND IT MUST ONLY EVER LOWER THE ESTIMATE, which is the whole reason
+        // it exists: on the 5070 it reads 4956 MiB against default_family_ws's
+        // 10240 and that difference is what admits a second checkpoint. It is a
+        // CARD-level number, so for a family whose own footprint is small it
+        // does the opposite — RealESRGAN_x2plus, a ~64 MiB upscaler, inherited
+        // the card's whole weight set and then the 0.7x span clamp, and was
+        // charged 20966 MiB on the 5090 and 7347 MiB on the 5070. Measured on
+        // glucose: 21 upscale stages completed against 40 admit-rejects, i.e.
+        // the family was refused more often than it ran, for want of memory it
+        // never wanted.
+        //
+        // Taking the min keeps the intended win (4956 < 10240 still wins) and
+        // removes the inversion (2048 < 20966 now wins).
+        base = std::min(band, default_family_ws(family));
     } else {
         base = default_family_ws(family);
     }

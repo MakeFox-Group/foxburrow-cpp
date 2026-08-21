@@ -1664,18 +1664,39 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             //
             // Only a slot that is unpinned AND not mid-handoff is genuinely
             // stale.
-            WeightSlot& mut = slots_[static_cast<std::size_t>(idx)];
+            // DO NOT RELEASE IT HERE. pins() == 0 does NOT mean nobody holds
+            // these bytes.
+            //
+            // A pin spans a STAGE; a module handle outlives one. The standalone
+            // VAE is held by VAECache across stages and shared by every lane on
+            // the card, so between two decodes its slot reads pins == 0 while
+            // three live modules still point into it. Releasing on a pin count
+            // alone handed that span to the next filler and tore a module being
+            // read -- 'NaN decode output', and a GENERATION DISAGREEMENT beside
+            // it saying the slot's bytes had stopped meaning what they meant.
+            //
+            // Every other release path in this file asks the OWNER first, via
+            // notify_slot_evicted / forget_label running the unload hook, and
+            // honours a DECLINE. That is the only safe way to take a span, and
+            // the refill path below already does it. So take the ledger's answer
+            // for the DECISION -- which is all plan_fill needs, and what it did
+            // before I added the release -- and let the ordinary eviction path
+            // do the taking.
+            const WeightSlot& mut = slots_[static_cast<std::size_t>(idx)];
             if (mut.fresh_unpinned()) {
                 spdlog::debug("[fb-slot] dev={} '{}' reads empty in the ledger "
                               "but is freshly filled and awaiting its first pin "
                               "— NOT stale, leaving it alone",
                               device_, sl.tenant());
                 occupied = true;   // live: mid-handoff, NOT stale
-            } else if (mut.pins() == 0 && mut.release()) {
-                spdlog::debug("[fb-slot] dev={} cleared stale tenant '{}' — the "
-                              "ledger holds no bytes for it; slot is free",
+            } else if (mut.pins() == 0) {
+                // Believed free for THIS decision only. The refill below evicts
+                // it properly, through the owner's unload hook.
+                spdlog::debug("[fb-slot] dev={} '{}' reads empty in the ledger; "
+                              "treating the slot as available and letting the "
+                              "refill path evict it through its owner",
                               device_, sl.tenant());
-                occupied = false;  // genuinely free now, and the release proved it
+                occupied = false;
             } else {
                 // Pinned, or release refused: the slot is genuinely in use and
                 // the ledger is the one that is behind. Say so loudly, and keep

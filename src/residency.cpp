@@ -625,8 +625,30 @@ void TenancyPins::release() noexcept {
             // only ever bumps UP). The name is carried so a report names the
             // model, and says so when the rename happened under the pin.
             const std::string& was = i < names_.size() ? names_[i] : std::string();
-            if (before != 0 && now != 0 && before != now) {
-                const std::string is = r.tenant_name(t);
+            const std::string is_now = r.tenant_name(t);
+            const bool renamed = !was.empty() && !is_now.empty() && was != is_now;
+            // A RENAME IS NOT A REFILL, and separating them is what keeps this
+            // guard worth reading.
+            //
+            // WeightSlot::rename() bumps the slot counter (bump_generation()
+            // has no callers, so a rename is the ONLY thing that moves it),
+            // while the Ledger deliberately keeps the generation across a
+            // rename because the BYTES kept their tenant. Now that the read
+            // takes the higher of the two, the in-place LoRA bake — which
+            // renames the slot mid-stage by design — would raise `now` and trip
+            // this line every time. That is exactly the false positive the
+            // "1806 -> 1" note above records someone else chasing.
+            //
+            // So a moved generation ACCOMPANIED BY a name change is the known
+            // benign path and is reported as the label change it is; a moved
+            // generation under an UNCHANGED name is the real thing.
+            if (before != 0 && now != 0 && before != now && renamed) {
+                spdlog::info("[fb-slot] dev={} tenant '{}' was renamed to '{}' "
+                             "under a live pin (generation {} -> {}) — the "
+                             "in-place bake path, not a refill.",
+                             device_, was, is_now, before, now);
+            } else if (before != 0 && now != 0 && before != now) {
+                const std::string is = is_now;
                 spdlog::error("[fb-slot] dev={} PINNED TENANT WAS REFILLED UNDER A "
                               "LIVE STAGE — token={} tenant='{}'{} generation {} -> {}. "
                               "The stage that held this pin read another model's "

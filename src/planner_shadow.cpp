@@ -291,6 +291,26 @@ std::size_t planner_family_working_set(int device, const char* family) {
     // 16 stages is ~4 SDXL jobs: enough for the p95 to have seen a decode and
     // a denoise (the two that dominate) rather than a run of text encodes.
     constexpr std::size_t kMinSamples = 16;
+    // DO NOT "FIX" THE upscale/bgremove FAMILY LABEL WITHOUT FIXING THIS.
+    //
+    // `live` comes from the lane's carve watermark, which is every resident
+    // weight on that lane — NOT the weights this stage used. For a family that
+    // owns the card while it runs (sdxl, ltx, h3, anima) the two are close
+    // enough. For a small family that runs BESIDE a big one they are not
+    // related at all: measured on glucose 2026-08-21, the `upscale` stage rows
+    // carry p50 4252 MiB and max 21932 MiB, for RealESRGAN_x2plus — a ~64 MiB
+    // model. What they actually recorded was the co-resident SDXL UNet.
+    //
+    // Those rows are currently filed under family "unknown" (382 upscale, 203
+    // bgremove), so this branch never sees them and the family falls through to
+    // the cold-start path below. That mislabelling is a bug, but it is also the
+    // only thing keeping the gate from charging an upscale 4-12 GiB of someone
+    // else's weights. Correcting the label ALONE would be a regression, and
+    // would silently override the min() guard added below.
+    //
+    // The real fix is per-tenant attribution: charge a stage the bytes of the
+    // tenants it actually pinned, not the lane's residency. Until then, treat
+    // this branch as trustworthy only for families that run alone.
     std::size_t base = 0;
     if (meas.samples >= kMinSamples && meas.weights_bytes > 0) {
         base = meas.weights_bytes + meas.workspace_bytes;

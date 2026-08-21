@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <thread>
 #include <random>
 #include <stdexcept>
 
@@ -1661,6 +1662,15 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             static std::map<std::pair<int, std::uint32_t>, const void*> seen;
             const auto lane = fb::current_lane();
             const void* ws  = at::cuda::getCUDABlasLtWorkspace();
+            // THE HANDLES, which is the state the workspace probe did not cover.
+            // getCurrentCUDABlasHandle takes `setup = true`, i.e. it RECONFIGURES
+            // the handle (stream, workspace, math mode) on every call. If two
+            // lanes are handed the SAME handle, one lane reconfiguring it while
+            // the other is mid-call is precisely a host-side race — and
+            // serialising the _scaled_mm launch is exactly what would paper over
+            // it. Same pointer across lanes => that is the shared state.
+            const void* lth = (const void*)at::cuda::getCurrentCUDABlasLtHandle();
+            const void* blh = (const void*)at::cuda::getCurrentCUDABlasHandle();
             const auto  str = (const void*)at::cuda::getCurrentCUDAStream(
                                   device.index()).stream();
             bool clash = false;
@@ -1675,9 +1685,11 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                             clash = true;
                             other = "lane " + std::to_string(k.second);
                         }
-                    spdlog::error("[lt-ws] dev={} lane={} stream={} "
-                                  "cublasLt workspace={} size={}{}",
-                                  device.index(), lane, str, ws,
+                    spdlog::error("[lt-ws] dev={} lane={} stream={} tid={} "
+                                  "LtHandle={} BlasHandle={} workspace={} size={}{}",
+                                  device.index(), lane, str,
+                                  std::hash<std::thread::id>{}(std::this_thread::get_id()),
+                                  lth, blh, ws,
                                   at::cuda::getCUDABlasLtWorkspaceSize(),
                                   clash ? (" *** SAME BUFFER AS " + other +
                                            " — concurrent fp8 GEMMs on this card "

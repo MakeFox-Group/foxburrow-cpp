@@ -52,6 +52,22 @@ namespace foxburrow::fp8 {
 // time. A lock that only one of them takes is not a lock, so both take THIS
 // one, keyed by device.
 //
+// WHAT THIS LOCK IS AND IS NOT.
+//
+// It reliably removes the failures and costs no measured throughput, so it
+// stays. But it is NOT established that it fixes a host-side race, and the
+// first version of this comment said it did. Measured afterwards, per lane on
+// one card: the cuBLASLt/cuBLAS handle is PER-THREAD (three lanes, three
+// different handles) and the workspace is PER-STREAM (three different
+// pointers). There is no shared host-side state here for two lanes to corrupt.
+//
+// A mutex is also just a scheduling perturbation, and so were the diagnostic
+// probe kernels that suppressed the fault just as completely while serialising
+// nothing on the host. The consistent reading of both results is a DEVICE-side
+// concurrency fault — concurrent fp8 tensor-core matmuls from several streams
+// on sm_120 — that either perturbation masks. Treat this as a workaround whose
+// mechanism is not proven, and do not report it upstream as a host-side race.
+//
 // Held across the call only. Scope it tightly — everything else, including the
 // quantise and the epilogue, stays concurrent.
 [[nodiscard]] std::unique_lock<std::mutex> lt_launch_guard(int device);

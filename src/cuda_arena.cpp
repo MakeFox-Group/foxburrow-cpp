@@ -1638,26 +1638,51 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // leaving the table wrong. release() refuses while pinned, which is
             // the correct guard: a pinned slot has a live reader whatever the
             // ledger thinks.
+            // THE LOAD->PIN WINDOW APPLIES HERE TOO.
+            //
+            // fresh_unpinned() marks a slot whose fill has committed but whose
+            // consumer has not taken its first pin. The ledger legitimately
+            // reads zero for it -- the extents are minted as the walk proceeds
+            // -- so "ledger says empty" is NOT stale state in that window, it is
+            // a load in flight. Clearing there hands the slot to another lane
+            // which refills it under the first one's module: NaN latents, a
+            // black frame at HTTP 200, exactly the failure the refill path below
+            // already refuses for. Measured as six 'NaN decode output --
+            // degenerate latents' in a 24-job two-lane mixed soak.
+            //
+            // Only a slot that is unpinned AND not mid-handoff is genuinely
+            // stale.
             WeightSlot& mut = slots_[static_cast<std::size_t>(idx)];
-            if (mut.pins() == 0 && mut.release()) {
+            if (mut.fresh_unpinned()) {
+                spdlog::debug("[fb-slot] dev={} '{}' reads empty in the ledger "
+                              "but is freshly filled and awaiting its first pin "
+                              "— NOT stale, leaving it alone",
+                              device_, sl.tenant());
+                occupied = true;   // live: mid-handoff, NOT stale
+            } else if (mut.pins() == 0 && mut.release()) {
                 spdlog::debug("[fb-slot] dev={} cleared stale tenant '{}' — the "
                               "ledger holds no bytes for it; slot is free",
                               device_, sl.tenant());
+                occupied = false;  // genuinely free now, and the release proved it
             } else {
                 // Pinned, or release refused: the slot is genuinely in use and
-                // the ledger is the one that is behind. Say so loudly.
+                // the ledger is the one that is behind. Say so loudly, and keep
+                // the bytes -- believing the ledger here is how live weights get
+                // overwritten.
                 spdlog::warn("[derive-ab] dev={} OCCUPANCY DISAGREEMENT on '{}': "
                              "ledger=false slot=true and the slot is PINNED",
                              device_, sl.tenant());
+                occupied = true;
             }
-        } else if (led_occ != occupied) {
+        } else if (led_occ && !occupied) {
             // The other direction: the ledger holds bytes for a slot that
             // believes it is empty. Never silently overwrite those.
             spdlog::warn("[derive-ab] dev={} OCCUPANCY DISAGREEMENT on '{}': "
                          "ledger=true slot=false — refusing to treat as free",
                          device_, sl.tenant());
+            occupied = true;
         }
-        occupied = led_occ;
+        // led_occ == occupied: they agree, nothing to decide.
     }
     if (occupied && sl.tenant() != tenant) {
         // LOAD->PIN WINDOW GUARD. The occupant was just committed by begin_fill

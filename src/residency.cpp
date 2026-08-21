@@ -466,12 +466,30 @@ std::uint64_t CardResidency::tenant_generation(TenantId t) const {
         if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
             const auto slot = a->tenant_generation(tenant);
             static std::atomic<std::uint64_t> disagreements{0};
-            if (led != slot && slot != 0) {
+            // ONLY THE SURPRISING DIRECTION IS A WARNING.
+            //
+            // slot > ledger is the NORMAL state and is now understood:
+            // WeightSlot::rename() bumps the slot counter and the Ledger
+            // deliberately does not, because the bytes kept their tenant. Every
+            // rename therefore produced a warning — 11 in a seven-minute window
+            // here — for a condition nothing can act on. This file's own rule
+            // about a diagnostic that cries wolf on the normal path applies: it
+            // sends the next person hunting past the real problem.
+            //
+            // ledger > slot is the direction that should not happen: the Ledger
+            // only advances on a real refill, and a refill bumps the slot too.
+            // That one stays a warning.
+            if (slot != 0 && led > slot) {
                 const auto n = ++disagreements;
                 if (n <= 8 || (n & 0x3Fu) == 0)
-                    spdlog::warn("[derive-ab] dev={} GENERATION "
-                                 "DISAGREEMENT on '{}': ledger={} slot={}",
+                    spdlog::warn("[derive-ab] dev={} GENERATION DISAGREEMENT on "
+                                 "'{}': ledger={} AHEAD of slot={} — the Ledger "
+                                 "recorded a refill the slot did not.",
                                  device_, tenant, led, slot);
+            } else if (slot > led) {
+                spdlog::debug("[derive-ab] dev={} '{}' ledger={} behind slot={} "
+                              "(rename bumps the slot only) — expected",
+                              device_, tenant, led, slot);
             }
             // LEDGER-UNKNOWN FALLS TO THE SLOT (run210 prod NaN, 06:57:56):
             // a tenant the ledger never saw minted under its name answers

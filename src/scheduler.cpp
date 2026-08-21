@@ -107,8 +107,33 @@ double weight_load_ms(const Gpu& g, const ModelRef&,
     // load (component_manager §7.6.4) — falling back to the Gen3 seed until the
     // switch calibrates. A genuinely faster-loading card is cheaper to switch onto,
     // so per-switch calibration (not a fleet-wide constant) drives placement.
-    const int sw = PcieTopology::instance().switch_of(g.device().index());
-    const double bpms = broker_instance().switch_raw_low(sw);   // bytes/ms, seeded
+    const int dev = g.device().index();
+    const int sw = PcieTopology::instance().switch_of(dev);
+    double bpms = broker_instance().switch_raw_low(sw);         // bytes/ms, seeded
+    // FLOOR AT A FRACTION OF THE PHYSICAL LINK.
+    //
+    // The ledger is fed per-load WALL-CLOCK throughput (measured / load_ms),
+    // and load_ms is not a transfer time: a cold load includes the disk read,
+    // and on a multi-lane card concurrent loads share the link. So the ledger
+    // learns a number describing CONTENTION AND I/O, not bandwidth -- and the
+    // scorer then avoids the card doing the most work, which sends work
+    // elsewhere and keeps the bad calibration in place.
+    //
+    // Measured on glucose 2026-08-20. Both cards carry an IDENTICAL x16 gen3
+    // link (15.76 GB/s, private uplink, contention=1), yet the 3-lane 5090 had
+    // calibrated to ~0.2 GB/s and priced the same cold SDXL switch at 26027 ms
+    // against the 1-lane 5070's 4706 ms. 8 of 10 cold models landed on the
+    // 12 GiB card while the 30 GiB card sat with 13229 MiB admissible and
+    // never filled.
+    //
+    // 10% is deliberately far below anything real: warm H2D measures ~2.37 GB/s
+    // here (3204.9 MiB in 1416 ms), about 15% of the negotiated rate, so this
+    // floor cannot over-promise against an honest sample -- it only discards
+    // the ones that are queueing rather than throughput.
+    if (const double ceil_bpms = PcieTopology::instance().leaf_ceiling_bpms(dev);
+        ceil_bpms > 0.0)
+        bpms = std::max(bpms, ceil_bpms * 0.10);
+    if (bpms <= 0.0) return 25.0;
     return 25.0 + static_cast<double>(weight_bytes_estimate) / bpms;
 }
 

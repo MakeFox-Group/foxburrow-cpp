@@ -190,9 +190,36 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
     // Name the extent's tenant from the calling thread's alloc owner — the
     // same resolution the Tracer records — so the shadow's occupancy() can
     // serve the approved map (step b). Owner-less mints stay anonymous.
-    if (auto own = fb::current_alloc_owner(); !own.name.empty()) {
-        auto [it, fresh] = s.tenants_by_name.try_emplace(own.name, 0);
-        if (fresh) it->second = s.led->create_tenant(own.name);
+    //
+    // INSIDE A WEIGHT FILL, THE SLOT'S NAME WINS.
+    //
+    // These two namings disagreed, and the ledger IS the occupancy authority:
+    // set_slot_occupancy_authority answers plan_fill by calling
+    // shadow_tenant_bytes(dev, <ARENA slot tenant>). The arena names a slot
+    // from WeightTenantScope — the weights bag label — while this mint named
+    // the same bytes from the model's alloc owner, which is "<label>.<subkind>".
+    //
+    // For a bf16 UNet both are "novaFurryXL_V160.unet" and it worked by
+    // coincidence. For the fp8 form the bag is "unet-fp8:novaFurryXL_V160"
+    // while the alloc owner is still "novaFurryXL_V160.unet", so every
+    // occupancy query about an fp8 slot looked up a key the ledger had never
+    // created and answered ZERO — which plan_fill logs as
+    //
+    //   [derive-ab] OCCUPANCY DISAGREEMENT on 'unet-fp8:X': ledger=false slot=true
+    //
+    // and then BELIEVES (`occupied = led_occ`), so a live fp8 tenant reads as
+    // an empty slot. Every fp8 slot on the fleet was in that state; the
+    // warning fired only on unet-fp8: tenants for exactly this reason.
+    //
+    // The fill's bytes ARE the slot's, so the slot's name is the correct one.
+    // Outside a fill WeightTenantScope is empty and the alloc owner still
+    // answers, unchanged.
+    std::string tenant_name = fb::WeightTenantScope::current();
+    auto own = fb::current_alloc_owner();
+    if (tenant_name.empty()) tenant_name = own.name;
+    if (!tenant_name.empty()) {
+        auto [it, fresh] = s.tenants_by_name.try_emplace(tenant_name, 0);
+        if (fresh) it->second = s.led->create_tenant(tenant_name);
         tag.tenant = it->second;
         if (!own.obj.expired())
             s.led->set_tenant_owner(it->second, std::move(own.obj));

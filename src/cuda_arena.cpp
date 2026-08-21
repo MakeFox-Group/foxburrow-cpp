@@ -598,6 +598,19 @@ std::size_t Band::largest_free_block() const noexcept {
     return best;
 }
 
+std::size_t Band::smallest_fitting_free(std::size_t want) const noexcept {
+    // BEST FIT among the freed blocks only -- the virgin run is deliberately
+    // excluded. The caller is asking "is there a HOLE this would fit in", and a
+    // hole is what carving can consume without shortening the virgin frontier
+    // that the biggest layout still needs.
+    if (span_.bytes == 0 || want == 0) return 0;
+    std::size_t best = 0;
+    for (const auto& b : blocks_)
+        if (b.freed && b.bytes >= want && (best == 0 || b.bytes < best))
+            best = b.bytes;
+    return best;
+}
+
 void Band::append_map(const char* label, std::vector<std::string>& out) const {
     if (span_.bytes == 0) return;
     const auto fmt = [](std::size_t b) -> std::string {
@@ -1440,9 +1453,26 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             std::size_t biggest = 0;
             for (const auto& sl2 : slots_) biggest = std::max(biggest, sl2.capacity());
             if (want < biggest) {
-                const std::size_t run = std::max(weights_.largest_free_block(),
-                                                 middle_.largest_free_block());
-                if (run < want + biggest) idx = lru_idx;   // reuse, do not carve
+                // A HOLE TOO SMALL FOR THE BIGGEST LAYOUT IS FREE TO USE.
+                //
+                // The first cut of this rule only asked whether the LARGEST run
+                // could still seat the biggest layout after carving, so a slot
+                // reused its LRU whenever space was tight -- and then nothing
+                // ever refilled the holes that evicted slots left behind.
+                // Measured on the 5090: two 1326 MiB holes (reaped clip_g
+                // slots) stranded between live runs, 3920 MiB free in the
+                // weights band with a largest run of 1326, permanently. A
+                // 1326 MiB hole cannot hold a 3206 MiB UNet no matter who
+                // waits, so spending it on a clip_g costs exactly nothing.
+                const std::size_t hole =
+                    std::max(weights_.smallest_fitting_free(want),
+                             middle_.smallest_fitting_free(want));
+                const bool free_hole = hole > 0 && hole < biggest;
+                if (!free_hole) {
+                    const std::size_t run = std::max(weights_.largest_free_block(),
+                                                     middle_.largest_free_block());
+                    if (run < want + biggest) idx = lru_idx;   // reuse, do not carve
+                }
             }
         }
     }

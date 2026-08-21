@@ -265,6 +265,11 @@ public:
     // memory. Anything that sizes ONE allocation must ask this, not free().
     [[nodiscard]] std::size_t largest_free_block() const noexcept;
 
+    // Best fit among FREED blocks (the virgin run excluded): the size of the
+    // smallest hole `want` would fit in, or 0 if none does. Lets a caller ask
+    // "can this be carved out of a hole" rather than only "is there room".
+    [[nodiscard]] std::size_t smallest_fitting_free(std::size_t want) const noexcept;
+
     // Address-ordered map of this band's LIVE and FREE blocks + the virgin
     // frontier, for the OOM inventory. The shadow-based dump is blind to
     // transients (they replay through a shadow lane-heap, never the ledger it

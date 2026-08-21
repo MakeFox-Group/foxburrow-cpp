@@ -621,13 +621,16 @@ std::size_t Band::free_adjacent(std::uintptr_t base,
         if (!blk.freed || blk.bytes == 0) continue;
         if (b_base + blk.bytes == base || b_base == end) adj += blk.bytes;
     }
-    // The virgin gap is free space too, and a slot carved at the frontier is
-    // the most valuable victim of all: releasing it hands its bytes straight
-    // back to the largest run the band has.
-    const std::uintptr_t virgin_lo = span_.base + bump_lo_;
-    const std::uintptr_t virgin_hi = span_.base + bump_hi_;
-    if (virgin_hi > virgin_lo && (end == virgin_lo || base == virgin_hi))
-        adj += virgin_hi - virgin_lo;
+    // THE VIRGIN GAP IS DELIBERATELY NOT COUNTED.
+    //
+    // It is free space, but it is not FRAGMENTED space -- it is already one
+    // contiguous run and merging with it recovers nothing. Counting it also
+    // inverts the policy this feeds: a freshly carved slot sits against the
+    // frontier, so virgin adjacency correlates with RECENCY, and the victim
+    // choice then evicts the newest slot every time. Measured exactly that way
+    // -- LRU correctness fell from 11/11 to 2/10, evicting the UNet loaded one
+    // step earlier while a slot idle since stamp 25 survived untouched.
+    (void)end;
     return adj;
 }
 
@@ -1571,7 +1574,18 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
                         best_stamp = c.last_use();
                     }
                 }
-                if (best_idx >= 0 && best_yield >= want) idx = best_idx;
+                // OVERRIDE LRU ONLY WHEN LRU CANNOT DO THE JOB. If the coldest
+                // slot already coalesces to enough, take it -- being colder is
+                // the better reason when both would work. Deviate only when it
+                // genuinely would not yield the ask and another would.
+                const WeightSlot& lru = slots_[static_cast<std::size_t>(lru_idx)];
+                const Band& lru_home = (lru.home() == WeightSlot::Home::Weights)
+                                     ? weights_ : middle_;
+                const std::size_t lru_yield =
+                    lru.capacity() + lru_home.free_adjacent(lru.span().base,
+                                                            lru.capacity());
+                if (lru_yield < want && best_idx >= 0 && best_yield >= want)
+                    idx = best_idx;
             }
         } else {
             slots_.emplace_back(key, *span, home);

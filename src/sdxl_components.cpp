@@ -645,6 +645,50 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             this->set_master(swapped);
             spdlog::info("[{}] UNet fp8: bf16 master released — the fp8 form IS the "
                          "master now ({})", dev.str(), label_);
+
+            // REALLOC INTO A RIGHT-SIZED SLOT.
+            //
+            // The module in hand was loaded BF16 and quantised in place, so it
+            // still sits in the span the bf16 LAYOUT asked for: the arena carved
+            // a 4898 MiB slot and a slot keeps its span for the life of the
+            // tenancy. Roughly 1513 MiB of that is still-live conv/norm/embedding
+            // weights; the 1692 MiB of fp8 that replaced the linears was
+            // allocated elsewhere. So the slot cannot merely be released -- real
+            // tensors are in it -- and it cannot shrink.
+            //
+            // Measured on the 5090 across ten checkpoints: three UNet slots at
+            // 4898 MiB each consumed 14.7 GiB of a 12800 MiB weights band and
+            // capped the card at THREE resident UNets, where fp8-sized slots fit
+            // four or five. Every model pays it once, forever, on its first load.
+            //
+            // Quantising on the HOST would avoid the bf16 load entirely but is
+            // the wrong trade (owner): these CPUs are power-capped and a 3.5 GB
+            // CPU quantise is far slower than the GPU one. So quantise on the
+            // GPU as above, then REALLOC -- drop this module and rebuild it from
+            // the fp8 master through the shell path, which asks the arena for the
+            // fp8 layout and gets a 3206 MiB slot.
+            //
+            // ORDER IS LOAD-BEARING: the old module is released BEFORE the new
+            // load, so the peak is max(4898, 3206) rather than their sum. Holding
+            // both would need 8.1 GiB transiently and would OOM a 12 GiB card.
+            // Costs one extra H2D of 3.2 GiB on a model's FIRST load and nothing
+            // ever again.
+            model = std::make_shared<SDXLUNet>();
+            for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
+                [&](foxburrow::nn::LinearImpl& l) {
+                    l.prepare_fp8_shell(st_.fp8_per_channel);
+                });
+            load_module_from_weights(*model, *swapped, dev, dtype_, "UNet(fp8realloc)",
+                                     fill_tenant);
+            for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
+                [&](foxburrow::nn::LinearImpl& l) {
+                    l.set_fp8_act_headroom(st_.fp8_act_headroom);
+                    l.set_fp8_calib_forwards(st_.fp8_calib_forwards);
+                    if (st_.fp8_dynamic_act) l.set_fp8_dynamic_act(true);
+                });
+            install_fp8_calibration(**model, st_, dev, label_, bake_sig_);
+            spdlog::info("[{}] UNet fp8: realloc'd into the fp8 layout — the bf16-sized "
+                         "slot is released ({})", dev.str(), label_);
         }
     }
 

@@ -270,6 +270,14 @@ public:
     // "can this be carved out of a hole" rather than only "is there room".
     [[nodiscard]] std::size_t smallest_fitting_free(std::size_t want) const noexcept;
 
+    // Free bytes immediately BEFORE and AFTER [base, base+bytes), plus the
+    // virgin gap when the range abuts it. Answers "if this span were released,
+    // how big a contiguous run would it become" -- which is the question a
+    // victim choice should ask when the reason for evicting is that no run is
+    // left, not that the card is out of bytes.
+    [[nodiscard]] std::size_t free_adjacent(std::uintptr_t base,
+                                            std::size_t bytes) const noexcept;
+
     // Address-ordered map of this band's LIVE and FREE blocks + the virgin
     // frontier, for the OOM inventory. The shadow-based dump is blind to
     // transients (they replay through a shadow lane-heap, never the ledger it

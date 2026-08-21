@@ -611,6 +611,26 @@ std::size_t Band::smallest_fitting_free(std::size_t want) const noexcept {
     return best;
 }
 
+std::size_t Band::free_adjacent(std::uintptr_t base,
+                                std::size_t bytes) const noexcept {
+    if (span_.bytes == 0 || bytes == 0) return 0;
+    std::size_t adj = 0;
+    const std::uintptr_t end = base + bytes;
+    for (const auto& [b_base, idx] : by_addr_) {
+        const auto& blk = blocks_[static_cast<std::size_t>(idx)];
+        if (!blk.freed || blk.bytes == 0) continue;
+        if (b_base + blk.bytes == base || b_base == end) adj += blk.bytes;
+    }
+    // The virgin gap is free space too, and a slot carved at the frontier is
+    // the most valuable victim of all: releasing it hands its bytes straight
+    // back to the largest run the band has.
+    const std::uintptr_t virgin_lo = span_.base + bump_lo_;
+    const std::uintptr_t virgin_hi = span_.base + bump_hi_;
+    if (virgin_hi > virgin_lo && (end == virgin_lo || base == virgin_hi))
+        adj += virgin_hi - virgin_lo;
+    return adj;
+}
+
 void Band::append_map(const char* label, std::vector<std::string>& out) const {
     if (span_.bytes == 0) return;
     const auto fmt = [](std::size_t b) -> std::string {
@@ -1505,13 +1525,54 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             home = WeightSlot::Home::Middle;
         }
         if (!span) {
-            // THE CARD IS FULL FOR THIS LAYOUT. Now — and only now — evict, and
-            // take the coldest slot rather than whichever one we happened to
-            // look at first. When there is no evictable slot either (every one
-            // pinned by a live stage) refuse, exactly as before: the caller
-            // falls back to a band allocation, which is slower and correct.
+            // THE CARD IS FULL FOR THIS LAYOUT. Now — and only now — evict.
+            // When there is no evictable slot either (every one pinned by a
+            // live stage) refuse, exactly as before: the caller falls back to a
+            // band allocation, which is slower and correct.
             if (lru_idx < 0) return std::nullopt;
             idx = lru_idx;
+
+            // EVICT WHAT ACTUALLY YIELDS A RUN.
+            //
+            // Reaching here means the carve failed for want of CONTIGUOUS
+            // space, which is a different problem from the card being out of
+            // bytes — this arena runs at ~6.5% intra-band fragmentation, so the
+            // free bytes usually exist and are simply not in one piece. Plain
+            // LRU is blind to that: it can evict a slot walled in by live
+            // neighbours, leaving another isolated hole and no usable run, and
+            // then the next load fails the same way.
+            //
+            // So among the evictable slots of this layout, prefer the one whose
+            // release COALESCES best — its own span plus any free space (or the
+            // virgin gap) immediately either side. Ties, and the common case
+            // where nothing is adjacent to anything, fall back to last_use, so
+            // this changes the victim ONLY when fragmentation is the reason we
+            // are evicting at all. Routine same-layout refills never reach this
+            // branch and stay pure LRU.
+            {
+                std::size_t best_yield = 0;
+                int         best_idx   = -1;
+                std::uint64_t best_stamp = 0;
+                for (std::size_t i = 0; i < slots_.size(); ++i) {
+                    const WeightSlot& c = slots_[i];
+                    if (c.key() != key || !c.occupied() || c.pins() != 0) continue;
+                    const Band& home = (c.home() == WeightSlot::Home::Weights)
+                                     ? weights_ : middle_;
+                    const std::size_t yield =
+                        c.capacity() + home.free_adjacent(c.span().base, c.capacity());
+                    // Strictly better yield wins; equal yield falls to the
+                    // colder slot, which keeps LRU as the tie-break rather than
+                    // an afterthought.
+                    if (yield > best_yield
+                        || (yield == best_yield && best_idx >= 0
+                            && c.last_use() < best_stamp)) {
+                        best_yield = yield;
+                        best_idx   = static_cast<int>(i);
+                        best_stamp = c.last_use();
+                    }
+                }
+                if (best_idx >= 0 && best_yield >= want) idx = best_idx;
+            }
         } else {
             slots_.emplace_back(key, *span, home);
             idx = static_cast<int>(slots_.size()) - 1;

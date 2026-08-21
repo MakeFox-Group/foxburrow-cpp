@@ -992,7 +992,23 @@ std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
 
     std::size_t retired = 0;
     auto take = [&](const std::string& v) {
-        if (notify_slot_evicted(dev, v)) { (void)a->evict_tenant(v); ++retired; }
+        if (!notify_slot_evicted(dev, v)) return;
+        (void)a->evict_tenant(v);
+        ++retired;
+        // REAP AFTER EVERY EVICTION, or the loop below cannot see its own work.
+        //
+        // evict_tenant releases the slot's TENANT; the slot keeps its SPAN until
+        // it is reaped. admissible_bytes() counts free band bytes only, so
+        // without this it does not move when a tenant is evicted -- the
+        // `admissible >= bytes` break can never fire and the ladder evicts every
+        // victim it can find, one at a time, for a request that the first one or
+        // two would have satisfied.
+        //
+        // Measured on the 5090: a single arriving model needing ~4.7 GiB wiped a
+        // card holding 25851 MiB across 9 models down to 4924 MiB across 2 --
+        // eight evicted at once. The miss-path reclaim already reaps after its
+        // loop, which is why that path evicted 1 tenant where this one evicted 8.
+        (void)a->reap_free_slots();
     };
     // Cheapest cover over EVERY evictable tenant (see reclaim_order); the
     // slot-only plan_reclaim is the fallback for a slot no residency row names.

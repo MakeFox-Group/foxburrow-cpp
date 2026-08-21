@@ -22,12 +22,14 @@
 // ~5 GB. After construction, SdxlComponentOwner swaps each param's storage to
 // GPU via set_data(), then the safetensors loader writes real weights there.
 
+#include "foxburrow/cuda_arena.hpp"   // fb::current_lane / kMaxLanes
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <torch/torch.h>
 
 #include <functional>
@@ -612,9 +614,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // is the scale their GEMM actually uses. Accumulating it here makes them
         // converge and freeze on the same schedule as the layer that did the quantising.
         if (count && load_calibrating_() && q.x_scale.defined()) {
-            if (!act_scale_dev_.defined() || act_scale_dev_.device() != q.x_scale.device())
-                act_scale_dev_ = at::zeros({1}, q.x_scale.options());
-            at::maximum_out(act_scale_dev_, act_scale_dev_, q.x_scale);
+            {
+                auto& acc = act_scale_slot_();
+                if (!acc.defined() || acc.device() != q.x_scale.device())
+                    acc = at::zeros({1}, q.x_scale.options());
+                at::maximum_out(acc, acc, q.x_scale);
+            }
             if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
                 freeze_act_scale_from_device_();
                 if (load_act_scale_() > 0.0f) {
@@ -698,9 +703,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             x_fp8   = qd.x_fp8;
             x_scale = qd.scale;
             // Device-side running max: max(acc, this call's scale), no host round trip.
-            if (!act_scale_dev_.defined() || act_scale_dev_.device() != x.device())
-                act_scale_dev_ = at::zeros({1}, x.options().dtype(torch::kFloat));
-            at::maximum_out(act_scale_dev_, act_scale_dev_, qd.scale);
+            {
+                auto& acc = act_scale_slot_();
+                if (!acc.defined() || acc.device() != x.device())
+                    acc = at::zeros({1}, x.options().dtype(torch::kFloat));
+                at::maximum_out(acc, acc, qd.scale);
+            }
             // AUTO-FREEZE ON A FORWARD COUNT — never on the headroom value.
             //
             // The .item() above is a blocking host sync, so a layer that never leaves
@@ -736,9 +744,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 //
                 // This is ONE sync per layer per load, at the transition, not the ~40k
                 // per-forward syncs the device accumulator exists to remove.
-                if (act_scale_dev_.defined()) {
-                    const float s = act_scale_dev_.max().item<float>();
-                    if (s > 0.0f) record_act_scale_max_(s);
+                {
+                    const float s = act_scale_observed_();
+                    // FINITE, not merely positive. inf passes `> 0` and is
+                    // precisely the value a raced accumulator produced; freezing
+                    // on it gives x_scale = inf with x_fp8 = 0, i.e. 0 * inf =
+                    // NaN out of every promoted GEMM.
+                    if (std::isfinite(s) && s > 0.0f) record_act_scale_max_(s);
                 }
                 // Refuse to leave calibration with a scale that would zero the GEMM.
                 // If the max never landed, stay dynamic rather than emit zeros: slower
@@ -1071,8 +1083,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // observed maximum crosses to the host, and act_scale_host_ MUST be populated
     // before any layer takes the frozen path or that path multiplies by zero.
     void freeze_act_scale_from_device_() {
-        if (!act_scale_dev_.defined()) return;
-        const float s = act_scale_dev_.max().item<float>();
+        const float s = act_scale_observed_();
+        if (!(std::isfinite(s) && s > 0.0f)) return;
         if (s > 0.0f) record_act_scale_max_(s);
     }
     bool  is_fp8()        const { return fp8_gemm_; }
@@ -1287,11 +1299,48 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     CopyableAtomic<bool>  fp8_calibrating_{false};  // first-gen calibration in progress
     bool  fp8_dynamic_     = false;   // per-call device-side activation scale
     CopyableAtomic<float> act_scale_host_{0.0f};   // RAM source of truth (eviction-safe)
-    // Device-side running max used DURING calibration so no forward has to sync. Read
-    // to the host exactly once, by finalize_fp8_calibration. Not a cache of
-    // act_scale_host_ (the hazard the deleted act_scale_dev_ comment describes) -- it is
-    // write-only from the forward path and never read back by it.
-    torch::Tensor act_scale_dev_;
+    // Device-side running max used DURING calibration so no forward has to sync.
+    //
+    // ONE PER LANE, and that is the whole point. A single shared Tensor here was
+    // the same hazard the dynamic branch below documents and avoids: this module
+    // is a SHARED per-card copy, so with parallel_stages > 1 two lanes execute
+    // this line concurrently on different streams. `!defined()` is a data race on
+    // a plain Tensor member; both lanes could assign, one freeing the buffer the
+    // other is mid-kernel on, and maximum_out is an unordered read-modify-write
+    // across streams either way.
+    //
+    // What it produced: garbage in the accumulator, read at the freeze as INF.
+    // `s > 0.0f` admits inf, so the frozen scale became inf -- and then
+    // inv = 1/inf = 0 makes x_fp8 all zeros while x_scale stays inf, so the GEMM
+    // computes 0 * inf = NaN. That is the NaN latent the decode tripwire has been
+    // catching: fp8 only, calibration only (a checkpoint with a cached
+    // calibration skips this path entirely, which is why only some models did
+    // it), and concurrency only, which is why every sequential test passed.
+    //
+    // Indexed by fb::current_lane(), so each lane touches only its own slot and
+    // no ordering between them is needed. At the freeze the maximum is taken
+    // across all slots; a peer update that has not landed yet only makes the
+    // scale slightly smaller, which the headroom covers -- it cannot corrupt.
+    torch::Tensor act_scale_dev_lane_[fb::kMaxLanes];
+    // This lane's accumulator slot. current_lane() is thread-local and bounded by
+    // kMaxLanes; anything past it shares the last slot, which is the pre-existing
+    // convention elsewhere in the allocator and is safe here (a shared slot is
+    // only ever LESS accurate, never corrupt, because the max is monotone).
+    torch::Tensor& act_scale_slot_() noexcept {
+        std::uint32_t l = fb::current_lane();
+        if (l >= fb::kMaxLanes) l = fb::kMaxLanes - 1;
+        return act_scale_dev_lane_[l];
+    }
+    // Max across every lane's accumulator. One sync, at the freeze.
+    [[nodiscard]] float act_scale_observed_() const {
+        float best = 0.0f;
+        for (const auto& t : act_scale_dev_lane_) {
+            if (!t.defined()) continue;
+            const float v = t.max().item<float>();
+            if (std::isfinite(v) && v > best) best = v;
+        }
+        return best;
+    }
     // Copy-constructible by construction (std::function is), so Cloneable stays happy.
     std::function<void()> on_calib_frozen_;
     // Multiplier applied AT USE, on every forward that takes the frozen branch --

@@ -404,6 +404,21 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const std::string fill_tenant =
         bake_stack_.empty() ? std::string{} : component_tenant(label_, "unet");
 
+    // THE NAME THE ARENA SLOT WILL ACTUALLY CARRY.
+    //
+    // load_module_from_weights names the slot tenant_override when set, else
+    // weights.label(). For an fp8 UNet that is "unet-fp8:<checkpoint>" -- while
+    // the residency registration below leaves ComponentTenancy::tenant empty and
+    // so derives component_tenant(label, "unet") = "<checkpoint>.unet". Two names
+    // for one set of bytes, and NOTHING reconciles them: is_resident by tenant
+    // misses, forget_label misses, and the derive-ab tripwire fires
+    // `OCCUPANCY DISAGREEMENT ... ledger=false slot=true` on every fp8 UNet.
+    //
+    // ComponentTenancy documents the field for exactly this case ("Set it
+    // explicitly when the loader's label is not that composition"); the UNet
+    // simply never used it. Track what the load really used and hand it over.
+    std::string arena_tenant;
+
     // FP8 FAST PATH — restore the already-quantised weights straight from system RAM.
     //
     // Shapes the linears fp8 BEFORE load_module_from_weights, because that function
@@ -437,6 +452,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     if (fp8_master) {
         for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
             [&](foxburrow::nn::LinearImpl& l) { l.prepare_fp8_shell(st_.fp8_per_channel); });
+        arena_tenant = fill_tenant.empty() ? fp8_master->label() : fill_tenant;
         load_module_from_weights(*model, *fp8_master, dev, dtype_, "UNet(fp8)", fill_tenant);
         for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
             [&](foxburrow::nn::LinearImpl& l) {
@@ -458,6 +474,9 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                          "no GPU quantise ({})", dev.str(), label_);
         }
     } else {
+        arena_tenant = fill_tenant.empty()
+                     ? (this->master() ? this->master()->label() : std::string{})
+                     : fill_tenant;
         load_module_from_weights(*model, *this->master(), dev, dtype_, "UNet", fill_tenant);
     }
 
@@ -641,6 +660,11 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // Safe because a burrow with a card that cannot do fp8 does not turn [sdxl] fp8
         // on: that is an operator decision, not something guessed here. Maltose's
         // 3090 Ti (sm_86) is the case in point.
+        // The name the cold fill stamped on the slot: load_module_from_weights
+        // uses tenant_override when set, else the weights bag's own label.
+        const std::string bf16_tenant =
+            !fill_tenant.empty() ? fill_tenant
+            : (this->master() ? this->master()->label() : std::string{});
         if (auto swapped = fp8_master_of(fp8_key)) {
             this->set_master(swapped);
             spdlog::info("[{}] UNet fp8: bf16 master released — the fp8 form IS the "
@@ -673,11 +697,30 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             // both would need 8.1 GiB transiently and would OOM a 12 GiB card.
             // Costs one extra H2D of 3.2 GiB on a model's FIRST load and nothing
             // ever again.
+            // RELEASE THE BF16 SLOT, or this is strictly worse than doing
+            // nothing. Dropping the module frees its TENSORS, but the slot keeps
+            // its span under the tenant name commit_fill stamped on it -- and
+            // reap_free_slots only reaps an UNOCCUPIED slot. Without this the
+            // card ends up carrying BOTH the dead 4898 MiB slot and the new
+            // 3206 MiB one: measured, cuda:1 fell from 9 resident labels to 2.
+            //
+            // Safe here in a way it is NOT after a bare promote: the whole
+            // module is gone, so nothing points into that span any more. The
+            // tenant is the BF16 bag's label (load_module_from_weights names the
+            // slot from weights.label()), captured before set_master swapped it.
+            model.reset();
+            if (auto* arena = fb::FbCudaAllocator::instance().arena(dev.index())) {
+                if (!bf16_tenant.empty() && arena->evict_tenant(bf16_tenant))
+                    spdlog::info("[{}] UNet fp8: released the bf16-sized slot '{}'",
+                                 dev.str(), bf16_tenant);
+                (void)arena->reap_free_slots();
+            }
             model = std::make_shared<SDXLUNet>();
             for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
                 [&](foxburrow::nn::LinearImpl& l) {
                     l.prepare_fp8_shell(st_.fp8_per_channel);
                 });
+            arena_tenant = fill_tenant.empty() ? swapped->label() : fill_tenant;
             load_module_from_weights(*model, *swapped, dev, dtype_, "UNet(fp8realloc)",
                                      fill_tenant);
             for_each_promotable_linear(**model, st_.fp8_protect_ffn_down,
@@ -717,6 +760,10 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         ComponentTenancy re;
         re.family         = "sdxl";
         re.subkind        = "unet";
+        // ONE NAME FOR ONE SET OF BYTES. Empty here would re-derive
+        // "<checkpoint>.unet" and diverge from the slot again; see arena_tenant
+        // above. Falls back to the derived form only if no load path ran.
+        if (!arena_tenant.empty()) re.tenant = arena_tenant;
         re.label          = label_;
         re.bytes          = measured;
         // A baked variant is NOT the clean weights, so it must not share the

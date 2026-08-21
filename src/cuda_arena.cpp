@@ -1475,10 +1475,48 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     bool occupied = sl.occupied();
     if (!sl.tenant().empty() && g_slot_bytes_hook != nullptr) {
         const bool led_occ = g_slot_bytes_hook(device_, sl.tenant()) > 0;
-        if (led_occ != occupied)
+        if (!led_occ && occupied) {
+            // A STALE TENANT NAME, and it is not merely cosmetic.
+            //
+            // The module that filled this slot has been dropped -- its extents
+            // are freed and the ledger, which is the occupancy authority, holds
+            // zero bytes for the name. But the SLOT still carries the name,
+            // because releasing it is the unload path's job and a module can go
+            // without that path running (a pool eviction of the master, a
+            // drop_copy).
+            //
+            // plan_fill itself was fine: it takes the ledger's answer and
+            // refills. Everything ELSE that asks the slot table is not.
+            // Arena::is_resident(tenant) tests occupied() && name-match, so a
+            // dead model reads as RESIDENT -- the placement scorer then credits
+            // that card as warm for a model it will have to reload, and the
+            // reclaim ladder counts the span as an occupied victim it can
+            // "free" when it is already free.
+            //
+            // So clear it here, where the divergence is detected, instead of
+            // logging a warning about it 5 times per 10 model switches and
+            // leaving the table wrong. release() refuses while pinned, which is
+            // the correct guard: a pinned slot has a live reader whatever the
+            // ledger thinks.
+            WeightSlot& mut = slots_[static_cast<std::size_t>(idx)];
+            if (mut.pins() == 0 && mut.release()) {
+                spdlog::debug("[fb-slot] dev={} cleared stale tenant '{}' — the "
+                              "ledger holds no bytes for it; slot is free",
+                              device_, sl.tenant());
+            } else {
+                // Pinned, or release refused: the slot is genuinely in use and
+                // the ledger is the one that is behind. Say so loudly.
+                spdlog::warn("[derive-ab] dev={} OCCUPANCY DISAGREEMENT on '{}': "
+                             "ledger=false slot=true and the slot is PINNED",
+                             device_, sl.tenant());
+            }
+        } else if (led_occ != occupied) {
+            // The other direction: the ledger holds bytes for a slot that
+            // believes it is empty. Never silently overwrite those.
             spdlog::warn("[derive-ab] dev={} OCCUPANCY DISAGREEMENT on '{}': "
-                         "ledger={} slot={}",
-                         device_, sl.tenant(), led_occ, occupied);
+                         "ledger=true slot=false — refusing to treat as free",
+                         device_, sl.tenant());
+        }
         occupied = led_occ;
     }
     if (occupied && sl.tenant() != tenant) {

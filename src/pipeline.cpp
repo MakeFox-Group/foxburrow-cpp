@@ -1324,6 +1324,25 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             {ComponentKind::UNet},
             static_cast<std::size_t>(req.width) * req.height);
         (void)mgr.get_unet();
+        // PIN THE UNet NOW IT EXISTS.
+        //
+        // ensure_vram_for_stage above pins what is ALREADY resident, and on a
+        // cold load the UNet is not: it is loaded by the get_unet() on the line
+        // above. So the pin was never taken, and the weights a 20-second denoise
+        // is reading stayed EVICTABLE for its whole duration -- any concurrent
+        // load of another checkpoint could refill the slot underneath it.
+        //
+        // Measured directly: sampling /vram/map 50 times across a 20-step 1024x1024
+        // denoise, the only pinned slot on either card was the VAE. No UNet slot
+        // was ever pinned. Torn weights read as a NaN LATENT, which is what the
+        // decode tripwire has been catching -- and the fp8 UNet is the one that
+        // showed it, because its smaller slot lets more checkpoints stay resident
+        // and so makes a concurrent refill far more likely.
+        //
+        // adopt() is the same mechanism the LoRA pin uses, and TenancyPins
+        // releases it with the rest of the stage's holds.
+        if (const auto tu = mgr.token_unet(); tu != kNoTenant)
+            vram_hold.adopt(mgr.device().index(), tu);
         // NOW the copy exists, so the guard has something to guard. Held for the rest
         // of the function: at-output factors sit in the weights until replaced, so
         // releasing after the apply would let another lane rewrite them mid-sample.
@@ -2085,6 +2104,11 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 {ComponentKind::UNet},
                 static_cast<std::size_t>(hr_width) * hr_height);
             (void)mgr.get_unet();   // rebind the lambda's UNet reference
+            // Same cold-load gap as the base denoise: ensure_vram_for_stage
+            // pinned what was resident BEFORE this load, so pin the UNet now
+            // that it exists or the hires sample runs on evictable weights.
+            if (const auto tu = mgr.token_unet(); tu != kNoTenant)
+                vram_hold.adopt(mgr.device().index(), tu);
             // RE-TAKE the guard. The ESRGAN branch evicted the UNet, so this
             // get_unet() may have materialised a DIFFERENT DeviceCopy with its own
             // mutex and its own applied-sig — the scope taken before the denoise
@@ -2523,6 +2547,9 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         {ComponentKind::UNet},
         static_cast<std::size_t>(reqs[0].width) * reqs[0].height);
     auto& unet = mgr.get_unet();
+    // Same cold-load gap: the pin must be taken AFTER the load, not before.
+    if (const auto tu = mgr.token_unet(); tu != kNoTenant)
+        vram_hold.adopt(mgr.device().index(), tu);
     // GPU-SPLIT GUARD for the UNet's at-output factors, which the batch path also
     // applied unguarded. Held for the whole denoise below: the factors live in the
     // weights until replaced, so releasing after the apply would let another lane

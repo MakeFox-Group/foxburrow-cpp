@@ -43,6 +43,33 @@ namespace {
 // lane band that gets reset underneath it.
 thread_local Lifetime      t_lifetime = Lifetime::Bootstrap;
 thread_local std::uint32_t t_lane     = 0;
+
+// FREE BYTES IN A BAND, SATURATING.
+//
+// `capacity() - live()` is a size_t subtraction, and every caller of it here
+// feeds an admission gate. The moment live exceeds capacity by a single byte it
+// wraps to ~1.8e19, and a wrapped value does not read as an error downstream --
+// it reads as "this card has infinite room". The gate then admits everything
+// and the failure surfaces as an OOM somewhere else entirely, with nothing
+// pointing back here. Seen in the wild as `available=17592186044416 MiB` in an
+// ensure_vram line logged moments before a device_free=60 MiB OOM.
+//
+// So saturate. And because live > capacity is itself a bookkeeping bug rather
+// than a normal state, say so -- once per band, so a persistent drift cannot
+// drown the log.
+std::size_t band_free(std::size_t capacity, std::size_t live,
+                      const char* what, int dev) noexcept {
+    if (live <= capacity) return capacity - live;
+    static std::atomic<std::uint32_t> moaned{0};
+    if (moaned.fetch_add(1, std::memory_order_relaxed) < 8)
+        spdlog::error("[fb-alloc] dev={} band '{}' accounting is INVERTED: live "
+                      "{} MiB > capacity {} MiB. Reporting 0 free rather than "
+                      "the {:.3g} that the subtraction would have wrapped to.",
+                      dev, what, live >> 20, capacity >> 20,
+                      static_cast<double>(capacity - live));
+    return 0;
+}
+
 }  // namespace
 
 LifetimeScope::LifetimeScope(Lifetime lt) noexcept : prev_(t_lifetime) {
@@ -674,8 +701,8 @@ Arena::LayoutView Arena::layout_view() const {
 
     // The SAME two terms admissible_bytes() reports, so the map and the gate
     // can never tell different stories about one card.
-    v.admissible   = (middle_.capacity() - middle_.live())
-                   + (weights_.capacity() - weights_.live());
+    v.admissible   = band_free(middle_.capacity(),  middle_.live(),  "middle",  device_)
+                   + band_free(weights_.capacity(), weights_.live(), "weights", device_);
     v.pending_free = pending_bytes_;
     v.poisoned     = poisoned_bytes_;
 
@@ -1243,6 +1270,7 @@ void Band::rebuild_index_() noexcept {
         free_head_[bk] = static_cast<int>(i);
     }
 }
+
 
 Band::DrainReport Band::drain() noexcept {
     DrainReport r;
@@ -2505,8 +2533,8 @@ std::size_t Arena::would_need(std::size_t bytes) const noexcept {
     // lane, job and workspace bands are not reachable by a weight or a large
     // activation, and counting them here is exactly how a caller concludes it
     // needs to evict nothing and then OOMs anyway.
-    const std::size_t have = (middle_.capacity() - middle_.live())
-                           + (weights_.capacity() - weights_.live());
+    const std::size_t have = band_free(middle_.capacity(),  middle_.live(),  "middle",  device_)
+                           + band_free(weights_.capacity(), weights_.live(), "weights", device_);
     if (bytes <= have) return 0;
     const std::size_t deficit = bytes - have;
 
@@ -3510,7 +3538,7 @@ std::size_t Arena::weights_live() const noexcept {
 std::size_t Arena::free_middle() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
-    return middle_.capacity() - middle_.live();
+    return band_free(middle_.capacity(), middle_.live(), "middle", device_);
 }
 
 std::size_t Arena::admissible_bytes() const noexcept {
@@ -3521,8 +3549,8 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // job and workspace bands are reserved for traffic that is not what the
     // admission gate is sizing, so counting them is how a gate that believes
     // there is room hands out memory that is not reachable.
-    const std::size_t mid = middle_.capacity() - middle_.live();
-    const std::size_t wts = weights_.capacity() - weights_.live();
+    const std::size_t mid = band_free(middle_.capacity(),  middle_.live(),  "middle",  device_);
+    const std::size_t wts = band_free(weights_.capacity(), weights_.live(), "weights", device_);
     return mid + wts;
 }
 
@@ -3530,8 +3558,8 @@ std::size_t Arena::seatable_bytes() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     // Free on the two bands a weight or a large activation can reach...
-    std::size_t n = (middle_.capacity() - middle_.live())
-                  + (weights_.capacity() - weights_.live());
+    std::size_t n = band_free(middle_.capacity(),  middle_.live(),  "middle",  device_)
+                  + band_free(weights_.capacity(), weights_.live(), "weights", device_);
     // ...plus every slot no live stage is holding. A slot with pins == 0 is a
     // model nobody is reading: displacing it costs a reload and nothing else,
     // which is exactly what a card is supposed to do between jobs.
@@ -3612,9 +3640,9 @@ std::size_t Arena::scratch_capacity() const noexcept {
 std::size_t Arena::headroom_bytes() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
-    std::size_t n = middle_.capacity() - middle_.live();
-    for (const auto& l : lanes_) n += l.capacity() - l.live();
-    n += workspace_.capacity() - workspace_.live();
+    std::size_t n = band_free(middle_.capacity(), middle_.live(), "middle", device_);
+    for (const auto& l : lanes_) n += band_free(l.capacity(), l.live(), "lane", device_);
+    n += band_free(workspace_.capacity(), workspace_.live(), "workspace", device_);
     n += job_.capacity()       - job_.live();
     n += pool_.capacity()      - pool_.live();
     return n;

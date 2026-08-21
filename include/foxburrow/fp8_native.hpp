@@ -52,6 +52,26 @@ namespace foxburrow::fp8 {
 // time. A lock that only one of them takes is not a lock, so both take THIS
 // one, keyed by device.
 //
+// WHAT IT ACTUALLY BUYS (controlled A/B, 1536x1536, concurrency 3, two
+// replicates per arm, flood paused so the load is identical):
+//
+//     serialised OFF   88 gens   123 retries   1.40 per gen
+//     serialised ON    96 gens    27 retries   0.28 per gen
+//
+// About a 5x reduction in the fault rate. It does NOT eliminate it, and the
+// earlier claim that it did came from single windows that happened to be quiet.
+// Per-window variance is enormous (OFF measured 0.195 and 2.447 per gen; ON
+// 0.000 and 0.551), so ANY conclusion from one window here is noise — that
+// mistake was made three times before the controlled test above was run.
+//
+// Note also what does NOT drive it: three concurrent SDXL lanes at 1024x1024
+// give 0.015 retries/gen with or without video running alongside. The rate
+// tracks ACTIVATION SIZE, not lane count — 1536x1536 is ~13x worse than
+// 1024x1024 at identical concurrency.
+//
+// So the retry in pipeline.cpp, not this lock, is what keeps jobs alive; both
+// arms above lost ~0 jobs. This lock only makes the underlying fault rarer.
+//
 // WHAT THIS LOCK IS AND IS NOT.
 //
 // It reliably removes the failures and costs no measured throughput, so it

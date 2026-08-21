@@ -308,9 +308,28 @@ std::size_t planner_family_working_set(int device, const char* family) {
     // else's weights. Correcting the label ALONE would be a regression, and
     // would silently override the min() guard added below.
     //
+    // AND IT IS NOT ONLY THE SMALL FAMILIES. tools/ws_probe over this fleet's
+    // own data/profiles (276,745 samples) reports, as the worst stage's p95:
+    //
+    //     sdxl   24867 MiB   anima 17157 MiB   ltx 26713 MiB   h3 22974 MiB
+    //     sdxl_text_encode alone: 15403 MiB p95 over 22187 samples
+    //
+    // A CLIP-L + CLIP-G pair is ~1.5 GiB. A text encode did not need 15.4 GiB;
+    // it ran beside a resident UNet and recorded the lane. Every family's p50
+    // is 0 for the same reason the p95 is enormous — the number tracks what
+    // else happened to be resident, not the stage.
+    //
+    // Downstream, 0.7x-span clamps that to 7347 MiB on the 5070, which is
+    // precisely the `used 7347 + need 7347 > ceiling 10336` refusal-of-a-
+    // second-checkpoint that the comment at the top of this function says the
+    // measurement exists to END. It is not ending it; on that card it is
+    // producing it.
+    //
     // The real fix is per-tenant attribution: charge a stage the bytes of the
     // tenants it actually pinned, not the lane's residency. Until then, treat
-    // this branch as trustworthy only for families that run alone.
+    // this branch as trustworthy only for families that run alone, and do not
+    // tune the constants against these numbers — they are not measuring the
+    // thing their name says.
     std::size_t base = 0;
     if (meas.samples >= kMinSamples && meas.weights_bytes > 0) {
         base = meas.weights_bytes + meas.workspace_bytes;

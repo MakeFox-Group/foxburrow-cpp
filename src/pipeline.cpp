@@ -1504,6 +1504,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     std::vector<double>     nanp_sigmas;
     // NaN forward retry (see the [nan-retry] block in the denoise lambda).
     constexpr bool nan_retry_on  = true;
+    // Answered: the cuBLASLt workspace is PER-STREAM (lane 0 and lane 1 on one
+    // card returned different pointers, 32 MiB each), so shared GEMM scratch was
+    // never the fault. Left compiled but off.
+    constexpr bool nan_ws_probe  = false;
     constexpr int  kNanRetries   = 3;
     int            nanp_retries  = 0;
     // Peak concurrent forwards observed on this UNet instance (0 = this lane
@@ -1641,6 +1645,47 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
 
         // ---- Default / attention-mode path: single batched UNet pass ----
         auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);
+        // IS THE cuBLASLt WORKSPACE SHARED ACROSS LANES?
+        //
+        // at::cuda::getCUDABlasLtWorkspace() takes no stream and no handle — it
+        // hands back one pointer. _scaled_mm (and only _scaled_mm; ordinary
+        // fp16 linears do not go through cuBLASLt) uses that buffer as GEMM
+        // scratch. If two lanes on one card get the SAME pointer, their
+        // concurrent fp8 matmuls are writing over each other's workspace, and
+        // that is the whole bug: fp8-only, multilane-only, timing-sensitive,
+        // clean inputs and weights, garbage out, usually clean on a retry.
+        //
+        // Logged once per lane per process so the pointers can be compared.
+        if (nan_ws_probe) {
+            static std::mutex ws_mu;
+            static std::map<std::pair<int, std::uint32_t>, const void*> seen;
+            const auto lane = fb::current_lane();
+            const void* ws  = at::cuda::getCUDABlasLtWorkspace();
+            const auto  str = (const void*)at::cuda::getCurrentCUDAStream(
+                                  device.index()).stream();
+            bool clash = false;
+            std::string other;
+            {
+                std::lock_guard<std::mutex> lk(ws_mu);
+                const auto key = std::make_pair(device.index(), lane);
+                if (seen.find(key) == seen.end()) {
+                    seen[key] = ws;
+                    for (const auto& [k, v] : seen)
+                        if (k != key && k.first == device.index() && v == ws) {
+                            clash = true;
+                            other = "lane " + std::to_string(k.second);
+                        }
+                    spdlog::error("[lt-ws] dev={} lane={} stream={} "
+                                  "cublasLt workspace={} size={}{}",
+                                  device.index(), lane, str, ws,
+                                  at::cuda::getCUDABlasLtWorkspaceSize(),
+                                  clash ? (" *** SAME BUFFER AS " + other +
+                                           " — concurrent fp8 GEMMs on this card "
+                                           "share GEMM scratch ***") : "");
+                }
+            }
+        }
+
         // Peers inside THIS SAME UNet instance while this forward runs. See
         // SDXLUNetImpl::in_forward. RAII so a throw cannot leak the count.
         struct FwdMark {

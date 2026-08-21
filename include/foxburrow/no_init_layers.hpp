@@ -23,6 +23,9 @@
 // GPU via set_data(), then the safetensors loader writes real weights there.
 
 #include "foxburrow/cuda_arena.hpp"   // fb::current_lane / kMaxLanes
+
+#include <array>
+#include <mutex>
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/int8_convrot.hpp"
@@ -38,6 +41,9 @@
 #include <vector>
 
 namespace foxburrow::nn {
+
+// DIAGNOSTIC: see fp8_gemm_pre_ — serialise cuBLASLt launches per device.
+inline constexpr bool kSerialiseScaledMm = true;
 
 // A real std::atomic that a torch::nn::Cloneable can hold as a member.
 //
@@ -635,9 +641,34 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         std::optional<at::Tensor> bias_opt;
         if (has_bias && !per_ch)
             bias_opt = bias.scalar_type() == work_dt ? bias : bias.to(work_dt);
-        auto out2 = at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.x_scale,
-                                   weight_scale.reshape({1}).to(torch::kFloat32),
-                                   bias_opt, std::nullopt, work_dt, /*use_fast_accum=*/false);
+        // DIAGNOSTIC: SERIALISE THE _scaled_mm LAUNCH PER DEVICE.
+        //
+        // The NaN needs fp8 and >1 lane, originates in the attention blocks,
+        // and is timing-sensitive (adding unrelated kernels inside the block
+        // makes it vanish). Weights, inputs, activation scales and the cuBLASLt
+        // workspace have all been cleared — the workspace is per-stream, so it
+        // is not shared scratch.
+        //
+        // What is left is HOST-side state inside the cuBLASLt call itself
+        // (descriptor construction, heuristic lookup, algorithm cache) being
+        // entered concurrently by two lanes. This mutex serialises only the
+        // LAUNCH, not GPU execution: kernels still overlap on their own
+        // streams. So it is a clean discriminator — if the NaN disappears the
+        // race is host-side in the GEMM call, and if it survives the fault is
+        // device-side and this costs us nothing but launch concurrency.
+        at::Tensor out2;
+        {
+            // THE SHARED lock, not a private one — see fp8_native.hpp. SDXL
+            // arrives here while Anima/LTX/H3 arrive through fp8_native on the
+            // same card; two separate mutexes would leave exactly that pair
+            // racing, which is what the residual NaNs turned out to be.
+            auto lk = kSerialiseScaledMm
+                        ? foxburrow::fp8::lt_launch_guard(q.x_fp8.device().index())
+                        : std::unique_lock<std::mutex>{};
+            out2 = at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.x_scale,
+                                  weight_scale.reshape({1}).to(torch::kFloat32),
+                                  bias_opt, std::nullopt, work_dt, /*use_fast_accum=*/false);
+        }
         if (per_ch) {
             auto r = weight_scale_res.scalar_type() == work_dt
                          ? weight_scale_res.reshape({1, -1})

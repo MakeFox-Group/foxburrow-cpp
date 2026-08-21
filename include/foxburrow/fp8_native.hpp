@@ -32,7 +32,30 @@
 
 #include <ATen/ops/_scaled_mm.h>
 
+#include <mutex>
+
 namespace foxburrow::fp8 {
+
+// ONE LOCK FOR EVERY cuBLASLt fp8/fp4 MATMUL ON A DEVICE.
+//
+// Measured on glucose 2026-08-21: SDXL fp8 forwards return all-NaN in ~13% of
+// jobs, but ONLY with fp8 and more than one lane on the card. Weights, inputs,
+// activation scales, arena memory and the cuBLASLt workspace (which is
+// per-stream) were each cleared at the moment of failure. Serialising just the
+// HOST-side _scaled_mm call — kernels still overlap on their own streams — took
+// NaN forwards from 90 per 122 jobs to 12 per 115, and job losses to zero. That
+// isolates it to host-side state inside the cuBLASLt call path being entered
+// concurrently by two lanes.
+//
+// The residual 12 were the OTHER caller: SDXL goes through LinearImpl while
+// Anima/LTX/H3 come through fp8_native, and on this card those run at the same
+// time. A lock that only one of them takes is not a lock, so both take THIS
+// one, keyed by device.
+//
+// Held across the call only. Scope it tightly — everything else, including the
+// quantise and the epilogue, stays concurrent.
+[[nodiscard]] std::unique_lock<std::mutex> lt_launch_guard(int device);
+
 
 // E4M3 max representable value. Used to scale activations so that the
 // quantised tensor fits the e4m3 dynamic range without saturation.

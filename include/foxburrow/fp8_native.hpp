@@ -32,65 +32,8 @@
 
 #include <ATen/ops/_scaled_mm.h>
 
-#include <mutex>
-
 namespace foxburrow::fp8 {
 
-// ONE LOCK FOR EVERY cuBLASLt fp8/fp4 MATMUL ON A DEVICE.
-//
-// Measured on glucose 2026-08-21: SDXL fp8 forwards return all-NaN in ~13% of
-// jobs, but ONLY with fp8 and more than one lane on the card. Weights, inputs,
-// activation scales, arena memory and the cuBLASLt workspace (which is
-// per-stream) were each cleared at the moment of failure. Serialising just the
-// HOST-side _scaled_mm call — kernels still overlap on their own streams — took
-// NaN forwards from 90 per 122 jobs to 12 per 115, and job losses to zero. That
-// isolates it to host-side state inside the cuBLASLt call path being entered
-// concurrently by two lanes.
-//
-// The residual 12 were the OTHER caller: SDXL goes through LinearImpl while
-// Anima/LTX/H3 come through fp8_native, and on this card those run at the same
-// time. A lock that only one of them takes is not a lock, so both take THIS
-// one, keyed by device.
-//
-// WHAT IT ACTUALLY BUYS (controlled A/B, 1536x1536, concurrency 3, two
-// replicates per arm, flood paused so the load is identical):
-//
-//     serialised OFF   88 gens   123 retries   1.40 per gen
-//     serialised ON    96 gens    27 retries   0.28 per gen
-//
-// About a 5x reduction in the fault rate. It does NOT eliminate it, and the
-// earlier claim that it did came from single windows that happened to be quiet.
-// Per-window variance is enormous (OFF measured 0.195 and 2.447 per gen; ON
-// 0.000 and 0.551), so ANY conclusion from one window here is noise — that
-// mistake was made three times before the controlled test above was run.
-//
-// Note also what does NOT drive it: three concurrent SDXL lanes at 1024x1024
-// give 0.015 retries/gen with or without video running alongside. The rate
-// tracks ACTIVATION SIZE, not lane count — 1536x1536 is ~13x worse than
-// 1024x1024 at identical concurrency.
-//
-// So the retry in pipeline.cpp, not this lock, is what keeps jobs alive; both
-// arms above lost ~0 jobs. This lock only makes the underlying fault rarer.
-//
-// WHAT THIS LOCK IS AND IS NOT.
-//
-// It reliably removes the failures and costs no measured throughput, so it
-// stays. But it is NOT established that it fixes a host-side race, and the
-// first version of this comment said it did. Measured afterwards, per lane on
-// one card: the cuBLASLt/cuBLAS handle is PER-THREAD (three lanes, three
-// different handles) and the workspace is PER-STREAM (three different
-// pointers). There is no shared host-side state here for two lanes to corrupt.
-//
-// A mutex is also just a scheduling perturbation, and so were the diagnostic
-// probe kernels that suppressed the fault just as completely while serialising
-// nothing on the host. The consistent reading of both results is a DEVICE-side
-// concurrency fault — concurrent fp8 tensor-core matmuls from several streams
-// on sm_120 — that either perturbation masks. Treat this as a workaround whose
-// mechanism is not proven, and do not report it upstream as a host-side race.
-//
-// Held across the call only. Scope it tightly — everything else, including the
-// quantise and the epilogue, stays concurrent.
-[[nodiscard]] std::unique_lock<std::mutex> lt_launch_guard(int device);
 
 
 // E4M3 max representable value. Used to scale activations so that the

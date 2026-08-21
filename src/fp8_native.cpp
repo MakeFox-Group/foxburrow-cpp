@@ -13,17 +13,8 @@
 #include <mutex>
 #include <unordered_map>
 
-#include <array>
-
 namespace foxburrow::fp8 {
 
-// See fp8_native.hpp for why this exists and what it measured.
-std::unique_lock<std::mutex> lt_launch_guard(int device) {
-    static std::array<std::mutex, 16> mu;
-    if (device < 0 || device >= static_cast<int>(mu.size()))
-        return {};
-    return std::unique_lock<std::mutex>(mu[device]);
-}
 
 
 namespace {
@@ -121,15 +112,6 @@ at::Tensor fp8_scaled_linear(const at::Tensor& x_bf16,
             ? bias : bias.to(torch::kBFloat16);
     }
 
-    // NOT taken here, and that is a measurement, not an oversight.
-    //
-    // Serialising the SDXL side alone removed every NaN job loss for ~6%
-    // throughput (115 gens/9min against 122 unserialised, 12 retries against
-    // 90). Adding this call site — which the video families come through, so
-    // image and video then contend for one lock — dropped throughput to 38
-    // gens in the same window and did NOT reduce the residual retries. So the
-    // cost is real and the benefit is not. The retry in pipeline.cpp covers
-    // what is left.
     auto out = at::_scaled_mm(
         quant.x_fp8,                       // (M, K) fp8 row-major
         w_t,                               // (K, N) fp8 col-major

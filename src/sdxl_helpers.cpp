@@ -191,9 +191,23 @@ torch::Tensor sdxl_vae_decode_to_image(
     // aux decode OOMs — cross-GPU recovery must NOT evict the sibling's
     // in-flight modules from a foreign thread (data race / UAF), so it degrades
     // to this local path instead.
+    // WAS THE LATENT ALREADY NaN?
+    //
+    // The tripwire below inspects the decoded IMAGE, so it cannot tell a
+    // degenerate latent from a decode that read foreign bytes -- and its own
+    // message has to name both. That ambiguity is why the NaN class has never
+    // been pinned down: every report is compatible with either cause.
+    //
+    // Recording it costs nothing here. `isnan().any()` builds a DEVICE tensor
+    // and is never synced; the value is only pulled across on the failure path,
+    // where one sync is free because the stage is about to throw. The existing
+    // four-way stats log stays debug-gated for exactly the reason its comment
+    // gives.
+    at::Tensor latent_had_nan;
     auto do_local_decode = [&]() {
         auto vae_ref = mgr.get_vae();
         auto z_for_vae = (x_latent.to(torch::kFloat32) / kSDXLScalingFactor);
+        latent_had_nan = z_for_vae.isnan().any();   // device-side, not synced
         // Latent stats are diagnostic only. Each .item() is a blocking D2H sync, and
         // the args are evaluated even when the log level would drop the line — so gate
         // the whole thing behind a debug-level check to keep 4 syncs off the hot path.
@@ -314,6 +328,7 @@ torch::Tensor sdxl_vae_decode_to_image(
                 mgr.vae_dtype_override());
         }
         auto z_for_vae = (x_latent_aux.to(torch::kFloat32) / kSDXLScalingFactor);
+        latent_had_nan = z_for_vae.isnan().any();   // device-side, not synced
 
         // Cross-GPU we'd rather clamp tile_batch to 1 — the target was
         // chosen because it has more free VRAM, not because it's gigantic.
@@ -405,6 +420,18 @@ torch::Tensor sdxl_vae_decode_to_image(
         // names the job, device and stats AT THE DECODE, where the log context
         // (refills, evictions, OOM recoveries just above) is still hot.
         if (std::isnan(i_mean) || i_std < 0.005f) {
+            // ONE sync, on a path that is already failing: which side was bad.
+            const char* side = "latent state UNKNOWN";
+            if (latent_had_nan.defined()) {
+                try {
+                    side = latent_had_nan.item<bool>()
+                         ? "the LATENT was already NaN before the decode "
+                           "(sampler/denoise side)"
+                         : "the latent was CLEAN — the decode itself produced "
+                           "NaN (VAE weights or decode scratch)";
+                } catch (...) { /* keep UNKNOWN */ }
+            }
+            spdlog::error("[tripwire] NaN SIDE: {}", side);
             spdlog::error("[tripwire] UNIFORM/NaN DECODE OUTPUT on {} — "
                           "mean={:.4f} std={:.6f} min={:.4f} max={:.4f}. The "
                           "sampler upstream produced a degenerate latent or the "

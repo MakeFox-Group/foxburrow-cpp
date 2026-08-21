@@ -671,7 +671,7 @@ void SchedulerDriver::loop() {
                 // that card first: honor a pin, else probe-place a single member.
                 int gpu = members[0]->pinned_gpu().value_or(-1);
                 if (gpu < 0) {
-                    auto probe = scheduler_.place(*members[0]);
+                    auto probe = scheduler_.place(*members[0], /*quiet=*/true);
                     auto* ppl = std::get_if<Placement>(&probe);
                     if (!ppl || ppl->gpu_index < 0) continue;  // can't place even one
                     gpu = ppl->gpu_index;
@@ -1565,7 +1565,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             std::string why = "(stage not found)";
             for (auto& ps : ready_pool_.all_claimable()) {
                 if (!ps.stage || ps.job_id != rep.oldest_job) continue;
-                auto dec = scheduler_.place(*ps.stage, {});
+                auto dec = scheduler_.place(*ps.stage, {}, /*quiet=*/true);
                 if (auto* rj = std::get_if<RejectReason>(&dec))
                     why = rj->text;
                 else
@@ -1590,7 +1590,11 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // below used to push it there anyway.
     auto blocked_for = [&](const JobId& jid) { return video_aware_blocked(jid); };
     auto tail_can_place = [&](Stage& lead) -> bool {
-        auto d = scheduler_.place(lead, blocked_for(lead.job_id()));
+        // QUIET: this is the placeability PREDICATE, not the dispatch. The
+        // flush below re-places the same lead to decide the actual dst (see
+        // the note above about place() being pure), so logging here printed
+        // every tail placement twice with identical timestamps.
+        auto d = scheduler_.place(lead, blocked_for(lead.job_id()), /*quiet=*/true);
         auto* pl = std::get_if<Placement>(&d);
         return pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size())
             && card_free_for(pl->gpu_index, lead.job_id());

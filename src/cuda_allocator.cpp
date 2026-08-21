@@ -175,6 +175,17 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
     // the shadow lock.
     const Span pre_span      = a->span();
     const Span pre_band_span = a->preferred_band_span(lt, lane);
+    // HOISTED ABOVE lk(s.mu) DELIBERATELY, exactly like pre_band_span.
+    //
+    // Both of these take the ARENA's mutex. Taking it while already holding the
+    // shadow's s.mu inverts the lock order against release_immediate_locked_,
+    // which runs UNDER the arena lock and calls g_settle_notify into shadow
+    // code that wants s.mu. Doing it the other way round deadlocked the daemon
+    // within minutes: one thread in allocate -> drain_pending_locked_ ->
+    // release_immediate_locked_ holding the arena lock and waiting on s.mu,
+    // another in shadow_mint holding s.mu and waiting on the arena lock.
+    // `addr` is a parameter, so there is no reason to compute this late.
+    const Span served_band_span = a->owning_band_span(addr);
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.led) {
         const auto span = pre_span;
@@ -269,8 +280,8 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
         // were never in, so `agree` stopped moving the moment traffic started
         // spilling and the ratio decayed toward zero — 0.2% on dev 1 here. That
         // is a property of the probe, not of the Ledger's placement.
-        const Span served = a->owning_band_span(addr);
-        const Span band   = served.bytes != 0 ? served : pre_band_span;
+        const Span band = served_band_span.bytes != 0 ? served_band_span
+                                                      : pre_band_span;
         const auto want = band.bytes == 0
             ? s.led->peek_alloc_directional(bytes, low)
             : s.led->peek_alloc_window(bytes, band.base - s.base,

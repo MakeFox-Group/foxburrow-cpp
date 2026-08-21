@@ -43,6 +43,16 @@ struct Schedulable {
     // idle. Placement has to see the constraint the gate enforces, or the two
     // disagree with no feedback between them. Empty = no constraint.
     std::set<int>   blocked_gpus{};
+    // PROBE, NOT A DECISION. Suppresses the [placement]/[force] lines.
+    //
+    // place() is pure, so callers legitimately re-ask it to answer questions
+    // rather than to dispatch: the fusion path probe-places one member to pick
+    // the target card, and the stuck-stage warning re-asks for a reject reason.
+    // Those calls were logging exactly like real placements, so every fused
+    // dispatch printed its decision twice with identical timestamps — the log
+    // said a placement happened that never did, and anything counting those
+    // lines (including a human reading them) double-counted.
+    bool            quiet = false;
     OpTag           op_tag;
     ModelRef        model_ref;
     SchedulingClass sched_class = SchedulingClass::Generate;
@@ -127,10 +137,12 @@ public:
     // and delegate to score_and_pick (the shared scoring core).
     // Returns RejectReason if no GPU is eligible (all gates failed
     // OR no GPU can fit even after eviction).
-    PlacementDecision place(const Job& job) const;
+    // `quiet` marks a probe: same answer, no [placement]/[force] logging.
+    PlacementDecision place(const Job& job, bool quiet = false) const;
     PlacementDecision place(const Stage& stage) const;
     // Same, but excluding cards committed to another job (see Schedulable::blocked_gpus).
-    PlacementDecision place(const Stage& stage, const std::set<int>& blocked_gpus) const;
+    PlacementDecision place(const Stage& stage, const std::set<int>& blocked_gpus,
+                            bool quiet = false) const;
 
     // The shared scoring core. Public for tests; in production
     // called only by the two place() methods.

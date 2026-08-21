@@ -362,7 +362,7 @@ void set_imminent_free_wait_ms(double ms) { g_imminent_free_wait_ms.store(ms, st
 
 Scheduler::Scheduler() = default;
 
-PlacementDecision Scheduler::place(const Job& job) const {
+PlacementDecision Scheduler::place(const Job& job, bool quiet) const {
     Schedulable s;
     s.op_tag             = std::string(to_string(job.kind()));
     s.model_ref          = job.primary_model();
@@ -386,6 +386,7 @@ PlacementDecision Scheduler::place(const Job& job) const {
     // 2 we don't have its byte size here without a payload field on
     // Job; assume 4 MiB as a reasonable JPEG/PNG upper bound.
     s.inputs.push_back(Schedulable::Input{-1, 4ull * 1024 * 1024});
+    s.quiet = quiet;
     return score_and_pick(s);
 }
 
@@ -394,8 +395,10 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
 }
 
 PlacementDecision Scheduler::place(const Stage& stage,
-                                   const std::set<int>& blocked_gpus) const {
+                                   const std::set<int>& blocked_gpus,
+                                   bool quiet) const {
     Schedulable s;
+    s.quiet        = quiet;
     s.blocked_gpus = blocked_gpus;
     s.op_tag      = stage.op_tag();
     s.model_ref   = stage.model_ref();
@@ -1455,7 +1458,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     if (fdec.active) {
         for (std::size_t k = 0; k < fcands.size(); ++k) {
             if (fcands[k].gpu_id == fdec.target.gpu_id) {
-                if (fdec.target.gpu_id != best.gpu_index)
+                if (fdec.target.gpu_id != best.gpu_index && !sch.quiet)
                     spdlog::info("[force] {} urgent (waited {:.0f}ms) → forced onto "
                                  "argmin-externality {} (was {})",
                                  sch.op_tag, sch.wait_ms,
@@ -1610,6 +1613,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 warm_list += std::to_string(gi) + (idle ? "i" : "b");
             }
         }
+        if (!sch.quiet)
         spdlog::info("[placement] {} model='{}' -> {} {} ({:.0f} MiB resident{}) "
                      "| warm cards={} (idle {}) [{}] "
                      "| idle cards={}/{} | cands={}{}",

@@ -61,6 +61,17 @@ void set_band_hint_dir(std::filesystem::path dir);
 // touches the disk once and then never again.
 void band_hint_note(const std::string& gpu_uuid, std::size_t weights_bytes);
 
+// The largest per-stage WORKSPACE this card has been seen to need, across every
+// family it serves. The weights band must leave this much behind or the middle
+// cannot serve a big activation and the card starts refusing transients with
+// bytes still free.
+//
+// MAX, not a p95: this is a reserve, not an estimate. The p95 of a mostly-768px
+// workload is ~1.5 GiB and says nothing about the 2048x2048 hires tail that is
+// exactly what runs out of room.
+void activation_reserve_note(const std::string& gpu_uuid, std::size_t bytes);
+[[nodiscard]] std::size_t activation_reserve_get(const std::string& gpu_uuid);
+
 // The last measured weight set for this card, or 0 if nothing is recorded.
 // 0 means "no measurement" and the caller MUST fall back rather than treat it
 // as a real zero -- a zero-sized weights band would put every component in the

@@ -455,6 +455,11 @@ void planner_note_stage_watermark(int device, const char* family,
     // Carve happens before any load, so this measurement cannot be taken then
     // -- it has to be remembered from the run before. Keyed by UUID, never by
     // index: cuda:0 was the 5090 this morning and the 5070 this afternoon.
+    // EVERY stage feeds the activation reserve, not just the sixteenth. The
+    // number that matters is the WORST workspace this card has been asked for,
+    // and a 2048x2048 hires decode may be the only one of its kind in an hour.
+    if (ws > 0) activation_reserve_note(cuda_uuid_string(device), ws);
+
     if (nsamples >= 16 && weights_p95 > 0) {
         const auto uuid = cuda_uuid_string(device);
         band_hint_note(uuid, weights_p95);

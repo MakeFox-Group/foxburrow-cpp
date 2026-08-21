@@ -2047,13 +2047,47 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         // A floor, never a cap: max() keeps a video or tagger card's larger
         // role-based band, and 0 (first boot on new hardware, or no [dirs]
         // cache) falls through to the old behaviour untouched.
-        if (const std::size_t hint =
-                foxburrow::band_hint_get(foxburrow::cuda_uuid_string(dev));
+        const std::string dev_uuid = foxburrow::cuda_uuid_string(dev);
+        if (const std::size_t hint = foxburrow::band_hint_get(dev_uuid);
             hint > req.weights_band) {
             spdlog::info("[fb-carve] dev={} weights band from MEASURED working "
                          "set: {} MiB (was {} MiB)",
                          dev, hint >> 20, req.weights_band >> 20);
             req.weights_band = hint;
+        }
+        // ...BUT LEAVE THE ACTIVATIONS THEIR ROOM.
+        //
+        // The weights hint says what the card HELD; it says nothing about what
+        // the card must still be able to allocate. Sizing on it alone starved
+        // the middle: the glucose 5070 went from weights=1206/middle=8441 to
+        // weights=6804/middle=2843, and a mixed soak with the 2048x2048 hires
+        // tail then failed 24 of 30 jobs --
+        //
+        //   [stock-oom] dev=0 ask=864 MiB refused by carve AND stock,
+        //               arena_largest_free=746 MiB
+        //
+        // -- transients refused on a card with bytes to spare, because the only
+        // band they can grow into had been given away. The reserve is the MAX
+        // workspace this card has been seen to need, measured per stage and
+        // persisted; the band yields to it rather than the other way round.
+        if (const std::size_t reserve = foxburrow::activation_reserve_get(dev_uuid);
+            reserve > 0 && req.weights_band > 0) {
+            std::size_t cap_bytes = req.capacity;
+            if (cap_bytes == 0) {
+                std::size_t fr = 0, tot = 0;
+                if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) cap_bytes = fr;
+            }
+            // Doubled: the reserve is one stage's peak and a lane may be joined
+            // by a peer mid-flight. Still measured, still this card's own.
+            const std::size_t want_free = reserve * 2;
+            if (cap_bytes > want_free && req.weights_band > cap_bytes - want_free) {
+                const std::size_t capped = cap_bytes - want_free;
+                spdlog::info("[fb-carve] dev={} weights band capped {} -> {} MiB "
+                             "to leave {} MiB for activations (measured peak {} MiB)",
+                             dev, req.weights_band >> 20, capped >> 20,
+                             want_free >> 20, reserve >> 20);
+                req.weights_band = capped;
+            }
         }
 
         void* base = nullptr;

@@ -482,6 +482,23 @@ std::uint64_t CardResidency::tenant_generation(TenantId t) const {
             // slot's counter is the only honest answer; the ledger keeps
             // authority for every tenant it actually knows.
             if (led == 0 && slot != 0) return slot;
+            // AND THE SAME ARGUMENT WHENEVER THE SLOT IS AHEAD.
+            //
+            // led == 0 was the only case handled, but the observed failure is
+            // led == 1: the Ledger mints a tenant at generation 1 and
+            // mark_refilled only runs on the wholesale refill mirror, so a slot
+            // RENAME (which bumps the slot's own counter) never reaches it.
+            // Measured on glucose: 'unet-fp8:novaFurryXL_V160' ledger=1 slot=3,
+            // 'novaFurryXL_V160.clip_g' ledger=1 slot=2 — the Ledger frozen at
+            // its mint value while the slot had been refilled twice over.
+            //
+            // Returning the stale 1 makes TenancyPins::release compare 1 against
+            // 1 and conclude nothing moved, so the "PINNED TENANT WAS REFILLED"
+            // guard is blind for precisely the tenants that DO get refilled —
+            // which is why it has never once fired despite [fb-slot] REFILL
+            // lines in the same log. A refill only ever bumps UP, so the higher
+            // of the two is the honest answer and the lower is a missed mirror.
+            if (slot > led) return slot;
         }
         return led;
     }

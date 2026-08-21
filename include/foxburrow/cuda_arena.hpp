@@ -1206,6 +1206,17 @@ private:
     // that is what a RECLAIMING thread has to ask before taking one. Refcounted:
     // two lanes can legitimately fill the same layout at once.
     std::unordered_map<LayoutKey, std::uint32_t> filling_keys_;
+    // Resolve a slot by (layout, span base). The base is stable across
+    // reap_free_slots_locked_'s compaction; an index is not. Everything that
+    // holds a slot ACROSS a call that can reap must use this.
+    [[nodiscard]] int slot_index_at_(LayoutKey k, std::uintptr_t base) const noexcept {
+        if (base == 0) return -1;
+        for (std::size_t i = 0; i < slots_.size(); ++i)
+            if (slots_[i].key() == k && slots_[i].span().base == base)
+                return static_cast<int>(i);
+        return -1;
+    }
+
     [[nodiscard]] int      slot_index_(LayoutKey k) const noexcept {
         for (std::size_t i = 0; i < slots_.size(); ++i)
             if (slots_[i].key() == k) return static_cast<int>(i);

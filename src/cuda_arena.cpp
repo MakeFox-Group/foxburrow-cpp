@@ -1427,7 +1427,17 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     // while models idle for 300+ s survived. Steps 3 and 4 are the fix: hold
     // everything that fits, and when it stops fitting give up the coldest.
     int idx = -1;
-    int lru_idx = -1;                  // coldest evictable slot of this layout
+    // COLDEST EVICTABLE SLOT OF THIS LAYOUT, HELD BY SPAN BASE.
+    //
+    // NOT an index. reap_free_slots_locked_() below erases unoccupied slots and
+    // COMPACTS slots_, so every index captured before it shifts. An LRU victim
+    // chosen up here and used after the reap therefore names a DIFFERENT slot --
+    // possibly another layout's, possibly another lane's freshly loaded one --
+    // and filling it tears a module that is being read. That is the NaN-decode
+    // class, and it is the same invalidation that already had to be fixed in
+    // commit_fill and in the weight walk. The span base is the one identity a
+    // compaction cannot move.
+    std::uintptr_t lru_base = 0;
     {
         int free_idx = -1;
         std::uint64_t lru_stamp = std::numeric_limits<std::uint64_t>::max();
@@ -1441,10 +1451,10 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // use-after-free, not an eviction.
             if (sl.pins() == 0 && sl.last_use() < lru_stamp) {
                 lru_stamp = sl.last_use();
-                lru_idx   = static_cast<int>(i);
+                lru_base  = sl.span().base;
             }
         }
-        if (idx < 0 && free_idx >= 0) idx = free_idx;
+        if (idx < 0 && free_idx >= 0) idx = free_idx;   // no reap runs before use
         // Otherwise fall through to the carve below; lru_idx is the fallback if
         // the band has nothing left to give.
     }
@@ -1472,7 +1482,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         // Deliberately NOT a fixed cap per layout: the right number of CLIP-Ls
         // is however many fit beside the UNets, and that is a property of the
         // card and the family, not a constant to pick.
-        if (lru_idx >= 0) {
+        if (lru_base != 0) {
             std::size_t biggest = 0;
             for (const auto& sl2 : slots_) biggest = std::max(biggest, sl2.capacity());
             if (want < biggest) {
@@ -1494,7 +1504,8 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
                 if (!free_hole) {
                     const std::size_t run = std::max(weights_.largest_free_block(),
                                                      middle_.largest_free_block());
-                    if (run < want + biggest) idx = lru_idx;   // reuse, do not carve
+                    // Safe to resolve here: no reap has run yet on this path.
+                    if (run < want + biggest) idx = slot_index_at_(key, lru_base);
                 }
             }
         }
@@ -1532,8 +1543,9 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // When there is no evictable slot either (every one pinned by a
             // live stage) refuse, exactly as before: the caller falls back to a
             // band allocation, which is slower and correct.
-            if (lru_idx < 0) return std::nullopt;
-            idx = lru_idx;
+            // RE-RESOLVE AFTER THE REAP — see lru_base above.
+            idx = slot_index_at_(key, lru_base);
+            if (idx < 0) return std::nullopt;
 
             // EVICT WHAT ACTUALLY YIELDS A RUN.
             //
@@ -1578,7 +1590,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
                 // slot already coalesces to enough, take it -- being colder is
                 // the better reason when both would work. Deviate only when it
                 // genuinely would not yield the ask and another would.
-                const WeightSlot& lru = slots_[static_cast<std::size_t>(lru_idx)];
+                const WeightSlot& lru = slots_[static_cast<std::size_t>(idx)];
                 const Band& lru_home = (lru.home() == WeightSlot::Home::Weights)
                                      ? weights_ : middle_;
                 const std::size_t lru_yield =

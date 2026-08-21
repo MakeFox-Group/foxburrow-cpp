@@ -1414,6 +1414,40 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
 
     if (idx < 0) {
         const std::size_t want = align_up(bytes, kSlotAlign);
+
+        // A SMALL LAYOUT MUST NOT EAT THE RUN A LARGE ONE NEEDS.
+        //
+        // Carving whenever the band can serve the ask is right for the layout
+        // that dominates a card and wrong for the ones that do not: a 236 MiB
+        // CLIP-L always fits, so it always carved, and the card accumulated
+        // slots for models it could no longer run. Measured on the 5090 after
+        // twenty switches -- EIGHTEEN clip_l slots against ONE resident UNet,
+        // 17 of them belonging to models whose UNet was long gone, ~4.2 GiB of
+        // 236 MiB orphans. Distinct payloads, so not duplication: just tenants
+        // nothing can use, holding the space another 3206 MiB UNet wanted.
+        //
+        // So a slot SMALLER than the largest layout on this card may only carve
+        // while doing so leaves a run for that largest layout. Otherwise it
+        // reuses the least recently used slot of its own layout, which is the
+        // same victim the pressure path would have picked -- just chosen before
+        // the space is gone instead of after.
+        //
+        // Deliberately NOT a fixed cap per layout: the right number of CLIP-Ls
+        // is however many fit beside the UNets, and that is a property of the
+        // card and the family, not a constant to pick.
+        if (lru_idx >= 0) {
+            std::size_t biggest = 0;
+            for (const auto& sl2 : slots_) biggest = std::max(biggest, sl2.capacity());
+            if (want < biggest) {
+                const std::size_t run = std::max(weights_.largest_free_block(),
+                                                 middle_.largest_free_block());
+                if (run < want + biggest) idx = lru_idx;   // reuse, do not carve
+            }
+        }
+    }
+
+    if (idx < 0) {
+        const std::size_t want = align_up(bytes, kSlotAlign);
         // Grow::Low into the middle: weights extend RIGHTWARD from the left
         // edge, so a weight band that is too small for the family simply
         // continues into the middle instead of scattering through it. On this

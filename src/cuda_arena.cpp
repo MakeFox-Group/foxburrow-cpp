@@ -654,6 +654,7 @@ Arena::LayoutView Arena::layout_view() const {
         bv.virgin       = b.headroom();
         bv.largest_free = b.largest_free_block();
         bv.low_reserve  = b.low_reserve();
+        b.append_map(bv.name.c_str(), bv.blocks);
         v.bands.push_back(std::move(bv));
     };
     add(weights_,   "weights");
@@ -2656,8 +2657,30 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             return std::nullopt;
         };
         if (is_weighty) {
-            if (auto s = claim_placed(weights_, /*low=*/true)) return s;
-            if (auto s = claim_placed(middle_,  /*low=*/true)) return s;
+            // REACHING HERE MEANS THIS WEIGHT LOAD HAS NO SLOT — a slot fill is
+            // served from the slot's own bump far above, so the band ladder is
+            // only ever the fallback path.
+            //
+            // Send that fallback to the MIDDLE first, not the weights band.
+            // Per-tensor weight allocations scattered through the weights band
+            // destroy the contiguity that is the band's entire purpose, and the
+            // damage compounds: once no multi-GiB run remains, the NEXT slot
+            // carve fails too, so the next load also falls back, and so on.
+            // Measured on the 12 GiB 5070 — weights band holding LIVE 38mb
+            // (50 blk), 3mb (9 blk) and 1kb singletons with largest_free 25 MiB
+            // against 3322 MiB free, one slot on the card against the 5090's
+            // four, and 17 allocations escaping to stock.
+            //
+            // Rings keep their band preference: a ring slot is carved whole,
+            // like a weight slot, and is exactly the contiguous tenant the band
+            // exists for.
+            if (lt == Lifetime::Ring) {
+                if (auto s = claim_placed(weights_, /*low=*/true)) return s;
+                if (auto s = claim_placed(middle_,  /*low=*/true)) return s;
+            } else {
+                if (auto s = claim_placed(middle_,  /*low=*/true)) return s;
+                if (auto s = claim_placed(weights_, /*low=*/true)) return s;
+            }
         } else if (big_transient) {
             // Middle-first from the LOW end; weights band only if desperate (it
             // is the DiT's dedicated band and normally full).

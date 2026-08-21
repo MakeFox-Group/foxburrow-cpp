@@ -616,6 +616,11 @@ public:
         std::size_t   virgin   = 0;   // bump_hi - bump_lo
         std::size_t   largest_free = 0;
         std::size_t   low_reserve  = 0;   // soft class line, 0 = none
+        // Address-ordered LIVE/FREE runs, coalesced. The difference between
+        // "3322 MiB free" and "largest run 25 MiB" is only legible here: one
+        // says the band has room, the other says nothing can use it, and only
+        // the block layout says WHY.
+        std::vector<std::string> blocks;
     };
     struct SlotView {
         LayoutKey     key   = 0;

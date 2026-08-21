@@ -5026,6 +5026,7 @@ void handle_one_request(
                         e["virgin"]       = b.virgin;
                         e["largest_free"] = b.largest_free;
                         if (b.low_reserve != 0) e["low_reserve"] = b.low_reserve;
+                        e["blocks"] = b.blocks;
                         bands.push_back(std::move(e));
                     }
                     j["bands"] = std::move(bands);

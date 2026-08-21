@@ -750,7 +750,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     // precisely the value a raced accumulator produced; freezing
                     // on it gives x_scale = inf with x_fp8 = 0, i.e. 0 * inf =
                     // NaN out of every promoted GEMM.
-                    if (std::isfinite(s) && s > 0.0f) record_act_scale_max_(s);
+                    if (sane_act_scale_(s)) record_act_scale_max_(s);
                 }
                 // Refuse to leave calibration with a scale that would zero the GEMM.
                 // If the max never landed, stay dynamic rather than emit zeros: slower
@@ -1084,7 +1084,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // before any layer takes the frozen path or that path multiplies by zero.
     void freeze_act_scale_from_device_() {
         const float s = act_scale_observed_();
-        if (!(std::isfinite(s) && s > 0.0f)) return;
+        if (!sane_act_scale_(s)) return;
         if (s > 0.0f) record_act_scale_max_(s);
     }
     bool  is_fp8()        const { return fp8_gemm_; }
@@ -1326,6 +1326,28 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // kMaxLanes; anything past it shares the last slot, which is the pre-existing
     // convention elsewhere in the allocator and is safe here (a shared slot is
     // only ever LESS accurate, never corrupt, because the max is monotone).
+    // A FROZEN SCALE THIS SMALL IS NOT A CALIBRATION, IT IS AN ARTEFACT.
+    //
+    // The stored scale is amax/448, so a real fp16 activation of O(1..100)
+    // yields ~0.002..0.2. Measured across this fleet's persisted calibrations:
+    // median 0.030, max 12.2 -- and a minimum of 2.8e-09, which corresponds to
+    // an observed amax of ~1.3e-06. That layer saw essentially nothing during
+    // its calibration window.
+    //
+    // Freezing on it is silently destructive. inv = 1/(s * headroom) is then
+    // ~4.4e07, so EVERY element saturates at the e4m3 limit and the
+    // reconstructed output is ~1e-05 of the true value -- a layer that outputs
+    // zero where a real activation belonged, for the life of the load, and
+    // persisted to disk so it comes back after a restart.
+    //
+    // 1e-06 is far below anything real (it needs amax < 4.5e-04) so it cannot
+    // reject a genuine observation; it only catches the degenerate one. Such a
+    // layer stays DYNAMIC, which is slower per call and correct.
+    static constexpr float kMinSaneActScale = 1e-6f;
+    [[nodiscard]] static bool sane_act_scale_(float s) noexcept {
+        return std::isfinite(s) && s >= kMinSaneActScale;
+    }
+
     torch::Tensor& act_scale_slot_() noexcept {
         std::uint32_t l = fb::current_lane();
         if (l >= fb::kMaxLanes) l = fb::kMaxLanes - 1;

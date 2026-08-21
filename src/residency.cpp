@@ -620,6 +620,24 @@ void TenancyPins::release() noexcept {
                                   ? " (renamed to '" + is + "' under the pin)" : "",
                               before, now);
             }
+            // AND THE CASE THE CONDITION ABOVE THROWS AWAY.
+            //
+            // `now == 0` does not mean "nothing happened" -- it means the
+            // tenant resolves to NO SLOT AT ALL, i.e. it was evicted outright
+            // while this guard held a pin on it. That is strictly worse than a
+            // refill (the bytes are not another model's, they are gone), and
+            // requiring now != 0 above excluded it from the only detector that
+            // watches for it. forget() is documented to refuse a pinned row, so
+            // this is unreachable by design: if it ever prints, the design is
+            // wrong somewhere, and that is exactly what makes it worth printing.
+            if (before != 0 && now == 0) {
+                spdlog::error("[fb-slot] dev={} PINNED TENANT VANISHED UNDER A "
+                              "LIVE STAGE — token={} tenant='{}' had generation "
+                              "{} and now resolves to no slot. A pinned row was "
+                              "evicted; any stage holding it read freed bytes.",
+                              device_, static_cast<unsigned long long>(t),
+                              was.empty() ? r.tenant_name(t) : was, before);
+            }
         }
         r.unpin(t);
     }

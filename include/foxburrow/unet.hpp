@@ -5,6 +5,7 @@
 
 #include <torch/torch.h>
 
+#include <atomic>
 #include <vector>
 
 namespace foxburrow {
@@ -68,6 +69,17 @@ struct SDXLUNetImpl : torch::nn::Module {
                           const torch::Tensor& context,
                           const torch::Tensor& y,
                           UNetCache* cache);
+
+    // CONCURRENT FORWARDS ON THIS INSTANCE. DIAGNOSTIC.
+    //
+    // The residual SDXL NaN reproduces only with fp8 AND more than one lane per
+    // card (0/72 at one lane, 13% at three). This module is a SHARED per-card
+    // copy, so the obvious mechanism is two lanes inside the same instance at
+    // once — but "two lanes were busy" and "two lanes were in THIS UNet" are
+    // different claims, and only the second indicts shared module state. The
+    // counter is incremented around the forward and read when a forward comes
+    // out NaN, so the report can say which one it was.
+    std::atomic<int> in_forward{0};
 
     // Public submodules (mirroring SGM names so state_dict load is prefix-only):
     torch::nn::Sequential time_embed{nullptr};

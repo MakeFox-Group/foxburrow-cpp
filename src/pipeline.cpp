@@ -2,6 +2,8 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/pipeline.hpp"
 
+#include <limits>
+
 // allocated_bytes_on -- previously reached transitively through
 // vae_cache.hpp -> device_module_cache.hpp, which the VAE port removed.
 #include "foxburrow/module_bytes.hpp"
@@ -33,6 +35,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -1469,6 +1472,44 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         return t;
     };
 
+    // NaN PROVENANCE. The decode tripwire can only say the latent arrived NaN,
+    // and the x_final stats below only that the sampler produced it. Neither
+    // separates the two causes that need opposite fixes: weights or conditioning
+    // already bad when sampling STARTED (first forward NaN), versus something
+    // going wrong MID-RUN (first forward clean, a later one not).
+    //
+    // Device-side flags, never synced in the loop. Read once, in the x_final
+    // block below, and only when that latent is actually NaN.
+    at::Tensor nanp_ctx, nanp_first, nanp_last;
+    // Magnitudes alongside the flags: they separate the two mid-run causes.
+    // Numeric DIVERGENCE grows step over step and only then overflows, so the
+    // mid magnitude is already large. A weight OVERWRITE jumps straight from a
+    // normal magnitude to NaN with nothing in between.
+    at::Tensor nanp_absmax_first, nanp_absmax_mid, nanp_absmax_last;
+    // FULL PER-STEP TRAJECTORY. Two samples cannot distinguish a growth curve
+    // from a jump, and that distinction is the whole question: numeric overflow
+    // climbs, corrupted memory does not. One tiny device tensor per forward, no
+    // syncs in the loop; read only when the latent came out NaN.
+    std::vector<at::Tensor> nanp_traj;
+    // THE INPUT SIDE OF THE SAME STEP — the half the output trajectory cannot
+    // supply. `nanp_traj` showed 19 healthy forwards and then NaN, which is
+    // consistent with two different faults and does not separate them: either
+    // the UNet turned a clean latent into NaN, or the scheduler update after
+    // the previous step already wrote NaN into the latent and this forward
+    // merely reported it. Recording |x_in| for the same step decides it — a
+    // clean input with a NaN output indicts the forward, a NaN input indicts
+    // the update that produced it. Sigma is carried alongside because the
+    // scheduler's divisions are functions of sigma.
+    std::vector<at::Tensor> nanp_traj_in;
+    std::vector<double>     nanp_sigmas;
+    // NaN forward retry (see the [nan-retry] block in the denoise lambda).
+    constexpr bool nan_retry_on  = true;
+    constexpr int  kNanRetries   = 3;
+    int            nanp_retries  = 0;
+    // Peak concurrent forwards observed on this UNet instance (0 = this lane
+    // was alone in it for every step of the job).
+    int            nanp_peak_peers = 0;
+    int        nanp_forwards = 0;
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
         report_step(progress_step, progress_total);
         ++progress_step;
@@ -1489,6 +1530,12 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // before the UNet (sigma_data = 1).
         const double c_in = 1.0 / std::sqrt(sigma * sigma + 1.0);
         auto x_scaled = x_eff * c_in;
+        // Input-side sample for this step (see nanp_traj_in). Device-side, no
+        // sync; read only if the run ends NaN.
+        if (nanp_traj_in.size() < 64) {
+            nanp_traj_in.push_back(x_in.abs().max());
+            nanp_sigmas.push_back(sigma);
+        }
 
         // sigma -> continuous t via DDPM schedule (memoized; see sigma_to_t_f).
         float t = sigma_to_t_f(sigma);
@@ -1594,8 +1641,81 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
 
         // ---- Default / attention-mode path: single batched UNet pass ----
         auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);
+        // Peers inside THIS SAME UNet instance while this forward runs. See
+        // SDXLUNetImpl::in_forward. RAII so a throw cannot leak the count.
+        struct FwdMark {
+            std::atomic<int>& c;
+            int peers;
+            explicit FwdMark(std::atomic<int>& a)
+                : c(a), peers(a.fetch_add(1, std::memory_order_acq_rel)) {}
+            ~FwdMark() { c.fetch_sub(1, std::memory_order_acq_rel); }
+        } fwd_mark(unet->in_forward);
+        if (fwd_mark.peers > nanp_peak_peers) nanp_peak_peers = fwd_mark.peers;
         auto model_out = ([&]{ return unet->forward(x_batched, t_batched, context_batch,
                                        added_cond_batch, /*cache=*/&deepcache); })();
+        if (nanp_forwards == 0) {
+            nanp_ctx          = context_batch.isnan().any();
+            nanp_first        = model_out.isnan().any();
+            nanp_absmax_first = model_out.abs().max();
+        }
+        if (nanp_forwards == 9) {              // mid-run sample, no sync
+            nanp_absmax_mid = model_out.abs().max();
+        }
+        nanp_last        = model_out.isnan().any();
+        nanp_absmax_last = model_out.abs().max();
+        if (nanp_traj.size() < 64) nanp_traj.push_back(model_out.abs().max());
+        // NaN FORWARD RETRY.
+        //
+        // Measured on glucose 2026-08-21: an SDXL fp8 forward on a card running
+        // more than one lane comes back all-NaN for one batch row in ~13% of
+        // jobs. Everything that could be blamed was checked and is clean at the
+        // moment of failure — all 1050 params and 1260 buffers, the context,
+        // added_cond, x_batched and t_batched inputs, all 630 frozen activation
+        // scales, and emb. The damage is whole-row with zero inf, and it
+        // originates inside a block containing a SpatialTransformer (measured:
+        // input_block[7]/[8], output_block[2]/[4] — never an attention-free
+        // block). It needs BOTH fp8 and >1 lane: 0/72 jobs at one lane, 0/36
+        // with fp8 off, 6/46 with both.
+        //
+        // The root cause is still open and lives somewhere under _scaled_mm.
+        // This is a MITIGATION and is labelled as one: re-running the same
+        // forward clears it about 60% of the time, so a bounded retry turns a
+        // 13% job-loss into well under 1% instead of handing the user a black
+        // image. It is deliberately loud — every retry logs — so the underlying
+        // fault can never go quiet just because the symptom is handled.
+        //
+        // Cost when nothing is wrong: one 1-element device->host read per step
+        // (~28 per job against a multi-second generation). The retry itself
+        // only ever runs on a forward that already produced garbage.
+        if (nan_retry_on) {
+            for (int attempt = 1; attempt <= kNanRetries; ++attempt) {
+                bool bad = false;
+                try { bad = model_out.isnan().any().item<bool>(); } catch (...) { break; }
+                if (!bad) break;
+                ++nanp_retries;
+                at::Tensor again;
+                try {
+                    again = unet->forward(x_batched, t_batched, context_batch,
+                                          added_cond_batch, /*cache=*/&deepcache);
+                } catch (const std::exception& e) {
+                    spdlog::error("[nan-retry] step {} attempt {} threw: {}",
+                                  nanp_forwards, attempt, e.what());
+                    break;
+                }
+                bool still = true;
+                try { still = again.isnan().any().item<bool>(); } catch (...) {}
+                spdlog::error("[nan-retry] dev={} step {} sigma={:.4g}: fp8 UNet "
+                              "forward returned NaN (peers-in-module={}); retry "
+                              "{}/{} {}. See the fp8+multilane note above — the "
+                              "root cause is NOT fixed, this only keeps the job "
+                              "alive.",
+                              device.index(), nanp_forwards, sigma,
+                              fwd_mark.peers, attempt, kNanRetries,
+                              still ? "ALSO NaN" : "recovered");
+                if (again.defined()) model_out = again;
+                if (!still) break;
+            }
+        }
         auto chunks = model_out.chunk(2, /*dim=*/0);
         auto out_uncond = chunks[0];
         auto out_cond   = chunks[1];
@@ -1672,9 +1792,126 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
 
     if (!resume_mode) {
         auto xf = x_final.to(torch::kFloat32);
+        const float xf_mean = xf.mean().item<float>();
         spdlog::info("x_final: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                     xf.mean().item<float>(), xf.std().item<float>(),
+                     xf_mean, xf.std().item<float>(),
                      xf.min().item<float>(), xf.max().item<float>());
+        if (std::isnan(xf_mean)) {
+            const auto say = [](const at::Tensor& t) -> const char* {
+                if (!t.defined()) return "n/a";
+                try { return t.item<bool>() ? "NaN" : "clean"; } catch (...) { return "?"; }
+            };
+            spdlog::error("[nan-provenance] sampler produced NaN after {} forwards — "
+                          "conditioning={} first-forward={} last-forward={}. "
+                          "conditioning NaN => text encoder side; first-forward NaN "
+                          "=> the UNet was already bad when sampling began; "
+                          "clean-first + NaN-last => it went wrong MID-RUN.",
+                          nanp_forwards, say(nanp_ctx), say(nanp_first), say(nanp_last));
+            const auto mag = [](const at::Tensor& t) -> double {
+                if (!t.defined()) return -1.0;
+                try { return t.item<double>(); } catch (...) { return -2.0; }
+            };
+            // ARE THE WEIGHTS THEMSELVES NaN?
+            //
+            // This is the question that separates the last two candidates. If a
+            // parameter or buffer of the UNet reads NaN after the sample, the
+            // weights were overwritten while it ran -- and the generation
+            // detector in TenancyPins cannot see that for a BAND-BACKED tenant,
+            // because tenant_generation() is 0 there and its check is guarded on
+            // `before != 0 && now != 0`. With eight checkpoints against a
+            // 12800 MiB weights band most UNets are band-backed, so that
+            // detector is blind to exactly the common case.
+            //
+            // Clean weights instead point at the activation/scratch memory,
+            // which is a different owner and a different fix.
+            {
+                // BUFFERS TOO — and they are the ones that matter.
+                //
+                // A promoted Linear EMPTIES its `weight` parameter and holds the
+                // real data in registered BUFFERS: weight_fp8 and weight_scale.
+                // Scanning named_parameters alone therefore checked the conv and
+                // bias tensors and never looked at a single fp8 weight or scale,
+                // which is precisely the set under suspicion. A huge
+                // weight_scale is also a direct route to an fp16 overflow in the
+                // reconstructed GEMM output.
+                int scanned = 0, bad = 0;
+                double worst_scale = 0.0;
+                std::string first_bad;
+                for (auto& kv : unet->named_buffers(/*recurse=*/true)) {
+                    if (scanned >= 96) break;
+                    const auto& t = kv.value();
+                    if (!t.defined() || t.numel() == 0) continue;
+                    if (!at::isFloatingType(t.scalar_type())) continue;
+                    ++scanned;
+                    auto f32 = t.to(torch::kFloat32);
+                    if (f32.isnan().any().item<bool>() || f32.isinf().any().item<bool>()) {
+                        ++bad;
+                        if (first_bad.empty()) first_bad = kv.key();
+                    }
+                    if (kv.key().size() >= 12 &&
+                        kv.key().compare(kv.key().size() - 12, 12, "weight_scale") == 0)
+                        worst_scale = std::max(worst_scale,
+                                               f32.abs().max().item<double>());
+                }
+                spdlog::error("[nan-provenance] UNet BUFFERS: {}/{} non-finite{}; "
+                              "largest weight_scale={:.4g}",
+                              bad, scanned,
+                              first_bad.empty() ? std::string()
+                                                : (" (first: " + first_bad + ")"),
+                              worst_scale);
+                scanned = 0; bad = 0; first_bad.clear();
+                for (auto& kv : unet->named_parameters(/*recurse=*/true)) {
+                    if (scanned >= 64) break;
+                    const auto& t = kv.value();
+                    if (!t.defined() || t.numel() == 0) continue;
+                    if (!at::isFloatingType(t.scalar_type())) continue;
+                    // fp8 has no isnan kernel; compare through fp32.
+                    ++scanned;
+                    if (t.to(torch::kFloat32).isnan().any().item<bool>()) {
+                        ++bad;
+                        if (first_bad.empty()) first_bad = kv.key();
+                    }
+                }
+                spdlog::error("[nan-provenance] UNet weights: {}/{} sampled tensors "
+                              "contain NaN{}. NaN weights => overwritten mid-sample; "
+                              "clean weights => the activation/scratch side.",
+                              bad, scanned,
+                              first_bad.empty() ? std::string()
+                                                : (" (first: " + first_bad + ")"));
+            }
+            {
+                std::string traj;
+                for (std::size_t i = 0; i < nanp_traj.size(); ++i) {
+                    double v = -1.0;
+                    try { v = nanp_traj[i].item<double>(); } catch (...) {}
+                    char buf[32];
+                    std::snprintf(buf, sizeof buf, "%s%.3g",
+                                  i ? "," : "", v);
+                    traj += buf;
+                }
+                spdlog::error("[nan-provenance] |out|max per step: {}", traj);
+            }
+            {
+                std::string traj;
+                for (std::size_t i = 0; i < nanp_traj_in.size(); ++i) {
+                    double v = -1.0;
+                    try { v = nanp_traj_in[i].item<double>(); } catch (...) {}
+                    char buf[48];
+                    std::snprintf(buf, sizeof buf, "%s%.3g@s%.3g",
+                                  i ? "," : "", v,
+                                  i < nanp_sigmas.size() ? nanp_sigmas[i] : -1.0);
+                    traj += buf;
+                }
+                spdlog::error("[nan-provenance] |x_in|max@sigma per step: {} — "
+                              "a NaN here BEFORE the NaN in |out| means the "
+                              "scheduler update wrote it, not the UNet.", traj);
+            }
+            spdlog::error("[nan-provenance] |out|max first={:.4g} mid(step10)={:.4g} "
+                          "last={:.4g} — a growing sequence is numeric DIVERGENCE; "
+                          "normal then NaN is a weight OVERWRITE mid-sample.",
+                          mag(nanp_absmax_first), mag(nanp_absmax_mid),
+                          mag(nanp_absmax_last));
+        }
     }
 
     // ---------- Optional hires-fix pass (latent or ESRGAN upscale + img2img refine) ----------

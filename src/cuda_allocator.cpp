@@ -264,7 +264,13 @@ void shadow_mint(Arena* a, std::uintptr_t addr, std::size_t bytes,
         // first-choice band for this (lifetime, lane), not the whole carve —
         // the whole-carve directional form measured 1% agreement because
         // transients land in per-lane bands, not at the carve's high edge.
-        const Span band = pre_band_span;
+        // The band that SERVED this allocation, not the one we hoped for. The
+        // preferred-band form compared spilled blocks against a window they
+        // were never in, so `agree` stopped moving the moment traffic started
+        // spilling and the ratio decayed toward zero — 0.2% on dev 1 here. That
+        // is a property of the probe, not of the Ledger's placement.
+        const Span served = a->owning_band_span(addr);
+        const Span band   = served.bytes != 0 ? served : pre_band_span;
         const auto want = band.bytes == 0
             ? s.led->peek_alloc_directional(bytes, low)
             : s.led->peek_alloc_window(bytes, band.base - s.base,

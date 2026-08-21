@@ -3321,6 +3321,20 @@ Span Arena::preferred_band_span(Lifetime lt,
     }
 }
 
+Span Arena::owning_band_span(std::uintptr_t addr) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    // Lanes first: a transient served by the lane heap sits inside its lane's
+    // span, and testing the shared bands first would still answer correctly but
+    // costs more compares on the common path.
+    for (const auto& l : lanes_) if (l.owns(addr)) return l.span();
+    if (weights_.owns(addr))   return weights_.span();
+    if (middle_.owns(addr))    return middle_.span();
+    if (workspace_.owns(addr)) return workspace_.span();
+    if (job_.owns(addr))       return job_.span();
+    if (pool_.owns(addr))      return pool_.span();
+    return {};
+}
+
 std::size_t Arena::poisoned_bytes() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);

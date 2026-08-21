@@ -785,6 +785,17 @@ public:
     // of comparing against the whole carve. {0,0} = no preferred band.
     [[nodiscard]] Span preferred_band_span(Lifetime lt,
                                            std::uint32_t lane) const noexcept;
+    // The band that ACTUALLY contains `addr` — which is not always the
+    // preferred one, and that difference is why the placement A/B reads the way
+    // it does. A transient whose lane band is full spills to the middle (and a
+    // large one can reach the weight side), so comparing the served address
+    // against the FIRST-CHOICE band's window guarantees a miss for every
+    // spilled block. Measured on glucose: agreement frozen at 891 of 135,168 on
+    // dev 0 and 840 of 548,864 on dev 1 — 0.2-0.7%, and falling, because the
+    // agree counter simply stops moving once traffic routinely spills.
+    // Address-range test, so heap- and ring-served blocks resolve to the band
+    // whose span they sit in. {0,0} when the address is outside the carve.
+    [[nodiscard]] Span owning_band_span(std::uintptr_t addr) const noexcept;
     // Ring absorption's observability gate: {count, total bytes} of the
     // block-streaming ring entries — the last slot-shaped machinery the
     // Ledger doesn't own. Read by [alloc-outcomes].

@@ -1496,6 +1496,14 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 cudaGetLastError();
             }
             Arena* a = arena(dev);
+            // A REFUSED ASK IS RESERVE INFORMATION, and the only kind that
+            // reaches us for work the card cannot currently run. The reserve is
+            // otherwise learned from stages that SUCCEED, which never includes
+            // the hires decode or the video activation that needed the room --
+            // a bootstrap the card cannot escape on its own, because the job
+            // that would teach it is the job being refused. Feeding the failure
+            // closes that loop: the next carve leaves the space this ask wanted.
+            foxburrow::activation_reserve_note(foxburrow::cuda_uuid_string(dev), n);
             spdlog::warn("[stock-oom] dev={} lane={} lifetime={} ask={} MiB "
                          "refused by carve AND stock — arena_largest_free={} "
                          "MiB ledger_free_contig={} MiB driver_free={} MiB",
@@ -2048,8 +2056,17 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         // role-based band, and 0 (first boot on new hardware, or no [dirs]
         // cache) falls through to the old behaviour untouched.
         const std::string dev_uuid = foxburrow::cuda_uuid_string(dev);
+        // ONLY WHERE NOTHING WAS SET. A role-based band (video's 12.8 GiB, the
+        // tagger's 1.5) was tuned against that role's DiT *and its activation
+        // budget*; the hint knows only what the card HELD and grows without
+        // bound as multi-slot lets it accumulate. Letting it override produced
+        // weights=20736/middle=6912 on the 5090 -- and H3 needs ~9.7 GiB of
+        // activation, so every anima and h3 job came back cold_infeasible while
+        // the card sat full of SDXL. The hint exists to replace `between / 8`,
+        // which is a guess; it has no business overruling a measured role.
+        const bool role_set = req.weights_band != 0;
         if (const std::size_t hint = foxburrow::band_hint_get(dev_uuid);
-            hint > req.weights_band) {
+            !role_set && hint > req.weights_band) {
             spdlog::info("[fb-carve] dev={} weights band from MEASURED working "
                          "set: {} MiB (was {} MiB)",
                          dev, hint >> 20, req.weights_band >> 20);

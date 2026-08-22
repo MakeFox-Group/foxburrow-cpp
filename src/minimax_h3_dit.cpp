@@ -422,12 +422,29 @@ namespace {
 // read row 0.
 torch::Tensor seg_row_map(const std::vector<std::array<int64_t, 3>>& segs,
                           int64_t tokens, torch::Device dev) {
+    // STAGE EPOCH, same guard as quantize_dynamic's scratch and
+    // x_scale_epoch_/act_scale_epoch_.
+    //
+    // `cached` is a DEVICE tensor in a thread_local, so it outlives the job the
+    // comment above scopes it to. The key is (segs, tokens, device) and all
+    // three repeat constantly -- two jobs at the same resolution and duration
+    // have an identical segment list -- so the key MATCHES across jobs and the
+    // stale handle is returned. It is defined and on the right device, which is
+    // all the old condition checked, while the bytes underneath were handed
+    // back at the stage boundary and reissued to whoever allocated next.
+    //
+    // What comes back is then read as per-token adaLN ROW INDICES by the fused
+    // norm+modulate kernel, for all 50 blocks x 20 steps: another tenant's bytes
+    // interpreted as row numbers, indexing into the modulation table.
     thread_local std::vector<std::array<int64_t, 3>> k_segs;
     thread_local int64_t k_tokens = -1;
     thread_local torch::Tensor cached;
+    thread_local std::uint64_t k_epoch = 0;   // 0 is never live; epochs start at 1
+    const std::uint64_t epoch_now = fb::stage_epoch();
     if (k_tokens == tokens && k_segs == segs && cached.defined()
-        && cached.device() == dev)
+        && cached.device() == dev && k_epoch == epoch_now)
         return cached;
+    k_epoch = epoch_now;
     auto cpu = torch::zeros({tokens}, torch::kInt);
     auto* p = cpu.data_ptr<int>();
     for (const auto& sg : segs)

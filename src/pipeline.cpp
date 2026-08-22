@@ -1795,7 +1795,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                         if (sc <= 0.0f) { ++dyn; continue; }
                         ++frozen; mn = std::min(mn, sc); mx = std::max(mx, sc);
                     }
-                    spdlog::error("[nan-retry] fp8 layer state at the failing step: "
+                    spdlog::error("[nan-retry] what every lane on this card was "
+                              "doing: {}",
+                              fb::lane_activity_snapshot(device.index()));
+                spdlog::error("[nan-retry] fp8 layer state at the failing step: "
                                   "{} frozen (scale {:.4g}..{:.4g}), {} still "
                                   "CALIBRATING, {} dynamic/unset.",
                                   frozen, mn, mx, calibrating, dyn);

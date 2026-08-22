@@ -190,6 +190,17 @@ void set_slot_occupancy_authority(
 void          set_lane(std::uint32_t lane) noexcept;
 std::uint32_t current_lane() noexcept;
 
+// WHAT EACH LANE IS DOING, for failure reports only.
+//
+// The SDXL NaN is confirmed cross-lane (214 generations at one lane produced 0
+// against ~41 predicted) yet peers-in-module is always 0, so no peer is inside
+// the same forward(). The interference therefore comes from a lane doing
+// something ELSE on the card — a load, an evict, another family's stage — and
+// nothing currently records what that was at the moment of failure. Written
+// once per stage boundary, read only when a forward comes back NaN.
+void        set_lane_activity(int device, std::uint32_t lane, std::string what);
+std::string lane_activity_snapshot(int device);
+
 // ---------------------------------------------------------------------------
 // Addresses
 // ---------------------------------------------------------------------------

@@ -175,6 +175,32 @@ void set_slot_occupancy_authority(
 void          set_lane(std::uint32_t lane) noexcept { t_lane = lane; }
 std::uint32_t current_lane() noexcept { return t_lane; }
 
+// See the note in cuda_arena.hpp. One small string per (device, lane), written
+// at stage boundaries and read only on a failure, so the mutex is never on a
+// hot path.
+namespace {
+std::mutex  g_act_mu;
+std::string g_act[kMaxDevices][kMaxLanes];
+}  // namespace
+
+void set_lane_activity(int device, std::uint32_t lane, std::string what) {
+    if (device < 0 || device >= static_cast<int>(kMaxDevices) || lane >= kMaxLanes) return;
+    std::lock_guard<std::mutex> lk(g_act_mu);
+    g_act[device][lane] = std::move(what);
+}
+
+std::string lane_activity_snapshot(int device) {
+    if (device < 0 || device >= static_cast<int>(kMaxDevices)) return {};
+    std::lock_guard<std::mutex> lk(g_act_mu);
+    std::string out;
+    for (std::uint32_t l = 0; l < kMaxLanes; ++l) {
+        if (g_act[device][l].empty()) continue;
+        if (!out.empty()) out += ' ';
+        out += "lane" + std::to_string(l) + "=" + g_act[device][l];
+    }
+    return out.empty() ? std::string("(nothing recorded)") : out;
+}
+
 // ---------------------------------------------------------------------------
 // ArenaTable
 // ---------------------------------------------------------------------------

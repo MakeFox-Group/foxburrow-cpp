@@ -23,7 +23,7 @@
 namespace foxburrow {
 
 // DIAGNOSTIC: see [emb-probe] in SDXLUNetImpl::forward.
-static constexpr bool kEmbProbe = false;   // diagnostic: block bisect + emb check, off by default
+static constexpr bool kEmbProbe = true;   // TEMP: locating the step-0 NaN
 
 namespace {
 

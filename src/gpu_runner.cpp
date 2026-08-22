@@ -544,6 +544,9 @@ void GpuRunner::loop() {
                                  std::string fam, std::size_t px)
                         : dev(d), lane(l), family(std::move(fam)), pixels(px) {
                         fb::set_lane(l);
+                        // Record what this lane is running, so a NaN on ANOTHER
+                        // lane can name it. See fb::set_lane_activity.
+                        fb::set_lane_activity(d, l, tag);
                         fb::Tracer::instance().stage_begin(d, l, tag);
                     }
                     ~TraceBracket() {
@@ -566,6 +569,7 @@ void GpuRunner::loop() {
                         // removed here.
                         foxburrow::planner_note_stage_watermark(
                             dev, family.c_str(), nullptr, pixels, slive, speak);
+                        fb::set_lane_activity(dev, lane, "idle");
                         fb::Tracer::instance().stage_end(dev, lane);
                         // Info, not debug: the A/B evidence must land in the
                         // default log the soak reads, or step c's gate can

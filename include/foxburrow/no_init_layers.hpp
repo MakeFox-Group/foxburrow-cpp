@@ -580,28 +580,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         at::Tensor x_scale, x_fp8;
         quantize_act_(x, x_fp8, x_scale);
 
-        // NaN BIRTHPLACE TRACE — see fp8_quant.hpp. Off unless a retry armed it,
-        // because each of these is a host sync and there are ~630 per forward.
-        auto& tr = foxburrow::fp8::nan_trace();
-        if (tr.armed.load(std::memory_order_relaxed)) {
-            const bool in_bad = at::any(at::isnan(x.to(at::kFloat))).item<bool>();
-            auto outq = fp8_gemm_pre_(QuantAct{x_fp8, x_scale, sizes, work_dt},
-                                      /*count=*/false);
-            const bool out_bad = at::any(at::isnan(outq.to(at::kFloat))).item<bool>();
-            tr.layers_seen.fetch_add(1, std::memory_order_relaxed);
-            if (out_bad) {
-                tr.bad_layers.fetch_add(1, std::memory_order_relaxed);
-                const void* expect = nullptr;
-                // First writer wins, so the record names the EARLIEST layer in
-                // execution order whose output went bad.
-                if (tr.first_layer.compare_exchange_strong(
-                        expect, static_cast<const void*>(this),
-                        std::memory_order_relaxed)) {
-                    tr.first_in_nan.store(in_bad ? 1 : 0, std::memory_order_relaxed);
-                }
-            }
-            return outq;
-        }
+        // The birthplace trace used to sit here. It now lives in fp8_gemm_pre_,
+        // which EVERY promoted linear passes through -- including attention's
+        // shared-quantise path, which never calls this function and so was
+        // invisible from here. Tracing in both places would double-count.
         return fp8_gemm_pre_(QuantAct{x_fp8, x_scale, sizes, work_dt}, /*count=*/false);
     }
 
@@ -698,7 +680,38 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         }
         auto sizes = q.sizes;
         sizes.back() = weight_fp8.size(0);
-        return out2.reshape(sizes);
+        auto ret = out2.reshape(sizes);
+
+        // NaN BIRTHPLACE TRACE — see fp8_quant.hpp. It lives HERE, not in
+        // fp8_forward, because fp8_forward is not the path attention takes.
+        //
+        // Self- and cross-attention share ONE quantise across to_q/to_k/to_v via
+        // fp8_prequantize and then call this entry point directly, so a trace in
+        // fp8_forward never sees them. Measured: a firing reported 210 promoted
+        // linears out of 630 -- exactly the third that go the fp8_forward way.
+        // The NaN is born in attention-bearing blocks, so the two thirds the
+        // trace could not see were precisely the ones worth seeing.
+        //
+        // Off unless a retry armed it; thread_local, so only the arming lane's
+        // own work is counted.
+        auto& tr = foxburrow::fp8::nan_trace();
+        if (tr.armed.load(std::memory_order_relaxed)) {
+            const bool in_bad =
+                q.x_fp8.defined() && q.x_fp8.numel()
+                    ? at::any(at::isnan(q.x_fp8.to(at::kFloat))).item<bool>() : false;
+            const bool out_bad = at::any(at::isnan(ret.to(at::kFloat))).item<bool>();
+            tr.layers_seen.fetch_add(1, std::memory_order_relaxed);
+            if (out_bad) {
+                tr.bad_layers.fetch_add(1, std::memory_order_relaxed);
+                const void* expect = nullptr;
+                if (tr.first_layer.compare_exchange_strong(
+                        expect, static_cast<const void*>(this),
+                        std::memory_order_relaxed)) {
+                    tr.first_in_nan.store(in_bad ? 1 : 0, std::memory_order_relaxed);
+                }
+            }
+        }
+        return ret;
     }
 
 

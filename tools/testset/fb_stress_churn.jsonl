@@ -1,0 +1,678 @@
+{"cfg":4.4,"height":768,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900001,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900002,"steps":20,"width":640}
+{"cfg":3.0,"height":768,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900003,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900004,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"bananastrikeXL_v10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900005,"steps":20,"width":640}
+{"cfg":4.5,"height":680,"kind":"generate","model":"compassmixXL_v10","prompt":"a wolf howling at the moon, cinematic lighting","seed":900006,"steps":30,"width":1024}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900007,"steps":20,"width":1024}
+{"cfg":3.0,"height":960,"kind":"generate","model":"homosimileXL_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"euler_a","seed":900008,"steps":19,"width":848}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"homosimileXL_v70","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900009,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"iffymixXL_V60","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900010,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900011,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900012,"steps":28,"width":768}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900013,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"a cat in a spacesuit floating in orbit","sampler":"DPM++ 2M","seed":900014,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"kageillustrious_v80","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900015,"steps":8,"width":768}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":300014,"steps":8,"width":640}
+{"cfg":7.5,"height":768,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900016,"steps":20,"width":640}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900017,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"dpmpp_2s_a","seed":900018,"steps":30,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"mixillustriousmerge6","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900019,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"molKeunKemoXL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900020,"steps":20,"width":512}
+{"cfg":7.5,"height":768,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900021,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"molKeunMix_XL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900022,"steps":8,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900023,"steps":20,"width":1152}
+{"cfg":6.0,"height":800,"kind":"generate","model":"mysticsWonders_V20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"euler_a","seed":900024,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900025,"steps":20,"width":512}
+{"cfg":4.0,"height":768,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900026,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaFurryXL_V120","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900027,"steps":20,"width":512}
+{"cfg":7.5,"height":768,"kind":"generate","model":"novaFurryXL_V160","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900028,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"novaFurryXL_V20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900029,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"novaPixelsXL_v20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900030,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300029,"steps":8,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900031,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"oopsAllFurries_v2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900032,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900033,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"plantMilk_flax","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900034,"steps":20,"width":640}
+{"cfg":4.0,"height":2048,"kind":"generate","model":"plantMilk_hemp2","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900035,"steps":20,"width":1728}
+{"cfg":4.4,"height":768,"kind":"generate","model":"plantMilk_walnut","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900036,"steps":30,"width":640}
+{"cfg":6.0,"height":1024,"kind":"generate","model":"prefectPonyXL_v60","prompt":"a cat in a spacesuit floating in orbit","sampler":"euler_a","seed":900037,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900038,"steps":27,"width":768}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"rekemono_v90IL","prompt":"a cat in a spacesuit floating in orbit","sampler":"ddim","seed":900039,"steps":26,"width":832}
+{"cfg":4.0,"height":768,"kind":"generate","model":"shadowShift_phantomV2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900040,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900041,"steps":8,"width":768}
+{"cfg":5.0,"height":768,"kind":"generate","model":"stormtoothXL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900042,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"DPM++ 2M","seed":900043,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900044,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900045,"steps":20,"width":832}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300044,"steps":20,"width":768}
+{"cfg":4.4,"height":768,"kind":"generate","model":"xavier_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900046,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"yiffInHell_V30","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900047,"steps":21,"width":1216}
+{"cfg":3.33,"height":768,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900048,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffymix_v52XL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900049,"steps":20,"width":832}
+{"cfg":4.0,"height":768,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900050,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"yiffymix_v64XL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900051,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"euler_a","seed":900052,"steps":30,"width":1024}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900053,"steps":20,"width":1024}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900054,"steps":20,"width":832}
+{"cfg":4.5,"height":768,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900055,"steps":20,"width":1024}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"portrait of a fennec fox, sharp focus, studio","seed":900056,"steps":30,"width":1536}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900057,"steps":20,"width":1024}
+{"cfg":4.5,"height":768,"kind":"generate","model":"bananastrikeXL_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900058,"steps":20,"width":640}
+{"cfg":3.0,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900059,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900060,"steps":21,"width":1216}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":300059,"steps":8,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"homosimileXL_v40","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900061,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"homosimileXL_v70","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900062,"steps":20,"width":640}
+{"cfg":3.0,"height":768,"kind":"generate","model":"iffymixXL_V60","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900063,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900064,"steps":25,"width":1216}
+{"cfg":3.5,"height":768,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900065,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900066,"steps":30,"width":1024}
+{"cfg":4.0,"height":896,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900067,"steps":20,"width":1152}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"kageillustrious_v80","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900068,"steps":24,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900069,"steps":20,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900070,"steps":20,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900071,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"mixillustriousmerge6","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900072,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"molKeunKemoXL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900073,"steps":20,"width":640}
+{"cfg":7.5,"height":768,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900074,"steps":20,"width":640}
+{"cfg":4.0,"height":512,"kind":"generate","model":"molKeunMix_XL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900075,"steps":20,"width":512}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":300074,"steps":8,"width":416}
+{"cfg":4.4,"height":768,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900076,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"mysticsWonders_V20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"DPM++ 2M","seed":900077,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"a cat in a spacesuit floating in orbit","sampler":"DPM++ 2M","seed":900078,"steps":20,"width":640}
+{"cfg":3.33,"height":768,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900079,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"novaFurryXL_V120","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900080,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaFurryXL_V160","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900081,"steps":21,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaFurryXL_V20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900082,"steps":20,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaPixelsXL_v20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900083,"steps":20,"width":512}
+{"cfg":3.33,"height":1024,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900084,"steps":30,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"oopsAllFurries_v2","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900085,"steps":20,"width":512}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900086,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"plantMilk_flax","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900087,"steps":28,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"plantMilk_hemp2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900088,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"plantMilk_walnut","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"ddim","seed":900089,"steps":27,"width":1216}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"prefectPonyXL_v60","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900090,"steps":20,"width":832}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300089,"steps":8,"width":768}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900091,"steps":26,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"rekemono_v90IL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900092,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"shadowShift_phantomV2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900093,"steps":20,"width":640}
+{"cfg":6.0,"height":800,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"euler_a","seed":900094,"steps":20,"width":1024}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"stormtoothXL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900095,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900096,"steps":20,"width":512}
+{"cfg":4.4,"height":1024,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900097,"steps":20,"width":1024}
+{"cfg":3.33,"height":768,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Heun","seed":900098,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"xavier_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900099,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffInHell_V30","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900100,"steps":20,"width":512}
+{"cfg":5.0,"height":768,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900101,"steps":20,"width":640}
+{"cfg":5.2,"height":1024,"kind":"generate","model":"yiffymix_v52XL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"euler_a","seed":900102,"steps":30,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900103,"steps":20,"width":640}
+{"cfg":2.5,"height":1280,"kind":"generate","model":"yiffymix_v64XL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900104,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900105,"steps":20,"width":1024}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":300104,"steps":20,"width":768}
+{"cfg":4.0,"height":768,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"DPM++ 2M","seed":900106,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900107,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900108,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900109,"steps":28,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900110,"steps":20,"width":1152}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"bananastrikeXL_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900111,"steps":20,"width":1024}
+{"cfg":5.0,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"euler_a","seed":900112,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900113,"steps":20,"width":640}
+{"cfg":3.0,"height":900,"kind":"generate","model":"homosimileXL_v40","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900114,"steps":20,"width":1024}
+{"cfg":4.0,"height":832,"kind":"generate","model":"homosimileXL_v70","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900115,"steps":25,"width":1216}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"iffymixXL_V60","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900116,"steps":20,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900117,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900118,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900119,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"a cat in a spacesuit floating in orbit","sampler":"DPM++ 2M","seed":900120,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":300119,"steps":8,"width":768}
+{"cfg":4.4,"height":768,"kind":"generate","model":"kageillustrious_v80","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900121,"steps":20,"width":640}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900122,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900123,"steps":20,"width":832}
+{"cfg":5.0,"height":768,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"euler_a","seed":900124,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"mixillustriousmerge6","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900125,"steps":21,"width":1216}
+{"cfg":3.5,"height":1920,"kind":"generate","model":"molKeunKemoXL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"DPM++ 2M","seed":900126,"steps":20,"width":1920}
+{"cfg":3.5,"height":768,"kind":"generate","model":"molKeunMixXL_v3","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900127,"steps":20,"width":640}
+{"cfg":5.0,"height":1280,"kind":"generate","model":"molKeunMix_XL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900128,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900129,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"mysticsWonders_V20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900130,"steps":20,"width":1152}
+{"cfg":4.0,"height":896,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900131,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900132,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"novaFurryXL_V120","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900133,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"novaFurryXL_V160","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900134,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"novaFurryXL_V20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900135,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":300134,"steps":8,"width":768}
+{"cfg":4.0,"height":768,"kind":"generate","model":"novaPixelsXL_v20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900136,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900137,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"oopsAllFurries_v2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900138,"steps":27,"width":1216}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900139,"steps":20,"width":640}
+{"cfg":4.4,"height":1024,"kind":"generate","model":"plantMilk_flax","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900140,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"plantMilk_hemp2","prompt":"a red fox in snow, masterpiece, detailed","seed":900141,"steps":30,"width":560}
+{"cfg":4.0,"height":640,"kind":"generate","model":"plantMilk_walnut","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900142,"steps":20,"width":768}
+{"cfg":5.0,"height":1280,"kind":"generate","model":"prefectPonyXL_v60","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900143,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a red fox in snow, masterpiece, detailed","seed":900144,"steps":30,"width":1536}
+{"cfg":3.0,"height":960,"kind":"generate","model":"rekemono_v90IL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900145,"steps":19,"width":848}
+{"cfg":4.5,"height":512,"kind":"generate","model":"shadowShift_phantomV2","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900146,"steps":20,"width":512}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900147,"steps":20,"width":1024}
+{"cfg":4.0,"height":640,"kind":"generate","model":"stormtoothXL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900148,"steps":20,"width":1024}
+{"cfg":7.5,"height":768,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900149,"steps":20,"width":640}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"ddim","seed":900150,"steps":23,"width":832}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300149,"steps":8,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900151,"steps":20,"width":512}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"xavier_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900152,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"yiffInHell_V30","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900153,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900154,"steps":28,"width":1024}
+{"cfg":4.0,"height":640,"kind":"generate","model":"yiffymix_v52XL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900155,"steps":20,"width":1024}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900156,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"yiffymix_v64XL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"dpmpp_2s_a","seed":900157,"steps":30,"width":1024}
+{"cfg":4.0,"height":896,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900158,"steps":20,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900159,"steps":20,"width":640}
+{"cfg":4.0,"height":3072,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900160,"steps":20,"width":2560}
+{"cfg":4.4,"height":768,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900161,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900162,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900163,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"bananastrikeXL_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"DPM++ 2M","seed":900164,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900165,"steps":50,"width":768}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":300164,"steps":8,"width":640}
+{"cfg":4.4,"height":640,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"DPM++ 2M","seed":900166,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"homosimileXL_v40","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900167,"steps":20,"width":768}
+{"cfg":4.5,"height":768,"kind":"generate","model":"homosimileXL_v70","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900168,"steps":20,"width":640}
+{"cfg":3.0,"height":900,"kind":"generate","model":"iffymixXL_V60","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900169,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900170,"steps":20,"width":512}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900171,"steps":20,"width":640}
+{"cfg":6.0,"height":1024,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900172,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900173,"steps":20,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"kageillustrious_v80","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900174,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900175,"steps":20,"width":1152}
+{"cfg":5.0,"height":768,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900176,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900177,"steps":20,"width":768}
+{"cfg":3.5,"height":768,"kind":"generate","model":"mixillustriousmerge6","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900178,"steps":20,"width":640}
+{"cfg":7.5,"height":768,"kind":"generate","model":"molKeunKemoXL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900179,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900180,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":300179,"steps":8,"width":416}
+{"cfg":4.4,"height":768,"kind":"generate","model":"molKeunMix_XL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900181,"steps":20,"width":640}
+{"cfg":4.5,"height":512,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900182,"steps":20,"width":512}
+{"cfg":5.0,"height":1280,"kind":"generate","model":"mysticsWonders_V20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900183,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900184,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900185,"steps":20,"width":512}
+{"cfg":4.0,"height":768,"kind":"generate","model":"novaFurryXL_V120","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900186,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"novaFurryXL_V160","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900187,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"novaFurryXL_V20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900188,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"novaPixelsXL_v20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900189,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900190,"steps":24,"width":768}
+{"cfg":3.5,"height":768,"kind":"generate","model":"oopsAllFurries_v2","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900191,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900192,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"plantMilk_flax","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900193,"steps":20,"width":768}
+{"cfg":4.0,"height":768,"kind":"generate","model":"plantMilk_hemp2","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900194,"steps":20,"width":512}
+{"cfg":4.5,"height":768,"kind":"generate","model":"plantMilk_walnut","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900195,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300194,"steps":20,"width":768}
+{"cfg":3.33,"height":1024,"kind":"generate","model":"prefectPonyXL_v60","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900196,"steps":20,"width":1024}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900197,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"rekemono_v90IL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900198,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"shadowShift_phantomV2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900199,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900200,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"stormtoothXL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900201,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900202,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900203,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900204,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"xavier_v10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900205,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"yiffInHell_V30","prompt":"a red fox in snow, masterpiece, detailed","sampler":"DPM++ 2M","seed":900206,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a dragon soaring over mountains, epic, volumetric","seed":900207,"steps":30,"width":1536}
+{"cfg":4.0,"height":832,"kind":"generate","model":"yiffymix_v52XL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900208,"steps":20,"width":1216}
+{"cfg":4.4,"height":768,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900209,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"yiffymix_v64XL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900210,"steps":20,"width":512}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":300209,"steps":20,"width":768}
+{"cfg":4.0,"height":896,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900211,"steps":20,"width":1152}
+{"cfg":4.4,"height":768,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900212,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900213,"steps":20,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900214,"steps":20,"width":640}
+{"cfg":3.0,"height":960,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"euler_a","seed":900215,"steps":30,"width":960}
+{"cfg":4.4,"height":768,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900216,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"bananastrikeXL_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900217,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900218,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900219,"steps":20,"width":832}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"homosimileXL_v40","prompt":"a cat in a spacesuit floating in orbit","sampler":"ddim","seed":900220,"steps":24,"width":768}
+{"cfg":4.0,"height":768,"kind":"generate","model":"homosimileXL_v70","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900221,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"iffymixXL_V60","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900222,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"ddim","seed":900223,"steps":26,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"portrait of a fennec fox, sharp focus, studio","seed":900224,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900225,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":300224,"steps":20,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900226,"steps":20,"width":512}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"kageillustrious_v80","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900227,"steps":20,"width":1152}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900228,"steps":23,"width":832}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900229,"steps":20,"width":1152}
+{"cfg":4.5,"height":768,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900230,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"mixillustriousmerge6","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900231,"steps":20,"width":1152}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"molKeunKemoXL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900232,"steps":20,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900233,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"molKeunMix_XL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900234,"steps":20,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900235,"steps":20,"width":1024}
+{"cfg":3.5,"height":768,"kind":"generate","model":"mysticsWonders_V20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900236,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900237,"steps":20,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900238,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"novaFurryXL_V120","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900239,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"novaFurryXL_V160","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900240,"steps":28,"width":1216}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300239,"steps":8,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaFurryXL_V20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900241,"steps":27,"width":768}
+{"cfg":4.4,"height":640,"kind":"generate","model":"novaPixelsXL_v20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"DPM++ 2M","seed":900242,"steps":20,"width":1024}
+{"cfg":7.5,"height":768,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900243,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"oopsAllFurries_v2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900244,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900245,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"plantMilk_flax","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900246,"steps":20,"width":640}
+{"cfg":3.0,"height":768,"kind":"generate","model":"plantMilk_hemp2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900247,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"plantMilk_walnut","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900248,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"prefectPonyXL_v60","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900249,"steps":20,"width":640}
+{"cfg":4.5,"height":680,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a wolf howling at the moon, cinematic lighting","seed":900250,"steps":30,"width":1024}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"rekemono_v90IL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900251,"steps":20,"width":1024}
+{"cfg":3.0,"height":960,"kind":"generate","model":"shadowShift_phantomV2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"euler_a","seed":900252,"steps":19,"width":848}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900253,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"stormtoothXL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900254,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900255,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300254,"steps":8,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900256,"steps":28,"width":768}
+{"cfg":4.4,"height":768,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900257,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"xavier_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"DPM++ 2M","seed":900258,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"yiffInHell_V30","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900259,"steps":8,"width":768}
+{"cfg":7.5,"height":768,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900260,"steps":20,"width":640}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"yiffymix_v52XL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900261,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"dpmpp_2s_a","seed":900262,"steps":30,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"yiffymix_v64XL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900263,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900264,"steps":20,"width":512}
+{"cfg":7.5,"height":768,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900265,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900266,"steps":8,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900267,"steps":20,"width":1152}
+{"cfg":6.0,"height":800,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"euler_a","seed":900268,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900269,"steps":20,"width":512}
+{"cfg":4.0,"height":768,"kind":"generate","model":"bananastrikeXL_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900270,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300269,"steps":20,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"compassmixXL_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900271,"steps":20,"width":512}
+{"cfg":7.5,"height":768,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900272,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"homosimileXL_v40","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900273,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"homosimileXL_v70","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900274,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"iffymixXL_V60","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900275,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900276,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900277,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900278,"steps":20,"width":640}
+{"cfg":4.0,"height":2048,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900279,"steps":20,"width":1728}
+{"cfg":4.4,"height":768,"kind":"generate","model":"kageillustrious_v80","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900280,"steps":30,"width":640}
+{"cfg":6.0,"height":1024,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"a cat in a spacesuit floating in orbit","sampler":"euler_a","seed":900281,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900282,"steps":27,"width":768}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"a cat in a spacesuit floating in orbit","sampler":"ddim","seed":900283,"steps":26,"width":832}
+{"cfg":4.0,"height":768,"kind":"generate","model":"mixillustriousmerge6","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900284,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"molKeunKemoXL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900285,"steps":8,"width":768}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":300284,"steps":8,"width":640}
+{"cfg":5.0,"height":768,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900286,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"molKeunMix_XL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"DPM++ 2M","seed":900287,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900288,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"mysticsWonders_V20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900289,"steps":20,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900290,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900291,"steps":21,"width":1216}
+{"cfg":3.33,"height":768,"kind":"generate","model":"novaFurryXL_V120","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900292,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaFurryXL_V160","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900293,"steps":20,"width":832}
+{"cfg":4.0,"height":768,"kind":"generate","model":"novaFurryXL_V20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900294,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"novaPixelsXL_v20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900295,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"euler_a","seed":900296,"steps":30,"width":1024}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"oopsAllFurries_v2","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900297,"steps":20,"width":1024}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900298,"steps":20,"width":832}
+{"cfg":4.5,"height":768,"kind":"generate","model":"plantMilk_flax","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900299,"steps":20,"width":1024}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"plantMilk_hemp2","prompt":"portrait of a fennec fox, sharp focus, studio","seed":900300,"steps":30,"width":1536}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300299,"steps":8,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"plantMilk_walnut","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900301,"steps":20,"width":1024}
+{"cfg":4.5,"height":768,"kind":"generate","model":"prefectPonyXL_v60","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900302,"steps":20,"width":640}
+{"cfg":3.0,"height":768,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900303,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"rekemono_v90IL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900304,"steps":21,"width":1216}
+{"cfg":4.4,"height":768,"kind":"generate","model":"shadowShift_phantomV2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900305,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900306,"steps":20,"width":640}
+{"cfg":3.0,"height":768,"kind":"generate","model":"stormtoothXL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900307,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900308,"steps":25,"width":1216}
+{"cfg":3.5,"height":768,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900309,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900310,"steps":30,"width":1024}
+{"cfg":4.0,"height":896,"kind":"generate","model":"xavier_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900311,"steps":20,"width":1152}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffInHell_V30","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900312,"steps":24,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900313,"steps":20,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffymix_v52XL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900314,"steps":20,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900315,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300314,"steps":20,"width":768}
+{"cfg":4.4,"height":768,"kind":"generate","model":"yiffymix_v64XL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900316,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900317,"steps":20,"width":640}
+{"cfg":7.5,"height":768,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900318,"steps":20,"width":640}
+{"cfg":4.0,"height":512,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900319,"steps":20,"width":512}
+{"cfg":4.4,"height":768,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900320,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"DPM++ 2M","seed":900321,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"a cat in a spacesuit floating in orbit","sampler":"DPM++ 2M","seed":900322,"steps":20,"width":640}
+{"cfg":3.33,"height":768,"kind":"generate","model":"bananastrikeXL_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900323,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900324,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900325,"steps":21,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"homosimileXL_v40","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900326,"steps":20,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"homosimileXL_v70","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900327,"steps":20,"width":512}
+{"cfg":3.33,"height":1024,"kind":"generate","model":"iffymixXL_V60","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900328,"steps":30,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900329,"steps":20,"width":512}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900330,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":300329,"steps":8,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900331,"steps":28,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900332,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"kageillustrious_v80","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"ddim","seed":900333,"steps":27,"width":1216}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900334,"steps":20,"width":832}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900335,"steps":26,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900336,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"mixillustriousmerge6","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900337,"steps":20,"width":640}
+{"cfg":6.0,"height":800,"kind":"generate","model":"molKeunKemoXL","prompt":"a cat in a spacesuit floating in orbit","sampler":"euler_a","seed":900338,"steps":20,"width":1024}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900339,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"molKeunMix_XL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900340,"steps":20,"width":512}
+{"cfg":4.4,"height":1024,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900341,"steps":20,"width":1024}
+{"cfg":3.33,"height":768,"kind":"generate","model":"mysticsWonders_V20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Heun","seed":900342,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900343,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900344,"steps":20,"width":512}
+{"cfg":5.0,"height":768,"kind":"generate","model":"novaFurryXL_V120","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900345,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":300344,"steps":8,"width":416}
+{"cfg":5.2,"height":1024,"kind":"generate","model":"novaFurryXL_V160","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"euler_a","seed":900346,"steps":30,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"novaFurryXL_V20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900347,"steps":20,"width":640}
+{"cfg":2.5,"height":1280,"kind":"generate","model":"novaPixelsXL_v20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900348,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900349,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"oopsAllFurries_v2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"DPM++ 2M","seed":900350,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900351,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"plantMilk_flax","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900352,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"plantMilk_hemp2","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900353,"steps":28,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"plantMilk_walnut","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900354,"steps":20,"width":1152}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"prefectPonyXL_v60","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900355,"steps":20,"width":1024}
+{"cfg":5.0,"height":768,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a cat in a spacesuit floating in orbit","sampler":"euler_a","seed":900356,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"rekemono_v90IL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900357,"steps":20,"width":640}
+{"cfg":3.0,"height":900,"kind":"generate","model":"shadowShift_phantomV2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900358,"steps":20,"width":1024}
+{"cfg":4.0,"height":832,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900359,"steps":25,"width":1216}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"stormtoothXL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900360,"steps":20,"width":1024}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300359,"steps":8,"width":768}
+{"cfg":4.4,"height":768,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900361,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900362,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900363,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"xavier_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"DPM++ 2M","seed":900364,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"yiffInHell_V30","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900365,"steps":20,"width":640}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900366,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffymix_v52XL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900367,"steps":20,"width":832}
+{"cfg":5.0,"height":768,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"euler_a","seed":900368,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"yiffymix_v64XL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900369,"steps":21,"width":1216}
+{"cfg":3.5,"height":1920,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"DPM++ 2M","seed":900370,"steps":20,"width":1920}
+{"cfg":3.5,"height":768,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900371,"steps":20,"width":640}
+{"cfg":5.0,"height":1280,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900372,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900373,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900374,"steps":20,"width":1152}
+{"cfg":4.0,"height":896,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900375,"steps":20,"width":1024}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":300374,"steps":20,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"bananastrikeXL_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900376,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900377,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900378,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"homosimileXL_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900379,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"homosimileXL_v70","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900380,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"iffymixXL_V60","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900381,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900382,"steps":27,"width":1216}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900383,"steps":20,"width":640}
+{"cfg":4.4,"height":1024,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900384,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"a red fox in snow, masterpiece, detailed","seed":900385,"steps":30,"width":560}
+{"cfg":4.0,"height":640,"kind":"generate","model":"kageillustrious_v80","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900386,"steps":20,"width":768}
+{"cfg":5.0,"height":1280,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900387,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"a red fox in snow, masterpiece, detailed","seed":900388,"steps":30,"width":1536}
+{"cfg":3.0,"height":960,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900389,"steps":19,"width":848}
+{"cfg":4.5,"height":512,"kind":"generate","model":"mixillustriousmerge6","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900390,"steps":20,"width":512}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":300389,"steps":8,"width":768}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"molKeunKemoXL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900391,"steps":20,"width":1024}
+{"cfg":4.0,"height":640,"kind":"generate","model":"molKeunMixXL_v3","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900392,"steps":20,"width":1024}
+{"cfg":7.5,"height":768,"kind":"generate","model":"molKeunMix_XL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900393,"steps":20,"width":640}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"ddim","seed":900394,"steps":23,"width":832}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"mysticsWonders_V20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900395,"steps":20,"width":512}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900396,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900397,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaFurryXL_V120","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900398,"steps":28,"width":1024}
+{"cfg":4.0,"height":640,"kind":"generate","model":"novaFurryXL_V160","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900399,"steps":20,"width":1024}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"novaFurryXL_V20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900400,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"novaPixelsXL_v20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"dpmpp_2s_a","seed":900401,"steps":30,"width":1024}
+{"cfg":4.0,"height":896,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900402,"steps":20,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"oopsAllFurries_v2","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900403,"steps":20,"width":640}
+{"cfg":4.0,"height":3072,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900404,"steps":20,"width":2560}
+{"cfg":4.4,"height":768,"kind":"generate","model":"plantMilk_flax","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900405,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":300404,"steps":8,"width":768}
+{"cfg":4.0,"height":768,"kind":"generate","model":"plantMilk_hemp2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900406,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"plantMilk_walnut","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900407,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"prefectPonyXL_v60","prompt":"a red fox in snow, masterpiece, detailed","sampler":"DPM++ 2M","seed":900408,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900409,"steps":50,"width":768}
+{"cfg":4.4,"height":640,"kind":"generate","model":"rekemono_v90IL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"DPM++ 2M","seed":900410,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"shadowShift_phantomV2","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900411,"steps":20,"width":768}
+{"cfg":4.5,"height":768,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900412,"steps":20,"width":640}
+{"cfg":3.0,"height":900,"kind":"generate","model":"stormtoothXL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900413,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900414,"steps":20,"width":512}
+{"cfg":4.4,"height":768,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900415,"steps":20,"width":640}
+{"cfg":6.0,"height":1024,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900416,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"xavier_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900417,"steps":20,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"yiffInHell_V30","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900418,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900419,"steps":20,"width":1152}
+{"cfg":5.0,"height":768,"kind":"generate","model":"yiffymix_v52XL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900420,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300419,"steps":8,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900421,"steps":20,"width":768}
+{"cfg":3.5,"height":768,"kind":"generate","model":"yiffymix_v64XL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900422,"steps":20,"width":640}
+{"cfg":7.5,"height":768,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900423,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900424,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900425,"steps":20,"width":640}
+{"cfg":4.5,"height":512,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900426,"steps":20,"width":512}
+{"cfg":5.0,"height":1280,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900427,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900428,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"bananastrikeXL_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900429,"steps":20,"width":512}
+{"cfg":4.0,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900430,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900431,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"homosimileXL_v40","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900432,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"homosimileXL_v70","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900433,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"iffymixXL_V60","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900434,"steps":24,"width":768}
+{"cfg":3.5,"height":768,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900435,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":300434,"steps":8,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900436,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900437,"steps":20,"width":768}
+{"cfg":4.0,"height":768,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900438,"steps":20,"width":512}
+{"cfg":4.5,"height":768,"kind":"generate","model":"kageillustrious_v80","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900439,"steps":20,"width":640}
+{"cfg":3.33,"height":1024,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900440,"steps":20,"width":1024}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900441,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900442,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"mixillustriousmerge6","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900443,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"molKeunKemoXL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900444,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900445,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"molKeunMix_XL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900446,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900447,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"mysticsWonders_V20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900448,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900449,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"a red fox in snow, masterpiece, detailed","sampler":"DPM++ 2M","seed":900450,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":300449,"steps":8,"width":416}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"novaFurryXL_V120","prompt":"a dragon soaring over mountains, epic, volumetric","seed":900451,"steps":30,"width":1536}
+{"cfg":4.0,"height":832,"kind":"generate","model":"novaFurryXL_V160","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900452,"steps":20,"width":1216}
+{"cfg":4.4,"height":768,"kind":"generate","model":"novaFurryXL_V20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900453,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"novaPixelsXL_v20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900454,"steps":20,"width":512}
+{"cfg":4.0,"height":896,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900455,"steps":20,"width":1152}
+{"cfg":4.4,"height":768,"kind":"generate","model":"oopsAllFurries_v2","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900456,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900457,"steps":20,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"plantMilk_flax","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900458,"steps":20,"width":640}
+{"cfg":3.0,"height":960,"kind":"generate","model":"plantMilk_hemp2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"euler_a","seed":900459,"steps":30,"width":960}
+{"cfg":4.4,"height":768,"kind":"generate","model":"plantMilk_walnut","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900460,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"prefectPonyXL_v60","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900461,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900462,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"rekemono_v90IL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900463,"steps":20,"width":832}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"shadowShift_phantomV2","prompt":"a cat in a spacesuit floating in orbit","sampler":"ddim","seed":900464,"steps":24,"width":768}
+{"cfg":4.0,"height":768,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900465,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300464,"steps":20,"width":768}
+{"cfg":4.5,"height":768,"kind":"generate","model":"stormtoothXL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900466,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"ddim","seed":900467,"steps":26,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"portrait of a fennec fox, sharp focus, studio","seed":900468,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900469,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"xavier_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900470,"steps":20,"width":512}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"yiffInHell_V30","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900471,"steps":20,"width":1152}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900472,"steps":23,"width":832}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffymix_v52XL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900473,"steps":20,"width":1152}
+{"cfg":4.5,"height":768,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900474,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"yiffymix_v64XL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900475,"steps":20,"width":1152}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900476,"steps":20,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900477,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900478,"steps":20,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900479,"steps":20,"width":1024}
+{"cfg":3.5,"height":768,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900480,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":300479,"steps":20,"width":768}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900481,"steps":20,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"bananastrikeXL_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900482,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900483,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900484,"steps":28,"width":1216}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"homosimileXL_v40","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900485,"steps":27,"width":768}
+{"cfg":4.4,"height":640,"kind":"generate","model":"homosimileXL_v70","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"DPM++ 2M","seed":900486,"steps":20,"width":1024}
+{"cfg":7.5,"height":768,"kind":"generate","model":"iffymixXL_V60","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900487,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900488,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900489,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900490,"steps":20,"width":640}
+{"cfg":3.0,"height":768,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900491,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"kageillustrious_v80","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900492,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900493,"steps":20,"width":640}
+{"cfg":4.5,"height":680,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"a wolf howling at the moon, cinematic lighting","seed":900494,"steps":30,"width":1024}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900495,"steps":20,"width":1024}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":300494,"steps":20,"width":768}
+{"cfg":3.0,"height":960,"kind":"generate","model":"mixillustriousmerge6","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"euler_a","seed":900496,"steps":19,"width":848}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"molKeunKemoXL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900497,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900498,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"molKeunMix_XL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900499,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900500,"steps":28,"width":768}
+{"cfg":4.4,"height":768,"kind":"generate","model":"mysticsWonders_V20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900501,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"a cat in a spacesuit floating in orbit","sampler":"DPM++ 2M","seed":900502,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900503,"steps":8,"width":768}
+{"cfg":7.5,"height":768,"kind":"generate","model":"novaFurryXL_V120","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900504,"steps":20,"width":640}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"novaFurryXL_V160","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900505,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"novaFurryXL_V20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"dpmpp_2s_a","seed":900506,"steps":30,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"novaPixelsXL_v20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900507,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900508,"steps":20,"width":512}
+{"cfg":7.5,"height":768,"kind":"generate","model":"oopsAllFurries_v2","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900509,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900510,"steps":8,"width":768}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300509,"steps":8,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"plantMilk_flax","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900511,"steps":20,"width":1152}
+{"cfg":6.0,"height":800,"kind":"generate","model":"plantMilk_hemp2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"euler_a","seed":900512,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"plantMilk_walnut","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900513,"steps":20,"width":512}
+{"cfg":4.0,"height":768,"kind":"generate","model":"prefectPonyXL_v60","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900514,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900515,"steps":20,"width":512}
+{"cfg":7.5,"height":768,"kind":"generate","model":"rekemono_v90IL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900516,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"shadowShift_phantomV2","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900517,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900518,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"stormtoothXL","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900519,"steps":20,"width":640}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900520,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900521,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900522,"steps":20,"width":640}
+{"cfg":4.0,"height":2048,"kind":"generate","model":"xavier_v10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900523,"steps":20,"width":1728}
+{"cfg":4.4,"height":768,"kind":"generate","model":"yiffInHell_V30","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900524,"steps":30,"width":640}
+{"cfg":6.0,"height":1024,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a cat in a spacesuit floating in orbit","sampler":"euler_a","seed":900525,"steps":20,"width":1024}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300524,"steps":8,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"yiffymix_v52XL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900526,"steps":27,"width":768}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"a cat in a spacesuit floating in orbit","sampler":"ddim","seed":900527,"steps":26,"width":832}
+{"cfg":4.0,"height":768,"kind":"generate","model":"yiffymix_v64XL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900528,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900529,"steps":8,"width":768}
+{"cfg":5.0,"height":768,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900530,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"DPM++ 2M","seed":900531,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900532,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900533,"steps":20,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900534,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"bananastrikeXL_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900535,"steps":21,"width":1216}
+{"cfg":3.33,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900536,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900537,"steps":20,"width":832}
+{"cfg":4.0,"height":768,"kind":"generate","model":"homosimileXL_v40","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900538,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"homosimileXL_v70","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900539,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"iffymixXL_V60","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"euler_a","seed":900540,"steps":30,"width":1024}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300539,"steps":20,"width":768}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900541,"steps":20,"width":1024}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900542,"steps":20,"width":832}
+{"cfg":4.5,"height":768,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900543,"steps":20,"width":1024}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"portrait of a fennec fox, sharp focus, studio","seed":900544,"steps":30,"width":1536}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"kageillustrious_v80","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900545,"steps":20,"width":1024}
+{"cfg":4.5,"height":768,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900546,"steps":20,"width":640}
+{"cfg":3.0,"height":768,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900547,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900548,"steps":21,"width":1216}
+{"cfg":4.4,"height":768,"kind":"generate","model":"mixillustriousmerge6","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900549,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"molKeunKemoXL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900550,"steps":20,"width":640}
+{"cfg":3.0,"height":768,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900551,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"molKeunMix_XL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900552,"steps":25,"width":1216}
+{"cfg":3.5,"height":768,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900553,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"mysticsWonders_V20","prompt":"a red fox in snow, masterpiece, detailed","sampler":"euler_a","seed":900554,"steps":30,"width":1024}
+{"cfg":4.0,"height":896,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900555,"steps":20,"width":1152}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":300554,"steps":8,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900556,"steps":24,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaFurryXL_V120","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900557,"steps":20,"width":512}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaFurryXL_V160","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900558,"steps":20,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"novaFurryXL_V20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900559,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"novaPixelsXL_v20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900560,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900561,"steps":20,"width":640}
+{"cfg":7.5,"height":768,"kind":"generate","model":"oopsAllFurries_v2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900562,"steps":20,"width":640}
+{"cfg":4.0,"height":512,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900563,"steps":20,"width":512}
+{"cfg":4.4,"height":768,"kind":"generate","model":"plantMilk_flax","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900564,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"plantMilk_hemp2","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"DPM++ 2M","seed":900565,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"plantMilk_walnut","prompt":"a cat in a spacesuit floating in orbit","sampler":"DPM++ 2M","seed":900566,"steps":20,"width":640}
+{"cfg":3.33,"height":768,"kind":"generate","model":"prefectPonyXL_v60","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900567,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900568,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"rekemono_v90IL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900569,"steps":21,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"shadowShift_phantomV2","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900570,"steps":20,"width":512}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300569,"steps":8,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900571,"steps":20,"width":512}
+{"cfg":3.33,"height":1024,"kind":"generate","model":"stormtoothXL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900572,"steps":30,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900573,"steps":20,"width":512}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900574,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900575,"steps":28,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"xavier_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900576,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"yiffInHell_V30","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"ddim","seed":900577,"steps":27,"width":1216}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900578,"steps":20,"width":832}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"yiffymix_v52XL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"ddim","seed":900579,"steps":26,"width":832}
+{"cfg":4.4,"height":768,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900580,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"yiffymix_v64XL","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900581,"steps":20,"width":640}
+{"cfg":6.0,"height":800,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"a cat in a spacesuit floating in orbit","sampler":"euler_a","seed":900582,"steps":20,"width":1024}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900583,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"3wolfmondaiSDG_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900584,"steps":20,"width":512}
+{"cfg":4.4,"height":1024,"kind":"generate","model":"Lattes_yiffymixXIffymix","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900585,"steps":20,"width":1024}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"minimax_h3_fl2va_pruned_nvfp4","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":300584,"steps":20,"width":768}
+{"cfg":3.33,"height":768,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Heun","seed":900586,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"bananaSplitzXL_v6","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900587,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"bananastrikeXL_v10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900588,"steps":20,"width":512}
+{"cfg":5.0,"height":768,"kind":"generate","model":"compassmixXL_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900589,"steps":20,"width":640}
+{"cfg":5.2,"height":1024,"kind":"generate","model":"furrytoonmixXL_V2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"euler_a","seed":900590,"steps":30,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"homosimileXL_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900591,"steps":20,"width":640}
+{"cfg":2.5,"height":1280,"kind":"generate","model":"homosimileXL_v70","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900592,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"iffymixXL_V60","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900593,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"indigoFurryMixXL_cknEPS11","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"DPM++ 2M","seed":900594,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoFurryMixXL_naiEPS10","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900595,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"indigoRealisticMixXL_naiEPS2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900596,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"indigoVoidFurryFusedXL_nai22","prompt":"a red fox in snow, masterpiece, detailed","sampler":"ddim","seed":900597,"steps":28,"width":768}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"kageillustrious_v80","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900598,"steps":20,"width":1152}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"kftRequiemFurADream_v5","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900599,"steps":20,"width":1024}
+{"cfg":5.0,"height":768,"kind":"generate","model":"loxsFurryLandXL_v40","prompt":"a cat in a spacesuit floating in orbit","sampler":"euler_a","seed":900600,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":300599,"steps":8,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"lunoFURRYIllustrious_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900601,"steps":20,"width":640}
+{"cfg":3.0,"height":900,"kind":"generate","model":"mixillustriousmerge6","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900602,"steps":20,"width":1024}
+{"cfg":4.0,"height":832,"kind":"generate","model":"molKeunKemoXL","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900603,"steps":25,"width":1216}
+{"cfg":4.0,"height":1216,"kind":"generate","model":"molKeunMixXL_v3","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900604,"steps":20,"width":1024}
+{"cfg":4.4,"height":768,"kind":"generate","model":"molKeunMix_XL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900605,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900606,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"mysticsWonders_V20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900607,"steps":20,"width":640}
+{"cfg":3.5,"height":768,"kind":"generate","model":"mysticsWonders_waivierV10","prompt":"a cat in a spacesuit floating in orbit","sampler":"DPM++ 2M","seed":900608,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"nova3DCGXL_illlustriousV50","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900609,"steps":20,"width":640}
+{"cfg":3.0,"height":1024,"kind":"generate","model":"novaFurryXL_V120","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900610,"steps":20,"width":640}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"novaFurryXL_V160","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900611,"steps":20,"width":832}
+{"cfg":5.0,"height":768,"kind":"generate","model":"novaFurryXL_V20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"euler_a","seed":900612,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"novaPixelsXL_v20","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"ddim","seed":900613,"steps":21,"width":1216}
+{"cfg":3.5,"height":1920,"kind":"generate","model":"oopsAllCandyToonsMix_v10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"DPM++ 2M","seed":900614,"steps":20,"width":1920}
+{"cfg":3.5,"height":768,"kind":"generate","model":"oopsAllFurries_v2","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900615,"steps":20,"width":640}
+{"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":300614,"steps":8,"width":416}
+{"cfg":5.0,"height":1280,"kind":"generate","model":"oopsAllToons_naiV10","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900616,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"plantMilk_flax","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900617,"steps":20,"width":640}
+{"cfg":4.0,"height":896,"kind":"generate","model":"plantMilk_hemp2","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900618,"steps":20,"width":1152}
+{"cfg":4.0,"height":896,"kind":"generate","model":"plantMilk_walnut","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900619,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"prefectPonyXL_v60","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900620,"steps":20,"width":1024}
+{"cfg":4.0,"height":768,"kind":"generate","model":"reedFurryMixXL_v20","prompt":"a cat in a spacesuit floating in orbit","sampler":"Euler A","seed":900621,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"rekemono_v90IL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900622,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"shadowShift_phantomV2","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900623,"steps":20,"width":640}
+{"cfg":4.0,"height":768,"kind":"generate","model":"stablemondaiSDG_v10","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900624,"steps":20,"width":640}
+{"cfg":4.5,"height":768,"kind":"generate","model":"stormtoothXL","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"Euler A","seed":900625,"steps":20,"width":640}
+{"cfg":4.0,"height":832,"kind":"generate","model":"tehumCheckpoint_v40","prompt":"a dragon soaring over mountains, epic, volumetric","sampler":"ddim","seed":900626,"steps":27,"width":1216}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"waiIllustriousSDXL_v170","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900627,"steps":20,"width":640}
+{"cfg":4.4,"height":1024,"kind":"generate","model":"willysNoobRealism_vPredV20","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900628,"steps":20,"width":1024}
+{"cfg":4.0,"height":1024,"kind":"generate","model":"xavier_v10","prompt":"a red fox in snow, masterpiece, detailed","seed":900629,"steps":30,"width":560}
+{"cfg":4.0,"height":640,"kind":"generate","model":"yiffInHell_V30","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":900630,"steps":20,"width":768}
+{"cfg":1.0,"fps":24,"frames":241,"height":768,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300629,"steps":8,"width":768}
+{"cfg":5.0,"height":1280,"kind":"generate","model":"yiffInHell_VANTABLACK","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":900631,"steps":20,"width":640}
+{"cfg":3.5,"height":1024,"kind":"generate","model":"yiffymix_v52XL","prompt":"a red fox in snow, masterpiece, detailed","seed":900632,"steps":30,"width":1536}
+{"cfg":3.0,"height":960,"kind":"generate","model":"yiffymix_v61aREXL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900633,"steps":19,"width":848}
+{"cfg":4.5,"height":512,"kind":"generate","model":"yiffymix_v64XL","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Euler A","seed":900634,"steps":20,"width":512}
+{"cfg":5.0,"height":1024,"kind":"generate","model":"zoinkscoobXL_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":900635,"steps":20,"width":1024}
+{"cfg":4.0,"height":640,"kind":"generate","model":"zukiNewCuteILL_newV20","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"euler_a","seed":900636,"steps":20,"width":1024}

@@ -774,8 +774,18 @@ torch::Tensor SDXLUNetImpl::forward(
     // where the range is actually reachable.
     const bool clamp_fp16 = (h.scalar_type() == torch::kHalf);
     constexpr double kHalfMax = 65504.0;
-    const auto saturate = [&]() {
-        if (clamp_fp16) h = at::clamp(h, -kHalfMax, kHalfMax);
+    // COUNT WHAT IT CATCHES, on device, no sync. A clean run cannot distinguish
+    // "saturation caught the overflow" from "no overflow happened", and which
+    // checkpoint overflows has changed on every run -- so absence of NaN is weak
+    // evidence on its own. This makes the catch a POSITIVE observation: the
+    // isinf reduce runs on the same stream and its result is only ever read on
+    // the failure path or by the periodic report.
+    const auto saturate = [&](int slot) {
+        if (!clamp_fp16) return;
+        auto& tr = foxburrow::fp8::nan_trace();
+        if (tr.sat_count_dev.defined())
+            foxburrow::fp8::count_nonfinite(h, tr.sat_count_dev, slot);
+        h = at::clamp(h, -kHalfMax, kHalfMax);
     };
 
     constexpr int kBlockIdxBase = -10000;
@@ -802,7 +812,7 @@ torch::Tensor SDXLUNetImpl::forward(
         } else {
             h = child->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context);
         }
-        saturate();
+        saturate(static_cast<int>(i) + 1);
         flag_block(static_cast<int>(i) + 1);
     };
 
@@ -818,7 +828,7 @@ torch::Tensor SDXLUNetImpl::forward(
         if (!skips.empty())
             up_hw = std::vector<int64_t>{skips.back().size(2), skips.back().size(3)};
         h = output_blocks[i]->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context, up_hw);
-        saturate();
+        saturate(100 + static_cast<int>(i));
     };
 
     if (full_step) {

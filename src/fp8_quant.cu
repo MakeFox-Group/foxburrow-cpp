@@ -378,3 +378,47 @@ void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
 }
 
 }  // namespace foxburrow::fp8
+
+namespace foxburrow::fp8 {
+namespace {
+// Count non-finite elements and remember the LOWEST slot that had any. Two
+// ints: [0] = total non-finite seen this forward, [1] = first slot (atomicMin).
+template <typename T>
+__global__ void count_nonfinite_kernel(const T* __restrict__ x, int64_t n,
+                                       int slot, int* __restrict__ out) {
+    int local = 0;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = widen(x[i]);
+        if (isinf(v)) ++local;      // isinf, not isnan: clamp bounds inf only
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        local += __shfl_down_sync(0xffffffffu, local, off);
+    if ((threadIdx.x & 31) == 0 && local > 0) {
+        atomicAdd(out, local);
+        atomicMin(out + 1, slot);
+    }
+}
+}  // namespace
+
+void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot) {
+    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !counter.defined()) return;
+    const auto dt = t.scalar_type();
+    if (dt != at::kBFloat16 && dt != at::kHalf) return;
+    auto x = t.contiguous();
+    const int64_t n = x.numel();
+    const c10::cuda::CUDAGuard g(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
+    if (dt == at::kBFloat16) {
+        count_nonfinite_kernel<__nv_bfloat16><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()), n, slot,
+            counter.data_ptr<int>());
+    } else {
+        count_nonfinite_kernel<__half><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __half*>(x.const_data_ptr()), n, slot,
+            counter.data_ptr<int>());
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+}  // namespace foxburrow::fp8

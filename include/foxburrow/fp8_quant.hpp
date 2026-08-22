@@ -79,6 +79,10 @@ struct NanTrace {
     // first_bad_dev: equal means the corruption arrived at that linear rather
     // than being produced by it.
     at::Tensor first_bad_in_dev;
+    // [0] = inf elements clamped this forward, [1] = lowest block slot that had
+    // any. Makes the fp16 saturation a POSITIVE observation instead of an
+    // absence of NaN, which is all a clean run would otherwise show.
+    at::Tensor sat_count_dev;
 
     void note_order(int idx, const void* who) {
         if (idx >= 0 && static_cast<std::size_t>(idx) < order.size()) order[idx] = who;
@@ -94,5 +98,9 @@ NanTrace& nan_trace();
 // `first_bad` is an int32 CUDA scalar the caller seeds high; this atomicMin's
 // `idx` into it when `t` contains a NaN.
 void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad);
+
+// Count INF elements in `t` (not NaN -- clamp bounds inf only) into a 2-int
+// CUDA counter: [0] total, [1] lowest slot. No host sync.
+void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot);
 
 }  // namespace foxburrow::fp8

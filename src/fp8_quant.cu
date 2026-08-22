@@ -256,7 +256,14 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
 }  // namespace foxburrow::fp8
 
 namespace foxburrow::fp8 {
-// One per process. The trace is armed for the duration of a single retry
-// forward and read immediately after, on the same thread that armed it.
-NanTrace& nan_trace() { static NanTrace t; return t; }
+// PER THREAD, i.e. per lane. A process-global was wrong and the trace caught
+// it itself: the UNet has 630 promoted linears and single firings reported 483
+// and 1028. Anything over 630 is peer traffic -- while lane A had the flag
+// armed, every OTHER lane's fp8_forward saw `armed` too and incremented the
+// counters, so layers_seen was contaminated and `first_layer` could name a
+// layer from a forward that never failed.
+//
+// A lane arms this around its own retry and reads it on the same thread, so
+// thread_local is exactly the scope the diagnostic always meant.
+NanTrace& nan_trace() { thread_local NanTrace t; return t; }
 }  // namespace foxburrow::fp8

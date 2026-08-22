@@ -1779,7 +1779,14 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 // output went NaN and says whether its input was already bad.
                 // ~630 host syncs, so first retry only and never in steady state.
                 auto& tr = foxburrow::fp8::nan_trace();
-                const bool trace_this = (attempt == 1);
+                // EVERY attempt, not just the first. A retry usually succeeds,
+                // so arming only attempt 1 spent most firings reporting "the
+                // retry produced no NaN" and learning nothing. Now the trace is
+                // still live if attempt 1 fails and attempt 2 runs, which is the
+                // case that actually names the layer. It is thread_local, so the
+                // cost is this lane's own ~630 syncs on a path that has already
+                // failed.
+                const bool trace_this = true;
                 if (trace_this) { tr.reset(); tr.armed.store(true, std::memory_order_relaxed); }
                 try {
                     again = unet->forward(x_batched, t_batched, context_batch,

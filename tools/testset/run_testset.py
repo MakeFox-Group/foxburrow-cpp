@@ -15,10 +15,49 @@ Pass criteria (all must hold):
                                      merely survived; it is NOT a pass
     every job completes (capacity bounces are retried, not counted as failure)
 """
-import argparse, json, os, subprocess, sys, threading, collections, time
+import argparse, json, os, subprocess, sys, tempfile, threading, collections, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WSGEN = os.path.expanduser("~/dev/tmp/wsgen.py")
+
+# ---------------------------------------------------------------- input images
+#
+# SYNTHESISED, NOT GENERATED AND NOT COMMITTED. upscale/bgremove need a real
+# image to work on. Producing one by asking the burrow to generate it would make
+# every upscale row depend on SDXL succeeding first -- a test that cannot
+# distinguish "upscale is broken" from "generate is broken" -- and committing a
+# binary fixture puts an opaque blob in the repo that nothing can regenerate if
+# it is lost. This draws one deterministically from a fixed seed instead: same
+# bytes on every machine, every run, no model and no network.
+#
+# Content matters a little: a flat colour is not a fair upscale input (nothing to
+# reconstruct) and bgremove needs a foreground that is actually separable from a
+# background. So: a smooth gradient ground, a hard-edged off-centre subject, and
+# fine noise so there is real high-frequency detail for the 2x pass to work on.
+_fixtures, _fixture_lock = {}, threading.Lock()
+
+def fixture(w, h):
+    key = (int(w), int(h))
+    with _fixture_lock:
+        if key in _fixtures: return _fixtures[key]
+    import numpy as np
+    from PIL import Image
+    w, h = key
+    rng = np.random.default_rng(20260822)   # fixed: same noise on every machine
+    yy, xx = np.mgrid[0:h, 0:w]
+    img = np.zeros((h, w, 3), np.float32)
+    img[..., 0] = xx / max(w - 1, 1)                      # horizontal ramp
+    img[..., 1] = yy / max(h - 1, 1)                      # vertical ramp
+    img[..., 2] = 0.5
+    cx, cy, r = w * 0.42, h * 0.55, min(w, h) * 0.28      # off-centre subject
+    disc = ((xx - cx) ** 2 + (yy - cy) ** 2) <= r * r
+    img[disc] = (0.95, 0.35, 0.15)
+    img += rng.normal(0.0, 0.03, img.shape).astype(np.float32)
+    path = os.path.join(tempfile.gettempdir(), f"fb_testset_fixture_{w}x{h}.png")
+    Image.fromarray(np.clip(img * 255.0, 0, 255).astype(np.uint8)).save(path)
+    with _fixture_lock:
+        _fixtures[key] = path
+    return path
 
 def run_job(j, deadline_s=900):
     """True=ok, False=NaN, None=other.
@@ -33,6 +72,14 @@ def run_job(j, deadline_s=900):
     deadline instead.
     """
     args = [sys.executable, WSGEN, j["kind"]]
+    # KINDS THAT TAKE AN INPUT IMAGE MUST BE GIVEN ONE. Without --in the daemon
+    # answers `{"error": "upscale: expected binary attachment", "code":
+    # "missing_payload"}` and the job can never pass -- 16 rows of this set (10
+    # upscale, 6 bgremove) were failing that way on every run. They are also the
+    # only rows that exercise the upscale/bgremove admission path, so their
+    # absence hid that half of the fleet entirely.
+    if j["kind"] in ("upscale", "bgremove", "img2img", "tag"):
+        args += ["--in", fixture(j.get("width", 1024), j.get("height", 1024))]
     for k in ("model","width","height","steps","seed","cfg","frames","fps"):
         if k in j: args += [f"--{k}", str(j[k])]
     if "sampler" in j: args += ["--sampler", str(j["sampler"])]

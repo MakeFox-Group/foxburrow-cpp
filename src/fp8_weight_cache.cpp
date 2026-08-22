@@ -7,9 +7,12 @@
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 
 namespace foxburrow::fp8w {
 
@@ -108,11 +111,86 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
     }
 }
 
+namespace {
+
+// SINGLE-FLIGHT PER DESTINATION, and a drain for shutdown.
+//
+// Two cards of the SAME ARCHITECTURE promoting one checkpoint compute the same
+// key -- glucose's 5070 and 5090 are both sm_120, so this is the normal case,
+// not an exotic one. Nothing upstream serialises them: the model pool's
+// single-flight latch is per-card by design ("different cards never touch each
+// other's latch"), so both reach here with identical ids. exists() alone is a
+// TOCTOU check and does not stop them.
+std::mutex&                    save_mu()  { static std::mutex m; return m; }
+std::condition_variable&       save_cv()  { static std::condition_variable c; return c; }
+std::set<std::string>&         inflight() { static std::set<std::string> s; return s; }
+int&                           active()   { static int n = 0; return n; }
+
+// Claims a destination for the calling thread, releases it on any exit path.
+class SaveSlot {
+public:
+    explicit SaveSlot(std::string key) : key_(std::move(key)) {
+        std::lock_guard<std::mutex> lk(save_mu());
+        held_ = inflight().insert(key_).second;
+        if (held_) ++active();
+    }
+    ~SaveSlot() {
+        if (!held_) return;
+        {
+            std::lock_guard<std::mutex> lk(save_mu());
+            inflight().erase(key_);
+            --active();
+        }
+        save_cv().notify_all();
+    }
+    SaveSlot(const SaveSlot&) = delete;
+    SaveSlot& operator=(const SaveSlot&) = delete;
+    [[nodiscard]] bool held() const noexcept { return held_; }
+private:
+    std::string key_;
+    bool        held_ = false;
+};
+
+}  // namespace
+
+void drain() {
+    std::unique_lock<std::mutex> lk(save_mu());
+    if (active() == 0) return;
+    spdlog::info("[fp8w] waiting for {} background weight-cache write(s)", active());
+    save_cv().wait(lk, [] { return active() == 0; });
+}
+
+void save_async(const WeightId& id, std::shared_ptr<const Weights> w) {
+    if (!w) return;
+    // The thread, its exception net and the shutdown accounting all live here so
+    // no call site has to remember them. catch(...) and not just
+    // catch(std::exception): an uncaught throw on a detached thread terminates
+    // the daemon, which this codebase has already been bitten by once (see the
+    // prep threads in scheduler_driver.cpp).
+    std::thread([id, w = std::move(w)]() {
+        try { save(id, *w); }
+        catch (const std::exception& e) {
+            spdlog::warn("[fp8w] background save failed: {}", e.what());
+        } catch (...) {
+            spdlog::warn("[fp8w] background save failed: unknown exception");
+        }
+    }).detach();
+}
+
 bool save(const WeightId& id, const Weights& w) {
     const auto p = weight_path(id);
     if (p.empty()) return false;
     std::error_code ec;
     if (std::filesystem::exists(p, ec)) return true;   // already cached
+
+    // Claim it. A losing thread returns immediately rather than writing the same
+    // 3.2 GB a second time into a scratch file it would then rename over the
+    // winner's.
+    SaveSlot slot(p.string());
+    if (!slot.held()) return true;
+    // Re-check under the claim: the winner may have finished between the exists()
+    // above and the claim being granted.
+    if (std::filesystem::exists(p, ec)) return true;
 
     std::map<std::string, torch::Tensor> out;
     for (const auto& k : w.keys()) {

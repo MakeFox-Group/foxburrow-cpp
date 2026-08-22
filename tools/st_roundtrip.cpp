@@ -14,9 +14,12 @@
 
 #include <torch/types.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <string>
 
@@ -68,7 +71,18 @@ int main(int argc, char** argv) {
     check(std::filesystem::exists(path), "file created");
     check(!std::filesystem::exists(std::filesystem::path(path.string() + ".tmp")),
           "no .tmp left behind");
-    check(std::filesystem::file_size(path) % 8 == 0 || true, "size sane");
+    // The BLOB START must be 8-aligned (8-byte length prefix + padded header);
+    // the total file size need not be, so checking that would be wrong. Read the
+    // prefix back and verify the alignment that the format actually requires.
+    {
+        std::ifstream in(path, std::ios::binary);
+        unsigned char len[8] = {};
+        in.read(reinterpret_cast<char*>(len), 8);
+        std::uint64_t n = 0;
+        for (int i = 7; i >= 0; --i) n = (n << 8) | len[i];
+        check(in.good() && (8 + n) % 8 == 0, "blob start is 8-byte aligned");
+        check(8 + n <= std::filesystem::file_size(path), "header fits in the file");
+    }
 
     auto fp = foxburrow::SafetensorsFile::open(path);
     auto& f = *fp;

@@ -2,6 +2,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <unistd.h>
+
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -126,7 +129,26 @@ void safetensors_write(const std::filesystem::path& path,
 
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
-    const auto tmp = std::filesystem::path(path.string() + ".tmp");
+
+    // THE TEMP NAME MUST BE UNIQUE PER WRITER, not per destination.
+    //
+    // It used to be a flat "<path>.tmp". Two threads writing the same
+    // destination -- which happens for real: glucose's 5070 and 5090 are BOTH
+    // sm_120, so two cards promoting one checkpoint compute the same fp8 cache
+    // key and race -- would then open the SAME inode with O_TRUNC, each writing
+    // at its own offset. Worse, once the first rename() publishes that inode as
+    // the destination, the loser's still-open fd keeps writing INTO THE
+    // PUBLISHED FILE, and its own rename fails with ENOENT and is logged as a
+    // harmless warning. The result is a torn cache entry that still carries
+    // perfectly valid metadata, so it passes every identity check on load.
+    //
+    // pid + a process-wide counter makes each writer's scratch its own file, so
+    // the rename is a genuine atomic publish and the loser's write is discarded
+    // whole instead of landing in the winner's bytes.
+    static std::atomic<std::uint64_t> tmp_seq{0};
+    const auto tmp = std::filesystem::path(
+        path.string() + "." + std::to_string(static_cast<long>(::getpid())) + "."
+        + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed)) + ".tmp");
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) throw std::runtime_error("safetensors_write: cannot open " + tmp.string());

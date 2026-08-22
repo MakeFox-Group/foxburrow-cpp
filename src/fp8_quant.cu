@@ -205,22 +205,33 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     // generation, fall back to a fresh allocation for this call: correct by
     // construction, no worse than the pre-ring behaviour, and it says so once
     // per thread so the invariant break is visible instead of theoretical.
+    // PROBE FORWARD past a live slot rather than giving up on the ring. Stopping
+    // at the first busy slot and never advancing `next` would pin the cursor
+    // there: one long-held QuantAct would turn every later call into a fresh
+    // allocation for the rest of the thread's life, which is the churn the ring
+    // exists to remove.
     at::Tensor scale;
-    if (t_scr.ring[t_scr.next].use_count() > 1) {
+    for (int probe = 0; probe < kRing; ++probe) {
+        const int slot = (t_scr.next + probe) % kRing;
+        if (t_scr.ring[slot].use_count() > 1) continue;   // ring + nobody else == 1
+        scale = t_scr.ring[slot];
+        t_scr.next = (slot + 1) % kRing;
+        break;
+    }
+    if (!scale.defined()) {
+        // Every slot live at once. Correct by construction, no worse than the
+        // pre-ring behaviour, and said once per thread so the broken invariant is
+        // visible instead of theoretical.
         static thread_local bool warned = false;
         if (!warned) {
             warned = true;
             std::fprintf(stderr,
-                         "[fp8-quant] scale ring slot %d still live after %d "
-                         "intervening calls -- more than %d QuantActs are being "
-                         "held at once. Falling back to a fresh buffer; the ring "
-                         "needs to grow or the caller needs to release sooner.\n",
-                         t_scr.next, kRing, kRing);
+                         "[fp8-quant] all %d scale ring slots are still live -- more "
+                         "QuantActs are being held at once than the ring can cover. "
+                         "Falling back to fresh buffers; the ring needs to grow or "
+                         "the caller needs to release sooner.\n", kRing);
         }
         scale = at::empty({1}, f32);
-    } else {
-        scale = t_scr.ring[t_scr.next];
-        t_scr.next = (t_scr.next + 1) % kRing;
     }
 
     scale_from_amax_kernel<<<1, 1, 0, stream>>>(

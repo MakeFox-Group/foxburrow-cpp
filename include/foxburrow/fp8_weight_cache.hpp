@@ -80,6 +80,23 @@ load(const WeightId& id, const std::string& label, const std::string& prefix,
 // Persist a captured fp8 bag. Best-effort: returns false and logs on any
 // failure, and never throws. Writing is atomic (see safetensors_write), so a
 // crash mid-save leaves no half-file for the next start to trust.
+//
+// SINGLE-FLIGHT per destination. Two cards of the same architecture promoting
+// one checkpoint produce the same id, and nothing upstream serialises them --
+// the model pool's latch is deliberately per-card. A losing caller returns true
+// without writing.
 bool save(const WeightId& id, const Weights& w);
+
+// save() on a detached thread, with the exception net and the shutdown
+// accounting that a raw std::thread at a call site would not have. Use this from
+// a load path: writing ~3.2 GB synchronously puts that time in front of the
+// first generation on the lane that triggered the load.
+void save_async(const WeightId& id, std::shared_ptr<const Weights> w);
+
+// Block until every save_async started so far has finished. Called from the
+// daemon's shutdown path: without it main() can return, run static destruction
+// over spdlog and this file's own function-local statics, and race a writer
+// thread still using both.
+void drain();
 
 }  // namespace foxburrow::fp8w

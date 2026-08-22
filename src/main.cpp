@@ -2285,6 +2285,12 @@ int main(int argc, char** argv) {
 
     server.run();
     driver.stop();
+    // Background fp8 weight-cache writes outlive the stage that started them --
+    // 3.2 GB takes a second or two -- and driver.stop() only drains the stages,
+    // not their grandchildren. Without this, main() can return and run static
+    // destruction over spdlog and the cache's own function-local statics while a
+    // writer thread is still using both.
+    foxburrow::fp8w::drain();
     // The Gpus collection is a function-local STATIC holding raw pointers to the
     // EventBus below, and its per-card NVML/recovery probe threads publish into
     // it on a 5 s tick. Static destruction runs long after this scope, and every

@@ -438,7 +438,16 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     // Shapes the linears fp8 BEFORE load_module_from_weights, because that function
     // allocates storage from the module's own tensors: leave them bf16-shaped and the
     // card takes 4.9 GiB of weights we would immediately discard.
-    const auto& st_ = runtime_tuning().sdxl;
+    // BY VALUE. This was a reference into the live tuning struct, read at about a
+    // dozen points spread across the rest of this function -- the shell layer set,
+    // the calibration policy fingerprint, the fp8 cache key, the headroom and
+    // calib-forward knobs. Settings reload live on this fleet with no restart, so
+    // a flip landing mid-call would have different parts of one load describing
+    // different configurations: a cache key naming a policy the weights were not
+    // quantised under. The same fix was applied to cosmos_dit.cpp; this function
+    // is longer and now has a disk read in the middle of it, so the window is
+    // wider here, not narrower.
+    const auto st_ = runtime_tuning().sdxl;
     const bool card_does_fp8 = dev.is_cuda() && foxburrow::fp8::has_fp8_tensorcores(dev);
     const bool want_fp8 = dev.is_cuda() && st_.fp8_enabled && card_does_fp8;
     std::shared_ptr<const Weights> fp8_master;
@@ -675,25 +684,26 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 });
 
                 // AND TO DISK, so the next daemon start does not quantise this
-                // checkpoint again. Same bytes that just went into the RAM pool.
+                // checkpoint again. Same bytes that just went into the RAM pool,
+                // written on a background thread (save_async owns the thread, the
+                // exception net and the shutdown drain) because this runs inside a
+                // component load with a lane waiting on it.
                 //
-                // ON A DETACHED THREAD, holding its own reference to the bag: this
-                // runs inside a component load with a lane waiting on it, and
-                // writing ~3.2 GB synchronously would put that whole time in front
-                // of the first generation. The shared_ptr keeps the bag alive even
-                // if the pool trims the entry underneath. safetensors_write is
-                // atomic (tmp + rename), so a shutdown mid-write leaves a .tmp and
-                // never a half-file the next start would trust.
-                {
+                // NEVER FOR A BAKED VARIANT. UnetModel::key() folds bake_sig into
+                // its hash, so every distinct LoRA stack would get its own
+                // permanent 3.2 GB file in a cache with no eviction and no size
+                // cap. The sibling calibration cache refuses these for exactly the
+                // same reason -- "a LoRA bake is an ephemeral variant... writing
+                // one file per bake would turn the cache into landfill keyed by
+                // combinations that do not recur" -- and a LoRA-heavy SDXL burrow
+                // is most of what this fleet serves, so the keyspace is unbounded
+                // in practice and not just in principle. The RAM pool still caches
+                // baked variants; it evicts, and this does not.
+                if (bake_sig_.empty()) {
                     const foxburrow::fp8w::WeightId wid{
                         this->key().hash.digest.hex(), "unet", arch_of(dev),
                         calib_policy_fingerprint(st_)};
-                    std::thread([wid, cap]() {
-                        try { foxburrow::fp8w::save(wid, *cap); }
-                        catch (const std::exception& e) {
-                            spdlog::warn("[fp8w] background save failed: {}", e.what());
-                        }
-                    }).detach();
+                    foxburrow::fp8w::save_async(wid, cap);
                 }
                 // The pool charges host_bytes() live, but nothing has asked it to
                 // reconsider the budget since this entry appeared -- the same gap

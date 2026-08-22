@@ -83,12 +83,31 @@ but read `/tmp/prod_sample.tsv` and `/tmp/local_models.txt`. Both were gone from
 could not be reproduced at all. The jobs are therefore frozen on disk and
 committed.
 
-    fb_testset_v1.jsonl   sha256 6dcf44da19816ab0859f07c9... (278 lines)
+    fb_testset_v1.jsonl   sha256 6882e5f75153f408221d4f9f... (278 lines)
 
 Do not regenerate it. If a genuinely new shape is needed, add `_v2` beside it
 and leave v1 alone, so results stay comparable across time.
 
-### The one correction made to v1 (2026-08-22)
+### Corrections made to v1 (2026-08-22)
+
+**Invalid samplers (6 rows).** SDXL's `parse_sampler` accepts only
+`euler`, `euler_a`, `heun`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_sde`,
+`dpmpp_2s_a`, `unipc` and `ddim`. Five rows carried `er_sde` and one carried
+`Restart`; both throw `invalid sampler ... for SDXL models`, which is
+ParamInvalid — terminal, never re-queued. `Heun` is fine and was left alone.
+
+**Missing input images (16 rows).** Every `upscale` and `bgremove` row failed
+on every run with `{"error": "upscale: expected binary attachment"}` because
+the harness never passed `--in`. Those are the only rows that exercise the
+upscale/bgremove admission path — the family whose per-model working set was
+being reported as 25.8 GiB — so the set could neither catch that bug nor
+confirm its fix. The runner now synthesises a deterministic fixture (fixed
+seed, gradient + hard-edged subject + noise) rather than committing a binary
+or depending on SDXL generating one first.
+
+Both were defects that made the set unable to satisfy its own "all jobs
+complete" criterion, not reshapes, so the "reshape only after a pass" rule
+stands.
 
 Five `generate` rows carried `"sampler": "er_sde"`. That sampler is on the
 **Anima** menu only (`sampler.cpp`, `m["anima"]`); SDXL's `parse_sampler`

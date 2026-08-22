@@ -248,7 +248,7 @@
 {"cfg":4.0,"height":768,"kind":"generate","model":"yiffymix_v52XL","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":100160,"steps":20,"width":640}
 {"cfg":4.5,"height":768,"kind":"generate","model":"molKeunMix_deepnavyV2EPS","prompt":"a red fox in snow, masterpiece, detailed","sampler":"Euler A","seed":100023,"steps":20,"width":640}
 {"cfg":4.0,"height":1024,"kind":"generate","model":"bananaSplitzXLNEWXXL_V11","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"ddim","seed":100013,"steps":26,"width":1024}
-{"cfg":4.4,"height":768,"kind":"generate","model":"xavier_v10","prompt":"portrait of a fennec fox, sharp focus, studio","sampler":"Restart","seed":100183,"steps":20,"width":640}
+{"cfg":4.4,"height":768,"kind":"generate","model":"xavier_v10","prompt":"portrait of a fennec fox, sharp focus, studio","seed":100183,"steps":20,"width":640}
 {"cfg":4.4,"height":768,"kind":"generate","model":"xavier_v10","prompt":"forest at dawn, mist, sunbeams, highly detailed","sampler":"Euler A","seed":100000,"steps":20,"width":640}
 {"cfg":1.0,"fps":24,"frames":121,"height":512,"kind":"generate","model":"sulphur-2-ltx-2.3-distill-nvfp4","prompt":"a wolf howling at the moon, cinematic lighting","sampler":"Euler A","seed":300005,"steps":8,"width":512}
 {"kind":"upscale","model":"RealESRGAN_x2plus","seed":500007}

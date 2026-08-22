@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Deterministic prod-shaped soak for foxburrowd.
+
+FIRST RUN IS ALWAYS THE CANONICAL SET, unchanged: fb_testset_v1.jsonl, in file
+order, at --parallel 3. Only once that passes may it be reshaped or resized
+(--parallel / --repeat / --filter). The set is DATA, not a generator: the
+original seed_prod_mix.py depended on /tmp/prod_sample.tsv and
+/tmp/local_models.txt, both of which vanished, so "deterministic seed" bought
+nothing. The jobs are frozen on disk instead.
+
+Pass criteria (all must hold):
+    NaN generations      == 0
+    degenerate tripwires == 0
+    nan-retry events     == 0     <- a retry means the fault fired and was
+                                     merely survived; it is NOT a pass
+    every job completes (capacity bounces are retried, not counted as failure)
+"""
+import argparse, json, os, subprocess, sys, threading, collections, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WSGEN = os.path.expanduser("~/dev/tmp/wsgen.py")
+
+def run_job(j, tries=8):
+    """True=ok, False=NaN, None=other. Capacity bounces are retried."""
+    args = [sys.executable, WSGEN, j["kind"]]
+    for k in ("model","width","height","steps","seed","cfg","frames","fps"):
+        if k in j: args += [f"--{k}", str(j[k])]
+    if "sampler" in j: args += ["--sampler", str(j["sampler"])]
+    if "prompt"  in j: args += ["--prompt",  str(j["prompt"])]
+    args += ["--out", "/dev/null"]
+    for _ in range(tries):
+        p = subprocess.run(args, capture_output=True, text=True, timeout=1800)
+        blob = p.stdout + p.stderr
+        if "NaN" in blob or "degenerate" in blob: return False
+        if p.returncode == 0: return True
+        if '"error_class": "capacity"' in blob: time.sleep(2); continue
+        return None
+    return None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--set", default=os.path.join(HERE, "fb_testset_v1.jsonl"))
+    ap.add_argument("--parallel", type=int, default=3)
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--filter", default="", help="substring match on kind/model")
+    a = ap.parse_args()
+
+    jobs = [json.loads(l) for l in open(a.set)]
+    if a.filter:
+        jobs = [j for j in jobs if a.filter in j["kind"] or a.filter in j.get("model","")]
+    jobs = jobs * a.repeat
+    print(f"[testset] {len(jobs)} jobs, parallel={a.parallel}, set={os.path.basename(a.set)}", flush=True)
+
+    res, lock, idx = collections.Counter(), threading.Lock(), [0]
+    fails = []
+    def worker():
+        while True:
+            with lock:
+                if idx[0] >= len(jobs): return
+                i = idx[0]; idx[0] += 1
+            j = jobs[i]
+            r = run_job(j)
+            with lock:
+                res[{True:"ok", False:"NaN", None:"err"}[r]] += 1
+                if r is not True:
+                    fails.append((j.get("kind"), j.get("model"), j.get("width"), j.get("height")))
+                done = sum(res.values())
+                if done % 25 == 0:
+                    print(f"  {done}/{len(jobs)} {dict(res)}", flush=True)
+    ts = [threading.Thread(target=worker) for _ in range(a.parallel)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+
+    print(f"[testset] RESULT {dict(res)}", flush=True)
+    for f in fails[:10]: print(f"  FAIL {f}", flush=True)
+    sys.exit(0 if res["NaN"] == 0 and res["err"] == 0 else 1)
+
+main()

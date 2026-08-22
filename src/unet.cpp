@@ -387,31 +387,8 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         }
     }
 
-    // PRE-SCALE q BY 1/sqrt(D), AND TELL SDPA THE SCALE IS ALREADY APPLIED.
-    //
-    // Measured at the failure, in transformer block #34, on the forward the
-    // block-op census pinned to 'attn1 output':
-    //
-    //     |q| = 5.728e+04   |k| = 47.81   |v| = 28.47
-    //
-    // fp16 tops out at 65504. q is at 87% of the maximum representable value,
-    // so anything multiplied by it overflows -- and q.k here is ~2.7e6. That is
-    // why scaled_dot_product_attention returned NaN from inputs that were, by
-    // every check, finite: they were finite and enormous.
-    //
-    // softmax(q.k / sqrt(D)) == softmax((q / sqrt(D)) . k), so folding the scale
-    // into q before the kernel is EXACT -- not an approximation, not a clamp,
-    // and it changes no output that was already correct. It just means the
-    // kernel never sees the 8x-too-large operand: 57280 / 8 = 7160, with room
-    // to spare.
-    //
-    // Why q alone is huge is a separate question (to_q is fp8-promoted and k/v
-    // come through the same path at ordinary magnitudes), but it does not need
-    // answering to make the arithmetic safe.
-    const double sdp_scale = 1.0 / std::sqrt(static_cast<double>(D));
     auto out = at::scaled_dot_product_attention(
-        q * sdp_scale, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0,
-        /*is_causal=*/false, /*scale=*/1.0);
+        q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
 
     {
         auto& tr = foxburrow::fp8::nan_trace();

@@ -1362,8 +1362,42 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         //
         // adopt() is the same mechanism the LoRA pin uses, and TenancyPins
         // releases it with the rest of the stage's holds.
-        if (const auto tu = mgr.token_unet(); tu != kNoTenant)
-            vram_hold.adopt(mgr.device().index(), tu);
+        //
+        // AND CHECK THAT IT LANDED. adopt() on a token whose row was retired or
+        // refilled in the gap pins NOTHING and says so to no one, which is the
+        // hole TenancyPins::holds() documents ("no pin landed = no snapshot").
+        // A kNoTenant token was equally silent: the `if` simply fell through and
+        // the denoise ran on an unpinned slot for its whole duration.
+        //
+        // Both cases are the same failure -- twenty seconds of forwards reading
+        // weights any concurrent load may reclaim -- and neither left a trace,
+        // so "the UNet slot was never pinned" stayed a hypothesis for as long as
+        // it did precisely because nothing here ever complained.
+        //
+        // Logged, not thrown. This has never been observed at a failure (the one
+        // report that looked like it was reading uninitialised pre-state), so I
+        // do not yet know whether it fires at all, and turning an unknown into a
+        // job failure is how a diagnostic becomes an outage. If it does fire the
+        // line names the model and the card, and THEN it can be made fatal.
+        {
+            const auto tu = mgr.token_unet();
+            if (tu == kNoTenant) {
+                spdlog::error("[unet-pin] {} '{}': token_unet() is kNoTenant right after "
+                              "get_unet() — nothing to pin, so this denoise runs on an "
+                              "EVICTABLE UNet slot for its whole duration.",
+                              mgr.device().str(), mgr.label());
+            } else {
+                vram_hold.adopt(mgr.device().index(), tu);
+                if (!vram_hold.holds(tu))
+                    spdlog::error("[unet-pin] {} '{}': adopt(token {}) DID NOT LAND — the "
+                                  "row was retired or refilled in the gap. This denoise "
+                                  "runs on an EVICTABLE UNet slot; a peer load can refill "
+                                  "it mid-forward and the weight scan would call the "
+                                  "result clean.",
+                                  mgr.device().str(), mgr.label(),
+                                  static_cast<unsigned long long>(tu));
+            }
+        }
         // NOW the copy exists, so the guard has something to guard. Held for the rest
         // of the function: at-output factors sit in the weights until replaced, so
         // releasing after the apply would let another lane rewrite them mid-sample.
@@ -1725,23 +1759,35 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         {
             auto& tr = foxburrow::fp8::nan_trace();
             tr.reset(1024);
-            if (!tr.first_bad_dev.defined() || tr.first_bad_dev.device() != x_batched.device()) {
-                tr.first_bad_dev    = at::empty({1}, x_batched.options().dtype(at::kInt));
-                tr.first_bad_in_dev = at::empty({1}, x_batched.options().dtype(at::kInt));
-            }
-            if (!tr.attn_bad_dev.defined() || tr.attn_bad_dev.device() != x_batched.device())
-                tr.attn_bad_dev = at::zeros({4}, x_batched.options().dtype(at::kInt));
-            if (!tr.block_op_dev.defined() || tr.block_op_dev.device() != x_batched.device())
-                tr.block_op_dev = at::zeros({10}, x_batched.options().dtype(at::kInt));
-            if (!tr.first_op_dev.defined() || tr.first_op_dev.device() != x_batched.device())
-                tr.first_op_dev = at::empty({1}, x_batched.options().dtype(at::kInt));
+            // ALLOCATED FRESH EVERY FORWARD, NOT CACHED AND REUSED.
+            //
+            // These were kept across forwards and only rebuilt when undefined or
+            // on the wrong device, which is the same stale-device-handle shape
+            // that x_scale_epoch_/act_scale_epoch_ exist to defend against: a
+            // small tensor minted inside a stage lives in a band that is RESET
+            // at the stage boundary, so the handle stays defined and on the
+            // right device while the bytes underneath it have been reissued to
+            // somebody else. The zero_()/fill_() below then land in whatever
+            // owns them now, and the counts read back are that other tenant's
+            // data.
+            //
+            // It showed: a firing reported non-finite counts of q=-1306525696,
+            // k=1494220800, v=1494265964 -- NEGATIVE, and vastly larger than the
+            // number of elements in the tensors being counted. Those are not
+            // counts, and I nearly reasoned from them.
+            //
+            // Six ~4-byte allocations per forward is nothing against the ~25k
+            // linear calls in the forward they instrument, and it makes the
+            // numbers mean what they say.
+            const auto iopt      = x_batched.options().dtype(at::kInt);
+            tr.first_bad_dev     = at::empty({1},  iopt);
+            tr.first_bad_in_dev  = at::empty({1},  iopt);
+            tr.first_op_dev      = at::empty({1},  iopt);
+            tr.attn_bad_dev      = at::zeros({4},  iopt);
+            tr.block_op_dev      = at::zeros({10}, iopt);
+            tr.attn_mag_dev      = at::zeros({4},  iopt);
             tr.first_op_dev.fill_(std::numeric_limits<int>::max());
-            if (!tr.attn_mag_dev.defined() || tr.attn_mag_dev.device() != x_batched.device())
-                tr.attn_mag_dev = at::zeros({4}, x_batched.options().dtype(at::kInt));
-            tr.attn_mag_dev.zero_();
             tr.block_seq.store(0, std::memory_order_relaxed);
-            tr.attn_bad_dev.zero_();
-            tr.block_op_dev.zero_();
             tr.first_bad_dev.fill_(std::numeric_limits<int>::max());
             tr.first_bad_in_dev.fill_(std::numeric_limits<int>::max());
 
@@ -1765,13 +1811,35 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         //
         // Generation only ever bumps UP on a refill, so capturing it before the
         // forward and comparing after is an exact test. Two cheap lookups.
+        //
+        // CAPTURED ON EVERY FORWARD, AND VALIDITY TRACKED SEPARATELY. This was
+        // gated on `watch_inputs` (nanp_forwards == 0) and used 0 as the "not
+        // read" sentinel, and both halves lied at exactly the moment the report
+        // mattered:
+        //
+        //   1. The failures are at steps 0, 3 and 9. On every step but the
+        //      first, the gate meant pre_* were never assigned, so the report
+        //      printed their INITIALISERS -- "generation 0 -> 1, pinned NO" was
+        //      not a measurement of anything. It read like a refill under an
+        //      unpinned slot, which is a specific and alarming claim, and the
+        //      numbers behind it had never been sampled.
+        //   2. Generation 0 is a LEGITIMATE value: a freshly created slot has
+        //      it. Using it as the sentinel made `moved` false for the first
+        //      refill of any slot -- the most common refill there is -- and
+        //      printed "same generation" over a genuine 0 -> 1 move.
+        //
+        // Two residency lookups per forward is nothing against a UNet forward,
+        // and the whole point of this probe is to be right on the forward that
+        // actually fails.
         std::uint64_t pre_unet_gen = 0;
         bool          pre_unet_pinned = false;
+        bool          pre_unet_valid = false;
         const TenantId unet_tok = mgr.token_unet();
-        if (watch_inputs && unet_tok != kNoTenant && device.index() >= 0) {
+        if (unet_tok != kNoTenant && device.index() >= 0) {
             auto& res = foxburrow::residency_of(device.index());
             pre_unet_gen    = res.tenant_generation(unet_tok);
             pre_unet_pinned = res.is_pinned(unet_tok);
+            pre_unet_valid  = true;
         }
         if (watch_inputs) {
             const auto sig = [](const at::Tensor& t) {
@@ -2123,17 +2191,37 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                         std::memcpy(&m[i], &bits, sizeof(float));
                                     }
                                 } catch (...) {}
+                                // REPORT THE NUMBER, NOT A VERDICT.
+                                //
+                                // This line used to end with "INPUTS ARE ENORMOUS —
+                                // this is an fp16 magnitude problem and scaling is
+                                // the fix" whenever any operand exceeded 1e4, and
+                                // that sentence cost a whole debugging cycle. The
+                                // probe measures the largest FINITE |x|, which is
+                                // precisely the statistic that EXCLUDES inf -- so a
+                                // tensor already full of inf reports its biggest
+                                // surviving element, a value necessarily just under
+                                // 65504, and the verdict then reads that artifact
+                                // back as "enormous but finite inputs". Two firings
+                                // said 5.728e4 and 6.547e4: 87% and 99.9% of the
+                                // fp16 ceiling, which is what "the infs are hidden
+                                // from you" looks like, not what a magnitude problem
+                                // looks like. It is the same mistake as
+                                // scale_from_amax_kernel clamping away the inf it
+                                // existed to find.
+                                //
+                                // Cross-read it against ATTENTION SCAN's non-finite
+                                // counts on the next line, and draw the conclusion
+                                // there. A near-65504 reading here means "look at
+                                // the counts", never "scale the inputs".
                                 spdlog::error("[nan-retry] ATTENTION MAGNITUDES (largest "
-                                              "finite): |q|={:.4g} |k|={:.4g} |v|={:.4g} "
-                                              "|out|={:.4g}. fp16 tops out at 65504. {}",
-                                              m[0], m[1], m[2], m[3],
-                                              (m[0] > 1e4f || m[1] > 1e4f || m[2] > 1e4f)
-                                                ? "INPUTS ARE ENORMOUS — this is an fp16 "
-                                                  "magnitude problem and scaling is the fix."
-                                                : "inputs are ordinary — the flash kernel "
-                                                  "is producing NaN from unremarkable "
-                                                  "values, which is a kernel/shape problem, "
-                                                  "not a range one.");
+                                              "FINITE |x|, inf/NaN EXCLUDED — read with the "
+                                              "ATTENTION SCAN counts below, and note a value "
+                                              "just under the 65504 fp16 ceiling is the "
+                                              "signature of hidden infs, not of large "
+                                              "inputs): |q|={:.4g} |k|={:.4g} |v|={:.4g} "
+                                              "|out|={:.4g}",
+                                              m[0], m[1], m[2], m[3]);
                             }
                             spdlog::error("[nan-retry] ATTENTION SCAN: non-finite elements — "
                                           "q={} k={} v={} SDPA-out={}. {}",
@@ -2221,20 +2309,32 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                         auto& res = foxburrow::residency_of(device.index());
                         const auto now_gen = res.tenant_generation(unet_tok);
                         const bool now_pin = res.is_pinned(unet_tok);
-                        const bool moved   = (pre_unet_gen != 0 && now_gen != pre_unet_gen);
-                        spdlog::error("[nan-retry] UNet SLOT: generation {} -> {}, pinned "
-                                      "{} -> {}. {}",
-                                      pre_unet_gen, now_gen,
-                                      pre_unet_pinned ? "yes" : "NO",
-                                      now_pin ? "yes" : "NO",
-                                      moved
-                                        ? "REFILLED UNDER THE FORWARD — the weights that "
-                                          "were scanned 'clean' may be another model's."
-                                        : (pre_unet_pinned
-                                             ? "same generation, and it was pinned."
-                                             : "same generation, but the slot was NOT "
-                                               "PINNED during the forward — nothing was "
-                                               "stopping a peer refilling it."));
+                        // VALIDITY IS ITS OWN FLAG. `pre_unet_gen != 0` was the
+                        // old test, and generation 0 is a real generation, so
+                        // the first refill of a slot -- 0 -> 1 -- reported as
+                        // "same generation".
+                        const bool moved = pre_unet_valid && now_gen != pre_unet_gen;
+                        if (!pre_unet_valid) {
+                            spdlog::error("[nan-retry] UNet SLOT: pre-state UNREAD "
+                                          "(token was kNoTenant at the forward); now "
+                                          "generation {}, pinned {}. Cannot say whether "
+                                          "the slot moved.",
+                                          now_gen, now_pin ? "yes" : "NO");
+                        } else {
+                            spdlog::error("[nan-retry] UNet SLOT: generation {} -> {}, pinned "
+                                          "{} -> {}. {}",
+                                          pre_unet_gen, now_gen,
+                                          pre_unet_pinned ? "yes" : "NO",
+                                          now_pin ? "yes" : "NO",
+                                          moved
+                                            ? "REFILLED UNDER THE FORWARD — the weights that "
+                                              "were scanned 'clean' may be another model's."
+                                            : (pre_unet_pinned
+                                                 ? "same generation, and it was pinned."
+                                                 : "same generation, but the slot was NOT "
+                                                   "PINNED during the forward — nothing was "
+                                                   "stopping a peer refilling it."));
+                        }
                     }
 
                     // EVERY LANE'S GEMM IDENTITY, side by side. A shared stream

@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <cmath>
 #include <cstdio>
 
 #include "foxburrow/fp8_quant.hpp"
@@ -69,7 +70,27 @@ __global__ void amax_kernel(const T* __restrict__ x, int* __restrict__ gmax_bits
 __global__ void scale_from_amax_kernel(const int* __restrict__ gmax_bits,
                                        float* __restrict__ scale,
                                        float* __restrict__ inv) {
-    const float gmax = fmaxf(__int_as_float(*gmax_bits), 1e-12f);
+    float gmax = __int_as_float(*gmax_bits);
+    // CLAMP DOWN AS WELL AS UP. This clamped only the bottom (1e-12, so an
+    // all-zero activation cannot give a 0 scale) and let the top run away.
+    //
+    // An amax of INF makes inv = 448/inf = 0, and then the quantise below
+    // evaluates inf * 0 for the very element that was infinite. That is NaN.
+    // So a single inf anywhere in an activation does not saturate -- it
+    // POISONS THE WHOLE TENSOR through the scale, and every finite element
+    // quantises to zero at the same time.
+    //
+    // This is also why no inf has ever been seen in this investigation. The
+    // quantiser eats inf and emits NaN, so by the time anything downstream
+    // looks, there is no inf left to find -- an observation that stood
+    // unexplained through nine hypotheses.
+    //
+    // Clamping to a finite amax makes an inf element saturate to +-448 like
+    // any other out-of-range value (SATFINITE, see to_e4m3) and leaves the
+    // finite elements correctly scaled. Degraded, but finite and recoverable,
+    // which is the difference between one bad pixel and a dead generation.
+    if (!isfinite(gmax) || gmax <= 0.0f) gmax = 1.0f;
+    gmax = fmaxf(gmax, 1e-12f);
     const float s    = gmax / kE4M3Max;
     *scale = s;
     *inv   = kE4M3Max / gmax;      // == 1/s, computed without a second division
@@ -128,6 +149,15 @@ void check_in(const at::Tensor& x) {
 
 at::Tensor quantize_static(const at::Tensor& x_in, float inv_scale) {
     check_in(x_in);
+    // SAME HAZARD FROM THE OTHER DIRECTION, guarded at the boundary rather than
+    // trusted from the caller. `inv` is 1/(scale * headroom); a denormal-tiny
+    // frozen scale overflows that to inf, and then every ZERO element of the
+    // activation quantises as 0 * inf = NaN -- the failure fp8_calib_cache's
+    // kMinPersistedActScale exists to keep off disk. The layer-level guards
+    // catch it upstream; this makes the kernel itself incapable of turning a
+    // bad scale into NaN, which is worth having in the one place every fp8
+    // activation in the daemon passes through.
+    if (!std::isfinite(inv_scale) || inv_scale == 0.0f) inv_scale = 1.0f;
     auto x = x_in.contiguous();
     auto out = make_out(x);
     const int64_t n = x.numel();

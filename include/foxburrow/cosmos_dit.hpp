@@ -273,7 +273,12 @@ struct AnimaDiTImpl : torch::nn::Module {
     bool fp8_needs_calib_ = false;    // first gen still calibrating (store had no scales)
     std::string fp8_payload_;         // model content hash (persistent-store key)
     int  fp8_arch_ = 0;               // compute capability (per-arch store key)
-    std::vector<foxburrow::nn::LinearImpl*> fp8_layers();   // ordered big-linear list
+    // Ordered big-linear list. `protect_down` is passed IN rather than read from
+    // runtime_tuning() here, so a caller that also builds the calibration key
+    // uses one snapshot for both. Settings reload live (no restart), and a flip
+    // landing between the two reads made layers.size() and the layout digest
+    // disagree about how many layers there are.
+    std::vector<foxburrow::nn::LinearImpl*> fp8_layers(bool protect_down);
 };
 TORCH_MODULE(AnimaDiT);
 

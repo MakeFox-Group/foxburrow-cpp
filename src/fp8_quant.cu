@@ -11,6 +11,8 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <cstdio>
+
 #include "foxburrow/fp8_quant.hpp"
 
 namespace foxburrow::fp8 {
@@ -191,8 +193,35 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-    auto scale = t_scr.ring[t_scr.next];
-    t_scr.next = (t_scr.next + 1) % kRing;
+    // ENFORCED, not merely asserted in a comment. The 16 slots are sufficient
+    // only while at most a couple of returned scales are live at once, and
+    // nothing in the type system says a future caller has to honour that. A
+    // violation would be silent: two unrelated activations sharing one scale
+    // buffer, wrong numbers, no error, nothing in the log -- the exact failure
+    // the single-buffer version was reverted for.
+    //
+    // The ring holds one reference to each slot, so use_count() > 1 means a
+    // caller downstream is still holding this one. Rather than abort a
+    // generation, fall back to a fresh allocation for this call: correct by
+    // construction, no worse than the pre-ring behaviour, and it says so once
+    // per thread so the invariant break is visible instead of theoretical.
+    at::Tensor scale;
+    if (t_scr.ring[t_scr.next].use_count() > 1) {
+        static thread_local bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr,
+                         "[fp8-quant] scale ring slot %d still live after %d "
+                         "intervening calls -- more than %d QuantActs are being "
+                         "held at once. Falling back to a fresh buffer; the ring "
+                         "needs to grow or the caller needs to release sooner.\n",
+                         t_scr.next, kRing, kRing);
+        }
+        scale = at::empty({1}, f32);
+    } else {
+        scale = t_scr.ring[t_scr.next];
+        t_scr.next = (t_scr.next + 1) % kRing;
+    }
 
     scale_from_amax_kernel<<<1, 1, 0, stream>>>(
         gmax.const_data_ptr<int>(), scale.data_ptr<float>(), inv.data_ptr<float>());

@@ -614,14 +614,12 @@ std::vector<std::string> anima_layer_names(int n_blocks, bool protect_down) {
 // the store is only reused when its length still matches (so flipping
 // fp8_protect_ffn_down correctly invalidates a cached calibration rather than
 // misapplying it off-by-one).
-std::vector<foxburrow::nn::LinearImpl*> AnimaDiTImpl::fp8_layers() {
+std::vector<foxburrow::nn::LinearImpl*> AnimaDiTImpl::fp8_layers(bool protect_down) {
     // mlp.layer2 is the FFN DOWN-projection (ffn -> dim). Published post-training W8A8
     // recipes for diffusion transformers rank the down-projections as the dominant
     // high-fragility layer class -- they see the widest activation distributions in the
     // block, so they are where 8-bit hurts first. Holding them in bf16 costs ~12% of the
     // fp8 weight saving and removes the layer most likely to be the one degrading output.
-    const bool protect_down = foxburrow::runtime_tuning().anima.fp8_protect_ffn_down;
-
     std::vector<foxburrow::nn::LinearImpl*> v;
     v.reserve(static_cast<size_t>(blocks->size()) * 8);
     for (int64_t i = 0; i < static_cast<int64_t>(blocks->size()); ++i) {
@@ -642,8 +640,12 @@ void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
     fp8_active_  = true;
     fp8_payload_ = payload;
     fp8_arch_    = arch;
-    auto layers = fp8_layers();
-    const auto& at_ = foxburrow::runtime_tuning().anima;
+    // BY VALUE, not by reference. Settings reload live, and every later read in
+    // this function -- the layer list, the policy fingerprint, the layout digest
+    // -- has to describe the same configuration or the cache key describes a
+    // model that was never quantised.
+    const auto at_ = foxburrow::runtime_tuning().anima;
+    auto layers = fp8_layers(at_.fp8_protect_ffn_down);
     std::vector<float> scales;
     {
         std::lock_guard<std::mutex> lk(fp8_calib_mu());
@@ -695,7 +697,11 @@ void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
 
 void AnimaDiTImpl::finalize_fp8_calibration() {
     if (!fp8_active_ || !fp8_needs_calib_) return;
-    auto layers = fp8_layers();
+    // One snapshot for the layer list AND the layout digest below -- see
+    // quantize_fp8. A live reload between the two would have this function
+    // saving N scales under a digest that names a different N.
+    const auto at_ = foxburrow::runtime_tuning().anima;
+    auto layers = fp8_layers(at_.fp8_protect_ffn_down);
     std::vector<float> scales; scales.reserve(layers.size());
     for (auto* l : layers) scales.push_back(l->finalize_fp8_calibration());
     {
@@ -705,7 +711,6 @@ void AnimaDiTImpl::finalize_fp8_calibration() {
     // AND TO DISK, so the next daemon start does not pay for this again. calib_save
     // refuses to write a set containing an unusable scale, so a bad calibration stays
     // a one-run problem instead of becoming a permanent, restart-surviving one.
-    const auto& at_ = foxburrow::runtime_tuning().anima;
     if (!fp8_payload_.empty()) {
         const auto names = anima_layer_names(static_cast<int>(blocks->size()),
                                              at_.fp8_protect_ffn_down);

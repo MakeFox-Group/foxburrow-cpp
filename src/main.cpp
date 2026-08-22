@@ -572,6 +572,59 @@ int main(int argc, char** argv) {
         spdlog::error("--config '{}': file not found", config_path);
         return 2;
     }
+    // INSTALL THE ARENA — ON BOTH PATHS.
+    //
+    // This used to live inside `if (have_ini)`, which meant a config-less start
+    // (`--devices` with no INI, a supported mode warned about immediately below)
+    // never called install() at all. g_mode then stayed at its initial
+    // AllocatorMode::Off for the life of the process: no arena, every card's
+    // available_bytes() answering SIZE_MAX, and the admission gate admitting
+    // without bound -- the exact failure the `off` refusal inside exists to
+    // prevent, reached without anyone writing `off` anywhere. The refusal
+    // closed the door for operators who ask for the broken mode and left it
+    // open for operators who never mention it.
+    //
+    // Returns 0 to continue, or a process exit code.
+    const auto install_allocator = [&]() -> int {
+        const std::string& m = ini.defaults.fb_allocator;
+        if (m == "off") {
+            // OFF CANNOT WORK ANY MORE, so say so instead of limping.
+            //
+            // Gpu::available_bytes() answers SIZE_MAX when a card has no
+            // arena -- a deliberate "unknown, do not gate" sentinel that is
+            // correct for one transient card and catastrophic as a steady
+            // state. With the allocator off EVERY card answers it, so the
+            // admission gate believes each one has unlimited room and admits
+            // without bound. Measured on glucose: `available=17592186044416
+            // MiB` in the ensure_vram line (that is SIZE_MAX bytes rendered
+            // as MiB) and then every SDXL job failing at device_free=60 MiB.
+            //
+            // The planner, the residency ledger and the working-set gate all
+            // read the arena now; `off` predates all three. Refusing is the
+            // honest answer -- a mode that cannot succeed must not start
+            // quietly and fail as an OOM storm an hour later. Use `shadow`
+            // for the "stock does the allocating" comparison; it installs
+            // the arena for accounting and forwards every allocation.
+            spdlog::error("[defaults] fb_allocator = 'off' is no longer a "
+                          "supportable mode: the admission gate, planner and "
+                          "residency ledger all read the arena, and without "
+                          "one every card reports unlimited free VRAM and the "
+                          "burrow over-commits until it OOMs. Use 'shadow' "
+                          "(stock allocates, arena accounts) or 'own'.");
+            return 2;
+        } else if (m == "shadow") {
+            fb::FbCudaAllocator::install(fb::AllocatorMode::Shadow);
+        } else if (m == "own") {
+            fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
+        } else {
+            spdlog::error("[defaults] fb_allocator = '{}' is not a known mode "
+                          "(off | shadow | own) — refusing to start rather than "
+                          "silently running a different allocator than asked", m);
+            return 2;
+        }
+        return 0;
+    };
+
     if (!have_ini) {
         // The [server] enabled master switch — the deliberate "I have reviewed
         // this file" gate, which defaults to FALSE — is only consulted when a
@@ -586,6 +639,9 @@ int main(int argc, char** argv) {
                      "[server] enabled review gate is not consulted when there is "
                      "no file to review. Pass --config <path> to load one.",
                      config_path);
+        // Built-in defaults include the allocator mode. Without this call the
+        // config-less path ran with no arena at all; see install_allocator.
+        if (const int rc = install_allocator(); rc != 0) return rc;
     }
     if (have_ini) {
         spdlog::info("loading config from {}", config_path);
@@ -635,44 +691,7 @@ int main(int argc, char** argv) {
         // re-resolves it, so a pointer minted by stock must keep being freed by
         // stock. Installing here means the fallback we capture is stock itself,
         // and both paths stay coherent for the whole process lifetime.
-        {
-            const std::string& m = ini.defaults.fb_allocator;
-            if (m == "off") {
-                // OFF CANNOT WORK ANY MORE, so say so instead of limping.
-                //
-                // Gpu::available_bytes() answers SIZE_MAX when a card has no
-                // arena -- a deliberate "unknown, do not gate" sentinel that is
-                // correct for one transient card and catastrophic as a steady
-                // state. With the allocator off EVERY card answers it, so the
-                // admission gate believes each one has unlimited room and admits
-                // without bound. Measured on glucose: `available=17592186044416
-                // MiB` in the ensure_vram line (that is SIZE_MAX bytes rendered
-                // as MiB) and then every SDXL job failing at device_free=60 MiB.
-                //
-                // The planner, the residency ledger and the working-set gate all
-                // read the arena now; `off` predates all three. Refusing is the
-                // honest answer -- a mode that cannot succeed must not start
-                // quietly and fail as an OOM storm an hour later. Use `shadow`
-                // for the "stock does the allocating" comparison; it installs
-                // the arena for accounting and forwards every allocation.
-                spdlog::error("[defaults] fb_allocator = 'off' is no longer a "
-                              "supportable mode: the admission gate, planner and "
-                              "residency ledger all read the arena, and without "
-                              "one every card reports unlimited free VRAM and the "
-                              "burrow over-commits until it OOMs. Use 'shadow' "
-                              "(stock allocates, arena accounts) or 'own'.");
-                return 2;
-            } else if (m == "shadow") {
-                fb::FbCudaAllocator::install(fb::AllocatorMode::Shadow);
-            } else if (m == "own") {
-                fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
-            } else {
-                spdlog::error("[defaults] fb_allocator = '{}' is not a known mode "
-                              "(off | shadow | own) — refusing to start rather than "
-                              "silently running a different allocator than asked", m);
-                return 2;
-            }
-        }
+        if (const int rc = install_allocator(); rc != 0) return rc;
 
         if (!ini.server.enabled) {
             spdlog::error("{}: [server] enabled=false — refusing to start. Set "

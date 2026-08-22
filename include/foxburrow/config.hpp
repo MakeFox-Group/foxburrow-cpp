@@ -503,8 +503,16 @@ struct DefaultsConfig {
     //
     // The swap happens at process start, before the first device allocation --
     // a mid-run swap would strand allocations stock still believes it owns, so
-    // reverting is a restart with this set to off rather than a live toggle.
-    std::string fb_allocator = "off";
+    // reverting is a restart with this set to shadow rather than a live toggle.
+    //
+    // DEFAULTS TO own, NOT off. main() refuses to start on "off" -- it leaves
+    // every card reporting SIZE_MAX free and the admission gate admitting
+    // without bound -- and this is the value that fills in whenever the key is
+    // absent, which includes an INI that predates it or was hand-trimmed for a
+    // test box, not merely a missing file. Leaving the struct default at the
+    // one value that cannot start turned "key not set" into a crash loop under
+    // systemd. The default has to be a mode that works.
+    std::string fb_allocator = "own";
 
     // [defaults] fb_planner — the P2 admission authority (plan §5.2/§9).
     //   shadow    - the ReservationBook runs beside every stage reserve and

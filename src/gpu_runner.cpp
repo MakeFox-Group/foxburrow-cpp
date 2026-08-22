@@ -13,10 +13,18 @@
 #include "foxburrow/model_family.hpp"      // family_is_video
 #include "foxburrow/planner_shadow.hpp"    // planner_note_stage_watermark
 
+#include "foxburrow/fp8_quant.hpp"         // quantize_dynamic: warm the per-thread scratch
+
 #include <chrono>
+#include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
+
+#include <ATen/cuda/CUDAContext.h>         // getCurrentCUDABlas{,Lt}Handle: aliasing check
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include "foxburrow/crash_context.hpp"
@@ -275,6 +283,69 @@ void GpuRunner::loop() {
             }
             spdlog::info("[gpu-{}] cuBLAS workspace warmed for this thread "
                          "(lane stream + default stream)", lane_.index());
+            // WARM THE fp8 DYNAMIC-QUANTISE SCRATCH TOO, for exactly the reason
+            // the cuBLAS map above is warmed here.
+            //
+            // quantize_dynamic keeps a thread_local scratch -- gmax, inv, and a
+            // 16-slot ring of scale buffers -- lazily built on its first call.
+            // That is 18 allocations in a tight loop, and left alone they fire
+            // on this lane's FIRST forward, unserialized, alongside every other
+            // lane doing the same. Step 0 of the first forward is precisely
+            // where the residual fp8 multilane NaN lives, so concentrating an
+            // allocation burst there works against the thing it was meant to
+            // fix. Under this lock it happens once, before any lane runs work.
+            //
+            // Its own try: a card without the e4m3 conversion path should log
+            // that and carry on, not read as a cuBLAS failure.
+            try {
+                c10::cuda::CUDAStreamGuard sg(lane_.stream());
+                auto warm = torch::ones({8}, opts);
+                (void)foxburrow::fp8::quantize_dynamic(warm);
+                torch::cuda::synchronize(dev);
+                spdlog::info("[gpu-{}] fp8 dynamic-quantise scratch warmed "
+                             "(gmax + inv + {}-slot scale ring)",
+                             lane_.index(), 16);
+            } catch (const std::exception& e) {
+                spdlog::warn("[gpu-{}] fp8 quantise warm-up failed: {}",
+                             lane_.index(), e.what());
+            }
+
+            // HANDLE ALIASING: the half of the cuBLAS question that was only
+            // ever eyeballed.
+            //
+            // The workspace hypothesis above was settled by a probe that
+            // compared workspace POINTERS across lanes automatically. That same
+            // probe also logged the two HANDLES, but nothing ever compared them
+            // -- a human was expected to read two log lines from two lanes and
+            // notice. The probe has since been deleted, and the residual fp8
+            // multilane NaN is still open, so the question is answered here
+            // instead of left to a future investigator to re-instrument.
+            //
+            // If two lanes on ONE device are handed the same cuBLAS or cuBLASLt
+            // handle, one lane reconfiguring it (stream, math mode, workspace)
+            // while the other is mid-call is a host-side race that reads exactly
+            // like the NaN being chased. Permanent, always on, and costs one map
+            // insert per lane at startup -- not per GEMM.
+            {
+                static std::mutex h_mu;
+                static std::map<std::pair<int, const void*>, std::uint32_t> h_seen;
+                const void* blh = static_cast<const void*>(at::cuda::getCurrentCUDABlasHandle());
+                const void* lth = static_cast<const void*>(at::cuda::getCurrentCUDABlasLtHandle());
+                std::lock_guard<std::mutex> hk(h_mu);
+                for (const auto& [k, owner] : {std::pair{std::pair{dev, blh}, "cuBLAS"},
+                                               std::pair{std::pair{dev, lth}, "cuBLASLt"}}) {
+                    const auto me = static_cast<std::uint32_t>(lane_.index());
+                    auto [it, fresh] = h_seen.emplace(k, me);
+                    if (!fresh && it->second != me) {
+                        spdlog::error("[gpu-{}] {} HANDLE ALIASED with lane {} on "
+                                      "device {} (handle {}). Two lanes sharing one "
+                                      "handle can reconfigure it under each other "
+                                      "mid-call — this is a host-side race and a "
+                                      "candidate for the fp8 multilane NaN.",
+                                      lane_.index(), owner, it->second, dev, k.second);
+                    }
+                }
+            }
         } catch (const std::exception& e) {
             spdlog::warn("[gpu-{}] cuBLAS warm-up failed: {}", lane_.index(), e.what());
         }
@@ -693,8 +764,24 @@ void GpuRunner::loop() {
                 // back at the STAGE, so the memory map names it and eviction
                 // policy can dyncast to Stage and read progress. Component
                 // loads override with their own master object deeper in.
-                fb::AllocOwnerScope _fb_owner(
-                    std::weak_ptr<const fb::AllocOwner>(*sp));
+                // BRACES, NOT PARENTHESES. `_fb_owner(std::weak_ptr<const
+                // fb::AllocOwner>(*sp))` is the most vexing parse: `*sp` reads
+                // as a declarator, so the whole line was a FUNCTION DECLARATION
+                // -- `_fb_owner` taking a weak_ptr* named sp -- and the RAII
+                // scope was never constructed. Every stage ran with no owner in
+                // scope, so all stage scratch fell to the fallback attribution.
+                //
+                // That symptom was noticed and worked around rather than
+                // diagnosed: the comment on the trace bracket above explains
+                // that the job id rides the lane's stage tag "so anything
+                // NON-SHARABLE (scratch attributed by fallback when no owner
+                // object is in scope) still names the job it belongs to". The
+                // fallback was not one case among many, it was every case.
+                //
+                // gcc says so with -Wvexing-parse; it was the only such site in
+                // the tree.
+                fb::AllocOwnerScope _fb_owner{
+                    std::weak_ptr<const fb::AllocOwner>(*sp)};
 
                 // Occupancy for the contention clock and the energy meter --
                 // held across run() including its throw paths. Taken AFTER

@@ -1746,6 +1746,50 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                   "{} frozen (scale {:.4g}..{:.4g}), {} still "
                                   "CALIBRATING, {} dynamic/unset.",
                                   frozen, mn, mx, calibrating, dyn);
+
+                    // ARE THE WEIGHTS THEMSELVES BAD? This splits the remaining
+                    // hypotheses in half and has never been measured AT THE
+                    // MOMENT OF FAILURE -- the earlier "all 1050 params and
+                    // 1260 buffers are clean" sweep ran after recovery, by
+                    // which time a torn write has landed and reads clean.
+                    //
+                    // NaN in weight_fp8 / weight_scale => torn or unwritten
+                    //     weights: a load, refill or stream-ordering race, and
+                    //     the hunt stays on the cross-lane protocol.
+                    // Weights CLEAN while the output is NaN => the weights were
+                    //     never the problem, no fence will fix it, and the
+                    //     activation path and inputs are where to look.
+                    //
+                    // One host sync over ~630 small tensors, on a path that has
+                    // already failed. Nothing runs in steady state.
+                    int w_nan = 0, s_nan = 0, r_nan = 0, checked = 0;
+                    std::string first_bad;
+                    for (auto& m : unet->named_modules()) {
+                        auto* l = dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get());
+                        if (l == nullptr || !l->is_fp8()) continue;
+                        ++checked;
+                        const auto bad = [](const at::Tensor& t) {
+                            if (!t.defined() || t.numel() == 0) return false;
+                            // fp8 has no isnan kernel; widen to float first.
+                            return at::any(at::isnan(t.to(at::kFloat))).item<bool>();
+                        };
+                        const bool bw = bad(l->weight_fp8);
+                        const bool bs = bad(l->weight_scale);
+                        if (bw) ++w_nan;
+                        if (bs) ++s_nan;
+                        if ((bw || bs) && first_bad.empty()) first_bad = m.key();
+                    }
+                    spdlog::error("[nan-retry] WEIGHT SCAN: {} fp8 layers — "
+                                  "weight_fp8 NaN in {}, weight_scale NaN in {}"
+                                  "{}. {}",
+                                  checked, w_nan, s_nan,
+                                  first_bad.empty() ? std::string()
+                                                    : (" first='" + first_bad + "'"),
+                                  (w_nan || s_nan)
+                                      ? "TORN WEIGHTS — the race is real."
+                                      : "WEIGHTS CLEAN — NOT a torn weight read; "
+                                        "look at activations/inputs.");
+                    (void)r_nan;
                 }
                 if (again.defined()) model_out = again;
                 if (!still) break;

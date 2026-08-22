@@ -1,5 +1,6 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/unet.hpp"
+#include "foxburrow/fp8_quant.hpp"   // nan_flag_first — upstream NaN bisect
 
 #include "foxburrow/dit_common.hpp"
 
@@ -742,6 +743,32 @@ torch::Tensor SDXLUNetImpl::forward(
     std::vector<torch::Tensor> skips;
     skips.reserve(N);
 
+    // UPSTREAM BISECT. The birthplace trace localised the NaN to "already NaN
+    // when the first promoted linear is reached" -- and the promoted linears
+    // start at input_blocks.4.1, so everything before that was invisible. This
+    // flags `h` after each block with the SAME device-side, no-sync kernel, so
+    // the report can name the block that produced it rather than the first one
+    // that noticed.
+    //
+    // Indices are offset by a large negative base so a block always sorts BEFORE
+    // any linear's index under the atomicMin, and the two numbering schemes
+    // cannot be confused in the log.
+    constexpr int kBlockIdxBase = -10000;
+    const auto flag_block = [&](int slot) {
+        auto& tr = foxburrow::fp8::nan_trace();
+        if (tr.armed.load(std::memory_order_relaxed))
+            foxburrow::fp8::nan_flag_first(h, kBlockIdxBase + slot, tr.first_bad_dev);
+    };
+    // `emb` feeds every ResBlock, so a NaN there poisons the whole stack while
+    // x itself reads clean -- and the INPUT SCAN only ever checked x, t,
+    // context and added_cond, never emb.
+    {
+        auto& tr = foxburrow::fp8::nan_trace();
+        if (tr.armed.load(std::memory_order_relaxed))
+            foxburrow::fp8::nan_flag_first(emb, kBlockIdxBase - 1, tr.first_bad_dev);
+    }
+    flag_block(0);   // the latent as it enters, before any block
+
     auto run_input_block = [&](std::size_t i) {
         auto child = input_blocks[i];
         if (i == 0) {
@@ -750,6 +777,7 @@ torch::Tensor SDXLUNetImpl::forward(
         } else {
             h = child->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context);
         }
+        flag_block(static_cast<int>(i) + 1);
     };
 
     auto run_output_block = [&](std::size_t i) {

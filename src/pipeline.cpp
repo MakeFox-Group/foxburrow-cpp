@@ -1839,6 +1839,19 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                     == who) { name = m.key(); break; }
                             }
                         }
+                        // Negative indices are UPSTREAM BLOCKS, not linears --
+                        // see kBlockIdxBase in unet.cpp. -10001 is `emb`, -10000
+                        // the incoming latent, then one per input block.
+                        if (first < -9000) {
+                            const int slot = first + 10000;
+                            spdlog::error("[nan-retry] NaN BIRTHPLACE (UPSTREAM): {} — "
+                                          "born before any promoted linear.",
+                                          slot < 0 ? std::string("the timestep embedding `emb`")
+                                                   : (slot == 0
+                                                        ? std::string("the incoming latent")
+                                                        : ("after input_block " +
+                                                           std::to_string(slot - 1))));
+                        }
                         int first_in = std::numeric_limits<int>::max();
                         try { first_in = tr.first_bad_in_dev.item<int>(); } catch (...) {}
                         const bool arrived = (first_in <= first);

@@ -1997,6 +1997,33 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 // device-side trace and no longer needed a second forward of its
                 // own -- the recovery forward went with it, leaving the
                 // `again`/`still` skeleton behind.
+                // THE RETRY MUST NOT MUTATE DeepCache STATE.
+                //
+                // SDXLUNetImpl::forward does `cache->step_idx += 1` for EVERY
+                // call, and on a full step also `cache->cached_feature =
+                // h.detach().clone()`. `deepcache` is one object for the whole
+                // pass, so a retry forward -- an EXTRA call for one logical step
+                // -- silently perturbs both:
+                //
+                //   * step_idx drifts by one per retry, and full_step is decided
+                //     by `step_idx % interval`, so the user's requested cache
+                //     cadence shifts for every remaining step of the pass;
+                //   * worse, a retry that is itself NaN and lands on what the
+                //     drifted counter now calls a full step STORES that NaN as
+                //     cached_feature, and every later cached step starts from
+                //     it. One bad step becomes a bad image.
+                //
+                // Inert at the default cache_interval <= 1 (cache_on is false,
+                // so cached_feature is never read or written and the step_idx
+                // drift has no consumer), which is why the churn set cannot see
+                // it -- but DeepCache is a real opt-in and this is a corruption
+                // path when it is on.
+                //
+                // Snapshot and restore rather than passing nullptr: the retry
+                // must reproduce the SAME computation the failing forward did,
+                // which means seeing the same cache state, not a disabled cache.
+                const int  saved_step_idx = deepcache.step_idx;
+                const auto saved_feature  = deepcache.cached_feature;
                 try {
                     again = unet->forward(x_batched, t_batched, context_batch,
                                           added_cond_batch, /*cache=*/&deepcache);
@@ -2005,6 +2032,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 } catch (...) {
                     spdlog::error("[nan-retry] retry forward threw");
                 }
+                deepcache.step_idx       = saved_step_idx;
+                deepcache.cached_feature = saved_feature;
 
                 bool still = true;   // ArmGuard clears `armed` on every path
 

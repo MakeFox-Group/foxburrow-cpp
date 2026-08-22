@@ -690,11 +690,21 @@ Qwen3ModelImpl::Qwen3ModelImpl(int vocab_size, int hidden_size, int num_layers,
 }
 
 void Qwen3ModelImpl::build_freqs_(int seq_len, torch::Device device, c10::ScalarType dtype) {
+    // STAGE EPOCH — see the member declaration. Without it this cache is the
+    // same defect quantize_dynamic's scratch had: every condition below stays
+    // true across a stage boundary while the bytes are handed to another
+    // tenant, and the reuse test is LOOSER than that one was -- `size(0) >=
+    // seq_len` means that once built for a long prompt it is reused for every
+    // shorter prompt forever, so a single stale build poisons RoPE for every
+    // later text-encode on this module. Reached by Anima, Z-Image and Flux2.
+    const std::uint64_t epoch_now = fb::stage_epoch();
     if (cached_cos_.defined() && cached_cos_.size(0) >= seq_len &&
-        cached_cos_.device() == device && cached_cos_.scalar_type() == dtype)
+        cached_cos_.device() == device && cached_cos_.scalar_type() == dtype &&
+        rope_epoch_ == epoch_now)
     {
         return;
     }
+    rope_epoch_ = epoch_now;
     // Standard RoPE: theta^-(2i/D) for i in [0, D/2).
     const int D = head_dim_;
     auto inv_freq = torch::arange(0, D, 2, torch::TensorOptions().dtype(torch::kFloat32).device(device))

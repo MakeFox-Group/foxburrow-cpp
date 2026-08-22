@@ -366,6 +366,9 @@ void Llama3ModelImpl::precompute_rope_(int64_t max_seq_len, torch::Device device
     cos_cache_ = emb.cos().to(at::kBFloat16);
     sin_cache_ = emb.sin().to(at::kBFloat16);
     rope_built_for_ = max_seq_len;
+    // Stamped in the ONE place the cache is actually built, so the two callers
+    // (forward and ensure_rope) cannot drift on it.
+    rope_epoch_     = fb::stage_epoch();
 }
 
 void Llama3ModelImpl::load_from(
@@ -446,9 +449,11 @@ torch::Tensor Llama3ModelImpl::forward(const torch::Tensor& embeddings,
     const auto T = embeddings.size(1);
     const int64_t end = pos_offset + T;
 
-    if (end > rope_built_for_) {
+    // STAGE EPOCH as well as length — see rope_epoch_. A cache built in an
+    // earlier stage is stale regardless of how long it is.
+    if (end > rope_built_for_ || rope_epoch_ != fb::stage_epoch()) {
         // Extend RoPE cache. Grow geometrically.
-        int64_t new_len = rope_built_for_;
+        int64_t new_len = rope_built_for_ > 0 ? rope_built_for_ : 4096;
         while (new_len < end) new_len *= 2;
         precompute_rope_(new_len, device_);
     }
@@ -472,9 +477,31 @@ torch::Tensor Llama3ModelImpl::forward_decode(
                 "Llama3::forward_decode requires [1, 1, hidden]");
     TORCH_CHECK(static_cast<int>(caches.size()) == cfg_.num_layers,
                 "Llama3::forward_decode: caches size mismatch");
+    // TAKE THE LOCK THAT EXISTS FOR EXACTLY THIS.
+    //
+    // fwd_mu_'s own declaration says it "Serializes forward()/forward_decode():
+    // the shared RoPE cache is grown in-place when a sequence exceeds
+    // rope_built_for_, which would otherwise race a concurrent caption reading
+    // cos_cache_/sin_cache_" -- and forward_decode did not take it. JoyCaption
+    // documents this model as "const + thread-safe... a single cached instance
+    // serves concurrent captions on different threads without locking", so two
+    // captions sharing the instance is the INTENDED usage: one mid-decode-loop
+    // here while the other's prefill regrows the cache is an unsynchronised
+    // read of a torch::Tensor being reassigned. UB, not just a stale value.
+    //
+    // Snapshot the two handles under the lock rather than holding it across the
+    // layer loop: the refcount bump keeps the storage alive even if forward()
+    // reassigns the members immediately after, so decode stays concurrent and
+    // the read is still atomic with respect to the reassignment.
+    torch::Tensor cos_now, sin_now;
+    {
+        std::lock_guard<std::mutex> lk(fwd_mu_);
+        cos_now = cos_cache_;
+        sin_now = sin_cache_;
+    }
     auto h = embeddings;
     for (int i = 0; i < cfg_.num_layers; ++i) {
-        h = layers_[i]->forward_decode(h, cos_cache_, sin_cache_,
+        h = layers_[i]->forward_decode(h, cos_now, sin_now,
                                        pos_tensor, &caches[i], attn_mask);
     }
     h = norm_->forward(h);
@@ -482,7 +509,10 @@ torch::Tensor Llama3ModelImpl::forward_decode(
 }
 
 void Llama3ModelImpl::ensure_rope(int64_t max_seq_len) {
-    if (max_seq_len > rope_built_for_) {
+    // Same epoch test as forward(), and under the same lock: this is a writer
+    // of cos_cache_/sin_cache_ and forward_decode() reads them concurrently.
+    std::lock_guard<std::mutex> lk(fwd_mu_);
+    if (max_seq_len > rope_built_for_ || rope_epoch_ != fb::stage_epoch()) {
         int64_t n = rope_built_for_ > 0 ? rope_built_for_ : 4096;
         while (n < max_seq_len) n *= 2;
         precompute_rope_(n, device_);

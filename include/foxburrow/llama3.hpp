@@ -230,6 +230,13 @@ private:
     torch::Tensor                         cos_cache_;      // [seq, head_dim] bf16
     torch::Tensor                         sin_cache_;
     int64_t                               rope_built_for_ = 0;
+    // Stage epoch the RoPE cache was built in. Device tensors on a long-lived
+    // module need this for the same reason quantize_dynamic's scratch does:
+    // built inside a stage, reset with the band at the boundary, handle still
+    // defined over reissued bytes. rope_built_for_ alone only ever grows, so
+    // without this the cache is never rebuilt for an equal-or-shorter sequence
+    // and one stale build persists for the module's life.
+    std::uint64_t                         rope_epoch_ = 0;
     torch::Device                         device_{torch::kCPU};
     // Serializes forward()/forward_decode(): the shared RoPE cache is grown in-place
     // when a sequence exceeds rope_built_for_, which would otherwise race a concurrent

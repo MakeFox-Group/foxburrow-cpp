@@ -41,6 +41,14 @@ public:
         : ModelBase(std::move(key)), label_(std::move(label)),
           bag_(std::make_shared<const Weights>(std::move(bag))) {}
 
+    // ADOPT an existing bag instead of copying one. The fp8 weight disk cache
+    // returns a shared_ptr that its caller also holds as the component's master;
+    // sharing it means the pool entry and that master are one object, which is
+    // what the capture path above already gets for free by moving.
+    LoraMasterModel(ContentKey key, std::string label,
+                    std::shared_ptr<const Weights> bag)
+        : ModelBase(std::move(key)), label_(std::move(label)), bag_(std::move(bag)) {}
+
     const std::string& label() const noexcept { return label_; }
     std::shared_ptr<const Weights> bag() const noexcept { return bag_; }
 

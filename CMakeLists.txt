@@ -376,6 +376,7 @@ add_library(foxburrow_core STATIC
     src/s3_dit.cpp
     src/safetensors.cpp
     src/safetensors_writer.cpp
+    src/fp8_weight_cache.cpp
     src/sdxl_checkpoint_loader.cpp
     src/weights.cpp
     src/pinned_staging.cpp

@@ -30,6 +30,7 @@
 #include "foxburrow/header_cache.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/fp8_calib_cache.hpp"
+#include "foxburrow/fp8_weight_cache.hpp"
 #include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cuda_allocator.hpp"
@@ -735,6 +736,12 @@ int main(int argc, char** argv) {
                     std::filesystem::create_directories(cdir, _ec);
                     foxburrow::fp8::set_calib_cache_dir(cdir);
                     spdlog::info("[fp8] calibration cache: {}", cdir.string());
+                    // The promoted WEIGHTS, beside the activation scales they
+                    // were calibrated with. Same directory for the same reason:
+                    // both are things measured once from a checkpoint's content
+                    // that should not be recomputed on every restart.
+                    foxburrow::fp8w::set_weight_cache_dir(cdir);
+                    spdlog::info("[fp8] weight cache: {}", cdir.string());
                     // Same directory, same reason: a number we measure once and
                     // want back after a restart. MUST be set before carve_all()
                     // further down, which reads it to size the weights band --

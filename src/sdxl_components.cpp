@@ -17,6 +17,9 @@
 
 #include "foxburrow/lora.hpp"
 #include "foxburrow/fp8_calib_cache.hpp"  // persisted activation calibration
+#include "foxburrow/fp8_weight_cache.hpp" // persisted promoted fp8 weights
+
+#include <thread>
 #include "foxburrow/lora_master.hpp"   // LoraMasterModel — pooled host-only Weights bag
 
 #include <algorithm>
@@ -458,6 +461,28 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // The swapped-in master is the same bag; use it directly when the pool entry has
         // been evicted but this model still holds it.
         if (!fp8_master && master_is_fp8) fp8_master = this->master();
+
+        // L3: THE DISK CACHE. The RAM pool above dies with the process, so every
+        // restart re-read ~6.9 GB of bf16 and re-quantised it -- first-touch load
+        // p90 4956 ms against ~1600 warm. A hit here reads the 3.2 GB fp8 form and
+        // does no conversion at all.
+        //
+        // Populates the RAM pool on the way past, so this costs one disk read per
+        // process rather than one per card.
+        if (!fp8_master) {
+            const foxburrow::fp8w::WeightId wid{
+                this->key().hash.digest.hex(), "unet", arch_of(dev),
+                calib_policy_fingerprint(st_)};
+            if (auto disk = foxburrow::fp8w::load(
+                    wid, "unet-fp8:" + label_, /*prefix=*/"", dtype_)) {
+                fp8_master = disk;
+                auto& fpool2 = ModelCache::system().pool_for(fp8_key.type());
+                fpool2.get_or_produce(fp8_key, [&]() -> std::shared_ptr<ModelBase> {
+                    return std::make_shared<LoraMasterModel>(
+                        fp8_key, "unet-fp8:" + label_, disk);
+                });
+            }
+        }
     }
 
     if (fp8_master) {
@@ -641,12 +666,35 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         {
             auto& fpool = ModelCache::system().pool_for(fp8_key.type());
             if (!fpool.get(fp8_key)) {
-                auto cap = capture_module_to_host(**model, "unet-fp8:" + label_, dtype_);
-                const std::size_t cap_bytes = cap.bytes();
+                auto cap = std::make_shared<const Weights>(
+                    capture_module_to_host(**model, "unet-fp8:" + label_, dtype_));
+                const std::size_t cap_bytes = cap->bytes();
                 fpool.get_or_produce(fp8_key, [&]() -> std::shared_ptr<ModelBase> {
                     return std::make_shared<LoraMasterModel>(
-                        fp8_key, "unet-fp8:" + label_, std::move(cap));
+                        fp8_key, "unet-fp8:" + label_, cap);
                 });
+
+                // AND TO DISK, so the next daemon start does not quantise this
+                // checkpoint again. Same bytes that just went into the RAM pool.
+                //
+                // ON A DETACHED THREAD, holding its own reference to the bag: this
+                // runs inside a component load with a lane waiting on it, and
+                // writing ~3.2 GB synchronously would put that whole time in front
+                // of the first generation. The shared_ptr keeps the bag alive even
+                // if the pool trims the entry underneath. safetensors_write is
+                // atomic (tmp + rename), so a shutdown mid-write leaves a .tmp and
+                // never a half-file the next start would trust.
+                {
+                    const foxburrow::fp8w::WeightId wid{
+                        this->key().hash.digest.hex(), "unet", arch_of(dev),
+                        calib_policy_fingerprint(st_)};
+                    std::thread([wid, cap]() {
+                        try { foxburrow::fp8w::save(wid, *cap); }
+                        catch (const std::exception& e) {
+                            spdlog::warn("[fp8w] background save failed: {}", e.what());
+                        }
+                    }).detach();
+                }
                 // The pool charges host_bytes() live, but nothing has asked it to
                 // reconsider the budget since this entry appeared -- the same gap
                 // trim_to_budget exists for with ComponentModel, whose master is also

@@ -643,8 +643,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (count && load_calibrating_() && q.x_scale.defined()) {
             {
                 auto& acc = act_scale_slot_();
-                if (!acc.defined() || acc.device() != q.x_scale.device())
+                // STAGE EPOCH, same guard as x_scale_epoch_. Without it this
+                // accumulator survives the transient band reset as a live-looking
+                // handle over reissued bytes -- and it is WRITTEN here, so the
+                // maximum_out below lands in whatever owns those bytes now.
+                if (!acc.defined() || acc.device() != q.x_scale.device()
+                    || !act_scale_epoch_fresh_()) {
                     acc = at::zeros({1}, q.x_scale.options());
+                    act_scale_epoch_stamp_();
+                }
                 at::maximum_out(acc, acc, q.x_scale);
             }
             if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
@@ -764,8 +771,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // Device-side running max: max(acc, this call's scale), no host round trip.
             {
                 auto& acc = act_scale_slot_();
-                if (!acc.defined() || acc.device() != x.device())
+                // STAGE EPOCH — see the sibling site in fp8_gemm_pre_ and
+                // act_scale_epoch_. A stale handle here is WRITTEN, not just
+                // read, so it corrupts whoever owns the bytes now.
+                if (!acc.defined() || acc.device() != x.device()
+                    || !act_scale_epoch_fresh_()) {
                     acc = at::zeros({1}, x.options().dtype(torch::kFloat));
+                    act_scale_epoch_stamp_();
+                }
                 at::maximum_out(acc, acc, qd.scale);
             }
             // AUTO-FREEZE ON A FORWARD COUNT — never on the headroom value.
@@ -1511,6 +1524,21 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // act_scale_observed_. Convergence to the global max is preserved by
     // act_scale_host_ being a CAS store_max that every lane writes.
     torch::Tensor act_scale_dev_lane_[fb::kMaxLanes];
+    // Stage epoch each accumulator was built in — the SAME guard x_scale_epoch_
+    // carries, for the same reason, on an array I missed the first time.
+    //
+    // This one is worse than the frozen cache. That one is only READ through a
+    // stale handle; this one is WRITTEN on every calibrating forward
+    // (at::maximum_out(acc, acc, q.x_scale)), so once the transient band has
+    // been reset and the arena has reissued those four bytes, the write lands
+    // in whatever now owns them -- another lane's live activation, mid-forward.
+    // That is a cross-lane corruption with a clean weight scan, clean inputs and
+    // no peer inside the module, which is the shape of the bug being hunted.
+    //
+    // It also sits exactly where the failures are: every recent event reports
+    // "630 still CALIBRATING", and this accumulator only exists on the
+    // calibrating path.
+    std::uint64_t act_scale_epoch_[fb::kMaxLanes]{};
     // The frozen x_scale handed to _scaled_mm, cached per lane. See the note at
     // its use: it was a 4-byte allocation per linear per forward.
     torch::Tensor x_scale_dev_lane_[fb::kMaxLanes];
@@ -1548,6 +1576,20 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         std::uint32_t l = fb::current_lane();
         if (l >= fb::kMaxLanes) l = fb::kMaxLanes - 1;
         return act_scale_dev_lane_[l];
+    }
+    // Was THIS lane's accumulator built in the current stage? A Transient
+    // allocation does not survive a stage boundary, and the handle gives no
+    // sign of it -- still defined(), still the right device, still the right
+    // dtype, over bytes the arena has since given to someone else.
+    [[nodiscard]] bool act_scale_epoch_fresh_() const noexcept {
+        std::uint32_t l = fb::current_lane();
+        if (l >= fb::kMaxLanes) l = fb::kMaxLanes - 1;
+        return act_scale_epoch_[l] == fb::stage_epoch();
+    }
+    void act_scale_epoch_stamp_() noexcept {
+        std::uint32_t l = fb::current_lane();
+        if (l >= fb::kMaxLanes) l = fb::kMaxLanes - 1;
+        act_scale_epoch_[l] = fb::stage_epoch();
     }
     // THIS LANE'S ACCUMULATOR ONLY. Never a peer's.
     //

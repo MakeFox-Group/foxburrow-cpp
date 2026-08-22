@@ -6,6 +6,7 @@
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
 #include "foxburrow/pcie_topology.hpp"   // switch_of(gpu) for the ledger key
 #include "foxburrow/planner_shadow.hpp"
+#include "foxburrow/shared_module_guard.hpp"      // publish_writer_fence — the fp8 multilane NaN
 #include <mutex>
 
 #include "foxburrow/dtype.hpp"
@@ -448,6 +449,8 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         clip_l_sig_    = copy.applied_lora_sig_ptr();
         clip_l_loaded_ = true;
     }
+    // PUBLISH THE WRITER FENCE — see the block comment over the UNet's.
+    publish_writer_fence(clip_l_mu_, device_);
     if (!tok_clip_l_) return clip_l_;
     card().touch_model(tok_clip_l_);
     // Pin handoff (see load_pin_unet_): outside life_->m, released when
@@ -496,6 +499,8 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         clip_g_sig_    = copy.applied_lora_sig_ptr();
         clip_g_loaded_ = true;
     }
+    // PUBLISH THE WRITER FENCE — see the block comment over the UNet's.
+    publish_writer_fence(clip_g_mu_, device_);
     if (!tok_clip_g_) return clip_g_;
     card().touch_model(tok_clip_g_);
     load_pin_clip_g_ = Gpus::instance().card(device_.index()).pin(
@@ -603,6 +608,43 @@ SDXLUNet& SDXLPipeline::get_unet() {
         unet_baked_sig_ = pending_bake_sig_;
         unet_loaded_    = true;
     }
+    // PUBLISH THE WRITER FENCE. THIS IS THE fp8 MULTILANE NaN.
+    //
+    // SDXL built the READER half of the cross-lane protocol and never the
+    // writer half. LoraScope takes the right lock on the right mutex and calls
+    // fence_acquire in both its paths -- but fence_acquire waits on
+    // slot.writer_ev, and writer_ev is set ONLY by publish_writer_fence, which
+    // no SDXL code path called. Every other family calls it (ltx, flux2,
+    // zimage, anima, h3). The reader fence was therefore finding an empty slot
+    // and waiting on nothing, which is exactly what shared_module_guard.hpp
+    // warns about in as many words: "without it a Shared acquire finds an empty
+    // slot and walks straight into a live copy".
+    //
+    // A std::mutex orders the HOST enqueue and nothing else. Lane A publishes
+    // this copy and returns while its H2D restore and its fp8 quantise kernels
+    // are still in flight on lane A's stream; lane B takes the shared lock,
+    // sees no event to block on, and launches its first forward on lane B's
+    // stream against weights that are still being written.
+    //
+    // Every observed detail of that bug follows from this and no other cause:
+    //   * needs fp8 AND multilane   one stream is self-ordered; the promotion
+    //                               kernels are the unsynchronised writes.
+    //   * always step 0             the first forward after the handle is
+    //                               acquired is the only one inside the window.
+    //   * recovers on retry         same weights, same inputs -- by the retry
+    //                               the writes have landed.
+    //   * peers-in-module = 0       the peer already returned on the HOST. That
+    //                               counter cannot see its GPU work.
+    //   * whole rows NaN            a tensor not yet copied, not a bad value.
+    //   * ZERO inf, ever            e4m3 has no infinity encoding at all, so
+    //                               unwritten bytes can only decode as NaN.
+    //                               This was the observation nothing explained.
+    //
+    // Outside life_->m on purpose: publish_writer_fence takes the shared-event
+    // mutex, and life_->m is taken by the evictor thread in the unload hook.
+    // Recorded on the CURRENT stream, which is the loading lane's, so it
+    // captures exactly the work that must complete before any reader runs.
+    publish_writer_fence(unet_mu_, device_);
     if (tok_unet_) {
         card().touch_model(tok_unet_);
         // Pin handoff: hold the freshly-loaded UNet until a stage's own pin

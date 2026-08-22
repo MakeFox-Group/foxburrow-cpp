@@ -2058,10 +2058,16 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                       "added_cond={} (0=unchanged, 1=CHANGED UNDER THE "
                                       "FORWARD, 2=non-finite, -1=n/a). {}",
                                       dx, dc, da,
-                                      (dx == 1 || dc == 1 || da == 1)
+                                      (dx == 2 || dc == 2 || da == 2)
+                                        ? "ALREADY NON-FINITE AT FORWARD START — the sum "
+                                          "of a NaN-bearing tensor is NaN, so code 2 means "
+                                          "the input was bad BEFORE this forward ran. This "
+                                          "was previously reported as 'stable', which hid "
+                                          "exactly the case the check exists to find."
+                                        : (dx == 1 || dc == 1 || da == 1)
                                           ? "TORN INPUT — an upstream producer was still "
                                             "writing; this is a stage-handoff ordering hole."
-                                          : "inputs were stable across the forward.");
+                                          : "inputs were stable and finite across the forward.");
                     }
 
                     // THE PER-LANE CACHED DEVICE SCALE. This is the direct test

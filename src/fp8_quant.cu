@@ -85,6 +85,30 @@ __global__ void quant_dynamic_kernel(const T* __restrict__ x,
         out[i] = to_e4m3(widen(x[i]) * k);
 }
 
+// ---- NaN birthplace, device-side ---------------------------------------------------
+//
+// One kernel per promoted linear, NO host sync. Each block reduces "does my slice
+// contain a NaN" and, if so, atomicMin's this layer's index into a single int. The
+// host reads that int once, only when the forward has already been found bad.
+//
+// The sync-per-layer version could only be armed on a RETRY, and retries usually
+// succeed -- three consecutive firings reported "the retry produced no NaN" and named
+// nothing. This records on the ORIGINAL forward, which is the one that actually fails.
+template <typename T>
+__global__ void nan_first_kernel(const T* __restrict__ x, int64_t n, int idx,
+                                 int* __restrict__ first_bad) {
+    // NO EARLY RETURN before the reduction, for the reason amax_kernel documents:
+    // a thread that has exited is still named by a full-mask shuffle, which is UB.
+    bool bad = false;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = widen(x[i]);
+        bad = bad || (v != v);                 // NaN is the only value != itself
+    }
+    unsigned mask = __ballot_sync(0xffffffffu, bad);
+    if ((threadIdx.x & 31) == 0 && mask != 0u) atomicMin(first_bad, idx);
+}
+
 int blocks_for(int64_t n) {
     const int64_t want = (n + kThreads - 1) / kThreads;
     return (int)(want < 1 ? 1 : (want > 65535 ? 65535 : want));   // grid-stride handles the rest
@@ -266,4 +290,33 @@ namespace foxburrow::fp8 {
 // A lane arms this around its own retry and reads it on the same thread, so
 // thread_local is exactly the scope the diagnostic always meant.
 NanTrace& nan_trace() { thread_local NanTrace t; return t; }
+}  // namespace foxburrow::fp8
+
+namespace foxburrow::fp8 {
+
+// Flag, on device and without syncing, whether `t` contains a NaN — recording
+// `idx` into `first_bad` if it does and `idx` is the lowest so far. Supports the
+// two half types the fp8 path produces; anything else is ignored rather than
+// forcing a conversion that would allocate on a hot path.
+void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
+    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !first_bad.defined()) return;
+    const auto dt = t.scalar_type();
+    if (dt != at::kBFloat16 && dt != at::kHalf) return;
+    auto x = t.contiguous();
+    const int64_t n = x.numel();
+    const c10::cuda::CUDAGuard g(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
+    if (dt == at::kBFloat16) {
+        nan_first_kernel<__nv_bfloat16><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()), n, idx,
+            first_bad.data_ptr<int>());
+    } else {
+        nan_first_kernel<__half><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __half*>(x.const_data_ptr()), n, idx,
+            first_bad.data_ptr<int>());
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace foxburrow::fp8

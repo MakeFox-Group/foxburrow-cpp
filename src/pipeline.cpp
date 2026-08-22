@@ -1717,6 +1717,20 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             }
         }
 
+        // ARM THE BIRTHPLACE TRACE ON EVERY FORWARD. It is device-side now --
+        // one extra kernel per promoted linear, no host sync -- so it can run on
+        // the forward that actually fails instead of only on a retry that
+        // usually succeeds. The int is seeded high; the flag kernels atomicMin
+        // the lowest NaN-producing execution index into it.
+        {
+            auto& tr = foxburrow::fp8::nan_trace();
+            tr.reset(1024);
+            if (!tr.first_bad_dev.defined() || tr.first_bad_dev.device() != x_batched.device())
+                tr.first_bad_dev = at::empty({1}, x_batched.options().dtype(at::kInt));
+            tr.first_bad_dev.fill_(std::numeric_limits<int>::max());
+            tr.armed.store(true, std::memory_order_relaxed);
+        }
+
         at::Tensor pre_x, pre_ctx, pre_add;
         const bool watch_inputs = (nanp_forwards == 0);
 
@@ -1802,69 +1816,49 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 // output went NaN and says whether its input was already bad.
                 // ~630 host syncs, so first retry only and never in steady state.
                 auto& tr = foxburrow::fp8::nan_trace();
-                // EVERY attempt, not just the first. A retry usually succeeds,
-                // so arming only attempt 1 spent most firings reporting "the
-                // retry produced no NaN" and learning nothing. Now the trace is
-                // still live if attempt 1 fails and attempt 2 runs, which is the
-                // case that actually names the layer. It is thread_local, so the
-                // cost is this lane's own ~630 syncs on a path that has already
-                // failed.
-                const bool trace_this = true;
-                // RAII, not a catch block. Clearing `armed` only in
-                // catch(std::exception) leaves it stuck on for any other unwind
-                // -- a foreign exception out of CUDA glue, an STL throw torch
-                // does not wrap -- and a stuck flag makes every later forward on
-                // this thread pay ~630 host syncs forever.
-                struct ArmGuard {
-                    foxburrow::fp8::NanTrace& t; bool on;
-                    ~ArmGuard() { if (on) t.armed.store(false, std::memory_order_relaxed); }
-                } arm_guard{tr, trace_this};
-                if (trace_this) { tr.reset(); tr.armed.store(true, std::memory_order_relaxed); }
-                try {
-                    again = unet->forward(x_batched, t_batched, context_batch,
-                                          added_cond_batch, /*cache=*/&deepcache);
-                } catch (const std::exception& e) {
-                    spdlog::error("[nan-retry] step {} attempt {} threw: {}",
-                                  nanp_forwards, attempt, e.what());
-                    break;
+                tr.armed.store(false, std::memory_order_relaxed);
+                // READ THE BIRTHPLACE off the device flag the failing forward
+                // already filled in. No second forward needed, so this works
+                // even when the retry succeeds -- which is what it has done on
+                // every firing so far.
+                if (attempt == 1 && tr.first_bad_dev.defined()) {
+                    int first = std::numeric_limits<int>::max();
+                    try { first = tr.first_bad_dev.item<int>(); } catch (...) {}
+                    const int seen = tr.layers_seen.load(std::memory_order_relaxed);
+                    if (first >= 0 && first < seen) {
+                        const void* who = (static_cast<std::size_t>(first) < tr.order.size())
+                                            ? tr.order[first] : nullptr;
+                        std::string name = "<unmatched>";
+                        if (who) {
+                            for (auto& m : unet->named_modules()) {
+                                if (static_cast<const void*>(
+                                        dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get()))
+                                    == who) { name = m.key(); break; }
+                            }
+                        }
+                        spdlog::error("[nan-retry] NaN BIRTHPLACE: execution #{} of {} "
+                                      "promoted linears — '{}'. Everything before it "
+                                      "produced finite output.", first, seen, name);
+                    } else {
+                        spdlog::error("[nan-retry] NaN BIRTHPLACE: no promoted linear "
+                                      "produced NaN in {} executions — the NaN was born "
+                                      "OUTSIDE the fp8 linears.", seen);
+                    }
                 }
                 bool still = true;   // ArmGuard clears `armed` on every path
 
                 try { still = again.isnan().any().item<bool>(); } catch (...) {}
-                if (trace_this) {
-                    const void* who = tr.first_layer.load(std::memory_order_relaxed);
-                    if (who != nullptr) {
-                        std::string name = "<unmatched>";
-                        for (auto& m : unet->named_modules()) {
-                            if (static_cast<const void*>(
-                                    dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get()))
-                                == who) { name = m.key(); break; }
-                        }
-                        const int in_bad = tr.first_in_nan.load(std::memory_order_relaxed);
-                        spdlog::error("[nan-retry] NaN BIRTHPLACE: first bad output at "
-                                      "'{}' ({} of {} promoted linears went NaN). Its "
-                                      "INPUT was {}. {}",
-                                      name, tr.bad_layers.load(std::memory_order_relaxed),
-                                      tr.layers_seen.load(std::memory_order_relaxed),
-                                      in_bad == 1 ? "ALREADY NaN" : "CLEAN",
-                                      in_bad == 1
-                                          ? "Born UPSTREAM of the linears — look between "
-                                            "the blocks, not in the GEMM."
-                                          : "CLEAN IN, NaN OUT — a single fp8 GEMM turned "
-                                            "good activations, good weights and a good "
-                                            "scale into NaN.");
-                    } else if (tr.layers_seen.load(std::memory_order_relaxed) > 0) {
-                        spdlog::error("[nan-retry] NaN BIRTHPLACE: retry produced no NaN in "
-                                      "any of {} promoted linears (the retry succeeded).",
-                                      tr.layers_seen.load(std::memory_order_relaxed));
-                    }
-                }
                 // MODEL AND PASS, because four lanes interleave in this log and
                 // without them a retry line cannot be correlated with the load,
-                // evict or pipeline-shed that preceded it. Every failure so far
-                // is step 0 — the first forward after the UNet handle is
-                // acquired — in BOTH the base pass (sigma ~14.6) and the hires
-                // pass (sigma ~0.65-4.5), so which pass it is matters.
+                // evict or pipeline-shed that preceded it.
+                //
+                // The "every failure is step 0" that used to be written here was
+                // an ARTEFACT: this line prints nanp_forwards, which was never
+                // incremented, so it read 0 on every event for the life of the
+                // branch. With the counter fixed the real steps are 0, 3, 9 --
+                // ordinary mid-denoise forwards. `pass` is likewise just
+                // `sigma > 8.0`, not the real pass; it restates the sigma
+                // already on this line and is not independent evidence.
                 spdlog::error("[nan-retry] dev={} model='{}' pass={} step {} "
                               "sigma={:.4g}: fp8 UNet forward returned NaN "
                               "(peers-in-module={}); retry {}/{} {}.",

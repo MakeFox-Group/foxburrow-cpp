@@ -701,22 +701,18 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         //
         // Off unless a retry armed it; thread_local, so only the arming lane's
         // own work is counted.
+        // DEVICE-SIDE, EVERY FORWARD, NO SYNC. The sync-per-layer version could
+        // only be armed on a retry, and retries usually succeed -- three
+        // consecutive firings named nothing because the retry came back clean.
+        // This flags the ORIGINAL forward, which is the one that fails.
+        //
+        // The order a layer is REACHED is what matters, not its name, so each
+        // records the running per-lane counter and the lowest wins on device.
         auto& tr = foxburrow::fp8::nan_trace();
         if (tr.armed.load(std::memory_order_relaxed)) {
-            const bool in_bad =
-                q.x_fp8.defined() && q.x_fp8.numel()
-                    ? at::any(at::isnan(q.x_fp8.to(at::kFloat))).item<bool>() : false;
-            const bool out_bad = at::any(at::isnan(ret.to(at::kFloat))).item<bool>();
-            tr.layers_seen.fetch_add(1, std::memory_order_relaxed);
-            if (out_bad) {
-                tr.bad_layers.fetch_add(1, std::memory_order_relaxed);
-                const void* expect = nullptr;
-                if (tr.first_layer.compare_exchange_strong(
-                        expect, static_cast<const void*>(this),
-                        std::memory_order_relaxed)) {
-                    tr.first_in_nan.store(in_bad ? 1 : 0, std::memory_order_relaxed);
-                }
-            }
+            const int idx = tr.layers_seen.fetch_add(1, std::memory_order_relaxed);
+            tr.note_order(idx, static_cast<const void*>(this));
+            foxburrow::fp8::nan_flag_first(ret, idx, tr.first_bad_dev);
         }
         return ret;
     }

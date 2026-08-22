@@ -67,18 +67,28 @@ DynQuant quantize_dynamic(const at::Tensor& x);
 // ARMED ONLY AROUND A RETRY. Each check is a host sync per layer -- ~630 of
 // them -- so this is far too slow for steady state and costs nothing when off.
 struct NanTrace {
-    std::atomic<bool>        armed{false};
-    std::atomic<const void*> first_layer{nullptr};  // LinearImpl* of the first bad output
-    std::atomic<int>         first_in_nan{-1};      // did THAT layer's input already have NaN
-    std::atomic<int>         layers_seen{0};
-    std::atomic<int>         bad_layers{0};
-    void reset() {
-        first_layer.store(nullptr, std::memory_order_relaxed);
-        first_in_nan.store(-1, std::memory_order_relaxed);
+    std::atomic<bool> armed{false};
+    std::atomic<int>  layers_seen{0};        // also the next execution index
+    // Execution order -> the LinearImpl that ran there. Plain vector: this is
+    // thread_local, so only the owning lane touches it.
+    std::vector<const void*> order;
+    // int32 CUDA scalar, seeded high; the flag kernel atomicMin's the lowest
+    // NaN-producing execution index into it. Read once, at a failure.
+    at::Tensor first_bad_dev;
+
+    void note_order(int idx, const void* who) {
+        if (idx >= 0 && static_cast<std::size_t>(idx) < order.size()) order[idx] = who;
+    }
+    void reset(std::size_t cap) {
         layers_seen.store(0, std::memory_order_relaxed);
-        bad_layers.store(0, std::memory_order_relaxed);
+        order.assign(cap, nullptr);
     }
 };
 NanTrace& nan_trace();
+
+// Device-side NaN flagging: no host sync, one kernel. See nan_first_kernel.
+// `first_bad` is an int32 CUDA scalar the caller seeds high; this atomicMin's
+// `idx` into it when `t` contains a NaN.
+void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad);
 
 }  // namespace foxburrow::fp8

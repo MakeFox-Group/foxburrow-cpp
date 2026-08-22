@@ -46,6 +46,23 @@
 namespace foxburrow {
 
 namespace {
+
+// PER-LANE cuBLAS/cuBLASLt IDENTITY, recorded on every denoise forward and
+// printed when a forward returns NaN. See the recording site for why: cuBLASLt
+// keeps one workspace per (handle, stream), and two lanes sharing either one
+// share that scratch. Plain non-atomic stores of pointers written by the owning
+// lane's own thread and read only from a failure path -- a torn read here would
+// at worst print a bad pointer, and the whole point is to see collisions.
+constexpr int kMaxDevs = 16;
+struct LaneGemmState {
+    const void* stream = nullptr;
+    const void* lt     = nullptr;
+    const void* blas   = nullptr;
+    const void* ws     = nullptr;
+    bool        live   = false;
+};
+LaneGemmState g_lane_gemm_state[kMaxDevs][fb::kMaxLanes];
+
 // Separable Gaussian blur of a [1,C,H,W] float mask/image, matching Forge's
 // cv2.GaussianBlur (processing.py:1703-1713): kernel = 2*int(2.5*sigma+0.5)+1,
 // true normalized Gaussian, reflect-101 edges (== PyTorch 'reflect'). For very
@@ -1666,6 +1683,40 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // Snapshotting is cheap because it is taken ONLY on the first forward
         // of a segment, which is the only place this has ever failed: one
         // reduction over each input, no clone, no host sync here.
+        // THE LAST SHARED STATE NOBODY HAS CHECKED AT THE MOMENT OF FAILURE.
+        //
+        // The NaN hits the frozen path and the calibrating path about equally
+        // (62 all-calibrating events against 56 all-frozen across this log), so
+        // whatever it is, it is common to BOTH. Those two take different
+        // quantise kernels and different scale plumbing; what they share is the
+        // fp8 GEMM, and _scaled_mm goes through cuBLASLt.
+        //
+        // cuBLASLt keeps ONE workspace per (handle, stream). Two lanes handed
+        // the same handle, or drawing the same stream out of the pool, share
+        // that scratch -- and one GEMM scribbling on another's workspace is
+        // exactly a transient, peer-dependent, recovers-on-retry corruption
+        // with clean weights and clean inputs.
+        //
+        // The old probe compared workspace POINTERS but only ever LOGGED the
+        // handles for a human to eyeball, and the warm-up check added later
+        // runs once at startup, before any of this state has been created for
+        // real work. This records it per lane on every forward -- four pointer
+        // loads, no sync -- so a failure can print every lane's triple at once
+        // and a collision is visible rather than inferred.
+        {
+            const int dv = device.index();
+            if (dv >= 0 && dv < kMaxDevs) {
+                auto& e = g_lane_gemm_state[dv][std::min<std::size_t>(
+                    fb::current_lane(), fb::kMaxLanes - 1)];
+                e.stream = static_cast<const void*>(
+                    at::cuda::getCurrentCUDAStream(dv).stream());
+                e.lt     = static_cast<const void*>(at::cuda::getCurrentCUDABlasLtHandle());
+                e.blas   = static_cast<const void*>(at::cuda::getCurrentCUDABlasHandle());
+                e.ws     = at::cuda::getCUDABlasLtWorkspace();
+                e.live   = true;
+            }
+        }
+
         at::Tensor pre_x, pre_ctx, pre_add;
         const bool watch_inputs = (nanp_forwards == 0);
         if (watch_inputs) {
@@ -1890,6 +1941,44 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                             default: ++absent; break;
                         }
                     }
+                    // EVERY LANE'S GEMM IDENTITY, side by side. A shared stream
+                    // or a shared cuBLASLt handle between two live lanes means
+                    // a shared workspace, which is one GEMM writing scratch
+                    // another is reading.
+                    {
+                        const int dv = device.index();
+                        std::string rows;
+                        int collisions = 0;
+                        if (dv >= 0 && dv < kMaxDevs) {
+                            for (std::uint32_t a = 0; a < fb::kMaxLanes; ++a) {
+                                const auto& L = g_lane_gemm_state[dv][a];
+                                if (!L.live) continue;
+                                rows += fmt::format(" lane{}[stream={} lt={} ws={}]",
+                                                    a, L.stream, L.lt, L.ws);
+                                for (std::uint32_t b = a + 1; b < fb::kMaxLanes; ++b) {
+                                    const auto& M = g_lane_gemm_state[dv][b];
+                                    if (!M.live) continue;
+                                    if ((L.stream && L.stream == M.stream)
+                                        || (L.lt && L.lt == M.lt)
+                                        || (L.ws && L.ws == M.ws)) {
+                                        ++collisions;
+                                        spdlog::error("[nan-retry] GEMM STATE COLLISION: "
+                                                      "lane{} and lane{} share{}{}{}",
+                                                      a, b,
+                                                      L.stream == M.stream ? " STREAM" : "",
+                                                      L.lt     == M.lt     ? " LT-HANDLE" : "",
+                                                      L.ws     == M.ws     ? " WORKSPACE" : "");
+                                    }
+                                }
+                            }
+                        }
+                        spdlog::error("[nan-retry] GEMM STATE dev={}:{} — {}",
+                                      dv, rows.empty() ? " (none recorded)" : rows,
+                                      collisions ? "COLLISION ABOVE — shared cuBLASLt "
+                                                   "scratch between live lanes."
+                                                 : "all live lanes distinct.");
+                    }
+
                     spdlog::error("[nan-retry] DEVICE SCALE SCAN lane={}: {} intact, "
                                   "{} STALE, {} not cached.{} {}",
                                   li, intact, stale, absent,

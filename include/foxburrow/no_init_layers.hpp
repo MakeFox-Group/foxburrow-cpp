@@ -669,7 +669,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // GPU utilisation against bf16's 65%) those duplicates are not free; see
     // CrossAttentionImpl::forward for the caller that now hoists them.
     void quantize_act_(const torch::Tensor& x, at::Tensor& x_fp8, at::Tensor& x_scale) {
-        if (fp8_dynamic_) {
+        if (fp8_dynamic_.load()) {
             // True per-call dynamic activation scaling, computed ENTIRELY on
             // device. Used by loaders that install an already-quantised weight
             // from a checkpoint (Gemma 3, LTX DiT) rather than quantising a
@@ -766,7 +766,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     // goes false.
                     if (on_calib_frozen_) on_calib_frozen_();
                 }
-                else                          fp8_dynamic_ = true;
+                else                          fp8_dynamic_.store(true);
             }
         } else {
             // Built on the CURRENT stream every call, NOT cached on the module.
@@ -797,7 +797,23 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // act_scale_host_ as the pure observed maximum with exactly one writer,
             // makes the multiply idempotent by construction, and lets the headroom be
             // retuned without invalidating a cached calibration.
-            const float host_scale = load_act_scale_() * act_headroom_;
+            // VALIDATE THE PRODUCT, NOT JUST THE STORED VALUE.
+            //
+            // sane_act_scale_ checks what gets FROZEN, but the headroom
+            // multiply happens HERE, at use. Any stored scale above
+            // FLT_MAX/act_headroom is finite going in and inf coming out, and
+            // an inf x_scale with inv = 1/inf = 0 gives x_fp8 all zeros against
+            // an inf scale: 0 * inf = NaN out of this GEMM. Guarding only the
+            // stored value left exactly that gap open.
+            float host_scale = load_act_scale_() * act_headroom_;
+            if (!std::isfinite(host_scale) || host_scale <= 0.0f) {
+                // Unusable frozen scale: quantise dynamically for this call
+                // rather than emit NaN or zeros. Slower and correct.
+                auto qd = foxburrow::fp8::quantize_dynamic(x);
+                x_fp8   = qd.x_fp8;
+                x_scale = qd.scale;
+                return;
+            }
             x_scale = torch::full({1}, host_scale,
                 torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
             const float inv = host_scale > 0.0f ? 1.0f / host_scale : 1.0f;
@@ -1030,7 +1046,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // activation (an amax reduction) on top of the quantise pass it already does, and no
     // host sync. That is the trade: a few percent of one stage against a cliff that,
     // once a model calibrates on an unrepresentative first generation, is permanent.
-    void set_fp8_dynamic_act(bool on) { fp8_dynamic_ = on; if (on) set_calibrating_(false); }
+    void set_fp8_dynamic_act(bool on) { fp8_dynamic_.store(on); if (on) set_calibrating_(false); }
 
     // Apply a persisted (RAM) activation scale — skips calibration on an evicted+reloaded DiT.
     void set_fp8_act_scale(float s) {
@@ -1105,7 +1121,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // (E4M3 + per-tensor scale straight out of the checkpoint). Selects the
     // device-side dynamic activation scale, because the calibration pass that
     // normally establishes that scale never runs on this path.
-    void use_prequantized_fp8() { fp8_gemm_ = true; fp8_dynamic_ = true; }
+    void use_prequantized_fp8() { fp8_gemm_ = true; fp8_dynamic_.store(true); }
 
     /// Adopt pre-quantised NVFP4 weights and use the native Blackwell GEMM.
     /// `block_scale` must be passed in the layout it was STORED in (swizzled);
@@ -1300,7 +1316,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // at the top of this header for why atomic_ref satisfied only the first of those
     // and left the clone path a data race.
     CopyableAtomic<bool>  fp8_calibrating_{false};  // first-gen calibration in progress
-    bool  fp8_dynamic_     = false;   // per-call device-side activation scale
+    // ATOMIC for the same reason fp8_calibrating_ next to it is: this module is
+    // a SHARED per-card copy and this flag is WRITTEN FROM INSIDE A FORWARD
+    // (the freeze-failed branch does `fp8_dynamic_ = true`), so a peer lane
+    // reading it in quantize_act_ raced a plain bool. A 1-byte bool does not
+    // tear on x86, so the reader saw either the old or the new value and both
+    // are safe to act on -- unlike the 4-byte float next door, this one was
+    // benign in effect. It is still a data race on shared state, and the
+    // CopyableAtomic that fixes it is already in this file.
+    CopyableAtomic<bool>  fp8_dynamic_{false};   // per-call device-side activation scale
     CopyableAtomic<float> act_scale_host_{0.0f};   // RAM source of truth (eviction-safe)
     // Device-side running max used DURING calibration so no forward has to sync.
     //
@@ -1321,9 +1345,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // it), and concurrency only, which is why every sequential test passed.
     //
     // Indexed by fb::current_lane(), so each lane touches only its own slot and
-    // no ordering between them is needed. At the freeze the maximum is taken
-    // across all slots; a peer update that has not landed yet only makes the
-    // scale slightly smaller, which the headroom covers -- it cannot corrupt.
+    // no ordering between them is needed. That isolation is the whole point and
+    // it is now actually held: the freeze reads THIS lane's slot only. It used
+    // to take the max across all slots, which reached into buffers other
+    // streams were concurrently writing and handed back torn words -- see
+    // act_scale_observed_. Convergence to the global max is preserved by
+    // act_scale_host_ being a CAS store_max that every lane writes.
     torch::Tensor act_scale_dev_lane_[fb::kMaxLanes];
     // This lane's accumulator slot. current_lane() is thread-local and bounded by
     // kMaxLanes; anything past it shares the last slot, which is the pre-existing
@@ -1356,15 +1383,32 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (l >= fb::kMaxLanes) l = fb::kMaxLanes - 1;
         return act_scale_dev_lane_[l];
     }
-    // Max across every lane's accumulator. One sync, at the freeze.
+    // THIS LANE'S ACCUMULATOR ONLY. Never a peer's.
+    //
+    // This used to take the max across every lane's slot, which threw away the
+    // isolation the per-lane array exists to provide and reintroduced the race
+    // the comment above claims cannot happen. A peer lane runs
+    //     at::maximum_out(acc, acc, q.x_scale)
+    // into its own 4-byte buffer on its own stream while this loop reads that
+    // same buffer from a different stream with no event between them: a plain
+    // cross-stream data race on device memory. The read can return a torn word,
+    // i.e. an arbitrary bit pattern, and an arbitrary LARGE FINITE one passes
+    // the isfinite test, gets frozen, and then overflows to inf at use — the
+    // 0 * inf = NaN documented against act_scale_dev_lane_ above. It also reads
+    // the peer's `torch::Tensor` member while the peer may be assigning it.
+    //
+    // Nothing is lost by dropping the cross-lane max. act_scale_host_ is a
+    // CAS store_max with every lane as a writer, so each lane freezing on its
+    // OWN observation still converges to the global maximum — the peers
+    // contribute their own values when they freeze. The only difference is that
+    // a lane no longer reaches into memory another stream owns.
     [[nodiscard]] float act_scale_observed_() const {
-        float best = 0.0f;
-        for (const auto& t : act_scale_dev_lane_) {
-            if (!t.defined()) continue;
-            const float v = t.max().item<float>();
-            if (std::isfinite(v) && v > best) best = v;
-        }
-        return best;
+        std::uint32_t l = fb::current_lane();
+        if (l >= fb::kMaxLanes) l = fb::kMaxLanes - 1;
+        const auto& t = act_scale_dev_lane_[l];
+        if (!t.defined()) return 0.0f;
+        const float v = t.max().item<float>();
+        return std::isfinite(v) ? v : 0.0f;
     }
     // Copy-constructible by construction (std::function is), so Cloneable stays happy.
     std::function<void()> on_calib_frozen_;

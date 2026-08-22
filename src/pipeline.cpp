@@ -2034,7 +2034,26 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                     };
                     {
                         auto& tr2 = foxburrow::fp8::nan_trace();
-                        if (tr2.attn_bad_dev.defined()) {
+                        // ONLY WHEN THIS FORWARD IS AN ORIGIN. If the latent
+                        // arrived NaN (birthplace == the incoming latent, slot
+                        // -10000) then every attention layer downstream is NaN
+                        // too, the counters accumulate across all ~70 of them,
+                        // and q=314572800 says nothing except "the flood was
+                        // wide". 20 of 21 firings were that. Reporting it as
+                        // "q/k/v ARRIVED bad — the GEMMs feeding it are the
+                        // origin" was actively misleading: the GEMMs were fed a
+                        // poisoned latent, they did not originate anything.
+                        int bp = std::numeric_limits<int>::max();
+                        if (tr2.first_bad_dev.defined()) {
+                            try { bp = tr2.first_bad_dev.item<int>(); } catch (...) {}
+                        }
+                        const bool latent_already_bad = (bp <= -10000);
+                        if (latent_already_bad) {
+                            spdlog::error("[nan-retry] ATTENTION SCAN: skipped — the latent "
+                                          "arrived NaN, so every attention layer in this "
+                                          "forward is downstream of it. This forward is "
+                                          "AFTERMATH, not an origin.");
+                        } else if (tr2.attn_bad_dev.defined()) {
                             int a[4] = {0,0,0,0};
                             try {
                                 auto c = tr2.attn_bad_dev.to(at::kCPU);

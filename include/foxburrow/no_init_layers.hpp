@@ -1206,6 +1206,33 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool  fp8_calibrating() const { return load_calibrating_(); }
     float fp8_act_scale() const { return load_act_scale_(); }
 
+    // DIAGNOSTIC: does the per-lane cached DEVICE scale still hold what we
+    // wrote into it? This is the direct test for the staleness the stage-epoch
+    // guard exists to prevent -- the handle stays valid-looking while the bytes
+    // underneath are reissued, so the only way to know is to read the device
+    // value back and compare it with the value we recorded writing.
+    //
+    // Returns: 1 intact, 0 MISMATCHED (stale/garbage), -1 nothing cached for
+    // this lane. Costs a 4-byte D2H and a sync, so failure paths only.
+    int fp8_dev_scale_intact(std::uint32_t li) const {
+        if (li >= fb::kMaxLanes) return -1;
+        const auto& t = x_scale_dev_lane_[li];
+        if (!t.defined() || t.numel() == 0) return -1;
+        float dev = 0.0f;
+        try { dev = t.to(torch::kCPU).item<float>(); } catch (...) { return 0; }
+        const float want = x_scale_cached_val_[li];
+        if (!std::isfinite(dev) || dev != want) return 0;
+        return 1;
+    }
+    float fp8_dev_scale_value(std::uint32_t li) const {
+        if (li >= fb::kMaxLanes) return std::numeric_limits<float>::quiet_NaN();
+        const auto& t = x_scale_dev_lane_[li];
+        if (!t.defined() || t.numel() == 0)
+            return std::numeric_limits<float>::quiet_NaN();
+        try { return t.to(torch::kCPU).item<float>(); }
+        catch (...) { return std::numeric_limits<float>::quiet_NaN(); }
+    }
+
     // Thin named accessors over the CopyableAtomic members. These are what the rest of
     // the class calls; the atomicity and the Cloneable-safe copy both live in the type.
     float load_act_scale_()   const { return act_scale_host_.load(); }

@@ -1790,6 +1790,59 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                       : "WEIGHTS CLEAN — NOT a torn weight read; "
                                         "look at activations/inputs.");
                     (void)r_nan;
+
+                    // THE INPUTS. The retry re-runs forward() with these exact
+                    // tensors, so if any of them were NaN every retry would be
+                    // NaN too -- they recover, so this should come back clean.
+                    // Measured rather than assumed, because the last three
+                    // hypotheses died on things that "obviously" held.
+                    const auto nan_in = [](const at::Tensor& t) -> int {
+                        if (!t.defined() || t.numel() == 0) return -1;
+                        try { return at::any(at::isnan(t.to(at::kFloat))).item<bool>() ? 1 : 0; }
+                        catch (...) { return -1; }
+                    };
+                    spdlog::error("[nan-retry] INPUT SCAN: x={} t={} context={} "
+                                  "added_cond={} (1=has NaN, 0=clean, -1=absent)",
+                                  nan_in(x_batched), nan_in(t_batched),
+                                  nan_in(context_batch), nan_in(added_cond_batch));
+
+                    // THE PER-LANE CACHED DEVICE SCALE. This is the direct test
+                    // for the staleness the stage epoch was added to prevent:
+                    // read the device value back and compare it against the
+                    // value we recorded writing. A mismatch means the bytes
+                    // were reissued under a live handle and the epoch guard is
+                    // not covering every path.
+                    const std::uint32_t li = fb::current_lane();
+                    int intact = 0, stale = 0, absent = 0;
+                    float bad_dev = 0.0f, bad_want = 0.0f;
+                    std::string bad_layer;
+                    for (auto& m : unet->named_modules()) {
+                        auto* l = dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get());
+                        if (l == nullptr || !l->is_fp8()) continue;
+                        switch (l->fp8_dev_scale_intact(li)) {
+                            case 1: ++intact; break;
+                            case 0:
+                                ++stale;
+                                if (bad_layer.empty()) {
+                                    bad_layer = m.key();
+                                    bad_dev   = l->fp8_dev_scale_value(li);
+                                    bad_want  = l->fp8_act_scale();
+                                }
+                                break;
+                            default: ++absent; break;
+                        }
+                    }
+                    spdlog::error("[nan-retry] DEVICE SCALE SCAN lane={}: {} intact, "
+                                  "{} STALE, {} not cached.{} {}",
+                                  li, intact, stale, absent,
+                                  bad_layer.empty()
+                                      ? std::string()
+                                      : fmt::format(" first='{}' device={} host={}",
+                                                    bad_layer, bad_dev, bad_want),
+                                  stale ? "STALE DEVICE SCALE — the cached scalar "
+                                          "was reissued under a live handle."
+                                        : "scales intact — the activation scale "
+                                          "is not the corruption.");
                 }
                 if (again.defined()) model_out = again;
                 if (!still) break;

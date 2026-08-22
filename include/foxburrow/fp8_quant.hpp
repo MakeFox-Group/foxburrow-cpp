@@ -83,6 +83,11 @@ struct NanTrace {
     // any. Makes the fp16 saturation a POSITIVE observation instead of an
     // absence of NaN, which is all a clean run would otherwise show.
     at::Tensor sat_count_dev;
+    // Four independent flags around the attention product: [0]=q [1]=k [2]=v
+    // [3]=SDPA output. No ordering, just "was this tensor non-finite", so the
+    // report can say which one went bad FIRST without relying on inference from
+    // which promoted linear happened to be flagged.
+    at::Tensor attn_bad_dev;
 
     void note_order(int idx, const void* who) {
         if (idx >= 0 && static_cast<std::size_t>(idx) < order.size()) order[idx] = who;

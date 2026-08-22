@@ -1729,13 +1729,12 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 tr.first_bad_dev    = at::empty({1}, x_batched.options().dtype(at::kInt));
                 tr.first_bad_in_dev = at::empty({1}, x_batched.options().dtype(at::kInt));
             }
-            if (!tr.sat_count_dev.defined() || tr.sat_count_dev.device() != x_batched.device())
-                tr.sat_count_dev = at::empty({2}, x_batched.options().dtype(at::kInt));
+            if (!tr.attn_bad_dev.defined() || tr.attn_bad_dev.device() != x_batched.device())
+                tr.attn_bad_dev = at::zeros({4}, x_batched.options().dtype(at::kInt));
+            tr.attn_bad_dev.zero_();
             tr.first_bad_dev.fill_(std::numeric_limits<int>::max());
             tr.first_bad_in_dev.fill_(std::numeric_limits<int>::max());
-            // [0] counts, so zero; [1] is an atomicMin target, so seed high.
-            tr.sat_count_dev.index_put_({0}, 0);
-            tr.sat_count_dev.index_put_({1}, std::numeric_limits<int>::max());
+
             tr.armed.store(true, std::memory_order_relaxed);
         }
 
@@ -2035,23 +2034,23 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                     };
                     {
                         auto& tr2 = foxburrow::fp8::nan_trace();
-                        if (tr2.sat_count_dev.defined()) {
-                            int nsat = 0, slot = std::numeric_limits<int>::max();
+                        if (tr2.attn_bad_dev.defined()) {
+                            int a[4] = {0,0,0,0};
                             try {
-                                auto c = tr2.sat_count_dev.to(at::kCPU);
-                                nsat = c[0].item<int>();
-                                slot = c[1].item<int>();
+                                auto c = tr2.attn_bad_dev.to(at::kCPU);
+                                for (int i = 0; i < 4; ++i) a[i] = c[i].item<int>();
                             } catch (...) {}
-                            if (nsat > 0)
-                                spdlog::error("[nan-retry] fp16 SATURATION: {} inf elements "
-                                              "clamped this forward, earliest at block slot "
-                                              "{} — an overflow WAS caught and bounded.",
-                                              nsat, slot);
-                            else
-                                spdlog::error("[nan-retry] fp16 SATURATION: none — no inf "
-                                              "was produced in the block stack, so the "
-                                              "clamp is not what stood between this forward "
-                                              "and a NaN.");
+                            spdlog::error("[nan-retry] ATTENTION SCAN: non-finite elements — "
+                                          "q={} k={} v={} SDPA-out={}. {}",
+                                          a[0], a[1], a[2], a[3],
+                                          (a[0] || a[1] || a[2])
+                                            ? "q/k/v ARRIVED bad — the attention product is "
+                                              "not the origin, the GEMMs feeding it are."
+                                            : (a[3] ? "q, k and v are all finite and the SDPA "
+                                                      "OUTPUT is not — flash attention "
+                                                      "produced this."
+                                                    : "attention is entirely clean this "
+                                                      "forward; the NaN is elsewhere."));
                         }
                     }
                     spdlog::error("[nan-retry] INPUT SCAN: x={} t={} context={} "

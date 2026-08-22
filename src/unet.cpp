@@ -342,6 +342,22 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
     //
     // This is the same discipline that caught the fp16 saturation clamp being
     // dead: measure the mechanism, not the absence of the symptom.
+    // MEASURE q, k, v AND THE OUTPUT DIRECTLY.
+    //
+    // The claim "q/k/v were finite and SDPA produced the NaN" was INFERRED from
+    // to_q/to_k/to_v going unflagged through the promoted-linear detector. That
+    // is not the same as checking them, and the backend census has already shown
+    // one inference from this bug to be wrong (the math fallback is never
+    // selected -- flash is, 100% of calls). So check the tensors themselves.
+    {
+        auto& tr = foxburrow::fp8::nan_trace();
+        if (tr.armed.load(std::memory_order_relaxed) && tr.attn_bad_dev.defined()) {
+            foxburrow::fp8::count_nonfinite(q, tr.attn_bad_dev, 0);
+            foxburrow::fp8::count_nonfinite(k, tr.attn_bad_dev, 1);
+            foxburrow::fp8::count_nonfinite(v, tr.attn_bad_dev, 2);
+        }
+    }
+
     {
         static std::atomic<long> sdp_choice[8]{};
         static std::atomic<long> sdp_calls{0};
@@ -363,6 +379,12 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
 
     auto out = at::scaled_dot_product_attention(
         q, k, v, /*attn_mask=*/{}, /*dropout_p=*/0.0, /*is_causal=*/false);
+
+    {
+        auto& tr = foxburrow::fp8::nan_trace();
+        if (tr.armed.load(std::memory_order_relaxed) && tr.attn_bad_dev.defined())
+            foxburrow::fp8::count_nonfinite(out, tr.attn_bad_dev, 3);
+    }
 
     out = out.transpose(1, 2).contiguous().view({B, Tq, H * D});
     return to_out->forward(out);

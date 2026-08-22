@@ -383,6 +383,9 @@ namespace foxburrow::fp8 {
 namespace {
 // Count non-finite elements and remember the LOWEST slot that had any. Two
 // ints: [0] = total non-finite seen this forward, [1] = first slot (atomicMin).
+// NON-FINITE = inf OR NaN, counted into out[slot]. Each slot is an INDEPENDENT
+// counter, so several tensors can be checked in one forward and the report can
+// say which of them went bad rather than only which was lowest-indexed.
 template <typename T>
 __global__ void count_nonfinite_kernel(const T* __restrict__ x, int64_t n,
                                        int slot, int* __restrict__ out) {
@@ -390,14 +393,11 @@ __global__ void count_nonfinite_kernel(const T* __restrict__ x, int64_t n,
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
         const float v = widen(x[i]);
-        if (isinf(v)) ++local;      // isinf, not isnan: clamp bounds inf only
+        if (!isfinite(v)) ++local;
     }
     for (int off = 16; off > 0; off >>= 1)
         local += __shfl_down_sync(0xffffffffu, local, off);
-    if ((threadIdx.x & 31) == 0 && local > 0) {
-        atomicAdd(out, local);
-        atomicMin(out + 1, slot);
-    }
+    if ((threadIdx.x & 31) == 0 && local > 0) atomicAdd(out + slot, local);
 }
 }  // namespace
 

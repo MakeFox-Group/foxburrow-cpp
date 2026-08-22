@@ -854,12 +854,45 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // between them is required. Costs 4 bytes per lane per layer —
             // ~7.5 KB per card at 630 linears and three lanes — and duplicates
             // no weights.
+            //
+            // REBUILT EVERY STAGE, and this is the NaN.
+            //
+            // This tensor is allocated under whatever LifetimeScope is active,
+            // and the runner makes Lifetime::Transient the default for
+            // everything a stage allocates. Transient is documented as "reset
+            // to empty at the stage boundary". So after the boundary the cached
+            // handle is STILL defined(), STILL on the right device and STILL
+            // carrying the right cached value -- while the four bytes under it
+            // have been handed to another allocation. Every check here passed
+            // and the GEMM read someone else's memory as its activation scale.
+            //
+            // That is the whole shape of the bug:
+            //   * fp8 only        nothing else caches a device scalar per lane.
+            //   * multilane only  solo, the freed bytes are not reclaimed by
+            //                     anyone, so the stale read still returns the
+            //                     right number. A co-tenant is what turns it
+            //                     into garbage -- no cross-lane race required,
+            //                     which is why peers-in-module was always 0.
+            //   * step 0          the first forward after a boundary is exactly
+            //                     when the band has just been reset, in both
+            //                     the base and the hires stage.
+            //   * weights clean   measured at the failure: 630 layers, zero NaN
+            //                     in weight_fp8 or weight_scale. It was never
+            //                     the weights.
+            //
+            // Comparing the stage epoch costs one relaxed atomic load per
+            // promoted linear and rebuilds 630 four-byte tensors per stage
+            // instead of ~25,000 per generation, so the allocation win this
+            // cache exists for is kept.
             {
                 std::uint32_t li = fb::current_lane();
                 if (li >= fb::kMaxLanes) li = fb::kMaxLanes - 1;
+                const std::uint64_t epoch = fb::stage_epoch();
                 auto& cached = x_scale_dev_lane_[li];
                 if (!cached.defined() || cached.device() != x.device()
-                    || x_scale_cached_val_[li] != host_scale) {
+                    || x_scale_cached_val_[li] != host_scale
+                    || x_scale_epoch_[li] != epoch) {
+                    x_scale_epoch_[li] = epoch;
                     cached = torch::full({1}, host_scale,
                         torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
                     x_scale_cached_val_[li] = host_scale;
@@ -1419,6 +1452,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // its use: it was a 4-byte allocation per linear per forward.
     torch::Tensor x_scale_dev_lane_[fb::kMaxLanes];
     float         x_scale_cached_val_[fb::kMaxLanes]{};
+    // Stage epoch the cached tensor was built in. Zero-init never matches a
+    // live epoch (fb::stage_epoch starts at 1), so the first use always builds.
+    std::uint64_t x_scale_epoch_[fb::kMaxLanes]{};
     // This lane's accumulator slot. current_lane() is thread-local and bounded by
     // kMaxLanes; anything past it shares the last slot, which is the pre-existing
     // convention elsewhere in the allocator and is safe here (a shared slot is

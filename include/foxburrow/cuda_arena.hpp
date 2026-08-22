@@ -190,6 +190,22 @@ void set_slot_occupancy_authority(
 void          set_lane(std::uint32_t lane) noexcept;
 std::uint32_t current_lane() noexcept;
 
+// STAGE EPOCH — bumped once per stage boundary, by the runner's trace bracket.
+//
+// Anything that CACHES a device tensor across calls must compare this and
+// rebuild when it moves. Lifetime::Transient is "reset to empty at the stage
+// boundary", so a cached Transient tensor is still `defined()`, still on the
+// right device and still holding the right cached VALUE after the boundary --
+// while the bytes underneath have been handed to someone else. None of the
+// usual validity checks can see that.
+//
+// This is what the fp8 frozen activation-scale cache was doing
+// (x_scale_dev_lane_ in no_init_layers.hpp), and it is why that NaN needed
+// peers: solo, nothing else claims the freed four bytes so the stale read still
+// returns the right number, and only a co-tenant turns it into garbage.
+void          bump_stage_epoch() noexcept;
+std::uint64_t stage_epoch() noexcept;
+
 // WHAT EACH LANE IS DOING, for failure reports only.
 //
 // The SDXL NaN is confirmed cross-lane (214 generations at one lane produced 0

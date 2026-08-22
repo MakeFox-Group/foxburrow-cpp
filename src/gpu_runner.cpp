@@ -615,6 +615,11 @@ void GpuRunner::loop() {
                                  std::string fam, std::size_t px)
                         : dev(d), lane(l), family(std::move(fam)), pixels(px) {
                         fb::set_lane(l);
+                        // NEW STAGE => the transient band was reset, so every
+                        // device tensor cached across calls is now pointing at
+                        // bytes the arena may have given to someone else. See
+                        // fb::stage_epoch.
+                        fb::bump_stage_epoch();
                         // Start this stage's weight attribution empty. Same
                         // thread as the pins it will collect and the read in
                         // the destructor -- see stage_attrib_reset.

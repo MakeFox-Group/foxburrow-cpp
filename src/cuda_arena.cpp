@@ -175,6 +175,15 @@ void set_slot_occupancy_authority(
 void          set_lane(std::uint32_t lane) noexcept { t_lane = lane; }
 std::uint32_t current_lane() noexcept { return t_lane; }
 
+// Process-wide, not per lane: the stage boundary resets every lane's transient
+// band, and a cache that spans lanes (one per module, indexed by lane) has to
+// invalidate all of its slots when any boundary passes. Relaxed is enough --
+// this only ever needs to CHANGE, and the read and the bump are separated by a
+// whole stage.
+namespace { std::atomic<std::uint64_t> g_stage_epoch{1}; }
+void          bump_stage_epoch() noexcept { g_stage_epoch.fetch_add(1, std::memory_order_relaxed); }
+std::uint64_t stage_epoch()      noexcept { return g_stage_epoch.load(std::memory_order_relaxed); }
+
 // See the note in cuda_arena.hpp. One small string per (device, lane), written
 // at stage boundaries and read only on a failure, so the mutex is never on a
 // hot path.

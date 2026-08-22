@@ -229,15 +229,34 @@ namespace {
 // host_bytes(), no device copy, budgeted and LRU'd like everything else. Its name says
 // LoRA because that was its first user; the shape is generic.
 //
-// KEYED BY ARCH as well as content, and the bf16 master is deliberately LEFT IN PLACE.
-// A burrow can be mixed: maltose has a 3090 Ti (sm_86, no fp8 tensor cores) beside
-// Blackwell cards. Those cards never look this up and never write it -- they load the
-// bf16 master exactly as before -- so replacing the UNet's master with an fp8 one would
-// have broken that card the first time a peer captured.
-ContentKey unet_fp8_key(const ContentKey& base, int arch) {
+// NOT KEYED BY ARCH. It was, and the reason given no longer existed:
+//
+//     "the bf16 master is deliberately LEFT IN PLACE. A burrow can be mixed: maltose
+//      has a 3090 Ti (sm_86, no fp8 tensor cores) beside Blackwell cards. Those cards
+//      never look this up and never write it -- they load the bf16 master exactly as
+//      before."
+//
+// The bf16 master is not left in place any more -- see "THE bf16 MASTER GOES" further
+// down, which drops it once the fp8 form exists so the model does not own its weights
+// twice. An sm_86 card therefore already restores the fp8 bag and expands it with
+// expand_fp8_to_dense; `expand_after_load` in materialise() is that path. It was not
+// reading a bf16 master, it was looking up an arch key that nothing ever writes (only
+// cards WITH fp8 tensor cores promote), missing, and falling through.
+//
+// THE BITS ARE ARCHITECTURE-INDEPENDENT. quantize_to_fp8 is a per-row or per-tensor
+// absmax, a divide, a clamp and a cast to e4m3. amax is a max, which is exact and
+// order-independent -- unlike a float sum, it cannot vary with reduction order -- and
+// the rest is elementwise IEEE. Two cards handed the same checkpoint produce the same
+// bytes. Keying by arch made every card in a mixed burrow quantise and store its own
+// identical copy.
+//
+// The activation CALIBRATION cache keeps its arch, and that asymmetry is deliberate:
+// those scales come from observing real forwards, whose matmuls genuinely can differ
+// between architectures. Weights are computed, activations are measured.
+ContentKey unet_fp8_key(const ContentKey& base) {
     ContentKey k;
     k.ref  = base.ref;   // same family + subkind => same pool, same evict priority class
-    k.hash = payload_hash_of(base.hash.digest.hex() + ":fp8:" + std::to_string(arch));
+    k.hash = payload_hash_of(base.hash.digest.hex() + ":fp8");
     return k;
 }
 int arch_of(const torch::Device& dev) {
@@ -387,7 +406,7 @@ void install_fp8_calibration(torch::nn::Module& m, const SdxlTuning& st,
 std::size_t unet_fp8_master_bytes(const ContentKey& clean_key,
                                   const torch::Device& dev) {
     if (!dev.is_cuda()) return 0;
-    if (auto w = fp8_master_of(unet_fp8_key(clean_key, arch_of(dev))))
+    if (auto w = fp8_master_of(unet_fp8_key(clean_key)))
         return w->bytes();
     return 0;
 }
@@ -451,7 +470,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const bool card_does_fp8 = dev.is_cuda() && foxburrow::fp8::has_fp8_tensorcores(dev);
     const bool want_fp8 = dev.is_cuda() && st_.fp8_enabled && card_does_fp8;
     std::shared_ptr<const Weights> fp8_master;
-    const ContentKey fp8_key = unet_fp8_key(this->key(), arch_of(dev));
+    const ContentKey fp8_key = unet_fp8_key(this->key());
 
     // A CARD WITHOUT fp8 TENSOR CORES STILL HAS TO LOAD.
     //
@@ -480,7 +499,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // process rather than one per card.
         if (!fp8_master) {
             const foxburrow::fp8w::WeightId wid{
-                this->key().hash.digest.hex(), "unet", arch_of(dev),
+                this->key().hash.digest.hex(), "unet",
                 calib_policy_fingerprint(st_)};
             if (auto disk = foxburrow::fp8w::load(
                     wid, "unet-fp8:" + label_, /*prefix=*/"", dtype_)) {
@@ -701,7 +720,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 // baked variants; it evicts, and this does not.
                 if (bake_sig_.empty()) {
                     const foxburrow::fp8w::WeightId wid{
-                        this->key().hash.digest.hex(), "unet", arch_of(dev),
+                        this->key().hash.digest.hex(), "unet",
                         calib_policy_fingerprint(st_)};
                     foxburrow::fp8w::save_async(wid, cap);
                 }

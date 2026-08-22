@@ -503,32 +503,39 @@ std::uint64_t CardResidency::tenant_generation(TenantId t) const {
                               "(rename bumps the slot only) — expected",
                               device_, tenant, led, slot);
             }
-            // LEDGER-UNKNOWN FALLS TO THE SLOT (run210 prod NaN, 06:57:56):
-            // a tenant the ledger never saw minted under its name answers
-            // generation 0 — indistinguishable from "known, never changed" —
-            // and the replaced-weights guard went blind exactly when a slot
-            // refill had bumped the real generation. The [derive-ab] line
-            // fired 7 s before the NaN context. For an unknown tenant the
-            // slot's counter is the only honest answer; the ledger keeps
-            // authority for every tenant it actually knows.
-            if (led == 0 && slot != 0) return slot;
-            // AND THE SAME ARGUMENT WHENEVER THE SLOT IS AHEAD.
+            // THE ANSWER IS THE HIGHER OF THE TWO. Not "the ledger, with
+            // exceptions" — that is what this was, and the exceptions had eaten
+            // the rule.
             //
-            // led == 0 was the only case handled, but the observed failure is
-            // led == 1: the Ledger mints a tenant at generation 1 and
-            // mark_refilled only runs on the wholesale refill mirror, so a slot
-            // RENAME (which bumps the slot's own counter) never reaches it.
-            // Measured on glucose: 'unet-fp8:novaFurryXL_V160' ledger=1 slot=3,
-            // 'novaFurryXL_V160.clip_g' ledger=1 slot=2 — the Ledger frozen at
-            // its mint value while the slot had been refilled twice over.
+            // The mirror into the Ledger is LOSSY BY CONSTRUCTION and cannot be
+            // made otherwise: mark_refilled runs only on the wholesale refill
+            // mirror, while WeightSlot::rename() bumps the slot's own counter
+            // and deliberately does NOT tell the Ledger, because the bytes kept
+            // their tenant and a rename is not a refill in the Ledger's terms.
+            // So the Ledger legitimately sits behind, and every attempt to call
+            // one side authoritative has had to grow a special case:
             //
-            // Returning the stale 1 makes TenancyPins::release compare 1 against
-            // 1 and conclude nothing moved, so the "PINNED TENANT WAS REFILLED"
-            // guard is blind for precisely the tenants that DO get refilled —
-            // which is why it has never once fired despite [fb-slot] REFILL
-            // lines in the same log. A refill only ever bumps UP, so the higher
-            // of the two is the honest answer and the lower is a missed mirror.
-            if (slot > led) return slot;
+            //   led == 0  a tenant the Ledger never saw answers 0, which is
+            //             indistinguishable from "known, never changed" (run210
+            //             prod NaN, 06:57:56 — the replaced-weights guard went
+            //             blind exactly when a slot refill had bumped the real
+            //             generation, and [derive-ab] fired 7 s before it).
+            //   led == 1  the Ledger mints at 1 and stays there. Measured here:
+            //             'unet-fp8:novaFurryXL_V160' ledger=1 slot=3,
+            //             'novaFurryXL_V160.clip_g' ledger=1 slot=2. Returning
+            //             the stale 1 makes TenancyPins::release compare 1 to 1,
+            //             conclude nothing moved, and leave the "PINNED TENANT
+            //             WAS REFILLED" guard blind for precisely the tenants
+            //             that DO get refilled — which is why it had never once
+            //             fired despite [fb-slot] REFILL lines in the same log.
+            //
+            // Both are the same fact: a counter that only ever bumps UP is
+            // safe to read as a maximum, and the lower side is a missed mirror
+            // rather than evidence of anything. The three branches this
+            // replaced already computed exactly max(led, slot) in every case;
+            // saying so directly is what stops the next special case being
+            // bolted on.
+            return std::max(led, slot);
         }
         return led;
     }

@@ -40,7 +40,7 @@ std::string safe(std::string s) {
 // copied between hosts, a truncated hash, a collision in the shortened name --
 // all of them fail this check rather than loading someone else's weights.
 constexpr const char* kMagic   = "foxburrow-fp8-weights";
-constexpr const char* kVersion = "1";
+constexpr const char* kVersion = "2";
 
 }  // namespace
 
@@ -147,7 +147,6 @@ std::filesystem::path weight_path(const WeightId& id) {
     if (d.empty()) return {};
     std::string stem = "fp8w-" + safe(id.content);
     if (!id.variant.empty()) stem += "-" + safe(id.variant);
-    stem += "-sm" + std::to_string(id.arch);
     if (!id.policy.empty()) stem += "-" + safe(id.policy);
     return d / (stem + ".safetensors");
 }
@@ -173,7 +172,6 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
         };
         if (!want("fb_magic", kMagic) || !want("fb_version", kVersion)
             || !want("fb_content", id.content) || !want("fb_variant", id.variant)
-            || !want("fb_arch", std::to_string(id.arch))
             || !want("fb_policy", id.policy)) {
             spdlog::warn("[fp8w] {} exists but its identity does not match — ignoring",
                          p.filename().string());
@@ -303,7 +301,6 @@ bool save(const WeightId& id, const Weights& w) {
         {"fb_version", kVersion},
         {"fb_content", id.content},
         {"fb_variant", id.variant},
-        {"fb_arch",    std::to_string(id.arch)},
         {"fb_policy",  id.policy},
     };
 

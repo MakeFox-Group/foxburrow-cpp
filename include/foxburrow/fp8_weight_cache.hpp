@@ -19,24 +19,30 @@
 // load_module_from_weights does not care where a Weights bag came from. See
 // safetensors_writer.hpp.
 //
-// KEYED BY CONTENT, ARCH AND POLICY.
+// KEYED BY CONTENT AND POLICY. NOT BY ARCH.
 //
 // Content, so renaming a checkpoint keeps the entry and editing one byte of it
 // can never find the stale one.
 //
-// Arch, matching unet_fp8_key. The e4m3 BITS are architecture-independent and
-// in principle one file could serve every card; the arch stays in the key
-// because that is what the in-RAM pool is already keyed by, and having the two
-// levels disagree about identity is a worse bug than storing a file twice.
-// Revisit together or not at all.
+// NOT arch, because the e4m3 bits do not depend on it. quantize_to_fp8 is an
+// absmax, a divide, a clamp and a cast: amax is a max, which is exact and
+// order-independent (unlike a float sum it cannot vary with reduction order),
+// and the rest is elementwise IEEE. Two cards handed one checkpoint produce the
+// same bytes, so one file serves sm_86, sm_89 and sm_120 alike -- which is what
+// makes this useful on a mixed burrow instead of storing N identical copies.
+// unet_fp8_key drops arch for the same reason and the two levels agree.
 //
-// Policy, which unet_fp8_key does NOT include -- and that is a latent bug in the
-// RAM pool, recorded here because this cache must not inherit it. Flip
-// fp8_per_channel and the same key returns a bag quantised the other way:
-// per-channel stores a weight_scale_res the per-tensor form has no shell slot
-// for, so the restore silently drops it and every promoted GEMM loses its
-// per-row correction. On disk that survives restarts, so the policy is in the
-// key here.
+// The activation CALIBRATION cache DOES keep its arch, and the asymmetry is the
+// point: those scales come from observing real forwards, whose matmuls can
+// genuinely differ between architectures. Weights are computed; activations are
+// measured.
+//
+// Policy, which unet_fp8_key does NOT include -- a latent bug in the RAM pool
+// that this cache must not inherit. Flip fp8_per_channel and the same key
+// returns a bag quantised the other way: per-channel stores a weight_scale_res
+// the per-tensor shell has no slot for, so the restore silently drops it and
+// every promoted GEMM loses its per-row correction. In RAM that lasts until
+// eviction; on disk it would outlive restarts.
 
 #include <c10/core/ScalarType.h>
 
@@ -79,7 +85,6 @@ void configure(bool enabled, std::size_t budget_bytes);
 struct WeightId {
     std::string content;   // checkpoint sha256 hex, or the content key's digest
     std::string variant;   // which component: "unet", "dit", ...
-    int         arch = 0;  // sm major*10+minor, as unet_fp8_key uses
     std::string policy;    // promotion policy fingerprint, e.g. "pc=1,ffn=1"
 };
 

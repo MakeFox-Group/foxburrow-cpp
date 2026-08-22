@@ -375,6 +375,7 @@ add_library(foxburrow_core STATIC
     src/anima_pipeline.cpp
     src/s3_dit.cpp
     src/safetensors.cpp
+    src/safetensors_writer.cpp
     src/sdxl_checkpoint_loader.cpp
     src/weights.cpp
     src/pinned_staging.cpp
@@ -498,6 +499,18 @@ target_link_libraries(layout_check PRIVATE
     Threads::Threads
 )
 target_compile_options(layout_check PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
+# st_roundtrip — acceptance for the safetensors writer, read back through the
+# tree's own reader. HOST-ONLY, default target, same reasoning as layout_check.
+add_executable(st_roundtrip tools/st_roundtrip.cpp)
+target_link_libraries(st_roundtrip PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(st_roundtrip PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 

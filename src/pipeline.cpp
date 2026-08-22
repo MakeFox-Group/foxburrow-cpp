@@ -1652,6 +1652,33 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             ~FwdMark() { c.fetch_sub(1, std::memory_order_acq_rel); }
         } fwd_mark(unet->in_forward);
         if (fwd_mark.peers > nanp_peak_peers) nanp_peak_peers = fwd_mark.peers;
+
+        // DID THE INPUTS CHANGE UNDER THE FORWARD?
+        //
+        // The INPUT SCAN in the retry block reads them AFTER the forward has
+        // returned and finds them clean -- but that is exactly the trap the
+        // original "all 1050 params are clean" sweep fell into. A tensor whose
+        // memory is still being WRITTEN while we read it reads perfectly clean
+        // once the writer lands, and the retry then sees the finished data and
+        // recovers. Every property of this bug is consistent with a torn read
+        // of an input that an upstream producer had not finished handing over.
+        //
+        // Snapshotting is cheap because it is taken ONLY on the first forward
+        // of a segment, which is the only place this has ever failed: one
+        // reduction over each input, no clone, no host sync here.
+        at::Tensor pre_x, pre_ctx, pre_add;
+        const bool watch_inputs = (nanp_forwards == 0);
+        if (watch_inputs) {
+            const auto sig = [](const at::Tensor& t) {
+                return (t.defined() && t.numel())
+                           ? t.to(at::kFloat).abs().sum()
+                           : at::Tensor();
+            };
+            pre_x   = sig(x_batched);
+            pre_ctx = sig(context_batch);
+            pre_add = sig(added_cond_batch);
+        }
+
         auto model_out = ([&]{ return unet->forward(x_batched, t_batched, context_batch,
                                        added_cond_batch, /*cache=*/&deepcache); })();
         if (nanp_forwards == 0) {
@@ -1805,6 +1832,37 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                   "added_cond={} (1=has NaN, 0=clean, -1=absent)",
                                   nan_in(x_batched), nan_in(t_batched),
                                   nan_in(context_batch), nan_in(added_cond_batch));
+
+                    // THE ONE THAT A POST-HOC SCAN CANNOT ANSWER: did the input
+                    // memory CHANGE while the forward was reading it? Compare
+                    // the reduction taken before the forward with the same
+                    // reduction now. Equal => the inputs were stable and the
+                    // corruption is genuinely inside the network. DIFFERENT =>
+                    // an upstream producer was still writing into them, the
+                    // forward read torn data, and the retry recovered simply
+                    // because by then the write had landed.
+                    if (watch_inputs && pre_x.defined()) {
+                        const auto cmp = [](const at::Tensor& before, const at::Tensor& t) {
+                            if (!before.defined() || !t.defined() || !t.numel()) return -1;
+                            try {
+                                const double a = before.item<double>();
+                                const double b = t.to(at::kFloat).abs().sum().item<double>();
+                                if (!std::isfinite(a) || !std::isfinite(b)) return 2;
+                                return (a == b) ? 0 : 1;
+                            } catch (...) { return -1; }
+                        };
+                        const int dx = cmp(pre_x,   x_batched);
+                        const int dc = cmp(pre_ctx, context_batch);
+                        const int da = cmp(pre_add, added_cond_batch);
+                        spdlog::error("[nan-retry] INPUT MUTATION CHECK: x={} context={} "
+                                      "added_cond={} (0=unchanged, 1=CHANGED UNDER THE "
+                                      "FORWARD, 2=non-finite, -1=n/a). {}",
+                                      dx, dc, da,
+                                      (dx == 1 || dc == 1 || da == 1)
+                                          ? "TORN INPUT — an upstream producer was still "
+                                            "writing; this is a stage-handoff ordering hole."
+                                          : "inputs were stable across the forward.");
+                    }
 
                     // THE PER-LANE CACHED DEVICE SCALE. This is the direct test
                     // for the staleness the stage epoch was added to prevent:

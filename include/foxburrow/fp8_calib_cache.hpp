@@ -31,6 +31,21 @@
 
 namespace foxburrow::fp8 {
 
+// SMALLEST ACTIVATION SCALE WORTH PERSISTING.
+//
+// The stored value is amax/448, so a real fp16 activation of O(1..100) gives
+// ~0.002..0.2. Anything far below that did not observe a real activation, and
+// below ~1e-38 it is actively destructive: 1/(s * headroom) overflows FLT_MAX
+// and becomes inf, after which every ZERO element of the activation quantises
+// as 0 * inf = NaN. Measured on this box, one cache file held 8.83e-43 and
+// 1.68e-43 among 636 layers and poisoned that checkpoint on every load.
+//
+// 1e-6 matches kMinSaneActScale on the freeze side (it needs amax < 4.5e-04 to
+// trigger, which no real layer produces), so the two ends agree on what counts
+// as a calibration.
+inline constexpr float kMinPersistedActScale = 1e-6f;
+
+
 // Where the cache lives. Set once by main() from [dirs] cache; defaults to
 // <checkpoints>/../cache if the INI does not say.
 void set_calib_cache_dir(std::filesystem::path dir);

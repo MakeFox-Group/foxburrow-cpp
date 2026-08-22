@@ -806,7 +806,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // an inf scale: 0 * inf = NaN out of this GEMM. Guarding only the
             // stored value left exactly that gap open.
             float host_scale = load_act_scale_() * act_headroom_;
-            if (!std::isfinite(host_scale) || host_scale <= 0.0f) {
+            // GUARD inv, NOT JUST host_scale. host_scale stays finite for a
+            // denormal scale (8.83e-43 * 8 = 7.06e-42) while its reciprocal
+            // overflows to inf, and inf is what reaches the quantise kernel.
+            const float inv_probe = host_scale > 0.0f ? 1.0f / host_scale : 0.0f;
+            if (!std::isfinite(host_scale) || host_scale <= 0.0f ||
+                !std::isfinite(inv_probe) || inv_probe <= 0.0f) {
                 // Unusable frozen scale: quantise dynamically for this call
                 // rather than emit NaN or zeros. Slower and correct.
                 auto qd = foxburrow::fp8::quantize_dynamic(x);
@@ -1049,7 +1054,20 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     void set_fp8_dynamic_act(bool on) { fp8_dynamic_.store(on); if (on) set_calibrating_(false); }
 
     // Apply a persisted (RAM) activation scale — skips calibration on an evicted+reloaded DiT.
+    //
+    // VALIDATED, because this is the path a bad value comes back on. It stored
+    // whatever the caller handed it and then left calibration in the same
+    // breath, so a persisted denormal became the frozen scale for the life of
+    // the load: 1/(s*headroom) overflows to inf and every zero in the
+    // activation quantises to NaN. Refusing it leaves the layer CALIBRATING,
+    // which is the correct fallback — dynamic per-call scaling, slower and
+    // exact — instead of a permanently poisoned GEMM.
     void set_fp8_act_scale(float s) {
+        if (!sane_act_scale_(s)) {
+            spdlog::warn("[fp8] refusing a persisted activation scale of {:.6g} "
+                         "— staying dynamic for this layer", s);
+            return;
+        }
         act_scale_host_.store(s);
         set_calibrating_(false);
     }

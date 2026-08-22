@@ -25,6 +25,22 @@ python3 tools/testset/run_testset.py --filter anima        # one family
 | `[nan-retry]` events | **0** |
 | jobs completing | all |
 
+### Sample size — 300 to 700 images minimum
+
+The canonical 278 is the FIRST GATE, not a confirmation. Nothing is "solved"
+on fewer than 300-700 completed images (owner's rule), so confirm with:
+
+```
+python3 tools/testset/run_testset.py --repeat 2     # 556 jobs
+python3 tools/testset/run_testset.py --repeat 3     # 834 jobs
+```
+
+This is not pedantry. Measured on ONE build with ONE harness, three
+consecutive runs gave 0.000, 0.606 and 0.535 retries per generation. A clean
+49-generation window was published as a fix and the next run refuted it. Runs
+of 36 and 72 proved nothing and two of this branch's brackets rest on them.
+Always state the rep count and the total.
+
 A `[nan-retry]` is **not** a pass. It means the fault fired and the retry
 merely survived it. The retry is a backstop for production, not a success
 condition for this test.

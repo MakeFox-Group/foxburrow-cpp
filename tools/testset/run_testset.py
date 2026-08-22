@@ -20,20 +20,32 @@ import argparse, json, os, subprocess, sys, threading, collections, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 WSGEN = os.path.expanduser("~/dev/tmp/wsgen.py")
 
-def run_job(j, tries=8):
-    """True=ok, False=NaN, None=other. Capacity bounces are retried."""
+def run_job(j, deadline_s=900):
+    """True=ok, False=NaN, None=other.
+
+    A capacity bounce is a QUEUE WAIT, not a failure. Video is the case that
+    matters: with three SDXL jobs holding the card an LTX request comes back
+    `capacity: accept: cold_infeasible` until they drain, and prod simply
+    re-queues it. Giving up after a fixed few tries (the first version waited
+    16 s) meant the LTX and H3 rows never ran at all and were tallied as
+    errors, so the mixed-family set silently degraded into an SDXL-only one --
+    exactly the blind spot it exists to remove. Retry with backoff until the
+    deadline instead.
+    """
     args = [sys.executable, WSGEN, j["kind"]]
     for k in ("model","width","height","steps","seed","cfg","frames","fps"):
         if k in j: args += [f"--{k}", str(j[k])]
     if "sampler" in j: args += ["--sampler", str(j["sampler"])]
     if "prompt"  in j: args += ["--prompt",  str(j["prompt"])]
     args += ["--out", "/dev/null"]
-    for _ in range(tries):
+    t0, wait = time.time(), 2.0
+    while time.time() - t0 < deadline_s:
         p = subprocess.run(args, capture_output=True, text=True, timeout=1800)
         blob = p.stdout + p.stderr
         if "NaN" in blob or "degenerate" in blob: return False
         if p.returncode == 0: return True
-        if '"error_class": "capacity"' in blob: time.sleep(2); continue
+        if '"error_class": "capacity"' in blob:
+            time.sleep(wait); wait = min(wait * 1.5, 20.0); continue
         return None
     return None
 

@@ -1,5 +1,7 @@
 #include "foxburrow/fp8_calib_cache.hpp"
 
+#include <cmath>
+
 #include "foxburrow/component_id.hpp"   // payload_hash_of, Digest128
 #include "foxburrow/fp_cache.hpp"       // the sha256 the registry already keeps
 
@@ -94,13 +96,54 @@ calib_load(const CalibId& id, const std::string& layout_digest, std::size_t expe
     f.read(reinterpret_cast<char*>(out.data()),
            static_cast<std::streamsize>(expect_n * sizeof(float)));
     if (!f) return std::nullopt;
-    for (float v : out) if (!(v > 0.0f)) return std::nullopt;   // a zero scale is a zeroed GEMM
+    // `v > 0.0f` IS NOT ENOUGH, AND THIS FILE PROVED IT.
+    //
+    // It rejects zero and NaN, and admits everything else — including
+    // denormals. Found on this box in
+    //   8b97cc85...fp8calib   636 layers, 3 poisoned:
+    //     layer 1  2.83e-09    layer 2  8.83e-43    layer 3  1.68e-43
+    //
+    // Trace layer 2 through quantize_act_'s frozen branch:
+    //     host_scale = 8.83e-43 * 8.0 (headroom) = 7.06e-42   <- FINITE
+    //     inv        = 1.0f / 7.06e-42           = 1.42e+41   <- > FLT_MAX, so inf
+    //     x_fp8[i]   = to_e4m3(x[i] * inf)
+    // and any x[i] == 0 gives 0 * inf = NaN. Activations are full of zeros, so
+    // the layer emits NaN into the GEMM and the whole row comes out NaN. The
+    // at-use isfinite guard does not catch it because host_scale is finite; it
+    // is `inv` that overflows.
+    //
+    // A file carrying one of these poisons the model on EVERY load, forever,
+    // which is why some checkpoints failed reproducibly across restarts. Reject
+    // the whole file: the model recalibrates, costs one slow generation, and is
+    // correct. See kMinSaneActScale in no_init_layers.hpp for the same bound on
+    // the freeze side.
+    for (float v : out) {
+        if (!std::isfinite(v) || v < kMinPersistedActScale) {
+            spdlog::error("[fp8-calib] REJECTING {} — it holds an unusable "
+                          "activation scale ({:.6g}). A scale this small makes "
+                          "1/(s*headroom) overflow to inf, and 0 * inf = NaN out "
+                          "of every zero in the activation. Recalibrating.",
+                          p.string(), v);
+            return std::nullopt;
+        }
+    }
     return out;
 }
 
 void calib_save(const CalibId& id, const std::string& layout_digest,
                 const std::vector<float>& scales) {
     if (dir_ref().empty() || id.content.empty() || scales.empty()) return;
+    // Never persist what the loader would have to reject. Writing one of these
+    // is what turned a transient bad freeze into a permanent, restart-surviving
+    // fault. See the note in calib_load.
+    for (float v : scales) {
+        if (!std::isfinite(v) || v < kMinPersistedActScale) {
+            spdlog::error("[fp8-calib] NOT persisting this calibration — layer "
+                          "scale {:.6g} is unusable (1/(s*headroom) overflows to "
+                          "inf, and 0 * inf = NaN). The layer stays dynamic.", v);
+            return;
+        }
+    }
     std::error_code ec;
     std::filesystem::create_directories(dir_ref(), ec);
     const auto p   = file_for(id, layout_digest);

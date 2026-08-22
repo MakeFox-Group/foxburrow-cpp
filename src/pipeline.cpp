@@ -1787,18 +1787,26 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 // cost is this lane's own ~630 syncs on a path that has already
                 // failed.
                 const bool trace_this = true;
+                // RAII, not a catch block. Clearing `armed` only in
+                // catch(std::exception) leaves it stuck on for any other unwind
+                // -- a foreign exception out of CUDA glue, an STL throw torch
+                // does not wrap -- and a stuck flag makes every later forward on
+                // this thread pay ~630 host syncs forever.
+                struct ArmGuard {
+                    foxburrow::fp8::NanTrace& t; bool on;
+                    ~ArmGuard() { if (on) t.armed.store(false, std::memory_order_relaxed); }
+                } arm_guard{tr, trace_this};
                 if (trace_this) { tr.reset(); tr.armed.store(true, std::memory_order_relaxed); }
                 try {
                     again = unet->forward(x_batched, t_batched, context_batch,
                                           added_cond_batch, /*cache=*/&deepcache);
                 } catch (const std::exception& e) {
-                    tr.armed.store(false, std::memory_order_relaxed);
                     spdlog::error("[nan-retry] step {} attempt {} threw: {}",
                                   nanp_forwards, attempt, e.what());
                     break;
                 }
-                if (trace_this) tr.armed.store(false, std::memory_order_relaxed);
-                bool still = true;
+                bool still = true;   // ArmGuard clears `armed` on every path
+
                 try { still = again.isnan().any().item<bool>(); } catch (...) {}
                 if (trace_this) {
                     const void* who = tr.first_layer.load(std::memory_order_relaxed);
@@ -1885,7 +1893,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                     //
                     // One host sync over ~630 small tensors, on a path that has
                     // already failed. Nothing runs in steady state.
-                    int w_nan = 0, s_nan = 0, r_nan = 0, checked = 0;
+                    int w_nan = 0, s_nan = 0, checked = 0;
                     std::string first_bad;
                     for (auto& m : unet->named_modules()) {
                         auto* l = dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get());
@@ -1912,7 +1920,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                       ? "TORN WEIGHTS — the race is real."
                                       : "WEIGHTS CLEAN — NOT a torn weight read; "
                                         "look at activations/inputs.");
-                    (void)r_nan;
 
                     // THE INPUTS. The retry re-runs forward() with these exact
                     // tensors, so if any of them were NaN every retry would be
@@ -2040,6 +2047,21 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 if (!still) break;
             }
         }
+        // COUNT THE FORWARD. This was never incremented -- declared at the top
+        // of the sampler and read in six places, none of which advanced it.
+        // Everything gated on it was therefore wrong in the same direction:
+        //
+        //   watch_inputs == (nanp_forwards == 0)  was ALWAYS true, so the input
+        //       snapshot ran three reductions on EVERY forward instead of the
+        //       first of a segment, which is what its comment and its commit
+        //       message both claim. Real per-forward allocation and kernel
+        //       overhead, and a confound in every timing this branch measured.
+        //   the `== 0` latch overwrote nanp_ctx / nanp_first / nanp_absmax_first
+        //       on every forward instead of capturing the first.
+        //   the `== 9` mid-run sample could never fire at all.
+        //
+        // Found by audit, not by reading my own comment back.
+        ++nanp_forwards;
         auto chunks = model_out.chunk(2, /*dim=*/0);
         auto out_uncond = chunks[0];
         auto out_cond   = chunks[1];

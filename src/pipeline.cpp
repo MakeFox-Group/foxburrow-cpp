@@ -1725,9 +1725,12 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         {
             auto& tr = foxburrow::fp8::nan_trace();
             tr.reset(1024);
-            if (!tr.first_bad_dev.defined() || tr.first_bad_dev.device() != x_batched.device())
-                tr.first_bad_dev = at::empty({1}, x_batched.options().dtype(at::kInt));
+            if (!tr.first_bad_dev.defined() || tr.first_bad_dev.device() != x_batched.device()) {
+                tr.first_bad_dev    = at::empty({1}, x_batched.options().dtype(at::kInt));
+                tr.first_bad_in_dev = at::empty({1}, x_batched.options().dtype(at::kInt));
+            }
             tr.first_bad_dev.fill_(std::numeric_limits<int>::max());
+            tr.first_bad_in_dev.fill_(std::numeric_limits<int>::max());
             tr.armed.store(true, std::memory_order_relaxed);
         }
 
@@ -1836,9 +1839,18 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                     == who) { name = m.key(); break; }
                             }
                         }
+                        int first_in = std::numeric_limits<int>::max();
+                        try { first_in = tr.first_bad_in_dev.item<int>(); } catch (...) {}
+                        const bool arrived = (first_in <= first);
                         spdlog::error("[nan-retry] NaN BIRTHPLACE: execution #{} of {} "
-                                      "promoted linears — '{}'. Everything before it "
-                                      "produced finite output.", first, seen, name);
+                                      "promoted linears — '{}'. Its INPUT was {}. {}",
+                                      first, seen, name,
+                                      arrived ? "ALREADY NaN" : "clean",
+                                      arrived
+                                        ? "The NaN ARRIVED here — it was born upstream, "
+                                          "outside the promoted linears (convs/ResBlocks "
+                                          "are not traced)."
+                                        : "CLEAN IN, NaN OUT — this GEMM produced it.");
                     } else {
                         spdlog::error("[nan-retry] NaN BIRTHPLACE: no promoted linear "
                                       "produced NaN in {} executions — the NaN was born "

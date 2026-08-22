@@ -712,6 +712,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (tr.armed.load(std::memory_order_relaxed)) {
             const int idx = tr.layers_seen.fetch_add(1, std::memory_order_relaxed);
             tr.note_order(idx, static_cast<const void*>(this));
+            // INPUT as well as output. At execution #0 there is no earlier
+            // promoted linear to compare against, so "everything before it was
+            // finite" says nothing about the convs and ResBlocks upstream --
+            // they are not promoted and this trace never sees them. Flagging the
+            // quantised input is what distinguishes "this GEMM produced the NaN"
+            // from "the NaN arrived here already".
+            foxburrow::fp8::nan_flag_first(q.x_fp8, idx, tr.first_bad_in_dev);
             foxburrow::fp8::nan_flag_first(ret, idx, tr.first_bad_dev);
         }
         return ret;

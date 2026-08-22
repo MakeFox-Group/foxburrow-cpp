@@ -75,6 +75,10 @@ struct NanTrace {
     // int32 CUDA scalar, seeded high; the flag kernel atomicMin's the lowest
     // NaN-producing execution index into it. Read once, at a failure.
     at::Tensor first_bad_dev;
+    // Lowest execution index whose INPUT was already NaN. Compared with
+    // first_bad_dev: equal means the corruption arrived at that linear rather
+    // than being produced by it.
+    at::Tensor first_bad_in_dev;
 
     void note_order(int idx, const void* who) {
         if (idx >= 0 && static_cast<std::size_t>(idx) < order.size()) order[idx] = who;

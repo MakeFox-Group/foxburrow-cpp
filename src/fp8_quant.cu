@@ -130,6 +130,22 @@ __global__ void nan_first_kernel(const T* __restrict__ x, int64_t n, int idx,
     if ((threadIdx.x & 31) == 0 && mask != 0u) atomicMin(first_bad, idx);
 }
 
+// fp8 flavour of the same check. e4m3 NaN is the all-ones exponent AND all-ones
+// mantissa, i.e. the byte 0x7F or 0xFF -- there is no inf encoding to confuse it
+// with. Lets the trace see whether a linear's INPUT was already bad, which the
+// bf16/half overload cannot do because the input has already been quantised.
+__global__ void nan_first_fp8_kernel(const unsigned char* __restrict__ x, int64_t n,
+                                     int idx, int* __restrict__ first_bad) {
+    bool bad = false;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const unsigned char b = x[i] & 0x7F;
+        bad = bad || (b == 0x7F);
+    }
+    unsigned mask = __ballot_sync(0xffffffffu, bad);
+    if ((threadIdx.x & 31) == 0 && mask != 0u) atomicMin(first_bad, idx);
+}
+
 int blocks_for(int64_t n) {
     const int64_t want = (n + kThreads - 1) / kThreads;
     return (int)(want < 1 ? 1 : (want > 65535 ? 65535 : want));   // grid-stride handles the rest
@@ -331,6 +347,18 @@ namespace foxburrow::fp8 {
 void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad) {
     if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !first_bad.defined()) return;
     const auto dt = t.scalar_type();
+    if (dt == at::kFloat8_e4m3fn) {
+        auto x8 = t.contiguous();
+        const int64_t n8 = x8.numel();
+        const c10::cuda::CUDAGuard g8(x8.device());
+        auto st8 = at::cuda::getCurrentCUDAStream();
+        const int b8 = (int)std::min<int64_t>((n8 + 255) / 256, 1024);
+        nan_first_fp8_kernel<<<b8 < 1 ? 1 : b8, 256, 0, st8>>>(
+            reinterpret_cast<const unsigned char*>(x8.const_data_ptr()), n8, idx,
+            first_bad.data_ptr<int>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
     if (dt != at::kBFloat16 && dt != at::kHalf) return;
     auto x = t.contiguous();
     const int64_t n = x.numel();

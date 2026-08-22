@@ -485,6 +485,34 @@ int main(int argc, char** argv) {
     // worth it for production stability.
     at::globalContext().setBenchmarkCuDNN(false);
 
+    // FP32 ACCUMULATION IN THE SDPA MATH FALLBACK.
+    //
+    // This is where the fp8 multilane NaN is born, and the trace named it:
+    // execution #309 of 630, 'output_blocks.0.1...attn1.to_out.0', input
+    // ALREADY NaN. to_out's input is the attention output, and to_q/to_k/to_v
+    // (executions #306-308) go through the same flagged path and were NOT
+    // flagged -- so q, k and v were finite and scaled_dot_product_attention
+    // turned them into NaN.
+    //
+    // SDPA picks a backend by shape and available memory: flash first, then
+    // mem-efficient, then MATH. The first two accumulate in fp32 internally.
+    // The math fallback does not, unless told: with reduced-precision reduction
+    // enabled (the libtorch default) it runs the softmax accumulation in fp16,
+    // whose range ends at 65504, and a large enough logit row overflows and
+    // becomes NaN.
+    //
+    // That explains every property this bug has that nothing else did. It needs
+    // MULTILANE because co-tenancy changes free VRAM, which changes which
+    // backend SDPA selects; it RECOVERS ON RETRY because the retry may select a
+    // different one; it is born in ATTENTION-BEARING BLOCKS ONLY because that is
+    // where SDPA runs; and it needs FP8 because the promoted q/k/v GEMMs shift
+    // the logit magnitudes enough to reach the cliff.
+    //
+    // Costs nothing when flash or mem-efficient is chosen, since this only
+    // affects the math path. Not a dtype change: everything still computes in
+    // fp16, the softmax accumulator does not.
+    at::globalContext().setAllowFP16BF16ReductionMathSDP(false);
+
     std::string config_path = "./foxburrow.ini";
     bool config_required = false;   // set true via --config <path>
 

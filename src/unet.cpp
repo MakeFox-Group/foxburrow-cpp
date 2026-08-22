@@ -753,40 +753,13 @@ torch::Tensor SDXLUNetImpl::forward(
     // Indices are offset by a large negative base so a block always sorts BEFORE
     // any linear's index under the atomicMin, and the two numbering schemes
     // cannot be confused in the log.
-    // SATURATE INSTEAD OF POISON, for the same reason the fp8 quantiser now
-    // clamps its amax.
-    //
-    // SDXL runs fp16 (main.cpp: cfg.inference_dtype = c10::kHalf), whose range
-    // ends at 65504. A conv or a residual add that exceeds it yields inf -- and
-    // inf does not stay inf for long: the next residual add evaluates
-    // inf + (-inf) = NaN, and from there the latent is poisoned, x_{t+1} is
-    // computed from it, and EVERY later forward and retry fails. That cascade
-    // is what makes a single transient overflow read as a hard, deterministic,
-    // per-checkpoint failure.
-    //
-    // clamp() PROPAGATES NaN and bounds only the infinities, so this converts
-    // an overflow into a saturated finite value and changes nothing else. It
-    // cannot hide a genuine NaN -- if one is produced anywhere, it still
-    // arrives at the tripwire.
-    //
-    // Applied per block, so ~9 clamps on a tensor already being written --
-    // negligible against the convolutions around it, and only on the fp16 path
-    // where the range is actually reachable.
-    const bool clamp_fp16 = (h.scalar_type() == torch::kHalf);
-    constexpr double kHalfMax = 65504.0;
-    // COUNT WHAT IT CATCHES, on device, no sync. A clean run cannot distinguish
-    // "saturation caught the overflow" from "no overflow happened", and which
-    // checkpoint overflows has changed on every run -- so absence of NaN is weak
-    // evidence on its own. This makes the catch a POSITIVE observation: the
-    // isinf reduce runs on the same stream and its result is only ever read on
-    // the failure path or by the periodic report.
-    const auto saturate = [&](int slot) {
-        if (!clamp_fp16) return;
-        auto& tr = foxburrow::fp8::nan_trace();
-        if (tr.sat_count_dev.defined())
-            foxburrow::fp8::count_nonfinite(h, tr.sat_count_dev, slot);
-        h = at::clamp(h, -kHalfMax, kHalfMax);
-    };
+    // The fp16 saturation clamp that stood here is GONE. It was added on the
+    // theory that a conv overflowed to inf and inf + (-inf) became NaN -- and
+    // the counter added to prove it reported "none, no inf was produced in the
+    // block stack" on all ten firings. The theory was wrong, the clamp never
+    // fired, and a clamp on every block output is real bandwidth. The NaN is
+    // born in scaled_dot_product_attention; see setAllowFP16BF16ReductionMathSDP
+    // in main.cpp.
 
     constexpr int kBlockIdxBase = -10000;
     const auto flag_block = [&](int slot) {
@@ -812,7 +785,6 @@ torch::Tensor SDXLUNetImpl::forward(
         } else {
             h = child->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context);
         }
-        saturate(static_cast<int>(i) + 1);
         flag_block(static_cast<int>(i) + 1);
     };
 
@@ -828,7 +800,6 @@ torch::Tensor SDXLUNetImpl::forward(
         if (!skips.empty())
             up_hw = std::vector<int64_t>{skips.back().size(2), skips.back().size(3)};
         h = output_blocks[i]->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context, up_hw);
-        saturate(100 + static_cast<int>(i));
     };
 
     if (full_step) {

@@ -1761,14 +1761,45 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 }
                 bool still = true;
                 try { still = again.isnan().any().item<bool>(); } catch (...) {}
-                spdlog::error("[nan-retry] dev={} step {} sigma={:.4g}: fp8 UNet "
-                              "forward returned NaN (peers-in-module={}); retry "
-                              "{}/{} {}. See the fp8+multilane note above — the "
-                              "root cause is NOT fixed, this only keeps the job "
-                              "alive.",
-                              device.index(), nanp_forwards, sigma,
+                // MODEL AND PASS, because four lanes interleave in this log and
+                // without them a retry line cannot be correlated with the load,
+                // evict or pipeline-shed that preceded it. Every failure so far
+                // is step 0 — the first forward after the UNet handle is
+                // acquired — in BOTH the base pass (sigma ~14.6) and the hires
+                // pass (sigma ~0.65-4.5), so which pass it is matters.
+                spdlog::error("[nan-retry] dev={} model='{}' pass={} step {} "
+                              "sigma={:.4g}: fp8 UNet forward returned NaN "
+                              "(peers-in-module={}); retry {}/{} {}.",
+                              device.index(), req.model,
+                              sigma > 8.0 ? "base" : "hires/late",
+                              nanp_forwards, sigma,
                               fwd_mark.peers, attempt, kNanRetries,
                               still ? "ALSO NaN" : "recovered");
+                // IS CALIBRATION IN PLAY AT STEP 0?
+                //
+                // Every failure so far is the first forward after the UNet
+                // handle is acquired, in both the base and the hires pass. The
+                // fp8 layers are either frozen (host scale, one fused quantise)
+                // or calibrating (per-call dynamic scale) and the two take
+                // different code paths, so which one is live at the moment of
+                // failure decides where to look next. Counted only on a
+                // failure, so it costs nothing in steady state.
+                if (attempt == 1) {
+                    int frozen = 0, calibrating = 0, dyn = 0;
+                    float mn = std::numeric_limits<float>::infinity(), mx = 0.0f;
+                    for (auto& m : unet->named_modules()) {
+                        auto* l = dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get());
+                        if (l == nullptr || !l->is_fp8()) continue;
+                        if (l->fp8_calibrating()) { ++calibrating; continue; }
+                        const float sc = l->fp8_act_scale();
+                        if (sc <= 0.0f) { ++dyn; continue; }
+                        ++frozen; mn = std::min(mn, sc); mx = std::max(mx, sc);
+                    }
+                    spdlog::error("[nan-retry] fp8 layer state at the failing step: "
+                                  "{} frozen (scale {:.4g}..{:.4g}), {} still "
+                                  "CALIBRATING, {} dynamic/unset.",
+                                  frozen, mn, mx, calibrating, dyn);
+                }
                 if (again.defined()) model_out = again;
                 if (!still) break;
             }

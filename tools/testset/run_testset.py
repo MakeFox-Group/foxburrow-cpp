@@ -63,23 +63,44 @@ def main():
     jobs = jobs * a.repeat
     print(f"[testset] {len(jobs)} jobs, parallel={a.parallel}, set={os.path.basename(a.set)}", flush=True)
 
-    res, lock, idx = collections.Counter(), threading.Lock(), [0]
+    # VIDEO GETS ITS OWN WORKER, and that is not a reshape of the set.
+    #
+    # An LTX/H3 request is refused with `capacity: accept: cold_infeasible`
+    # until the SDXL jobs holding the card drain, which is correct scheduler
+    # behaviour and can take minutes. With one shared pool those waits sit on
+    # worker slots and the whole run starves — measured, it stalled at 25/556.
+    # Splitting the pools keeps the canonical set and its order intact while
+    # letting images flow past a queued video job.
+    vid   = [j for j in jobs if "frames" in j]
+    still = [j for j in jobs if "frames" not in j]
+    print(f"[testset]   {len(still)} image jobs on {a.parallel} workers, "
+          f"{len(vid)} video jobs on 1", flush=True)
+
+    res, lock = collections.Counter(), threading.Lock()
     fails = []
-    def worker():
-        while True:
-            with lock:
-                if idx[0] >= len(jobs): return
-                i = idx[0]; idx[0] += 1
-            j = jobs[i]
-            r = run_job(j)
-            with lock:
-                res[{True:"ok", False:"NaN", None:"err"}[r]] += 1
-                if r is not True:
-                    fails.append((j.get("kind"), j.get("model"), j.get("width"), j.get("height")))
-                done = sum(res.values())
-                if done % 25 == 0:
-                    print(f"  {done}/{len(jobs)} {dict(res)}", flush=True)
-    ts = [threading.Thread(target=worker) for _ in range(a.parallel)]
+    def make_worker(queue):
+        idx = [0]
+        def worker():
+            while True:
+                with lock:
+                    if idx[0] >= len(queue): return
+                    i = idx[0]; idx[0] += 1
+                run_one(queue[i])
+        return worker, idx
+    def run_one(j):
+        r = run_job(j)
+        with lock:
+            res[{True:"ok", False:"NaN", None:"err"}[r]] += 1
+            if r is not True:
+                fails.append((j.get("kind"), j.get("model"), j.get("width"), j.get("height")))
+            done = sum(res.values())
+            if done % 25 == 0:
+                print(f"  {done}/{len(jobs)} {dict(res)}", flush=True)
+
+    iw, _ = make_worker(still)
+    vw, _ = make_worker(vid)
+    ts = [threading.Thread(target=iw) for _ in range(a.parallel)]
+    if vid: ts.append(threading.Thread(target=vw))
     [t.start() for t in ts]; [t.join() for t in ts]
 
     print(f"[testset] RESULT {dict(res)}", flush=True)

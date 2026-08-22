@@ -2,6 +2,10 @@
 
 #include "foxburrow/residency.hpp"
 
+#include <ATen/cuda/CUDAContext.h>
+
+#include <c10/cuda/CUDAGuard.h>
+
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/planner_shadow.hpp"   // shadow reservation release
 
@@ -613,6 +617,38 @@ void TenancyPins::adopt(int device, TenantId t) {
 TenancyPins::~TenancyPins() { release(); }
 
 void TenancyPins::release() noexcept {
+    // A PIN MUST OUTLIVE THE GPU WORK THAT USED THE PINNED BYTES.
+    //
+    // It did not, and that is the NaN. Slot bytes carry NO stream tracking at
+    // all — Arena::record_use deliberately skips slot interiors because "the
+    // slot's whole span is reclaimed at once, under a pin that already forbids
+    // doing so mid-use". So slot safety rests entirely on this pin. But the
+    // pin is CPU-scoped: TenancyPins lives inside Stage::run, while the lane's
+    // stream is only drained afterwards, in the runner's TraceBracket
+    // destructor. Between those two points the slot is unpinned and this lane's
+    // kernels are still reading the weights.
+    //
+    // A peer lane evicting in that window reuses the span, and the next stage's
+    // first allocations land on memory still in flight. That is why every
+    // observed failure is step 0 — the first forward after the UNet handle is
+    // acquired — in both the base and hires passes, why it recovers on an
+    // immediate retry, and why it happens with the fp8 layers fully frozen on
+    // sane scales as readily as while they calibrate.
+    //
+    // THIS LANE'S STREAM ONLY. Not the device, not a lock, not a barrier: other
+    // lanes own other streams and are none of our business, exactly as the
+    // runner's own boundary sync argues. Lanes stay fully parallel and no
+    // weights are duplicated. The cost is near zero because the runner performs
+    // this very sync moments later at the stage boundary; this just puts it on
+    // the correct side of the unpin.
+    if (device_ >= 0 && !held_.empty()) {
+        try {
+            c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(device_));
+            at::cuda::getCurrentCUDAStream(device_).synchronize();
+        } catch (...) {
+            // A failed sync must not leak the pins; fall through and unpin.
+        }
+    }
     // The shadow reservation releases even when no pins were held — a stage
     // can legitimately reserve room while pinning nothing yet resident.
     if (shadow_res_ != 0) {

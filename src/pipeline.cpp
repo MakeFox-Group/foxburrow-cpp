@@ -1828,7 +1828,21 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                     int first = std::numeric_limits<int>::max();
                     try { first = tr.first_bad_dev.item<int>(); } catch (...) {}
                     const int seen = tr.layers_seen.load(std::memory_order_relaxed);
-                    if (first >= 0 && first < seen) {
+                    // UPSTREAM FIRST. Block indices are NEGATIVE (kBlockIdxBase in
+                    // unet.cpp), so they fail a `first >= 0` guard and used to fall
+                    // through to "no promoted linear produced NaN" -- true, but it
+                    // discarded the block that DID produce it. -10001 is `emb`,
+                    // -10000 the incoming latent, then one per input block.
+                    if (first < -9000) {
+                        const int slot = first + 10000;
+                        spdlog::error("[nan-retry] NaN BIRTHPLACE (UPSTREAM): {} — born "
+                                      "before any promoted linear, in the fp16 conv stack.",
+                                      slot < 0 ? std::string("the timestep embedding `emb`")
+                                               : (slot == 0
+                                                    ? std::string("the incoming latent")
+                                                    : ("after input_block " +
+                                                       std::to_string(slot - 1))));
+                    } else if (first >= 0 && first < seen) {
                         const void* who = (static_cast<std::size_t>(first) < tr.order.size())
                                             ? tr.order[first] : nullptr;
                         std::string name = "<unmatched>";

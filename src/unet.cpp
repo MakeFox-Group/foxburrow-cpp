@@ -22,8 +22,6 @@
 
 namespace foxburrow {
 
-// DIAGNOSTIC: see [emb-probe] in SDXLUNetImpl::forward.
-static constexpr bool kEmbProbe = true;   // TEMP: locating the step-0 NaN
 
 namespace {
 
@@ -720,39 +718,6 @@ torch::Tensor SDXLUNetImpl::forward(
     auto y_emb = label_emb->forward(y.to(x.dtype()));              // [B, 1280]
     emb = emb + y_emb;
 
-    // EMB IS THE CARRIER SUSPECT. DIAGNOSTIC.
-    //
-    // The failing forwards come out EXACTLY 50% NaN with zero inf — one whole
-    // batch row dead, the other untouched. Rows never mix in this network
-    // (self-attention is per-row, cross-attention does not mix rows either), so
-    // one row went bad early and rode the residual path down. `emb` is the one
-    // thing added into EVERY ResBlock of a row, and it is a tiny [B,1280]
-    // tensor built fresh each forward — small enough to land anywhere. If a row
-    // of emb is NaN while the inputs were clean, this is where the row dies,
-    // and t_emb vs y_emb says which branch produced it.
-    if (kEmbProbe) {
-        try {
-            if (emb.isnan().any().item<bool>()) {
-                const auto rows = [](const at::Tensor& t) {
-                    std::string s;
-                    auto bad = t.isnan().any(/*dim=*/-1);
-                    for (int64_t i = 0; i < bad.size(0); ++i) {
-                        s += (i ? "," : "");
-                        s += bad[i].item<bool>() ? "NaN" : "ok";
-                    }
-                    return s;
-                };
-                spdlog::error("[emb-probe] emb went NaN inside the forward — "
-                              "per-row emb=[{}] t_emb=[{}] y_emb=[{}] "
-                              "timesteps=[{}]. A clean t_emb/y_emb with a NaN "
-                              "emb means the ADD produced it; a bad branch "
-                              "names the layer that did.",
-                              rows(emb), rows(t_emb), rows(y_emb),
-                              rows(timesteps.unsqueeze(-1)));
-            }
-        } catch (...) {}
-    }
-
     // ---- DeepCache plan ----
     // SDXL SGM has 9 input_blocks and 9 output_blocks across 3 resolution
     // levels of 3 sub-blocks each. branch_id ∈ {0, 1, 2} maps to "how many
@@ -776,27 +741,6 @@ torch::Tensor SDXLUNetImpl::forward(
     auto h = x;
     std::vector<torch::Tensor> skips;
     skips.reserve(N);
-
-    // FIRST BLOCK WHERE h GOES NaN. DIAGNOSTIC.
-    //
-    // The output is whole-row NaN with zero inf and a clean emb, so a row dies
-    // somewhere in the block stack and rides the residuals out. Finding WHICH
-    // block is the whole question, and checking on the host after each block
-    // would mean ~20 syncs per forward — enough to change the timing of the
-    // very race being chased. So record it DEVICE-SIDE: one tiny compare per
-    // block, no syncs, and a single read at the end of the forward.
-    at::Tensor bad_at;
-    int probe_idx = 0;
-    const auto probe = [&](const char* /*tag*/) {
-        if (!kEmbProbe || !bad_at.defined()) { ++probe_idx; return; }
-        auto isbad = h.isnan().any().to(torch::kInt32) * (probe_idx + 1);
-        // Keep the FIRST hit: only overwrite while still unset (0).
-        bad_at = torch::where(bad_at.eq(0), isbad, bad_at);
-        ++probe_idx;
-    };
-    if (kEmbProbe)
-        bad_at = torch::zeros({1}, torch::TensorOptions()
-                                       .dtype(torch::kInt32).device(x.device()));
 
     auto run_input_block = [&](std::size_t i) {
         auto child = input_blocks[i];
@@ -824,23 +768,17 @@ torch::Tensor SDXLUNetImpl::forward(
 
     if (full_step) {
         // ---- Normal full forward (also stashes cache on the way out) ----
-        probe("x");
         for (std::size_t i = 0; i < N; ++i) {
             run_input_block(i);
-            probe("in");
             skips.push_back(h);
         }
 
         h = middle_block[0]->as<ResBlockImpl>()->forward(h, emb);
-        probe("mid0");
         h = middle_block[1]->as<SpatialTransformerImpl>()->forward(h, context);
-        probe("mid1");
         h = middle_block[2]->as<ResBlockImpl>()->forward(h, emb);
-        probe("mid2");
 
         for (std::size_t i = 0; i < N; ++i) {
             run_output_block(i);
-            probe("out");
             if (cache_on && static_cast<int>(i) == save_after_output) {
                 // Detach + clone so the cache outlives the autograd graph
                 // (we run under NoGradGuard upstream anyway, but be explicit).
@@ -869,27 +807,6 @@ torch::Tensor SDXLUNetImpl::forward(
         cache->step_idx += 1;
     }
 
-    // ONE sync per forward, and only to answer the bisect. probe_idx counts:
-    // 1 = x on entry, 2..N+1 = input_blocks, then mid0/mid1/mid2, then the
-    // output_blocks in order.
-    if (kEmbProbe && bad_at.defined()) {
-        try {
-            const int first = bad_at.item<int>();
-            if (first > 0) {
-                const int nin = static_cast<int>(N);
-                std::string where;
-                if (first == 1)                 where = "x ON ENTRY (input was already NaN)";
-                else if (first <= 1 + nin)      where = "input_block[" + std::to_string(first - 2) + "]";
-                else if (first == 2 + nin)      where = "middle_block[0] ResBlock";
-                else if (first == 3 + nin)      where = "middle_block[1] SpatialTransformer";
-                else if (first == 4 + nin)      where = "middle_block[2] ResBlock";
-                else                            where = "output_block[" + std::to_string(first - 5 - nin) + "]";
-                spdlog::error("[block-bisect] h first became NaN at probe {} -> {}. "
-                              "This is the block that produced it; everything "
-                              "after is propagation.", first, where);
-            }
-        } catch (...) {}
-    }
     return out->forward(h);
 }
 

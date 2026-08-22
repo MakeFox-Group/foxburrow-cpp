@@ -638,7 +638,30 @@ int main(int argc, char** argv) {
         {
             const std::string& m = ini.defaults.fb_allocator;
             if (m == "off") {
-                fb::FbCudaAllocator::install(fb::AllocatorMode::Off);
+                // OFF CANNOT WORK ANY MORE, so say so instead of limping.
+                //
+                // Gpu::available_bytes() answers SIZE_MAX when a card has no
+                // arena -- a deliberate "unknown, do not gate" sentinel that is
+                // correct for one transient card and catastrophic as a steady
+                // state. With the allocator off EVERY card answers it, so the
+                // admission gate believes each one has unlimited room and admits
+                // without bound. Measured on glucose: `available=17592186044416
+                // MiB` in the ensure_vram line (that is SIZE_MAX bytes rendered
+                // as MiB) and then every SDXL job failing at device_free=60 MiB.
+                //
+                // The planner, the residency ledger and the working-set gate all
+                // read the arena now; `off` predates all three. Refusing is the
+                // honest answer -- a mode that cannot succeed must not start
+                // quietly and fail as an OOM storm an hour later. Use `shadow`
+                // for the "stock does the allocating" comparison; it installs
+                // the arena for accounting and forwards every allocation.
+                spdlog::error("[defaults] fb_allocator = 'off' is no longer a "
+                              "supportable mode: the admission gate, planner and "
+                              "residency ledger all read the arena, and without "
+                              "one every card reports unlimited free VRAM and the "
+                              "burrow over-commits until it OOMs. Use 'shadow' "
+                              "(stock allocates, arena accounts) or 'own'.");
+                return 2;
             } else if (m == "shadow") {
                 fb::FbCudaAllocator::install(fb::AllocatorMode::Shadow);
             } else if (m == "own") {

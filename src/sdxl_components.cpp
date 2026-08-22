@@ -276,11 +276,22 @@ std::vector<std::string> promoted_layer_names(torch::nn::Module& m, bool protect
 
 // Fingerprint of everything that changes what a calibration MEANS. A change here lands
 // on a different file rather than reinterpreting an old one.
+// WHAT ACTUALLY OWNS A SET OF SCALES: the two settings that change WHICH layers are
+// promoted and HOW they are scaled. Nothing else belongs in the key.
+//
+// `hr` (headroom) and `dyn` USED TO BE HERE AND WERE WRONG. Headroom is applied at USE
+// --  `load_act_scale_() * act_headroom_` in the frozen branch -- and is deliberately
+// never baked into the stored value, which the comment there calls "the pure observed
+// maximum". So the persisted scales are headroom-independent, and keying on headroom
+// meant that retuning it discarded every calibration on the fleet and forced a full
+// recalibration that could not change a single number. `dyn` was equally pointless:
+// with dynamic activation scaling on, no calibration is ever read.
+//
+// Removing them changes the key, so the existing .fp8calib files are orphaned and every
+// model recalibrates once. That is a one-time cost and the last one this key will impose.
 std::string calib_policy_fingerprint(const SdxlTuning& t) {
     return std::string("pc=") + (t.fp8_per_channel ? "1" : "0")
-         + ",ffn=" + (t.fp8_protect_ffn_down ? "1" : "0")
-         + ",hr="  + std::to_string(t.fp8_act_headroom)
-         + ",dyn=" + (t.fp8_dynamic_act ? "1" : "0");
+         + ",ffn=" + (t.fp8_protect_ffn_down ? "1" : "0");
 }
 
 // Does this master hold QUANTISED weights? One "*.weight_fp8" entry is enough: the

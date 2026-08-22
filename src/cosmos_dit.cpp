@@ -10,6 +10,7 @@
 #include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn kernel
 #include "foxburrow/fbcache.hpp"     // First-Block-Cache — skip blocks 1..N-1 on slow-change steps
 #include "foxburrow/runtime_tuning.hpp"  // INI [anima] toggles (Sage, fp8, cfg-interval, FBCache)
+#include "foxburrow/fp8_calib_cache.hpp" // L2 disk cache for the activation scales
 
 #include <spdlog/spdlog.h>
 
@@ -560,15 +561,51 @@ torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
 }
 
 namespace {
-// Persistent RAM calibration store: (payload | arch) → per-layer activation scales. Survives
+// L1: RAM calibration store: (payload | arch) → per-layer activation scales. Survives
 // DiT eviction/reload (a re-loaded fp8 DiT reuses its scales, no re-calibration); keyed by arch
 // so the 4070S (sm_89) and 5080 (sm_120) instances never cross-use scales.
+//
+// L2 is now the SAME ON-DISK CACHE SDXL USES. RAM alone meant anima recalibrated on
+// every daemon start -- 1024 forwards on the dynamic path, which is measurably slower
+// than steady state -- and threw the result away again at shutdown. SDXL has persisted
+// its scales since the fp8calib cache landed; anima simply never got wired to it.
 std::mutex& fp8_calib_mu() { static std::mutex m; return m; }
 std::unordered_map<std::string, std::vector<float>>& fp8_calib_store() {
     static std::unordered_map<std::string, std::vector<float>> s; return s;
 }
 std::string fp8_calib_key(const std::string& payload, int arch) {
     return payload + "|" + std::to_string(arch);
+}
+
+// The promotion policy that OWNS a set of scales. Deliberately NOT the headroom and NOT
+// the dynamic flag: headroom is applied at USE and never baked into the stored value, so
+// keying on it would discard every calibration on the fleet for a change that cannot
+// alter one of them; and with dynamic on, no calibration is read at all. Only the two
+// settings that change WHICH layers are promoted and HOW they are scaled belong here.
+std::string anima_calib_policy(const foxburrow::AnimaTuning& t) {
+    return std::string("pc=") + (t.fp8_per_channel ? "1" : "0")
+         + ",ffn=" + (t.fp8_protect_ffn_down ? "1" : "0");
+}
+
+// Structural names for the promoted set, in fp8_layers() ORDER. The digest they produce
+// is what stops a cached vector being applied off-by-one to a different layer set --
+// flipping fp8_protect_ffn_down changes both the count and these names, so it lands on a
+// different file instead of silently misaligning by one projection per block.
+std::vector<std::string> anima_layer_names(int n_blocks, bool protect_down) {
+    std::vector<std::string> v;
+    v.reserve(static_cast<std::size_t>(n_blocks) * 8);
+    for (int i = 0; i < n_blocks; ++i) {
+        const std::string b = "blk" + std::to_string(i) + ".";
+        v.push_back(b + "self_attn.q_proj");
+        v.push_back(b + "self_attn.k_proj");
+        v.push_back(b + "self_attn.v_proj");
+        v.push_back(b + "self_attn.out_proj");
+        v.push_back(b + "cross_attn.q_proj");
+        v.push_back(b + "cross_attn.out_proj");
+        v.push_back(b + "mlp.layer1");
+        if (!protect_down) v.push_back(b + "mlp.layer2");
+    }
+    return v;
 }
 }  // namespace
 
@@ -606,6 +643,7 @@ void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
     fp8_payload_ = payload;
     fp8_arch_    = arch;
     auto layers = fp8_layers();
+    const auto& at_ = foxburrow::runtime_tuning().anima;
     std::vector<float> scales;
     {
         std::lock_guard<std::mutex> lk(fp8_calib_mu());
@@ -613,7 +651,25 @@ void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
         if (it != fp8_calib_store().end() && it->second.size() == layers.size())
             scales = it->second;
     }
-    const auto& at_ = foxburrow::runtime_tuning().anima;
+    // L2: the on-disk cache, so a restart does not throw the calibration away.
+    // Only consulted on a RAM miss, and a hit repopulates RAM so the next reload of
+    // this DiT costs nothing at all. calib_load re-checks count, arch, layout and
+    // rejects any file holding an unusable scale, so a bad entry recalibrates rather
+    // than poisoning the model.
+    if (scales.empty() && !at_.fp8_dynamic_act && !payload.empty()) {
+        const auto names = anima_layer_names(static_cast<int>(blocks->size()),
+                                             at_.fp8_protect_ffn_down);
+        const foxburrow::fp8::CalibId id{payload, /*variant=*/"", arch,
+                                         anima_calib_policy(at_)};
+        if (auto got = foxburrow::fp8::calib_load(
+                id, foxburrow::fp8::layout_digest_of(names), layers.size())) {
+            scales = std::move(*got);
+            std::lock_guard<std::mutex> lk(fp8_calib_mu());
+            fp8_calib_store()[fp8_calib_key(payload, arch)] = scales;
+            spdlog::info("[anima] fp8 calibration restored from DISK ({} layers, "
+                         "arch sm_{}) — no calibration pass", scales.size(), arch);
+        }
+    }
     // DYNAMIC activation scaling makes the whole calibration apparatus moot: there is no
     // frozen number to reuse, so nothing to preload and nothing to freeze. Skip the RAM
     // store entirely rather than maintain a value no forward will read.
@@ -646,9 +702,20 @@ void AnimaDiTImpl::finalize_fp8_calibration() {
         std::lock_guard<std::mutex> lk(fp8_calib_mu());
         fp8_calib_store()[fp8_calib_key(fp8_payload_, fp8_arch_)] = scales;
     }
+    // AND TO DISK, so the next daemon start does not pay for this again. calib_save
+    // refuses to write a set containing an unusable scale, so a bad calibration stays
+    // a one-run problem instead of becoming a permanent, restart-surviving one.
+    const auto& at_ = foxburrow::runtime_tuning().anima;
+    if (!fp8_payload_.empty()) {
+        const auto names = anima_layer_names(static_cast<int>(blocks->size()),
+                                             at_.fp8_protect_ffn_down);
+        const foxburrow::fp8::CalibId id{fp8_payload_, /*variant=*/"", fp8_arch_,
+                                         anima_calib_policy(at_)};
+        foxburrow::fp8::calib_save(id, foxburrow::fp8::layout_digest_of(names), scales);
+    }
     fp8_needs_calib_ = false;
-    spdlog::info("[anima] fp8 calibration frozen + persisted to RAM ({} layers, arch sm_{})",
-                 scales.size(), fp8_arch_);
+    spdlog::info("[anima] fp8 calibration frozen + persisted (RAM + disk) "
+                 "({} layers, arch sm_{})", scales.size(), fp8_arch_);
 }
 
 }  // namespace foxburrow

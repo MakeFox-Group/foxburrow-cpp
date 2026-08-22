@@ -127,8 +127,7 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     auto x = x_in.contiguous();
     auto out = make_out(x);
     auto f32 = x.options().dtype(at::kFloat);
-    auto scale = at::empty({1}, f32);
-    if (x.numel() == 0) { scale.fill_(1.0f); return {out, scale}; }
+    if (x.numel() == 0) { auto z = at::empty({1}, f32); z.fill_(1.0f); return {out, z}; }
 
     const c10::cuda::CUDAGuard g(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -149,19 +148,32 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     // enqueued on that one stream and runs in order -- the next call cannot
     // overtake the previous call's kernels.
     //
-    // `scale` IS NOT REUSED, deliberately. It is RETURNED to the caller, and
-    // cross-attention holds TWO QuantActs alive at once:
+    // `scale` RIDES A RING rather than a single shared buffer, because unlike
+    // gmax and inv it ESCAPES this function. Cross-attention holds TWO QuantActs
+    // alive at once:
     //     auto qx = to_q->fp8_prequantize(x);
     //     auto qc = to_k->fp8_prequantize(ctx);
-    // A shared scale buffer would make qx and qc alias, so to_q's GEMM would
-    // silently rescale by the context's amax. gmax and inv never escape this
-    // function, which is exactly why they can be shared and scale cannot.
-    struct DynScratch { at::Tensor gmax, inv; int dev = -1; };
+    // One shared buffer would make those alias and to_q's GEMM would silently
+    // rescale by the CONTEXT's amax -- wrong numbers, no error, nothing in the
+    // log. I wrote that version first and reverted it before it shipped.
+    //
+    // At most two are ever live, so with 16 slots a buffer is only rewritten
+    // after 16 intervening calls, by which time the earlier GEMM is long
+    // enqueued on this same stream and ordered ahead of the rewrite.
+    constexpr int kRing = 16;
+    struct DynScratch {
+        at::Tensor gmax, inv;
+        at::Tensor ring[kRing];
+        int next = 0;
+        int dev  = -1;
+    };
     thread_local DynScratch t_scr;
     const int dev_i = x.device().index();
     if (t_scr.dev != dev_i || !t_scr.gmax.defined()) {
         t_scr.gmax = at::empty({1}, x.options().dtype(at::kInt));
         t_scr.inv  = at::empty({1}, f32);
+        for (int i = 0; i < kRing; ++i) t_scr.ring[i] = at::empty({1}, f32);
+        t_scr.next = 0;
         t_scr.dev  = dev_i;
     }
     auto gmax = t_scr.gmax;
@@ -178,6 +190,9 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
             gmax.data_ptr<int>(), n);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    auto scale = t_scr.ring[t_scr.next];
+    t_scr.next = (t_scr.next + 1) % kRing;
 
     scale_from_amax_kernel<<<1, 1, 0, stream>>>(
         gmax.const_data_ptr<int>(), scale.data_ptr<float>(), inv.data_ptr<float>());

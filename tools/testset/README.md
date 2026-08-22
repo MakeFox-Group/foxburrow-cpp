@@ -83,7 +83,28 @@ but read `/tmp/prod_sample.tsv` and `/tmp/local_models.txt`. Both were gone from
 could not be reproduced at all. The jobs are therefore frozen on disk and
 committed.
 
-    fb_testset_v1.jsonl   sha256 d32f0b7b6b5c4815e08a788f... (278 lines)
+    fb_testset_v1.jsonl   sha256 6dcf44da19816ab0859f07c9... (278 lines)
 
 Do not regenerate it. If a genuinely new shape is needed, add `_v2` beside it
 and leave v1 alone, so results stay comparable across time.
+
+### The one correction made to v1 (2026-08-22)
+
+Five `generate` rows carried `"sampler": "er_sde"`. That sampler is on the
+**Anima** menu only (`sampler.cpp`, `m["anima"]`); SDXL's `parse_sampler`
+rejects it, and the burrow throws `invalid sampler 'er_sde' for SDXL models` —
+classified ParamInvalid, which is terminal and never re-queued. Those five jobs
+could not complete, so the set could never satisfy its own "all jobs complete"
+criterion. The `sampler` key was dropped from those rows, which makes them take
+SDXL's default; everything else about them (model, geometry, steps, seed, cfg,
+prompt) is untouched. Hash above is post-correction.
+
+This was a defect in the set, not a reshape, so it does not count as the
+"reshape only after a pass" rule being broken.
+
+**Worth knowing, because the rows are real prod traffic:** `plantMilk_hemp2`
+and `xavier_v10` are genuine SDXL checkpoints, so prod really is receiving SDXL
+requests carrying an Anima-only sampler. That points at the bot carrying a
+user's sampler selection across a model-family switch. The user just sees the
+job fail. Not a burrow bug — filed here because this set is where the evidence
+surfaced.

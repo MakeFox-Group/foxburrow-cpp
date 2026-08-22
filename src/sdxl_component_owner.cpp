@@ -417,6 +417,8 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
   // once the raced eviction completes, and the new row's pin lands); after 3
   // misses fail honestly-retriable, same as the displaced-guard's fatal path.
   for (int attempt = 0; ; ++attempt) {
+    // See get_unet: the fence must fire only on a real load.
+    const bool clip_l_was_warm = clip_l_loaded_;
     if (!clip_l_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_l: no SDXLCheckpoint bound");
@@ -449,8 +451,9 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         clip_l_sig_    = copy.applied_lora_sig_ptr();
         clip_l_loaded_ = true;
     }
-    // PUBLISH THE WRITER FENCE — see the block comment over the UNet's.
-    publish_writer_fence(clip_l_mu_, device_);
+    // PUBLISH THE WRITER FENCE — see the block comment over the UNet's,
+    // including why this is conditional on an actual load.
+    if (!clip_l_was_warm) publish_writer_fence(clip_l_mu_, device_);
     if (!tok_clip_l_) return clip_l_;
     card().touch_model(tok_clip_l_);
     // Pin handoff (see load_pin_unet_): outside life_->m, released when
@@ -473,6 +476,8 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
   // PIN-OR-RETRY — see get_clip_l. A displaced CLIP-G is the WORST of the
   // four: wrong conditioning at a valid-looking output, no tripwire.
   for (int attempt = 0; ; ++attempt) {
+    // See get_unet: the fence must fire only on a real load.
+    const bool clip_g_was_warm = clip_g_loaded_;
     if (!clip_g_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_g: no SDXLCheckpoint bound");
@@ -499,8 +504,9 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         clip_g_sig_    = copy.applied_lora_sig_ptr();
         clip_g_loaded_ = true;
     }
-    // PUBLISH THE WRITER FENCE — see the block comment over the UNet's.
-    publish_writer_fence(clip_g_mu_, device_);
+    // PUBLISH THE WRITER FENCE — see the block comment over the UNet's,
+    // including why this is conditional on an actual load.
+    if (!clip_g_was_warm) publish_writer_fence(clip_g_mu_, device_);
     if (!tok_clip_g_) return clip_g_;
     card().touch_model(tok_clip_g_);
     load_pin_clip_g_ = Gpus::instance().card(device_.index()).pin(
@@ -543,6 +549,10 @@ SDXLUNet& SDXLPipeline::get_unet() {
                      device_.str(), unet_baked_sig_, pending_bake_sig_);
         release_unet_handle();
     }
+    // Did THIS call actually load? Captured after the variant-switch release
+    // above, which is what turns a stack change into a fresh load. The writer
+    // fence below must fire only when weights were really written -- see there.
+    const bool unet_was_warm = unet_loaded_;
     if (!unet_loaded_) {
         std::string lbl = label_;
         double evp = 1.0;
@@ -644,7 +654,15 @@ SDXLUNet& SDXLPipeline::get_unet() {
     // mutex, and life_->m is taken by the evictor thread in the unload hook.
     // Recorded on the CURRENT stream, which is the loading lane's, so it
     // captures exactly the work that must complete before any reader runs.
-    publish_writer_fence(unet_mu_, device_);
+    //
+    // ONLY WHEN THIS CALL ACTUALLY LOADED. publish_writer_fence REPLACES
+    // slot.writer_ev, so calling it on a warm hit records an event on a stream
+    // that wrote nothing and DESTROYS the real one from whichever lane did the
+    // load. get_unet is called on every stage, and the mid-sampling handle
+    // re-acquire is a warm hit, so an unconditional publish would wipe the
+    // fence precisely where it is needed. I shipped that version first; it
+    // moved nothing, which is how it was found.
+    if (!unet_was_warm) publish_writer_fence(unet_mu_, device_);
     if (tok_unet_) {
         card().touch_model(tok_unet_);
         // Pin handoff: hold the freshly-loaded UNet until a stage's own pin

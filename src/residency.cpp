@@ -451,6 +451,14 @@ std::string CardResidency::tenant_name(TenantId t) const {
     return it->second.e.tenant;
 }
 
+std::size_t CardResidency::tenant_bytes(TenantId t) const {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    if (it == s.rows.end()) return 0;
+    return it->second.e.bytes;
+}
+
 std::uint64_t CardResidency::tenant_generation(TenantId t) const {
     std::string tenant;
     {
@@ -572,6 +580,37 @@ bool CardResidency::can_ever_fit(std::size_t bytes) const {
     return a->can_fit(bytes).fits_ever;
 }
 
+namespace {
+// Deduplicated by token: a stage may pin the same tenant through more than one
+// guard (ensure_vram_for_stage, then a component owner deeper in), and counting
+// it twice would inflate the very number this exists to make honest. Linear
+// scan because the set is a handful of entries -- an SDXL denoise pins one.
+struct StageAttrib {
+    std::vector<TenantId>  toks;
+    std::vector<std::size_t> bytes;
+};
+thread_local StageAttrib t_attrib;
+}  // namespace
+
+void stage_attrib_reset() noexcept {
+    t_attrib.toks.clear();
+    t_attrib.bytes.clear();
+}
+
+void stage_attrib_note(TenantId t, std::size_t bytes) noexcept {
+    if (t == kNoTenant || bytes == 0) return;
+    for (std::size_t i = 0; i < t_attrib.toks.size(); ++i)
+        if (t_attrib.toks[i] == t) { t_attrib.bytes[i] = std::max(t_attrib.bytes[i], bytes); return; }
+    t_attrib.toks.push_back(t);
+    t_attrib.bytes.push_back(bytes);
+}
+
+std::size_t stage_attrib_bytes() noexcept {
+    std::size_t n = 0;
+    for (const std::size_t b : t_attrib.bytes) n += b;
+    return n;
+}
+
 TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
     : device_(device) {
     auto& r = residency_of(device);
@@ -592,6 +631,9 @@ TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
         // output. See the check in release().
         gens_.push_back(r.tenant_generation(t));
         names_.push_back(r.tenant_name(t));
+        // Read the size HERE, under the pin that just landed. At stage end the
+        // pin is gone and the row may name a different model.
+        stage_attrib_note(t, r.tenant_bytes(t));
     }
 }
 
@@ -612,6 +654,7 @@ void TenancyPins::adopt(int device, TenantId t) {
     // bytes get rewritten mid-stage.
     gens_.push_back(r.tenant_generation(t));
     names_.push_back(r.tenant_name(t));
+    stage_attrib_note(t, r.tenant_bytes(t));
 }
 
 TenancyPins::~TenancyPins() { release(); }

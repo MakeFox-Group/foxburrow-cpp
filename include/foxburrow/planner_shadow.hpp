@@ -110,10 +110,15 @@ void gate_learn_recover(int device, const char* family);
 // which is exactly how the journal's live_peak_carve field came to look like
 // a per-job measurement while behaving like a per-card one (a 15403 MiB p95
 // for sdxl_text_encode, and bigger geometries reporting SMALLER peaks).
+// `pinned_bytes` is the sum of the tenants this stage actually pinned, read at
+// pin time (foxburrow::stage_attrib_bytes). It is the only term here with no
+// co-tenancy in it, and it is what lets a family with no residency-ledger group
+// -- upscale, bgremove -- be measured at all instead of charged the card total.
 void planner_note_stage_watermark(int device, const char* family,
                                   const char* stage, std::size_t pixels,
                                   std::size_t live_bytes,
-                                  std::size_t peak_bytes);
+                                  std::size_t peak_bytes,
+                                  std::size_t pinned_bytes = 0);
 
 // What the learner has actually measured for (device, family): resident
 // weights and workspace, each a p95 over its own decaying sample ring.

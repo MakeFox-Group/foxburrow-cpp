@@ -222,6 +222,12 @@ public:
     // tenants' counters, not evidence of anything. The refill check captures
     // this alongside the generation and refuses to compare when it changed.
     [[nodiscard]] std::string tenant_name(TenantId t) const;
+    // Registered size of this token's row, 0 if the row is gone. Read at PIN
+    // time by TenancyPins, never at stage end: by then the pin is released and
+    // the row may already belong to a different model, so a late read would
+    // charge the stage someone else's bytes -- the exact class of error the
+    // per-tenant attribution exists to remove.
+    [[nodiscard]] std::size_t tenant_bytes(TenantId t) const;
     void unpin(TenantId t);
     [[nodiscard]] bool is_pinned(TenantId t) const;
     [[nodiscard]] std::vector<TenantId> pinned_tokens() const;
@@ -263,6 +269,34 @@ CardResidency& residency_of(int device);
 class EventBus;
 void set_residency_event_bus(EventBus* bus);
 [[nodiscard]] EventBus* residency_event_bus();
+
+// ---------------------------------------------------------------------------
+// Per-stage weight attribution
+// ---------------------------------------------------------------------------
+//
+// WHAT THIS STAGE'S WEIGHTS ACTUALLY WEIGH, as opposed to what happened to be
+// resident on its lane while it ran. The planner's per-model term is otherwise
+// grouped out of the residency ledger by family label, which is right for a
+// family that owns a checkpoint (an SDXL model's unet, clip_l, clip_g and vae
+// all carry one label and must all be resident for the job) and gives NOTHING
+// for a family with no ledger group at all. RealESRGAN and RMBG-2.0 are the
+// second kind: they run under family "unknown", match no group, and the
+// planner used to fall back to the CARD TOTAL -- 25.8 GiB charged as the
+// working set of a 64 MiB upscaler, on the 5090, persisted to
+// admhint-<uuid>-unknown.txt and read back on every restart.
+//
+// A stage pins exactly the tenants it is about to read, so the pinned bytes are
+// a real measurement of that stage's weights with no co-tenancy in them. It is
+// a FLOOR, not a replacement: it sees one stage's pins, while the group sees a
+// whole checkpoint, so the planner takes the larger of the two.
+//
+// THREAD-LOCAL ON PURPOSE, and no mutex: a stage runs start to finish on its
+// lane's runner thread, and that same thread opens and closes the trace bracket
+// that resets and reads this. Keying it by (device, lane) would buy nothing and
+// cost a lock on the hottest path in the daemon.
+void stage_attrib_reset() noexcept;
+void stage_attrib_note(TenantId t, std::size_t bytes) noexcept;
+[[nodiscard]] std::size_t stage_attrib_bytes() noexcept;
 
 // ---------------------------------------------------------------------------
 // TenancyPins — the one piece of the old Hold that survives

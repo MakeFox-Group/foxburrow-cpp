@@ -291,8 +291,6 @@ std::size_t planner_family_working_set(int device, const char* family) {
     // 16 stages is ~4 SDXL jobs: enough for the p95 to have seen a decode and
     // a denoise (the two that dominate) rather than a run of text encodes.
     constexpr std::size_t kMinSamples = 16;
-    // DO NOT "FIX" THE upscale/bgremove FAMILY LABEL WITHOUT FIXING THIS.
-    //
     // `live` comes from the lane's carve watermark, which is every resident
     // weight on that lane — NOT the weights this stage used. For a family that
     // owns the card while it runs (sdxl, ltx, h3, anima) the two are close
@@ -301,12 +299,20 @@ std::size_t planner_family_working_set(int device, const char* family) {
     // carry p50 4252 MiB and max 21932 MiB, for RealESRGAN_x2plus — a ~64 MiB
     // model. What they actually recorded was the co-resident SDXL UNet.
     //
-    // Those rows are currently filed under family "unknown" (382 upscale, 203
-    // bgremove), so this branch never sees them and the family falls through to
-    // the cold-start path below. That mislabelling is a bug, but it is also the
-    // only thing keeping the gate from charging an upscale 4-12 GiB of someone
-    // else's weights. Correcting the label ALONE would be a regression, and
-    // would silently override the min() guard added below.
+    // AN EARLIER VERSION OF THIS COMMENT WAS WRONG ABOUT THE CONSEQUENCE, and
+    // the error is worth keeping because it hid a live capacity bug for a week.
+    // It said those rows are filed under family "unknown" and so "this branch
+    // never sees them". The branch is keyed by the SAME string the gate is
+    // called with, so it saw every one of them: samples accumulated under
+    // "unknown", per_model never got a sample (no ledger group matches that
+    // label), and planner_measured_working_set's card-total fallback returned
+    // 25.8 GiB on the 5090. That went out to admhint-<uuid>-unknown.txt and was
+    // read back on every restart. The mislabel was never "the only thing
+    // keeping the gate honest" -- it was the trigger.
+    //
+    // Fixed at the source instead: the runner now hands over the bytes the
+    // stage actually PINNED, per_model is floored with it, and the card-total
+    // fallback is gone. The family label may now be corrected freely.
     //
     // AND IT IS NOT ONLY THE SMALL FAMILIES. tools/ws_probe over this fleet's
     // own data/profiles (276,745 samples) reports, as the worst stage's p95:
@@ -438,7 +444,8 @@ void gate_learn_recover(int device, const char* family) {
 void planner_note_stage_watermark(int device, const char* family,
                                   const char* stage, std::size_t pixels,
                                   std::size_t live_bytes,
-                                  std::size_t peak_bytes) {
+                                  std::size_t peak_bytes,
+                                  std::size_t pinned_bytes) {
     if (family == nullptr || *family == '\0') return;
     // peak BELOW live means the watermark was not armed for this stage (the
     // shadow returns zeros then). Recording it would drag both p95s toward
@@ -476,6 +483,16 @@ void planner_note_stage_watermark(int device, const char* family,
         }
         for (const auto& [lbl, b] : by_label) { (void)lbl; one_model = std::max(one_model, b); }
     }
+    // FLOOR IT WITH WHAT THE STAGE ACTUALLY PINNED. The group above is right
+    // when the family owns a checkpoint and EMPTY when it does not: RealESRGAN
+    // and RMBG-2.0 run under family "unknown" and match no group at all, so
+    // one_model stayed 0 for them forever and planner_measured_working_set
+    // fell through to the card total -- 25.8 GiB charged as the working set of
+    // a 64 MiB upscaler on the 5090. The pinned sum has no co-tenancy in it,
+    // so it is a truthful lower bound for every family; max() keeps the
+    // checkpoint families on the group, which is larger because it spans all
+    // of a model's components and not just this one stage's.
+    one_model = std::max(one_model, pinned_bytes);
 
     std::size_t weights_p95 = 0, nsamples = 0;
     {
@@ -536,11 +553,23 @@ MeasuredWorkingSet planner_measured_working_set(int device, const char* family) 
     if (it == g_ws.end()) return out;
     // PER-MODEL, not the card total — this feeds planner_family_working_set,
     // which the admission gate multiplies by the number of distinct committed
-    // models. Falls back to the card total only before any per-model sample
-    // exists (a card whose first stage runs before anything is registered),
-    // which is conservative in the safe direction.
-    const std::size_t pm = it->second.per_model.p95();
-    out.weights_bytes   = pm > 0 ? pm : it->second.weights.p95();
+    // models.
+    //
+    // THERE IS NO CARD-TOTAL FALLBACK, and adding one back is a capacity bug.
+    // It used to read `pm > 0 ? pm : weights.p95()` and was described as
+    // "conservative in the safe direction". It is not conservative, it is
+    // wrong by two orders of magnitude in the direction that REFUSES work:
+    // weights.p95() is every resident byte on the card, all families, so a
+    // family with no per-model sample was charged the whole card and then
+    // multiplied by the committed-model count. Measured on this fleet, the
+    // persisted hint for family "unknown" was 25.8 GiB per-model on a 32 GiB
+    // 5090 and 6.85 GiB on a 12 GiB 5070 -- neither card could admit an
+    // upscale beside anything, and both had been quietly refusing to.
+    //
+    // Zero here means NOT MEASURED, which is exactly what `samples` already
+    // promises the caller and what its cold-start path is for. An honest
+    // absence beats a confident wrong number.
+    out.weights_bytes   = it->second.per_model.p95();
     out.workspace_bytes = it->second.workspace.p95();
     out.samples         = it->second.samples;
     return out;

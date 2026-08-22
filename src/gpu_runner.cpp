@@ -544,6 +544,10 @@ void GpuRunner::loop() {
                                  std::string fam, std::size_t px)
                         : dev(d), lane(l), family(std::move(fam)), pixels(px) {
                         fb::set_lane(l);
+                        // Start this stage's weight attribution empty. Same
+                        // thread as the pins it will collect and the read in
+                        // the destructor -- see stage_attrib_reset.
+                        foxburrow::stage_attrib_reset();
                         // Record what this lane is running, so a NaN on ANOTHER
                         // lane can name it. See fb::set_lane_activity.
                         fb::set_lane_activity(d, l, tag);
@@ -568,7 +572,8 @@ void GpuRunner::loop() {
                         // logging is off is exactly the failure mode being
                         // removed here.
                         foxburrow::planner_note_stage_watermark(
-                            dev, family.c_str(), nullptr, pixels, slive, speak);
+                            dev, family.c_str(), nullptr, pixels, slive, speak,
+                            foxburrow::stage_attrib_bytes());
                         fb::set_lane_activity(dev, lane, "idle");
                         fb::Tracer::instance().stage_end(dev, lane);
                         // Info, not debug: the A/B evidence must land in the

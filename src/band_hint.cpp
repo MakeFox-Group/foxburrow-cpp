@@ -143,7 +143,13 @@ void admission_hint_note(const std::string& gpu_uuid, const std::string& family,
     {
         std::ofstream f(tmp, std::ios::trunc);
         if (!f) return;
-        f << h.per_model_bytes << ' ' << h.workspace_bytes << '\n';
+        // VERSION TAG. v1 files were written with the card-total fallback in
+        // planner_measured_working_set and hold garbage for any family with no
+        // residency-ledger group: this fleet's own admhint-*-unknown.txt said
+        // 25.8 GiB per-model. They are unreadable by the check in
+        // admission_hint_get and are simply overwritten as each card relearns,
+        // which is why nothing has to be deleted by hand on three hosts.
+        f << "v2 " << h.per_model_bytes << ' ' << h.workspace_bytes << '\n';
         if (!f) return;
     }
     std::filesystem::rename(tmp, p, ec);
@@ -166,9 +172,13 @@ AdmissionHint admission_hint_get(const std::string& gpu_uuid,
     }
     std::ifstream f(p);
     if (!f) return {};
+    // A v1 file (no tag, "<pm> <ws>") is discarded rather than parsed -- see
+    // the write side. Reading one back would restore the 25.8 GiB per-model
+    // hint this version exists to retire.
+    std::string ver;
     unsigned long long pm = 0, ws = 0;
-    f >> pm >> ws;
-    if (!f || pm == 0) return {};
+    f >> ver >> pm >> ws;
+    if (!f || ver != "v2" || pm == 0) return {};
     AdmissionHint h{static_cast<std::size_t>(pm), static_cast<std::size_t>(ws)};
     std::lock_guard<std::mutex> lk(mu());
     adm_seen()[gpu_uuid + "/" + family] = h;

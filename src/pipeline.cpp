@@ -1939,6 +1939,47 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                         if (bs) ++s_nan;
                         if ((bw || bs) && first_bad.empty()) first_bad = m.key();
                     }
+                    // AND THE UNPROMOTED WEIGHTS, which this scan never looked
+                    // at. "630 fp8 layers clean" says nothing about the convs,
+                    // ResBlocks and norms -- and the birthplace trace now shows
+                    // the NaN ARRIVES at the first fp8 linear, so upstream is
+                    // exactly where it comes from. Walks every parameter and
+                    // buffer, promoted or not.
+                    {
+                        int p_bad = 0, b_bad = 0, p_n = 0, b_n = 0;
+                        std::string first_p;
+                        const auto bad_t = [](const at::Tensor& t) {
+                            if (!t.defined() || t.numel() == 0 || !t.is_cuda()) return false;
+                            try { return at::any(at::isnan(t.to(at::kFloat))).item<bool>(); }
+                            catch (...) { return false; }
+                        };
+                        for (const auto& kv : unet->named_parameters(true)) {
+                            ++p_n;
+                            if (bad_t(kv.value())) {
+                                ++p_bad;
+                                if (first_p.empty()) first_p = kv.key();
+                            }
+                        }
+                        for (const auto& kv : unet->named_buffers(true)) {
+                            ++b_n;
+                            if (bad_t(kv.value())) {
+                                ++b_bad;
+                                if (first_p.empty()) first_p = kv.key() + " (buffer)";
+                            }
+                        }
+                        spdlog::error("[nan-retry] FULL MODULE SCAN: {} params, {} buffers "
+                                      "— NaN in {} params, {} buffers{}. {}",
+                                      p_n, b_n, p_bad, b_bad,
+                                      first_p.empty() ? std::string()
+                                                      : (" first='" + first_p + "'"),
+                                      (p_bad || b_bad)
+                                        ? "UNPROMOTED WEIGHTS ARE CORRUPT — the module "
+                                          "itself is damaged, not just the fp8 path."
+                                        : "every weight in the module is finite — the NaN "
+                                          "is produced by ARITHMETIC upstream, not by a "
+                                          "corrupt weight.");
+                    }
+
                     spdlog::error("[nan-retry] WEIGHT SCAN: {} fp8 layers — "
                                   "weight_fp8 NaN in {}, weight_scale NaN in {}"
                                   "{}. {}",

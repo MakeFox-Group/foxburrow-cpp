@@ -1966,6 +1966,46 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                       "OUTSIDE the fp8 linears.", seen);
                     }
                 }
+                // ACTUALLY RE-RUN THE FORWARD. This assignment did not exist.
+                //
+                // `again` was declared at the top of the loop, read here and at
+                // the bottom (`if (again.defined()) model_out = again;`), and
+                // never once assigned. So for the whole life of this branch the
+                // "retry" re-read the SAME NaN model_out, re-logged it up to
+                // three times, and fell through with the NaN still in place --
+                // which was then chunked, CFG-combined and returned as the
+                // step's output. The mitigation this block documents ("clears it
+                // about 60% of the time... turns a 13% job-loss into well under
+                // 1% instead of handing the user a black image") has not been
+                // running: every NaN forward became a corrupted image.
+                //
+                // It also invalidates how the logs read. "retry 1/3 ALSO NaN,
+                // 2/3 ALSO NaN, 3/3 ALSO NaN" looked like a hard deterministic
+                // fault; it was three re-reads of one stale tensor. And a single
+                // root NaN then poisons the latent, so every LATER step reports
+                // "the incoming latent — born before any promoted linear",
+                // which is how one failure at step 5 turned into 42 reports.
+                // Those are cascade, not 42 births.
+                //
+                // Placed AFTER the birthplace trace is read, not before: the
+                // trace belongs to the forward that failed, and re-running first
+                // would overwrite the evidence. `tr.armed` is already false
+                // here, so this forward adds nothing to the trace and the
+                // diagnostics below still describe the original failure.
+                //
+                // Deleted in 80c77c0 when the birthplace diagnostic moved to the
+                // device-side trace and no longer needed a second forward of its
+                // own -- the recovery forward went with it, leaving the
+                // `again`/`still` skeleton behind.
+                try {
+                    again = unet->forward(x_batched, t_batched, context_batch,
+                                          added_cond_batch, /*cache=*/&deepcache);
+                } catch (const std::exception& e) {
+                    spdlog::error("[nan-retry] retry forward threw: {}", e.what());
+                } catch (...) {
+                    spdlog::error("[nan-retry] retry forward threw");
+                }
+
                 bool still = true;   // ArmGuard clears `armed` on every path
 
                 try { still = again.isnan().any().item<bool>(); } catch (...) {}
@@ -2305,7 +2345,18 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                         }
                     }
                     // DID THE UNet SLOT MOVE UNDER US, AND WAS IT PINNED?
-                    if (unet_tok != kNoTenant && device.index() >= 0) {
+                    //
+                    // GUARDED ON THE DEVICE ONLY. This used to also require
+                    // `unet_tok != kNoTenant`, which is the SAME expression, on
+                    // the same const operands, that sets pre_unet_valid at the
+                    // capture site -- so the "pre-state UNREAD" branch below
+                    // could never be reached, and worse, the one case this whole
+                    // probe exists to catch (token kNoTenant at the forward, i.e.
+                    // nothing pinned) printed NO UNet SLOT LINE AT ALL. Silence
+                    // read as "not applicable" when it meant "the thing you are
+                    // looking for". Report on device alone and let the
+                    // pre_unet_valid branch say what it knows.
+                    if (device.index() >= 0) {
                         auto& res = foxburrow::residency_of(device.index());
                         const auto now_gen = res.tenant_generation(unet_tok);
                         const bool now_pin = res.is_pinned(unet_tok);
@@ -3034,8 +3085,21 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             // Same cold-load gap as the base denoise: ensure_vram_for_stage
             // pinned what was resident BEFORE this load, so pin the UNet now
             // that it exists or the hires sample runs on evictable weights.
-            if (const auto tu = mgr.token_unet(); tu != kNoTenant)
+            // Landed-check, same as the base denoise — this site is exposed to
+            // the identical hazard its own comment above describes.
+            if (const auto tu = mgr.token_unet(); tu != kNoTenant) {
                 vram_hold.adopt(mgr.device().index(), tu);
+                if (!vram_hold.holds(tu))
+                    spdlog::error("[unet-pin] {} '{}': hires adopt(token {}) DID NOT "
+                                  "LAND — the hires sample runs on an EVICTABLE UNet "
+                                  "slot.",
+                                  mgr.device().str(), mgr.label(),
+                                  static_cast<unsigned long long>(tu));
+            } else {
+                spdlog::error("[unet-pin] {} '{}': token_unet() is kNoTenant after the "
+                              "hires get_unet() — nothing pinned for the hires sample.",
+                              mgr.device().str(), mgr.label());
+            }
             // RE-TAKE the guard. The ESRGAN branch evicted the UNet, so this
             // get_unet() may have materialised a DIFFERENT DeviceCopy with its own
             // mutex and its own applied-sig — the scope taken before the denoise
@@ -3475,8 +3539,19 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         static_cast<std::size_t>(reqs[0].width) * reqs[0].height);
     auto& unet = mgr.get_unet();
     // Same cold-load gap: the pin must be taken AFTER the load, not before.
-    if (const auto tu = mgr.token_unet(); tu != kNoTenant)
+    // Landed-check for the same reason as the other two sites.
+    if (const auto tu = mgr.token_unet(); tu != kNoTenant) {
         vram_hold.adopt(mgr.device().index(), tu);
+        if (!vram_hold.holds(tu))
+            spdlog::error("[unet-pin] {} '{}': batch adopt(token {}) DID NOT LAND — "
+                          "this batched denoise runs on an EVICTABLE UNet slot.",
+                          mgr.device().str(), mgr.label(),
+                          static_cast<unsigned long long>(tu));
+    } else {
+        spdlog::error("[unet-pin] {} '{}': token_unet() is kNoTenant after the batch "
+                      "get_unet() — nothing pinned for this denoise.",
+                      mgr.device().str(), mgr.label());
+    }
     // GPU-SPLIT GUARD for the UNet's at-output factors, which the batch path also
     // applied unguarded. Held for the whole denoise below: the factors live in the
     // weights until replaced, so releasing after the apply would let another lane

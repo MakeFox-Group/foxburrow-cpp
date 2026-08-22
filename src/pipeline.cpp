@@ -1719,6 +1719,29 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
 
         at::Tensor pre_x, pre_ctx, pre_add;
         const bool watch_inputs = (nanp_forwards == 0);
+
+        // WAS THE UNet SLOT REFILLED UNDER THIS FORWARD, AND WAS IT EVEN PINNED?
+        //
+        // The WEIGHT SCAN closes less than it looks like it does. It tests the
+        // weights for NaN -- but a slot refilled by a peer's load holds ANOTHER
+        // CHECKPOINT'S weights, which are perfectly ordinary finite floats. That
+        // scan would call them clean. So "weights clean" has never actually ruled
+        // out "weights belong to a different model".
+        //
+        // pipeline.cpp's own note says the UNet slot was measured NEVER PINNED
+        // across a 20-step denoise, and the adopt() a few hundred lines up was
+        // added to fix that. Whether it took has never been checked at a failure.
+        //
+        // Generation only ever bumps UP on a refill, so capturing it before the
+        // forward and comparing after is an exact test. Two cheap lookups.
+        std::uint64_t pre_unet_gen = 0;
+        bool          pre_unet_pinned = false;
+        const TenantId unet_tok = mgr.token_unet();
+        if (watch_inputs && unet_tok != kNoTenant && device.index() >= 0) {
+            auto& res = foxburrow::residency_of(device.index());
+            pre_unet_gen    = res.tenant_generation(unet_tok);
+            pre_unet_pinned = res.is_pinned(unet_tok);
+        }
         if (watch_inputs) {
             const auto sig = [](const at::Tensor& t) {
                 return (t.defined() && t.numel())
@@ -1993,6 +2016,27 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                             default: ++absent; break;
                         }
                     }
+                    // DID THE UNet SLOT MOVE UNDER US, AND WAS IT PINNED?
+                    if (unet_tok != kNoTenant && device.index() >= 0) {
+                        auto& res = foxburrow::residency_of(device.index());
+                        const auto now_gen = res.tenant_generation(unet_tok);
+                        const bool now_pin = res.is_pinned(unet_tok);
+                        const bool moved   = (pre_unet_gen != 0 && now_gen != pre_unet_gen);
+                        spdlog::error("[nan-retry] UNet SLOT: generation {} -> {}, pinned "
+                                      "{} -> {}. {}",
+                                      pre_unet_gen, now_gen,
+                                      pre_unet_pinned ? "yes" : "NO",
+                                      now_pin ? "yes" : "NO",
+                                      moved
+                                        ? "REFILLED UNDER THE FORWARD — the weights that "
+                                          "were scanned 'clean' may be another model's."
+                                        : (pre_unet_pinned
+                                             ? "same generation, and it was pinned."
+                                             : "same generation, but the slot was NOT "
+                                               "PINNED during the forward — nothing was "
+                                               "stopping a peer refilling it."));
+                    }
+
                     // EVERY LANE'S GEMM IDENTITY, side by side. A shared stream
                     // or a shared cuBLASLt handle between two live lanes means
                     // a shared workspace, which is one GEMM writing scratch

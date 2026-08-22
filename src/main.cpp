@@ -741,7 +741,29 @@ int main(int argc, char** argv) {
                     // both are things measured once from a checkpoint's content
                     // that should not be recomputed on every restart.
                     foxburrow::fp8w::set_weight_cache_dir(cdir);
-                    spdlog::info("[fp8] weight cache: {}", cdir.string());
+                    // OFF unless this burrow asked for it -- one entry is the
+                    // whole fp8 UNet (~3.2 GiB) and there is one per checkpoint,
+                    // so the size of this cache is a per-host decision about
+                    // spare disk. See [caches] fp8_disk_cache_gib.
+                    {
+                        const int g = ini.caches.fp8_disk_cache_gib;
+                        const bool on = g >= 0;
+                        const std::size_t cap =
+                            (g > 0) ? static_cast<std::size_t>(g) << 30 : 0;
+                        foxburrow::fp8w::configure(on, cap);
+                        const auto [used, n] = foxburrow::fp8w::weight_cache_usage();
+                        if (!on) {
+                            spdlog::info("[fp8] weight cache: DISABLED "
+                                         "([caches] fp8_disk_cache_gib unset)");
+                        } else {
+                            spdlog::info("[fp8] weight cache: {} — {}, holding {} "
+                                         "entr{} / {} MiB",
+                                         cdir.string(),
+                                         cap ? fmt::format("cap {} GiB", g)
+                                             : std::string("NO LIMIT"),
+                                         n, n == 1 ? "y" : "ies", used >> 20);
+                        }
+                    }
                     // Same directory, same reason: a number we measure once and
                     // want back after a restart. MUST be set before carve_all()
                     // further down, which reads it to size the weights band --

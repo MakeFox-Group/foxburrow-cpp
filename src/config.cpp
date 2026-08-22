@@ -1042,6 +1042,17 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                     "size_gib. Remove this key.");
             }
         }
+        // fp8_disk_cache_gib: absent leaves the struct's -1, which means OFF.
+        // See the comment on the field for why this one has no built-in size.
+        c.caches.fp8_disk_cache_gib =
+            get_or<int>(*s, "fp8_disk_cache_gib", c.caches.fp8_disk_cache_gib);
+        if (c.caches.fp8_disk_cache_gib < -1) {
+            throw std::runtime_error(
+                "config: [caches] fp8_disk_cache_gib = " +
+                std::to_string(c.caches.fp8_disk_cache_gib) +
+                " is not a size. Use -1 (or omit the key) to disable, 0 for no "
+                "limit, or a positive number of GiB.");
+        }
         c.caches.sdxl_baked_evict_priority =
             get_or<double>(*s, "sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
         c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);

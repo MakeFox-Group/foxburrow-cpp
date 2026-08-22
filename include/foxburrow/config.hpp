@@ -171,6 +171,24 @@ struct CachesConfig {
     std::vector<PoolConfig>                     pools;
     std::unordered_map<std::string, TypePolicy> type_policy;
 
+    // [caches] fp8_disk_cache_gib — the on-disk cache of PROMOTED fp8 weights.
+    //
+    // NO DEFAULT, ON PURPOSE. Absent means OFF. One entry is the whole fp8 UNet
+    // (~3.2 GiB) and there is exactly one per checkpoint: measured on glucose,
+    // 23 checkpoints came to 65 GB and the 53-checkpoint library would be ~178.
+    // That is a per-burrow decision about a host's spare disk, not something a
+    // built-in number should make on an operator's behalf -- and a feature that
+    // silently eats 178 GB because nobody configured it is the wrong failure.
+    //
+    //   (absent)  cache disabled, nothing is written
+    //   -1        disabled, said explicitly
+    //    0        enabled, NO LIMIT (only where the disk is genuinely spare)
+    //    N        enabled, capped at N GiB, least-recently-USED evicted first
+    //
+    // A cache hit touches the entry's mtime, so recency tracks real use: a
+    // checkpoint that keeps being served keeps its entry and a one-off ages out.
+    int fp8_disk_cache_gib = -1;
+
     // ---- Baked-LoRA (SDXL) — LoRAs are always baked into the checkpoint. ----
     // Evict priority of a resident BAKED checkpoint variant (clean = 1.0). Lower
     // = evicted first; baked variants are single-user/single-prompt, low reuse

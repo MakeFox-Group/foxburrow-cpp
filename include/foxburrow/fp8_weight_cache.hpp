@@ -56,6 +56,26 @@ namespace foxburrow::fp8w {
 void set_weight_cache_dir(std::filesystem::path dir);
 [[nodiscard]] std::filesystem::path weight_cache_dir();
 
+// ENABLE + SIZE CAP, from [caches] fp8_disk_cache_gib. The cache is OFF unless a
+// burrow asks for it: an entry is ~3.2 GiB and there is exactly one per
+// checkpoint, so on glucose 23 checkpoints came to 65 GB and the 53-checkpoint
+// library would be ~178. How much disk that is worth is a per-host question
+// about spare space, and a feature that quietly eats 178 GB because nobody
+// configured it is the wrong way to fail.
+//
+// `enabled` false: nothing is written and nothing is read.
+// `budget_bytes` 0 with enabled true: no limit.
+// Otherwise the cap is enforced after each successful save, evicting
+// least-recently-USED first. A hit touches the entry's mtime, so recency tracks
+// real use -- a checkpoint that keeps being served keeps its entry, a one-off
+// ages out.
+void configure(bool enabled, std::size_t budget_bytes);
+[[nodiscard]] bool        enabled();
+[[nodiscard]] std::size_t weight_cache_budget();
+
+// Current on-disk total and entry count, for logging and for tests.
+[[nodiscard]] std::pair<std::size_t, std::size_t> weight_cache_usage();
+
 struct WeightId {
     std::string content;   // checkpoint sha256 hex, or the content key's digest
     std::string variant;   // which component: "unet", "dit", ...

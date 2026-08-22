@@ -6,6 +6,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -13,6 +14,8 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace foxburrow::fp8w {
 
@@ -41,6 +44,94 @@ constexpr const char* kVersion = "1";
 
 }  // namespace
 
+namespace {
+bool&        enabled_ref() { static bool b = false; return b; }
+std::size_t& budget_ref()  { static std::size_t n = 0; return n; }
+
+// Every entry this cache owns, newest-used last. Only files matching our own
+// naming rule -- the cache directory is shared with the calibration files and
+// the band hints, and a reaper that swept the whole directory would delete
+// those too.
+struct Entry {
+    std::filesystem::path                    path;
+    std::uintmax_t                           bytes = 0;
+    std::filesystem::file_time_type          used{};
+};
+
+std::vector<Entry> scan_entries(const std::filesystem::path& d) {
+    std::vector<Entry> v;
+    std::error_code ec;
+    if (d.empty() || !std::filesystem::is_directory(d, ec)) return v;
+    for (const auto& de : std::filesystem::directory_iterator(d, ec)) {
+        const auto name = de.path().filename().string();
+        if (name.rfind("fp8w-", 0) != 0) continue;
+        if (de.path().extension() != ".safetensors") continue;
+        std::error_code e2;
+        const auto sz = std::filesystem::file_size(de.path(), e2);
+        if (e2) continue;
+        const auto tm = std::filesystem::last_write_time(de.path(), e2);
+        if (e2) continue;
+        v.push_back({de.path(), sz, tm});
+    }
+    return v;
+}
+
+// Bring the directory under budget, oldest-used first. Called after a save, with
+// no lock held: deletion is safe against a concurrent reader because
+// SafetensorsFile::open reads the whole file and closes its fd inside open(),
+// and on POSIX an unlink under an open fd keeps the inode alive regardless.
+void reap() {
+    // Through the locked accessor: reap() runs on the detached save thread, and
+    // budget_ref() is a plain static that configure() writes under mu().
+    const std::size_t cap = weight_cache_budget();
+    if (cap == 0) return;                       // enabled, no limit
+    auto v = scan_entries(weight_cache_dir());
+    std::size_t total = 0;
+    for (const auto& e : v) total += e.bytes;
+    if (total <= cap) return;
+    std::sort(v.begin(), v.end(),
+              [](const Entry& a, const Entry& b) { return a.used < b.used; });
+    std::size_t freed = 0, n = 0;
+    for (const auto& e : v) {
+        if (total - freed <= cap) break;
+        std::error_code ec;
+        const auto sz = e.bytes;
+        if (!std::filesystem::remove(e.path, ec) || ec) continue;
+        freed += sz;
+        ++n;
+        spdlog::info("[fp8w] reaped {} ({} MiB, least recently used)",
+                     e.path.filename().string(), sz >> 20);
+    }
+    if (n) {
+        spdlog::info("[fp8w] cache {} MiB after reaping {} entr{} (cap {} MiB)",
+                     (total - freed) >> 20, n, n == 1 ? "y" : "ies", cap >> 20);
+    }
+}
+}  // namespace
+
+void configure(bool on, std::size_t budget_bytes) {
+    std::lock_guard<std::mutex> lk(mu());
+    enabled_ref() = on;
+    budget_ref()  = budget_bytes;
+}
+
+bool enabled() {
+    std::lock_guard<std::mutex> lk(mu());
+    return enabled_ref();
+}
+
+std::size_t weight_cache_budget() {
+    std::lock_guard<std::mutex> lk(mu());
+    return budget_ref();
+}
+
+std::pair<std::size_t, std::size_t> weight_cache_usage() {
+    const auto v = scan_entries(weight_cache_dir());
+    std::size_t total = 0;
+    for (const auto& e : v) total += e.bytes;
+    return {total, v.size()};
+}
+
 void set_weight_cache_dir(std::filesystem::path dir) {
     std::lock_guard<std::mutex> lk(mu());
     dir_ref() = std::move(dir);
@@ -63,6 +154,7 @@ std::filesystem::path weight_path(const WeightId& id) {
 
 std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label,
                                     const std::string& prefix, c10::ScalarType dtype) {
+    if (!enabled()) return nullptr;
     const auto p = weight_path(id);
     if (p.empty()) return nullptr;
     std::error_code ec;
@@ -94,6 +186,13 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
         auto w = std::make_shared<Weights>(label, prefix, dtype, /*home_node=*/-1);
         for (const auto& k : keys) w->insert(k, f->materialize(k));
         w->finalize();
+
+        // TOUCH IT. mtime is what the reaper sorts on, so without this the cache
+        // is FIFO by write time and would evict the entry it serves most often
+        // simply because it was created first.
+        std::error_code te;
+        std::filesystem::last_write_time(
+            p, std::filesystem::file_time_type::clock::now(), te);
 
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0).count();
@@ -178,6 +277,7 @@ void save_async(const WeightId& id, std::shared_ptr<const Weights> w) {
 }
 
 bool save(const WeightId& id, const Weights& w) {
+    if (!enabled()) return false;
     const auto p = weight_path(id);
     if (p.empty()) return false;
     std::error_code ec;
@@ -220,6 +320,9 @@ bool save(const WeightId& id, const Weights& w) {
                         std::chrono::steady_clock::now() - t0).count();
     spdlog::info("[fp8w] cached {} — {} tensors, {} MiB, {} ms",
                  p.filename().string(), out.size(), w.bytes() >> 20, ms);
+    // Enforce the cap here rather than on a timer: a save is the only thing that
+    // grows this directory, so it is the only moment the budget can be exceeded.
+    reap();
     return true;
 }
 

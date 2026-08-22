@@ -46,8 +46,29 @@ def run_job(j, deadline_s=900):
         if p.returncode == 0: return True
         if '"error_class": "capacity"' in blob:
             time.sleep(wait); wait = min(wait * 1.5, 20.0); continue
-        return None
-    return None
+        # KEEP THE REASON. This used to return a bare None, so an "err" in the
+        # summary was a number with no cause attached and the only way to find
+        # out was to go grep the burrow log for the same window -- which does not
+        # work when the failure never reached the burrow at all. Two errors in a
+        # 556-job run cost an hour of that.
+        return _why(blob, p.returncode)
+    return _why("deadline exceeded bouncing on capacity", -1)
+
+class _why(str):
+    """A failure reason. Falsy like the old None so every `is not True` /
+    truthiness check downstream keeps behaving, but it carries the text."""
+    def __new__(cls, blob, rc):
+        line = ""
+        for pat, cut in (('"error": "', '"'), ('"message": "', '"'),
+                         ("error: ", "\n"), ("Error: ", "\n")):
+            i = blob.find(pat)
+            if i >= 0:
+                line = blob[i + len(pat):].split(cut)[0][:160]
+                break
+        if not line:
+            line = (blob.strip().split("\n") or [""])[-1][:160]
+        return super().__new__(cls, f"rc={rc} {line}")
+    def __bool__(self): return False
 
 def main():
     ap = argparse.ArgumentParser()
@@ -90,9 +111,14 @@ def main():
     def run_one(j):
         r = run_job(j)
         with lock:
-            res[{True:"ok", False:"NaN", None:"err"}[r]] += 1
+            # `r` is True (ok), False (NaN/degenerate) or a _why reason object.
+            # Identity checks, not truthiness: _why is deliberately falsy so it
+            # cannot be mistaken for a pass, which makes `r == False` unsafe.
+            res["ok" if r is True else "NaN" if r is False else "err"] += 1
             if r is not True:
-                fails.append((j.get("kind"), j.get("model"), j.get("width"), j.get("height")))
+                fails.append((j.get("kind"), j.get("model"), j.get("width"),
+                              j.get("height"),
+                              "NaN/degenerate" if r is False else str(r)))
             done = sum(res.values())
             if done % 25 == 0:
                 print(f"  {done}/{len(jobs)} {dict(res)}", flush=True)

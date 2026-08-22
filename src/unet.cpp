@@ -473,8 +473,15 @@ torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const t
     auto& tr = foxburrow::fp8::nan_trace();
     const bool census = tr.armed.load(std::memory_order_relaxed)
                      && tr.block_op_dev.defined();
+    // ORDERED, not counted. (block_seq * 16 + slot) under atomicMin gives the
+    // earliest bad op in execution order across the whole forward; a plain count
+    // per slot cannot, because every block after the first bad one inherits a
+    // bad input and lights every slot.
+    const int bseq = census ? tr.block_seq.fetch_add(1, std::memory_order_relaxed) : 0;
     const auto op = [&](const torch::Tensor& t, int slot) {
-        if (census) foxburrow::fp8::count_nonfinite(t, tr.block_op_dev, slot);
+        if (!census) return;
+        foxburrow::fp8::count_nonfinite(t, tr.block_op_dev, slot);
+        foxburrow::fp8::nan_flag_first(t, bseq * 16 + slot, tr.first_op_dev);
     };
 
     op(x, 0);                                              // block input

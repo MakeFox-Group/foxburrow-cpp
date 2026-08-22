@@ -93,6 +93,13 @@ struct NanTrace {
     // 6 resid2, 7 norm3, 8 ff-out, 9 resid3. Counts non-finite so the census
     // names the exact op that first goes bad, not the one that notices.
     at::Tensor block_op_dev;
+    // ORDERED first-bad-op, the way the linear trace works. Counting was wrong:
+    // the census accumulates over all ~70 transformer blocks in a forward, so
+    // once the NaN appears at block N every later block has a bad input and
+    // every slot lights up. atomicMin over (block_seq * 16 + op) names the
+    // EARLIEST (block, op) pair instead.
+    at::Tensor first_op_dev;
+    std::atomic<int> block_seq{0};   // transformer blocks entered this forward
 
     void note_order(int idx, const void* who) {
         if (idx >= 0 && static_cast<std::size_t>(idx) < order.size()) order[idx] = who;

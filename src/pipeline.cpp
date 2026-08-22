@@ -1733,6 +1733,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 tr.attn_bad_dev = at::zeros({4}, x_batched.options().dtype(at::kInt));
             if (!tr.block_op_dev.defined() || tr.block_op_dev.device() != x_batched.device())
                 tr.block_op_dev = at::zeros({10}, x_batched.options().dtype(at::kInt));
+            if (!tr.first_op_dev.defined() || tr.first_op_dev.device() != x_batched.device())
+                tr.first_op_dev = at::empty({1}, x_batched.options().dtype(at::kInt));
+            tr.first_op_dev.fill_(std::numeric_limits<int>::max());
+            tr.block_seq.store(0, std::memory_order_relaxed);
             tr.attn_bad_dev.zero_();
             tr.block_op_dev.zero_();
             tr.first_bad_dev.fill_(std::numeric_limits<int>::max());
@@ -2075,15 +2079,32 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                     if (o[i] > 0 && firstop < 0) firstop = i;
                                     if (o[i] > 0) all += fmt::format(" {}={}", kOps[i], o[i]);
                                 }
-                                spdlog::error("[nan-retry] BLOCK-OP CENSUS:{} — {}",
-                                              all.empty() ? std::string(" all clean") : all,
-                                              firstop < 0
-                                                ? "no intermediate inside a transformer block "
-                                                  "went non-finite; the NaN is born outside "
-                                                  "BasicTransformerBlock::forward."
-                                                : fmt::format("FIRST BAD OP IS '{}' — that is "
-                                                              "the arithmetic that produces it.",
-                                                              kOps[firstop]));
+                                (void)firstop; (void)all;
+                                // ORDERED answer. The counts above are per-slot
+                                // totals across every transformer block in the
+                                // forward and cannot locate anything; this is the
+                                // earliest (block, op) pair in execution order.
+                                int fo = std::numeric_limits<int>::max();
+                                if (tr2.first_op_dev.defined()) {
+                                    try { fo = tr2.first_op_dev.item<int>(); } catch (...) {}
+                                }
+                                if (fo >= 0 && fo < 16 * 4096) {
+                                    const int blk = fo / 16, opi = fo % 16;
+                                    spdlog::error("[nan-retry] BLOCK-OP CENSUS: earliest "
+                                                  "non-finite is transformer block #{} at "
+                                                  "'{}'. {}",
+                                                  blk, kOps[opi < 10 ? opi : 0],
+                                                  opi == 0
+                                                    ? "The block was HANDED a bad input — the "
+                                                      "NaN is born outside "
+                                                      "BasicTransformerBlock::forward."
+                                                    : "That op is the arithmetic that "
+                                                      "produces it.");
+                                } else {
+                                    spdlog::error("[nan-retry] BLOCK-OP CENSUS: no intermediate "
+                                                  "inside any transformer block went "
+                                                  "non-finite.");
+                                }
                             }
                             int a[4] = {0,0,0,0};
                             try {

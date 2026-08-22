@@ -1,5 +1,7 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/unet.hpp"
+#include <atomic>
+
 #include "foxburrow/fp8_quant.hpp"   // nan_flag_first — upstream NaN bisect
 
 #include "foxburrow/dit_common.hpp"
@@ -323,6 +325,40 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         q = to_q->forward(x).view({B, Tq, H, D}).transpose(1, 2);
         k = to_k->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
         v = to_v->forward(ctx).view({B, Tk, H, D}).transpose(1, 2);
+    }
+
+    // WHICH BACKEND IS SDPA ACTUALLY CHOOSING?
+    //
+    // The NaN was born here: the trace named attn1.to_out with an already-NaN
+    // input while to_q/to_k/to_v came through the same detector clean, so SDPA
+    // turned finite q/k/v into NaN. The mechanism is the MATH fallback
+    // accumulating the softmax in fp16 (see setAllowFP16BF16ReductionMathSDP in
+    // main.cpp) -- but that only holds if the math backend is ever selected.
+    //
+    // A clean run cannot show that; it looks identical whether the fix works or
+    // the fallback simply never fires. So count the choice. _fused_sdp_choice is
+    // a host-side shape inspection, negligible against the attention it
+    // precedes, and the counters are plain statics read on a slow path.
+    //
+    // This is the same discipline that caught the fp16 saturation clamp being
+    // dead: measure the mechanism, not the absence of the symptom.
+    {
+        static std::atomic<long> sdp_choice[8]{};
+        static std::atomic<long> sdp_calls{0};
+        int which = -1;
+        try {
+            which = static_cast<int>(at::_fused_sdp_choice(
+                q, k, v, {}, 0.0, /*is_causal=*/false));
+        } catch (...) {}
+        if (which >= 0 && which < 8) sdp_choice[which].fetch_add(1, std::memory_order_relaxed);
+        const long n = sdp_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n % 20000) == 0) {
+            spdlog::info("[sdp-backend] {} calls — flash={} memEff={} math={} cuDNN={} "
+                         "(math is the one that accumulated softmax in fp16)",
+                         n,
+                         sdp_choice[1].load(), sdp_choice[2].load(),
+                         sdp_choice[0].load(), sdp_choice[3].load());
+        }
     }
 
     auto out = at::scaled_dot_product_attention(

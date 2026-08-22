@@ -579,6 +579,29 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         auto x = (in_dt == work_dt ? input : input.to(work_dt)).reshape({-1, K});
         at::Tensor x_scale, x_fp8;
         quantize_act_(x, x_fp8, x_scale);
+
+        // NaN BIRTHPLACE TRACE — see fp8_quant.hpp. Off unless a retry armed it,
+        // because each of these is a host sync and there are ~630 per forward.
+        auto& tr = foxburrow::fp8::nan_trace();
+        if (tr.armed.load(std::memory_order_relaxed)) {
+            const bool in_bad = at::any(at::isnan(x.to(at::kFloat))).item<bool>();
+            auto outq = fp8_gemm_pre_(QuantAct{x_fp8, x_scale, sizes, work_dt},
+                                      /*count=*/false);
+            const bool out_bad = at::any(at::isnan(outq.to(at::kFloat))).item<bool>();
+            tr.layers_seen.fetch_add(1, std::memory_order_relaxed);
+            if (out_bad) {
+                tr.bad_layers.fetch_add(1, std::memory_order_relaxed);
+                const void* expect = nullptr;
+                // First writer wins, so the record names the EARLIEST layer in
+                // execution order whose output went bad.
+                if (tr.first_layer.compare_exchange_strong(
+                        expect, static_cast<const void*>(this),
+                        std::memory_order_relaxed)) {
+                    tr.first_in_nan.store(in_bad ? 1 : 0, std::memory_order_relaxed);
+                }
+            }
+            return outq;
+        }
         return fp8_gemm_pre_(QuantAct{x_fp8, x_scale, sizes, work_dt}, /*count=*/false);
     }
 

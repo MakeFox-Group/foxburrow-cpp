@@ -46,4 +46,39 @@ struct DynQuant {
 // then a fused quantise. No .item(), so no host sync anywhere on this path.
 DynQuant quantize_dynamic(const at::Tensor& x);
 
+// ---------------------------------------------------------------------------
+// NaN birthplace trace — diagnostic, OFF unless armed
+// ---------------------------------------------------------------------------
+//
+// The multilane fp8 NaN is born in an attention-bearing block and never in an
+// attention-free one, which is the same statement as "born at a promoted
+// linear": ResBlocks are convolutions and are not promoted. Everything durable
+// has been measured clean at the moment of failure -- weights, the frozen
+// device scales, the inputs to the network, and the inputs again compared
+// across the forward -- and the arena reports zero overlapping allocations
+// while cuBLASLt hands every lane its own handle, stream and workspace.
+//
+// So the remaining question is narrow: is there a promoted linear whose INPUT
+// is clean and whose OUTPUT is NaN? If yes, the corruption is born inside one
+// GEMM with good weights, a good scale and a good activation, and the fault is
+// below this code. If the first bad layer already had a NaN input, the birth is
+// upstream of the linears and the search moves to the blocks between them.
+//
+// ARMED ONLY AROUND A RETRY. Each check is a host sync per layer -- ~630 of
+// them -- so this is far too slow for steady state and costs nothing when off.
+struct NanTrace {
+    std::atomic<bool>        armed{false};
+    std::atomic<const void*> first_layer{nullptr};  // LinearImpl* of the first bad output
+    std::atomic<int>         first_in_nan{-1};      // did THAT layer's input already have NaN
+    std::atomic<int>         layers_seen{0};
+    std::atomic<int>         bad_layers{0};
+    void reset() {
+        first_layer.store(nullptr, std::memory_order_relaxed);
+        first_in_nan.store(-1, std::memory_order_relaxed);
+        layers_seen.store(0, std::memory_order_relaxed);
+        bad_layers.store(0, std::memory_order_relaxed);
+    }
+};
+NanTrace& nan_trace();
+
 }  // namespace foxburrow::fp8

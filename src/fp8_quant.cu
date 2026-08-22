@@ -254,3 +254,9 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
 }
 
 }  // namespace foxburrow::fp8
+
+namespace foxburrow::fp8 {
+// One per process. The trace is armed for the duration of a single retry
+// forward and read immediately after, on the same thread that armed it.
+NanTrace& nan_trace() { static NanTrace t; return t; }
+}  // namespace foxburrow::fp8

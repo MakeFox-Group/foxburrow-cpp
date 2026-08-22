@@ -1773,16 +1773,54 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 if (!bad) break;
                 ++nanp_retries;
                 at::Tensor again;
+                // ARM THE BIRTHPLACE TRACE for the FIRST retry only. Retries do
+                // fail again often enough to catch one ("retry 1/3 ALSO NaN"),
+                // and when they do this names the earliest promoted linear whose
+                // output went NaN and says whether its input was already bad.
+                // ~630 host syncs, so first retry only and never in steady state.
+                auto& tr = foxburrow::fp8::nan_trace();
+                const bool trace_this = (attempt == 1);
+                if (trace_this) { tr.reset(); tr.armed.store(true, std::memory_order_relaxed); }
                 try {
                     again = unet->forward(x_batched, t_batched, context_batch,
                                           added_cond_batch, /*cache=*/&deepcache);
                 } catch (const std::exception& e) {
+                    tr.armed.store(false, std::memory_order_relaxed);
                     spdlog::error("[nan-retry] step {} attempt {} threw: {}",
                                   nanp_forwards, attempt, e.what());
                     break;
                 }
+                if (trace_this) tr.armed.store(false, std::memory_order_relaxed);
                 bool still = true;
                 try { still = again.isnan().any().item<bool>(); } catch (...) {}
+                if (trace_this) {
+                    const void* who = tr.first_layer.load(std::memory_order_relaxed);
+                    if (who != nullptr) {
+                        std::string name = "<unmatched>";
+                        for (auto& m : unet->named_modules()) {
+                            if (static_cast<const void*>(
+                                    dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get()))
+                                == who) { name = m.key(); break; }
+                        }
+                        const int in_bad = tr.first_in_nan.load(std::memory_order_relaxed);
+                        spdlog::error("[nan-retry] NaN BIRTHPLACE: first bad output at "
+                                      "'{}' ({} of {} promoted linears went NaN). Its "
+                                      "INPUT was {}. {}",
+                                      name, tr.bad_layers.load(std::memory_order_relaxed),
+                                      tr.layers_seen.load(std::memory_order_relaxed),
+                                      in_bad == 1 ? "ALREADY NaN" : "CLEAN",
+                                      in_bad == 1
+                                          ? "Born UPSTREAM of the linears — look between "
+                                            "the blocks, not in the GEMM."
+                                          : "CLEAN IN, NaN OUT — a single fp8 GEMM turned "
+                                            "good activations, good weights and a good "
+                                            "scale into NaN.");
+                    } else if (tr.layers_seen.load(std::memory_order_relaxed) > 0) {
+                        spdlog::error("[nan-retry] NaN BIRTHPLACE: retry produced no NaN in "
+                                      "any of {} promoted linears (the retry succeeded).",
+                                      tr.layers_seen.load(std::memory_order_relaxed));
+                    }
+                }
                 // MODEL AND PASS, because four lanes interleave in this log and
                 // without them a retry line cannot be correlated with the load,
                 // evict or pipeline-shed that preceded it. Every failure so far

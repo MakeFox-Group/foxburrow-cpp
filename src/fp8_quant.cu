@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "foxburrow/cuda_arena.hpp"   // fb::stage_epoch — the scratch guard below
 #include "foxburrow/fp8_quant.hpp"
 
 namespace foxburrow::fp8 {
@@ -233,20 +234,85 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     // after 16 intervening calls, by which time the earlier GEMM is long
     // enqueued on this same stream and ordered ahead of the rewrite.
     constexpr int kRing = 16;
+    // STAGE EPOCH. This is the guard x_scale_epoch_ and act_scale_epoch_ exist
+    // for, in the one place that cached device tensors across stages without
+    // it.
+    //
+    // gmax, inv and all sixteen ring slots are minted inside a stage and then
+    // held for the life of the thread. A tensor minted inside a stage lives in a
+    // band that is RESET at the stage boundary: the handle stays defined, stays
+    // on the right device and stays non-null, while the bytes underneath it are
+    // handed to whatever allocates next. Every check above -- dev, defined() --
+    // still passes, so the scratch is reused and:
+    //
+    //   * gmax.zero_() and amax_kernel write into another tenant's bytes;
+    //   * scale_from_amax_kernel then READS gmax, gets that tenant's data
+    //     rather than this activation's amax, and writes inv;
+    //   * quant_dynamic_kernel divides the activation by that inv.
+    //
+    // A clean tensor goes in and a corrupt fp8 activation comes out, which is
+    // exactly what the failing forward reports: inputs clean, weights clean,
+    // frozen scales intact (those ARE epoch-guarded), and q/k/v all non-finite
+    // together -- together because self-attention shares ONE QuantAct across
+    // to_q/to_k/to_v, so one bad quantise poisons all three. k and v carried
+    // byte-identical non-finite counts, which is what sharing one input looks
+    // like and not what three independent corruptions look like.
+    //
+    // It also explains the two axes the bug always needed. fp8, because this
+    // scratch only exists on the fp8 path. Multi-lane, because the reissued
+    // bytes need another tenant to claim them. And every failure reports "630
+    // still CALIBRATING", i.e. the dynamic path -- the only path that touches
+    // this scratch at all; the frozen path uses x_scale_dev_lane_, which was
+    // epoch-guarded already.
+    //
+    // Recorded in the fix history as "allocation churn in quantize_dynamic
+    // narrowed the window and moved the rate, which READ as progress and was
+    // the same bug made less likely": allocating fresh every call was never a
+    // performance mistake being corrected, it was accidentally correct. Caching
+    // the buffers is the right optimisation and this stamp is what makes it
+    // safe.
     struct DynScratch {
         at::Tensor gmax, inv;
         at::Tensor ring[kRing];
         int next = 0;
         int dev  = -1;
+        std::uint64_t epoch = 0;   // 0 is never live: fb::stage_epoch() starts at 1
     };
     thread_local DynScratch t_scr;
     const int dev_i = x.device().index();
-    if (t_scr.dev != dev_i || !t_scr.gmax.defined()) {
+    const std::uint64_t epoch_now = fb::stage_epoch();
+    if (t_scr.dev != dev_i || !t_scr.gmax.defined() || t_scr.epoch != epoch_now) {
+        // SAY SO THE FIRST TIME THE EPOCH IS WHAT REBUILT IT.
+        //
+        // A clean run cannot distinguish "this guard fixed the bug" from "this
+        // guard never fires and something else moved the rate" -- three fixes on
+        // this bug already passed clean runs and were later measured dead. This
+        // line is the positive reading: if it prints, the scratch really was
+        // being carried across a stage boundary and really was being reused with
+        // its bytes reissued. If it never prints, this fix is inert and the
+        // cause is elsewhere, whatever the NaN count says.
+        //
+        // Once per thread, naming both epochs, so it is evidence rather than
+        // noise.
+        if (t_scr.gmax.defined() && t_scr.dev == dev_i && t_scr.epoch != epoch_now) {
+            static thread_local bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr,
+                             "[fp8-quant] dynamic-quantise scratch was STALE across a "
+                             "stage boundary (built in epoch %llu, now %llu) — rebuilding. "
+                             "Before this guard the old handles were reused and their "
+                             "bytes had already been reissued.\n",
+                             static_cast<unsigned long long>(t_scr.epoch),
+                             static_cast<unsigned long long>(epoch_now));
+            }
+        }
         t_scr.gmax = at::empty({1}, x.options().dtype(at::kInt));
         t_scr.inv  = at::empty({1}, f32);
         for (int i = 0; i < kRing; ++i) t_scr.ring[i] = at::empty({1}, f32);
-        t_scr.next = 0;
-        t_scr.dev  = dev_i;
+        t_scr.next  = 0;
+        t_scr.dev   = dev_i;
+        t_scr.epoch = epoch_now;
     }
     auto gmax = t_scr.gmax;
     auto inv  = t_scr.inv;

@@ -135,9 +135,38 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     const int64_t n = x.numel();
     const int blocks = blocks_for(n);
 
-    // gmax and inv live on device for the whole sequence; nothing crosses to the host.
-    auto gmax = at::zeros({1}, x.options().dtype(at::kInt));
-    auto inv  = at::empty({1}, f32);
+    // gmax and inv live on device for the whole sequence; nothing crosses to the
+    // host. They are also REUSED per thread rather than reallocated, because
+    // this is the highest-frequency allocation in the daemon: on the fp8 path it
+    // runs per promoted linear per forward, ~25k times a generation. Caching the
+    // frozen path's equivalent tensor (x_scale_dev_lane_ in no_init_layers.hpp)
+    // took the NaN rate from 14 retries in 192 generations to 1 in 195, so this
+    // churn is implicated and this is the rest of it.
+    //
+    // thread_local IS per lane: each lane is its own runner thread with its own
+    // stream, so no buffer is shared between lanes and no ordering between them
+    // is needed. Within a lane, reuse is safe because every read and write is
+    // enqueued on that one stream and runs in order -- the next call cannot
+    // overtake the previous call's kernels.
+    //
+    // `scale` IS NOT REUSED, deliberately. It is RETURNED to the caller, and
+    // cross-attention holds TWO QuantActs alive at once:
+    //     auto qx = to_q->fp8_prequantize(x);
+    //     auto qc = to_k->fp8_prequantize(ctx);
+    // A shared scale buffer would make qx and qc alias, so to_q's GEMM would
+    // silently rescale by the context's amax. gmax and inv never escape this
+    // function, which is exactly why they can be shared and scale cannot.
+    struct DynScratch { at::Tensor gmax, inv; int dev = -1; };
+    thread_local DynScratch t_scr;
+    const int dev_i = x.device().index();
+    if (t_scr.dev != dev_i || !t_scr.gmax.defined()) {
+        t_scr.gmax = at::empty({1}, x.options().dtype(at::kInt));
+        t_scr.inv  = at::empty({1}, f32);
+        t_scr.dev  = dev_i;
+    }
+    auto gmax = t_scr.gmax;
+    auto inv  = t_scr.inv;
+    gmax.zero_();   // atomicMax needs a zero start; a kernel, not an allocation
 
     if (x.scalar_type() == at::kBFloat16) {
         amax_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(

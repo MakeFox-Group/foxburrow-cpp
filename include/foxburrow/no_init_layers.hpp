@@ -42,6 +42,25 @@
 
 namespace foxburrow::nn {
 
+// fp8 GEMM ACCUMULATION MODE.
+//
+// use_fast_accum=false selects cuBLASLt's higher-precision fp8 accumulation,
+// which is a DIFFERENT kernel family from the fast path. The residual SDXL NaN
+// is now bracketed to exactly this call: it needs fp8 AND more than one lane on
+// the card, both measured at matched sample sizes on one build —
+//
+//     fp8 ON,  3 lanes   192 generations   14 retries
+//     fp8 OFF, 3 lanes   193 generations    0 retries
+//     fp8 ON,  1 lane    214 generations    0 retries
+//
+// with weights, activation scales, inputs, pins, calibration state, the arena's
+// deferred-free discipline and the cuBLASLt handle/workspace all eliminated by
+// direct measurement. What is left is the GEMM itself under concurrent streams,
+// The accumulation mode was tested against that bracket and is NOT the cause:
+// fast_accum=true gave 12 retries in 122 generations against 14 in 192 with it
+// off — no improvement, and it costs accuracy. Left false.
+inline constexpr bool kFp8FastAccum = false;
+
 // A real std::atomic that a torch::nn::Cloneable can hold as a member.
 //
 // WHY THIS EXISTS. These modules are SHARED per-card copies: under
@@ -640,7 +659,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             bias_opt = bias.scalar_type() == work_dt ? bias : bias.to(work_dt);
         auto out2 = at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.x_scale,
                                    weight_scale.reshape({1}).to(torch::kFloat32),
-                                   bias_opt, std::nullopt, work_dt, /*use_fast_accum=*/false);
+                                   bias_opt, std::nullopt, work_dt,
+                                   /*use_fast_accum=*/kFp8FastAccum);
         if (per_ch) {
             auto r = weight_scale_res.scalar_type() == work_dt
                          ? weight_scale_res.reshape({1, -1})
@@ -819,8 +839,33 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 x_scale = qd.scale;
                 return;
             }
-            x_scale = torch::full({1}, host_scale,
-                torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
+            // CACHED PER LANE, not rebuilt 25,000 times a job.
+            //
+            // This allocated a fresh 4-byte device tensor on EVERY promoted
+            // linear on every forward — ~25k per generation, times one per
+            // lane — and handed it to an ASYNCHRONOUS GEMM. It is by far the
+            // highest-frequency allocation in the system and it exists only on
+            // the fp8 path, which is precisely the axis the NaN needs.
+            //
+            // The frozen scale is a constant once calibration ends, so there is
+            // nothing to rebuild. Cached per LANE (never shared across lanes:
+            // that is the mistake act_scale_dev_ made and was deleted for), so
+            // no lane reads a tensor another lane is writing and no ordering
+            // between them is required. Costs 4 bytes per lane per layer —
+            // ~7.5 KB per card at 630 linears and three lanes — and duplicates
+            // no weights.
+            {
+                std::uint32_t li = fb::current_lane();
+                if (li >= fb::kMaxLanes) li = fb::kMaxLanes - 1;
+                auto& cached = x_scale_dev_lane_[li];
+                if (!cached.defined() || cached.device() != x.device()
+                    || x_scale_cached_val_[li] != host_scale) {
+                    cached = torch::full({1}, host_scale,
+                        torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
+                    x_scale_cached_val_[li] = host_scale;
+                }
+                x_scale = cached;
+            }
             const float inv = host_scale > 0.0f ? 1.0f / host_scale : 1.0f;
             // ONE fused kernel: widen, scale, saturate, convert. The mul->clamp->cast
             // ATen chain this replaced was three kernels and two full-size temporaries,
@@ -1370,6 +1415,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // act_scale_observed_. Convergence to the global max is preserved by
     // act_scale_host_ being a CAS store_max that every lane writes.
     torch::Tensor act_scale_dev_lane_[fb::kMaxLanes];
+    // The frozen x_scale handed to _scaled_mm, cached per lane. See the note at
+    // its use: it was a 4-byte allocation per linear per forward.
+    torch::Tensor x_scale_dev_lane_[fb::kMaxLanes];
+    float         x_scale_cached_val_[fb::kMaxLanes]{};
     // This lane's accumulator slot. current_lane() is thread-local and bounded by
     // kMaxLanes; anything past it shares the last slot, which is the pre-existing
     // convention elsewhere in the allocator and is safe here (a shared slot is

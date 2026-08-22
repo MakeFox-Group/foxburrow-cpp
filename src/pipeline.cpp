@@ -1731,7 +1731,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             }
             if (!tr.attn_bad_dev.defined() || tr.attn_bad_dev.device() != x_batched.device())
                 tr.attn_bad_dev = at::zeros({4}, x_batched.options().dtype(at::kInt));
+            if (!tr.block_op_dev.defined() || tr.block_op_dev.device() != x_batched.device())
+                tr.block_op_dev = at::zeros({10}, x_batched.options().dtype(at::kInt));
             tr.attn_bad_dev.zero_();
+            tr.block_op_dev.zero_();
             tr.first_bad_dev.fill_(std::numeric_limits<int>::max());
             tr.first_bad_in_dev.fill_(std::numeric_limits<int>::max());
 
@@ -2054,6 +2057,34 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                           "forward is downstream of it. This forward is "
                                           "AFTERMATH, not an origin.");
                         } else if (tr2.attn_bad_dev.defined()) {
+                            // PER-OP CENSUS, origin forwards only. The first slot
+                            // with a non-zero count is the op that produced it.
+                            static const char* kOps[10] = {
+                                "block input", "norm1", "attn1 output", "residual 1",
+                                "norm2", "attn2 output", "residual 2", "norm3",
+                                "ff (GEGLU) output", "residual 3"};
+                            if (tr2.block_op_dev.defined()) {
+                                int o[10] = {0};
+                                try {
+                                    auto c = tr2.block_op_dev.to(at::kCPU);
+                                    for (int i = 0; i < 10; ++i) o[i] = c[i].item<int>();
+                                } catch (...) {}
+                                int firstop = -1;
+                                std::string all;
+                                for (int i = 0; i < 10; ++i) {
+                                    if (o[i] > 0 && firstop < 0) firstop = i;
+                                    if (o[i] > 0) all += fmt::format(" {}={}", kOps[i], o[i]);
+                                }
+                                spdlog::error("[nan-retry] BLOCK-OP CENSUS:{} — {}",
+                                              all.empty() ? std::string(" all clean") : all,
+                                              firstop < 0
+                                                ? "no intermediate inside a transformer block "
+                                                  "went non-finite; the NaN is born outside "
+                                                  "BasicTransformerBlock::forward."
+                                                : fmt::format("FIRST BAD OP IS '{}' — that is "
+                                                              "the arithmetic that produces it.",
+                                                              kOps[firstop]));
+                            }
                             int a[4] = {0,0,0,0};
                             try {
                                 auto c = tr2.attn_bad_dev.to(at::kCPU);

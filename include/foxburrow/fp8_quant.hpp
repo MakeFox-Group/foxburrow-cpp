@@ -88,6 +88,11 @@ struct NanTrace {
     // report can say which one went bad FIRST without relying on inference from
     // which promoted linear happened to be flagged.
     at::Tensor attn_bad_dev;
+    // Ten slots inside BasicTransformerBlock::forward, in execution order:
+    // 0 input, 1 norm1, 2 attn1-out, 3 resid1, 4 norm2, 5 attn2-out,
+    // 6 resid2, 7 norm3, 8 ff-out, 9 resid3. Counts non-finite so the census
+    // names the exact op that first goes bad, not the one that notices.
+    at::Tensor block_op_dev;
 
     void note_order(int idx, const void* who) {
         if (idx >= 0 && static_cast<std::size_t>(idx) < order.size()) order[idx] = who;

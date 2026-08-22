@@ -455,9 +455,38 @@ BasicTransformerBlockImpl::BasicTransformerBlockImpl(int dim, int context_dim, i
 }
 
 torch::Tensor BasicTransformerBlockImpl::forward(const torch::Tensor& x, const torch::Tensor& context) {
-    auto h = x + attn1->forward(norm1->forward(x), torch::Tensor{});  // self-attn
-    h     = h + attn2->forward(norm2->forward(h), context);            // cross-attn
-    h     = h + ff   ->forward(norm3->forward(h));
+    // PER-OP NaN CENSUS INSIDE THE BLOCK.
+    //
+    // The origin reading landed on attn1.to_q with an ALREADY-NaN input --
+    // to_q's input is this block's hidden state, so the NaN exists before
+    // attention runs, and the promoted-linear detector can only say "between
+    // execution #386 and #387". What sits between two adjacent promoted linears
+    // is exactly this function: three LayerNorms, three residual adds, and the
+    // GEGLU inside ff. Block-level flags are too coarse to see any of them, and
+    // the retired saturation counter looked only at block boundaries, by which
+    // point an inside-block overflow has already become NaN rather than inf.
+    //
+    // Nine slots, one per intermediate, counting NON-FINITE (inf or NaN) so an
+    // overflow is caught at the step that produces it rather than one step later
+    // when a subtraction turns it into NaN. Device-side, no sync, and only while
+    // the trace is armed.
+    auto& tr = foxburrow::fp8::nan_trace();
+    const bool census = tr.armed.load(std::memory_order_relaxed)
+                     && tr.block_op_dev.defined();
+    const auto op = [&](const torch::Tensor& t, int slot) {
+        if (census) foxburrow::fp8::count_nonfinite(t, tr.block_op_dev, slot);
+    };
+
+    op(x, 0);                                              // block input
+    auto n1 = norm1->forward(x);              op(n1, 1);   // LayerNorm 1
+    auto a1 = attn1->forward(n1, torch::Tensor{}); op(a1, 2);  // self-attn out
+    auto h  = x + a1;                         op(h,  3);   // residual 1
+    auto n2 = norm2->forward(h);              op(n2, 4);   // LayerNorm 2
+    auto a2 = attn2->forward(n2, context);    op(a2, 5);   // cross-attn out
+    h       = h + a2;                         op(h,  6);   // residual 2
+    auto n3 = norm3->forward(h);              op(n3, 7);   // LayerNorm 3
+    auto f3 = ff->forward(n3);                op(f3, 8);   // GEGLU feed-forward
+    h       = h + f3;                         op(h,  9);   // residual 3
     return h;
 }
 

@@ -99,6 +99,9 @@ struct NanTrace {
     // every slot lights up. atomicMin over (block_seq * 16 + op) names the
     // EARLIEST (block, op) pair instead.
     at::Tensor first_op_dev;
+    // [0]=max|q| [1]=max|k| [2]=max|v| [3]=max|SDPA out|, largest finite
+    // magnitudes seen this forward.
+    at::Tensor attn_mag_dev;
     std::atomic<int> block_seq{0};   // transformer blocks entered this forward
 
     void note_order(int idx, const void* who) {
@@ -119,5 +122,10 @@ void nan_flag_first(const at::Tensor& t, int idx, at::Tensor& first_bad);
 // Count INF elements in `t` (not NaN -- clamp bounds inf only) into a 2-int
 // CUDA counter: [0] total, [1] lowest slot. No host sync.
 void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot);
+
+// Largest FINITE |x| into out[slot], as a float bit-pattern under atomicMax.
+// Answers "were the inputs merely finite, or enormous" -- the difference
+// between a magnitude problem and a kernel problem.
+void amax_into(const at::Tensor& t, at::Tensor& out, int slot);
 
 }  // namespace foxburrow::fp8

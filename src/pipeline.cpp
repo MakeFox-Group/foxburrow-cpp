@@ -1736,6 +1736,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             if (!tr.first_op_dev.defined() || tr.first_op_dev.device() != x_batched.device())
                 tr.first_op_dev = at::empty({1}, x_batched.options().dtype(at::kInt));
             tr.first_op_dev.fill_(std::numeric_limits<int>::max());
+            if (!tr.attn_mag_dev.defined() || tr.attn_mag_dev.device() != x_batched.device())
+                tr.attn_mag_dev = at::zeros({4}, x_batched.options().dtype(at::kInt));
+            tr.attn_mag_dev.zero_();
             tr.block_seq.store(0, std::memory_order_relaxed);
             tr.attn_bad_dev.zero_();
             tr.block_op_dev.zero_();
@@ -2111,6 +2114,27 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                 auto c = tr2.attn_bad_dev.to(at::kCPU);
                                 for (int i = 0; i < 4; ++i) a[i] = c[i].item<int>();
                             } catch (...) {}
+                            if (tr2.attn_mag_dev.defined()) {
+                                float m[4] = {0,0,0,0};
+                                try {
+                                    auto c = tr2.attn_mag_dev.to(at::kCPU);
+                                    for (int i = 0; i < 4; ++i) {
+                                        const int bits = c[i].item<int>();
+                                        std::memcpy(&m[i], &bits, sizeof(float));
+                                    }
+                                } catch (...) {}
+                                spdlog::error("[nan-retry] ATTENTION MAGNITUDES (largest "
+                                              "finite): |q|={:.4g} |k|={:.4g} |v|={:.4g} "
+                                              "|out|={:.4g}. fp16 tops out at 65504. {}",
+                                              m[0], m[1], m[2], m[3],
+                                              (m[0] > 1e4f || m[1] > 1e4f || m[2] > 1e4f)
+                                                ? "INPUTS ARE ENORMOUS — this is an fp16 "
+                                                  "magnitude problem and scaling is the fix."
+                                                : "inputs are ordinary — the flash kernel "
+                                                  "is producing NaN from unremarkable "
+                                                  "values, which is a kernel/shape problem, "
+                                                  "not a range one.");
+                            }
                             spdlog::error("[nan-retry] ATTENTION SCAN: non-finite elements — "
                                           "q={} k={} v={} SDPA-out={}. {}",
                                           a[0], a[1], a[2], a[3],

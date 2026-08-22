@@ -355,6 +355,16 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
             foxburrow::fp8::count_nonfinite(q, tr.attn_bad_dev, 0);
             foxburrow::fp8::count_nonfinite(k, tr.attn_bad_dev, 1);
             foxburrow::fp8::count_nonfinite(v, tr.attn_bad_dev, 2);
+            // AND HOW BIG. The census has pinned the NaN to attn1's output with
+            // a clean norm1 input, so SDPA makes it from finite q/k/v. Whether
+            // those are ordinary (~1-10) or enormous (~1e4) decides the fix:
+            // enormous means fp16 magnitude and a scale is the answer; ordinary
+            // means the flash kernel itself is wrong for this shape.
+            if (tr.attn_mag_dev.defined()) {
+                foxburrow::fp8::amax_into(q, tr.attn_mag_dev, 0);
+                foxburrow::fp8::amax_into(k, tr.attn_mag_dev, 1);
+                foxburrow::fp8::amax_into(v, tr.attn_mag_dev, 2);
+            }
         }
     }
 
@@ -384,6 +394,8 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
         auto& tr = foxburrow::fp8::nan_trace();
         if (tr.armed.load(std::memory_order_relaxed) && tr.attn_bad_dev.defined())
             foxburrow::fp8::count_nonfinite(out, tr.attn_bad_dev, 3);
+        if (tr.armed.load(std::memory_order_relaxed) && tr.attn_mag_dev.defined())
+            foxburrow::fp8::amax_into(out, tr.attn_mag_dev, 3);
     }
 
     out = out.transpose(1, 2).contiguous().view({B, Tq, H * D});

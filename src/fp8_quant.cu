@@ -422,3 +422,45 @@ void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot) {
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace foxburrow::fp8
+
+namespace foxburrow::fp8 {
+namespace {
+// Max |x| into out[slot], as an ordered int bit-pattern (amax is non-negative,
+// so atomicMax on the bits is a correct max on the float — same trick
+// amax_kernel uses).
+template <typename T>
+__global__ void amax_slot_kernel(const T* __restrict__ x, int64_t n, int slot,
+                                 int* __restrict__ out) {
+    float a = 0.0f;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = fabsf(widen(x[i]));
+        if (isfinite(v)) a = fmaxf(a, v);        // ignore inf/NaN: we want the
+                                                 // largest FINITE magnitude
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, off));
+    if ((threadIdx.x & 31) == 0) atomicMax(out + slot, __float_as_int(a));
+}
+}  // namespace
+
+void amax_into(const at::Tensor& t, at::Tensor& out, int slot) {
+    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !out.defined()) return;
+    const auto dt = t.scalar_type();
+    if (dt != at::kBFloat16 && dt != at::kHalf) return;
+    auto x = t.contiguous();
+    const int64_t n = x.numel();
+    const c10::cuda::CUDAGuard g(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
+    if (dt == at::kBFloat16)
+        amax_slot_kernel<__nv_bfloat16><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()), n, slot,
+            out.data_ptr<int>());
+    else
+        amax_slot_kernel<__half><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __half*>(x.const_data_ptr()), n, slot,
+            out.data_ptr<int>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+}  // namespace foxburrow::fp8

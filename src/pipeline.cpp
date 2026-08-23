@@ -2005,6 +2005,20 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                             try {
                                 auto sc = tr.gemm_scale_dev.to(at::kCPU);
                                 const auto* sp = sc.const_data_ptr<float>();
+                                // Output magnitudes, when fp8_nan_trace_amax is on.
+                                // This is the discriminator between "the GEMM
+                                // overflowed" and "the buffer was corrupted": an
+                                // overflow leaves the largest FINITE value just under
+                                // 65504, while corruption leaves an arbitrary one.
+                                const int* ap = nullptr;
+                                at::Tensor am;
+                                if (tr.gemm_amax_dev.defined()) {
+                                    am = tr.gemm_amax_dev.to(at::kCPU);
+                                    ap = am.const_data_ptr<int>();
+                                }
+                                const auto bits_to_f = [](int b) {
+                                    float f; std::memcpy(&f, &b, sizeof(float)); return f;
+                                };
                                 std::vector<float> xs_all, ws_all;
                                 for (int i = 0; i < seen && i < 1024; ++i) {
                                     if (std::isfinite(sp[2*i])   && sp[2*i]   > 0.0f)
@@ -2021,16 +2035,49 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                 std::string rows;
                                 for (int i = std::max(0, first - 2);
                                      i <= std::min(seen - 1, first + 2) && i < 1024; ++i) {
-                                    rows += fmt::format(
+                                    rows += ap ? fmt::format(
+                                        "{}#{} x_scale={:.6g} w_scale={:.6g} |out|={:.6g}; ",
+                                        i == first ? "*" : "", i, sp[2*i], sp[2*i+1],
+                                        bits_to_f(ap[i]))
+                                               : fmt::format(
                                         "{}#{} x_scale={:.6g} w_scale={:.6g}; ",
                                         i == first ? "*" : "", i, sp[2*i], sp[2*i+1]);
                                 }
+                                // THE HARD BOUND. Both fp8 operands are <= 448 by
+                                // construction, so this GEMM's output cannot exceed
+                                // K * 448^2 * x_scale * w_scale whatever the data is.
+                                // Print it: if the bound is UNDER 65504 then an fp16
+                                // overflow is arithmetically impossible and the
+                                // non-finite value did not come from this GEMM's
+                                // arithmetic at all -- it came from a corrupted
+                                // operand or a corrupted output buffer. Measured
+                                // once already at 49,330 on a failing layer, i.e.
+                                // it could not have overflowed and did anyway.
+                                double bound = 0.0;
+                                long long Kdim = 0;
+                                if (who) {
+                                    auto* lp = const_cast<foxburrow::nn::LinearImpl*>(
+                                        static_cast<const foxburrow::nn::LinearImpl*>(who));
+                                    if (lp->weight_fp8.defined() && lp->weight_fp8.dim() == 2)
+                                        Kdim = lp->weight_fp8.size(1);
+                                }
+                                if (Kdim > 0)
+                                    bound = static_cast<double>(Kdim) * 448.0 * 448.0
+                                            * sp[2*first] * sp[2*first+1];
                                 spdlog::error("[nan-retry] GEMM OPERANDS (recorded AT the "
                                               "GEMM, * = the failing one): {}— median over "
                                               "this forward: x_scale={:.6g} w_scale={:.6g}. "
-                                              "Both fp8 operands are <= 448, so an fp16 "
-                                              "overflow needs a scale far off its median.",
-                                              rows, xs_med, ws_med);
+                                              "HARD BOUND for the failing layer: K={} so "
+                                              "|out| <= K*448^2*x_scale*w_scale = {:.6g} "
+                                              "vs fp16 ceiling 65504 — {}",
+                                              rows, xs_med, ws_med, Kdim, bound,
+                                              (bound > 0.0 && bound < 65504.0)
+                                                ? "OVERFLOW WAS IMPOSSIBLE HERE. The "
+                                                  "non-finite value did not come from this "
+                                                  "GEMM's arithmetic: an operand or the "
+                                                  "output buffer was corrupted."
+                                                : "an overflow is arithmetically reachable "
+                                                  "for this layer.");
                             } catch (...) {}
                         }
                     } else {

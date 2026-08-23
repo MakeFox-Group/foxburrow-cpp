@@ -283,6 +283,41 @@ int main(int argc, char** argv) {
                         prev_bytes[d] = ss.bytes;
                         prev_fit[d]   = ss.ledger_would_fit;
                         prev_oom[d]   = ss.oom;
+
+                        // H2D ROUTE CENSUS, one line per device per minute.
+                        //
+                        // Every engine's host->device traffic passes through
+                        // PinnedStagingRing::copy_h2d, streaming block
+                        // prefetch included, so this is the only place that
+                        // sees ALL of it -- including components that emit no
+                        // load line of their own. `pageable` is the number
+                        // that matters: it is bytes that did NOT come out of
+                        // a page-locked host master, and each one costs a
+                        // full extra host pass plus roughly two thirds of the
+                        // link. In steady state it should be flat at zero.
+                        static std::array<std::uint64_t, fb::kMaxDevices>
+                            prev_dir{}, prev_pag{};
+                        for (const auto& rs :
+                             foxburrow::PinnedStagingRing::instance().stats()) {
+                            if (rs.device != static_cast<int>(d)) continue;
+                            const std::uint64_t dd = rs.bytes_direct - prev_dir[d];
+                            const std::uint64_t pp = rs.bytes_pageable - prev_pag[d];
+                            if (dd || pp) {
+                                spdlog::info(
+                                    "[h2d] dev={} pinned=+{}MiB in {} xfer(s) | "
+                                    "PAGEABLE=+{}MiB in {} xfer(s) | lifetime "
+                                    "{}MiB pinned / {}MiB pageable ({:.1f}% pinned)",
+                                    d, dd >> 20, rs.direct_xfers, pp >> 20,
+                                    rs.pageable_xfers,
+                                    rs.bytes_direct >> 20, rs.bytes_pageable >> 20,
+                                    100.0 * static_cast<double>(rs.bytes_direct) /
+                                        std::max<double>(
+                                            1.0, static_cast<double>(rs.bytes_direct +
+                                                                     rs.bytes_pageable)));
+                            }
+                            prev_dir[d] = rs.bytes_direct;
+                            prev_pag[d] = rs.bytes_pageable;
+                        }
                     }
                     // D51 wire: quarantined deferred frees (D52) are the one
                     // unambiguous device-is-dying signal — a deferred-free

@@ -363,7 +363,16 @@ protected:
             // actually ran needs the pipeline to say so.
             const auto t0 = std::chrono::steady_clock::now();
             builder_(*model, device, dtype_);
-            restore_module_from_host(**model, *master_pin, device, dtype_);
+            // BUILD IS NOT TRANSFER. builder_ constructs the module and
+            // allocates its VRAM -- which can trigger an eviction, a Band
+            // drain, or a make_room() -- and none of that is bytes on the
+            // link. Folding it into the H2D number made the link look slow
+            // whenever the card was merely full, i.e. exactly when someone
+            // would go looking. Timed separately so "GB/s" below means the
+            // copy and nothing else.
+            const auto t_build = std::chrono::steady_clock::now();
+            const LoadStats rs =
+                restore_module_from_host(**model, *master_pin, device, dtype_);
             // CURRENT STREAM, NOT THE DEVICE.
             //
             // torch::cuda::synchronize(index) waits for EVERY stream on the
@@ -382,14 +391,57 @@ protected:
                 c10::cuda::CUDAGuard guard(device);
                 at::cuda::getCurrentCUDAStream(device.index()).synchronize();
             }
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0).count();
-            restore_ms = ms;
+            const auto t_end = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+            const double build_ms = std::chrono::duration<double, std::milli>(
+                                        t_build - t0).count();
+            // The copy alone: total-since-build minus the device-allocation
+            // walk, which restore_module_from_host times for us.
+            const double xfer_ms  = std::max(
+                0.0, std::chrono::duration<double, std::milli>(t_end - t_build).count()
+                         - rs.alloc_ms);
+            // THE BROKER SAMPLE IS A BANDWIDTH SAMPLE, so it gets the copy time
+            // only. It used to get the build-inclusive total, which meant every
+            // restore onto a full card -- the ones that had to evict first --
+            // taught the broker that the LINK was slow, and everything that
+            // prices a reload off the broker inherited that lie.
+            restore_ms = xfer_ms;
+            (void)ms;
+            // GB/s ON THE COPY ALONE, against the card's own measured PCIe
+            // ceiling. A restore is the ONLY pure RAM->VRAM path in the daemon,
+            // so this is the one number that says whether the link is
+            // saturated; printing the percentage beside it removes the step
+            // where a reader has to remember what Gen3 x16 is worth on this box.
+            // RATE OFF THE BYTES THAT ACTUALLY CROSSED, not off the master's
+            // size. When a dtype conversion fires, what moves is the CONVERTED
+            // tensor -- bf16 master into an fp32 module uploads twice the
+            // master's bytes -- so dividing the master's size by the elapsed
+            // time reports half the true link rate and sends the reader hunting
+            // a bandwidth problem that does not exist.
+            const double mib   = (rs.bytes_copied ? rs.bytes_copied
+                                                  : master_pin->bytes()) / (1024.0 * 1024.0);
+            const double gbps  = xfer_ms > 0.0 ? (mib * 1048576.0 / 1e9) / (xfer_ms / 1000.0) : 0.0;
+            // Against the ACHIEVABLE ceiling, not the signalling one: a copy at
+            // 13.8 GB/s on Gen3 x16 is saturated, and calling that "88%" sent
+            // this exact investigation looking for 12% of bandwidth that the
+            // protocol never had to give.
+            const double ceil_ = device.is_cuda()
+                ? PcieTopology::instance().leaf_achievable_bpms(device.index()) * 1000.0 / 1e9
+                : 0.0;
             spdlog::info("component-model: {} '{}' HOST-MASTER RESTORE on {} — "
-                         "{:.1f} MiB H2D in {:.0f} ms (no disk read, no re-parse, "
-                         "no re-convert)",
-                         subkind_, label_, device.str(),
-                         master_pin->bytes() / (1024.0 * 1024.0), ms);
+                         "{:.1f} MiB H2D in {:.0f} ms = {:.2f} GB/s{} "
+                         "(build {:.0f} ms, alloc {:.0f} ms; {} direct + {} packed in {} slab(s){}) "
+                         "(no disk read, no re-parse, no re-convert)",
+                         subkind_, label_, device.str(), mib, xfer_ms, gbps,
+                         ceil_ > 0.0 ? fmt::format(" [{:.0f}% of {:.2f} link]",
+                                                   100.0 * gbps / ceil_, ceil_)
+                                     : std::string{},
+                         build_ms, rs.alloc_ms, rs.direct_tensors, rs.packed_tensors,
+                         rs.slabs_flushed,
+                         rs.converted ? fmt::format("; {} CONVERTED -> {:.0f} MiB",
+                                                    rs.converted,
+                                                    rs.converted_bytes / (1024.0 * 1024.0))
+                                      : std::string{});
         } else {
             auto gate_token = model_loader_gate().acquire();
             loader(*model, device, dtype_, master_pin);

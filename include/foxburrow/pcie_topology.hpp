@@ -40,6 +40,30 @@ inline double pcie_lane_gbps(int gen) {
     }
 }
 
+// WHAT A LINK ACTUALLY DELIVERS, as opposed to what it signals.
+//
+// pcie_lane_gbps() above is the SIGNALLING rate: 8 GT/s with 128b/130b encoding
+// is 0.985 GB/s per lane, so Gen3 x16 = 15.76 GB/s. No transfer ever reaches
+// that, because payload rides in TLPs that carry 12-16 byte headers and share
+// the link with DLLP acks and flow-control credits. The residue is real and
+// stable, and it is worth ~12%.
+//
+// MEASURED, on this box, both cards, pure pinned H2D with nothing else running
+// (192 MiB buffer, 24 iterations, one contiguous cudaMemcpyAsync per iteration):
+//
+//     RTX 5090 (Gen3 x16):  13.87 GB/s  = 88.0% of 15.76
+//     RTX 5070 (Gen3 x16):  13.81 GB/s  = 87.6% of 15.76
+//
+// Splitting the same buffer into 170 chunks (the LTX VAE's tensor count) costs
+// another ~7%: 12.85 / 12.99 GB/s. So per-transfer setup is real but second
+// order next to the protocol floor.
+//
+// This matters beyond reporting. leaf_ceiling_bpms() seeds the bandwidth ledger
+// before real samples land, and everything that prices a reload off that seed
+// was being told the link is 14% faster than it can be -- so every cold-vs-warm
+// placement decision was made against a transfer time that could not happen.
+constexpr double kPciePayloadEfficiency = 0.88;
+
 // A sysfs current_link_speed string ("8.0 GT/s PCIe") → PCIe generation.
 inline int pcie_gen_from_speed(const std::string& s) {
     if (s.find("64.0") != std::string::npos) return 6;
@@ -187,6 +211,16 @@ public:
             g = it2->second.pcie_gen;
         }
         return static_cast<double>(w) * pcie_lane_gbps(g) * 1e9 / 1000.0;   // GB/s → bytes/ms
+    }
+
+    // The same path's ACHIEVABLE one-direction throughput, in BYTES/MS: the
+    // signalling ceiling derated by the measured protocol efficiency above.
+    // This is the number to compare a real transfer against -- a copy running
+    // at 99% of THIS is saturated, while the same copy looks like it is
+    // "only 88%" of the signalling rate and invites a hunt for bandwidth that
+    // does not exist.
+    [[nodiscard]] double leaf_achievable_bpms(int gpu_index) const {
+        return leaf_ceiling_bpms(gpu_index) * kPciePayloadEfficiency;
     }
 
     // The number of GPUs that share this GPU's bottleneck switch uplink (≥1). A transfer

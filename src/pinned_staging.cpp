@@ -172,6 +172,8 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             if (auto* r = ring_for(device_index)) {
                 r->chunks.fetch_add(1, std::memory_order_relaxed);
                 r->bytes_staged.fetch_add(bytes, std::memory_order_relaxed);
+                r->bytes_direct.fetch_add(bytes, std::memory_order_relaxed);
+                r->direct_xfers.fetch_add(1, std::memory_order_relaxed);
             }
             return;
         }
@@ -185,6 +187,8 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         return;
     }
     DeviceRing& dr = *drp;
+    dr.bytes_pageable.fetch_add(bytes, std::memory_order_relaxed);
+    dr.pageable_xfers.fetch_add(1, std::memory_order_relaxed);
 
     // cudaEventRecord requires the CURRENT device to match the event's device,
     // and callers (e.g. the SDXL load path) don't always have the right device
@@ -256,6 +260,10 @@ std::vector<PinnedStagingRing::RingStats> PinnedStagingRing::stats() const {
         s.buffer_bytes   = buf_bytes_;
         s.chunks         = dr->chunks.load(std::memory_order_relaxed);
         s.bytes_staged   = dr->bytes_staged.load(std::memory_order_relaxed);
+        s.bytes_direct   = dr->bytes_direct.load(std::memory_order_relaxed);
+        s.bytes_pageable = dr->bytes_pageable.load(std::memory_order_relaxed);
+        s.direct_xfers   = dr->direct_xfers.load(std::memory_order_relaxed);
+        s.pageable_xfers = dr->pageable_xfers.load(std::memory_order_relaxed);
         s.ev_syncs      = dr->ev_syncs.load(std::memory_order_relaxed);
         s.ev_block_ms    = dr->ev_block_ns.load(std::memory_order_relaxed) / 1000000ull;
         s.freelist_waits = dr->freelist_waits.load(std::memory_order_relaxed);

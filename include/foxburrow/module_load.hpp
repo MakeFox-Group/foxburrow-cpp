@@ -17,6 +17,7 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/pcie_topology.hpp"    // leaf_achievable_bpms — the link rate to judge against
 #include "foxburrow/residency.hpp"        // residency_of — evict for real before commit_fill
 #include "foxburrow/runtime_tuning.hpp"   // stream_always, the debugging override
 #include "foxburrow/size_class.hpp"
@@ -359,13 +360,38 @@ void load_module_from_weights(Module& m,
         at::cuda::getCurrentCUDAStream(device.index()).synchronize();
     }
     auto t2 = std::chrono::steady_clock::now();
+    // SUB-MILLISECOND, because integer ms is not fine enough to judge a small
+    // component. The SDXL VAE moves 159.6 MiB, which at this link is 12.06 ms;
+    // truncated to 12 or rounded up to 13 that is a 4-8% error, and it read as
+    // "92.8% of link" -- a shortfall that existed only in the timer.
     auto ms = [](auto a, auto b) {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+        return std::chrono::duration<double, std::milli>(b - a).count();
     };
-    spdlog::info("  [{}] alloc={}ms, load={}ms (params={} buffers={} MB={:.1f} missing={} mismatched={})",
-                 name, ms(t0, t1), ms(t1, t2),
-                 stats.params_loaded, stats.buffers_loaded,
-                 stats.bytes_copied / (1024.0 * 1024.0),
+    // RATE AND TRANSFER SHAPE, not just a duration. This is the load path for
+    // every non-streaming component, and "load=392ms" alone cannot say whether
+    // that is the link's fault. `packed` is the tell: a page-locked master
+    // sends every tensor direct, so a non-zero packed count means the source
+    // was PAGEABLE and the bytes took the slow route (master -> slab -> ring
+    // -> GPU) regardless of how big the transfer was.
+    const double mib_  = stats.bytes_copied / (1024.0 * 1024.0);
+    const double ld_ms = static_cast<double>(ms(t1, t2));
+    const double gbps_ = ld_ms > 0.0 ? (mib_ * 1048576.0 / 1e9) / (ld_ms / 1000.0) : 0.0;
+    const double ceil_ = device.is_cuda()
+        ? PcieTopology::instance().leaf_achievable_bpms(device.index()) * 1000.0 / 1e9
+        : 0.0;
+    spdlog::info("  [{}] alloc={:.1f}ms, load={:.1f}ms = {:.2f} GB/s{} "
+                 "(params={} buffers={} MB={:.1f} | {} direct + {} packed in {} slab(s){} "
+                 "missing={} mismatched={})",
+                 name, ms(t0, t1), ms(t1, t2), gbps_,
+                 ceil_ > 0.0 ? fmt::format(" [{:.0f}% of {:.2f} link]",
+                                           100.0 * gbps_ / ceil_, ceil_)
+                             : std::string{},
+                 stats.params_loaded, stats.buffers_loaded, mib_,
+                 stats.direct_tensors, stats.packed_tensors, stats.slabs_flushed,
+                 stats.converted ? fmt::format("; {} CONVERTED -> {:.0f} MiB ",
+                                               stats.converted,
+                                               stats.converted_bytes / (1024.0 * 1024.0))
+                                 : std::string{" "},
                  stats.missing.size(), stats.shape_mismatches.size());
     if (!stats.missing.empty()) {
         for (std::size_t i = 0; i < std::min<std::size_t>(5, stats.missing.size()); ++i) {

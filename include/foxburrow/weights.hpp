@@ -58,6 +58,22 @@ public:
     // publication.
     void insert(std::string stripped_key, torch::Tensor cpu_tensor);
 
+    // CONVERT SELECTED ENTRIES ONCE, AT CAPTURE, instead of on every load.
+    //
+    // A family whose module wants a tensor at a dtype the checkpoint does not
+    // store it at pays a HOST-side `.to()` per tensor per load -- and the result
+    // is pageable, so it also drops off the DMA fast path. Measured on the H3
+    // DiT: 102 tensors upcast f16->fp32 on every materialise, costing 638-771 ms
+    // against 159 ms of actual transfer, i.e. the conversion was four times the
+    // copy it was feeding.
+    //
+    // The master is built once and read many times, so the conversion belongs
+    // here. `pred` picks the keys by name; the result is page-locked like the
+    // rest of the master so the load stays on the direct-DMA path. Call before
+    // finalize(), or after -- bytes_ is recomputed either way.
+    void retype_if(const std::function<bool(const std::string&)>& pred,
+                   c10::ScalarType to);
+
     // Loader-internal: freeze. Computes `bytes_`. Subsequent `insert`
     // calls are still mechanically possible but logically a bug.
     void finalize();
@@ -209,19 +225,27 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
 // integers), and it is what makes BiRefNet's Swin relative_position_index blow
 // up inside index_select with "gather(): Expected dtype int32/int64". Keeping
 // the rule here means no caller has to remember it.
-inline void restore_module_from_host(torch::nn::Module& m, const Weights& w,
-                                     torch::Device dev, c10::ScalarType dt) {
+inline LoadStats restore_module_from_host(torch::nn::Module& m, const Weights& w,
+                                          torch::Device dev, c10::ScalarType dt) {
     torch::NoGradGuard ng;
     auto alloc = [&](torch::Tensor& t) {
         if (!t.defined() || t.numel() == 0) return;
         const auto td = at::isFloatingType(t.scalar_type()) ? dt : t.scalar_type();
         t.set_data(at::empty(t.sizes(), at::TensorOptions().device(dev).dtype(td)));
     };
+    const auto t_alloc0 = std::chrono::steady_clock::now();
     for (auto& kv : m.named_parameters(/*recurse=*/true)) alloc(kv.value());
     for (auto& kv : m.named_buffers(/*recurse=*/true))    alloc(kv.value());
+    const double alloc_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_alloc0).count();
     // load_into DMAs through PinnedStagingRing::copy_h2d and reports
     // missing/unused, so a master that disagrees with its module says so.
-    (void)w.load_into(m, dev, dt);
+    // The stats come back rather than being dropped: the caller is the only
+    // place that knows how long the copy took, so it is the only place that
+    // can turn "N bytes, M transfers, K conversions" into a link rate.
+    LoadStats st = w.load_into(m, dev, dt);
+    st.alloc_ms = alloc_ms;
+    return st;
 }
 
 // §7.6.2 content payload hash of a component's (host-side) Weights: a deterministic

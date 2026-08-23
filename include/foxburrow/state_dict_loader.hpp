@@ -15,6 +15,24 @@ struct LoadStats {
     std::size_t params_loaded = 0;
     std::size_t buffers_loaded = 0;
     std::size_t bytes_copied = 0;
+    // HOW the bytes crossed, not just how many. A restore that misses the link
+    // ceiling is either paying per-transfer setup on too many small DMAs, or
+    // paying a host-side dtype conversion that the "MiB" figure does not even
+    // count (the master's bytes and the uploaded bytes differ whenever a
+    // convert fires). Without this split the only honest thing a slow restore
+    // could say was "slow", and the two causes have opposite fixes.
+    std::size_t direct_tensors = 0;    // one cudaMemcpyAsync each
+    std::size_t packed_tensors = 0;    // coalesced into a slab
+    std::size_t slabs_flushed  = 0;
+    std::size_t converted      = 0;    // tensors that needed a host-side .to()
+    std::size_t converted_bytes = 0;   // bytes AFTER conversion (what really moved)
+    // VRAM ALLOCATION IS NOT TRANSFER EITHER. restore_module_from_host has to
+    // point every parameter at fresh device storage before a byte can land in
+    // it, and on a full card that walk goes through make_room() -- eviction,
+    // Band drain, defragmentation. Timed separately for the same reason the
+    // builder is: otherwise a card that is merely FULL reads as a link that is
+    // slow, and the fix for the two is nothing alike.
+    double alloc_ms = 0.0;
     std::vector<std::string> missing;       // module wants, safetensors lacks
     std::vector<std::string> unused;        // safetensors has, module lacks (with prefix)
     std::vector<std::string> shape_mismatches;

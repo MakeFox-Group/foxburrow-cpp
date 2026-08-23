@@ -89,6 +89,12 @@ public:
         std::size_t   buffer_bytes  = 0;
         std::uint64_t chunks        = 0;
         std::uint64_t bytes_staged  = 0;
+        // See the DeviceRing counters: pinned-source bytes went straight to the
+        // card, pageable ones were memcpy'd through this ring first.
+        std::uint64_t bytes_direct   = 0;
+        std::uint64_t bytes_pageable = 0;
+        std::uint64_t direct_xfers   = 0;
+        std::uint64_t pageable_xfers = 0;
         std::uint64_t ev_syncs     = 0;
         std::uint64_t ev_block_ms   = 0;
         std::uint64_t freelist_waits = 0;
@@ -140,6 +146,24 @@ private:
         // the page cache / ZFS ARC could use.
         std::atomic<std::uint64_t> chunks{0};        // chunks staged
         std::atomic<std::uint64_t> bytes_staged{0};
+        // WHICH ROUTE THE BYTES TOOK -- the fleet-wide check that every engine
+        // really is uploading out of the page-locked cache pool.
+        //
+        // A pinned source DMAs straight to the card; a pageable one is memcpy'd
+        // through this ring first, which costs a full extra pass over every byte
+        // and caps the transfer at roughly a third of link rate. Both are
+        // legitimate (the ring exists for the pageable case), but a WEIGHT load
+        // going pageable means some component is not being served from the
+        // pinned host master -- and that is invisible in a per-component log
+        // when the component in question has no instrumentation of its own
+        // (H3's DiT has no builder, so it never emits a restore line at all).
+        //
+        // Counting it here catches every engine at the one point they all pass
+        // through, including the streaming block prefetcher.
+        std::atomic<std::uint64_t> bytes_direct{0};    // pinned source, straight DMA
+        std::atomic<std::uint64_t> bytes_pageable{0};  // staged through this ring
+        std::atomic<std::uint64_t> direct_xfers{0};
+        std::atomic<std::uint64_t> pageable_xfers{0};
         std::atomic<std::uint64_t> ev_syncs{0};     // reuse hit an unfinished DMA
         std::atomic<std::uint64_t> ev_block_ns{0};   // ns spent in cudaEventSynchronize
         std::atomic<std::uint64_t> freelist_waits{0};// should stay 0 by design

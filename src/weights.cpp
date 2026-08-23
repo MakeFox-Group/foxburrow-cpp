@@ -76,6 +76,8 @@ void copy_one(torch::Tensor& dst,
         // once at cache-fill time.
         convert_buf = src_cpu.to(want).contiguous();
         upload_src = &convert_buf;
+        ++stats.converted;
+        stats.converted_bytes += static_cast<std::size_t>(convert_buf.nbytes());
     }
     (void)target_dtype;   // contract signal only; effective dtype = dst.scalar_type()
 
@@ -165,20 +167,23 @@ struct SlabPacker {
         const std::size_t n = static_cast<std::size_t>(src.nbytes());
         if (n > kSmall || !dst.is_contiguous() || !src.is_contiguous())
             return false;
-        // AN ALREADY-PINNED SOURCE SHOULD NOT BE PACKED AT ALL.
+        // AN ALREADY-PINNED SOURCE IS NOT PACKED, and this was MEASURED both
+        // ways rather than reasoned about -- an earlier version of this comment
+        // justified the bypass with a "~5 us per launch" estimate and a
+        // CLIP-G-vs-H3 comparison that confounded packing with tensor size.
         //
-        // The slab exists for two reasons: coalesce many small transfers so they
-        // do not each pay PCIe setup, and get the bytes into pinned memory so
-        // the DMA engine can read them. The second reason is gone now that the
-        // masters are page-locked -- and the first is far cheaper than the
-        // memcpy it costs.
+        // Controlled A/B on the same three LTX components, same build, same
+        // link, warm restores only:
         //
-        // The arithmetic, for CLIP-L (234.7 MiB across 196 tensors): packing is
-        // 196 host memcpys of the whole 234 MiB (~23 ms at ~10 GB/s) and THEN a
-        // DMA. Not packing is 196 cudaMemcpyAsync launches at ~5 us each -- about
-        // 1 ms -- and the DMA starts on the first one. Measured: with the master
-        // pinned but still packed, CLIP-G sat at 4.53 GB/s while the unpacked
-        // H3 DiT reached 13.4 on the same link.
+        //                       pinned+direct (this)   pinned+packed
+        //   LTX-Connector        13.83 GB/s  (88%)     12.86 GB/s  (82%)
+        //   LTX-AudioConnector   13.64 GB/s  (87%)     10.63 GB/s  (67%)
+        //   LTX-VAE               6.43 GB/s  (41%)      5.89 GB/s  (37%)
+        //
+        // Packing lost on EVERY component, so the memcpy into the slab costs
+        // more than the launches it saves once the source is already page-locked
+        // -- which is exactly what the slab's second purpose (getting bytes into
+        // pinned memory) existed to buy, and that purpose is gone.
         //
         // A pageable source still packs, which is the case the slab was built
         // for and the one where its memcpy earns its keep.
@@ -242,6 +247,32 @@ void Weights::insert(std::string stripped_key, torch::Tensor cpu_tensor) {
     params_.emplace(std::move(stripped_key), std::move(cpu_tensor));
 }
 
+void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
+                        c10::ScalarType to) {
+    std::size_t n = 0, before = 0, after = 0;
+    for (auto& [k, t] : params_) {
+        if (!t.defined() || t.scalar_type() == to || !pred(k)) continue;
+        before += static_cast<std::size_t>(t.nbytes());
+        auto conv = t.to(to).contiguous();
+        // PAGE-LOCK THE RESULT. A converted entry that stayed pageable would
+        // trade a per-load conversion for a per-load ring staging, which is the
+        // same class of cost this exists to remove. Falls back to the pageable
+        // conversion if pinned memory cannot be had -- still strictly better
+        // than converting on every load.
+        try { conv = conv.pin_memory(); } catch (const std::exception&) {}
+        after += static_cast<std::size_t>(conv.nbytes());
+        t = std::move(conv);
+        ++n;
+    }
+    finalize();
+    if (n > 0) {
+        spdlog::info("weights[{}]: retyped {} tensor(s) to {} at capture "
+                     "({:.1f} -> {:.1f} MiB) — later loads skip the conversion",
+                     label_, n, c10::toString(to),
+                     before / (1024.0 * 1024.0), after / (1024.0 * 1024.0));
+    }
+}
+
 void Weights::finalize() {
     std::size_t total = 0;
     for (const auto& [_, t] : params_) total += static_cast<std::size_t>(t.nbytes());
@@ -291,6 +322,7 @@ LoadStats Weights::load_into(torch::nn::Module& module,
             src.scalar_type() == t.scalar_type() &&
             packer.add(t, src, stats))
             return;
+        ++stats.direct_tensors;
         copy_one(t, src, target_dtype, name, stats);
     };
 
@@ -329,6 +361,8 @@ LoadStats Weights::load_into(torch::nn::Module& module,
         ++stats.buffers_loaded;
     }
     packer.flush();
+    stats.packed_tensors = packer.packed;
+    stats.slabs_flushed  = packer.slabs;
 
     if (copy_stream.has_value()) {
         cudaStreamSynchronize(copy_stream->stream());

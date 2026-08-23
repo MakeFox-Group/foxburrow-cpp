@@ -762,12 +762,42 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     // on the first mismatched pair, and the version that silently "works" is the
     // one where a bias kept libtorch's default fp32 while its weight became
     // bf16.
+    // H2D ACCOUNTING for this walk. This family's loader is bespoke -- it does
+    // not go through load_module_from_weights and its copies are plain ATen
+    // `.to(device)`, so it appears in NEITHER the per-component load line nor
+    // the PinnedStagingRing census. H3 was consequently the one engine whose
+    // link utilisation nothing measured. Counting the bytes and the wall clock
+    // here costs nothing and makes it comparable with every other family.
+    // TIMED INSIDE THE COPY, not around the whole walk. The first cut wrapped
+    // the entire load and divided this path's bytes by that -- but the 200
+    // NVFP4 layers are the checkpoint's bulk and they do NOT come through here
+    // (they take the quantised branch below), so the denominator carried ~12 GiB
+    // of somebody else's work and the result read 1.00 GB/s for a path that had
+    // barely been measured at all.
+    std::size_t h2d_bytes = 0, h2d_converted = 0;
+    double h2d_ms = 0.0, cvt_ms = 0.0;
     auto put = [&](torch::Tensor dst, const std::string& key,
                    std::optional<c10::ScalarType> dt = std::nullopt) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
         auto t = f.materialize(key);
-        dst.set_data((dt ? t.to(*dt) : t).to(device));
+        // A dtype change here is a HOST-side conversion whose result is
+        // pageable, so it both doubles the host work and drops the copy off the
+        // DMA fast path. Counted separately: if this number is large the fix is
+        // to store the master at the dtype the module wants, not to chase the
+        // link.
+        if (dt && t.scalar_type() != *dt) {
+            const auto c0 = std::chrono::steady_clock::now();
+            t = t.to(*dt);
+            cvt_ms += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - c0).count();
+            ++h2d_converted;
+        }
+        h2d_bytes += static_cast<std::size_t>(t.nbytes());
+        const auto x0 = std::chrono::steady_clock::now();
+        dst.set_data(t.to(device));
+        h2d_ms += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - x0).count();
         ++loaded;
     };
 
@@ -950,10 +980,26 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
     put_lin(video_out, "final_layer.video_out");
     put_lin(audio_out, "final_layer.audio_out");
 
+    // The copies above are synchronous per tensor (plain `.to(device)`), so
+    // each interval measured really is that tensor's transfer -- no stream sync
+    // is needed to make this honest.
+    const double h2d_mib = h2d_bytes / (1024.0 * 1024.0);
+    const double h2d_gbps = h2d_ms > 0.0
+        ? (h2d_mib * 1048576.0 / 1e9) / (h2d_ms / 1000.0) : 0.0;
+    const double h2d_ceil = device.is_cuda()
+        ? PcieTopology::instance().leaf_achievable_bpms(device.index()) * 1000.0 / 1e9
+        : 0.0;
     spdlog::info("[minimax-h3] loaded {} tensors ({} NVFP4 layers, {} missing) "
-                 "onto {} — {} blocks, hidden {}, ffn {}",
+                 "onto {} — {} blocks, hidden {}, ffn {} | H2D {:.1f} MiB in "
+                 "{:.0f} ms = {:.2f} GB/s{}{}",
                  loaded, quantised, missing, device.str(), cfg_.num_layers,
-                 cfg_.hidden, cfg_.ffn);
+                 cfg_.hidden, cfg_.ffn, h2d_mib, h2d_ms, h2d_gbps,
+                 h2d_ceil > 0.0 ? fmt::format(" [{:.0f}% of {:.2f} link]",
+                                              100.0 * h2d_gbps / h2d_ceil, h2d_ceil)
+                                : std::string{},
+                 h2d_converted ? fmt::format(", {} host-converted costing {:.0f} ms",
+                                             h2d_converted, cvt_ms)
+                               : std::string{});
     if (missing > 0)
         throw std::runtime_error("minimax-h3: " + std::to_string(missing) +
                                  " tensors missing from the checkpoint");

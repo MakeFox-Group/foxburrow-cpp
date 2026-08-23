@@ -1092,6 +1092,18 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     nlohmann::json caps = nlohmann::json::array();
     for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
     head["capabilities"] = std::move(caps);
+    // Same ceilings as `welcome`, for the same reason — a one-shot
+    // fetch_inventory must be a self-contained routing snapshot.
+    {
+        nlohmann::json lim;
+        lim["max_output_edge"] = foxburrow::max_output_edge_limit_value();
+        lim["max_input_edge"]  = foxburrow::max_input_edge_limit();
+        nlohmann::json sc = nlohmann::json::array();
+        for (const auto& nm : global_upscaler_cache().available_names())
+            sc.push_back(nm);
+        lim["upscalers"] = std::move(sc);
+        head["limits"] = std::move(lim);
+    }
     nlohmann::json mc;
     for (const char* kind : {"generate", "upscale", "tag", "bgremove", "caption"})
     {
@@ -3868,6 +3880,41 @@ void handle_one_request(
             && !dispatcher.capability_enabled_anywhere(cap)) continue;
                             mc[cap]  = dispatcher.max_concurrent_for_capability(cap);
                             tot[cap] = dispatcher.total_for_capability(cap);
+                        }
+                        // SIZE CEILINGS ON THE WIRE, so the bot can ROUTE by
+                        // size instead of discovering the limit by failing.
+                        //
+                        // These are PER-BURROW policy (a 32 GiB card serves
+                        // 8192; a busy generation burrow stays at 4096) and
+                        // they were never advertised, so classify_error had to
+                        // treat an over-ceiling upscale as oom_hard and let it
+                        // BOUNCE from burrow to burrow until it happened to
+                        // land somewhere that allowed it. Prod, with glucose
+                        // added: 2560px x2 = 5120 out, re-queued against a
+                        // 4096 burrow over and over, user-visible every time.
+                        // A burrow should never be offered work it cannot
+                        // serve; that requires the bot to know, which requires
+                        // this.
+                        //
+                        // max_output_edge is the largest across enabled cards
+                        // (the scheduler routes an oversized upscale to the
+                        // card whose own ceiling allows it), and upscale_scales
+                        // lists the factors available, since the output edge
+                        // the bot must check is input_edge * scale and the
+                        // scale belongs to the upscaler, not the request.
+                        {
+                            nlohmann::json lim;
+                            lim["max_output_edge"] = foxburrow::max_output_edge_limit_value();
+                            lim["max_input_edge"]  = foxburrow::max_input_edge_limit();
+                            // The NAMES, not the scales: the scale lives in the
+                            // model file and would need it loaded to read, while
+                            // the bot picks the name ("RealESRGAN_x2plus") and so
+                            // already knows the factor it implies.
+                            nlohmann::json sc = nlohmann::json::array();
+                            for (const auto& nm : global_upscaler_cache().available_names())
+                                sc.push_back(nm);
+                            lim["upscalers"] = std::move(sc);
+                            welcome["limits"] = std::move(lim);
                         }
                         welcome["max_concurrent"] = std::move(mc);
                         // Static-capacity twin of max_concurrent. The bot uses

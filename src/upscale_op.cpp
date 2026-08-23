@@ -10,6 +10,7 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/cuda_allocator.hpp"   // FbCudaAllocator::make_room — evict BEFORE running
 
 #include <unordered_set>
 
@@ -79,34 +80,14 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     auto& net = slot.net;
     out.model_scale = net->scale_;
 
-    // Bound the OUTPUT before anything allocates against it. The upscale path has
-    // no submit-time size validation — max_output_edge is checked only inside
-    // parse_generate_query, and the output edge here is input_edge * model_scale,
-    // a product no request-shaped validator can see because the scale belongs to
-    // the chosen upscaler. Unbounded, a large input drives the whole-image canvas
-    // (input_area * scale^2, now modelled in pick_rrdbnet_tile_size) past any
-    // budget, and no tile size can bring it back. Reject with a clear message
-    // instead of grinding through the OOM ladder to the same refusal.
-    {
-        const int lim = max_output_edge_limit_value();
-        const long long out_edge =
-            static_cast<long long>(std::max(out.input_h, out.input_w)) * out.model_scale;
-        if (lim > 0 && out_edge > lim)
-            throw std::runtime_error(
-                "upscale output edge " + std::to_string(out_edge) + " px (" +
-                std::to_string(std::max(out.input_h, out.input_w)) + " x" +
-                std::to_string(out.model_scale) + ") exceeds max_output_edge " +
-                std::to_string(lim));
-    }
-
     // The pin must outlive the tile-sizing block — it protects the upscaler
     // THROUGH the ESRGAN forward below. (It was once declared inside the
     // if-block, so it lapsed before the forward, reopening the very window it
     // existed to close.)
     TenancyPins aux_resv;
+    std::size_t budget = SIZE_MAX;
     int tile_size = params.tile_size_override;
-    if (tile_size == 0) {
-        std::size_t budget = SIZE_MAX;
+    {
         Gpu& card = Gpus::instance().card(device.index());
         const bool reg = device.is_cuda() && card.has_residency();
         // SIZE AGAINST THE CEILING, DON'T EVICT AHEAD OF IT.
@@ -138,6 +119,55 @@ UpscaleResult run_upscale(const UpscaleParams& params,
             cudaMemGetInfo(&free_b, &total_b);
             budget = static_cast<std::size_t>(double(free_b) * 0.85);
         }
+        // THE UPSCALER TILES, SO THE OUTPUT EDGE IS NOT THE CONSTRAINT.
+        //
+        // This used to refuse anything whose output edge exceeded
+        // max_output_edge -- a fixed 4096 on the generation burrows -- checked
+        // before any memory was even looked at. That gate is wrong for this
+        // path: esrgan_tiled_upscale processes in tiles sized against the real
+        // VRAM budget, so a large input costs bounded working set, not an
+        // unbounded one. The refusal fired on ordinary work (a 2560px image at
+        // x2 = 5120 out) and, because "exceeds max_output_edge" classifies as
+        // oom_hard, the job re-queued and bounced instead of simply being done
+        // -- on a 32 GiB card, for an output whose canvas is 314 MiB.
+        //
+        // What tiling genuinely CANNOT shrink is the output canvas: one
+        // contiguous float32 RGB image at the upscaled size, allocated whole.
+        // So test THAT, against the same budget the tile sizer uses, plus the
+        // input that stays resident beside it. If the canvas fits, tiling
+        // handles everything else and the job runs.
+        //
+        // A burrow should never accept work it cannot serve, and with this the
+        // answer is memory rather than an edge count -- which is what makes
+        // "they should all fit" true instead of aspirational.
+        const long long oh = static_cast<long long>(out.input_h) * out.model_scale;
+        const long long ow = static_cast<long long>(out.input_w) * out.model_scale;
+        const std::size_t canvas_b =
+            static_cast<std::size_t>(oh) * static_cast<std::size_t>(ow) * 3u * sizeof(float);
+        const std::size_t input_b =
+            static_cast<std::size_t>(out.input_h) * out.input_w * 3u * sizeof(float);
+        if (budget != SIZE_MAX && canvas_b + input_b > budget)
+            throw std::runtime_error(
+                "upscale output canvas " + std::to_string(oh) + "x" + std::to_string(ow) +
+                " needs " + std::to_string((canvas_b + input_b) >> 20) +
+                " MiB but this card can seat " + std::to_string(budget >> 20) +
+                " MiB — card could not seat this stage now");
+        // EVICT NOW, NOT AT ALLOCATION TIME.
+        //
+        // The canvas is ONE contiguous float32 image and it is the largest
+        // single allocation this stage makes. max_available_bytes() counts
+        // evictable tenants, so the check above says "it fits once room is
+        // made" -- but nothing had actually made that room, and the canvas was
+        // allocated deep inside the forward, after tiles had already carved up
+        // the arena. Deciding it fits and then discovering mid-forward that it
+        // does not is exactly the OOM this stage must never take.
+        //
+        // make_room is the same pre-emptive reclaim the generate path runs
+        // before pinning (gpu.cpp: "make_room runs BEFORE card.pin so the
+        // eviction planner is free"). Ask for the canvas plus the resident
+        // input up front, so by the time the forward starts the room is real.
+        if (device.is_cuda())
+            (void)fb::FbCudaAllocator::make_room(device.index(), canvas_b + input_b);
         tile_size = pick_rrdbnet_tile_size(
             out.model_scale, out.input_h, out.input_w,
             eff_tile_batch, budget, params.tile_pad, net->num_feat_,

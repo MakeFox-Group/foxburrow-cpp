@@ -361,8 +361,12 @@ std::size_t h3_text_resident_bytes(torch::Device dev) {
         // exactly what the flat 4000 MiB could not do.
         const std::size_t layers_b = h->sum_bytes_with_prefix("model.layers.");
         const int depth = std::max(1, runtime_tuning().h3_text_prefetch_depth);
-        const std::size_t n_layers = 64;   // Qwen3-VL-32B decoder depth
-        const std::size_t per_layer = layers_b / n_layers;
+        // ONE LAYER'S BYTES, ASKED FOR DIRECTLY -- not layers_b / <a number I
+        // typed>. The first cut divided by 64 "Qwen3-VL-32B decoder depth"; the
+        // file says 50 (indices 0..49, in both the bf16 and nvfp4 builds), so
+        // that guess under-sized the prefetch window by 28%. Reading layer 0's
+        // span cannot be wrong about a count it never has to know.
+        const std::size_t per_layer = h->sum_bytes_with_prefix("model.layers.0.");
         return (file_b > layers_b ? file_b - layers_b : 0)
              + per_layer * static_cast<std::size_t>(depth + 1);
     } catch (const std::exception& e) {

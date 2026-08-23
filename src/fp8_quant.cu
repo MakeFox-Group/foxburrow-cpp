@@ -602,6 +602,42 @@ void amax_into(const at::Tensor& t, at::Tensor& out, int slot) {
 }
 
 namespace {
+// AMAX OF AN fp8 OPERAND, decoded. e4m3 tops out at 448 by construction, so a
+// value above it means the bytes are not a valid quantised activation/weight --
+// i.e. something wrote into the buffer. NaN bytes (0x7F/0xFF) are skipped so a
+// poisoned element cannot mask the magnitude question.
+__global__ void amax_fp8_kernel(const unsigned char* __restrict__ x, int64_t n,
+                                int slot, int* __restrict__ out) {
+    float a = 0.0f;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const unsigned char b = x[i];
+        if ((b & 0x7F) == 0x7F) continue;               // e4m3 NaN
+        const float v = __half2float(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3));
+        a = fmaxf(a, fabsf(v));
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, off));
+    if ((threadIdx.x & 31) == 0) atomicMax(out + slot, __float_as_int(a));
+}
+}  // namespace
+
+void amax_fp8_into(const at::Tensor& t, at::Tensor& out, int slot) {
+    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !out.defined()) return;
+    if (t.scalar_type() != at::kFloat8_e4m3fn) return;
+    if (slot < 0 || slot >= out.numel()) return;
+    auto x = t.contiguous();
+    const int64_t n = x.numel();
+    const c10::cuda::CUDAGuard g(x.device());
+    const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
+    amax_fp8_kernel<<<blocks < 1 ? 1 : blocks, 256, 0,
+                      at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const unsigned char*>(x.const_data_ptr()), n, slot,
+        out.data_ptr<int>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+namespace {
 // One thread. Copies the two scalars the GEMM is about to consume.
 __global__ void record_scales_kernel(const float* __restrict__ xs,
                                      const float* __restrict__ ws,

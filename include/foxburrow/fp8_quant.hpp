@@ -168,6 +168,12 @@ void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot);
 // between a magnitude problem and a kernel problem.
 void amax_into(const at::Tensor& t, at::Tensor& out, int slot);
 
+// Largest |value| in an e4m3 tensor, NaN bytes skipped. e4m3 is bounded by 448
+// by construction, so a reading above that proves the bytes are not a valid
+// quantised operand -- which is what separates "something corrupted the GEMM's
+// INPUT" from "something corrupted its OUTPUT after it was written".
+void amax_fp8_into(const at::Tensor& t, at::Tensor& out, int slot);
+
 // Copy the two scale scalars a GEMM is about to use into out[2*idx],
 // out[2*idx+1]. Device-side, no sync: this has to record what the GEMM
 // CONSUMED, which a host read after the fact cannot recover.

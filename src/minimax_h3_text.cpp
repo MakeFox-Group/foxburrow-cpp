@@ -594,11 +594,31 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(const WeightSource& f,
     const std::string fmt = pe ? pe->dtype : std::string("?");
     src.nvfp4_weight_only = (fmt == "U8");
     src.int8_convrot      = (fmt == "I8");
-    if (!src.nvfp4_weight_only && !src.int8_convrot) {
+    // UNQUANTISED WEIGHTS STREAM TOO -- they just take the direct path.
+    //
+    // This used to throw for anything that was not U8 or I8. That was
+    // over-restrictive rather than a real limitation: the two flags select
+    // EARLY-OUT branches in stream_load_qwen_layer, and with neither set every
+    // tensor falls through to the block the loader itself labels "Direct load
+    // (BF16, F32, norms, etc.)", which async-H2Ds straight from the pinned
+    // safetensors buffer on the same-dtype fast path.
+    //
+    // It mattered the moment a bf16 encoder was configured. A bf16 Qwen3-VL-32B
+    // is ~48 GiB against a ~29 GiB arena, so it can never be resident -- the fit
+    // check correctly routes it to streaming, and then this threw, leaving the
+    // build unable to run at all in either mode. Streamed it needs ~5.3 GiB
+    // (2.6 GiB of non-layer weights plus a prefetch window of ~0.9 GiB layers),
+    // which fits comfortably.
+    if (!src.nvfp4_weight_only && !src.int8_convrot
+        && fmt != "BF16" && fmt != "F16" && fmt != "F32") {
         throw std::runtime_error(
             "minimax-h3 text: cannot stream a checkpoint whose decoder weights are '"
-            + fmt + "' — expected U8 (NVFP4) or I8 (int8 ConvRot)");
+            + fmt + "' — expected U8 (NVFP4), I8 (int8 ConvRot) or an unquantised "
+            "BF16/F16/F32 build");
     }
+    if (!src.nvfp4_weight_only && !src.int8_convrot)
+        spdlog::info("[h3-text] decoder weights are {} (unquantised) — streaming via "
+                     "the direct path, no dequant per layer", fmt);
     const bool was_nvfp4 = src.nvfp4_weight_only;   // read before the move
     llm->set_streaming_source(std::move(src));
 

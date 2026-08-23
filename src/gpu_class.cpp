@@ -26,7 +26,15 @@ GpuClass GpuClass::of(const Gpu& g) {
     // BOTTLENECK hop on the CPU<->GPU path -- which on this fleet is usually a
     // shared switch uplink, not the GPU's own leaf link.
     auto& topo = PcieTopology::instance();
-    c.link_gbps        = topo.leaf_ceiling_bpms(g.cuda_index()) * 1000.0 / 1e9;
+    // ACHIEVABLE, not signalling. The field says "measured one-direction
+    // ceiling" and is published verbatim as `link_gbps` / `h2d_gbps` on the
+    // topology API, but it carried the raw Gen3 x16 signalling figure
+    // (15.76 GB/s) -- a rate no transfer can reach, because payload rides in
+    // TLPs alongside headers and DLLP acks. Both cards here top out at
+    // 13.81-13.87 GB/s on a pure pinned copy with the box idle. Only reporting
+    // reads this (h2d_gbps() has no scheduling consumer), so the change is
+    // purely one of honesty.
+    c.link_gbps        = topo.leaf_achievable_bpms(g.cuda_index()) * 1000.0 / 1e9;
     c.contention_group = topo.contention_group_size(g.cuda_index());
     return c;
 }

@@ -242,6 +242,12 @@ int main(int argc, char** argv) {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             const bool ab_tick = (++tick % 240) == 0;   // ~60 s
+            // ONCE PER TICK, not once per device: stats() builds a vector
+            // covering every ring, so calling it inside the device loop threw
+            // away N-1 of every N it constructed.
+            const auto ring_stats = ab_tick
+                ? foxburrow::PinnedStagingRing::instance().stats()
+                : std::vector<foxburrow::PinnedStagingRing::RingStats>{};
             for (int d = 0; d < fb::kMaxDevices; ++d) {
                 if (auto* a = fb::FbCudaAllocator::instance().arena(d);
                     a != nullptr && a->carved()) {
@@ -297,8 +303,7 @@ int main(int argc, char** argv) {
                         // link. In steady state it should be flat at zero.
                         static std::array<std::uint64_t, fb::kMaxDevices>
                             prev_dir{}, prev_pag{};
-                        for (const auto& rs :
-                             foxburrow::PinnedStagingRing::instance().stats()) {
+                        for (const auto& rs : ring_stats) {
                             if (rs.device != static_cast<int>(d)) continue;
                             const std::uint64_t dd = rs.bytes_direct - prev_dir[d];
                             const std::uint64_t pp = rs.bytes_pageable - prev_pag[d];

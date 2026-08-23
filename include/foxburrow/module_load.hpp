@@ -374,7 +374,7 @@ void load_module_from_weights(Module& m,
     // was PAGEABLE and the bytes took the slow route (master -> slab -> ring
     // -> GPU) regardless of how big the transfer was.
     const double mib_  = stats.bytes_copied / (1024.0 * 1024.0);
-    const double ld_ms = static_cast<double>(ms(t1, t2));
+    const double ld_ms = ms(t1, t2);
     const double gbps_ = ld_ms > 0.0 ? (mib_ * 1048576.0 / 1e9) / (ld_ms / 1000.0) : 0.0;
     const double ceil_ = device.is_cuda()
         ? PcieTopology::instance().leaf_achievable_bpms(device.index()) * 1000.0 / 1e9

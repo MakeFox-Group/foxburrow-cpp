@@ -250,8 +250,43 @@ void Weights::insert(std::string stripped_key, torch::Tensor cpu_tensor) {
 void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
                         c10::ScalarType to) {
     std::size_t n = 0, before = 0, after = 0;
+    std::size_t refused = 0;
     for (auto& [k, t] : params_) {
         if (!t.defined() || t.scalar_type() == to || !pred(k)) continue;
+        // NEVER WIDEN A QUANTISED TENSOR. `.to(kFloat32)` on a packed NVFP4
+        // weight (U8 nibble pairs), an int8 payload or an E4M3 blob is a
+        // NUMERIC conversion, not a reinterpret: each byte becomes its own
+        // integer value as a float, and the result has the same shape and the
+        // same element count as the real thing.
+        //
+        // That is the dangerous part. Loaders dispatch on the dtype they
+        // observe -- MinimaxH3DiTImpl::put_lin picks its NVFP4 / int8-ConvRot /
+        // W4A8 / fp8 branch from `we->dtype` and the presence of sibling scale
+        // keys -- so a widened weight reports "F32", every quantised branch
+        // declines it, and it falls through to the plain dense path. No missing
+        // tensor, no shape mismatch, no warning: just wrong numbers.
+        //
+        // Callers select keys by NAME (a substring, in H3's case), and names
+        // outlive formats. This checkpoint family already mixes NVFP4, int8,
+        // fp8 and bf16 per layer, so a future export quantising a layer whose
+        // name a predicate happens to match is an ordinary revision, not a
+        // contrived one. Refuse loudly instead of corrupting silently.
+        if (!at::isFloatingType(t.scalar_type())
+            || t.scalar_type() == at::kFloat8_e4m3fn
+            || t.scalar_type() == at::kFloat8_e5m2
+            || t.scalar_type() == at::kFloat8_e4m3fnuz
+            || t.scalar_type() == at::kFloat8_e5m2fnuz) {
+            if (refused++ == 0) {
+                spdlog::warn("weights[{}]: retype_if REFUSED '{}' ({} -> {}): a "
+                             "quantised tensor cannot be widened numerically. The "
+                             "predicate is matching a key whose stored format has "
+                             "changed — narrow it, or the loader will silently take "
+                             "its dense path on packed bytes.",
+                             label_, k, c10::toString(t.scalar_type()),
+                             c10::toString(to));
+            }
+            continue;
+        }
         before += static_cast<std::size_t>(t.nbytes());
         auto conv = t.to(to).contiguous();
         // PAGE-LOCK THE RESULT. A converted entry that stayed pageable would
@@ -265,11 +300,13 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
         ++n;
     }
     finalize();
-    if (n > 0) {
+    if (n > 0 || refused > 0) {
         spdlog::info("weights[{}]: retyped {} tensor(s) to {} at capture "
-                     "({:.1f} -> {:.1f} MiB) — later loads skip the conversion",
+                     "({:.1f} -> {:.1f} MiB){} — later loads skip the conversion",
                      label_, n, c10::toString(to),
-                     before / (1024.0 * 1024.0), after / (1024.0 * 1024.0));
+                     before / (1024.0 * 1024.0), after / (1024.0 * 1024.0),
+                     refused ? fmt::format(", {} REFUSED as quantised", refused)
+                             : std::string{});
     }
 }
 

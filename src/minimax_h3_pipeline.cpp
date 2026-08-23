@@ -1006,6 +1006,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         // the weights alone -- handing it dit_need would size the band to hold
         // the activation too and leave the middle nothing to put it in.
         std::size_t dit_weight_resident = file_bytes;
+        std::size_t dit_band_bytes      = file_bytes;
         {
             const std::size_t bud = device_.is_cuda()
                 ? Gpus::instance().card(device_.index()).arena_total_vram() : 0;
@@ -1039,6 +1040,17 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 dit_weight_resident = (file_bytes - blocks_bytes)  // resident remainder
                                     + per_block * kMinWindowBlocks;
                 dit_need = dit_weight_resident + job_act_bytes;
+                // THE BAND NEEDS ONE MORE BLOCK THAN THE GATE DOES.
+                //
+                // The gate asks "could this ever run", so two blocks -- the one
+                // being sampled and the one being fetched -- is the honest
+                // floor. The BAND has to hold a third for the moment in
+                // between: a retiring block's span does not return until its
+                // stream event does, so at the hand-over there are three.
+                // Sized to exactly two, the band came back `1936/1945 MiB live`
+                // and the next 55 MiB block had nowhere to land while the
+                // middle was fully committed to the activation.
+                dit_band_bytes = (file_bytes - blocks_bytes) + per_block * 3;
             }
         }
         // Shape the card for the DiT phase, again from the file itself. The
@@ -1047,7 +1059,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         // residue plus the block window, which hands the rest of the arena to
         // the sampling activation. That is what sets the clip length the card
         // can reach, so it is measured per job rather than fixed per card.
-        h3_retune_bands(device_, dit_weight_resident, "dit_sample");
+        h3_retune_bands(device_, dit_band_bytes, "dit_sample");
         h3_ensure_vram(device_, dit_need, h3_active({warm_tok}), "dit_sample");
         auto loaded = h3_dit_cache().get(
             payload, device_, dtype_, "h3_dit", "H3-DiT",

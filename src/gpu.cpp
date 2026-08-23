@@ -1068,8 +1068,28 @@ std::size_t Gpu::host_pixels(double bpp, std::size_t keep_reserve,
         for (const auto& e : residency_snapshot())
             if (e.policy_pinned) pinned += e.bytes;
     }
-    if (keep_reserve == 0) keep_reserve = fallback;
-    const std::size_t fixed = reserved_vram_bytes() + keep_reserve + pinned;
+    // THE KEEP-RESERVE IS NOT SUBTRACTED, and that is the point of this gate.
+    //
+    // It used to be: `fixed = reserved + keep_reserve + pinned`. keep_reserve is
+    // a family's whole component set -- for H3 the DiT plus the text encoder
+    // plus both VAEs -- charged against the card whether or not any of it is
+    // loaded. That is a reservation for work that has not arrived, and every
+    // byte of it is evictable the moment something else needs it.
+    //
+    // On a card big enough to hold the set it was harmless. On one that is not,
+    // it does not merely tighten the answer, it DELETES the card: total <= fixed
+    // returns 0, and "capacity 0 px" then refuses every stage of that family at
+    // any resolution. Measured on the 12 GiB 5070 -- an 18225 MiB keep against a
+    // 10496 MiB arena -- which is how a card that streams the work perfectly
+    // well came to advertise that it could not run a single frame.
+    //
+    // What genuinely cannot be given up is what is POLICY-pinned, and that is
+    // already in `pinned` above. Everything else the arena evicts on demand, so
+    // the honest ceiling is the arena minus the immovable part. Over-admission
+    // is answered where it should be -- the per-stage reserve, which asks about
+    // real bytes at the moment they are needed.
+    (void)keep_reserve; (void)fallback;
+    const std::size_t fixed = reserved_vram_bytes() + pinned;
     if (total <= fixed) return 0;
     return static_cast<std::size_t>(static_cast<double>(total - fixed) / bpp);
 }

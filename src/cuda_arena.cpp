@@ -2157,8 +2157,20 @@ bool Arena::big_region_begin(std::size_t bytes) noexcept {
     // in weights (dequant buffers + rings): run276 died on a 582 MiB medium
     // with 277 MiB of middle remainder and weights virgin 0.
     const std::size_t midspan = middle_.span().bytes;
-    const std::size_t med_rsv = std::min(midspan / 2, std::size_t(2816) << 20);
-    const std::size_t cap     = midspan - med_rsv;
+    // NOTHING HELD BACK FOR THE MEDIUM CHURN.
+    //
+    // This used to keep min(midspan/2, 2816 MiB) out of the region so that
+    // sub-big allocations would still find band space. That was a reservation
+    // against a workload that had not arrived, and it scaled the wrong way: on
+    // a 7702 MiB middle it capped the region at 4886 MiB, and a 2975 MiB ask
+    // then failed with `arena_largest_free=139 MiB` -- starved by the very
+    // bytes set aside to protect it.
+    //
+    // It is also no longer needed. The region now serves ANY size once the
+    // bands refuse (see the end of allocate), so a large region cannot starve
+    // the mediums -- they simply allocate from it, and its holes return to the
+    // heap as their stream events retire. Take the whole run.
+    const std::size_t cap     = midspan;
     std::size_t want = std::min(align_up(bytes), cap);
     if (want < kBigTransientClass) return false;
     // Settle anything parked, then take the region from whichever band can

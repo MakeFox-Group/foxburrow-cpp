@@ -481,7 +481,41 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const bool master_is_fp8 = master_holds_fp8(this->master());
     const bool expand_after_load = master_is_fp8 && !want_fp8;
 
-    if (want_fp8 || expand_after_load) {
+    // A LoRA BAKE NEEDS bf16 WEIGHTS TO MERGE INTO.
+    //
+    // unet_fp8_key hashes the base checkpoint and nothing else, so every hit in
+    // the fp8 RAM pool and the L3 disk cache is the UNBAKED master -- by design
+    // ("don't cache to disk fp8 weights with loras baked in"). Taking that path
+    // for a job that still has to bake leaves the linears quantised, their bf16
+    // weight released, and bake_module_inplace throws:
+    //
+    //   'input_blocks.4.1...attn1.to_q' is already fp8-quantised — its bf16
+    //   weight has been released, so this merge would be silently dropped.
+    //
+    // That guard's own comment said the throw was unreachable because "SDXL's
+    // promotion runs after bake_module_inplace in UnetModel::materialise". True
+    // until the disk cache landed: before it, a cold burrow had no fp8 master
+    // for most checkpoints and fell through to bf16 anyway. Now it nearly
+    // always has one, so LoRA jobs started hitting it -- in prod, repeatedly.
+    // The throw did its job (a silently LoRA-less image is far worse), but the
+    // ordering is what has to be fixed.
+    //
+    // So: load the clean bf16, bake into it, and let the normal promotion
+    // quantise afterwards -- bake BEFORE quantise, exactly as the guard asks.
+    // A baked UNet is its own master and stays out of the shared fp8 pools, so
+    // nothing here poisons the cache for clean jobs.
+    //
+    // Excluded when the master itself is already fp8 (a card with no fp8 tensor
+    // cores reading an fp8-mastered checkpoint): there is no bf16 to fall back
+    // to, so the fast path is the only path and the guard still speaks.
+    const bool bake_needs_bf16 = !bake_stack_.empty() && !master_is_fp8;
+    if (bake_needs_bf16)
+        spdlog::info("[{}] UNet: {} LoRA(s) to bake — loading clean bf16 and skipping "
+                     "the fp8 master (it is the unbaked form; bake must precede "
+                     "quantise). sig={}",
+                     dev.str(), bake_stack_.size(), bake_sig_);
+
+    if ((want_fp8 || expand_after_load) && !bake_needs_bf16) {
         auto& fpool = ModelCache::system().pool_for(fp8_key.type());
         if (auto base = fpool.get(fp8_key)) {
             if (auto* lm = dynamic_cast<LoraMasterModel*>(base.get())) fp8_master = lm->bag();

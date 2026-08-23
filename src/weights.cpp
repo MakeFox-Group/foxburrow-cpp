@@ -81,6 +81,30 @@ void copy_one(torch::Tensor& dst,
     }
     (void)target_dtype;   // contract signal only; effective dtype = dst.scalar_type()
 
+    // ONE cudaMemcpyAsync PER TENSOR, and cudaMemcpyBatchAsync does NOT beat it
+    // here. Tried, measured, reverted -- recorded so it is not tried again.
+    //
+    // A standalone benchmark said batching was worth +10% to +40%, the gain
+    // rising with tensor count (2310 chunks: 9.79 -> 13.69 GB/s). It was
+    // measuring the wrong thing: that harness sliced ONE contiguous pinned
+    // allocation and ONE contiguous device allocation into N pieces, so the
+    // batch API could merge adjacent pieces back into a few large DMAs. The gain
+    // was coalescing, not reduced submission cost.
+    //
+    // Real weights have neither property -- every master tensor is its own
+    // pinned allocation and every destination its own arena offset -- so there
+    // is nothing adjacent to merge and the batch call is pure bookkeeping on top
+    // of the same N transfers. Controlled A/B in the daemon, uncontended, same
+    // models back to back:
+    //
+    //                    per-tensor      batched
+    //     UNet(fp8)     13.44-13.45   13.24-13.30 GB/s
+    //     CLIP-G        13.74-13.77   13.58-13.67
+    //     CLIP-L        13.50-13.53   12.37-13.17
+    //
+    // Batching lost on every component. The per-tensor path already reaches
+    // 96-99% of the achievable link with scattered sources, which is BETTER than
+    // the contiguous-slice benchmark predicted for the same chunk counts.
     PinnedStagingRing::instance().copy_h2d(
         dst.data_ptr(),
         upload_src->data_ptr(),

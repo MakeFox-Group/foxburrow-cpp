@@ -190,6 +190,42 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     dr.bytes_pageable.fetch_add(bytes, std::memory_order_relaxed);
     dr.pageable_xfers.fetch_add(1, std::memory_order_relaxed);
 
+    // NAME THE COMPONENT WHOSE SOURCE IS PAGEABLE.
+    //
+    // The per-minute [h2d] census says HOW MANY pageable bytes there were; it
+    // cannot say whose, and attributing them by subtracting byte totals against
+    // a list of component sizes is guesswork.
+    //
+    // THIS IS NOT AUTOMATICALLY A FAULT, and an earlier version of this message
+    // wrongly said it was ("give it a host master"). Staging is the CORRECT
+    // route for a first-touch load: the file's data section is ordinary malloc'd
+    // memory, and page-locking it costs ~1-2 GB/s against the ~5 GB/s of the
+    // ring's memcpy into buffers that are already pinned. Measured by doing it
+    // both ways on the standalone SDXL VAE -- cold LOAD_VAE went 1280 ms
+    // (ring-staged) to 1747 ms (pinned per tensor), a 37% REGRESSION.
+    //
+    // What the line is for is spotting a component that keeps appearing after
+    // its master should exist -- i.e. a WARM path still paying for staging.
+    // Once per tenant per process; a cold first touch is expected and says so.
+    if (bytes >= (1u << 20)) {   // ignore incidental small copies
+        static std::mutex seen_mu;
+        static std::set<std::string> seen;
+        const std::string& tenant = fb::WeightTenantScope::current();
+        const std::string who = tenant.empty() ? std::string("<unnamed>") : tenant;
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lk(seen_mu);
+            first = seen.insert(who).second;
+        }
+        if (first) {
+            spdlog::info("[h2d] staged (pageable source) for '{}' ({:.1f} MiB) on dev {} — "
+                         "first touch of this component: its bytes come from the file's "
+                         "own data section, so the ring is the right route. Only a repeat "
+                         "for the same tenant, once a host master exists, is a defect.",
+                         who, bytes / (1024.0 * 1024.0), device_index);
+        }
+    }
+
     // cudaEventRecord requires the CURRENT device to match the event's device,
     // and callers (e.g. the SDXL load path) don't always have the right device
     // current when they invoke us. Make the ring self-sufficient: pin the

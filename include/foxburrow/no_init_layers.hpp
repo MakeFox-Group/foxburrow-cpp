@@ -731,6 +731,18 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 if (weight_scale.defined())
                     foxburrow::fp8::count_nonfinite(weight_scale, tr.scale_bad_dev, 1);
             }
+            // WHAT THIS GEMM CONSUMED, and how big its output got. A finite
+            // fp8 input and finite fp8 weights are both bounded by 448, so
+            // an fp16 overflow here is arithmetically impossible unless a
+            // SCALE was far larger than it should be -- and a scan taken
+            // after the forward re-reads the tensor, not the value the GEMM
+            // used. Recorded per execution index so the failing layer can be
+            // read beside its neighbours.
+            if (tr.gemm_scale_dev.defined())
+                foxburrow::fp8::record_gemm_scales(q.x_scale, weight_scale, idx,
+                                                   tr.gemm_scale_dev);
+            if (tr.gemm_amax_dev.defined())
+                foxburrow::fp8::amax_into(ret, tr.gemm_amax_dev, idx);
         }
         return ret;
     }

@@ -599,4 +599,36 @@ void amax_into(const at::Tensor& t, at::Tensor& out, int slot) {
             out.data_ptr<int>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+namespace {
+// One thread. Copies the two scalars the GEMM is about to consume.
+__global__ void record_scales_kernel(const float* __restrict__ xs,
+                                     const float* __restrict__ ws,
+                                     int idx, float* __restrict__ out) {
+    out[2 * idx]     = (xs != nullptr) ? *xs : 0.0f;
+    out[2 * idx + 1] = (ws != nullptr) ? *ws : 0.0f;
+}
+}  // namespace
+
+void record_gemm_scales(const at::Tensor& x_scale, const at::Tensor& w_scale,
+                        int idx, at::Tensor& out) {
+    if (!out.defined() || idx < 0 || 2 * idx + 1 >= out.numel()) return;
+    // Both scales are float32 by construction (DynQuant::scale and the
+    // registered weight_scale buffer). A non-float scale means the caller
+    // changed something this recorder has not been taught, and recording a
+    // reinterpreted value would be worse than recording none.
+    const float* xp = (x_scale.defined() && x_scale.numel() > 0
+                       && x_scale.is_cuda()
+                       && x_scale.scalar_type() == at::kFloat)
+                          ? x_scale.const_data_ptr<float>() : nullptr;
+    const float* wp = (w_scale.defined() && w_scale.numel() > 0
+                       && w_scale.is_cuda()
+                       && w_scale.scalar_type() == at::kFloat)
+                          ? w_scale.const_data_ptr<float>() : nullptr;
+    if (xp == nullptr && wp == nullptr) return;
+    const c10::cuda::CUDAGuard g(out.device());
+    record_scales_kernel<<<1, 1, 0, at::cuda::getCurrentCUDAStream()>>>(
+        xp, wp, idx, out.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 }  // namespace foxburrow::fp8

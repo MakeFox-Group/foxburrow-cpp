@@ -871,7 +871,7 @@ torch::Tensor SDXLUNetImpl::forward(
     const auto flag_block = [&](int slot) {
         auto& tr = foxburrow::fp8::nan_trace();
         if (tr.armed.load(std::memory_order_relaxed))
-            foxburrow::fp8::nan_flag_first(h, kBlockIdxBase + slot, tr.first_bad_dev);
+            foxburrow::fp8::nan_flag_first(h, kBlockIdxBase + slot, tr.first_block_dev);
     };
     // `emb` feeds every ResBlock, so a NaN there poisons the whole stack while
     // x itself reads clean -- and the INPUT SCAN only ever checked x, t,
@@ -879,7 +879,7 @@ torch::Tensor SDXLUNetImpl::forward(
     {
         auto& tr = foxburrow::fp8::nan_trace();
         if (tr.armed.load(std::memory_order_relaxed))
-            foxburrow::fp8::nan_flag_first(emb, kBlockIdxBase - 1, tr.first_bad_dev);
+            foxburrow::fp8::nan_flag_first(emb, kBlockIdxBase - 1, tr.first_block_dev);
     }
     flag_block(0);   // the latent as it enters, before any block
 

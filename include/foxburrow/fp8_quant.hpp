@@ -102,6 +102,32 @@ struct NanTrace {
     // was the one nothing looked at. [0] = non-finite x_scale count, [1] =
     // non-finite weight_scale count. Device-side, no sync.
     at::Tensor scale_bad_dev;
+    // BLOCK flags live in their OWN tensor, apart from the linear flags.
+    //
+    // Both used to atomicMin into first_bad_dev, with block indices negative
+    // (kBlockIdxBase) and linear indices positive -- so a block flag won every
+    // time, regardless of execution order, and the linear that actually
+    // produced the value was ERASED. Two of the three origins in the 636-
+    // generation run were lost that way: the report could only say "non-finite
+    // seen at the output of input_block N" while the linear trace, which had
+    // the answer, had already been overwritten. Separate tensors, both
+    // reported.
+    at::Tensor first_block_dev;
+    // WHAT EACH GEMM ACTUALLY MULTIPLIED BY, and how big its output got.
+    //
+    // "Both scales finite" is not "both scales correct", and the failing GEMM
+    // is arithmetically impossible without a wrong operand: a finite fp8 input
+    // (|x| <= 448 by construction), finite fp8 weights (same), and finite
+    // scales cannot overflow fp16 unless a scale is orders of magnitude larger
+    // than it should be. A scan taken AFTER the forward re-reads the tensors
+    // and sees whatever they hold then -- it cannot see a transiently wrong
+    // value the GEMM consumed. These record, on device, at the GEMM:
+    //   gemm_scale_dev[2*idx]   = the x_scale that GEMM used
+    //   gemm_scale_dev[2*idx+1] = the weight_scale that GEMM used
+    //   gemm_amax_dev[idx]      = largest FINITE |output| (ordered int bits)
+    // Indexed by execution order, so the report can print the failing layer
+    // beside its neighbours and beside the run of normal layers.
+    at::Tensor gemm_scale_dev, gemm_amax_dev;
     // Ten slots inside BasicTransformerBlock::forward, in execution order:
     // 0 input, 1 norm1, 2 attn1-out, 3 resid1, 4 norm2, 5 attn2-out,
     // 6 resid2, 7 norm3, 8 ff-out, 9 resid3. Counts non-finite so the census
@@ -141,5 +167,11 @@ void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot);
 // Answers "were the inputs merely finite, or enormous" -- the difference
 // between a magnitude problem and a kernel problem.
 void amax_into(const at::Tensor& t, at::Tensor& out, int slot);
+
+// Copy the two scale scalars a GEMM is about to use into out[2*idx],
+// out[2*idx+1]. Device-side, no sync: this has to record what the GEMM
+// CONSUMED, which a host read after the fact cannot recover.
+void record_gemm_scales(const at::Tensor& x_scale, const at::Tensor& w_scale,
+                        int idx, at::Tensor& out);
 
 }  // namespace foxburrow::fp8

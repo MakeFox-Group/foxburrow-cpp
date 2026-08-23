@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdint>
 #include <cstdio>
@@ -1785,6 +1786,12 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             tr.first_op_dev      = at::empty({1},  iopt);
             tr.attn_bad_dev      = at::zeros({4},  iopt);
             tr.scale_bad_dev     = at::zeros({2},  iopt);
+            tr.first_block_dev   = at::empty({1},  iopt);
+            tr.first_block_dev.fill_(std::numeric_limits<int>::max());
+            // 1024 execution slots, matching tr.reset(1024).
+            tr.gemm_amax_dev     = at::zeros({1024}, iopt);
+            tr.gemm_scale_dev    = at::zeros({2048},
+                                             x_batched.options().dtype(at::kFloat));
             tr.block_op_dev      = at::zeros({10}, iopt);
             tr.attn_mag_dev      = at::zeros({4},  iopt);
             tr.first_op_dev.fill_(std::numeric_limits<int>::max());
@@ -1931,19 +1938,24 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                     // one namespace across blocks and ops, named 'attn1 output'
                     // and 'norm2' for the same forwards. The census is the one
                     // to trust; this line now only says what the flag can say.
-                    if (first < -9000) {
-                        const int slot = first + 10000;
-                        spdlog::error("[nan-retry] NaN BIRTHPLACE: non-finite seen at {} — "
-                                      "NOTE this flag cannot order blocks against linears "
-                                      "(negative block indices always win the atomicMin), "
-                                      "so this is NOT evidence it was born upstream. Trust "
-                                      "BLOCK-OP CENSUS for the first bad op.",
+                    // BLOCK FLAGS ARE THEIR OWN TENSOR NOW, so they no longer
+                    // erase the linear. Report both: the block line says how far
+                    // the value had spread, the linear line says who made it.
+                    int fblock = std::numeric_limits<int>::max();
+                    if (tr.first_block_dev.defined()) {
+                        try { fblock = tr.first_block_dev.item<int>(); } catch (...) {}
+                    }
+                    if (fblock < -9000) {
+                        const int slot = fblock + 10000;
+                        spdlog::error("[nan-retry] BLOCK FLAG: non-finite present at {} "
+                                      "(spread, not origin — see BIRTHPLACE below).",
                                       slot < 0 ? std::string("the timestep embedding `emb`")
                                                : (slot == 0
                                                     ? std::string("the incoming latent")
                                                     : ("the output of input_block " +
                                                        std::to_string(slot - 1))));
-                    } else if (first >= 0 && first < seen) {
+                    }
+                    if (first >= 0 && first < seen) {
                         const void* who = (static_cast<std::size_t>(first) < tr.order.size())
                                             ? tr.order[first] : nullptr;
                         std::string name = "<unmatched>";
@@ -1973,6 +1985,54 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                           "the quantiser saturates, so a finite fp8 input "
                                           "and finite weights leave only the scale "
                                           "operand or the kernel.");
+                        // WHAT THAT GEMM ACTUALLY MULTIPLIED BY.
+                        //
+                        // Both fp8 operands are bounded by 448, so an fp16
+                        // overflow out of this GEMM is arithmetically impossible
+                        // unless a SCALE was far larger than it should be. The
+                        // post-hoc scan re-reads the tensors and cannot see a
+                        // value that was only briefly wrong; these were recorded
+                        // at the GEMM. Printed beside the neighbours and the
+                        // median of the whole forward, because the question is
+                        // not "is it finite" but "is it the RIGHT SIZE".
+                        if (tr.gemm_scale_dev.defined() && tr.gemm_amax_dev.defined()) {
+                            try {
+                                auto sc = tr.gemm_scale_dev.to(at::kCPU);
+                                auto am = tr.gemm_amax_dev.to(at::kCPU);
+                                const auto* sp = sc.const_data_ptr<float>();
+                                const auto* ap = am.const_data_ptr<int>();
+                                const auto bits_to_f = [](int b) {
+                                    float f; std::memcpy(&f, &b, sizeof(float)); return f;
+                                };
+                                std::vector<float> xs_all, ws_all;
+                                for (int i = 0; i < seen && i < 1024; ++i) {
+                                    if (std::isfinite(sp[2*i])   && sp[2*i]   > 0.0f)
+                                        xs_all.push_back(sp[2*i]);
+                                    if (std::isfinite(sp[2*i+1]) && sp[2*i+1] > 0.0f)
+                                        ws_all.push_back(sp[2*i+1]);
+                                }
+                                const auto med = [](std::vector<float>& v) -> float {
+                                    if (v.empty()) return 0.0f;
+                                    std::sort(v.begin(), v.end());
+                                    return v[v.size() / 2];
+                                };
+                                const float xs_med = med(xs_all), ws_med = med(ws_all);
+                                std::string rows;
+                                for (int i = std::max(0, first - 2);
+                                     i <= std::min(seen - 1, first + 2) && i < 1024; ++i) {
+                                    rows += fmt::format(
+                                        "{}#{} x_scale={:.6g} w_scale={:.6g} |out|={:.6g}; ",
+                                        i == first ? "*" : "", i, sp[2*i], sp[2*i+1],
+                                        bits_to_f(ap[i]));
+                                }
+                                spdlog::error("[nan-retry] GEMM OPERANDS (recorded AT the "
+                                              "GEMM, * = the failing one): {}— median over "
+                                              "this forward: x_scale={:.6g} w_scale={:.6g}. "
+                                              "Both fp8 operands are <= 448, so an fp16 "
+                                              "overflow needs a scale far off its median.",
+                                              rows, xs_med, ws_med);
+                            } catch (...) {}
+                        }
                     } else {
                         spdlog::error("[nan-retry] NaN BIRTHPLACE: no promoted linear "
                                       "produced a non-finite output in {} executions — "

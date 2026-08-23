@@ -685,10 +685,44 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         const auto w_scale_f32 = weight_scale.scalar_type() == at::kFloat
                                      ? weight_scale.reshape({1})
                                      : weight_scale.reshape({1}).to(torch::kFloat32);
-        auto out2 = at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.x_scale,
-                                   w_scale_f32,
-                                   bias_opt, std::nullopt, work_dt,
-                                   /*use_fast_accum=*/kFp8FastAccum);
+        // DID THE GEMM ACTUALLY WRITE ITS OUTPUT?
+        //
+        // at::_scaled_mm allocates the result with at::empty, so if the kernel
+        // does not run the tensor simply holds whatever was in that memory. That
+        // fits the failing case exactly, and better than any arithmetic story:
+        // the observed |out| exceeded the hard bound K*448^2*x_scale*w_scale by
+        // 15.5x, which no valid fp8 operand pair can do; its largest FINITE
+        // value sat just under 65504, which is what random bit patterns read as
+        // fp16 look like; and a retry of the identical call succeeds.
+        //
+        // Under fp8_nan_trace_amax, allocate the output here, POISON it, and let
+        // the GEMM write into it. Anything left holding the sentinel afterwards
+        // is memory the kernel never touched -- which distinguishes "cuBLASLt
+        // produced a wrong number" from "cuBLASLt produced no number at all",
+        // and those have completely different fixes.
+        //
+        // 0x7E00 is an fp16 quiet NaN with a distinctive payload: it cannot be
+        // confused with a computed value, and it is not the 0x7C00 an overflow
+        // would produce.
+        auto sizes_out = q.x_fp8.sizes().vec();
+        sizes_out.back() = weight_fp8.size(0);
+        at::Tensor out2;
+        auto& tr_p = foxburrow::fp8::nan_trace();
+        const bool poison = foxburrow::fp8::nan_trace_amax_on()
+                            && tr_p.armed.load(std::memory_order_relaxed)
+                            && work_dt == torch::kHalf;
+        if (poison) {
+            out2 = at::empty(sizes_out, q.x_fp8.options().dtype(work_dt));
+            foxburrow::fp8::poison_fp16(out2);
+            at::_scaled_mm_out(out2, q.x_fp8, weight_fp8.t(), q.x_scale,
+                               w_scale_f32, bias_opt, std::nullopt, work_dt,
+                               /*use_fast_accum=*/kFp8FastAccum);
+        } else {
+            out2 = at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.x_scale,
+                                  w_scale_f32,
+                                  bias_opt, std::nullopt, work_dt,
+                                  /*use_fast_accum=*/kFp8FastAccum);
+        }
         if (per_ch) {
             auto r = weight_scale_res.scalar_type() == work_dt
                          ? weight_scale_res.reshape({1, -1})
@@ -774,6 +808,9 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 foxburrow::fp8::amax_fp8_into(q.x_fp8,    tr.op_amax_dev, 2 * idx);
                 foxburrow::fp8::amax_fp8_into(weight_fp8, tr.op_amax_dev, 2 * idx + 1);
             }
+            // Survivors of the sentinel = output bytes the GEMM never wrote.
+            if (poison && tr.unwritten_dev.defined())
+                foxburrow::fp8::count_poison_fp16(ret, tr.unwritten_dev, idx);
         }
         return ret;
     }

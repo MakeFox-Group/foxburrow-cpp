@@ -622,6 +622,58 @@ __global__ void amax_fp8_kernel(const unsigned char* __restrict__ x, int64_t n,
 }
 }  // namespace
 
+namespace {
+// 0x7E00 — an fp16 quiet NaN with a distinctive payload. Deliberately NOT
+// 0x7C00 (the inf an overflow produces) so a survivor cannot be mistaken for a
+// computed result, and NOT zero so it cannot be mistaken for an untouched
+// zero-init buffer.
+constexpr unsigned short kPoison16 = 0x7E00;
+
+__global__ void poison_kernel(unsigned short* __restrict__ p, int64_t n) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        p[i] = kPoison16;
+}
+
+__global__ void count_poison_kernel(const unsigned short* __restrict__ p, int64_t n,
+                                    int slot, int* __restrict__ out) {
+    int local = 0;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        if (p[i] == kPoison16) ++local;
+    for (int off = 16; off > 0; off >>= 1)
+        local += __shfl_down_sync(0xffffffffu, local, off);
+    if ((threadIdx.x & 31) == 0 && local > 0) atomicAdd(out + slot, local);
+}
+}  // namespace
+
+void poison_fp16(at::Tensor& t) {
+    if (!t.defined() || t.numel() == 0 || !t.is_cuda()) return;
+    if (t.scalar_type() != at::kHalf) return;   // bf16 path is not the failing one
+    const c10::cuda::CUDAGuard g(t.device());
+    const int64_t n = t.numel();
+    const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
+    poison_kernel<<<blocks < 1 ? 1 : blocks, 256, 0,
+                    at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<unsigned short*>(t.data_ptr()), n);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void count_poison_fp16(const at::Tensor& t, at::Tensor& out, int slot) {
+    if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !out.defined()) return;
+    if (t.scalar_type() != at::kHalf) return;
+    if (slot < 0 || slot >= out.numel()) return;
+    auto x = t.contiguous();
+    const c10::cuda::CUDAGuard g(x.device());
+    const int64_t n = x.numel();
+    const int blocks = (int)std::min<int64_t>((n + 255) / 256, 1024);
+    count_poison_kernel<<<blocks < 1 ? 1 : blocks, 256, 0,
+                          at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const unsigned short*>(x.const_data_ptr()), n, slot,
+        out.data_ptr<int>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void amax_fp8_into(const at::Tensor& t, at::Tensor& out, int slot) {
     if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !out.defined()) return;
     if (t.scalar_type() != at::kFloat8_e4m3fn) return;

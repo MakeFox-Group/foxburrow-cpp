@@ -56,8 +56,11 @@ namespace foxburrow {
 inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
                                     std::string label, c10::ScalarType dt,
                                     bool ready = false) {
+    const std::string label_for_log = label;
     Weights w(std::move(label), std::string(prefix), dt, f.home_node());
     std::size_t n = 0;
+    std::size_t pinned = 0;
+    bool pin_warned = false;
     for (const auto& k : f.keys()) {
         if (k.size() < prefix.size() || k.compare(0, prefix.size(), prefix) != 0) continue;
         // materialize(), NOT materialize_ready(): the latter converts to an
@@ -71,14 +74,47 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
         // exactly the retained-file design the master exists to replace. The
         // master OWNS its bytes. The file is transient input to this call and
         // dies when the caller drops it.
-        w.insert(k, ready ? f.materialize_ready(k, dt).clone()
-                          : f.materialize(k).clone());
+        // PINNED, not merely owned. This was .clone(), which allocates through
+        // the default CPU allocator -- i.e. PAGEABLE memory -- and every H2D
+        // out of this master then runs at pageable speed. Measured on the H3
+        // bf16 DiT: 737 MiB blocks moving at 3.73 GB/s on a Gen3 x16 link whose
+        // practical ceiling is ~12 GB/s, which put 207 ms of transfer against
+        // 20 ms of compute and made a 20-step HQ clip ~215 s of almost pure
+        // PCIe wait. Pageable H2D at ~1/3 of link rate is the textbook
+        // signature and it is exactly what we had.
+        //
+        // pin_memory() ALSO replaces the clone rather than following it:
+        // materialize() hands back a from_blob view into the file's buffer, and
+        // pin_memory() copies that view into fresh page-locked memory. One copy
+        // instead of two, and the result owns its bytes just as the clone did,
+        // so "the master owns its bytes, the file dies" still holds.
+        //
+        // Falls back to clone() if pinned memory cannot be had. Page-locking is
+        // a finite system resource and a burrow holding many masters can exhaust
+        // it; a pageable master is slow, while a throw here would fail the load
+        // outright.
+        auto src_t = ready ? f.materialize_ready(k, dt) : f.materialize(k);
+        at::Tensor host_t;
+        try {
+            host_t = src_t.pin_memory();
+            pinned += static_cast<std::size_t>(host_t.numel()) * host_t.element_size();
+        } catch (const std::exception& e) {
+            if (!pin_warned) {
+                pin_warned = true;
+                spdlog::warn("weights: pin_memory failed for '{}' ({}) — this master "
+                             "stays PAGEABLE, so its H2D runs at roughly a third of "
+                             "link rate", label_for_log, e.what());
+            }
+            host_t = src_t.clone();
+        }
+        w.insert(k, std::move(host_t));
         ++n;
     }
     w.finalize();
     spdlog::info("weights: captured {} tensor(s) under '{}' -> {:.0f} MiB host master "
-                 "(owned RAM; the source file is released)",
-                 n, prefix, w.bytes() / (1024.0 * 1024.0));
+                 "({:.0f} MiB page-locked; the source file is released)",
+                 n, prefix, w.bytes() / (1024.0 * 1024.0),
+                 pinned / (1024.0 * 1024.0));
     return w;
 }
 

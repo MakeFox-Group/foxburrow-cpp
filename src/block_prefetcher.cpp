@@ -109,13 +109,40 @@ namespace {
 // state win; D=3+ saturated (CUDA allocator overhead dominates any
 // variance-smoothing benefit). Numbers are in ms saved over the
 // no-prefetch (D=1) baseline.
-double estimated_pipeline_gain_ms(int D) {
+double estimated_pipeline_gain_ms(int D, std::size_t block_bytes) {
     // From bench: 5080 went 10.32s with D=2, vs 16.74s baseline (D=1) —
     // 6.4 s saved. 4070S went 17.11s with D=2 vs 28.5s baseline —
     // 11.4 s saved. Take the SMALLER of the two as conservative.
     constexpr double kFullPipelineGainMs = 6000.0;
     if (D <= 1) return 0.0;
-    return kFullPipelineGainMs;   // saturates at D=2
+    double gain = kFullPipelineGainMs;
+
+    // THE SATURATION POINT IS NOT A CONSTANT -- IT SCALES WITH BLOCK SIZE.
+    //
+    // This function returned kFullPipelineGainMs flat for every D >= 2, and the
+    // scan below keeps a deeper D only when its net is STRICTLY greater. A flat
+    // gain therefore made D=2 unbeatable: depth could never exceed 2 no matter
+    // how much headroom the card had. The log said so plainly and nobody read
+    // it that way -- "lookahead=2 ... headroom=18.3 GiB; INI cap=16".
+    //
+    // The bench behind the constant was z_image_turbo_bf16 at 1024^2, where a
+    // block is small enough that two in flight already cover the gap between
+    // one block's transfer and the next block's launch. That premise does not
+    // survive a bigger block: H3's bf16 DiT is ~737 MiB per block, 3x the
+    // NVFP4 build the streaming path was tuned on, and at that size the copy
+    // engine drains its queue before the next request is posted.
+    //
+    // So scale the extra depth's worth by how much larger this block is than
+    // the bench's, and let it asymptote: D=2 keeps the measured win outright,
+    // and deeper earns a fraction of it that goes to zero for bench-sized
+    // blocks. Headroom and eviction cost still decide in the scan -- this only
+    // stops a constant from vetoing the question.
+    constexpr double kBenchBlockBytes = 256.0 * 1024 * 1024;   // z-image class
+    const double ratio = static_cast<double>(block_bytes) / kBenchBlockBytes;
+    if (D > 2 && ratio > 1.0)
+        gain += kFullPipelineGainMs * std::min(ratio - 1.0, 3.0)
+                                    * (1.0 - 2.0 / static_cast<double>(D));
+    return gain;
 }
 
 }  // namespace
@@ -265,7 +292,7 @@ void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested
         }
         if (!feasible) continue;
 
-        const double gain = estimated_pipeline_gain_ms(D);
+        const double gain = estimated_pipeline_gain_ms(D, largest_block_bytes_);
         const double net  = gain - eviction_ms;
         if (net > best_net + 1e-3) {   // small epsilon so we DON'T flip on ties
             best_net = net;

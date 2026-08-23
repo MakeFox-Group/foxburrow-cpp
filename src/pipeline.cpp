@@ -1794,6 +1794,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             tr.scale_bad_dev     = at::zeros({2},  iopt);
             tr.gemm_amax_dev     = at::zeros({1024}, iopt);
             tr.op_amax_dev       = at::zeros({2048}, iopt);
+            tr.unwritten_dev     = at::zeros({1024}, iopt);
             tr.first_block_dev   = at::empty({1},  iopt);
             tr.first_block_dev.fill_(std::numeric_limits<int>::max());
             // 1024 execution slots, matching tr.reset(1024).
@@ -2092,6 +2093,29 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                         const float wa = bits_to_f(op[2*first+1]);
                                         const bool x_bad = xa > 448.0f;
                                         const bool w_bad = wa > 448.0f;
+                                        // DID THE KERNEL WRITE AT ALL?
+                                        int unwritten = -1;
+                                        if (tr.unwritten_dev.defined()) {
+                                            try {
+                                                auto uw = tr.unwritten_dev.to(at::kCPU);
+                                                unwritten = uw.const_data_ptr<int>()[first];
+                                            } catch (...) {}
+                                        }
+                                        if (unwritten > 0)
+                                            spdlog::error("[nan-retry] UNWRITTEN OUTPUT: {} elements of "
+                                                          "the failing GEMM's output still hold the "
+                                                          "poison sentinel — cuBLASLt did not write "
+                                                          "them. The 'corruption' is an UNRUN or "
+                                                          "PARTIAL kernel, not a third party writing "
+                                                          "our bytes: at::_scaled_mm allocates with "
+                                                          "at::empty, so unwritten output is whatever "
+                                                          "was in that memory.",
+                                                          unwritten);
+                                        else if (unwritten == 0)
+                                            spdlog::error("[nan-retry] UNWRITTEN OUTPUT: 0 — the kernel "
+                                                          "wrote every element, so the value it "
+                                                          "produced is genuinely wrong rather than "
+                                                          "absent.");
                                         spdlog::error("[nan-retry] OPERAND SCAN at the failing "
                                                       "GEMM: |x_fp8|={:.6g} |weight_fp8|={:.6g} "
                                                       "(e4m3 max is 448). {}",

@@ -137,6 +137,10 @@ struct NanTrace {
     //   written into after the GEMM produced it.
     // Different bugs, different suspects. [2*idx] = x, [2*idx+1] = weight.
     at::Tensor op_amax_dev;
+    // How many elements of each GEMM's output still hold the poison sentinel,
+    // i.e. bytes the kernel never wrote. Non-zero is proof the GEMM did not
+    // produce its output, which is a different fault from producing a wrong one.
+    at::Tensor unwritten_dev;
     // Ten slots inside BasicTransformerBlock::forward, in execution order:
     // 0 input, 1 norm1, 2 attn1-out, 3 resid1, 4 norm2, 5 attn2-out,
     // 6 resid2, 7 norm3, 8 ff-out, 9 resid3. Counts non-finite so the census
@@ -182,6 +186,13 @@ void amax_into(const at::Tensor& t, at::Tensor& out, int slot);
 // quantised operand -- which is what separates "something corrupted the GEMM's
 // INPUT" from "something corrupted its OUTPUT after it was written".
 void amax_fp8_into(const at::Tensor& t, at::Tensor& out, int slot);
+
+// Fill an fp16 tensor with a sentinel, and count how many elements still hold
+// it. Together they answer whether a GEMM WROTE its output at all -- the one
+// question that separates "cuBLASLt computed the wrong number" from "cuBLASLt
+// computed no number and the buffer is whatever was there before".
+void poison_fp16(at::Tensor& t);
+void count_poison_fp16(const at::Tensor& t, at::Tensor& out, int slot);
 
 // Copy the two scale scalars a GEMM is about to use into out[2*idx],
 // out[2*idx+1]. Device-side, no sync: this has to record what the GEMM

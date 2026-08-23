@@ -271,17 +271,63 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
     // performance mistake being corrected, it was accidentally correct. Caching
     // the buffers is the right optimisation and this stamp is what makes it
     // safe.
+    // AND THE STREAM. gmax and inv are SINGLE buffers shared by every call this
+    // thread makes, and the only thing making that safe is stated in the comment
+    // above: "every read and write is enqueued on that one stream and runs in
+    // order -- the next call cannot overtake the previous call's kernels."
+    //
+    // That is true for one stream and false the moment the thread's current
+    // stream changes. The sequence per call is gmax.zero_() -> amax_kernel ->
+    // scale_from_amax_kernel (reads gmax, writes scale and inv) ->
+    // quant_dynamic_kernel (reads inv). Run call N on stream A and call N+1 on
+    // stream B and nothing orders them: N+1's zero_ and amax can land between
+    // N's amax and N's scale_from_amax, so N's GEMM is rescaled by an amax that
+    // belongs to a different activation -- or by a half-written one.
+    //
+    // Nothing in quantize_dynamic pins the stream; it takes whatever
+    // getCurrentCUDAStream() returns, so any CUDAStreamGuard anywhere up the
+    // call stack silently changes it. Including the stream in the rebuild
+    // condition removes the assumption entirely: a different stream gets
+    // different buffers, so cross-stream reuse cannot happen whether or not the
+    // stream actually moves.
+    //
+    // This is the residual after the epoch fix: one NaN in 284 generations,
+    // "CLEAN IN, NaN OUT" at a single fp8 GEMM with every weight finite and the
+    // input already quantised clean, on the CALIBRATING path -- which is this
+    // path. The activation scale is the only input to that GEMM nothing had
+    // checked (DEVICE SCALE SCAN covers x_scale_dev_lane_, the FROZEN path).
     struct DynScratch {
         at::Tensor gmax, inv;
         at::Tensor ring[kRing];
         int next = 0;
         int dev  = -1;
         std::uint64_t epoch = 0;   // 0 is never live: fb::stage_epoch() starts at 1
+        cudaStream_t stream = nullptr;
     };
     thread_local DynScratch t_scr;
     const int dev_i = x.device().index();
+    const cudaStream_t stream_now = stream.stream();
     const std::uint64_t epoch_now = fb::stage_epoch();
-    if (t_scr.dev != dev_i || !t_scr.gmax.defined() || t_scr.epoch != epoch_now) {
+    if (t_scr.dev != dev_i || !t_scr.gmax.defined() || t_scr.epoch != epoch_now
+        || t_scr.stream != stream_now) {
+        // SAY SO IF THE STREAM IS WHAT MOVED — that is the unordered-reuse case
+        // and it is worth knowing whether it happens at all, because if it does
+        // then every dynamic quantise before this guard was racing its own
+        // predecessor on gmax/inv.
+        if (t_scr.gmax.defined() && t_scr.dev == dev_i && t_scr.epoch == epoch_now
+            && t_scr.stream != stream_now) {
+            static thread_local bool said_stream = false;
+            if (!said_stream) {
+                said_stream = true;
+                std::fprintf(stderr,
+                             "[fp8-quant] dynamic-quantise scratch reused on a DIFFERENT "
+                             "STREAM within one stage (%p -> %p) — rebuilding. gmax/inv are "
+                             "single buffers whose safety depended on one stream ordering "
+                             "every call; across streams nothing ordered them.\n",
+                             static_cast<void*>(t_scr.stream),
+                             static_cast<void*>(stream_now));
+            }
+        }
         // SAY SO THE FIRST TIME THE EPOCH IS WHAT REBUILT IT.
         //
         // A clean run cannot distinguish "this guard fixed the bug" from "this
@@ -310,9 +356,10 @@ DynQuant quantize_dynamic(const at::Tensor& x_in) {
         t_scr.gmax = at::empty({1}, x.options().dtype(at::kInt));
         t_scr.inv  = at::empty({1}, f32);
         for (int i = 0; i < kRing; ++i) t_scr.ring[i] = at::empty({1}, f32);
-        t_scr.next  = 0;
-        t_scr.dev   = dev_i;
-        t_scr.epoch = epoch_now;
+        t_scr.next   = 0;
+        t_scr.dev    = dev_i;
+        t_scr.epoch  = epoch_now;
+        t_scr.stream = stream_now;
     }
     auto gmax = t_scr.gmax;
     auto inv  = t_scr.inv;

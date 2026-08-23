@@ -720,6 +720,17 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // from "the NaN arrived here already".
             foxburrow::fp8::nan_flag_first(q.x_fp8, idx, tr.first_bad_in_dev);
             foxburrow::fp8::nan_flag_first(ret, idx, tr.first_bad_dev);
+            // THE SCALES TOO — the operands nothing has ever checked. A GEMM
+            // reported "CLEAN IN, NaN OUT" with every weight finite and the
+            // quantised input finite; x_scale and weight_scale are the only
+            // remaining inputs, and on the calibrating path x_scale comes from
+            // quantize_dynamic's ring rather than the epoch-guarded per-lane
+            // cache DEVICE SCALE SCAN looks at.
+            if (tr.scale_bad_dev.defined()) {
+                foxburrow::fp8::count_nonfinite(q.x_scale, tr.scale_bad_dev, 0);
+                if (weight_scale.defined())
+                    foxburrow::fp8::count_nonfinite(weight_scale, tr.scale_bad_dev, 1);
+            }
         }
         return ret;
     }

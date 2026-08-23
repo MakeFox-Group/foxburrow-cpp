@@ -88,6 +88,20 @@ struct NanTrace {
     // report can say which one went bad FIRST without relying on inference from
     // which promoted linear happened to be flagged.
     at::Tensor attn_bad_dev;
+    // THE ACTIVATION SCALE ITSELF, at every promoted-linear GEMM.
+    //
+    // _scaled_mm(x_fp8, w_fp8.t(), x_scale, weight_scale) has four inputs and
+    // three of them were already covered: x_fp8 by the birthplace trace, and
+    // both weight tensors by the WEIGHT SCAN. x_scale was not, and on the
+    // CALIBRATING path it does not come from the epoch-guarded per-lane cache
+    // that DEVICE SCALE SCAN inspects -- it comes from quantize_dynamic's ring,
+    // written by scale_from_amax_kernel through shared gmax/inv buffers.
+    //
+    // So "weights clean, input clean, scales intact, NaN out" was never the
+    // contradiction it read as: the one operand that could carry the corruption
+    // was the one nothing looked at. [0] = non-finite x_scale count, [1] =
+    // non-finite weight_scale count. Device-side, no sync.
+    at::Tensor scale_bad_dev;
     // Ten slots inside BasicTransformerBlock::forward, in execution order:
     // 0 input, 1 norm1, 2 attn1-out, 3 resid1, 4 norm2, 5 attn2-out,
     // 6 resid2, 7 norm3, 8 ff-out, 9 resid3. Counts non-finite so the census

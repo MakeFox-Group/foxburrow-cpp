@@ -1784,6 +1784,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             tr.first_bad_in_dev  = at::empty({1},  iopt);
             tr.first_op_dev      = at::empty({1},  iopt);
             tr.attn_bad_dev      = at::zeros({4},  iopt);
+            tr.scale_bad_dev     = at::zeros({2},  iopt);
             tr.block_op_dev      = at::zeros({10}, iopt);
             tr.attn_mag_dev      = at::zeros({4},  iopt);
             tr.first_op_dev.fill_(std::numeric_limits<int>::max());
@@ -2464,8 +2465,39 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                                     bad_layer, bad_dev, bad_want),
                                   stale ? "STALE DEVICE SCALE — the cached scalar "
                                           "was reissued under a live handle."
-                                        : "scales intact — the activation scale "
-                                          "is not the corruption.");
+                                        : "this covers the FROZEN per-lane cache "
+                                          "only; on the calibrating path the scale "
+                                          "comes from quantize_dynamic's ring — see "
+                                          "GEMM SCALE SCAN.");
+                }
+                // THE SCALES AS THE GEMM ACTUALLY SAW THEM.
+                //
+                // The line above inspects x_scale_dev_lane_, the FROZEN path's
+                // cache. Every failure has reported "630 still CALIBRATING",
+                // i.e. the path that does NOT use it — so "scales intact" has
+                // been answering a question nobody asked, while reading as though
+                // it cleared the scales generally. These two counters are taken
+                // at the GEMM itself, on whichever scale it really used.
+                {
+                    auto& tr3 = foxburrow::fp8::nan_trace();
+                    if (tr3.scale_bad_dev.defined()) {
+                        int xs = -1, ws = -1;
+                        try {
+                            auto c = tr3.scale_bad_dev.to(at::kCPU);
+                            xs = c[0].item<int>();
+                            ws = c[1].item<int>();
+                        } catch (...) {}
+                        spdlog::error("[nan-retry] GEMM SCALE SCAN: non-finite "
+                                      "x_scale={} weight_scale={} across every promoted "
+                                      "GEMM this forward. {}",
+                                      xs, ws,
+                                      (xs > 0 || ws > 0)
+                                        ? "A SCALE WENT NON-FINITE — the GEMM was handed "
+                                          "a bad multiplier, which is why clean input and "
+                                          "clean weights still produced NaN."
+                                        : "both scales finite everywhere — the corruption "
+                                          "is not the scale operand.");
+                    }
                 }
                 if (again.defined()) model_out = again;
                 if (!still) break;

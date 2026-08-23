@@ -325,7 +325,11 @@ std::filesystem::path h3_tokenizer_path() {
     return g_h3_dir / "tokenizer" / "tokenizer.json";
 }
 
-std::size_t h3_text_resident_bytes(torch::Device /*device*/) {
+// Defined below, beside the DiT's fit logic; declared here because the reserve
+// calculation has to ask the same question the loader will.
+bool h3_stream_text_for(const std::filesystem::path& te_path, torch::Device dev);
+
+std::size_t h3_text_resident_bytes(torch::Device dev) {
     // What the encoder actually occupies, which depends on how it was loaded.
     //
     // RESIDENT: the whole ~15.5 GiB file lands at once. kH3TextResidentBytes is
@@ -336,8 +340,35 @@ std::size_t h3_text_resident_bytes(torch::Device /*device*/) {
     // the embedding table (int8 + scales), the vision tower and the prefetch
     // window. Reserving the file size in that mode would evict the DiT and VAEs
     // for space nothing ever occupies -- which is the entire point of streaming.
-    if (runtime_tuning().h3_stream_text_encoder)
-        return vram_coeff::kH3TextStreamedResidentBytes;
+    // MEASURED FROM THE FILE, not from a constant sized for one checkpoint.
+    //
+    // kH3TextResidentBytes is 16000 MiB, written for the ~15.5 GiB nvfp4 build.
+    // A bf16 Qwen3-VL-32B is ~48 GiB, so the constant under-declares by 3x --
+    // and this figure is what the ledger evicts against, which is the failure
+    // this file's own note describes: "the ledger believed the encoder cost a
+    // quarter of what it does... the card went to ~510 MiB free with allocator
+    // OOM-retries". The constants remain as the fallback for when the header
+    // cannot be read.
+    const auto te = h3_text_path();
+    const bool streaming = h3_stream_text_for(te, dev);
+    try {
+        auto h = SafetensorsFile::open_header(te);
+        const std::size_t file_b   = h->sum_bytes_with_prefix("");
+        if (!streaming) return file_b;
+        // Streamed: the decoder layers arrive a few at a time, so what stays is
+        // everything that ISN'T a layer (embedding table, vision tower, norms)
+        // plus the prefetch window. Both terms scale with the build, which is
+        // exactly what the flat 4000 MiB could not do.
+        const std::size_t layers_b = h->sum_bytes_with_prefix("model.layers.");
+        const int depth = std::max(1, runtime_tuning().h3_text_prefetch_depth);
+        const std::size_t n_layers = 64;   // Qwen3-VL-32B decoder depth
+        const std::size_t per_layer = layers_b / n_layers;
+        return (file_b > layers_b ? file_b - layers_b : 0)
+             + per_layer * static_cast<std::size_t>(depth + 1);
+    } catch (const std::exception& e) {
+        spdlog::debug("[h3] text encoder header unreadable ({}); using constants", e.what());
+    }
+    if (streaming) return vram_coeff::kH3TextStreamedResidentBytes;
     return vram_coeff::kH3TextResidentBytes;
 }
 
@@ -414,6 +445,48 @@ void h3_text_emb_store(const std::string& key, const torch::Tensor& states,
 // the geometry that drives the activation. Nothing measures activation peaks any
 // more: the arena serves a request when it arrives instead of sizing a
 // reservation from what a previous clip of the same shape happened to need.
+
+
+// STREAM THE ENCODER ONLY IF IT CANNOT SIT RESIDENT, decided the same way the
+// DiT decides it.
+//
+// [minimax_h3] stream_text_encoder is a STATIC bool, and it was measured OFF for
+// good reason: streaming a 15.5 GiB encoder moved LOAD_TEXT_ENCODER 3931 -> 513
+// ms but pushed TEXT_ENCODE 639 -> 7871 ms, because at ~393 tokens a layer is a
+// few ms of compute against ~70 ms of transfer and there is nothing to hide the
+// copy behind. Resident is much the better trade WHEN IT FITS.
+//
+// It does not always fit. A bf16 Qwen3-VL-32B build is ~48 GiB against a ~29 GiB
+// arena -- no eviction can make room for it, and a static `false` would send the
+// loader at it anyway. So: keep resident as the default and the measured
+// preference, and fall back to streaming only when the file genuinely cannot be
+// seated, which is the owner's rule -- stream only if eviction cannot free
+// enough to run unstreamed.
+//
+// can_fit().fits_ever is exactly that question: it measures against the arena
+// minus POLICY pins, i.e. what the card would have with every evictable tenant
+// gone. No activation term -- the encoder's forward is small (a 393-token
+// sequence) and its weights are the whole story.
+bool h3_stream_text_for(const std::filesystem::path& te_path, torch::Device dev) {
+    if (runtime_tuning().h3_stream_text_encoder) return true;   // explicit override
+    if (!dev.is_cuda()) return false;
+    auto* a = fb::FbCudaAllocator::instance().arena(dev.index());
+    if (a == nullptr) return false;
+    std::size_t file_b = 0;
+    try {
+        file_b = SafetensorsFile::open_header(te_path)->sum_bytes_with_prefix("");
+    } catch (const std::exception& e) {
+        spdlog::warn("[h3] text encoder size unknown ({}) — assuming resident", e.what());
+        return false;
+    }
+    const auto fit = a->can_fit(file_b);
+    if (!fit.fits_ever)
+        spdlog::info("[h3] text encoder '{}' is {} MiB against a {} MiB ceiling — "
+                     "cannot be seated even with every evictable tenant gone, so it "
+                     "STREAMS (slower per encode; the alternative is not loading)",
+                     te_path.filename().string(), file_b >> 20, fit.ceiling >> 20);
+    return !fit.fits_ever;
+}
 
 std::size_t h3_measured_keep_bytes(bool fp4_cores) {
     // MEMOISED PER (card-class, DiT FILE), not per card-class alone.
@@ -551,7 +624,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
         // never holds more than the prefetch window, so evicting the DiT and
         // video VAE here would just force both to be reloaded a few seconds
         // later -- which is the ~4.7 s per job this mode exists to remove.
-        const bool stream_te = runtime_tuning().h3_stream_text_encoder;
+        const bool stream_te = h3_stream_text_for(ts.path(), device_);
         const int  te_depth  = runtime_tuning().h3_text_prefetch_depth;
         // A streamed DiT is a prefetch window, not 11.9 GiB, so there is nothing
         // to make room FROM -- evicting it here would only force it to be

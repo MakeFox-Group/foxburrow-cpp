@@ -165,6 +165,24 @@ struct SlabPacker {
         const std::size_t n = static_cast<std::size_t>(src.nbytes());
         if (n > kSmall || !dst.is_contiguous() || !src.is_contiguous())
             return false;
+        // AN ALREADY-PINNED SOURCE SHOULD NOT BE PACKED AT ALL.
+        //
+        // The slab exists for two reasons: coalesce many small transfers so they
+        // do not each pay PCIe setup, and get the bytes into pinned memory so
+        // the DMA engine can read them. The second reason is gone now that the
+        // masters are page-locked -- and the first is far cheaper than the
+        // memcpy it costs.
+        //
+        // The arithmetic, for CLIP-L (234.7 MiB across 196 tensors): packing is
+        // 196 host memcpys of the whole 234 MiB (~23 ms at ~10 GB/s) and THEN a
+        // DMA. Not packing is 196 cudaMemcpyAsync launches at ~5 us each -- about
+        // 1 ms -- and the DMA starts on the first one. Measured: with the master
+        // pinned but still packed, CLIP-G sat at 4.53 GB/s while the unpacked
+        // H3 DiT reached 13.4 on the same link.
+        //
+        // A pageable source still packs, which is the case the slab was built
+        // for and the one where its memcpy earns its keep.
+        if (src.is_pinned()) return false;
         const int dev = dst.device().index();
         if (device >= 0 && dev != device) flush();
         device = dev;

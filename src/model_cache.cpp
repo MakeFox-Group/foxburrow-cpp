@@ -89,8 +89,24 @@ bool ModelPool::would_overflow(std::size_t bytes) const {
     // that is about to fail its own guarantee.
     if (resident_bytes_locked_() + pending_ + bytes <= max_bytes_) return false;
     if (forever_) return true;          // nothing is evictable, by definition
-    // Otherwise it only overflows if it does not fit even with everything gone.
-    return bytes > max_bytes_;
+    // WHAT IS ACTUALLY EVICTABLE, not "everything".
+    //
+    // This used to answer `bytes > max_bytes_` -- i.e. "would it fit on an empty
+    // pool" -- which is true only in a world where every resident master can be
+    // dropped. Masters a RUNNING JOB still holds cannot: the pool's own
+    // reference is one, so a use_count above 1 means someone outside is using
+    // it, and evict_to_fit_ now (correctly) refuses to touch those.
+    //
+    // Answering the wrong question here is how a burrow accepts work it cannot
+    // hold. Prod, sucrose (125 GiB RAM, 16 GiB available): a job was admitted,
+    // then re-read its 6.5 GiB checkpoint at EVERY stage because the pool could
+    // not keep it -- 15.8 s of a 17.5 s job. Refusing at admission would have
+    // sent that job to a burrow with room, which is what capacity classes are
+    // for.
+    std::size_t live = 0;
+    for (const auto& [k, e] : map_)
+        if (e.model && e.model.use_count() > 1) live += e.model->host_bytes();
+    return bytes + live + pending_ > max_bytes_;
 }
 
 void ModelPool::touch_lru_(const ContentKey& k) {
@@ -111,9 +127,11 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     // pending_ counts masters other threads are mid-produce on. Including it is
     // what makes the pre-commit mean anything: without it every concurrent
     // producer measures a budget none of them has spent yet.
+    std::size_t in_use_skipped = 0;
     while (resident_bytes_locked_() + pending_ + incoming > max_bytes_ && !lru_.empty()) {
         auto victim = lru_.end();
         double worst = 1e18;
+        in_use_skipped = 0;
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
             auto m = map_.find(*it);
             if (m == map_.end()) continue;
@@ -133,6 +151,30 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // be used, and dropping it here would guarantee an immediate
             // re-produce of the same model.
             if (keep && *it == *keep) continue;
+            // NEVER EVICT A MASTER A RUNNING JOB IS STILL HOLDING.
+            //
+            // The pool holds exactly one reference to each master, so a
+            // use_count above 1 means something OUTSIDE the pool has it -- which
+            // is precisely "a job is using this right now". Evicting it does not
+            // even free the bytes (the holder keeps the object alive); all it
+            // does is erase the map entry, so the job's NEXT STAGE misses and
+            // re-produces the same model, re-reading the safetensors file to
+            // build a second copy beside the one still in RAM.
+            //
+            // Measured in prod on sucrose (125 GiB RAM, 16 GiB available), job
+            // 31598521: ONE 600x800 image read yiffymix_v52XL THREE times --
+            // 5.03 s at text_encode, 5.72 s at denoise, 5.03 s at vae_decode.
+            // 15.8 s of a 17.5 s job spent re-reading a file that never left
+            // memory. The scoring loop had no way to see the job.
+            //
+            // A pool under real pressure now evicts only genuinely idle masters,
+            // and if that is not enough the load fails loudly through
+            // would_overflow() -- which is the correct answer: refuse the job at
+            // admission rather than accept it and thrash the disk for it.
+            if (m->second.model.use_count() > 1) {
+                ++in_use_skipped;
+                continue;
+            }
             const double prio = priority_of_ ? priority_of_(m->second.model->type()) : 1.0;
             // Position from the back is the recency term; priority scales it, so
             // a low-priority entry needs far less idleness to be chosen.
@@ -154,7 +196,19 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             if (score < worst) { worst = score; victim = it; }
         }
         // Nothing left that can free host bytes — stop rather than spin.
-        if (victim == lru_.end()) break;
+        if (victim == lru_.end()) {
+            // SAY WHY, when the reason is that everything left is live. Silence
+            // here reads as "the pool is simply full" when it actually means
+            // "this burrow accepted more concurrent work than its host RAM can
+            // hold", which is an admission problem and needs to look like one.
+            if (in_use_skipped > 0)
+                spdlog::warn("[host-pool] cannot free host bytes: {} master(s) skipped "
+                             "because running jobs still hold them. The pool is not too "
+                             "small for one job, it is oversubscribed by concurrent ones "
+                             "— admission should refuse rather than let a job re-read its "
+                             "checkpoint mid-flight.", in_use_skipped);
+            break;
+        }
         const ContentKey k = *victim;
         auto m = map_.find(k);
         if (m != map_.end()) {

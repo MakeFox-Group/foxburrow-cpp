@@ -146,6 +146,38 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                                  cudaStream_t stream, int device_index) {
     if (bytes == 0) return;
 
+    // ALREADY PAGE-LOCKED? THEN THE RING IS PURE OVERHEAD -- DMA STRAIGHT FROM IT.
+    //
+    // This ring exists to stream from PAGEABLE host memory: it memcpys each
+    // chunk into a pinned buffer and DMAs that, so the copy is paced by
+    // "memcpy (~15 GB/s) ... by PCIe (~5.7)" as its own comment says. When the
+    // source is ALREADY pinned that memcpy buys nothing and costs everything --
+    // a full pinned->pinned pass over every byte, plus ring serialisation and
+    // event waits, before a single byte reaches the card.
+    //
+    // That was invisible while every host master was pageable. The masters are
+    // page-locked now (capture_file_to_host and the fp8 pool both pin), so the
+    // common case flipped and the ring became the bottleneck it was built to
+    // remove. A direct cudaMemcpyAsync from pinned host memory is a single
+    // uninterrupted DMA at link rate with no host-side copy at all.
+    //
+    // Detected, not assumed: cudaPointerGetAttributes reports the registration,
+    // so a pageable caller still gets the ring and nothing regresses.
+    {
+        cudaPointerAttributes pa{};
+        if (cudaPointerGetAttributes(&pa, src) == cudaSuccess
+            && pa.type == cudaMemoryTypeHost) {
+            c10::cuda::CUDAGuard dev_guard(static_cast<c10::DeviceIndex>(device_index));
+            cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+            if (auto* r = ring_for(device_index)) {
+                r->chunks.fetch_add(1, std::memory_order_relaxed);
+                r->bytes_staged.fetch_add(bytes, std::memory_order_relaxed);
+            }
+            return;
+        }
+        cudaGetLastError();   // a pageable pointer sets an error here; clear it
+    }
+
     DeviceRing* drp = ring_for(device_index);
     if (!drp || drp->alloc_failed || drp->bufs.empty()) {
         // No staging buffers for this device: direct (pageable, slow) copy.

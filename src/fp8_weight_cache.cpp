@@ -182,7 +182,40 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
         if (keys.empty()) return nullptr;
 
         auto w = std::make_shared<Weights>(label, prefix, dtype, /*home_node=*/-1);
-        for (const auto& k : keys) w->insert(k, f->materialize(k));
+        // PINNED, AND OWNING. This was a bare materialize(), which hands back a
+        // from_blob VIEW into the file's malloc'd data section whose deleter
+        // holds the SafetensorsFile alive. Two faults in one line:
+        //
+        //  1. PAGEABLE. Every restore of this master then H2D'd out of ordinary
+        //     memory. Measured: a warm fp8 UNet restore moved 3204.9 MiB in
+        //     1107 ms = 3.0 GB/s, on a link whose measured ceiling is 15.76 and
+        //     which reaches ~12 with page-locked pages.
+        //  2. THE MASTER WAS A HAT ON THE FILE -- ~2,300 tensor deleters keeping
+        //     a 3.2 GiB file resident for as long as the master lived. That is
+        //     precisely what capture_file_to_host's own comment calls "the
+        //     retained-file design the master exists to replace", and the fp8
+        //     cache had quietly reintroduced it.
+        //
+        // pin_memory() fixes both: it copies each view into page-locked memory
+        // the master owns, so the file drops at the end of this scope.
+        std::size_t pinned = 0;
+        bool pin_warned = false;
+        for (const auto& k : keys) {
+            auto v = f->materialize(k);
+            at::Tensor host_t;
+            try {
+                host_t = v.pin_memory();
+                pinned += static_cast<std::size_t>(host_t.numel()) * host_t.element_size();
+            } catch (const std::exception& pe) {
+                if (!pin_warned) {
+                    pin_warned = true;
+                    spdlog::warn("[fp8w] pin_memory failed ({}) — this master stays "
+                                 "PAGEABLE and holds its file open", pe.what());
+                }
+                host_t = v.clone();   // still owning, so the file is still released
+            }
+            w->insert(k, std::move(host_t));
+        }
         w->finalize();
 
         // TOUCH IT. mtime is what the reaper sorts on, so without this the cache
@@ -194,9 +227,9 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
 
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0).count();
-        spdlog::info("[fp8w] HIT {} — {} tensors, {} MiB, {} ms (no bf16 read, "
-                     "no quantise)", p.filename().string(), keys.size(),
-                     w->bytes() >> 20, ms);
+        spdlog::info("[fp8w] HIT {} — {} tensors, {} MiB ({} MiB page-locked), {} ms "
+                     "(no bf16 read, no quantise)", p.filename().string(), keys.size(),
+                     w->bytes() >> 20, pinned >> 20, ms);
         return w;
     } catch (const std::exception& e) {
         // A CORRUPT ENTRY COSTS A SLOW LOAD, NEVER A FAILED ONE. Anything at all

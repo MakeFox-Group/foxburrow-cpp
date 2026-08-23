@@ -1957,19 +1957,26 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                         int first_in = std::numeric_limits<int>::max();
                         try { first_in = tr.first_bad_in_dev.item<int>(); } catch (...) {}
                         const bool arrived = (first_in <= first);
+                        // OUTPUT is NON-FINITE (inf or NaN) since nan_first_kernel
+                        // went !isfinite; the INPUT flag is fp8 and e4m3 has no
+                        // inf, so "ALREADY NaN" stays literally true there.
                         spdlog::error("[nan-retry] NaN BIRTHPLACE: execution #{} of {} "
                                       "promoted linears — '{}'. Its INPUT was {}. {}",
                                       first, seen, name,
-                                      arrived ? "ALREADY NaN" : "clean",
+                                      arrived ? "ALREADY NaN" : "clean (fp8, no NaN bytes)",
                                       arrived
                                         ? "The NaN ARRIVED here — it was born upstream, "
                                           "outside the promoted linears (convs/ResBlocks "
                                           "are not traced)."
-                                        : "CLEAN IN, NaN OUT — this GEMM produced it.");
+                                        : "CLEAN IN, NON-FINITE OUT (inf or NaN) — this "
+                                          "GEMM produced it. Cross-read GEMM SCALE SCAN: "
+                                          "the quantiser saturates, so a finite fp8 input "
+                                          "and finite weights leave only the scale "
+                                          "operand or the kernel.");
                     } else {
                         spdlog::error("[nan-retry] NaN BIRTHPLACE: no promoted linear "
-                                      "produced NaN in {} executions — the NaN was born "
-                                      "OUTSIDE the fp8 linears.", seen);
+                                      "produced a non-finite output in {} executions — "
+                                      "it was born OUTSIDE the fp8 linears.", seen);
                     }
                 }
                 // ACTUALLY RE-RUN THE FORWARD. This assignment did not exist.

@@ -24,8 +24,10 @@ namespace {
 constexpr float kE4M3Max = 448.0f;
 constexpr int   kThreads = 256;
 
-// Widen either half type to float. Templated rather than overloaded on a generic T so a
-// wrong instantiation is a compile error instead of a silent reinterpret.
+// Widen a kernel element to float. Plain overloads on the exact element types (not a
+// generic template) so an unsupported T fails to compile instead of silently
+// reinterpreting. float is here so count_nonfinite can see the fp8 SCALES, which are
+// float32 -- it used to ignore them.
 __device__ __forceinline__ float widen(const __nv_bfloat16& v) { return __bfloat162float(v); }
 __device__ __forceinline__ float widen(const __half& v)        { return __half2float(v); }
 __device__ __forceinline__ float widen(const float& v)         { return v; }

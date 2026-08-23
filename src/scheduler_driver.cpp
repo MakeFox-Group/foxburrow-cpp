@@ -63,12 +63,38 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
     // does not exist. Rate-limited: this runs per candidate GPU per stage.
     static void refuse(const char* why, const foxburrow::Stage& s, int gpu_index,
                        std::size_t cost = 0) {
+        // PER (reason, stage), not one counter for everything.
+        //
+        // A single process-wide budget is spent by whatever refuses FIRST --
+        // typically a burst of ordinary "does not fit right now" at startup --
+        // after which a STANDING refusal like a denied capability can never get
+        // a line, which is the case the log is most needed for. Keyed so every
+        // distinct (reason, stage) pair is guaranteed its first report.
+        static std::mutex seen_mu;
+        static std::set<std::pair<std::string, std::string>> seen;
+        bool first_of_kind = false;
+        {
+            std::lock_guard<std::mutex> lk(seen_mu);
+            first_of_kind = seen.emplace(why, std::string(s.op_tag())).second;
+        }
         static std::atomic<std::uint64_t> n{0};
-        const auto k = n.fetch_add(1, std::memory_order_relaxed);
+        const auto k = first_of_kind ? 0u : n.fetch_add(1, std::memory_order_relaxed) + 1u;
+        // INFO, NOT DEBUG. This line exists to stop someone "hunting a VRAM
+        // problem that does not exist" -- and at debug level, on a daemon that
+        // runs at info, nobody ever saw it, so it prevented exactly nothing.
+        // Found the hard way: all three Z-Image checkpoints answer
+        // `accept: cold_infeasible` on a COMPLETELY EMPTY card (29.7 GiB free
+        // contiguous), and the burrow log had not one word about why. The
+        // rejection reaches the bot as a bare "capacity", which is both wrong
+        // and unactionable.
+        //
+        // Already rate-limited to the first 32 and every 4096th after, per
+        // process -- a permanent refusal is a standing condition, and 32 lines
+        // is enough to name it.
         if (k < 32 || (k & 0xFFFu) == 0) {
-            spdlog::debug("[accept] gpu={} stage={} REFUSED: {}{}",
-                          gpu_index, s.op_tag(), why,
-                          cost ? fmt::format(" (needs {} MiB)", cost >> 20) : "");
+            spdlog::info("[accept] gpu={} stage={} REFUSED: {}{}",
+                         gpu_index, s.op_tag(), why,
+                         cost ? fmt::format(" (needs {} MiB)", cost >> 20) : "");
         }
     }
 

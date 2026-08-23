@@ -49,6 +49,16 @@ CYCLES = {
                    width=704, height=416, frames=49, steps=4),
               dict(kind="generate", model="minimax_h3_fl2va_pruned_nvfp4",
                    width=704, height=416, frames=49, steps=4)],
+    # Z-Image was the last engine this burrow serves that nothing had ever
+    # measured -- it is a separate DiT family with its own loader, so "SDXL and
+    # H3 are fine" says nothing about it. All three flavours, because they are
+    # different weight formats (fp8 / MXFP8 / bf16) and so different transfer
+    # shapes. (Flux2 has files under models/flux2 but is not configured on this
+    # burrow -- no flux2 checkpoint is advertised -- so it cannot be exercised
+    # here.)
+    "zimage": [dict(kind="generate", model=m, width=1024, height=1024, steps=4)
+               for m in ("z-image-turbo-fp8-e4m3fn", "z_Image_Turbo_MXFP8",
+                         "z_image_turbo_bf16")],
 }
 
 REST = re.compile(

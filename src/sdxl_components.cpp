@@ -481,41 +481,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const bool master_is_fp8 = master_holds_fp8(this->master());
     const bool expand_after_load = master_is_fp8 && !want_fp8;
 
-    // A LoRA BAKE NEEDS bf16 WEIGHTS TO MERGE INTO.
-    //
-    // unet_fp8_key hashes the base checkpoint and nothing else, so every hit in
-    // the fp8 RAM pool and the L3 disk cache is the UNBAKED master -- by design
-    // ("don't cache to disk fp8 weights with loras baked in"). Taking that path
-    // for a job that still has to bake leaves the linears quantised, their bf16
-    // weight released, and bake_module_inplace throws:
-    //
-    //   'input_blocks.4.1...attn1.to_q' is already fp8-quantised — its bf16
-    //   weight has been released, so this merge would be silently dropped.
-    //
-    // That guard's own comment said the throw was unreachable because "SDXL's
-    // promotion runs after bake_module_inplace in UnetModel::materialise". True
-    // until the disk cache landed: before it, a cold burrow had no fp8 master
-    // for most checkpoints and fell through to bf16 anyway. Now it nearly
-    // always has one, so LoRA jobs started hitting it -- in prod, repeatedly.
-    // The throw did its job (a silently LoRA-less image is far worse), but the
-    // ordering is what has to be fixed.
-    //
-    // So: load the clean bf16, bake into it, and let the normal promotion
-    // quantise afterwards -- bake BEFORE quantise, exactly as the guard asks.
-    // A baked UNet is its own master and stays out of the shared fp8 pools, so
-    // nothing here poisons the cache for clean jobs.
-    //
-    // Excluded when the master itself is already fp8 (a card with no fp8 tensor
-    // cores reading an fp8-mastered checkpoint): there is no bf16 to fall back
-    // to, so the fast path is the only path and the guard still speaks.
-    const bool bake_needs_bf16 = !bake_stack_.empty() && !master_is_fp8;
-    if (bake_needs_bf16)
-        spdlog::info("[{}] UNet: {} LoRA(s) to bake — loading clean bf16 and skipping "
-                     "the fp8 master (it is the unbaked form; bake must precede "
-                     "quantise). sig={}",
-                     dev.str(), bake_stack_.size(), bake_sig_);
-
-    if ((want_fp8 || expand_after_load) && !bake_needs_bf16) {
+    if (want_fp8 || expand_after_load) {
         auto& fpool = ModelCache::system().pool_for(fp8_key.type());
         if (auto base = fpool.get(fp8_key)) {
             if (auto* lm = dynamic_cast<LoraMasterModel*>(base.get())) fp8_master = lm->bag();
@@ -578,7 +544,38 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         load_module_from_weights(*model, *this->master(), dev, dtype_, "UNet", fill_tenant);
     }
 
-    if (!bake_stack_.empty()) {
+    // THE RESTORED fp8 WEIGHTS ALREADY CARRY THE BAKE — DO NOT BAKE AGAIN.
+    //
+    // UnetModel::key() folds bake_sig into its hash, so unet_fp8_key() is
+    // per-VARIANT: a hit in the fp8 RAM pool for a LoRA job IS that job's baked,
+    // quantised weights, not the clean checkpoint. (The disk cache never holds
+    // baked variants -- 60k+ LoRAs, one 3.2 GB file per stack, a cache with no
+    // eviction; the guard on save_async is bake_sig_.empty() and stays that way.
+    // Baked variants live only in the RAM pool, which evicts.)
+    //
+    // Baking on top of that would merge the deltas a SECOND time. Prod caught it
+    // as a throw, which is what bake_module_inplace's fp8 guard is for:
+    //
+    //   [cuda:1] UNet fp8: restored from RAM cache
+    //            (molKeunMix_deepnavyV2EPS#bake=3ec17c0b0a62e39a)
+    //   [error]  bake_module_inplace: 'input_blocks.4.1...attn1.to_q' is
+    //            already fp8-quantised
+    //
+    // The weights were RIGHT; the second bake was the bug. Note what the guard
+    // saved: not a dropped LoRA but a doubled one, which would have rendered
+    // plausibly and wrongly.
+    //
+    // Skipping on the restore also keeps the fast path. Forcing bf16 here (which
+    // I tried first) throws away the cached baked weights and re-loads, re-bakes
+    // and re-quantises on every hires pass of every LoRA job -- correct output,
+    // several seconds a stage, for nothing.
+    const bool fp8_carries_bake = (fp8_master != nullptr) && !bake_stack_.empty();
+    if (fp8_carries_bake)
+        spdlog::info("[{}] UNet: {} LoRA(s) already merged into the restored fp8 "
+                     "weights (sig={}) — skipping the bake",
+                     dev.str(), bake_stack_.size(), bake_sig_);
+
+    if (!bake_stack_.empty() && !fp8_carries_bake) {
         // GPU-RESIDENT bake: merge W += delta straight into the freshly-loaded CLEAN
         // weights on THIS card. No host Weights bag, no D2H/H2D round trip -- the
         // baked UNet IS the resident denoise module, and it is its own master, so

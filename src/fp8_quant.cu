@@ -28,6 +28,7 @@ constexpr int   kThreads = 256;
 // wrong instantiation is a compile error instead of a silent reinterpret.
 __device__ __forceinline__ float widen(const __nv_bfloat16& v) { return __bfloat162float(v); }
 __device__ __forceinline__ float widen(const __half& v)        { return __half2float(v); }
+__device__ __forceinline__ float widen(const float& v)         { return v; }
 
 __device__ __forceinline__ __nv_fp8_storage_t to_e4m3(float v) {
     // SATFINITE clamps to +-448 in hardware, which is exactly what the .clamp() in the
@@ -527,7 +528,14 @@ __global__ void count_nonfinite_kernel(const T* __restrict__ x, int64_t n,
 void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot) {
     if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !counter.defined()) return;
     const auto dt = t.scalar_type();
-    if (dt != at::kBFloat16 && dt != at::kHalf) return;
+    // FLOAT32 TOO. This accepted only the two half types and silently
+    // returned for anything else -- and the fp8 SCALES are float32. The GEMM
+    // SCALE SCAN that counts non-finite x_scale/weight_scale was therefore
+    // going to report 0 on every firing for the life of the branch, and read
+    // as "both scales finite everywhere -- the corruption is not the scale
+    // operand". An instrument that cannot see its operand is not an
+    // instrument; it is a reassurance generator. Caught on read before it ran.
+    if (dt != at::kBFloat16 && dt != at::kHalf && dt != at::kFloat) return;
     auto x = t.contiguous();
     const int64_t n = x.numel();
     const c10::cuda::CUDAGuard g(x.device());
@@ -537,10 +545,13 @@ void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot) {
         count_nonfinite_kernel<__nv_bfloat16><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()), n, slot,
             counter.data_ptr<int>());
-    } else {
+    } else if (dt == at::kHalf) {
         count_nonfinite_kernel<__half><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
             reinterpret_cast<const __half*>(x.const_data_ptr()), n, slot,
             counter.data_ptr<int>());
+    } else {
+        count_nonfinite_kernel<float><<<blocks < 1 ? 1 : blocks, 256, 0, stream>>>(
+            x.const_data_ptr<float>(), n, slot, counter.data_ptr<int>());
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

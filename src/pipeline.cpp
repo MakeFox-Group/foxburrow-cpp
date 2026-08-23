@@ -1916,14 +1916,32 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                     // through to "no promoted linear produced NaN" -- true, but it
                     // discarded the block that DID produce it. -10001 is `emb`,
                     // -10000 the incoming latent, then one per input block.
+                    // A NEGATIVE INDEX DOES NOT MEAN "UPSTREAM".
+                    //
+                    // nan_flag_first is an atomicMin. Block flags are
+                    // kBlockIdxBase + slot (negative); linear flags are the
+                    // execution counter (0..630, positive). So a block flag wins
+                    // the min over EVERY linear flag regardless of the order
+                    // they ran in -- a NaN born at linear #400 that then flows
+                    // into input_block 7's output records -9993 and "wins". This
+                    // line then said "born before any promoted linear, in the
+                    // fp16 conv stack", a conclusion the encoding guaranteed and
+                    // the measurement never supported. Two firings were reported
+                    // that way while the ordered block-op census, which shares
+                    // one namespace across blocks and ops, named 'attn1 output'
+                    // and 'norm2' for the same forwards. The census is the one
+                    // to trust; this line now only says what the flag can say.
                     if (first < -9000) {
                         const int slot = first + 10000;
-                        spdlog::error("[nan-retry] NaN BIRTHPLACE (UPSTREAM): {} — born "
-                                      "before any promoted linear, in the fp16 conv stack.",
+                        spdlog::error("[nan-retry] NaN BIRTHPLACE: non-finite seen at {} — "
+                                      "NOTE this flag cannot order blocks against linears "
+                                      "(negative block indices always win the atomicMin), "
+                                      "so this is NOT evidence it was born upstream. Trust "
+                                      "BLOCK-OP CENSUS for the first bad op.",
                                       slot < 0 ? std::string("the timestep embedding `emb`")
                                                : (slot == 0
                                                     ? std::string("the incoming latent")
-                                                    : ("after input_block " +
+                                                    : ("the output of input_block " +
                                                        std::to_string(slot - 1))));
                     } else if (first >= 0 && first < seen) {
                         const void* who = (static_cast<std::size_t>(first) < tr.order.size())
@@ -1935,19 +1953,6 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                         dynamic_cast<foxburrow::nn::LinearImpl*>(m.value().get()))
                                     == who) { name = m.key(); break; }
                             }
-                        }
-                        // Negative indices are UPSTREAM BLOCKS, not linears --
-                        // see kBlockIdxBase in unet.cpp. -10001 is `emb`, -10000
-                        // the incoming latent, then one per input block.
-                        if (first < -9000) {
-                            const int slot = first + 10000;
-                            spdlog::error("[nan-retry] NaN BIRTHPLACE (UPSTREAM): {} — "
-                                          "born before any promoted linear.",
-                                          slot < 0 ? std::string("the timestep embedding `emb`")
-                                                   : (slot == 0
-                                                        ? std::string("the incoming latent")
-                                                        : ("after input_block " +
-                                                           std::to_string(slot - 1))));
                         }
                         int first_in = std::numeric_limits<int>::max();
                         try { first_in = tr.first_bad_in_dev.item<int>(); } catch (...) {}

@@ -114,6 +114,11 @@ public:
     // node — so this is the node the model is "homed" on. The scheduler uses it
     // to prefer routing this model's work to same-node GPUs.
     int home_node() const { return home_node_; }
+    // Was the data section page-locked at read time? When true, everything
+    // materialize() hands back is already DMA-ready and a caller building a
+    // host master can take the VIEW instead of copying -- which is the
+    // difference between a peak host cost of one file and two.
+    bool host_pinned() const { return host_pinned_; }
 
     // Optional __metadata__ JSON object if present (key/value strings).
     const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
@@ -145,6 +150,12 @@ private:
     // a file with a non-empty data section.
     void* resident_buffer_ = nullptr;
     std::size_t resident_size_ = 0;
+    // True when resident_buffer_ came from cudaHostAlloc, i.e. the data section
+    // is already page-locked and every upload out of it is a direct DMA. False
+    // only when page-locking was refused and we fell back to malloc. Decides
+    // how the buffer is freed, and tells capture_file_to_host whether it can
+    // hand out views instead of copies.
+    bool host_pinned_ = false;
 
     // NUMA node the host data was first-touched on (see home_node()).
     int home_node_ = -1;

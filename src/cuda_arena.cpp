@@ -3242,6 +3242,42 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         }
     }
 
+
+    // LAST: THE OPEN REGION SERVES ANY SIZE, rather than let a request die
+    // beside memory it is not allowed to ask for.
+    //
+    // The region is claimed for a job's large transients, and on a long clip it
+    // holds most of the middle. Everything below kBigTransientClass is then
+    // asking the leftovers: measured on a 20 s bf16 job, a 577 MiB transient
+    // refused with `arena_largest_free=288 MiB` beside
+    // `ledger_free_contig=10551 MiB`, fell through to stock, and died against
+    // 11 MiB of driver memory -- while the region had 10 GiB free. The size
+    // class is a preference about where a block is best placed; as a fence it
+    // turns free memory into an OOM.
+    //
+    // This is NOT what crashed the 5070. That was the band re-carve and the
+    // region taking the whole middle, both reverted. This only lets an EXISTING
+    // region be asked: it moves no boundary, claims nothing new, and the block
+    // is tracked in big_heap_live_ like any other so the region's close still
+    // waits for it.
+    //
+    // Asked last, after the whole ladder including the event drains, so nothing
+    // changes for a request the bands can already serve.
+    if (big_region_.bytes != 0 && !big_region_closing_) {
+        if (auto off = big_heap_.alloc(bytes)) {
+            const Span s{big_region_.base + *off, align_up(bytes)};
+            big_heap_live_[s.base] = BigLive{s.bytes, nullptr};
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 16 || (k & 0x3FFu) == 0)
+                spdlog::info("[big-region] dev={} served a {} MiB {} ask the bands "
+                             "refused -- the region had room the size class would "
+                             "have fenced it out of", device_, bytes >> 20,
+                             lifetime_name(lt));
+            return s;
+        }
+    }
+
     return std::nullopt;
 }
 

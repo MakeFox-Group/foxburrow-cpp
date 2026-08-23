@@ -95,17 +95,43 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
         // outright.
         auto src_t = ready ? f.materialize_ready(k, dt) : f.materialize(k);
         at::Tensor host_t;
-        try {
-            host_t = src_t.pin_memory();
-            pinned += static_cast<std::size_t>(host_t.numel()) * host_t.element_size();
-        } catch (const std::exception& e) {
-            if (!pin_warned) {
-                pin_warned = true;
-                spdlog::warn("weights: pin_memory failed for '{}' ({}) — this master "
-                             "stays PAGEABLE, so its H2D runs at roughly a third of "
-                             "link rate", label_for_log, e.what());
+        if (f.host_pinned() && !ready) {
+            // NO COPY. THE FILE'S DATA SECTION IS ALREADY THE PINNED CACHE.
+            //
+            // This used to pin_memory() every tensor, which allocated a second
+            // full-size page-locked buffer and copied the whole model into it
+            // while the first was still live -- peak host cost TWICE the file,
+            // 96 GiB for the 48 GiB bf16 text encoder, which does not fit the
+            // 64 GB video host at all.
+            //
+            // open() now reads straight into page-locked memory, so the bytes
+            // materialize() hands back are already exactly what the DMA engine
+            // wants. Taking the view is the whole capture: one allocation for
+            // the model, no copy, and the H2D is still a direct DMA.
+            //
+            // The view keeps the file alive (materialize's deleter holds it),
+            // and that is now CORRECT rather than the leak the old comment
+            // warned about: the buffer IS the master's storage. What the file
+            // carries besides it -- the index, the header map -- is kilobytes
+            // against gigabytes.
+            host_t = src_t;
+            pinned += static_cast<std::size_t>(src_t.numel()) * src_t.element_size();
+        } else {
+            // Fallback: page-locking was refused at read time, or `ready` asked
+            // for a dtype conversion whose result is a fresh pageable tensor.
+            // Copy into page-locked memory so the upload still DMAs directly.
+            try {
+                host_t = src_t.pin_memory();
+                pinned += static_cast<std::size_t>(host_t.numel()) * host_t.element_size();
+            } catch (const std::exception& e) {
+                if (!pin_warned) {
+                    pin_warned = true;
+                    spdlog::warn("weights: pin_memory failed for '{}' ({}) — this master "
+                                 "stays PAGEABLE, so its H2D runs at roughly a third of "
+                                 "link rate", label_for_log, e.what());
+                }
+                host_t = src_t.clone();
             }
-            host_t = src_t.clone();
         }
         w.insert(k, std::move(host_t));
         ++n;

@@ -181,9 +181,44 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                 have = avail();
             }
         }
+        // PAGE-LOCKED AT READ TIME. THE FILE IS READ STRAIGHT INTO THE PINNED
+        // sysRAM CACHE AND IS NEVER COPIED AGAIN.
+        //
+        // This was std::malloc, and every consumer that wanted page-locked
+        // bytes -- which is all of them, because a pageable H2D runs at about a
+        // third of link rate -- then called pin_memory(), allocating a SECOND
+        // full-size buffer and copying into it. Both were live at once, so the
+        // peak host cost of loading a model was TWICE its file: 96 GiB for the
+        // 48 GiB bf16 text encoder. That is not a tuning problem, it is the
+        // difference between fitting on a 64 GB video host and not.
+        //
+        // Read directly into page-locked memory instead. One allocation, one
+        // pread, no copy anywhere: peak host cost is exactly the file, and the
+        // cold load also loses a full-size memcpy it used to pay.
+        //
+        // cudaHostAlloc, not malloc-then-cudaHostRegister: register would
+        // page-lock pages the kernel had already faulted in as ordinary
+        // anonymous memory, which is slower and can fail on a fragmented host
+        // for a multi-GiB run.
+        //
+        // Falls back to malloc if page-locking is refused. Pinned memory is a
+        // finite system resource and a burrow holding many masters can exhaust
+        // it; a pageable master is slow, a failed load is fatal.
         for (int attempt = 0; ; ++attempt) {
+            if (cudaHostAlloc(&self->resident_buffer_, data_section_bytes,
+                              cudaHostAllocDefault) == cudaSuccess) {
+                self->host_pinned_ = true;
+                break;
+            }
+            cudaGetLastError();   // clear the sticky error before the fallback
             self->resident_buffer_ = std::malloc(data_section_bytes);
-            if (self->resident_buffer_ != nullptr) break;
+            if (self->resident_buffer_ != nullptr) {
+                spdlog::warn("[safetensors] {}: could not page-lock {} MiB — this "
+                             "master stays PAGEABLE, so its H2D runs at roughly a "
+                             "third of link rate",
+                             path.filename().string(), data_section_bytes >> 20);
+                break;
+            }
             const std::size_t freed = ModelCache::initialised()
                 ? ModelCache::system().emergency_release(data_section_bytes)
                 : 0;
@@ -321,7 +356,11 @@ SafetensorsFile::~SafetensorsFile() {
             cudaHostUnregister(resident_buffer_);
             host_registered_ = false;
         }
-        std::free(resident_buffer_);
+        // Freed the way it was allocated. open() page-locks the data section at
+        // read time (cudaHostAlloc), so the common path is cudaFreeHost; the
+        // malloc branch is the fallback for when page-locking was refused.
+        if (host_pinned_) cudaFreeHost(resident_buffer_);
+        else              std::free(resident_buffer_);
         resident_buffer_ = nullptr;
     }
 }

@@ -160,12 +160,30 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
     // legal, and the callers that quantise deliberately withhold their BuildFn so
     // they never reach here. This is the tripwire for the NEXT family that adds an
     // in-place transform and does not realise it has to.
+    // PAGE-LOCK WHAT WE CAPTURE. `.to(kCPU)` lands in ordinary pageable memory,
+    // so every master captured from a live module -- the text encoders, the
+    // VAEs, anything restored rather than read from a file -- was a pageable
+    // H2D source, and each restore had to be staged through the pinned ring
+    // instead of DMA'd straight to the card.
+    //
+    // Measured once the FILE-captured masters were pinned and the gap showed:
+    // CLIP-G moved 1325 MiB at 4.48 GB/s, CLIP-L at 3.46, the VAE at 1.99,
+    // while H3's pinned DiT reached 13.4 GB/s across the same 15.76 GB/s link.
+    // Same hardware, same ring -- the only difference was where the bytes sat.
+    //
+    // The extra host copy is paid ONCE, at capture. Every later restore is a
+    // direct DMA out of page-locked memory. Falls back to the pageable tensor
+    // when pinned memory is exhausted: slower, never a failed capture.
+    const auto to_pinned_host = [](const torch::Tensor& t) {
+        auto h = t.detach().to(torch::kCPU).contiguous();
+        try { return h.pin_memory(); } catch (const std::exception&) { return h; }
+    };
     std::size_t stripped = 0;
     for (const auto& kv : m.named_parameters(/*recurse=*/true)) {
         const auto& t = kv.value();
         if (!t.defined()) continue;
         if (t.numel() == 0) { ++stripped; continue; }
-        w.insert(kv.key(), t.detach().to(torch::kCPU).contiguous());
+        w.insert(kv.key(), to_pinned_host(t));
     }
     if (stripped) {
         spdlog::warn("[weights] capture '{}': {} defined parameter(s) had zero "
@@ -177,7 +195,7 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
     for (const auto& kv : m.named_buffers(/*recurse=*/true)) {
         const auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
-        w.insert(kv.key(), t.detach().to(torch::kCPU).contiguous());
+        w.insert(kv.key(), to_pinned_host(t));
     }
     w.finalize();
     return w;

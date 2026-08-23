@@ -100,7 +100,59 @@ struct SlabPacker {
     static constexpr std::size_t kSlab  = std::size_t(32) << 20;
     struct Ent { void* dst; std::size_t off, n; };
 
-    std::vector<std::uint8_t> host;
+    // PINNED SLAB, not a std::vector.
+    //
+    // This was `std::vector<std::uint8_t> host` -- pageable. Every small tensor
+    // was memcpy'd into it and the slab was then handed to copy_h2d, which had
+    // to stage it AGAIN through the pinned ring. So the fast path for the
+    // commonest case in a checkpoint went: pinned master -> pageable vector ->
+    // pinned ring -> GPU. Two host copies before a byte moved.
+    //
+    // And it IS the commonest case: an fp8 SDXL UNet is 3204 MiB across 2310
+    // tensors, ~1.4 MiB average, so nearly everything is under the 4 MiB
+    // kSmall threshold and took this path. Measured single-lane at 4.5-5.0
+    // GB/s while H3 -- which bypasses the slab entirely, one big tensor per
+    // copy -- reached 13.4 GB/s on the same link.
+    //
+    // A page-locked slab lets copy_h2d's direct-DMA path fire, so the sequence
+    // becomes: pinned master -> pinned slab -> GPU. One host copy, which is
+    // what the coalescing is FOR (2310 small DMAs would cost far more in
+    // per-transfer setup than one memcpy does in bandwidth).
+    struct PinnedSlab {
+        std::uint8_t* p   = nullptr;
+        std::size_t   cap = 0;
+        std::size_t   len = 0;
+        bool          pinned = false;
+        void ensure(std::size_t want) {
+            if (cap >= want) return;
+            release();
+            if (cudaHostAlloc(reinterpret_cast<void**>(&p), want,
+                              cudaHostAllocDefault) == cudaSuccess) {
+                cap = want; pinned = true; return;
+            }
+            cudaGetLastError();
+            // Pinned memory is finite. Fall back to ordinary memory rather than
+            // failing the load; copy_h2d still stages it through the ring.
+            p = static_cast<std::uint8_t*>(std::malloc(want));
+            cap = p ? want : 0; pinned = false;
+        }
+        void release() {
+            if (!p) return;
+            if (pinned) cudaFreeHost(p); else std::free(p);
+            p = nullptr; cap = 0; len = 0; pinned = false;
+        }
+        ~PinnedSlab() { release(); }
+        std::uint8_t* data() { return p; }
+        std::size_t   size() const { return len; }
+        // PRE-SIZED TO THE FULL SLAB, always. Growing in place would have to
+        // preserve what is already packed, and ensure() frees the old buffer --
+        // so a grow mid-slab would silently drop every tensor packed so far.
+        // flush() runs before kSlab is exceeded, so one allocation covers the
+        // life of the packer and no grow ever happens.
+        void resize(std::size_t n) { ensure(n > kSlab ? n : kSlab); len = n; }
+        void clear() { len = 0; }
+    };
+    PinnedSlab                host;
     std::vector<Ent>          ents;
     int                       device = -1;
     cudaStream_t              stream{};

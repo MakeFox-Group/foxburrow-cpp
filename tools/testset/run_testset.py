@@ -80,7 +80,16 @@ def run_job(j, deadline_s=900):
     # absence hid that half of the fleet entirely.
     if j["kind"] in ("upscale", "bgremove", "img2img", "tag"):
         args += ["--in", fixture(j.get("width", 1024), j.get("height", 1024))]
-    for k in ("model","width","height","steps","seed","cfg","frames","fps"):
+    # HIRES AND IMG2IMG KEYS FORWARDED TOO. wsgen passes any --key verbatim,
+    # but this list decided what reached it, and it had no hires or strength
+    # key -- so a set could NAME a hires job and silently run it as plain
+    # txt2img. Measured: 0 of 678 churn-set jobs exercised the hires denoise,
+    # which is a separate code path with its own UNet pin site, and every
+    # "pass=hires/late" in the NaN reports was the sigma>8 label, never a
+    # real hires pass. Prod traffic has hires-fix jobs.
+    for k in ("model","width","height","steps","seed","cfg","frames","fps",
+              "hires_upscale","hires_steps","hires_denoise","hires_upscaler",
+              "denoising_strength"):
         if k in j: args += [f"--{k}", str(j[k])]
     if "sampler" in j: args += ["--sampler", str(j["sampler"])]
     if "prompt"  in j: args += ["--prompt",  str(j["prompt"])]

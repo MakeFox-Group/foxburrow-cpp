@@ -125,7 +125,17 @@ __global__ void nan_first_kernel(const T* __restrict__ x, int64_t n, int idx,
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
         const float v = widen(x[i]);
-        bad = bad || (v != v);                 // NaN is the only value != itself
+        // NON-FINITE, not just NaN. This was `v != v`, which is blind to inf,
+        // and inf is precisely what an fp16 overflow produces BEFORE anything
+        // turns it into NaN. With the quantiser now saturating (SATFINITE) an
+        // inf in the activation quantises to a finite 448, so a linear whose
+        // INPUT carried inf reads "CLEAN IN" on the fp8 flag and then "NaN
+        // OUT" when its fp16 output overflows and the next op does inf-inf.
+        // That is the exact signature of the residual firing, and it would
+        // send the hunt to the GEMM when the origin is an upstream overflow.
+        // "Zero inf ever seen" in this investigation was measured with this
+        // NaN-only test and therefore never tested for inf at all.
+        bad = bad || !isfinite(v);
     }
     unsigned mask = __ballot_sync(0xffffffffu, bad);
     if ((threadIdx.x & 31) == 0 && mask != 0u) atomicMin(first_bad, idx);

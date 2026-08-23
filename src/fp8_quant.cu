@@ -606,8 +606,12 @@ namespace {
 __global__ void record_scales_kernel(const float* __restrict__ xs,
                                      const float* __restrict__ ws,
                                      int idx, float* __restrict__ out) {
-    out[2 * idx]     = (xs != nullptr) ? *xs : 0.0f;
-    out[2 * idx + 1] = (ws != nullptr) ? *ws : 0.0f;
+    // NaN, NOT 0, when an operand could not be read. A rejected operand
+    // recorded as 0.0 is indistinguishable from a genuine zero scale, and the
+    // first run of this probe printed "w_scale=0" for all 630 layers -- a dead
+    // column that read as data. NaN cannot be mistaken for a measurement.
+    out[2 * idx]     = (xs != nullptr) ? *xs : __int_as_float(0x7fc00000);
+    out[2 * idx + 1] = (ws != nullptr) ? *ws : __int_as_float(0x7fc00000);
 }
 }  // namespace
 
@@ -638,7 +642,8 @@ void record_gemm_scales(const at::Tensor& x_scale, const at::Tensor& w_scale,
                        && w_scale.is_cuda()
                        && w_scale.scalar_type() == at::kFloat)
                           ? w_scale.const_data_ptr<float>() : nullptr;
-    if (xp == nullptr && wp == nullptr) return;
+    // Do NOT early-return when both are unreadable: the slot must show NaN so
+    // the report says "not read" instead of leaving a stale zero in place.
     const c10::cuda::CUDAGuard g(out.device());
     record_scales_kernel<<<1, 1, 0, at::cuda::getCurrentCUDAStream()>>>(
         xp, wp, idx, out.data_ptr<float>());

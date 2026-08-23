@@ -669,8 +669,24 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         std::optional<at::Tensor> bias_opt;
         if (has_bias && !per_ch)
             bias_opt = bias.scalar_type() == work_dt ? bias : bias.to(work_dt);
+        // HOISTED, and this is the tensor the GEMM actually receives.
+        //
+        // It was inlined as weight_scale.reshape({1}).to(kFloat32) in the call.
+        // Two consequences worth naming. First, when weight_scale is NOT
+        // already f32 -- which the disk-cache restore path allows, since it
+        // registers whatever dtype the cache holds -- .to() ALLOCATES a
+        // transient device tensor per GEMM, 630 per forward on the hot path,
+        // and hands it to an async kernel. Second, a probe reading the raw
+        // weight_scale is not reading what the GEMM read.
+        //
+        // That second one already cost a measurement: the operand recorder
+        // required kFloat and silently recorded 0 for every layer, so the
+        // w_scale column of the report was dead while looking like data.
+        const auto w_scale_f32 = weight_scale.scalar_type() == at::kFloat
+                                     ? weight_scale.reshape({1})
+                                     : weight_scale.reshape({1}).to(torch::kFloat32);
         auto out2 = at::_scaled_mm(q.x_fp8, weight_fp8.t(), q.x_scale,
-                                   weight_scale.reshape({1}).to(torch::kFloat32),
+                                   w_scale_f32,
                                    bias_opt, std::nullopt, work_dt,
                                    /*use_fast_accum=*/kFp8FastAccum);
         if (per_ch) {
@@ -739,7 +755,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // used. Recorded per execution index so the failing layer can be
             // read beside its neighbours.
             if (tr.gemm_scale_dev.defined())
-                foxburrow::fp8::record_gemm_scales(q.x_scale, weight_scale, idx,
+                foxburrow::fp8::record_gemm_scales(q.x_scale, w_scale_f32, idx,
                                                    tr.gemm_scale_dev);
             // The per-layer amax of `ret` is the EXPENSIVE half -- a full
             // reduction over every promoted linear's output, on a path already

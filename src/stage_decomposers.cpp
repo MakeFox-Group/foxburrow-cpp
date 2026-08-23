@@ -2757,7 +2757,11 @@ public:
     StageRole role() const override { return StageRole::Head; }
     bool retriable() const override { return true; }
     std::size_t expected_vram_cost(const Gpu& g) const override {
-        return foxburrow::h3_text_resident_bytes(g.device());
+        // The override travels on the request, so the cost has to be asked for
+        // the encoder THIS job named -- see h3_text_resident_bytes.
+        auto gj = generate_job_for(*this);
+        return foxburrow::h3_text_resident_bytes(
+            g.device(), gj ? params_copy_for(*gj).text_encoder_override : std::string());
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
@@ -2847,13 +2851,87 @@ public:
         // only where there are fp4 tensor cores; elsewhere it dequantises on
         // load, which COSTS four times the VRAM rather than saving any.
         const bool fp4 = foxburrow::nvfp4::has_nvfp4_tensorcores(g.device());
-        const std::size_t weights = fp4 ? vram_coeff::kH3DitBytesNvfp4
-                                        : vram_coeff::kH3DitBytesDequant;
+        // THE CHECKPOINT THIS JOB NAMED, not a constant picked from silicon.
+        //
+        // kH3DitBytesNvfp4 describes the ~11.7 GiB quantised builds. The bf16 HQ
+        // checkpoint is 37.5 GiB -- 3.2x larger -- and choosing between the two
+        // constants on `has_nvfp4_tensorcores` asks about the CARD when the
+        // question is about the FILE. On a 5090 (fp4-capable) a bf16 job was
+        // costed at 12200 MiB, which then passed can_ever_fit and reserved the
+        // resident price for a job that was always going to stream: measured
+        // `stage reserve (h3/dit_sample): need=23093 MiB ... available=16374`,
+        // and the job died on an OOM it did not have to hit.
+        //
+        // MEASURED FROM THE FILE, both the resident form and the streamed one.
+        // The header gives the whole checkpoint and the per-block share, which
+        // is all the streamed footprint is: everything that is not a block,
+        // plus the two blocks a minimum window holds.
+        std::size_t resident_w = 0, streamed_w = 0;
+        {
+            struct Sizes { std::size_t resident, streamed; };
+            static std::mutex mu;
+            static std::unordered_map<std::string, Sizes> cache;
+            const std::string& label = model_ref().label;
+            bool have = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (auto it = cache.find(label); it != cache.end()) {
+                    resident_w = it->second.resident;
+                    streamed_w = it->second.streamed;
+                    have = true;
+                }
+            }
+            if (!have) {
+                try {
+                    const auto p = foxburrow::h3_dir() / (label + ".safetensors");
+                    auto h = foxburrow::SafetensorsFile::open_header(p);
+                    const std::size_t file_b   = h->sum_bytes_with_prefix("");
+                    const std::size_t blocks_b = h->sum_bytes_with_prefix("blocks.");
+                    const int layers =
+                        foxburrow::MinimaxH3DiTImpl::config_from_file(*h).num_layers;
+                    const std::size_t per_block =
+                        blocks_b / static_cast<std::size_t>(std::max(1, layers));
+                    resident_w = file_b;
+                    streamed_w = (file_b > blocks_b ? file_b - blocks_b : 0)
+                               + per_block * 2;   // in-use + in-flight
+                } catch (const std::exception&) {
+                    resident_w = 0; streamed_w = 0;
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                cache[label] = {resident_w, streamed_w};
+            }
+        }
+        if (resident_w == 0) {
+            // Header unreadable: fall back to the family constants rather than
+            // guessing zero, which would read as "free".
+            resident_w = fp4 ? vram_coeff::kH3DitBytesNvfp4
+                             : vram_coeff::kH3DitBytesDequant;
+            streamed_w = resident_w;
+        } else if (!fp4) {
+            resident_w *= 4;   // no fp4 cores: it dequantises on load
+        }
+        std::size_t weights = resident_w;
         // Attention over the packed sequence dominates, and the pack is one
         // sequence: text + 2*audio_t + video_tokens rows at hidden 5376.
         const std::size_t rows = static_cast<std::size_t>(geo_.video_tokens())
                                + static_cast<std::size_t>(geo_.audio_t) * 2ull + 2048ull;
-        return weights + rows * 5376ull * 2ull * 24ull;
+        const std::size_t act = rows * 5376ull * 2ull * 24ull;
+        // A DiT THAT CANNOT BE RESIDENT DOES NOT COST THE RESIDENT PRICE.
+        //
+        // Both constants above are whole-checkpoint footprints. When the
+        // resident form does not fit the card, the pipeline streams the blocks
+        // (minimax_h3_pipeline.cpp: stream_component), and what stays on the
+        // card is the residue plus a two-block window -- about 3.2 GiB, not
+        // 12.2 or 48.8. Costing the resident price anyway made this a gate on
+        // a configuration the job was never going to use: a 12 GiB card was
+        // refused at placement (12200 > 10496 ceiling) for a five-frame clip
+        // that streams comfortably in ~2.1 GiB plus activation.
+        //
+        // Asked of the card, not assumed: if the resident form fits, that is
+        // what will run and that is what is charged.
+        if (!g.can_ever_fit(weights + act))
+            weights = streamed_w;
+        return weights + act;
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);

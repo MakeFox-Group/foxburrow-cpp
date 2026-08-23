@@ -77,6 +77,70 @@ std::unordered_set<TenantId> h3_active(std::initializer_list<TenantId> ts) {
 // rule as LTX: evicting only the deficit keeps a roomy card warm, but a card
 // whose working set nearly fills it must clear fully or the planner's
 // under-counted entry sizes wedge the stage forever on an idle GPU.
+// RE-SHAPE THE CARD FOR THE WORKING SET IN FRONT OF IT.
+//
+// The band split decides two things that pull against each other: how much
+// long-lived weight can be resident, and how large a single transient the card
+// can serve. H3 makes that trade different for every job. One text encoder is
+// 49120 MiB on disk and another 25884; one DiT is 37.5 GiB and another 11.7;
+// each streams or does not depending on what else is live. A split chosen at
+// startup is a guess about a job that had not arrived.
+//
+// So it is chosen HERE, per stage, from the sizes of the files this stage will
+// actually open -- and nothing is reserved: `want_weights` is only the boundary
+// between the two bands, and either side is free for anything to allocate from
+// or be evicted out of.
+//
+// Re-carving needs an idle arena, so this drains first and does nothing at all
+// if the current layout already serves. A card whose split is already right --
+// the common case once a workload settles -- pays one comparison.
+void h3_retune_bands(torch::Device dev, std::size_t want_weights, const char* why) {
+    if (!dev.is_cuda() || want_weights == 0) return;
+    auto* arena = fb::FbCudaAllocator::instance().arena(dev.index());
+    if (arena == nullptr || !arena->carved()) return;
+
+    const std::size_t have = arena->weights_capacity();
+    // A band within a slab of what we want is close enough: re-carving costs a
+    // full drain, so chasing the last few MiB would cost more than it buys.
+    // The tolerance is the arena's own alignment quantum, not a tuned number.
+    const std::size_t slack = std::size_t(256) << 20;
+    if (have + slack >= want_weights && want_weights + slack >= have) return;
+
+    // EVERYTHING GOES. Not a shortfall-sized eviction: re-carving moves the
+    // boundary between the bands, so anything still holding an address on
+    // either side of it has to be gone, not merely small enough.
+    Gpu& card = Gpus::instance().card(dev.index());
+    try {
+        // Retire every unpinned tenant. A pinned slot refuses displacement on
+        // its own, so this cannot free a component out from under a live
+        // forward -- and if anything IS pinned the idle() check below declines
+        // the re-carve rather than forcing it.
+        for (const auto& s : card.residency_snapshot()) {
+            if (s.pinned) continue;
+            (void)card.unload_model(s.token);
+        }
+    } catch (const std::exception& e) {
+        spdlog::warn("[h3] band retune drain failed ({}); keeping the current layout",
+                     e.what());
+        return;
+    }
+    if (!arena->idle()) {
+        spdlog::info("[h3] band retune skipped ({}): card still holds pinned work; "
+                     "the current {} MiB weights band stays", why, have >> 20);
+        return;
+    }
+    auto req = arena->last_request();
+    req.weights_band = want_weights;
+    const auto rep = arena->recarve(req);
+    if (rep.ok) {
+        spdlog::info("[h3] band retune for {}: weights {} -> {} MiB, middle {} MiB "
+                     "(sized from the files this stage opens)",
+                     why, have >> 20, want_weights >> 20, rep.middle_bytes >> 20);
+    } else {
+        spdlog::warn("[h3] band retune for {} refused: {}", why, rep.error);
+    }
+}
+
 void h3_ensure_vram(torch::Device dev, std::size_t need,
                     const std::unordered_set<TenantId>& active,
                     const char* stage,
@@ -329,7 +393,7 @@ std::filesystem::path h3_tokenizer_path() {
 // calculation has to ask the same question the loader will.
 bool h3_stream_text_for(const std::filesystem::path& te_path, torch::Device dev);
 
-std::size_t h3_text_resident_bytes(torch::Device dev) {
+std::size_t h3_text_resident_bytes(torch::Device dev, const std::string& override_name) {
     // What the encoder actually occupies, which depends on how it was loaded.
     //
     // RESIDENT: the whole ~15.5 GiB file lands at once. kH3TextResidentBytes is
@@ -349,7 +413,18 @@ std::size_t h3_text_resident_bytes(torch::Device dev) {
     // quarter of what it does... the card went to ~510 MiB free with allocator
     // OOM-retries". The constants remain as the fallback for when the header
     // cannot be read.
-    const auto te = h3_text_path();
+    // THE ENCODER THIS JOB WILL ACTUALLY LOAD, not the INI default.
+    //
+    // This read h3_text_path() unconditionally, so a request carrying
+    // text_encoder_override was costed against whatever the INI happened to
+    // name. On this fleet that is the nvfp4 build at 14960 MiB while the
+    // override is the full bf16 one at 49120 -- a 3.3x under-declaration on the
+    // exact configuration ("use the full text encoder") the override exists to
+    // express, and it is this number the ledger evicts against. Visible in the
+    // log as a bf16-TE job reserving `need=14960 MiB`.
+    const auto te = override_name.empty()
+        ? h3_text_path()
+        : h3_text_dir() / override_name;
     const bool streaming = h3_stream_text_for(te, dev);
     try {
         auto h = SafetensorsFile::open_header(te);
@@ -492,7 +567,7 @@ bool h3_stream_text_for(const std::filesystem::path& te_path, torch::Device dev)
     return !fit.fits_ever;
 }
 
-std::size_t h3_measured_keep_bytes(bool fp4_cores) {
+std::size_t h3_measured_keep_bytes(bool fp4_cores, std::size_t card_bytes) {
     // MEMOISED PER (card-class, DiT FILE), not per card-class alone.
     //
     // The memo was `static std::size_t memo[2]` keyed only on fp4_cores, so the
@@ -507,7 +582,8 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores) {
     static std::mutex m;
     static std::map<std::string, std::size_t> memo;
     const auto dit_path = h3_dit_path();
-    const std::string key = (fp4_cores ? "fp4:" : "dq:") + dit_path.string();
+    const std::string key = (fp4_cores ? "fp4:" : "dq:") + std::to_string(card_bytes >> 20)
+                          + ":" + dit_path.string();
     std::lock_guard<std::mutex> lk(m);
     if (auto it = memo.find(key); it != memo.end()) return it->second;
     std::size_t total = 0;
@@ -517,10 +593,46 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores) {
         // fp4 makes it BIGGER, not smaller.
         auto dit = SafetensorsFile::open_header(dit_path);
         const std::size_t packed = dit->sum_bytes_with_prefix("");
-        total += fp4_cores ? packed : packed * 4;
-        total += h3_text_resident_bytes(torch::Device(torch::kCUDA, 0));
-        total += SafetensorsFile::open_header(h3_video_vae_path())->sum_bytes_with_prefix("");
-        total += SafetensorsFile::open_header(h3_audio_vae_path())->sum_bytes_with_prefix("");
+        const std::size_t resident_dit = fp4_cores ? packed : packed * 4;
+        // A DiT THIS CLASS OF CARD CANNOT HOLD WILL STREAM, and a streamed DiT
+        // keeps the residue plus a small block window -- not the checkpoint.
+        // Reserving the whole file for it is how a card that can run the work
+        // ends up reserving more than it has.
+        const std::size_t blocks_b  = dit->sum_bytes_with_prefix("blocks.");
+        const int         n_layers  = MinimaxH3DiTImpl::config_from_file(*dit).num_layers;
+        const std::size_t per_block = blocks_b / static_cast<std::size_t>(std::max(1, n_layers));
+        const std::size_t streamed_dit =
+            (packed > blocks_b ? packed - blocks_b : 0) + per_block * 2;
+        const std::size_t dit_term =
+            (card_bytes > 0 && resident_dit >= card_bytes) ? streamed_dit : resident_dit;
+        const std::size_t te_term   = h3_text_resident_bytes(torch::Device(torch::kCUDA, 0));
+        const std::size_t vvae_term =
+            SafetensorsFile::open_header(h3_video_vae_path())->sum_bytes_with_prefix("");
+        const std::size_t avae_term =
+            SafetensorsFile::open_header(h3_audio_vae_path())->sum_bytes_with_prefix("");
+        total = dit_term + te_term + vvae_term + avae_term;
+        // YOU CANNOT KEEP MORE THAN THE CARD HAS.
+        //
+        // The sum above assumes every component is resident at once, and the
+        // pipeline is explicit that they are not: load_text/dit/vae each drop
+        // the previous one (unload_text, unload_dit, release_vvae). On a big
+        // card the sum is a harmless over-reserve. On a small one it exceeds
+        // the arena outright, and the consequence is not a tight fit but a
+        // DEAD CARD: Gpu::host_pixels computes (arena - keep_reserve)/gate_bpp,
+        // which saturates to ZERO pixels, and every H3 stage is then refused
+        // with "capacity 0 px" no matter how small the clip. Measured on the
+        // 12 GiB 5070: sum 18225 MiB against a 10496 MiB arena.
+        //
+        // Bounded by the largest single component, which is what the card
+        // genuinely has to hold at any one instant.
+        if (card_bytes > 0 && total >= card_bytes) {
+            const std::size_t largest =
+                std::max(std::max(dit_term, te_term), std::max(vvae_term, avae_term));
+            spdlog::info("[h3] keep-reserve {} MiB exceeds this card's {} MiB — the stages "
+                         "unload each other, so reserving the largest single component "
+                         "({} MiB) instead", total >> 20, card_bytes >> 20, largest >> 20);
+            total = largest;
+        }
     } catch (const std::exception& e) {
         spdlog::debug("[h3] measured keep unavailable ({}); using constants", e.what());
         return 0;
@@ -636,7 +748,16 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
         if (!stream_te && !runtime_tuning().stream_always("h3_dit")) {
             unload_dit(); unload_vvae();
         }
-        h3_ensure_vram(device_, h3_text_resident_bytes(device_), {}, "text_encode");
+        // `ts` already resolves the override (see the ModelSource built above),
+        // so cost the encoder this load is about to read rather than the INI's.
+        const std::size_t te_need =
+            h3_text_resident_bytes(device_, ts.path().filename().string());
+        // Shape the card for THIS encoder before asking for the bytes. Measured
+        // from its own file, so a bf16 build (49120 MiB on disk, ~5409 resident
+        // while streaming) and an int8-ConvRot one (25884 -> ~4015) each get the
+        // band they need and neither leaves the other's slack behind.
+        h3_retune_bands(device_, te_need, "text_encode");
+        h3_ensure_vram(device_, te_need, {}, "text_encode");
         auto loaded = h3_text_cache().get(
             payload, device_, dtype_, "h3_text", "H3-Qwen3VL",
             /*evict_priority=*/0.4, ts.path(),
@@ -879,7 +1000,12 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         const std::size_t file_bytes = ds->sum_bytes_with_prefix("");
         dit_weight_bytes_ = file_bytes;
         const std::size_t blocks_bytes = ds->sum_bytes_with_prefix("blocks.");
-        std::size_t dit_need = file_bytes + vram_coeff::kH3DitActBytes;
+        std::size_t dit_need = file_bytes + job_act_bytes;
+        // The WEIGHT-resident half of that, on its own. The band split is a
+        // boundary between long-lived weights and transient space, so it wants
+        // the weights alone -- handing it dit_need would size the band to hold
+        // the activation too and leave the middle nothing to put it in.
+        std::size_t dit_weight_resident = file_bytes;
         {
             const std::size_t bud = device_.is_cuda()
                 ? Gpus::instance().card(device_.index()).arena_total_vram() : 0;
@@ -887,11 +1013,41 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 const std::size_t per_block =
                     blocks_bytes / static_cast<std::size_t>(
                         std::max(1, MinimaxH3DiTImpl::config_from_file(ds.header()).num_layers));
-                dit_need = (file_bytes - blocks_bytes)      // resident remainder
-                         + per_block * 17                   // prefetch window + 1
-                         + vram_coeff::kH3DitActBytes;
+                // THE SMALLEST WINDOW THAT CAN RUN, not a fixed 17.
+                //
+                // This is can_ever_fit -- "could this card run the stage at
+                // all" -- so it must ask for the MINIMUM viable footprint. The
+                // prefetcher already sizes its own depth to whatever headroom
+                // exists (block_prefetcher.cpp: D is chosen against
+                // available_bytes and can_ever_fit, floor 1), and D=1 means two
+                // blocks co-resident: the one in use and the one being fetched.
+                //
+                // Charging 17 blocks here made the gate a statement about a
+                // depth the card was never going to be asked for. On the bf16
+                // HQ checkpoint that is 735 MiB x 17 = 12.5 GiB, so
+                // dit_need came to 17707 MiB and every card below ~20 GiB was
+                // refused outright -- for a FIVE FRAME clip -- even though the
+                // same job runs in 1695 + 2x735 + activation. The per-stage
+                // reserve is what protects against a genuinely too-large
+                // activation; this gate only has to answer the structural
+                // question, and at depth 17 it was answering a different one.
+                constexpr std::size_t kMinWindowBlocks = 2;   // in-use + in-flight
+                // ACTIVATION FROM THE JOB, not a constant. kH3DitActBytes is a
+                // single number standing in for every geometry, and the real
+                // figure spans 1765 MiB at 49 frames to 16628 at 481 on the
+                // same canvas. job_act_bytes is computed for THIS request.
+                dit_weight_resident = (file_bytes - blocks_bytes)  // resident remainder
+                                    + per_block * kMinWindowBlocks;
+                dit_need = dit_weight_resident + job_act_bytes;
             }
         }
+        // Shape the card for the DiT phase, again from the file itself. The
+        // encoder is gone by now (unload_text above), so the band no longer has
+        // to hold it -- and if this DiT streams, the band only has to hold the
+        // residue plus the block window, which hands the rest of the arena to
+        // the sampling activation. That is what sets the clip length the card
+        // can reach, so it is measured per job rather than fixed per card.
+        h3_retune_bands(device_, dit_weight_resident, "dit_sample");
         h3_ensure_vram(device_, dit_need, h3_active({warm_tok}), "dit_sample");
         auto loaded = h3_dit_cache().get(
             payload, device_, dtype_, "h3_dit", "H3-DiT",

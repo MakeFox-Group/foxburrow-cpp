@@ -220,6 +220,26 @@ inline constexpr std::size_t kH3AudioVaeBytes     = 700ull  * 1024 * 1024;
 // the same trap as LTX's Gemma, in the same dangerous direction.
 inline constexpr std::size_t kH3DitBytesNvfp4     = 12200ull * 1024 * 1024;
 inline constexpr std::size_t kH3DitBytesDequant   = 48800ull * 1024 * 1024;
+// WHAT A STREAMED H3 DiT ACTUALLY OCCUPIES, as opposed to what it would if it
+// were resident. Both constants above are RESIDENT footprints, and charging
+// them to a job the pipeline is going to stream is how a card that can run the
+// work gets refused before it starts.
+//
+// MEASURED on this fleet. The non-streamed residue is identical for every
+// H3 checkpoint -- 1695.4 MiB, logged as `component-model: loaded h3_dit ...
+// (1695.4 MiB)` -- because the four quantised linears per block are the only
+// tensors whose format changes; the bf16 token refiner (1470 MiB of it), the
+// F16->F32 adaLN tables and condition_proj are byte-identical in every build.
+// On top of that sits the block window, which is 2 blocks at the prefetcher's
+// floor depth (the one in use plus the one in flight):
+//
+//     bf16   residue 1695 + 2 x 735.0 = 3165 MiB
+//     nvfp4  residue 1695 + 2 x 206.7 = 2109 MiB
+//     w4a8   residue 1695 + 2 x 207.0 = 2109 MiB
+//
+// 3200 MiB covers the largest of those. The prefetcher grows its depth beyond
+// the floor ONLY when it measures the headroom to do so, so costing the floor
+// here cannot under-reserve a card that is actually tight.
 // Per OUTPUT pixel (frames x H x W) for the video decode. Calibrated against
 // behaviour, not against the two older comments in this file and in
 // ltx_pipeline.cpp, which claim 335 B/px (7.04 GiB at 25x1280x704) and

@@ -146,7 +146,7 @@ void register_builtin_families(FamilyRegistry& r) {
             // hand-written constants for an NVFP4 checkpoint are wrong by 3-4x
             // in whichever direction the author last guessed.
             if (const std::size_t measured =
-                    h3_measured_keep_bytes(gc.fp4_tensorcores);
+                    h3_measured_keep_bytes(gc.fp4_tensorcores, gc.vram_bytes);
                 measured > 0) {
                 return measured;
             }

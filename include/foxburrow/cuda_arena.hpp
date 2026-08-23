@@ -752,6 +752,35 @@ public:
     };
     CarveReport carve(const CarveRequest& req, Span driver_span);
 
+    // RE-CARVE A LIVE ARENA over the same driver span.
+    //
+    // The band split is a decision about a WORKING SET, and on a small card the
+    // right split is not a property of the hardware. H3 alone can present three
+    // different text encoders (49120 / 25884 / 14960 MiB on disk, streaming to
+    // ~5409 / ~4015 / ~2663 MiB resident) in any combination with two DiT
+    // builds, and the bot may pick any of them per job. A layout carved once at
+    // startup is therefore wrong for most of them: too small a weights band and
+    // the encoder cannot land (measured: `need=2663 MiB` reserved, then an
+    // allocator OOM with 299 MiB free); too large and it steals the middle the
+    // sampling activation needs, which is what sets the clip length.
+    //
+    // Only legal on an IDLE arena -- every band live()==0, no slots, nothing
+    // pending -- which the caller arranges by draining. Refuses otherwise
+    // rather than moving memory out from under a live tensor; `idle()` lets the
+    // caller ask first.
+    CarveReport recarve(const CarveRequest& req);
+
+    // Every band empty, no slots held, no deferred frees outstanding: the
+    // precondition for recarve().
+    [[nodiscard]] bool idle() const noexcept;
+
+    // The request this arena was last carved with. A re-carve varies ONE term
+    // (usually the weights band) and must leave the rest exactly as the card
+    // was set up -- lane count, tagger pinning, workspace sizing -- so the
+    // caller starts from this rather than reconstructing it and getting a
+    // detail wrong.
+    [[nodiscard]] CarveRequest last_request() const noexcept;
+
     // Placement is a BIAS, not a fence: try the preferred band, then the
     // middle, then any other band with room. Refusing a request that fits
     // somewhere is the behaviour this design exists to delete.
@@ -922,6 +951,9 @@ public:
     // DiT sits in the weights band, but its activation must be PLACED in the
     // middle, and "weights + activation < whole card" says nothing about that.
     [[nodiscard]] std::size_t scratch_capacity() const noexcept;
+    // The weights band's size. Paired with scratch_capacity(): together they
+    // are the split a re-carve moves.
+    [[nodiscard]] std::size_t weights_capacity() const noexcept;
 
     // The ceiling on its own: every byte we could hand out if we gave up
     // everything not currently pinned by a running stage.
@@ -1261,6 +1293,8 @@ private:
         return -1;
     }
     std::size_t reap_free_slots_locked_() noexcept;
+    // Precondition for recarve(): the weights/middle pair holds nothing.
+    [[nodiscard]] bool weight_split_movable_locked_() const noexcept;
     void        recompute_slot_bounds_locked_() noexcept;
 
     // ---- stream-ordered free ------------------------------------------------
@@ -1365,6 +1399,8 @@ private:
     Band*               big_region_band_ = nullptr;   // owning band for the close
     std::uint32_t       big_region_lane_ = ~0u;
     bool                big_region_closing_ = false;
+    // What carve() was last handed. See last_request().
+    CarveRequest        last_req_{};
     struct BigLive { std::size_t bytes = 0; cudaStream_t stream = nullptr; };
     std::unordered_map<std::uintptr_t, BigLive> big_heap_live_;
     // Heap-served address → {lane, aligned length}: length feeds the defer

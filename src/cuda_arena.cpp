@@ -2704,7 +2704,76 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     rep.middle_bytes    = hi - lo;
     rep.arena           = driver_span;
     rep.ok              = true;
+    last_req_           = req;
     carved_.store(true, std::memory_order_release);
+    return rep;
+}
+
+Arena::CarveRequest Arena::last_request() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_req_;
+}
+
+bool Arena::idle() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return carved_.load(std::memory_order_acquire) && weight_split_movable_locked_();
+}
+
+// ONLY the weights/middle boundary is movable, and that is not a shortcut --
+// it is the only move that is SAFE.
+//
+// The right-edge bands (workspace, lanes, job, pool) hold things that outlive
+// any one job: main.cpp warms a cuBLAS and a cuBLASLt workspace per lane at
+// start-up and they are never released, so an arena-wide re-carve could never
+// legally run -- and rebuilding those Bands anyway would hand their live
+// addresses back to a fresh free list, so the next allocation would be served
+// from bytes something is still using.
+//
+// weights_ and middle_ are adjacent and together span everything left of the
+// right edge, so re-drawing the line between them touches nothing else. Both
+// hold only per-job material, which the caller has just drained.
+bool Arena::weight_split_movable_locked_() const noexcept {
+    if (weights_.live() != 0 || middle_.live() != 0) return false;
+    if (!slots_.empty()) return false;
+    if (!pending_blocks_.empty()) return false;
+    if (big_region_.bytes != 0) return false;
+    return true;
+}
+
+Arena::CarveReport Arena::recarve(const CarveRequest& req) {
+    std::lock_guard<std::mutex> lk(mu_);
+    CarveReport rep;
+    if (!carved_.load(std::memory_order_acquire)) {
+        rep.error = "arena not carved";
+        return rep;
+    }
+    if (!weight_split_movable_locked_()) {
+        rep.error = "weights/middle not empty";
+        return rep;
+    }
+    // The pair's combined extent, taken from the bands themselves so this
+    // cannot drift from whatever carve() decided the right edge was.
+    const std::uintptr_t lo = weights_.span().base;
+    const std::uintptr_t hi = middle_.span().end();
+    if (hi <= lo) { rep.error = "no weight/middle extent"; return rep; }
+
+    const std::size_t total = hi - lo;
+    // Leave the middle at least as much as the weights ask is over-budget by:
+    // a band that swallows the whole extent would leave no transient space and
+    // every job would then fail on its activation instead of its weights.
+    std::size_t w = align_up(req.weights_band);
+    if (w > total - align_up(total / 8)) w = total - align_up(total / 8);
+    w = (w / kAlign) * kAlign;
+
+    weights_ = Band(Span{lo, w}, "weights");
+    middle_  = Band(Span{lo + w, hi - (lo + w)}, "middle");
+    if (last_req_.middle_class_regions)
+        middle_.set_low_reserve(align_up((hi - (lo + w)) * 11 / 20));
+    last_req_.weights_band = w;
+
+    rep.ok           = true;
+    rep.arena        = span_;
+    rep.middle_bytes = hi - (lo + w);
     return rep;
 }
 
@@ -3684,6 +3753,12 @@ std::size_t Arena::scratch_capacity() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     return middle_.capacity();
+}
+
+std::size_t Arena::weights_capacity() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    return weights_.capacity();
 }
 
 std::size_t Arena::headroom_bytes() const noexcept {

@@ -2034,6 +2034,15 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                 // default-stream warm) so they land here instead.
                 req.workspace = std::size_t(req.lanes) * 2 * kBlasWorkspaceBytes + (256ull << 20);
             }
+            // A SMALLER CARD GETS NO FIXED VIDEO LAYOUT HERE, deliberately.
+            //
+            // Whatever number this branch chose would be a guess about a job
+            // that has not arrived: H3 alone presents two DiT builds and two
+            // text encoders whose resident footprints differ by 3x, in any
+            // combination, and the right split for one is the wrong split for
+            // the next. The startup share stays the generic fraction above, and
+            // the layout is re-cut per stage from the sizes of the files that
+            // stage actually opens -- see h3_retune_bands / Arena::recarve.
         }
 
         // PINNED-TAGGER CARD: its retained MemPool must land in the pool band

@@ -1757,7 +1757,13 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // the forward that actually fails instead of only on a retry that
         // usually succeeds. The int is seeded high; the flag kernels atomicMin
         // the lowest NaN-producing execution index into it.
-        {
+        // GATED BY THE INI (defaults.fp8_nan_trace). Every per-layer probe sits
+        // behind NanTrace::armed, so not arming is what turns the whole
+        // instrument off -- the code stays where it is and simply does not run.
+        // The cost it avoids is real: two whole-tensor reductions per promoted
+        // linear, 630 of them, ~28 forwards a job, on a path measured
+        // launch-bound at 47% mean GPU utilisation.
+        if (foxburrow::fp8::nan_trace_on()) {
             auto& tr = foxburrow::fp8::nan_trace();
             tr.reset(1024);
             // ALLOCATED FRESH EVERY FORWARD, NOT CACHED AND REUSED.
@@ -1786,10 +1792,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             tr.first_op_dev      = at::empty({1},  iopt);
             tr.attn_bad_dev      = at::zeros({4},  iopt);
             tr.scale_bad_dev     = at::zeros({2},  iopt);
+            tr.gemm_amax_dev     = at::zeros({1024}, iopt);
             tr.first_block_dev   = at::empty({1},  iopt);
             tr.first_block_dev.fill_(std::numeric_limits<int>::max());
             // 1024 execution slots, matching tr.reset(1024).
-            tr.gemm_amax_dev     = at::zeros({1024}, iopt);
             tr.gemm_scale_dev    = at::zeros({2048},
                                              x_batched.options().dtype(at::kFloat));
             tr.block_op_dev      = at::zeros({10}, iopt);
@@ -1995,15 +2001,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                         // at the GEMM. Printed beside the neighbours and the
                         // median of the whole forward, because the question is
                         // not "is it finite" but "is it the RIGHT SIZE".
-                        if (tr.gemm_scale_dev.defined() && tr.gemm_amax_dev.defined()) {
+                        if (tr.gemm_scale_dev.defined()) {
                             try {
                                 auto sc = tr.gemm_scale_dev.to(at::kCPU);
-                                auto am = tr.gemm_amax_dev.to(at::kCPU);
                                 const auto* sp = sc.const_data_ptr<float>();
-                                const auto* ap = am.const_data_ptr<int>();
-                                const auto bits_to_f = [](int b) {
-                                    float f; std::memcpy(&f, &b, sizeof(float)); return f;
-                                };
                                 std::vector<float> xs_all, ws_all;
                                 for (int i = 0; i < seen && i < 1024; ++i) {
                                     if (std::isfinite(sp[2*i])   && sp[2*i]   > 0.0f)
@@ -2021,9 +2022,8 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                 for (int i = std::max(0, first - 2);
                                      i <= std::min(seen - 1, first + 2) && i < 1024; ++i) {
                                     rows += fmt::format(
-                                        "{}#{} x_scale={:.6g} w_scale={:.6g} |out|={:.6g}; ",
-                                        i == first ? "*" : "", i, sp[2*i], sp[2*i+1],
-                                        bits_to_f(ap[i]));
+                                        "{}#{} x_scale={:.6g} w_scale={:.6g}; ",
+                                        i == first ? "*" : "", i, sp[2*i], sp[2*i+1]);
                                 }
                                 spdlog::error("[nan-retry] GEMM OPERANDS (recorded AT the "
                                               "GEMM, * = the failing one): {}— median over "

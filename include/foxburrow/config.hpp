@@ -425,6 +425,27 @@ struct DefaultsConfig {
     bool block_probe = false;
     // [defaults] arena_verify — assert arena spans never overlap a live block.
     bool arena_verify = false;
+    // [defaults] fp8_nan_trace — the NaN birthplace instrumentation.
+    //
+    // This is what names the exact promoted linear a NaN is born in, plus the
+    // per-op census inside each transformer block, the attention scan, and the
+    // scales each GEMM actually consumed. It is the only reason the fp8
+    // multilane NaN is diagnosable at all, and it is NOT free: the birthplace
+    // flags alone are two whole-tensor reductions per promoted linear (630 of
+    // them, ~28 forwards a job), on a path already measured launch-bound at 47%
+    // mean GPU utilisation. Fine for a burrow being used as a reproducer,
+    // wrong for one serving real traffic that does not need it.
+    //
+    // Off leaves the arming, the recorders and the report in place and simply
+    // does not run them, so turning it back on is an INI edit and a restart
+    // rather than a rebuild.
+    bool fp8_nan_trace = false;
+    // [defaults] fp8_nan_trace_amax — the per-layer output magnitude, on top of
+    // fp8_nan_trace. A THIRD whole-tensor reduction per promoted linear, and
+    // separate because it is the expensive half while answering the smaller
+    // question: the birthplace flag already says the output went non-finite,
+    // this only says how big it got on the way. Requires fp8_nan_trace.
+    bool fp8_nan_trace_amax = false;
     // [defaults] video_mode_dwell_ms — VIDEO STICKINESS. While a card runs a
     // video (h3/ltx) job it already excludes image; this keeps it in "video
     // mode" (refusing SDXL/anima) for this many ms AFTER the video leaves, so a

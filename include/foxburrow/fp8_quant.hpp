@@ -174,4 +174,14 @@ void amax_into(const at::Tensor& t, at::Tensor& out, int slot);
 void record_gemm_scales(const at::Tensor& x_scale, const at::Tensor& w_scale,
                         int idx, at::Tensor& out);
 
+// THE TRACE'S MASTER GATE, set once at startup from the INI.
+//
+// Every per-layer probe already sits behind NanTrace::armed, so refusing to arm
+// is what turns the whole instrument off -- the code stays, it just does not
+// run. nan_trace_amax_on() is the separate, more expensive half (a third
+// whole-tensor reduction per promoted linear) and implies the master gate.
+void set_nan_trace(bool on, bool amax) noexcept;
+[[nodiscard]] bool nan_trace_on() noexcept;
+[[nodiscard]] bool nan_trace_amax_on() noexcept;
+
 }  // namespace foxburrow::fp8

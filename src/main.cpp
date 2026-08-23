@@ -29,6 +29,7 @@
 #include "foxburrow/band_hint.hpp"
 #include "foxburrow/header_cache.hpp"
 #include "foxburrow/config.hpp"
+#include "foxburrow/fp8_quant.hpp"
 #include "foxburrow/fp8_calib_cache.hpp"
 #include "foxburrow/fp8_weight_cache.hpp"
 #include <ATen/cuda/CUDAContextLight.h>
@@ -1956,6 +1957,15 @@ int main(int argc, char** argv) {
             }
         });
         fb::set_arena_verify(ini.defaults.arena_verify);
+        // The NaN birthplace trace. Off by default: it is a reproducer's tool,
+        // not something to charge real traffic for. See config.hpp.
+        foxburrow::fp8::set_nan_trace(ini.defaults.fp8_nan_trace,
+                                      ini.defaults.fp8_nan_trace_amax);
+        if (ini.defaults.fp8_nan_trace)
+            spdlog::warn("[fp8-trace] fp8_nan_trace is ON — every promoted linear "
+                         "pays whole-tensor reductions for the NaN birthplace trace{}",
+                         ini.defaults.fp8_nan_trace_amax
+                             ? " (plus per-layer output amax)" : "");
         if (ini.defaults.arena_verify)
             spdlog::warn("[fb-arena] arena_verify is ON — every allocation is "
                          "checked against the band's live blocks. Diagnostic; "

@@ -1105,6 +1105,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.prefetch_depth_override = get_or<int>(*s, "prefetch_depth_override", c.defaults.prefetch_depth_override);
         c.defaults.block_probe             = get_or<bool>(*s, "block_probe", c.defaults.block_probe);
         c.defaults.arena_verify            = get_or<bool>(*s, "arena_verify", c.defaults.arena_verify);
+        c.defaults.fp8_nan_trace           = get_or<bool>(*s, "fp8_nan_trace", c.defaults.fp8_nan_trace);
+        c.defaults.fp8_nan_trace_amax      = get_or<bool>(*s, "fp8_nan_trace_amax", c.defaults.fp8_nan_trace_amax);
         c.defaults.video_mode_dwell_ms     = get_or<int>(*s, "video_mode_dwell_ms", c.defaults.video_mode_dwell_ms);
         c.defaults.video_oom_reclaim_ms    = get_or<int>(*s, "video_oom_reclaim_ms", c.defaults.video_oom_reclaim_ms);
         c.defaults.video_model_sticky_jobs = get_or<int>(*s, "video_model_sticky_jobs", c.defaults.video_model_sticky_jobs);

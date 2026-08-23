@@ -741,7 +741,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (tr.gemm_scale_dev.defined())
                 foxburrow::fp8::record_gemm_scales(q.x_scale, weight_scale, idx,
                                                    tr.gemm_scale_dev);
-            if (tr.gemm_amax_dev.defined())
+            // The per-layer amax of `ret` is the EXPENSIVE half -- a full
+            // reduction over every promoted linear's output, on a path already
+            // launch-bound at 47% mean GPU utilisation and already paying two
+            // whole-tensor nan_flag_first reductions per linear. Kept, behind
+            // its own INI gate (fp8_nan_trace_amax), because "how big did it
+            // get on the way" is a real question when the birthplace has
+            // already named the layer -- just not one worth charging real
+            // traffic for by default.
+            if (tr.gemm_amax_dev.defined() && foxburrow::fp8::nan_trace_amax_on())
                 foxburrow::fp8::amax_into(ret, tr.gemm_amax_dev, idx);
         }
         return ret;

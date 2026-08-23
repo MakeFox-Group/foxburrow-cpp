@@ -12,6 +12,7 @@
 #include <cuda_fp8.h>
 
 #include <cmath>
+#include <atomic>
 #include <cstdio>
 
 #include "foxburrow/cuda_arena.hpp"   // fb::stage_epoch — the scratch guard below
@@ -609,6 +610,18 @@ __global__ void record_scales_kernel(const float* __restrict__ xs,
     out[2 * idx + 1] = (ws != nullptr) ? *ws : 0.0f;
 }
 }  // namespace
+
+namespace {
+std::atomic<bool> g_nan_trace{false};
+std::atomic<bool> g_nan_trace_amax{false};
+}  // namespace
+
+void set_nan_trace(bool on, bool amax) noexcept {
+    g_nan_trace.store(on, std::memory_order_relaxed);
+    g_nan_trace_amax.store(on && amax, std::memory_order_relaxed);
+}
+bool nan_trace_on()      noexcept { return g_nan_trace.load(std::memory_order_relaxed); }
+bool nan_trace_amax_on() noexcept { return g_nan_trace_amax.load(std::memory_order_relaxed); }
 
 void record_gemm_scales(const at::Tensor& x_scale, const at::Tensor& w_scale,
                         int idx, at::Tensor& out) {

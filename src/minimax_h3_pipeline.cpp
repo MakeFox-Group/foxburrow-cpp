@@ -95,6 +95,31 @@ std::unordered_set<TenantId> h3_active(std::initializer_list<TenantId> ts) {
 // if the current layout already serves. A card whose split is already right --
 // the common case once a workload settles -- pays one comparison.
 void h3_retune_bands(torch::Device dev, std::size_t want_weights, const char* why) {
+    // DISABLED PENDING A SAFE DRAIN. The re-carve itself is sound -- it moves
+    // only the weights/middle boundary and refuses unless both bands report
+    // empty -- but `empty` is the wrong question, and that is what this got
+    // wrong.
+    //
+    // The drain below retires unpinned TENANTS, which drops the residency
+    // registration and takes Band::live() to zero. It does not follow whether
+    // anything still HOLDS the module: a DeviceCopy cached on another lane, a
+    // shared_ptr a stage has not released. Those tensors keep pointing into the
+    // span while the band says nothing lives there, so moving the boundary
+    // hands their bytes to the other band's free list and the next allocation
+    // writes over them.
+    //
+    // MEASURED, and this is exactly how it presented: an H3 dit_sample on
+    // cuda:0 beside an SDXL denoise on cuda:1, then
+    // `c10::AcceleratorError: CUDA error: an illegal memory access was
+    // encountered` out of a stream synchronize, terminating the daemon and
+    // failing 259 of 278 jobs.
+    //
+    // What it needs before it comes back: a drain that proves nothing REFERENCES
+    // the span (holders, not tenancy), or a boundary move that only ever grows
+    // the band it is taking from into virgin space.
+    (void)dev; (void)want_weights; (void)why;
+    return;
+#if 0
     if (!dev.is_cuda() || want_weights == 0) return;
     auto* arena = fb::FbCudaAllocator::instance().arena(dev.index());
     if (arena == nullptr || !arena->carved()) return;
@@ -139,6 +164,7 @@ void h3_retune_bands(torch::Device dev, std::size_t want_weights, const char* wh
     } else {
         spdlog::warn("[h3] band retune for {} refused: {}", why, rep.error);
     }
+#endif
 }
 
 void h3_ensure_vram(torch::Device dev, std::size_t need,

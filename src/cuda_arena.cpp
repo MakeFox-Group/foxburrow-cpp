@@ -2157,20 +2157,22 @@ bool Arena::big_region_begin(std::size_t bytes) noexcept {
     // in weights (dequant buffers + rings): run276 died on a 582 MiB medium
     // with 277 MiB of middle remainder and weights virgin 0.
     const std::size_t midspan = middle_.span().bytes;
-    // NOTHING HELD BACK FOR THE MEDIUM CHURN.
+    // A SHARE HELD BACK FOR THE MEDIUM CHURN, and it stays.
     //
-    // This used to keep min(midspan/2, 2816 MiB) out of the region so that
-    // sub-big allocations would still find band space. That was a reservation
-    // against a workload that had not arrived, and it scaled the wrong way: on
-    // a 7702 MiB middle it capped the region at 4886 MiB, and a 2975 MiB ask
-    // then failed with `arena_largest_free=139 MiB` -- starved by the very
-    // bytes set aside to protect it.
+    // Removing it (and letting the region serve every size class) was tried, to
+    // stop sub-big asks starving beside a region that held the band. It made
+    // the 12 GiB card CRASH: `c10::AcceleratorError: an illegal memory access
+    // was encountered` out of a stream synchronize during h3_dit_sample, twice,
+    // taking the daemon down and 217 of 278 jobs with it. With the region
+    // holding the whole middle and the weights band sized to the streaming
+    // window, there is no slack anywhere and the bump heap's recycling is being
+    // asked for something it does not survive under that pressure.
     //
-    // It is also no longer needed. The region now serves ANY size once the
-    // bands refuse (see the end of allocate), so a large region cannot starve
-    // the mediums -- they simply allocate from it, and its holes return to the
-    // heap as their stream events retire. Take the whole run.
-    const std::size_t cap     = midspan;
+    // The starvation it was meant to fix is real but is the smaller problem;
+    // whatever is wrong under full-band pressure has to be understood before
+    // the reserve comes out.
+    const std::size_t med_rsv = std::min(midspan / 2, std::size_t(2816) << 20);
+    const std::size_t cap     = midspan - med_rsv;
     // TAKE THE WHOLE BAND, not just the caller's estimate.
     //
     // `bytes` is the job's predicted activation, and sizing the claim to it
@@ -2206,21 +2208,13 @@ bool Arena::big_region_begin(std::size_t bytes) noexcept {
     {
         const std::size_t w_run = weights_.largest_free_block();
         const std::size_t m_run = middle_.largest_free_block();
-        // AS MUCH AS THE BAND CAN GIVE, not as much as the caller predicted.
-        //
-        // These were capped at align_up(bytes) -- the job's activation estimate
-        // -- so the claim stopped there and everything the band had left stayed
-        // OUTSIDE the region, where the job's own churn fragments it. Measured
-        // on the 5070: a 5383 MiB claim out of a 7494 MiB middle, and an 1811
-        // MiB ask then refused because the 2111 MiB remainder had a 176 MiB
-        // largest hole.
-        //
-        // The estimate is a floor for whether a region is worth opening at all
-        // (`want` above), not a ceiling on how much to take. Taking the run is
-        // safe because the region serves any size and recycles its holes, so
-        // unclaimed band space buys nothing that region space does not.
-        const std::size_t w_try = (w_run / kAlign) * kAlign;
-        const std::size_t m_try = std::min((m_run / kAlign) * kAlign, cap);
+        // Capped at the caller's estimate. Taking the band's whole free run
+        // instead was tried and reverted with the medium reserve above -- see
+        // that comment for the crash it caused.
+        const std::size_t w_try =
+            std::min(align_up(bytes), (w_run / kAlign) * kAlign);
+        const std::size_t m_try =
+            std::min({align_up(bytes), (m_run / kAlign) * kAlign, cap});
         const bool w_first = w_try >= m_try;
         if (w_first && w_try >= kBigTransientClass) {
             if (auto o = weights_.place(w_try, /*low=*/false)) {
@@ -3248,35 +3242,6 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         }
     }
 
-    // LAST: THE BIG REGION SERVES ANYONE, whatever the size class.
-    //
-    // The region is claimed out of the middle for the job's large transients,
-    // and on a long clip that is nearly the whole band -- 17140 MiB of a 24646
-    // MiB middle on a 20 s H3 job. Everything BELOW kBigTransientClass is then
-    // asking the leftovers for room the region is holding: measured, a 577 MiB
-    // transient refused with `arena_largest_free=255 MiB` beside
-    // `ledger_free_contig=15408 MiB`, fell through to stock, and died against
-    // 245 MiB of driver memory -- while the region it could not ask had room.
-    //
-    // The size class is a PREFERENCE about where a block is best placed, and
-    // treating it as a fence turns free memory into an OOM. Asked last, so
-    // nothing changes for a request the ladder can already serve, and only
-    // while the region is open and not closing (a closing region is handing its
-    // span back and must not take new tenants).
-    if (big_region_.bytes != 0 && !big_region_closing_) {
-        if (auto off = big_heap_.alloc(bytes)) {
-            const Span s{big_region_.base + *off, align_up(bytes)};
-            big_heap_live_[s.base] = BigLive{s.bytes, nullptr};
-            static std::atomic<std::uint64_t> n{0};
-            const auto k = n.fetch_add(1, std::memory_order_relaxed);
-            if (k < 16 || (k & 0x3FFu) == 0)
-                spdlog::info("[big-region] dev={} served a {} MiB {} ask that the "
-                             "bands refused — the region had room the size class "
-                             "would have fenced it out of",
-                             device_, bytes >> 20, lifetime_name(lt));
-            return s;
-        }
-    }
     return std::nullopt;
 }
 

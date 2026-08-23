@@ -128,6 +128,15 @@ struct NanTrace {
     // Indexed by execution order, so the report can print the failing layer
     // beside its neighbours and beside the run of normal layers.
     at::Tensor gemm_scale_dev, gemm_amax_dev;
+    // THE fp8 OPERANDS' OWN MAGNITUDES, per promoted GEMM.
+    //
+    // Splits the one question left after the hard bound was violated. e4m3 is
+    // bounded by 448 by construction, so:
+    //   |x_fp8| > 448 or |w_fp8| > 448  -> an OPERAND buffer was written into;
+    //   both <= 448 while |out| exceeds K*448^2*sx*sw -> the OUTPUT buffer was
+    //   written into after the GEMM produced it.
+    // Different bugs, different suspects. [2*idx] = x, [2*idx+1] = weight.
+    at::Tensor op_amax_dev;
     // Ten slots inside BasicTransformerBlock::forward, in execution order:
     // 0 input, 1 norm1, 2 attn1-out, 3 resid1, 4 norm2, 5 attn2-out,
     // 6 resid2, 7 norm3, 8 ff-out, 9 resid3. Counts non-finite so the census

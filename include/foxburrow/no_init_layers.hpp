@@ -767,6 +767,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // traffic for by default.
             if (tr.gemm_amax_dev.defined() && foxburrow::fp8::nan_trace_amax_on())
                 foxburrow::fp8::amax_into(ret, tr.gemm_amax_dev, idx);
+            // The operands themselves, decoded. Cheap next to the output
+            // reduction above, and it is what separates a corrupted INPUT from a
+            // corrupted OUTPUT once the arithmetic bound has been violated.
+            if (tr.op_amax_dev.defined() && foxburrow::fp8::nan_trace_amax_on()) {
+                foxburrow::fp8::amax_fp8_into(q.x_fp8,    tr.op_amax_dev, 2 * idx);
+                foxburrow::fp8::amax_fp8_into(weight_fp8, tr.op_amax_dev, 2 * idx + 1);
+            }
         }
         return ret;
     }

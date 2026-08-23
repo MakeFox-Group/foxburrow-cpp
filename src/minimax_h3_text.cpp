@@ -619,13 +619,22 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(const WeightSource& f,
     if (!src.nvfp4_weight_only && !src.int8_convrot)
         spdlog::info("[h3-text] decoder weights are {} (unquantised) — streaming via "
                      "the direct path, no dequant per layer", fmt);
-    const bool was_nvfp4 = src.nvfp4_weight_only;   // read before the move
+    const bool was_nvfp4        = src.nvfp4_weight_only;   // read before the move
+    const bool src_int8_convrot = src.int8_convrot;
     llm->set_streaming_source(std::move(src));
 
-    spdlog::info("[h3-text] LLM streaming armed on {} — {} layers, packed {}, "
+    // SAY WHAT IS ACTUALLY THERE. This was a two-way ternary on was_nvfp4, so
+    // it could only ever print "NVFP4 weight-only" or "INT8 ConvRot" -- and an
+    // unquantised build fell through to INT8, which is how the first successful
+    // bf16 run logged "packed INT8 ConvRot" one line after correctly logging
+    // "decoder weights are BF16 (unquantised)". Two lines, same load,
+    // contradicting each other.
+    const char* packed_as = was_nvfp4        ? "NVFP4 weight-only"
+                          : src_int8_convrot ? "INT8 ConvRot"
+                                             : "unquantised (direct)";
+    spdlog::info("[h3-text] LLM streaming armed on {} — {} layers, weights {}, "
                  "prefetch_depth={}",
-                 device.str(), cfg_.num_layers,
-                 was_nvfp4 ? "NVFP4 weight-only" : "INT8 ConvRot",
+                 device.str(), cfg_.num_layers, packed_as,
                  prefetch_depth > 0 ? std::to_string(prefetch_depth)
                                     : std::string("auto"));
 }

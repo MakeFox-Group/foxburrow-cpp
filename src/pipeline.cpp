@@ -1793,6 +1793,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             tr.attn_bad_dev      = at::zeros({4},  iopt);
             tr.scale_bad_dev     = at::zeros({2},  iopt);
             tr.gemm_amax_dev     = at::zeros({1024}, iopt);
+            tr.op_amax_dev       = at::zeros({2048}, iopt);
             tr.first_block_dev   = at::empty({1},  iopt);
             tr.first_block_dev.fill_(std::numeric_limits<int>::max());
             // 1024 execution slots, matching tr.reset(1024).
@@ -2078,6 +2079,41 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                                   "output buffer was corrupted."
                                                 : "an overflow is arithmetically reachable "
                                                   "for this layer.");
+                                // WHICH BUFFER. e4m3 is bounded by 448 by
+                                // construction, so an operand reading above it is
+                                // proof that buffer was written into; both within
+                                // bound, with the output past its arithmetic
+                                // limit, moves the fault to the OUTPUT buffer.
+                                if (tr.op_amax_dev.defined()) {
+                                    try {
+                                        auto oa = tr.op_amax_dev.to(at::kCPU);
+                                        const auto* op = oa.const_data_ptr<int>();
+                                        const float xa = bits_to_f(op[2*first]);
+                                        const float wa = bits_to_f(op[2*first+1]);
+                                        const bool x_bad = xa > 448.0f;
+                                        const bool w_bad = wa > 448.0f;
+                                        spdlog::error("[nan-retry] OPERAND SCAN at the failing "
+                                                      "GEMM: |x_fp8|={:.6g} |weight_fp8|={:.6g} "
+                                                      "(e4m3 max is 448). {}",
+                                                      xa, wa,
+                                                      (x_bad || w_bad)
+                                                        ? (x_bad && w_bad
+                                                             ? "BOTH OPERANDS ARE OUT OF RANGE — "
+                                                               "their buffers were written into."
+                                                             : (x_bad
+                                                                  ? "THE ACTIVATION is out of "
+                                                                    "range — x_fp8's buffer was "
+                                                                    "written into (it is shared "
+                                                                    "across to_q/to_k/to_v)."
+                                                                  : "THE WEIGHT is out of range — "
+                                                                    "weight_fp8's buffer was "
+                                                                    "written into."))
+                                                        : "both operands are IN RANGE, so the "
+                                                          "inputs were valid fp8 and the OUTPUT "
+                                                          "BUFFER was corrupted after the GEMM "
+                                                          "wrote it.");
+                                    } catch (...) {}
+                                }
                             } catch (...) {}
                         }
                     } else {

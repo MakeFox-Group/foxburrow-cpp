@@ -398,6 +398,26 @@ public:
     // and drops it. Nothing is kept open, and nothing pins the file.
     std::filesystem::path stream_path_;
     std::shared_ptr<const Weights> stream_host_;
+    // Cumulative streaming-H2D meter. Atomic because load_block runs on the
+    // prefetcher's thread as well as the forward's.
+    //
+    // COPY SEMANTICS SPELLED OUT: torch::nn::Cloneable assigns the whole impl
+    // (`static_cast<Derived&>(*this) = *clone`), and a bare std::atomic member
+    // deletes the implicit copy-assign, which would take MinimaxH3DiTImpl's
+    // with it. Counters are diagnostics, so a clone simply starts its own
+    // tally -- copying the values is fine and reset would be too.
+    struct StreamH2D {
+        std::atomic<std::uint64_t> blocks{0}, bytes{0}, micros{0};
+        StreamH2D() = default;
+        StreamH2D(const StreamH2D& o) { *this = o; }
+        StreamH2D& operator=(const StreamH2D& o) {
+            blocks.store(o.blocks.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            bytes .store(o.bytes .load(std::memory_order_relaxed), std::memory_order_relaxed);
+            micros.store(o.micros.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return *this;
+        }
+    };
+    StreamH2D stream_h2d_;
     // shared_ptr, not unique_ptr: Cloneable requires the impl to be
     // copy-assignable and a unique_ptr member deletes that outright.
     std::shared_ptr<class BlockPrefetcher> prefetch_;

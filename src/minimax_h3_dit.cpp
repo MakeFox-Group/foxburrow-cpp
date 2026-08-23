@@ -1492,8 +1492,29 @@ void MinimaxH3DiTImpl::load_block(int i) {
     const std::string p = "blocks." + std::to_string(i) + ".";
     auto& b = blocks_[static_cast<std::size_t>(i)];
 
+    // THE STREAMING PATH'S OWN LINK METER.
+    //
+    // This is the H2D that matters for HQ: a checkpoint too large to sit
+    // resident re-crosses the bus EVERY step, so on a 38 GiB DiT the whole job
+    // is paced by it. Nothing measured it. The copies below are plain ATen
+    // `.to(device_)`, so they appear in neither the PinnedStagingRing census nor
+    // any per-component load line -- the census recorded literally zero bytes
+    // across a full 20-step HQ sample.
+    //
+    // And the obvious substitute is wrong: dividing streamed bytes by sample
+    // wall-clock gives an EFFECTIVE rate (6.75 GB/s on the run that prompted
+    // this), not a link rate, because the prefetcher deliberately overlaps
+    // these copies with compute. Only timing the copies themselves separates
+    // "the link is slow" from "the link is busy while the GPU works".
+    const auto blk_t0 = std::chrono::steady_clock::now();
+    std::size_t blk_bytes = 0;
+
     auto put_one = [&](nn::Linear& l, const std::string& base) {
         l->debug_name = base;
+        for (const char* sfx : {".weight", ".weight_scale", ".weight_scale_2",
+                                ".weight_s_rel", ".weight_s_channel",
+                                ".weight_codebook"})
+            if (auto e = f.get(base + sfx)) blk_bytes += e->bytes;
         auto we  = f.get(base + ".weight");
         auto se  = f.get(base + ".weight_scale");
         auto se2 = f.get(base + ".weight_scale_2");
@@ -1545,6 +1566,35 @@ void MinimaxH3DiTImpl::load_block(int i) {
     put_one(b->attn->out_proj, p + "attn.out_proj");
     put_one(b->mlp->fc1,       p + "mlp.fc1");
     put_one(b->mlp->fc2,       p + "mlp.fc2");
+
+    // `.to(device_)` is SYNCHRONOUS, so by here the block's bytes have landed
+    // and the interval really is this block's transfer -- no stream sync needed
+    // to make the number honest.
+    {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - blk_t0).count();
+        auto& acc = stream_h2d_;
+        const auto n = acc.blocks.fetch_add(1, std::memory_order_relaxed) + 1;
+        acc.bytes.fetch_add(blk_bytes, std::memory_order_relaxed);
+        acc.micros.fetch_add(static_cast<std::uint64_t>(ms * 1000.0),
+                             std::memory_order_relaxed);
+        // Once per 50 blocks -- one DiT's worth, i.e. roughly one step.
+        if (n % 50 == 0) {
+            const double mib = acc.bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
+            const double sec = acc.micros.load(std::memory_order_relaxed) / 1e6;
+            const double gbps = sec > 0.0 ? (mib * 1048576.0 / 1e9) / sec : 0.0;
+            const double ceil_ = device_.is_cuda()
+                ? PcieTopology::instance().leaf_achievable_bpms(device_.index()) * 1000.0 / 1e9
+                : 0.0;
+            spdlog::info("[minimax-h3] STREAM H2D: {} blocks, {:.0f} MiB in {:.1f} s "
+                         "= {:.2f} GB/s{} (source: {})",
+                         n, mib, sec, gbps,
+                         ceil_ > 0.0 ? fmt::format(" [{:.0f}% of {:.2f} link]",
+                                                   100.0 * gbps / ceil_, ceil_)
+                                     : std::string{},
+                         stream_host_ ? "pinned host master" : "FILE (no master!)");
+        }
+    }
 }
 
 // Drop a block's streamed weights. Re-seats to ZERO-ELEMENT tensors of the same

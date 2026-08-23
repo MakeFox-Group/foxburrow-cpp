@@ -1050,7 +1050,14 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // Sized to exactly two, the band came back `1936/1945 MiB live`
                 // and the next 55 MiB block had nowhere to land while the
                 // middle was fully committed to the activation.
-                dit_band_bytes = (file_bytes - blocks_bytes) + per_block * 3;
+                // FOUR blocks, not three. Three is the steady-state census --
+                // sampling, in flight, retiring -- but a block is not one
+                // allocation: the loader places the weight, its scale and its
+                // rotation separately, so the band sees pieces of a fourth
+                // while the third is still being assembled. Sized to three, the
+                // band came back full at `1943/2153 MiB live` and a 55 MiB
+                // piece had nowhere to go while 6.2 GiB sat free in the region.
+                dit_band_bytes = (file_bytes - blocks_bytes) + per_block * 4;
             }
         }
         // Shape the card for the DiT phase, again from the file itself. The

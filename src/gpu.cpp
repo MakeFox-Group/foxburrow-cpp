@@ -947,8 +947,17 @@ inline std::int64_t steady_now_ms() {
 void Gpu::mark_video_active() {
     last_video_ms_.store(steady_now_ms(), std::memory_order_relaxed);
 }
+void Gpu::note_video_streamed(bool streamed) {
+    last_video_streamed_.store(streamed, std::memory_order_relaxed);
+}
 bool Gpu::in_video_dwell(int dwell_ms) const {
     if (dwell_ms <= 0) return false;
+    // NOTHING WARM TO HOLD THE CARD FOR. The dwell buys the next video job a
+    // card whose weights are still resident; a streamed DiT leaves only its
+    // residue, and its blocks come over the bus every step regardless. Holding
+    // the gap open then denies an image job a slot it could have used and
+    // hands the next video job exactly what it would have had anyway.
+    if (last_video_streamed_.load(std::memory_order_relaxed)) return false;
     const std::int64_t last = last_video_ms_.load(std::memory_order_relaxed);
     if (last == 0) return false;
     return (steady_now_ms() - last) < static_cast<std::int64_t>(dwell_ms);

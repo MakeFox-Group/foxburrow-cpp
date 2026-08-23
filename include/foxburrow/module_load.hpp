@@ -17,6 +17,7 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/gpus.hpp"             // note_video_streamed — the dwell needs the stream decision
 #include "foxburrow/pcie_topology.hpp"    // leaf_achievable_bpms — the link rate to judge against
 #include "foxburrow/residency.hpp"        // residency_of — evict for real before commit_fill
 #include "foxburrow/runtime_tuning.hpp"   // stream_always, the debugging override
@@ -484,6 +485,11 @@ void load_module_from_weights(Module& m,
                  kResidentActivationShareNum * 100 / kResidentActivationShareDen, scratch >> 20,
                  resident ? "RESIDENT" : "STREAM",
                  (!resident && fit.fits_ever) ? " (activation would crowd the scratch band)" : "");
+    // TELL THE CARD, so the video-mode dwell knows whether it is protecting
+    // anything. This is the one place the answer is known, and every video
+    // family routes its DiT through here.
+    if (dev.is_cuda() && Gpus::initialised())
+        Gpus::instance().card(dev.index()).note_video_streamed(!resident);
     return !resident;
 }
 

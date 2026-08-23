@@ -280,6 +280,19 @@ public:
     // written on the scheduler + runner threads.
     void        mark_video_active();
     [[nodiscard]] bool in_video_dwell(int dwell_ms) const;
+    // WHETHER THE LAST VIDEO DiT ON THIS CARD WAS STREAMED.
+    //
+    // The dwell exists to protect HOT WEIGHTS: it holds the gap between two
+    // queued video jobs so an image job cannot grab the card, load a UNet and
+    // fragment the arena before the next video lands on a still-warm one. A
+    // streamed DiT has nothing warm to protect -- what stays resident is the
+    // ~1.6 GiB residue, and every block crosses the bus per step whether or not
+    // the card was held. Holding it then costs an image job its slot and buys
+    // the next video job nothing.
+    //
+    // Set by the family's stream/resident decision, which is the only place
+    // that knows; read by the dwell.
+    void        note_video_streamed(bool streamed);
     // Is this exact MODEL already held by another job? Model identity includes
     // the LoRA-stack signature, so a baked stack is a DIFFERENT model from the
     // clean checkpoint (a fused UNet is its own ~5 GiB) while two clean jobs on
@@ -660,6 +673,7 @@ private:
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<std::int64_t> last_video_ms_{0};    // steady-clock ms of last video stage on this card (video-mode dwell)
+    std::atomic<bool> last_video_streamed_{false};  // see note_video_streamed — a streamed DiT leaves nothing to hold the card for
     // Accept-time whole-job commitments (see commit_job). Its own mutex: the
     // admission path reads it while holding nothing else, and it must not
     // serialise against the residency lock.

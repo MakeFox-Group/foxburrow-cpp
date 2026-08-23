@@ -323,9 +323,26 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
             // mode for the dwell so an image job can't grab it in the gap and
             // re-fragment it before the next queued video lands. Refresh the
             // stamp while video is committed; honour it while it decays.
+            // THE DWELL NO LONGER HOLDS A NON-VIDEO JOB OUT.
+            //
+            // Its only effect was to keep `has_video` true for a while after
+            // the video left, which rejects image work -- buying the next video
+            // job a card whose models are still warm and whose arena the image
+            // job has not fragmented.
+            //
+            // Two reasons that is the wrong trade. The card is only warm if the
+            // DiT was RESIDENT; a streamed one leaves ~1.6 GiB of residue and
+            // pulls every block over the bus per step regardless, so there is
+            // nothing to keep. And the scarcity runs the other way from the
+            // intuition: video-capable burrows are rare, SDXL burrows are not,
+            // so an SDXL job that reaches this card has already failed to find
+            // one of the many places it would rather be -- refusing it here
+            // idles a card for 1.5 s to protect a warmth that may not exist
+            // (owner, 2026-08-23).
+            //
+            // The stamp still happens: mark_video_active feeds the wedged-video
+            // drain path, which is a different question from this one.
             if (has_video) card.mark_video_active();
-            else if (card.in_video_dwell(foxburrow::runtime_tuning().video_mode_dwell_ms))
-                has_video = true;
             if (inc_video && has_big_image) {
                 spdlog::info("[co-residency] reject VIDEO job {} on cuda:{} — card "
                              "holds big-image work; a video DiT needs a dedicated "

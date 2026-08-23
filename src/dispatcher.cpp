@@ -2640,9 +2640,13 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
         // into the gap between two video jobs. Don't refresh the stamp here — the
         // advertisement path runs far more often than a stage does; refreshing is
         // the admission/placement path's job.
-        if (!card_has_video
-            && card.in_video_dwell(foxburrow::runtime_tuning().video_mode_dwell_ms))
-            card_has_video = true;
+        // The dwell no longer advertises the card as video-occupied after the
+        // job has left -- see co_resident_admit for why. Withholding an image
+        // slot for 1.5 s protects a warm model that a streamed DiT never left
+        // behind, and it withholds it from the family that has the FEWEST
+        // alternatives on this fleet: video burrows are rare, SDXL burrows are
+        // not, so an SDXL job arriving here has already exhausted the places it
+        // would rather be.
 
         std::vector<std::string> caps;
         for (const auto& cap : foxburrow::slot_capabilities()) {

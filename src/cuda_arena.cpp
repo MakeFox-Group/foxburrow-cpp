@@ -3211,6 +3211,36 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             }
         }
     }
+
+    // LAST: THE BIG REGION SERVES ANYONE, whatever the size class.
+    //
+    // The region is claimed out of the middle for the job's large transients,
+    // and on a long clip that is nearly the whole band -- 17140 MiB of a 24646
+    // MiB middle on a 20 s H3 job. Everything BELOW kBigTransientClass is then
+    // asking the leftovers for room the region is holding: measured, a 577 MiB
+    // transient refused with `arena_largest_free=255 MiB` beside
+    // `ledger_free_contig=15408 MiB`, fell through to stock, and died against
+    // 245 MiB of driver memory -- while the region it could not ask had room.
+    //
+    // The size class is a PREFERENCE about where a block is best placed, and
+    // treating it as a fence turns free memory into an OOM. Asked last, so
+    // nothing changes for a request the ladder can already serve, and only
+    // while the region is open and not closing (a closing region is handing its
+    // span back and must not take new tenants).
+    if (big_region_.bytes != 0 && !big_region_closing_) {
+        if (auto off = big_heap_.alloc(bytes)) {
+            const Span s{big_region_.base + *off, align_up(bytes)};
+            big_heap_live_[s.base] = BigLive{s.bytes, nullptr};
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 16 || (k & 0x3FFu) == 0)
+                spdlog::info("[big-region] dev={} served a {} MiB {} ask that the "
+                             "bands refused — the region had room the size class "
+                             "would have fenced it out of",
+                             device_, bytes >> 20, lifetime_name(lt));
+            return s;
+        }
+    }
     return std::nullopt;
 }
 

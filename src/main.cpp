@@ -835,6 +835,7 @@ int main(int argc, char** argv) {
             rt.thermal_trace_path           = ini.defaults.thermal_trace;
             rt.always_stream                = ini.defaults.always_stream;
             rt.h3_text_encoder              = ini.minimax_h3.text_encoder;
+            rt.h3_dit                       = ini.minimax_h3.dit;
             rt.h3_sage                      = ini.minimax_h3.sage;
             rt.h3_sage3                     = ini.minimax_h3.sage3;
             rt.ltx_sage                     = ini.ltx.sage;

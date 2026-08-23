@@ -1164,6 +1164,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     if (auto* s = find_section(ini, "minimax_h3")) {
         c.minimax_h3.text_encoder =
             get_or<std::string>(*s, "text_encoder", c.minimax_h3.text_encoder);
+        c.minimax_h3.dit = get_or<std::string>(*s, "dit", c.minimax_h3.dit);
         c.minimax_h3.sage = get_or<bool>(*s, "sage", c.minimax_h3.sage);
         c.minimax_h3.sage3 = get_or<bool>(*s, "sage3", c.minimax_h3.sage3);
         c.minimax_h3.text_cache_entries =

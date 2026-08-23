@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_set>
@@ -285,7 +286,10 @@ torch::Tensor h3_randn(at::IntArrayRef shape, std::int64_t seed, torch::Device d
 void set_h3_dir(const std::filesystem::path& p) { if (!p.empty()) g_h3_dir = p; }
 std::filesystem::path h3_dir() { return g_h3_dir; }
 std::filesystem::path h3_dit_path() {
-    return g_h3_dir / "minimax_h3_fl2va_pruned_nvfp4.safetensors";
+    // [minimax_h3] dit. Was a hardcoded nvfp4 filename that prod no longer
+    // selects -- and this path feeds h3_measured_keep_bytes(), so the ledger's
+    // keep-reserve was sized from a file no job loads.
+    return g_h3_dir / runtime_tuning().h3_dit;
 }
 std::filesystem::path h3_text_dir() { return g_h3_dir / "text_encoders"; }
 std::filesystem::path h3_text_path() {
@@ -412,17 +416,29 @@ void h3_text_emb_store(const std::string& key, const torch::Tensor& states,
 // reservation from what a previous clip of the same shape happened to need.
 
 std::size_t h3_measured_keep_bytes(bool fp4_cores) {
+    // MEMOISED PER (card-class, DiT FILE), not per card-class alone.
+    //
+    // The memo was `static std::size_t memo[2]` keyed only on fp4_cores, so the
+    // FIRST measurement taken in a process was returned forever. That was
+    // harmless while one hardcoded checkpoint existed and is not now: FAST and
+    // HIGH select different builds (w4a8 ~11.8 GiB against a bf16 ~37.5 GiB),
+    // and whichever ran first would have set the keep-reserve for both. Costing
+    // a 37.5 GiB DiT as 11.8 is the under-declaration this file warns about.
+    //
+    // Keyed on the resolved path so a config change or a per-quality build gets
+    // its own entry, and the map is tiny (one per installed checkpoint).
     static std::mutex m;
-    static std::size_t memo[2] = {0, 0};
-    const int idx = fp4_cores ? 1 : 0;
+    static std::map<std::string, std::size_t> memo;
+    const auto dit_path = h3_dit_path();
+    const std::string key = (fp4_cores ? "fp4:" : "dq:") + dit_path.string();
     std::lock_guard<std::mutex> lk(m);
-    if (memo[idx]) return memo[idx];
+    if (auto it = memo.find(key); it != memo.end()) return it->second;
     std::size_t total = 0;
     try {
         // The DiT is the one component whose size depends on the card: NVFP4
         // stays packed only where there are fp4 tensor cores, and dequantising
         // fp4 makes it BIGGER, not smaller.
-        auto dit = SafetensorsFile::open_header(h3_dit_path());
+        auto dit = SafetensorsFile::open_header(dit_path);
         const std::size_t packed = dit->sum_bytes_with_prefix("");
         total += fp4_cores ? packed : packed * 4;
         total += h3_text_resident_bytes(torch::Device(torch::kCUDA, 0));
@@ -432,7 +448,12 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores) {
         spdlog::debug("[h3] measured keep unavailable ({}); using constants", e.what());
         return 0;
     }
-    memo[idx] = total;
+    // SAY WHAT WAS MEASURED. The number decides what the ledger evicts, and
+    // "which file did it read" was previously unanswerable from the log.
+    spdlog::info("[h3] measured keep-reserve {} MiB from '{}' ({} cores)",
+                 total >> 20, dit_path.filename().string(),
+                 fp4_cores ? "fp4" : "dequant");
+    memo[key] = total;
     return total;
 }
 

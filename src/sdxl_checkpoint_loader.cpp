@@ -232,7 +232,31 @@ SDXLCheckpoint load_sdxl_checkpoint(
             // to prefetch_data above). Per-tensor lock contention inside
             // SafetensorsFile is negligible since each thread hits a
             // different key.
+            // PINNED AND OWNING -- the bag is a sysRAM cache pool entry.
+            //
+            // materialize_ready() returns a VIEW into the file's data section
+            // when the dtype already matches, so inserting it straight into the
+            // bag did two wrong things at once: the bag's bytes were pageable
+            // (every later H2D had to be staged instead of DMA'd) and the bag
+            // held the FILE alive to back those views.
+            //
+            // It is the path that feeds CLIP, and the numbers said so plainly.
+            // Once the fp8 UNet pool and the module-captured VAE were pinned
+            // they hit 13.44 and 12.87 GB/s on a 15.76 GB/s link, while CLIP-G
+            // and CLIP-L stayed at 4.37 and 2.96 -- same card, same ring, the
+            // only difference being that their bytes were still pageable views.
+            //
+            // pin_memory() copies into page-locked memory the bag owns, so the
+            // file is released with the loader and nothing downstream touches
+            // it again.
             torch::Tensor ready = file->materialize_ready(key, target_dtype);
+            try {
+                ready = ready.pin_memory();
+            } catch (const std::exception&) {
+                // Pinned memory is finite. clone() still OWNS its bytes, so the
+                // file is released either way; only the DMA is slower.
+                ready = ready.clone();
+            }
             const auto t1 = clk::now();
             const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
             const std::size_t nb = static_cast<std::size_t>(ready.nbytes());

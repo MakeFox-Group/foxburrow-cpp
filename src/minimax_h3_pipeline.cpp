@@ -1682,6 +1682,24 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     const SharedModuleGuard _lk(dit_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*dit, device_);
 
+    // THE REGION IS CLAIMED HERE, BEFORE ANY SAMPLING-SIDE CHURN.
+    //
+    // It used to open further down, after refine_text and the noise draws,
+    // under a comment saying it was taken "while the middle is still one run".
+    // It was not: refine_text runs the token refiner, whose transients are
+    // ordinary middle-band allocations, and they leave the band in pieces. On
+    // the 12 GiB 5070 the middle was down to a 52 MiB largest hole with 6.5 GiB
+    // free by the time the claim was attempted, so it could not be placed at
+    // all -- and every subsequent big ask then failed against the same
+    // scattered band, which is precisely the disease the region exists to cure.
+    //
+    // Opened before the first sampling allocation, the claim finds the run it
+    // needs. Everything after it -- refiner churn included -- allocates from
+    // the region, which recycles its holes as their stream events retire.
+    std::optional<fb::BigTransientRegion> _big_region;
+    if (device_.is_cuda() && job_activation_bytes_ > 0)
+        _big_region.emplace(device_.index(), job_activation_bytes_);
+
     auto text = dit->refine_text(text_states[0].to(dtype_));
 
     const std::int64_t seed = req.seed;
@@ -1693,23 +1711,6 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                         seed + 1, device_);
     _setup_w.reset();   // sampling churn below stays Transient
 
-    // ELASTIC BIG-TRANSIENT REGION for the sampling loop: one contiguous
-    // claim, taken NOW while the middle is still one run, serves every
-    // >=1 GiB per-step transient for this job (see Arena::big_region_begin
-    // -- the permanent fix for the 44k-token fragmentation refusals).
-    // +512 MiB of slack over the computed activation estimate; the arena
-    // clamps to what the middle can spare and falls back to old behavior
-    // if it cannot place at all.
-    // (Re-enabled 2026-08-16: the "ledger poisoning" the earlier disable
-    // blamed reproduced identically WITH the region off -- run270 refused a
-    // 3123 MiB ask at 2696 MiB largest hole with 16.5 GiB free across the
-    // bands -- so the refusals were live-block fragmentation all along, the
-    // exact disease the region cures. The placement book stays shadow-mode
-    // (advisory); region-vs-book divergence is tracked, not enforced.)
-    std::optional<fb::BigTransientRegion> _big_region;
-    if (device_.is_cuda() && job_activation_bytes_ > 0)
-        _big_region.emplace(device_.index(),
-                            job_activation_bytes_ + (std::size_t(512) << 20));
 
 
     // FIXED SHIFT, 12/3, at every step count -- with or without a LoRA.

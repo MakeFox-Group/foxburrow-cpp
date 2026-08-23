@@ -70,12 +70,18 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
         // after which a STANDING refusal like a denied capability can never get
         // a line, which is the case the log is most needed for. Keyed so every
         // distinct (reason, stage) pair is guaranteed its first report.
+        // KEYED ON THE CARD TOO. Without the gpu index, the first card to
+        // refuse for a given (reason, stage) consumed the report and every
+        // other card's refusal for the same reason was silently rate-limited
+        // away -- so a job that could not be placed ANYWHERE looked like one
+        // card declining it. That is the exact question this line exists to
+        // answer.
         static std::mutex seen_mu;
-        static std::set<std::pair<std::string, std::string>> seen;
+        static std::set<std::tuple<int, std::string, std::string>> seen;
         bool first_of_kind = false;
         {
             std::lock_guard<std::mutex> lk(seen_mu);
-            first_of_kind = seen.emplace(why, std::string(s.op_tag())).second;
+            first_of_kind = seen.emplace(gpu_index, why, std::string(s.op_tag())).second;
         }
         static std::atomic<std::uint64_t> n{0};
         const auto k = first_of_kind ? 0u : n.fetch_add(1, std::memory_order_relaxed) + 1u;

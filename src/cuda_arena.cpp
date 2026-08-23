@@ -2171,6 +2171,19 @@ bool Arena::big_region_begin(std::size_t bytes) noexcept {
     // the mediums -- they simply allocate from it, and its holes return to the
     // heap as their stream events retire. Take the whole run.
     const std::size_t cap     = midspan;
+    // TAKE THE WHOLE BAND, not just the caller's estimate.
+    //
+    // `bytes` is the job's predicted activation, and sizing the claim to it
+    // leaves the remainder of the middle outside the region -- where it is
+    // fragmented by the same churn the region exists to contain. Measured on
+    // the 5070: a 5383 MiB claim out of a 7494 MiB middle, then an 1811 MiB ask
+    // refused because the 2111 MiB left over had a 176 MiB largest hole.
+    //
+    // Taking everything is only correct because the region is no longer a
+    // big-only allocator: it serves any size the bands refuse and recycles its
+    // holes as their stream events retire, so a job's whole transient
+    // population can live in it. `cap` is the band, and place() below still
+    // decides what can actually be claimed.
     std::size_t want = std::min(align_up(bytes), cap);
     if (want < kBigTransientClass) return false;
     // Settle anything parked, then take the region from whichever band can
@@ -2193,10 +2206,21 @@ bool Arena::big_region_begin(std::size_t bytes) noexcept {
     {
         const std::size_t w_run = weights_.largest_free_block();
         const std::size_t m_run = middle_.largest_free_block();
-        const std::size_t w_try =
-            std::min(align_up(bytes), (w_run / kAlign) * kAlign);
-        const std::size_t m_try =
-            std::min({align_up(bytes), (m_run / kAlign) * kAlign, cap});
+        // AS MUCH AS THE BAND CAN GIVE, not as much as the caller predicted.
+        //
+        // These were capped at align_up(bytes) -- the job's activation estimate
+        // -- so the claim stopped there and everything the band had left stayed
+        // OUTSIDE the region, where the job's own churn fragments it. Measured
+        // on the 5070: a 5383 MiB claim out of a 7494 MiB middle, and an 1811
+        // MiB ask then refused because the 2111 MiB remainder had a 176 MiB
+        // largest hole.
+        //
+        // The estimate is a floor for whether a region is worth opening at all
+        // (`want` above), not a ceiling on how much to take. Taking the run is
+        // safe because the region serves any size and recycles its holes, so
+        // unclaimed band space buys nothing that region space does not.
+        const std::size_t w_try = (w_run / kAlign) * kAlign;
+        const std::size_t m_try = std::min((m_run / kAlign) * kAlign, cap);
         const bool w_first = w_try >= m_try;
         if (w_first && w_try >= kBigTransientClass) {
             if (auto o = weights_.place(w_try, /*low=*/false)) {

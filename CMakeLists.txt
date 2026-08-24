@@ -503,6 +503,19 @@ target_compile_options(layout_check PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
+# hole_evict_check — acceptance for Arena::plan_hole_evictions. HOST-ONLY:
+# fabricated span, no CUDA context. Default target, same reasoning as
+# layout_check.
+add_executable(hole_evict_check tools/hole_evict_check.cpp)
+target_link_libraries(hole_evict_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(hole_evict_check PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
 # st_roundtrip — acceptance for the safetensors writer, read back through the
 # tree's own reader. HOST-ONLY, default target, same reasoning as layout_check.
 add_executable(st_roundtrip tools/st_roundtrip.cpp)

@@ -302,6 +302,12 @@ public:
     // how big a contiguous run would it become" -- which is the question a
     // victim choice should ask when the reason for evicting is that no run is
     // left, not that the card is out of bytes.
+    // Address-ordered FREE runs, absolute addresses, virgin frontier included
+    // as one trailing run. Feeds hole-targeted eviction planning: the question
+    // there is not "how much is free" but "where the free bytes SIT", which no
+    // aggregate above can answer.
+    void free_atoms(std::vector<std::pair<std::uintptr_t, std::size_t>>& out) const;
+
     [[nodiscard]] std::size_t free_adjacent(std::uintptr_t base,
                                             std::size_t bytes) const noexcept;
 
@@ -1126,6 +1132,30 @@ public:
     // and frees tensors, which re-enters deallocate -- and then call
     // reap_free_slots() and retry.
     [[nodiscard]] std::vector<std::string> plan_reclaim(std::size_t bytes) const;
+
+    // HOLE-TARGETED eviction plan: the tenants whose eviction extends existing
+    // free runs into ONE contiguous hole of at least `bytes`, chosen to evict
+    // the fewest bytes over all such windows.
+    //
+    // plan_reclaim answers "whose eviction covers the DEFICIT" and is blind to
+    // WHERE the freed bytes land; under fragmentation it frees scraps that
+    // never coalesce and the retry still misses. Measured (2026-08-23,
+    // maltose): ask=2305 MiB refused with largest_free=2292 — 13 MiB short —
+    // then a stock OOM, with idle tenants sitting directly beside the hole.
+    // This plan is the contiguity-aware complement: it walks the middle band's
+    // address-ordered free runs and the unpinned slots between them, and names
+    // the cheapest set of neighbours that turns a too-small hole into a
+    // fitting one.
+    //
+    // Windows are confined to the MIDDLE band's span: a hole straddling the
+    // weights/middle boundary cannot be served by either band's allocate, so
+    // planning across it would evict for a hole no request can use. Returns
+    // empty when no window works (a live transient or pinned slot interrupts
+    // every candidate run) or when a pure-free window already fits (nothing to
+    // evict — the miss is not a contiguity miss). Same locking contract as
+    // plan_reclaim: hooks run OUTSIDE the lock, then reap_free_slots() and
+    // retry.
+    [[nodiscard]] std::vector<std::string> plan_hole_evictions(std::size_t bytes) const;
 
     // Pin/unpin a slot by its occupant. A pinned slot refuses refill and is
     // never named by plan_reclaim -- which is what makes "evict, then fill" safe

@@ -1260,12 +1260,55 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                         ++retired;
                         freed_est += bytes;
                     };
+                    // CONTIGUITY FIRST: ask the arena WHERE the hole should be
+                    // before asking anyone how many bytes to free. The
+                    // size-ordered cover below frees the cheapest BYTES, and
+                    // under fragmentation those bytes land as scraps that never
+                    // coalesce -- measured 2026-08-23: ask=2305 MiB refused at
+                    // largest_free=2292 (13 MiB short), ask=481 at 472 (9
+                    // short), each ending in a stock OOM with idle tenants
+                    // sitting directly beside the hole. plan_hole_evictions
+                    // names the neighbours whose eviction merges an existing
+                    // run into one fitting hole, at minimal evicted bytes; it
+                    // returns empty when the miss is not a contiguity miss,
+                    // and the ladder below proceeds unchanged.
+                    bool hole_fired = false;
+                    if (const auto hole = a->plan_hole_evictions(n);
+                        !hole.empty()) {
+                        std::size_t hole_bytes = 0;
+                        const std::size_t before = retired;
+                        for (const auto& v : hole) {
+                            const std::size_t sz = a->slot_bytes_for_tenant(v);
+                            take(v, sz);
+                            hole_bytes += sz;
+                        }
+                        // Fired only if at least one victim was ACCEPTED --
+                        // a fully-declined plan leaves the hole unmerged, and
+                        // the generic cover below must then still run.
+                        hole_fired = retired > before;
+                        if (hole_fired)
+                            spdlog::info("[fb-alloc] dev={} hole-evict: {} "
+                                         "neighbour(s) ({} MiB) named to open "
+                                         "a contiguous run for a {} MiB ask",
+                                         dev, hole.size(), hole_bytes >> 20,
+                                         n >> 20);
+                    }
                     // Cheapest cover over EVERY evictable tenant (see
                     // reclaim_order), each victim CREDITED at its real size --
                     // the slot-only first pass used to be credited zero, so it
                     // always fell through and evicted more. plan_reclaim stays
                     // as the fallback for a slot no residency row names.
-                    {
+                    //
+                    // SKIPPED when the hole plan fired: the hole's victims can
+                    // sum to far less than the ask (13 MiB of neighbour for a
+                    // 2305 MiB hole), so the freed_est test below would judge
+                    // the reclaim short and mass-evict by size -- the exact
+                    // fragmentation-blind behaviour the hole plan exists to
+                    // replace. The retry after reap decides; if the hole
+                    // somehow still misses, the settle ladder and the runner
+                    // backstop remain behind it, same as before this pass
+                    // existed.
+                    if (!hole_fired) {
                         std::vector<std::pair<std::string, std::size_t>> all;
                         list_evictable(dev, all);
                         for (const auto& [name, bytes] : reclaim_order(std::move(all), n)) {
@@ -1273,7 +1316,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                             take(name, bytes);
                         }
                     }
-                    if (freed_est < n)
+                    if (!hole_fired && freed_est < n)
                         for (const auto& v : a->plan_reclaim(n)) {
                             if (freed_est >= n) break;
                             take(v, a->slot_bytes_for_tenant(v));

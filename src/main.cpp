@@ -2139,10 +2139,23 @@ int main(int argc, char** argv) {
             }
             if (total_b <= free_b + carve) continue;
             const std::size_t measured = total_b - free_b - carve;
-            g.raise_ctx_overhead(measured);
+            // The PERSISTED overhead too, not just this instant's measurement.
+            // carve_all already shrank the carve by the previous run's
+            // high-water (ctx_overhead_get) — but this model didn't know
+            // that, so once the context grew into the space deliberately
+            // left for it, the drift watchdog warned about the very bytes
+            // the reserve exists to hold: 333 bogus [error] FOREIGN DRIFT
+            // lines in one 90-minute window on a boot whose driver floor
+            // was actually HEALTHY (min-free 177 MiB, zero CUDA errors).
+            // Model and carve must count the same reserve or the watchdog
+            // cries wolf exactly when the fix works.
+            const std::size_t persisted = foxburrow::ctx_overhead_get(
+                foxburrow::cuda_uuid_string(d));
+            g.raise_ctx_overhead(std::max(measured, persisted));
             spdlog::info("gpu[cuda:{}] post-warm reserve re-anchor: {} MiB "
-                         "driver-side outside the carve (ctx+cubins+plans)",
-                         d, measured >> 20);
+                         "driver-side outside the carve (ctx+cubins+plans), "
+                         "persisted high-water {} MiB — model takes the max",
+                         d, measured >> 20, persisted >> 20);
         }
     }
 

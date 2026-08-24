@@ -1318,6 +1318,23 @@ void GpuRunner::loop() {
                 if (!is_oom(e)) {
                     spdlog::error("[gpu-{}] runner: work failed: {}",
                                   lane_.index(), e.what());
+                    // CUDA-CLASS FAILURES ONLY. The first cut fired on every
+                    // non-OOM exception and printed cudaMalloc advice under a
+                    // plain user-input validation error ("invalid sampler
+                    // 'er_sde'", 08:31 the same morning) — a forensics line
+                    // that misleads is worse than none. A validation error's
+                    // memory state is noise; a CUDA/cuBLAS/cuDNN error's is
+                    // the whole point.
+                    const bool cuda_class =
+                        std::string_view(e.what()).find("CUDA") !=
+                            std::string_view::npos ||
+                        std::string_view(e.what()).find("cuda") !=
+                            std::string_view::npos ||
+                        std::string_view(e.what()).find("CUBLAS") !=
+                            std::string_view::npos ||
+                        std::string_view(e.what()).find("cuDNN") !=
+                            std::string_view::npos;
+                    if (cuda_class) {
                     // FAILURE-INSTANT FORENSICS (2026-08-24 cublas bursts).
                     // CUBLAS_STATUS_INTERNAL_ERROR / "unknown error" from a
                     // GEMM is very often a DRIVER-side cudaMalloc failing
@@ -1351,6 +1368,7 @@ void GpuRunner::loop() {
                                       "itself failed: {}",
                                       lane_.index(), fe.what());
                     }
+                    }   // cuda_class
                 }
                 // UNRECOVERABLE OOM on a STAGE: re-pool it rather than cascade-failing the
                 // job. In-place retry (and with_oom_recovery's drain/evict/teardown ladder)

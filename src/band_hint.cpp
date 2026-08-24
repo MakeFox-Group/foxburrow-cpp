@@ -46,7 +46,9 @@ std::filesystem::path path_for(const std::string& uuid) {
 
 // Only a move worth re-carving for. A weights band is aligned and sized in
 // hundreds of MiB; rewriting the file because a p95 wobbled by a few hundred
-// KiB would be pure disk churn for a number nobody can act on.
+// KiB would be pure disk churn for a number nobody can act on. Shared by
+// every hint kind in this file (weights, admission, activation reserve,
+// ctx overhead) — they all size things measured in hundreds of MiB.
 constexpr std::size_t kWriteThreshold = 64ull << 20;
 
 }  // namespace

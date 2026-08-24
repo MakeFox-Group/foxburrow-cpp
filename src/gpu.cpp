@@ -1601,11 +1601,33 @@ void Gpu::start_nvml_probe() {
             // thread does no other CUDA work, so binding it to the card once
             // per cycle is safe and cheap.
             {
-                constexpr std::size_t kFenceFloor = 128ull << 20;
                 std::size_t free_b = 0, total_b = 0;
-                if (cudaSetDevice(cuda_index_) == cudaSuccess &&
-                    cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                    free_b < kFenceFloor) {
+                // ONE SNAPSHOT for this whole probe cycle: driver free/total
+                // AND stock's reserved/live, taken together BEFORE the
+                // fence-floor branch can emptyCache(). The first cut queried
+                // stock AFTER the flush, so in exactly the fence-pressure
+                // cycles the drift note below saw post-flush stock ≈ 0
+                // against pre-flush free_b — and persisted the just-flushed
+                // cache as permanent context overhead (audit of 2f8bace,
+                // CRITICAL). A failed stats query marks the snapshot invalid
+                // rather than zero: zero means "no stock", not "unknown".
+                std::size_t stock_resv = 0, stock_live = 0;
+                bool stock_ok = false;
+                const bool meminfo_ok =
+                    cudaSetDevice(cuda_index_) == cudaSuccess &&
+                    cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+                if (meminfo_ok) {
+                    try {
+                        namespace cca = c10::cuda::CUDACachingAllocator;
+                        const auto st = cca::getDeviceStats(cuda_index_);
+                        stock_resv = static_cast<std::size_t>(
+                            st.reserved_bytes[0].current);
+                        stock_live = static_cast<std::size_t>(
+                            st.allocated_bytes[0].current);
+                        stock_ok = true;
+                    } catch (...) {}
+                }
+                if (meminfo_ok && free_b < kDriverFenceFloor) {
                     const auto tnow = std::chrono::steady_clock::now();
                     if (last_fence_warn.time_since_epoch().count() == 0 ||
                         tnow - last_fence_warn >= std::chrono::seconds(60)) {
@@ -1629,16 +1651,7 @@ void Gpu::start_nvml_probe() {
                         // reactively. emptyCache only releases UNUSED cached
                         // blocks (live tensors are untouched) and this runs at
                         // most once per 60 s per card, on the probe thread.
-                        std::size_t resv_before = 0, alloc_now = 0;
-                        {
-                            namespace cca = c10::cuda::CUDACachingAllocator;
-                            const auto st = cca::getDeviceStats(cuda_index_);
-                            resv_before = static_cast<std::size_t>(
-                                st.reserved_bytes[0].current);
-                            alloc_now = static_cast<std::size_t>(
-                                st.allocated_bytes[0].current);
-                            cca::emptyCache();
-                        }
+                        c10::cuda::CUDACachingAllocator::emptyCache();
                         std::size_t free_after = 0, tot_after = 0;
                         if (cudaMemGetInfo(&free_after, &tot_after) ==
                             cudaSuccess) {
@@ -1646,8 +1659,8 @@ void Gpu::start_nvml_probe() {
                                 "[cuda:{}] [fence-floor] stock cache flushed: "
                                 "reserved {} MiB (live {} MiB) — driver-free "
                                 "{} -> {} MiB",
-                                cuda_index_, resv_before >> 20,
-                                alloc_now >> 20, free_b >> 20,
+                                cuda_index_, stock_resv >> 20,
+                                stock_live >> 20, free_b >> 20,
                                 free_after >> 20);
                         }
                     }
@@ -1690,16 +1703,13 @@ void Gpu::start_nvml_probe() {
                             // mixed image cards (2026-08-24, driver-free
                             // pinned ~100 MiB), and the fix is the
                             // measurement itself, not a bigger constant.
-                            {
-                                std::size_t stock_resv = 0;
-                                try {
-                                    namespace cca =
-                                        c10::cuda::CUDACachingAllocator;
-                                    stock_resv = static_cast<std::size_t>(
-                                        cca::getDeviceStats(cuda_index_)
-                                            .reserved_bytes[0]
-                                            .current);
-                                } catch (...) {}
+                            // stock_resv/stock_ok are the cycle's PRE-FLUSH
+                            // snapshot — see the top of this block. A cycle
+                            // whose stats query failed records NOTHING: a
+                            // zeroed stock figure would attribute a whole
+                            // stock spill to the context and poison the
+                            // high-water file for every later boot.
+                            if (stock_ok) {
                                 const std::size_t offcarve =
                                     total_b - carve - free_b;
                                 if (offcarve > stock_resv)

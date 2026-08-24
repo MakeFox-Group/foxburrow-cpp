@@ -43,6 +43,15 @@
 
 namespace foxburrow {
 
+// Driver-side free-memory floor. Below this, the NVML probe warns (FOREIGN
+// FENCE PRESSURE) and preventively flushes stock's cache; the carve folds the
+// SAME figure on top of the persisted ctx-overhead hint so the next boot
+// leaves at least this much behind. ONE definition on purpose — the two sites
+// live in different translation units (gpu.cpp, cuda_allocator.cpp — both
+// include this header for the hint itself) and a silent disagreement between
+// them re-opens the driver-starvation window this floor polices.
+inline constexpr std::size_t kDriverFenceFloor = 128ull << 20;
+
 // Where the hints live. Shares [dirs] cache with the fp8 calibration, for the
 // same reason: derived artefacts we compute once and want back after a restart.
 void set_band_hint_dir(std::filesystem::path dir);
@@ -80,6 +89,8 @@ void activation_reserve_note(const std::string& gpu_uuid, std::size_t bytes);
 // the whole point (2026-08-24 maltose: boot ctx + the flat 512 MiB cushion
 // was outgrown by mixed anima+sdxl traffic over hours, driver-free pinned at
 // ~100 MiB, and cuBLAS' own internal allocations were next in line).
+// get returns 0 for "no measurement recorded" — the caller MUST fall back to
+// its own estimate (carve_all's guess terms), never treat it as a real zero.
 void ctx_overhead_note(const std::string& gpu_uuid, std::size_t bytes);
 [[nodiscard]] std::size_t ctx_overhead_get(const std::string& gpu_uuid);
 

@@ -2066,11 +2066,26 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             // cushion from a guess into last run's measurement. First boot
             // has no file, gets 0, and the guess still applies — the fleet
             // self-corrects one restart later.
-            const std::size_t persisted_ctx =
+            // CLAMPED to a quarter of the card. The hint is a high-water file
+            // with no decay: one poisoned write (a stats race, a bug in the
+            // writer) would otherwise shrink this card's arena toward the
+            // 512 MiB floor on every boot until someone hand-deletes
+            // ctxoverhead-<uuid>.txt. Real context overhead measured across
+            // the fleet is 260-800 MiB; a "measurement" above tot/4 is a bug
+            // report, not a reserve, so say so and take the cap instead.
+            std::size_t persisted_ctx =
                 foxburrow::ctx_overhead_get(foxburrow::cuda_uuid_string(dev));
+            if (persisted_ctx > tot / 4) {
+                spdlog::warn("[fb-carve] dev={} persisted ctx-overhead hint "
+                             "{} MiB exceeds a quarter of the card ({} MiB) — "
+                             "clamping; the hint file is suspect",
+                             dev, persisted_ctx >> 20, tot >> 22);
+                persisted_ctx = tot / 4;
+            }
             const std::size_t persisted_reserve =
-                persisted_ctx > 0 ? persisted_ctx + (std::size_t(128) << 20)
-                                  : 0;   // + the fence floor the probe polices
+                persisted_ctx > 0
+                    ? persisted_ctx + foxburrow::kDriverFenceFloor
+                    : 0;   // + the fence floor the probe polices (shared const)
             const std::size_t reserve = std::max(
                 {floor_reserve, scaled, measured_reserve, persisted_reserve});
             req.capacity = (fr > reserve) ? (fr - reserve) : 0;

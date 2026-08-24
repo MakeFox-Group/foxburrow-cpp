@@ -1663,6 +1663,37 @@ void Gpu::start_nvml_probe() {
                                 stock_live >> 20, free_b >> 20,
                                 free_after >> 20);
                         }
+                        // RATCHET HERE TOO. The hint writer originally lived
+                        // only inside the drift-warn block below — and folding
+                        // the persisted figure into the drift MODEL (the fix
+                        // for its 333 false alarms) also silenced the writer:
+                        // cuda:7 sat pinned at 55 MiB free for two hours, 53
+                        // fence-floor firings, its context grown past its own
+                        // ratchet — and no new high-water was recorded,
+                        // because the alarm that carried the measurement had
+                        // been correctly quieted. A card AT the floor is the
+                        // one whose overhead most needs re-measuring; same
+                        // stock subtraction, same high-water dedup, same 60 s
+                        // rate limit as the warn above.
+                        if (stock_ok) {
+                            const auto* fence_ar =
+                                fb::FbCudaAllocator::instance().arena(
+                                    cuda_index_);
+                            const std::size_t fence_carve =
+                                (fence_ar != nullptr && fence_ar->carved())
+                                    ? fence_ar->span().bytes
+                                    : 0;
+                            if (fence_carve > 0 &&
+                                total_b > fence_carve + free_b) {
+                                const std::size_t oc =
+                                    total_b - fence_carve - free_b;
+                                if (oc > stock_resv)
+                                    foxburrow::ctx_overhead_note(
+                                        foxburrow::cuda_uuid_string(
+                                            cuda_index_),
+                                        oc - stock_resv);
+                            }
+                        }
                     }
                 }
                 // §5.1.3 foreign-fence WATCHDOG (reconcile, not just floor):

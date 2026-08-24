@@ -2055,16 +2055,33 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             const std::size_t measured_ctx = (tot > fr) ? (tot - fr) : 0;
             const std::size_t measured_reserve =
                 measured_ctx + (std::size_t(512) << 20);
-            const std::size_t reserve =
-                std::max({floor_reserve, scaled, measured_reserve});
+            // THE PREVIOUS RUN'S HIGH WATER, when one exists. The 512 MiB
+            // cushion above is a class guess for post-carve growth, and the
+            // 2026-08-24 maltose run outgrew it: mixed anima+sdxl traffic
+            // materialised kernels/plans for hours until driver-free pinned
+            // at ~100 MiB and cuBLAS' internal allocations began failing
+            // (INTERNAL_ERROR bursts). The drift watchdog measures exactly
+            // that growth (stock's cache subtracted) and persists it per
+            // card; folding it back here plus the fence floor turns the
+            // cushion from a guess into last run's measurement. First boot
+            // has no file, gets 0, and the guess still applies — the fleet
+            // self-corrects one restart later.
+            const std::size_t persisted_ctx =
+                foxburrow::ctx_overhead_get(foxburrow::cuda_uuid_string(dev));
+            const std::size_t persisted_reserve =
+                persisted_ctx > 0 ? persisted_ctx + (std::size_t(128) << 20)
+                                  : 0;   // + the fence floor the probe polices
+            const std::size_t reserve = std::max(
+                {floor_reserve, scaled, measured_reserve, persisted_reserve});
             req.capacity = (fr > reserve) ? (fr - reserve) : 0;
             req.capacity &= ~((std::size_t(256) << 20) - 1);
             if (req.capacity < (std::size_t(512) << 20)) req.capacity = std::size_t(512) << 20;
             spdlog::info("[fb-carve] dev={} auto-size: free {} MiB - {} MiB reserve "
-                         "(floor {} MiB, 3% {} MiB, measured ctx {} MiB + 512) "
-                         "=> {} MiB",
+                         "(floor {} MiB, 3% {} MiB, measured ctx {} MiB + 512, "
+                         "persisted overhead {} MiB) => {} MiB",
                          dev, fr >> 20, reserve >> 20, floor_reserve >> 20,
-                         scaled >> 20, measured_ctx >> 20, req.capacity >> 20);
+                         scaled >> 20, measured_ctx >> 20,
+                         persisted_ctx >> 20, req.capacity >> 20);
 
             // BANDS SCALE WITH THIS CARD, like the capacity above them. The
             // caller sized the bands from the fleet-minimum arena (the request

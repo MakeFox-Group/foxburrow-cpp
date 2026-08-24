@@ -1,5 +1,6 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
+#include "foxburrow/band_hint.hpp"        // ctx_overhead_note — see drift watchdog
 #include "foxburrow/gpu.hpp"
 
 #include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
@@ -1677,6 +1678,36 @@ void Gpu::start_nvml_probe() {
                             tnow - last_drift_warn >=
                                 std::chrono::seconds(120)) {
                             last_drift_warn = tnow;
+                            // FEED THE NEXT CARVE. The off-carve occupancy
+                            // this watchdog just measured — minus stock's
+                            // cached segments, so a transient spill cannot
+                            // inflate a permanent figure — IS the driver-side
+                            // overhead the next boot's reserve must cover.
+                            // Persisted high-water per card (band_hint), read
+                            // back by carve_all. This closes the loop the
+                            // flat 512 MiB cushion approximated: the cushion
+                            // was outgrown by late kernel/plan loading on the
+                            // mixed image cards (2026-08-24, driver-free
+                            // pinned ~100 MiB), and the fix is the
+                            // measurement itself, not a bigger constant.
+                            {
+                                std::size_t stock_resv = 0;
+                                try {
+                                    namespace cca =
+                                        c10::cuda::CUDACachingAllocator;
+                                    stock_resv = static_cast<std::size_t>(
+                                        cca::getDeviceStats(cuda_index_)
+                                            .reserved_bytes[0]
+                                            .current);
+                                } catch (...) {}
+                                const std::size_t offcarve =
+                                    total_b - carve - free_b;
+                                if (offcarve > stock_resv)
+                                    foxburrow::ctx_overhead_note(
+                                        foxburrow::cuda_uuid_string(
+                                            cuda_index_),
+                                        offcarve - stock_resv);
+                            }
                             // ATTRIBUTION, not suppression: the shortfall is
                             // real either way, but "our own process grew
                             // after startup" (a family's first job lazily

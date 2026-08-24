@@ -72,6 +72,17 @@ void band_hint_note(const std::string& gpu_uuid, std::size_t weights_bytes);
 void activation_reserve_note(const std::string& gpu_uuid, std::size_t bytes);
 [[nodiscard]] std::size_t activation_reserve_get(const std::string& gpu_uuid);
 
+// The DRIVER-SIDE overhead this card was measured to reach outside the carve
+// — context, cuBLAS/cuDNN workspaces and plans, lazily-loaded kernels — with
+// stock's cached-but-free segments already subtracted by the writer, so a
+// transient spill can never inflate it. HIGH WATER, like the activation
+// reserve: this is what the next carve must leave behind, and late growth is
+// the whole point (2026-08-24 maltose: boot ctx + the flat 512 MiB cushion
+// was outgrown by mixed anima+sdxl traffic over hours, driver-free pinned at
+// ~100 MiB, and cuBLAS' own internal allocations were next in line).
+void ctx_overhead_note(const std::string& gpu_uuid, std::size_t bytes);
+[[nodiscard]] std::size_t ctx_overhead_get(const std::string& gpu_uuid);
+
 // The last measured weight set for this card, or 0 if nothing is recorded.
 // 0 means "no measurement" and the caller MUST fall back rather than treat it
 // as a real zero -- a zero-sized weights band would put every component in the

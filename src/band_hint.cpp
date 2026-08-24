@@ -218,6 +218,60 @@ void activation_reserve_note(const std::string& gpu_uuid, std::size_t bytes) {
                  gpu_uuid, bytes >> 20);
 }
 
+namespace {
+std::unordered_map<std::string, std::size_t>& ctx_seen() {
+    static std::unordered_map<std::string, std::size_t> m;
+    return m;
+}
+std::filesystem::path ctx_path(const std::string& uuid) {
+    return dir_ref() / ("ctxoverhead-" + safe(uuid) + ".txt");
+}
+}  // namespace
+
+void ctx_overhead_note(const std::string& gpu_uuid, std::size_t bytes) {
+    if (gpu_uuid.empty() || bytes == 0) return;
+    std::filesystem::path p;
+    {
+        std::lock_guard<std::mutex> lk(mu());
+        if (dir_ref().empty()) return;
+        auto& cur = ctx_seen()[gpu_uuid];
+        // HIGH WATER ONLY — same reasoning as the activation reserve: an
+        // overhead figure that shrinks on a quiet hour is one that is absent
+        // when the family that grows the context next loads.
+        if (bytes <= cur + kWriteThreshold) { cur = std::max(cur, bytes); return; }
+        cur = bytes;
+        p   = ctx_path(gpu_uuid);
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    const auto tmp = p.string() + ".tmp";
+    { std::ofstream f(tmp, std::ios::trunc); if (!f) return; f << bytes << '\n'; if (!f) return; }
+    std::filesystem::rename(tmp, p, ec);
+    if (ec) { std::filesystem::remove(tmp, ec); return; }
+    spdlog::info("[band-hint] {} driver/context overhead = {} MiB (persisted)",
+                 gpu_uuid, bytes >> 20);
+}
+
+std::size_t ctx_overhead_get(const std::string& gpu_uuid) {
+    if (gpu_uuid.empty()) return 0;
+    std::filesystem::path p;
+    {
+        std::lock_guard<std::mutex> lk(mu());
+        if (dir_ref().empty()) return 0;
+        if (const auto it = ctx_seen().find(gpu_uuid); it != ctx_seen().end())
+            return it->second;
+        p = ctx_path(gpu_uuid);
+    }
+    std::ifstream f(p);
+    if (!f) return 0;
+    unsigned long long v = 0;
+    f >> v;
+    if (!f || v == 0) return 0;
+    std::lock_guard<std::mutex> lk(mu());
+    ctx_seen()[gpu_uuid] = static_cast<std::size_t>(v);
+    return static_cast<std::size_t>(v);
+}
+
 std::size_t activation_reserve_get(const std::string& gpu_uuid) {
     if (gpu_uuid.empty()) return 0;
     std::filesystem::path p;

@@ -162,6 +162,94 @@ int main() {
               "1200 MiB ask never evicts the 1500 MiB decoy");
     }
 
+    // 6. FRESH SLOTS ARE WALLS. A committed fill whose consumer has not yet
+    //    pinned is mid-race, not idle: neither planner may name it, even as
+    //    the only candidate. Constructed WITHOUT the pin/unpin walk fill()
+    //    does — that walk exists precisely because this exclusion works.
+    {
+        auto p = a.plan_fill(9, 100 * MiB, "T_fresh");
+        check(p.has_value(), "plan_fill(T_fresh)");
+        if (p) { a.commit_fill(*p, "T_fresh"); a.end_fill(); }
+        bool named = false;
+        for (const auto& v : a.plan_hole_evictions(2000 * MiB))
+            if (v == "T_fresh") named = true;
+        for (const auto& v : a.plan_reclaim(6144 * MiB))
+            if (v == "T_fresh") named = true;
+        check(!named, "fresh (never-pinned) slot named by neither planner");
+        // Walk it past the window and confirm it becomes reclaimable at all,
+        // so this case cannot silently pass by the tenant being invisible.
+        a.pin_tenant("T_fresh");
+        a.unpin_tenant("T_fresh");
+        bool now_named = false;
+        for (const auto& v : a.plan_reclaim(6144 * MiB))
+            if (v == "T_fresh") now_named = true;
+        check(now_named, "same slot IS reclaimable once pinned/unpinned");
+    }
+
+    // 7. THE CLASS-AWARE SPLIT. A second arena carved WITH the big/medium
+    //    soft partition (middle_class_regions -> low_reserve set), so the
+    //    part != 0 pass actually runs: [base, base+part) prefers the >=1 GiB
+    //    class, [base+part, end) the rest.
+    {
+        Arena b;
+        b.bind_device(0);
+        Arena::CarveRequest r2 = req;
+        r2.middle_class_regions = true;
+        const auto rep2 = b.carve(r2, Span{base + (8ull << 40), span_bytes});
+        check(rep2.ok, "carve with middle_class_regions (" + rep2.error + ")");
+        if (rep2.ok) {
+            const auto lv = b.layout_view();
+            std::size_t low_rsv = 0;
+            for (const auto& bd : lv.bands)
+                if (bd.name == "middle") low_rsv = bd.low_reserve;
+            check(low_rsv != 0, "middle band carries a low_reserve split");
+
+            // The same wedge shape as case 1. Observed placement: the slots
+            // carve at the middle's LOW frontier, B_right's reaped span
+            // merges into the virgin run, and that virgin run STRADDLES the
+            // class split — so the layout is FREE 1000 | wedge 100 | VIRGIN
+            // 4.7g with the split falling inside the virgin run.
+            fill(b, 11, 1000 * MiB, "B_left");
+            fill(b, 12, 100 * MiB, "B_wedge");
+            fill(b, 13, 1000 * MiB, "B_right");
+            check(b.evict_tenant("B_left"), "evict B_left");
+            check(b.evict_tenant("B_right"), "evict B_right");
+            (void)b.reap_free_slots();
+            std::puts("class-split layout:");
+            dump(b);
+
+            // What this layout genuinely proves about the split pass:
+            //
+            // A big-class ask (>= kBigTransientClass) LARGER than the virgin
+            // run alone scans the LOW side first, where the straddling
+            // virgin atom is OUT of clip range — so the in-class pass sees
+            // only FREE 1000 + wedge 100 = 1100, finds no window, and must
+            // FALL BACK to the whole-span scan, which names the wedge
+            // (merging FREE 1000 + wedge + virgin = the whole band). A wrong
+            // clip bound (off-by-one at the split, or an inverted class
+            // side) breaks this into either an empty plan or a scan crash —
+            // both caught here.
+            const auto big = b.plan_hole_evictions(5000 * MiB);
+            check(as_set(big) == std::set<std::string>{"B_wedge"},
+                  "big-class ask falls through the clipped in-class pass "
+                  "and names the wedge (got " +
+                      std::to_string(big.size()) + " name(s))");
+
+            // A medium ask that an existing free run serves must stay a
+            // no-plan regardless of which pass looks: zero-cost windows are
+            // never evicted for, split or no split.
+            const auto med = b.plan_hole_evictions(900 * MiB);
+            check(med.empty(),
+                  "medium ask fitting a free run plans nothing under the "
+                  "split");
+            // NOT covered here: an in-class pass-1 WIN (both sides holding
+            // fully-in-class fragmented windows) — constructing that needs
+            // surgical placement on both sides of the split; the fallback
+            // and clip arithmetic above are what a refactor would break
+            // first.
+        }
+    }
+
     if (g_failures != 0) {
         std::printf("\n%d FAILURE(S)\n", g_failures);
         return 1;

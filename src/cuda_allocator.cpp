@@ -1231,6 +1231,50 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // free path -- and the caches those hooks touch take their own
                 // mutexes, so a reclaim triggered from inside a reclaim is a
                 // plausible deadlock rather than a theoretical one.
+                // SETTLE BEFORE EVICTING. Measured on the deployed hole plan
+                // (maltose dev=8, 2026-08-24): a VAE-decode transient lands
+                // right after its own denoise finishes, the denoise's freed
+                // activations are still parked behind stream events, allocate
+                // misses, and the plan evicts a 4,898 MiB UNet for an 864 MiB
+                // ask — nine times in 21 minutes, each a ~450 ms reload the
+                // very next job pays, when the parked frees would have served
+                // the ask after one bounded head-sync. The settle rescues
+                // below only ran AFTER the eviction ladder, so they never got
+                // the chance. Gated exactly like the death-door settle: big
+                // asks only (the historical serialization disaster came from
+                // blocking every alloc), and only when the parked bytes could
+                // actually cover the ask — otherwise the wait is a pure stall
+                // on the way to the eviction it cannot prevent.
+                if (n >= (std::size_t(256) << 20) &&
+                    a->pending_free_bytes() >= n) {
+                    if (const std::size_t waited = a->settle_wait();
+                        waited > 0) {
+                        if (auto sp = a->allocate(n, lt, current_lane())) {
+                            spdlog::info(
+                                "[settle-first] dev={} lane={} {} MiB served "
+                                "after WAITING out {} MiB of parked frees — "
+                                "no eviction",
+                                dev, current_lane(), n >> 20, waited >> 20);
+                            Tracer::instance().on_alloc(dev, current_lane(),
+                                                        lt, sp->base, n);
+                            shadow_mint(a, sp->base, sp->bytes, lt,
+                                        current_lane());
+                            // Stream affinity on EVERY serve path — see the
+                            // reclaim-retry note.
+                            a->record_use(
+                                sp->base,
+                                at::cuda::getCurrentCUDAStream(
+                                    static_cast<c10::DeviceIndex>(dev))
+                                    .stream());
+                            return c10::DataPtr(
+                                sp->ptr(), sp->ptr(),
+                                &FbCudaAllocator::release_arena,
+                                c10::Device(c10::DeviceType::CUDA,
+                                            static_cast<c10::DeviceIndex>(dev)));
+                        }
+                    }
+                }
+
                 static thread_local bool in_reclaim = false;
                 if (!in_reclaim) {
                     in_reclaim = true;

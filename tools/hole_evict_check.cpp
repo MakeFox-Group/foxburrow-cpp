@@ -40,6 +40,12 @@ void fill(Arena& a, LayoutKey key, std::size_t bytes, const std::string& t) {
     }
     a.commit_fill(*p, t);
     a.end_fill();
+    // First consumer pin/unpin: a committed fill is fresh_unpinned until its
+    // consumer pins, and BOTH eviction planners exclude fresh slots (the
+    // load->pin aliasing race). These tenants model IDLE residents, so walk
+    // them past that window the way a real stage does.
+    a.pin_tenant(t);
+    a.unpin_tenant(t);
 }
 
 std::set<std::string> as_set(const std::vector<std::string>& v) {

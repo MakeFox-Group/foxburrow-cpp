@@ -1275,22 +1275,30 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     bool hole_fired = false;
                     if (const auto hole = a->plan_hole_evictions(n);
                         !hole.empty()) {
-                        std::size_t hole_bytes = 0;
-                        const std::size_t before = retired;
-                        for (const auto& v : hole) {
-                            const std::size_t sz = a->slot_bytes_for_tenant(v);
-                            take(v, sz);
-                            hole_bytes += sz;
-                        }
-                        // Fired only if at least one victim was ACCEPTED --
-                        // a fully-declined plan leaves the hole unmerged, and
-                        // the generic cover below must then still run.
-                        hole_fired = retired > before;
+                        const std::size_t before_retired = retired;
+                        const std::size_t before_freed   = freed_est;
+                        for (const auto& v : hole)
+                            take(v, a->slot_bytes_for_tenant(v));
+                        // Fired only if EVERY named victim was accepted. The
+                        // plan is a set whose COMBINED eviction merges one
+                        // hole; with any victim declined the wall it was
+                        // bridging still stands, the hole never forms, and
+                        // skipping the ladder below on the strength of the
+                        // accepted remainder would leave this miss with only
+                        // the settle backstop -- strictly weaker than the
+                        // pre-hole-plan behaviour. Partial acceptance falls
+                        // through: the accepted victims are already credited
+                        // in freed_est, and the generic cover proceeds from
+                        // there exactly as it always did.
+                        hole_fired =
+                            retired - before_retired == hole.size();
                         if (hole_fired)
                             spdlog::info("[fb-alloc] dev={} hole-evict: {} "
-                                         "neighbour(s) ({} MiB) named to open "
-                                         "a contiguous run for a {} MiB ask",
-                                         dev, hole.size(), hole_bytes >> 20,
+                                         "neighbour(s) ({} MiB) evicted to "
+                                         "open a contiguous run for a {} MiB "
+                                         "ask",
+                                         dev, hole.size(),
+                                         (freed_est - before_freed) >> 20,
                                          n >> 20);
                     }
                     // Cheapest cover over EVERY evictable tenant (see

@@ -2396,7 +2396,11 @@ std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
     for (const auto& sl : slots_)
         // SHARED filling_keys_ — naming a slot another lane is mid-fill on
         // would have the caller evict the tenant out from under a live write.
-        if (sl.occupied() && sl.pins() == 0 && filling_keys_.count(sl.key()) == 0)
+        if (sl.occupied() && sl.pins() == 0 &&
+            filling_keys_.count(sl.key()) == 0 && !sl.fresh_unpinned())
+            // fresh_unpinned: same exclusion as plan_fill and the hole plan —
+            // a committed fill whose consumer has not pinned yet is mid-race,
+            // not idle.
             cand.push_back(&sl);
 
     const WeightSlot* single = nullptr;
@@ -2434,14 +2438,15 @@ std::vector<std::string> Arena::plan_hole_evictions(std::size_t bytes) const {
 
     // The map this plans over: everything inside the middle band's span,
     // address-ordered, in three kinds. FREE runs (the band's freed blocks and
-    // virgin frontier) cost nothing. Slot spans are excised from the band's
-    // block index while the slot exists, so slots and band blocks are disjoint
-    // by construction: an unpinned, occupied, not-mid-fill slot is an atom
-    // that costs its capacity to claim; a FREE slot (span held, no tenant) is
-    // a zero-cost atom, because the caller's reap_free_slots() returns it to
-    // the band before the retry. Anything not covered by an atom — a live
-    // transient block, a pinned or mid-fill slot — is a gap, and a gap is a
-    // wall no window may cross.
+    // virgin frontier) cost nothing. An occupied slot's span stays in the
+    // band's block index as a LIVE block (claim_at marks it freed=false), and
+    // free_atoms filters on freed — so slot atoms and free atoms cannot
+    // double-count the same bytes: an unpinned, occupied, not-mid-fill slot
+    // is an atom that costs its capacity to claim; a FREE slot (span held, no
+    // tenant) is a zero-cost atom, because the caller's reap_free_slots()
+    // returns it to the band before the retry. Anything not covered by an
+    // atom — a live transient block, a pinned or mid-fill slot — is a gap,
+    // and a gap is a wall no window may cross.
     struct Atom {
         std::uintptr_t base  = 0;
         std::size_t    bytes = 0;
@@ -2461,9 +2466,14 @@ std::vector<std::string> Arena::plan_hole_evictions(std::size_t bytes) const {
         if (s.base < mid.base || s.end() > mid.end()) continue;   // weights-band slot
         if (!sl.occupied())
             atoms.push_back({s.base, s.bytes, nullptr});          // reap recovers it
-        else if (sl.pins() == 0 && filling_keys_.count(sl.key()) == 0)
+        else if (sl.pins() == 0 && filling_keys_.count(sl.key()) == 0 &&
+                 !sl.fresh_unpinned())
+            // fresh_unpinned: fill committed, consumer's first pin not yet
+            // taken. plan_fill treats it as non-evictable for exactly the
+            // load->pin aliasing race this arena has already paid for once;
+            // an automatic eviction path gets no exemption from that rule.
             atoms.push_back({s.base, s.bytes, &sl});
-        // pinned / mid-fill: no atom — an implicit wall.
+        // pinned / mid-fill / fresh: no atom — an implicit wall.
     }
     if (atoms.empty()) return out;
     std::sort(atoms.begin(), atoms.end(),
@@ -2475,28 +2485,58 @@ std::vector<std::string> Arena::plan_hole_evictions(std::size_t bytes) const {
     // on that tenant's next request (plan_reclaim's D6 lesson), so cost is
     // evicted bytes, not tenant count. O(n) two-pointer; a break in address
     // contiguity resets the window — the bytes across the gap can never merge.
-    std::size_t best_cost = SIZE_MAX;
+    const auto scan = [&atoms, bytes](std::uintptr_t clip_lo,
+                                      std::uintptr_t clip_hi,
+                                      std::size_t& best_lo,
+                                      std::size_t& best_hi) -> std::size_t {
+        std::size_t best_cost = SIZE_MAX;
+        std::size_t sum = 0, cost = 0;
+        for (std::size_t lo = 0, hi = 0; lo < atoms.size(); ++lo) {
+            if (hi < lo) { hi = lo; sum = 0; cost = 0; }
+            while (sum < bytes && hi < atoms.size()) {
+                if (atoms[hi].base < clip_lo ||
+                    atoms[hi].base + atoms[hi].bytes > clip_hi)
+                    break;                                        // out of class
+                if (hi > lo &&
+                    atoms[hi - 1].base + atoms[hi - 1].bytes != atoms[hi].base)
+                    break;                                        // wall
+                sum += atoms[hi].bytes;
+                if (atoms[hi].evict != nullptr) cost += atoms[hi].bytes;
+                ++hi;
+            }
+            if (sum >= bytes && cost < best_cost) {
+                best_cost = cost;
+                best_lo = lo;
+                best_hi = hi;
+            }
+            if (hi == lo) continue;   // wall immediately at lo (nothing consumed)
+            sum -= atoms[lo].bytes;
+            if (atoms[lo].evict != nullptr) cost -= atoms[lo].bytes;
+        }
+        return best_cost;
+    };
+
+    // CLASS-AWARE, mirroring Band::place(): when the middle carries the
+    // big/medium soft partition (low_reserve, the video tuning), a hole must
+    // open on the ask's OWN side first — [base, base+part) for the >=1 GiB
+    // class, [base+part, end) otherwise. A globally-cheapest window that
+    // lands a big hole in medium territory is usable (the partition is a
+    // preference, not a wall) but re-interleaves the classes and reproduces
+    // the fragmentation the partition exists to prevent. The whole span is
+    // the fallback, exactly as place() spills as a last resort.
     std::size_t best_lo = 0, best_hi = 0;
-    std::size_t sum = 0, cost = 0;
-    for (std::size_t lo = 0, hi = 0; lo < atoms.size(); ++lo) {
-        if (hi < lo) { hi = lo; sum = 0; cost = 0; }
-        while (sum < bytes && hi < atoms.size()) {
-            if (hi > lo &&
-                atoms[hi - 1].base + atoms[hi - 1].bytes != atoms[hi].base)
-                break;                                            // wall
-            sum += atoms[hi].bytes;
-            if (atoms[hi].evict != nullptr) cost += atoms[hi].bytes;
-            ++hi;
-        }
-        if (sum >= bytes && cost < best_cost) {
-            best_cost = cost;
-            best_lo = lo;
-            best_hi = hi;
-        }
-        if (hi == lo) continue;   // wall immediately at lo (nothing consumed)
-        sum -= atoms[lo].bytes;
-        if (atoms[lo].evict != nullptr) cost -= atoms[lo].bytes;
+    std::size_t best_cost = SIZE_MAX;
+    const std::size_t part = middle_.low_reserve();
+    if (part != 0) {
+        const std::uintptr_t split = mid.base + part;
+        if (bytes >= kBigTransientClass)
+            best_cost = scan(mid.base, split, best_lo, best_hi);
+        else
+            best_cost = scan(split, mid.end(), best_lo, best_hi);
     }
+    if (best_cost == SIZE_MAX)
+        best_cost = scan(mid.base, mid.end(), best_lo, best_hi);
+
     // No window at all, or a zero-cost window: the second means the free bytes
     // already form (or reap alone would form) a fitting hole — this miss is
     // not a contiguity miss, and naming victims for it would evict for

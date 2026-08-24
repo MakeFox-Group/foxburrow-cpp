@@ -1240,11 +1240,26 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // very next job pays, when the parked frees would have served
                 // the ask after one bounded head-sync. The settle rescues
                 // below only ran AFTER the eviction ladder, so they never got
-                // the chance. Gated exactly like the death-door settle: big
-                // asks only (the historical serialization disaster came from
-                // blocking every alloc), and only when the parked bytes could
-                // actually cover the ask — otherwise the wait is a pure stall
-                // on the way to the eviction it cannot prevent.
+                // the chance. Gated like the death-door settle: big asks
+                // only (the historical serialization disaster came from
+                // blocking every alloc), and only when the parked bytes
+                // could cover the ask.
+                //
+                // The gate is a HEURISTIC, not a guarantee: pending_free_
+                // bytes() is arena-wide while allocate() is band/lane-scoped,
+                // so parked bytes in another lane's heap can pass the gate
+                // for an ask they cannot serve. A false fire costs one
+                // bounded head-sync and then falls to the ladder — the
+                // [settle-first MISS] line below is the measurement that
+                // decides whether per-band pending accounting is worth the
+                // surgery.
+                //
+                // Deliberately NOT behind in_reclaim: settle_wait's drain
+                // (drain_pending_locked_ -> release_immediate_locked_ ->
+                // g_settle_notify -> shadow_settle) touches only the shadow
+                // ledger and never runs an unload hook, so it cannot re-enter
+                // this allocator. Anyone adding a hook-like callback to that
+                // chain must re-check this call site.
                 if (n >= (std::size_t(256) << 20) &&
                     a->pending_free_bytes() >= n) {
                     if (const std::size_t waited = a->settle_wait();
@@ -1272,6 +1287,16 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                                 c10::Device(c10::DeviceType::CUDA,
                                             static_cast<c10::DeviceIndex>(dev)));
                         }
+                        // The false-fire measurement: the gate passed and the
+                        // wait retired real bytes, but they were not in this
+                        // ask's band. Counted so the arena-wide-vs-band-scoped
+                        // gate question is decided by data, not argument.
+                        spdlog::info(
+                            "[settle-first MISS] dev={} lane={} {} MiB still "
+                            "unserved after waiting out {} MiB — parked bytes "
+                            "were not reachable by this ask; falling to the "
+                            "eviction ladder",
+                            dev, current_lane(), n >> 20, waited >> 20);
                     }
                 }
 

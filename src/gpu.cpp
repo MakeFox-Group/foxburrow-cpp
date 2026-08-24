@@ -1614,6 +1614,41 @@ void Gpu::start_nvml_probe() {
                                      "driver-side allocation — an NVENC session, context "
                                      "growth — will fail in the foreign code, not ours.",
                                      cuda_index_, free_b >> 20, total_b >> 20);
+                        // GIVE THE DRIVER ITS FLOOR BACK. The bytes below the
+                        // floor are almost always stock's CACHE: big transients
+                        // that miss the arena fall to the c10 allocator, whose
+                        // freed segments are cached, never returned — so
+                        // driver-free ratchets down over hours and the next
+                        // INTERNAL cudaMalloc (a cuBLAS workspace, a cuDNN
+                        // plan, an NVENC session) fails INSIDE libtorch/CUDA
+                        // with CUBLAS_STATUS_INTERNAL_ERROR / "unknown error"
+                        // — the 2026-08-24 maltose bursts, which "self-healed"
+                        // precisely when c10's own OOM handler emptied the
+                        // cache. Do preventively what that handler does
+                        // reactively. emptyCache only releases UNUSED cached
+                        // blocks (live tensors are untouched) and this runs at
+                        // most once per 60 s per card, on the probe thread.
+                        std::size_t resv_before = 0, alloc_now = 0;
+                        {
+                            namespace cca = c10::cuda::CUDACachingAllocator;
+                            const auto st = cca::getDeviceStats(cuda_index_);
+                            resv_before = static_cast<std::size_t>(
+                                st.reserved_bytes[0].current);
+                            alloc_now = static_cast<std::size_t>(
+                                st.allocated_bytes[0].current);
+                            cca::emptyCache();
+                        }
+                        std::size_t free_after = 0, tot_after = 0;
+                        if (cudaMemGetInfo(&free_after, &tot_after) ==
+                            cudaSuccess) {
+                            spdlog::warn(
+                                "[cuda:{}] [fence-floor] stock cache flushed: "
+                                "reserved {} MiB (live {} MiB) — driver-free "
+                                "{} -> {} MiB",
+                                cuda_index_, resv_before >> 20,
+                                alloc_now >> 20, free_b >> 20,
+                                free_after >> 20);
+                        }
                     }
                 }
                 // §5.1.3 foreign-fence WATCHDOG (reconcile, not just floor):

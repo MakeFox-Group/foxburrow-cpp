@@ -1318,6 +1318,39 @@ void GpuRunner::loop() {
                 if (!is_oom(e)) {
                     spdlog::error("[gpu-{}] runner: work failed: {}",
                                   lane_.index(), e.what());
+                    // FAILURE-INSTANT FORENSICS (2026-08-24 cublas bursts).
+                    // CUBLAS_STATUS_INTERNAL_ERROR / "unknown error" from a
+                    // GEMM is very often a DRIVER-side cudaMalloc failing
+                    // inside libtorch (workspace, plan) — invisible in the
+                    // exception, but perfectly visible in the memory state at
+                    // this instant. Snapshot it here instead of reconstructing
+                    // it from surrounding log lines afterwards. Never throws:
+                    // a sticky context can fail these queries too, and that
+                    // fact is itself worth printing.
+                    try {
+                        const int d = lane_.card().device().index();
+                        c10::cuda::CUDAGuard g(static_cast<int8_t>(d));
+                        std::size_t fb = 0, tb = 0;
+                        const cudaError_t me = cudaMemGetInfo(&fb, &tb);
+                        namespace cca = c10::cuda::CUDACachingAllocator;
+                        const auto st = cca::getDeviceStats(d);
+                        spdlog::error(
+                            "[gpu-{}] [fail-forensics] driver-free={} MiB / "
+                            "{} MiB (query {}), stock reserved={} MiB "
+                            "live={} MiB — driver-free near 0 means the GEMM "
+                            "died on an INTERNAL cudaMalloc, not bad data",
+                            lane_.index(), fb >> 20, tb >> 20,
+                            me == cudaSuccess ? "ok"
+                                              : cudaGetErrorName(me),
+                            static_cast<std::size_t>(
+                                st.reserved_bytes[0].current) >> 20,
+                            static_cast<std::size_t>(
+                                st.allocated_bytes[0].current) >> 20);
+                    } catch (const std::exception& fe) {
+                        spdlog::error("[gpu-{}] [fail-forensics] state query "
+                                      "itself failed: {}",
+                                      lane_.index(), fe.what());
+                    }
                 }
                 // UNRECOVERABLE OOM on a STAGE: re-pool it rather than cascade-failing the
                 // job. In-place retry (and with_oom_recovery's drain/evict/teardown ladder)

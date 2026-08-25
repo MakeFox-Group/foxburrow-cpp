@@ -949,12 +949,31 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Sensible defaults if no dirs given.
+    // Sensible defaults if no dirs given — but ONLY if they exist, exactly as
+    // the zimage/flux2 defaults just below already do.
+    //
+    // These two pushed their path unconditionally, so a host that deliberately
+    // omits the key got a fabricated one instead of nothing. carbohydrate is
+    // tag/upscale/bgremove only and its INI says so in as many words ("every
+    // other dir key ... is INTENTIONALLY OMITTED ... so the registry never
+    // scans for weights this box does not have"); it nevertheless logged
+    //   registry: configured model directory does not exist ... models/sdxl
+    //   registry: configured model directory does not exist ... models/loras
+    // at [error] on every single boot, for directories nobody configured and
+    // no capability on that host needs. An error that fires on a correct
+    // configuration trains people to ignore the error class.
+    //
+    // Absent key + absent directory now means what carbohydrate's config says
+    // it means: don't scan. An absent key whose conventional directory DOES
+    // exist still auto-discovers, so nothing that relied on the default to
+    // find real models changes.
     if (models_dirs.empty()) {
-        models_dirs.push_back("/home/makefoxbot/foxburrow-cpp/models/sdxl");
+        const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/sdxl";
+        if (std::filesystem::is_directory(def)) models_dirs.push_back(def.string());
     }
     if (loras_dirs.empty()) {
-        loras_dirs.push_back("/home/makefoxbot/foxburrow-cpp/models/loras");
+        const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/loras";
+        if (std::filesystem::is_directory(def)) loras_dirs.push_back(def.string());
     }
     if (zimage_dirs.empty()) {
         // Default: only auto-discover if the directory actually exists, so

@@ -3992,8 +3992,24 @@ std::string Arena::occupancy() const {
     os << "weights[" << band(weights_) << "] middle[" << band(middle_)
        << "] ws[" << band(workspace_) << "] job[" << band(job_)
        << "] pool[" << band(pool_) << "]";
-    for (std::size_t i = 0; i < lanes_.size(); ++i)
-        os << " lane" << i << "[" << band(lanes_[i]) << "]";
+    for (std::size_t i = 0; i < lanes_.size(); ++i) {
+        os << " lane" << i << "[" << band(lanes_[i]);
+        // THE BAND'S VIEW OF A LANE IS BLIND. §5.5 serves lane transients from
+        // the LaneHeap, straight out of the lane band's span, without going
+        // through Band::claim_at — so a lane whose heap is completely full
+        // still prints "0 MiB live, virgin <whole band>". Reading that line
+        // during the lactose LTX failures (2026-08-25) it was impossible to
+        // tell whether a 367 MiB escalation into the middle happened because
+        // the heap was exhausted or because it was never consulted. Print the
+        // heap's own numbers next to the band's so the line answers it.
+        if (i < kMaxLanes) {
+            const auto& lh = lane_heap_[i];
+            os << ", heap " << (lh.live() >> 20) << "/" << (lh.capacity() >> 20)
+               << "MiB live, bump " << (lh.extent() >> 20) << "MiB, peak "
+               << (lh.peak() >> 20) << "MiB";
+        }
+        os << "]";
+    }
     std::size_t slot_bytes = 0, slot_pinned = 0;
     for (const auto& sl : slots_) {
         slot_bytes += sl.capacity();

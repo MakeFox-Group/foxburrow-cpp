@@ -206,7 +206,17 @@ void activation_reserve_note(const std::string& gpu_uuid, std::size_t bytes) {
         auto& cur = act_seen()[gpu_uuid];
         // HIGH WATER ONLY. A reserve that shrinks on a quiet hour is a reserve
         // that is absent when the hires job it exists for arrives.
-        if (bytes <= cur + kWriteThreshold) { cur = std::max(cur, bytes); return; }
+        //
+        // cur IS THE PERSISTED VALUE, not a running maximum. Advancing it on
+        // the skip path (as this did) makes the threshold compound: a figure
+        // that grows by less than kWriteThreshold per sample walks cur up in
+        // memory a step at a time and the comparison is ALWAYS against the
+        // freshly-raised cur, so the write never fires and the file stays at
+        // whatever it held hours ago. Measured on maltose cuda:6 (2026-08-25):
+        // ctxoverhead pinned at 809 MiB while the live figure had crept to
+        // 1163 MiB, so the next carve took 354 MiB too much and the card sat
+        // at 93 MiB driver-free with FOREIGN DRIFT firing every 2 minutes.
+        if (bytes <= cur + kWriteThreshold) return;
         cur = bytes;
         p   = act_path(gpu_uuid);
     }
@@ -239,8 +249,10 @@ void ctx_overhead_note(const std::string& gpu_uuid, std::size_t bytes) {
         auto& cur = ctx_seen()[gpu_uuid];
         // HIGH WATER ONLY — same reasoning as the activation reserve: an
         // overhead figure that shrinks on a quiet hour is one that is absent
-        // when the family that grows the context next loads.
-        if (bytes <= cur + kWriteThreshold) { cur = std::max(cur, bytes); return; }
+        // when the family that grows the context next loads. And cur is the
+        // PERSISTED value, never a running max — see activation_reserve_note
+        // for the compounding-threshold failure that costs.
+        if (bytes <= cur + kWriteThreshold) return;
         cur = bytes;
         p   = ctx_path(gpu_uuid);
     }

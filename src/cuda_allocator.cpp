@@ -1262,7 +1262,20 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // chain must re-check this call site.
                 if (n >= (std::size_t(256) << 20) &&
                     a->pending_free_bytes() >= n) {
-                    if (const std::size_t waited = a->settle_wait();
+                    // EXHAUSTIVE, not one tranche. settle_wait syncs only the
+                    // FRONT event of each stream queue; when a stage parks
+                    // dozens of small blocks on one stream — Gemma3 streamed
+                    // through BlockPrefetcher's copy stream parks 57 blocks
+                    // totalling 383 MiB, reproducibly, on every LTX text
+                    // encode — one tranche recovers a head or two and the ask
+                    // still cannot be served, while those blocks sit scattered
+                    // through the middle splitting the run it needs.
+                    // settle_wait_all iterates to exhaustion behind its own
+                    // 64-pass backstop and stops the moment a pass recovers
+                    // nothing, so the cost is bounded and only paid on the
+                    // path that is otherwise about to bounce the job.
+                    const std::size_t parked = a->pending_free_bytes();
+                    if (const std::size_t waited = a->settle_wait_all();
                         waited > 0) {
                         if (auto sp = a->allocate(n, lt, current_lane())) {
                             spdlog::info(
@@ -1297,6 +1310,24 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                             "were not reachable by this ask; falling to the "
                             "eviction ladder",
                             dev, current_lane(), n >> 20, waited >> 20);
+                    } else {
+                        // THE SILENT CASE, made audible. Both branches above
+                        // log; a drain that recovers nothing logged nothing at
+                        // all, so the gate firing and achieving zero was
+                        // invisible — which is how lactose bounced every LTX
+                        // job for hours with 383 MiB parked in 57 blocks and
+                        // no line in the log naming them. A drain that
+                        // recovers nothing while the queue holds more than the
+                        // ask means blocks whose events never retire, and that
+                        // is a bug in whoever recorded them, not a quiet
+                        // condition to pass over.
+                        spdlog::warn(
+                            "[settle-first STUCK] dev={} lane={} {} MiB ask: "
+                            "{} MiB parked in the deferred-free queue but an "
+                            "exhaustive drain recovered NOTHING — those blocks "
+                            "have no retiring event; falling to the eviction "
+                            "ladder",
+                            dev, current_lane(), n >> 20, parked >> 20);
                     }
                 }
 

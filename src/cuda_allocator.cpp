@@ -1231,125 +1231,39 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // free path -- and the caches those hooks touch take their own
                 // mutexes, so a reclaim triggered from inside a reclaim is a
                 // plausible deadlock rather than a theoretical one.
-                // SETTLE BEFORE EVICTING. Measured on the deployed hole plan
-                // (maltose dev=8, 2026-08-24): a VAE-decode transient lands
-                // right after its own denoise finishes, the denoise's freed
-                // activations are still parked behind stream events, allocate
-                // misses, and the plan evicts a 4,898 MiB UNet for an 864 MiB
-                // ask — nine times in 21 minutes, each a ~450 ms reload the
-                // very next job pays, when the parked frees would have served
-                // the ask after one bounded head-sync. The settle rescues
-                // below only ran AFTER the eviction ladder, so they never got
-                // the chance. Gated like the death-door settle: big asks
-                // only (the historical serialization disaster came from
-                // blocking every alloc), and only when the parked bytes
-                // could cover the ask.
+                // SETTLE-FIRST REMOVED (2026-08-25), and the reason is written
+                // down so nobody re-adds it on the same reasoning.
                 //
-                // The gate is a HEURISTIC, not a guarantee: pending_free_
-                // bytes() is arena-wide while allocate() is band/lane-scoped,
-                // so parked bytes in another lane's heap can pass the gate
-                // for an ask they cannot serve. A false fire costs one
-                // bounded head-sync and then falls to the ladder — the
-                // [settle-first MISS] line below is the measurement that
-                // decides whether per-band pending accounting is worth the
-                // surgery.
+                // The block that lived here ("drain the deferred-free queue
+                // before evicting") called Arena::settle_wait_all, whose
+                // settle_wait does cudaEventSynchronize on each stream queue's
+                // head event. An event recorded on a stream that never
+                // completes blocks that synchronize FOREVER, on the LANE
+                // THREAD, inside allocate() — the card stays busy at 0% GPU,
+                // its stage never finishes, and the dispatcher funnels the
+                // whole burrow through whatever cards remain. maltose
+                // 2026-08-25: 8 of 9 cards wedged that way over 8 hours,
+                // every placement showing idle cards=1/9 cands=1, one anima
+                // job at rtt=217s on the one surviving lane, the bot seeing
+                // busy slots and declining LoRA work — prod queue backed up
+                // 41 minutes until a restart cleared it.
                 //
-                // Deliberately NOT behind in_reclaim: settle_wait's drain
-                // (drain_pending_locked_ -> release_immediate_locked_ ->
-                // g_settle_notify -> shadow_settle) touches only the shadow
-                // ledger and never runs an unload hook, so it cannot re-enter
-                // this allocator. Anyone adding a hook-like callback to that
-                // chain must re-check this call site.
-                // MEASURE THE GATE ITSELF. lactose reports pending_free
-                // spiking to 9756 MiB in the once-a-minute alloc-outcomes line
-                // while a 3253 MiB ask is refused by carve AND stock — and yet
-                // settle-first has fired ZERO times, on a build that logs all
-                // three of its outcomes. Either pending really is below the ask
-                // at the instant of the allocate (it reads 0 in 59 of 67
-                // samples, so it does drain fast) or this gate is not on that
-                // allocation's path at all, and a sample taken six seconds
-                // away cannot tell those apart. Record what the gate ACTUALLY
-                // saw, bounded, so the two numbers finally come from the same
-                // instant.
-                const std::size_t gate_pending = a->pending_free_bytes();
-                if (n >= (std::size_t(256) << 20)) {
-                    static std::atomic<std::uint32_t> gate_seen{0};
-                    if (gate_seen.fetch_add(1, std::memory_order_relaxed) < 200)
-                        spdlog::info("[settle-gate] dev={} ask={} MiB "
-                                     "pending_at_gate={} MiB -> {}",
-                                     dev, n >> 20, gate_pending >> 20,
-                                     gate_pending >= n ? "DRAIN" : "skipped");
-                }
-                if (n >= (std::size_t(256) << 20) && gate_pending >= n) {
-                    // EXHAUSTIVE, not one tranche. settle_wait syncs only the
-                    // FRONT event of each stream queue; when a stage parks
-                    // dozens of small blocks on one stream — Gemma3 streamed
-                    // through BlockPrefetcher's copy stream parks 57 blocks
-                    // totalling 383 MiB, reproducibly, on every LTX text
-                    // encode — one tranche recovers a head or two and the ask
-                    // still cannot be served, while those blocks sit scattered
-                    // through the middle splitting the run it needs.
-                    // settle_wait_all iterates to exhaustion behind its own
-                    // 64-pass backstop and stops the moment a pass recovers
-                    // nothing, so the cost is bounded and only paid on the
-                    // path that is otherwise about to bounce the job.
-                    const std::size_t parked = a->pending_free_bytes();
-                    if (const std::size_t waited = a->settle_wait_all();
-                        waited > 0) {
-                        if (auto sp = a->allocate(n, lt, current_lane())) {
-                            spdlog::info(
-                                "[settle-first] dev={} lane={} {} MiB served "
-                                "after WAITING out {} MiB of parked frees — "
-                                "no eviction",
-                                dev, current_lane(), n >> 20, waited >> 20);
-                            Tracer::instance().on_alloc(dev, current_lane(),
-                                                        lt, sp->base, n);
-                            shadow_mint(a, sp->base, sp->bytes, lt,
-                                        current_lane());
-                            // Stream affinity on EVERY serve path — see the
-                            // reclaim-retry note.
-                            a->record_use(
-                                sp->base,
-                                at::cuda::getCurrentCUDAStream(
-                                    static_cast<c10::DeviceIndex>(dev))
-                                    .stream());
-                            return c10::DataPtr(
-                                sp->ptr(), sp->ptr(),
-                                &FbCudaAllocator::release_arena,
-                                c10::Device(c10::DeviceType::CUDA,
-                                            static_cast<c10::DeviceIndex>(dev)));
-                        }
-                        // The false-fire measurement: the gate passed and the
-                        // wait retired real bytes, but they were not in this
-                        // ask's band. Counted so the arena-wide-vs-band-scoped
-                        // gate question is decided by data, not argument.
-                        spdlog::info(
-                            "[settle-first MISS] dev={} lane={} {} MiB still "
-                            "unserved after waiting out {} MiB — parked bytes "
-                            "were not reachable by this ask; falling to the "
-                            "eviction ladder",
-                            dev, current_lane(), n >> 20, waited >> 20);
-                    } else {
-                        // THE SILENT CASE, made audible. Both branches above
-                        // log; a drain that recovers nothing logged nothing at
-                        // all, so the gate firing and achieving zero was
-                        // invisible — which is how lactose bounced every LTX
-                        // job for hours with 383 MiB parked in 57 blocks and
-                        // no line in the log naming them. A drain that
-                        // recovers nothing while the queue holds more than the
-                        // ask means blocks whose events never retire, and that
-                        // is a bug in whoever recorded them, not a quiet
-                        // condition to pass over.
-                        spdlog::warn(
-                            "[settle-first STUCK] dev={} lane={} {} MiB ask: "
-                            "{} MiB parked in the deferred-free queue but an "
-                            "exhaustive drain recovered NOTHING — those blocks "
-                            "have no retiring event; falling to the eviction "
-                            "ladder",
-                            dev, current_lane(), n >> 20, parked >> 20);
-                    }
-                }
-
+                // Against that cost, the measured benefit was ZERO. The
+                // [settle-gate] instrumentation (5 samples, asks 367-2304 MiB)
+                // read pending_at_gate=0 every single time: the queue drains
+                // fast on its own and is empty at the instant an allocation
+                // actually misses. 0 DRAIN decisions, 0 [settle-first] serves,
+                // fleet-wide, ever. The one motivating trace (maltose dev=8,
+                // 2026-08-24, "waited out parked frees would have served the
+                // ask") was never reproduced by the gate that was built to
+                // catch it.
+                //
+                // If parked-frees-at-miss is ever suspected again: re-add the
+                // MEASUREMENT first (the settle-gate line, commit 2fa6026),
+                // and only consider a drain if it shows non-zero
+                // pending_at_gate — and then only with cudaEventQuery + a
+                // bounded deadline, never cudaEventSynchronize on a lane
+                // thread.
                 static thread_local bool in_reclaim = false;
                 if (!in_reclaim) {
                     in_reclaim = true;

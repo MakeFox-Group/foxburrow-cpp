@@ -1,0 +1,654 @@
+FOXBURROW WORKING PLAN: VMM ARENA REWRITE
+Final merged plan, post adversarial review. Date 2026-08-25.
+Authority decision: all four review lenses returned sound_with_changes. The
+rewrite proceeds. Every fatal flaw is accepted and incorporated. This file is
+the single source of truth for the build; the original proposal is superseded
+where this text differs.
+
+Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
+
+1. PROBLEM STATEMENT
+
+1.1 The current allocator is one fixed cudaMalloc carve per card, partitioned
+    into static bands (weights, middle, workspace, job, pool, laneN), plus a
+    per-lane LaneHeap, an elastic big-transient region, weight slots with
+    identity refill, streamed-DiT rings, a shadow ledger A/B mirror,
+    stream-fenced deferred frees, hole-targeted eviction, settle ladders, and
+    a carve-reserve model driven by four kinds of persisted hint files.
+
+1.2 Four incident classes, all measured in prod on 2026-08-25, each an
+    interaction between those layers:
+    Class 1, checkerboard refusal: a 367 MiB transient refused with about
+      3 GiB free; the middle band was checkerboarded by about thirty 7 MiB
+      per-layer blocks, largest hole 354 MiB against an ask of 367.
+    Class 2, poisoned prediction: mid-stage driver-side cuDNN/cuBLAS workspace
+      peaks were persisted as permanent context overhead by the hint ratchet;
+      carves on 12 GB cards shrank to 10240 MiB, 36 MiB under the 10276 MiB
+      max-dims sdxl hires cost; every hires+LoRA job answered cold_infeasible;
+      those jobs route only to the LoRA host, so prod queued 41 minutes.
+    Class 3, settle wedge: settle_wait_all (cudaEventSynchronize on lane
+      threads inside allocate()) wedged 8 of 9 cards for 8 hours at 0 percent
+      GPU with busy slots.
+    Class 4, fence starvation: driver-free pinned at 19-93 MiB because a
+      cudaMalloc carve cannot shrink at runtime; the reserve model exists only
+      to predict this and is itself poisonable (class 2).
+
+1.3 Owner constraints, hard:
+    a) 12 GB cards MUST run sdxl hires at max dims (10276 MiB single stage).
+    b) No guessed sizes; runtime measurement only. No env-var tunables; INI
+       only. No band-aids: the flawed system is rewritten fully, and the
+       replacement must survive production (a prior confident allocator
+       change caused a 390x OOM storm; that is the bar for caution).
+    c) H3 (23+ GiB working sets, streamed w4a8 DiT) on one 32 GiB card.
+    d) Up to 3-4 runner lanes per card; SDXL does 1-2M alloc/free pairs per
+       job across streams; CUDA graph capture on tagger cards; cross-stream
+       frees on copy streams; LTX Gemma3 TE 10.2 GiB weights + 3.2 GiB churn
+       on a 16 GiB card; libtorch 2.13 allocator override in use.
+
+1.4 Verified go/no-go fact: main.cpp:124-130 records a prod-verified
+    incompatibility between VMM-backed device memory (expandable_segments)
+    and this daemon's pinned-host cudaMemcpyAsync weight-load path
+    (PinnedSlotPool): cudaErrorInvalidValue escalating to illegal memory
+    access corrupting the context across all GPUs, upstream RFC 165419;
+    main.cpp:156 and 173-176 force the VMM path off today because of it. The
+    proposed design routes every weight load through exactly this pattern.
+    Phase 0 below exists to clear or confirm this on the exact target stack
+    before anything else is built.
+
+2. DECIDED ARCHITECTURE
+
+2.1 Ownership and address space.
+    a) Per carved device: one VA reservation of 4x physical taken at startup
+       via cuMemAddressReserve; if a single reservation fails, assemble from
+       multiple disjoint chunks. All ranges register in the frozen ArenaTable
+       before first allocation; address-routed free and recordStream continue
+       to resolve owner by address. The reservation and all physical handles
+       are deliberately leaked at teardown (existing leaked-singleton rule
+       extended to VMM state).
+    b) Granularity queried at startup per device and handle type via
+       cuMemGetAllocationGranularity, both MINIMUM and RECOMMENDED. Nothing
+       assumes 2 MiB anywhere (no-guessed-sizes rule).
+    c) Transient space is backed one physical handle per MINIMUM granule:
+       cuMemUnmap must cover whole mappings, so per-granule handles make
+       unmap alignment correct by construction. Persistent slot and ring
+       spans are backed by LARGE handles (RECOMMENDED-granularity multiples
+       up to whole-span) mapped at granule alignment, so the driver can use
+       fewer and larger mappings under bandwidth-bound weight reads; their
+       eviction unit is the whole span, which slots and rings already are.
+    d) Handles are created with no export flags. shareIpcHandle and
+       getIpcDevPtr keep refusing. Recorded decision: any future IPC or
+       fabric need is a full re-commit of the affected memory.
+
+2.2 Budget model. Replaces the carve, the four persisted hint kinds, the
+    reserve arithmetic, and the drift ratchet.
+    a) B(dev) = device_total - boot_measured_context - fence_floor.
+       boot_measured_context is re-measured fresh at every daemon start,
+       after context and torch initialization and a per-device warmup, from
+       cudaMemGetInfo with our committed bytes at zero. It is NEVER persisted
+       and nothing ratchets across runs; that property is what makes class 2
+       structurally unreproducible.
+    b) fence_floor is declared in the INI with its measurement basis noted
+       (initial default 128 MiB, the current kDriverFenceFloor; re-sized
+       during the glucose soak to cover the largest measured single foreign
+       burst: an NVENC session open, cuDNN plan growth). No env vars.
+    c) The budget is enforced as a DEBITED LEDGER at handle-create/commit
+       time: committed_mapped + pool_held + in_flight_commits <= B. A raw
+       cudaMemGetInfo read is never the budget test; two lanes cannot pass
+       the same headroom (TOCTOU closed).
+    d) Boot check, per card, logged loudly at startup: on 12 GB cards
+       B must clear 10276 MiB plus margin; if it does not, an error-level
+       log names the exact arithmetic and the card refuses structurally and
+       visibly at admission, instead of surfacing as a 41-minute queue.
+    e) cudaMemGetInfo is consulted only by the roughly 5 s watchdog cycle
+       (trim trigger and fence reconciliation, with pool_held bytes counted
+       explicitly so the drift math stays honest) and at commit points via a
+       cached snapshot. Never on the VA-serve hot path.
+    f) Because physical is committed on demand up to B rather than held from
+       boot, driver-free is structurally healthy whenever we are under
+       budget: incident class 4 loses its mechanism rather than being
+       predicted better.
+
+2.3 Unified VA allocator.
+    a) One address-ordered free list per device over the reservation,
+       kAlign 512 preserved, coalescing on free. The size-segregated bucket
+       index is KEPT in front of it (the 8-bucket rationale is measured; a
+       bare address-ordered walk went quadratic in run200).
+    b) Two-ended lifetime placement BIAS is KEPT at VA level: persistent
+       spans (slots, rings, pool, job) placed from low addresses, transient
+       churn from high. Bias, not fence: cheapest available insurance against
+       multi-week VA checkerboarding around pinned spans and against small
+       long-lived blocks pinning committed granules all over the space.
+    c) Per-lane magazine caches (size-bucketed) front the free list for the
+       sub-granule churn, so the 1-2M pairs per job rarely touch the global
+       lock; magazines flush at drain_lane and stage boundaries.
+    d) Same-stream fast path, stock's semantics: a freed block whose only
+       recorded stream is S is immediately reusable by an allocation on S
+       with no event wait. Only cross-stream reuse and granule decommit wait
+       on fences. This replaces what LaneHeap actually bought (the measured
+       25 percent util / 12 s denoise regression class). record_use stream
+       affinity stays on every serve path including rescues.
+    e) A per-lane live-transient index survives LaneHeap deletion so
+       drain_lane keeps wholesale stage-boundary reclaim AND the greater-
+       than-16-MiB residual tripwire. shadow_note_lane_drain and the shadow
+       DrainReport fields are deleted with the shadow ledger.
+    f) No bands, no LaneHeap, no elastic region, no hard two-ended fences,
+       no class regions. Lifetimes remain as tags for accounting, eviction,
+       and placement bias only.
+
+2.4 Granule lifecycle.
+    a) States: POOLED (created, unmapped), COMMITTING, MAPPED, QUARANTINED.
+       Compiled-in asserts on every transition. Commits run inside an RAII
+       transaction that unwinds partial failures exactly (refs taken are
+       refs released).
+    b) Refcounts: allocation refs every overlapped granule; the decrement
+       fires at EVENT-SETTLE time, never at DataPtr death, wired into the
+       existing per-stream parked-free machinery. Unmap-under-inflight-copy
+       is the upgrade path from silent corruption to device-fatal IMA, so a
+       granule stays mapped until every parked event overlapping it retired.
+    c) LAZY DECOMMIT, the unanimous correction to the original plan:
+       ref==0 granules stay MAPPED on a committed-idle LRU. cuMemUnmap
+       happens only via fence-pressure trim, explicit unload-boundary
+       settle, emptyCache, or span eviction. Steady state is driver-call-
+       free, and a per-device driver-VA-call counter exists so vmm_check can
+       assert exactly that (zero across a steady-state SDXL churn window).
+    d) Frees resolve granule overlap from the STORED span, never recomputed
+       from the ask. Slot and ring interior frees keep today's handled-
+       touch-nothing guard verbatim (a slot's first tensor free must never
+       reach the granule layer).
+    e) Quarantine: a block whose deferred-free event errored freezes its
+       granules: never pooled, never trimmed, never remapped; reclaimed only
+       by abandon. abandon_device is state-only, verbatim today's
+       discipline: drop every handle record, mark abandoned, answer
+       handled-dead on frees, and issue ZERO cuMem calls on the dead device.
+       cuMemCreate handles are device-scoped, so the physical leak persists
+       to process exit; accepted, the device is offline anyway.
+
+2.5 Commit path.
+    a) Lock discipline, codified as a hard rule: no cuMem call of any kind
+       ever executes under the arena mutex. Two-phase commit: under mu_ take
+       the VA span and mark granules COMMITTING; perform cuMemCreate,
+       cuMemMap, cuMemSetAccess unlocked; publish MAPPED or unwind under
+       mu_. Peers wanting a COMMITTING granule wait on a condvar, never on
+       the driver. (The 60-117 s denoise serialization history and incident
+       class 3 both live in driver-calls-under-lock; this kills the shape.)
+    b) Batching: one cuMemMap per contiguous run where the handle layout
+       allows, one cuMemSetAccess per contiguous newly mapped run; access
+       descriptors include the owning device plus every peer-enabled device.
+    c) Map-ahead: weight-slot commits are pipelined ahead of the PCIe copy
+       during model load (mapping is CPU-side microseconds; the copy is
+       seconds at the measured 13.87 GB/s ceiling), so commit storms hide
+       under the transfer. Bulk unmaps happen only at unload boundaries.
+    d) Refusal ladder inside the allocator, in order, before any throw:
+       reuse pooled handle -> cuMemCreate new (ledger permitting) -> trim
+       own pool -> existing eviction ladder (make_room shape preserved) ->
+       retry -> fail typed.
+    e) OOM contract (fatal-flaw fix): Arena::allocate stays noexcept and
+       returns a typed result: ok, commit_oom, poisoned, va_exhausted,
+       refused. The FbCudaAllocator shim converts commit_oom, after the
+       ladder, into a genuine c10::OutOfMemoryError whose what() contains
+       the exact text CUDA out of memory, satisfying BOTH the gpu_runner
+       is_oom substring classifier and the by-type catches in
+       sdxl_helpers.cpp and image_ops.cpp, and it invokes any attached
+       OutOfMemoryObserver before throwing (the reactive OOM strategy
+       depends on that observer). poisoned converts to a non-OOM device
+       failure error that drives the offline/abandon path and never the
+       retry ladder. va_exhausted logs the VA alarm state and fails loudly.
+       A loud stock-oom-style inventory line is kept on true OOM.
+
+2.6 Trim engine.
+    a) Runs on the existing gpu.cpp fence watchdog cycle (about 5 s) and at
+       commit points; never per-allocation. Pops under mu_, calls
+       cuMemRelease and cuMemUnmap outside it.
+    b) Hysteresis, all terms INI-declared with soak-measured basis (initial
+       defaults: release margin 256 MiB, rate limit 5 s): trigger when
+       driver-free < fence_floor; release POOLED handles first (free), then
+       unmap ref==0 idle granules in LRU order, until driver-free >=
+       fence_floor + margin; min-retain equals the committed-demand
+       high-water over a sliding window so a job's own working set never
+       trims mid-job. This subsumes the trim-below-the-floor suggestion in
+       one mechanism.
+    c) Exclusion set, consulted by trim AND eviction: capture-pinned
+       granules, MemPool-tagged spans, slot spans occupied or awaiting
+       identity refill, ring spans, quarantined granules. The slot refill
+       path recommits unmapped granules before the identity walk.
+    d) Escalation: pool empty and still under floor -> the existing
+       eviction ladder for unpinned tenants, under a distinct log class so
+       fence starvation stays diagnosable. The watchdog foreign-pressure
+       WARN survives; only the hint writers die.
+
+2.7 Admission.
+    a) Structural terms only: capacity B, policy pins, evictable
+       arithmetic. Feasibility and can_ever_fit never read instantaneous
+       driver-free; a peer lane's transient cuDNN workspace peak can no
+       longer flip a 12 GB card cold_infeasible for the 10276 MiB job
+       (class 2 by the new route, closed).
+    b) A per-device admitted-working-set debit ledger (the seatable_bytes
+       discipline reborn internally; the dead public query dies): concurrent
+       lanes cannot be admitted against the same uncommitted headroom;
+       debits release as allocations materialize or the job ends.
+    c) make_room keeps settle_pending at the pre-fail rung ONLY (documented
+       fix for evicted-right-tenant-0-MiB-returned), and every surviving
+       event wait anywhere is deadline-bounded via cudaEventQuery polling;
+       on timeout the single allocation fails to the runner ladder. Class 3
+       loses its mechanism, not just its trigger frequency.
+
+2.8 Graph capture and MemPool surface, all real (the fallback they forward
+    to today is deleted).
+    a) Process-wide capture gate: while any device is between
+       markCaptureBegin and markCaptureEnd, no thread issues any cuMem call
+       for ANY device (cudaStreamCaptureModeGlobal prohibits potentially
+       unsafe calls on every thread; repo-verified note at
+       cuda_allocator.hpp:144-146). Capture-window allocations are served
+       from already-mapped space only; an allocation that would need a
+       commit fails cleanly inside capture; other lanes' commits wait on a
+       bounded condvar for capture end.
+    b) markCaptureBegin becomes real state: set the device flag, bump the
+       process gate, switch that device's deallocate to a defer list (an
+       event record on a capturing stream becomes a graph node that never
+       retires), and suppress settle waits process-wide. markCaptureEnd
+       drains the defer list and drops the gate. This is process-wide on
+       the capturing daemon, not fleet-wide: a capture on one host cannot
+       gate its siblings.
+    c) D37 Transient-to-Pool promotion via the g_pool_window counter is
+       kept verbatim, still ignoring the stream filter for promotion
+       (over-capturing into Pool is safe; under-capturing is not).
+    d) Pool-tagged spans are pinned ABSOLUTELY: no eviction, no trim, no
+       unmap of any overlapped granule until releasePool plus
+       emptyCache(pool_id). A replayed graph over an unmapped granule is a
+       sticky context-fatal IMA that takes every lane on the card.
+    e) Tagger devices pre-commit a persistent pool span at boot (INI-sized;
+       precedent is the 640 MiB pool_reserve floor and the run302 454 MiB
+       measurement) so a cold first capture never needs a commit.
+    f) The full pool surface keeps real per-(device, MempoolId) state:
+       beginAllocateToPool (stream filter respected for tagging),
+       endAllocateToPool, releasePool, getPoolUseCount (at::cuda::MemPool
+       constructs unconditionally; zero or throw is a first-tag hard
+       failure), createOrIncrefPool, checkPoolLiveAllocations answered from
+       the arena ledger, setUseOnOOM and setNoSplit recorded with honest
+       minimal behavior.
+
+2.9 Shim completeness on carved devices (stock fall-through deleted; the
+    split-brain cliff is documented poison).
+    a) raw_alloc, raw_alloc_with_stream, raw_delete, raw_deleter are served
+       by the arena; raw_delete resolves size by address from the VA ledger
+       (torch's cuBLAS workspace pinning and CUB/thrust temporaries arrive
+       here).
+    b) allocateWithAddress implemented natively: claim the requested VA
+       inside the reservation, commit granules, refuse addresses outside
+       it. getCheckpointState/setCheckpointPoolState re-based on the arena
+       ledger to the extent torch 2.13 reaches them; vmm_check carries a
+       reachability probe under the tagger workload.
+    c) getDeviceStats, snapshot, resetPeakStats, resetAccumulatedStats
+       answer from the VMM ledger (live, committed, cached, pool, peaks per
+       device); the gpu.cpp watchdog arithmetic is rewritten against those
+       counters in the SAME commit that deletes the fallback, so the
+       fence/drift logic never reads zeros.
+    d) enablePeerAccess reimplemented for VMM: cudaDeviceEnablePeerAccess
+       does not cover cuMemMap memory; record enabled peers, retro-grant
+       via cuMemSetAccess on all currently mapped granules, and include
+       peer descriptors on every future commit. Cross-device copies on copy
+       streams are in vmm_check.
+    e) cacheInfo keeps answering the fixed workspace_grant verbatim (cuDNN
+       treats it as a process-lifetime budget grant; an elastic answer is
+       more dangerous under VMM, not less).
+    f) emptyCache defined contract: release pooled handles and unmap ref==0
+       idle granules, excluding the exclusion set and quarantine; never
+       throws; never touches live granules; callable from the watchdog.
+       emptyCache(mempool_id) releases exactly that pool's spans.
+    g) Install-before-first-allocation, idempotent install, and the
+       deliberately leaked singleton with static deleter fns are unchanged.
+    h) Startup tripwires: the existing FOXBURROW_ env tripwire; assert
+       PYTORCH_CUDA_ALLOC_CONF is absent and no second VMM consumer
+       (expandable_segments or cudaMallocAsync) is live in-process;
+       non-carved devices keep the plain stock caching allocator with the
+       compiled-in conf from main.cpp.
+
+2.10 Kept subsystems, re-based onto VA spans, behavior preserved:
+    weight slots (identity refill at fixed VA, layout-hash keying,
+    generation counters, fresh_unpinned load-then-pin guard, LRU stamps,
+    baked graph pointers; reap-to-band becomes reap-to-free-list); rings
+    (RingModel arithmetic, tenant attribution, bump reuse, the make_room
+    do-not-reclaim-rings hold); stream-fenced deferred frees exactly as-is
+    (per-stream FIFO, stop at first not-ready, event pool, O(retired)
+    drain); tenant registry, evictable-lister hooks, rename_tenant, the
+    runner-ladder OOM handling; D52 quarantine and abandon discipline;
+    record_use on every serve path.
+
+2.11 Deletions, each with its guard:
+    a) Deleted outright: band geometry and placement policy, LaneHeap, the
+       elastic big-transient region, hole-targeted eviction planning
+       (plan_hole_evictions plus tools/hole_evict_check.cpp), settle-first
+       and settle ladders on the allocation path, the shadow ledger A/B,
+       all four persisted hint kinds, the carve auto-size reserve
+       arithmetic and drift-to-hint feedback, the stock fall-through on
+       carved devices, the public seatable_bytes query (only caller is the
+       disabled block; its comment evidence is preserved), weights_capacity
+       (only caller is if-zeroed dead).
+    b) The shadow ledger is deleted ONLY after reading each burrow host's
+       live INI: if slot-pin or occupancy authority is armed to the shadow,
+       flip authority back to slot pins first and re-run the parallel-4
+       same-layout load test from the NaN investigation before removal.
+    c) gpu_runner.cpp's hard-evict retry emptyCache and gpu.cpp's
+       fence-floor stock flush are REWIRED to the new primitive (evict
+       unpinned tenants plus trim pool to driver), because those retries
+       genuinely recover NVENC and cublasCreate foreign pressure today and
+       must keep doing so.
+    d) Persisted hint FILES stay on disk untouched until fleet-wide success
+       is declared: the rollback binary still reads them.
+
+3. REJECTED AND NARROWED CRITIQUE POINTS, WITH REASONS
+
+3.1 Rejected: ops-preserve's 8x-16x VA reservation. 4x plus an 80 percent
+    consumption alarm plus the two-ended bias is sufficient; oversizing only
+    inflates driver VA tracking with no measured need, and startup already
+    assembles disjoint chunks if a single 4x reserve fails.
+3.2 Rejected for transient space: torch-contract's variable-sized physical
+    handles for large transient commits. cuMemUnmap must cover whole
+    mappings, so multi-granule transient handles would forbid partial
+    decommit; lazy decommit already removes the recreate storm that
+    motivated it. Large handles are used only for persistent slot and ring
+    spans, where the eviction unit is the whole span anyway.
+3.3 Rejected for v1: ops-preserve's relaxation of the 70 percent resident-
+    activation share. The constant is owner-calibrated against measured H3
+    failures (79 percent failed, 69 percent passed); it is re-examined only
+    after the canonical H3 10 s case is re-measured on the new allocator.
+3.4 Narrowed: torch-contract's suppress-settle-fleet-wide during capture.
+    The gate is process-wide on the capturing daemon; a capture on one host
+    cannot gate sibling hosts.
+3.5 Rejected: torch-contract's alternative branch of proving
+    allocateWithAddress unreachable and keeping the TORCH_CHECK. Reachability
+    proofs rot across torch upgrades and the checkpoint pair loses its
+    forward regardless; it is implemented natively instead (trivial under
+    VMM).
+3.6 Modified: red-team's compiled-in trim constants (256 MiB release
+    margin, 5 s rate limit). They become INI-declared tunables with those
+    values as defaults and a measured basis recorded during the glucose
+    soak; no guessed compiled-in sizes, no env vars.
+3.7 Folded: cuda-vmm's trim-below-the-floor-not-just-to-it. The single
+    hysteresis (trigger under floor, release to floor plus margin) provides
+    the same always-free headroom without a second threshold mechanism.
+3.8 Modified: ops-preserve's scratch_capacity answering budget minus the
+    deciding component's weights from inside the query. The query is
+    argument-free, so it returns the stable per-card budget and the single
+    live caller (module_load.hpp) subtracts its own weight bytes at the
+    call site; same decision function, stable API.
+3.9 Confirmed rejected as fallbacks (simpler-alt): Alternative A (de-banded
+    single carve) cannot shrink a cudaMalloc carve, so class 4 is unfixable
+    and its class 2 fix is a guessed reserve; Alternative B (expandable
+    segments) forfeits identity refill, doubling the model-swap peak past
+    the 12 GB constraint, and splits admission across two unaccountable
+    allocators. Neither may be resurrected mid-rollout as the simpler
+    fallback; rollback is only ever to the current banded binary.
+
+4. PRESERVED-API SEMANTIC TABLE (legacy query -> new answer)
+
+    Arena::span(), Gpu::arena_total_vram()
+      -> the PHYSICAL budget B (device_total - boot context - fence floor),
+         a per-card boot constant. NEVER the VA reservation. Callers
+         (stage_decomposers.cpp 2499/2583/3025, ltx_pipeline.cpp 2057,
+         minimax_h3_pipeline.cpp 1038/1121, sdxl_component_owner.cpp 1423,
+         gpu.cpp 1068 host_pixels, main.cpp 2152) audited to that meaning.
+    admissible_bytes()
+      -> bytes servable to new allocations right now without eviction:
+         B - live - event-parked pending frees - peer admitted debits
+         (equivalently: reusable committed-idle + pooled handles +
+         uncommitted headroom within B).
+    max_contiguous_bytes()
+      -> min(largest free VA run, admissible_bytes()). Never the raw VA
+         run. Callers sizing one buffer (pick_vae_tile_decode/encode via
+         arena_max_contiguous: sdxl_helpers.cpp 103/260/638,
+         anima_pipeline.cpp 1743/1804, gpu.cpp 1058-1063; the oom forensic
+         line; alloc-outcomes in main.cpp) keep their contract.
+    seatable_bytes()
+      -> deleted as a public query (dead gate at scheduler_driver.cpp
+         390-415, comment evidence preserved); its discipline survives as
+         the internal admitted-working-set debit ledger.
+    can_fit() / Feasibility
+      -> capacity = B; available_now = admissible_bytes(); ceiling =
+         admissible + unpinned evictable (slot spans and ring bytes via
+         ring_bytes_for_tenant), subtracting POLICY pins only;
+         immovable = stage-pinned live bytes. Callers: scheduler.cpp
+         753/1257, stage_decomposers.cpp 2969, block_prefetcher.cpp 286,
+         upscale_op.cpp 110, anima_pipeline.cpp 1569, residency.cpp
+         580-588.
+    can_ever_fit()
+      -> structural only: ask <= B - policy-pinned. Never instantaneous
+         driver-free.
+    max_admissible_bytes()
+      -> the ceiling term above.
+    scratch_capacity()
+      -> the stable per-card budget B; the single live caller
+         (module_load.hpp 476) re-based to test activation <= 70 percent of
+         (B - its own weight bytes); the note_video_streamed side effect
+         becomes deterministic again; 70 percent kept until re-measured.
+    weights_capacity()
+      -> deleted (only caller is dead code).
+    free_middle()
+      -> B - committed-live; debug log only (cuda_allocator.cpp 1576).
+    pending_free_bytes()
+      -> unchanged: bytes in event-parked deferred frees.
+    planner_discounted_ceiling()
+      -> B minus min(pending_free_bytes, B/4); shadow_unsettled_bytes is
+         gone with the shadow; ceiling/4 cap semantics kept. Feeds the
+         owner-mandated headroom gate (scheduler_driver.cpp 430-449).
+    recarve() / CarveRequest
+      -> advisory no-op returning ok on idle; callers (h3_retune_bands,
+         scheduler.cpp 734-757 and 1239-1257, minimax_h3_pipeline.cpp
+         215-593) audited decision-for-decision on the canonical testset.
+    layout_view() / the /vram endpoint (http_server.cpp 5159)
+      -> reshaped, not degraded to scalars: VA map with per-granule commit
+         state, slot/ring/pool/pending/quarantine tables, committed-vs-live
+         drift, pool bytes, trim rate, largest free VA run, driver-VA-call
+         counter. The memory map is how every hard diagnosis this month was
+         made.
+    getDeviceStats() / snapshot() / reset stats
+      -> from the VMM ledger; gpu.cpp watchdog arithmetic rewritten in the
+         same commit.
+    cacheInfo()
+      -> fixed workspace_grant, verbatim.
+    emptyCache() and emptyCache(mempool_id)
+      -> defined contract per 2.9.f.
+    raw_alloc / raw_alloc_with_stream / raw_delete / raw_deleter
+      -> arena-served; size resolved by address.
+    allocateWithAddress(size, addr)
+      -> native VMM claim of the requested VA inside the reservation;
+         refuse outside it.
+    enablePeerAccess(dev, to)
+      -> record peer, retro-grant via cuMemSetAccess, include peer
+         descriptors on all future commits. memcpyAsync keeps its direct
+         path once grants exist.
+    markCaptureBegin / markCaptureEnd
+      -> real state per 2.8 (process-wide cuMem gate, defer-list frees,
+         settle suppression, capture pins).
+    beginAllocateToPool / endAllocateToPool / releasePool /
+    getPoolUseCount / createOrIncrefPool / checkPoolLiveAllocations /
+    setUseOnOOM / setNoSplit
+      -> real per-(device, MempoolId) ledger state per 2.8.f.
+    shareIpcHandle / getIpcDevPtr
+      -> keep refusing; handles carry no export flags.
+    attachOutOfMemoryObserver / attachOomRejectionObserver
+      -> retained and fired by the arena's own OOM path before the throw.
+    Arena::allocate()
+      -> noexcept typed result {ok, commit_oom, poisoned, va_exhausted,
+         refused} per 2.5.e.
+
+5. IMPLEMENTATION ORDER
+
+    Process rules in force throughout: commit after every successful
+    compile and push regularly; launch the code-audit subagent in the
+    background on every file touched after each commit and fold findings in
+    as they arrive; fix issues the moment testing surfaces them; Edit/Write
+    tools only, no script-driven replacements; glucose foxburrow restarts
+    are done by me after every build, all other hosts only on explicit
+    owner order.
+
+    Phase 0, go/no-go gate (nothing else is built first).
+      New tool tools/vmm_check/vmm_check.cpp, case 0: reproduce the
+      main.cpp:124-130 incident pattern on the target stack: safetensors
+      read straight into cudaHostAlloc pinned buffers, cudaMemcpyAsync both
+      directions on dedicated copy streams into cuMemMap-backed spans
+      crossing at least 1000 granule boundaries, at H3 scale (23+ GiB),
+      concurrent with mapping/unmapping activity on the same device, on
+      torch 2.13 + driver 595.71.05 + the 5090 and one Ada card. Verify
+      correctness AND H2D bandwidth parity with the measured 13.87 GB/s
+      ceiling. If the corruption reproduces, THE DESIGN IS DEAD: stop, mark
+      the review verdict redesign, and do not attempt workarounds inside
+      this plan.
+    Phase 1, VMM core, no torch dependency.
+      New files include/foxburrow/vmm_space.hpp and src/vmm_space.cpp:
+      reservation assembly (4x, disjoint-chunk fallback, 80 percent alarm),
+      granularity query, granule table and state machine with asserts,
+      handle pool, two-phase commit with batching and condvar, RAII unwind,
+      peer descriptor handling, trim engine with hysteresis and exclusion
+      set, quarantine freeze, abandon state-only, ledger and counters
+      (committed, pool_held, live, driver-VA-call counter). vmm_check grows
+      cases 1 through 8 (below) against this module alone.
+    Phase 2, arena re-base.
+      Modify include/foxburrow/cuda_arena.hpp and src/cuda_arena.cpp:
+      unified free list with bucket index, per-lane magazines, two-ended
+      bias, same-stream fast path; slots and rings carve persistent VA
+      spans from the unified allocator with large-handle backing; deferred-
+      free machinery wired to granule ref decrement at settle; typed
+      allocate result; deadline-bounded settle waits; per-lane live-
+      transient index for drain_lane; delete bands, LaneHeap, elastic
+      region, settle ladders, hole planning. ArenaTable keeps address-
+      routed ownership.
+    Phase 3, shim completeness.
+      Modify src/cuda_allocator.cpp and include/foxburrow/
+      cuda_allocator.hpp: delete the stock fall-through on carved devices;
+      OOM conversion contract with observer invocation; process-wide
+      capture gate and real markCaptureBegin/End; full pool surface;
+      raw_alloc family; getDeviceStats/snapshot from ledger; emptyCache
+      contract; allocateWithAddress; enablePeerAccess; cacheInfo verbatim;
+      tagger pool-span pre-commit at boot; boot budget arithmetic check;
+      startup tripwires; delete carve_all reserve arithmetic.
+    Phase 4, consumers and ops surfaces.
+      src/gpu.cpp: watchdog rewritten on ledger stats, trim hook, fence-
+      floor branch rewired to evict-plus-trim, ctx_overhead_note writer
+      deleted, WARN kept. src/gpu_runner.cpp: hard-evict retry rewired,
+      drain_lane on the new index, shadow_note_lane_drain deleted.
+      src/planner_shadow.cpp: ceiling re-based per the table.
+      include/foxburrow/module_load.hpp: call-site re-base of the resident
+      test. src/http_server.cpp: /vram reshape. src/main.cpp: reserve
+      model and hint load/save deleted, INI fence floor and trim tunables,
+      tripwires, boot checks. include/foxburrow/band_hint.hpp machinery
+      deleted. Shadow ledger deleted after the INI authority check and, if
+      armed, the parallel-4 NaN re-test. tools/hole_evict_check.cpp
+      retired. Caller audits: stage_decomposers.cpp, ltx_pipeline.cpp,
+      minimax_h3_pipeline.cpp, sdxl_component_owner.cpp, scheduler.cpp,
+      scheduler_driver.cpp, residency.cpp, block_prefetcher.cpp,
+      sdxl_helpers.cpp, anima_pipeline.cpp, image_ops.cpp, upscale_op.cpp.
+    Phase 5, acceptance and rollout, per section 6.
+
+6. ACCEPTANCE TESTS
+
+6.1 vmm_check (real CUDA, run on glucose; all cases must pass before the
+    canonical testset is attempted):
+      case 0: the Phase 0 pinned-copy gate, kept in the suite permanently.
+      case 1: granule refcount fuzz at full-card scale on the 5090 (16k+
+        live handles plus pool); assert no handle-count exhaustion while
+        driver-free is healthy.
+      case 2: steady-state SDXL-shaped churn window across threads and
+        streams; assert the driver-VA-call counter is ZERO for the window
+        (the only honest proof of driver-call-free).
+      case 3: 4-lane SDXL-rate contention benchmark with explicit latency
+        gates; wall time within noise of the current banded binary.
+      case 4: capture suite: empirical legality probe of cuMem calls during
+        global-mode and relaxed-mode capture from the capturing thread and
+        a sibling thread (measured per the diagnostics-lie rule; the design
+        assumes the strict answer regardless); full MemPool lifecycle
+        create -> capture -> replay -> release -> emptyCache(pool) on a
+        real tagger model; graph replay after fence-pressure trim ran on
+        the same device; commit-needed-mid-capture fails the allocation
+        cleanly; allocateWithAddress reachability probe under the tagger
+        workload.
+      case 5: cross-stream free on copy streams with concurrent trim
+        pressure (unmap-vs-inflight-copy hazard).
+      case 6: fence-pressure behavior: hysteresis verified, oscillation
+        test against a synthetic foreign allocator loop, pool-first release
+        ordering, escalation to eviction when the pool is empty.
+      case 7: commit storm: synthetic full-model commit (about 23 GiB /
+        11800 granules) while another lane runs kernels; measure other-lane
+        launch latency; verify batching bounds it.
+      case 8: NVENC encode from VMM-mapped frames, including a frame
+        buffer spanning many granule boundaries. Required before ANY card
+        that encodes video receives the binary.
+      case 9: cross-device copies both directions including copy streams
+        (peer access grants).
+      case 10: poisoned-context suite via fb_simulate_poison_device:
+        quarantine-then-trim-pressure, free-after-abandon, double free,
+        partial-commit unwind, abandon-with-mapped-granules (zero driver
+        calls on the dead device).
+      case 11: read-after-free probe characterizing unmapped-VA behavior;
+        results recorded in the runbook (new IMA bursts post-deploy are
+        triaged as this class first).
+      case 12: evict -> trim -> slot identity refill recommit -> verify
+        weights intact at the same VA.
+      case 13: kernel-side perf: measured denoise and dit_sample step time
+        per family against the old binary (TLB/large-page effect of granule
+        mappings; large-handle backing for slots exists to win this).
+        Never-trust-benchmark rule: these are fresh measurements, not
+        comparisons against remembered numbers.
+      case 14: compressed multi-day VA fragmentation soak with realistic
+        model churn; report largest-free-VA-run decay and committed-vs-live
+        drift; the 80 percent VA alarm must fire in a forced-exhaustion
+        variant.
+      case 15: OOM contract: forced commit_oom surfaces as
+        c10::OutOfMemoryError carrying CUDA out of memory, the gpu_runner
+        is_oom classifier and the sdxl_helpers/image_ops tile fallbacks all
+        fire; forced poisoned surfaces as the non-OOM device failure.
+6.2 Canonical testset gate (tools/testset), on glucose, FIRST and
+    unchanged, old binary vs new compared DECISION-FOR-DECISION, not just
+    pass/fail: resident-vs-stream choices, tile sizes, admission verdicts,
+    per-family step time. Named constraint cases that must pass: 12 GiB
+    card sdxl hires at max dims (10276 MiB single stage), H3 240f on the
+    32 GiB card, LTX Gemma3 TE on a 16 GiB card, tagger capture cards. A
+    nan-retry is NOT a pass; never trust one window. Then a multi-day
+    glucose soak watching committed-vs-live drift, trim rate, driver-VA-
+    call counter flatness, and per-family nan-retry/oom-retry deltas.
+6.3 Deploy order: glucose first (I restart it myself after each build),
+    multi-day soak, then staggered fleet deploy strictly on explicit owner
+    order per host: sucrose, then maltose, then carbohydrate. No prod
+    burrow restart happens without the owner naming the host.
+6.4 Rollback: the previous banded binary is retained on every host and is
+    the ONLY rollback target (never any intermediate de-banded variant);
+    persisted hint files remain on disk untouched until fleet-wide success
+    is declared, so the rollback binary finds its reserve state; rollback
+    is a binary swap plus restart, instant per host.
+
+7. OPEN RISKS ACCEPTED KNOWINGLY
+
+7.1 Driver exposure: open kernel module 595.71.05 on consumer Blackwell
+    with about 16k live mappings and map churn is less-traveled than the
+    grow-only expandable-segments pattern. Mitigated by the soak, the
+    counter flatness assert, and instant rollback; residual risk accepted.
+7.2 Poisoned-context physical leak: abandon issues no driver calls, and
+    device-scoped handles may not be reclaimed at context teardown, so the
+    leak persists to process exit. Accepted; the device is offline and a
+    restart reclaims.
+7.3 Granule internal fragmentation: committed can drift above live
+    (scattered small long-lived blocks pin whole granules), tightest on the
+    12 GiB cards. Visible as the committed-vs-live /vram metric with an
+    alarm; the placement bias bounds it; accepted.
+7.4 TLB/PTE step-time regression for bandwidth-bound GEMMs may survive
+    below the case 13 gate's noise floor. Accepted at that magnitude.
+7.5 Some accept-time refusals become mid-job commit OOMs: the debit ledger
+    narrows but cannot eliminate races with foreign consumers. The runner
+    ladder and eviction handle them; oom-retry deltas are watched on the
+    soak; accepted.
+7.6 VA exhaustion after the 80 percent alarm requires a process restart
+    (VA holes cannot be defragmented under live tensors). Accepted with the
+    alarm as the early warning.
+7.7 The process-wide capture gate briefly blocks other lanes' commits
+    during rare tagger captures (bounded wait). Accepted.
+7.8 No IPC or fabric export without a full re-commit (handles carry no
+    export flags). Accepted; single-process VRAM ownership is policy.
+7.9 Dormant stale-pointer reads (the known stage-epoch and fp8 frozen-scale
+    classes) that today read stale-but-mapped bytes can become device-fatal
+    IMAs if their granule was trimmed under fence pressure. Lazy decommit
+    plus the exclusion set makes this rare; the runbook triages fresh IMA
+    bursts as this class first; accepted rather than papered over.
+7.10 The 70 percent resident-activation share is kept although its
+    fragmentation rationale is partly obsolete under VMM; it may cost some
+    resident-eligible clips until the H3 10 s case is re-measured.
+    Accepted; measurement before relaxation.

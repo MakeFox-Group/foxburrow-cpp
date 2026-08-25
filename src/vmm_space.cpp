@@ -456,7 +456,15 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 budget_ - squeeze_.load(std::memory_order_relaxed);
             const std::size_t held =
                 committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_;
-            overshoot_g = held > eff ? (held - eff + gran_ - 1) / gran_ : 0;
+            // The overshoot must cover the ASK too: releasing exactly
+            // held - eff leaves the sum AT eff, and the retry's need_new
+            // then overshoots by itself — measured live as "BUDGET after 2
+            // self-trims ... need_new=80" refused 76 MiB over, forever.
+            // 64 MiB slack absorbs squeeze movement between attempts.
+            const std::size_t must_drop =
+                held + need_new_bytes + (std::size_t(64) << 20);
+            overshoot_g = must_drop > eff
+                              ? (must_drop - eff + gran_ - 1) / gran_ : 0;
             need_g = (need_new_bytes + gran_ - 1) / gran_ +
                      (std::size_t(256) << 20) / gran_;
         }

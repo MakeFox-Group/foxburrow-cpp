@@ -1675,7 +1675,24 @@ void Gpu::start_nvml_probe() {
                         // one whose overhead most needs re-measuring; same
                         // stock subtraction, same high-water dedup, same 60 s
                         // rate limit as the warn above.
-                        if (stock_ok) {
+                        // IDLE CARDS ONLY — the ratchet records the FLOOR, not
+                        // a peak. Context overhead is what the driver holds
+                        // when nothing is running; measured mid-stage, the
+                        // off-carve figure also contains cuDNN/cuBLAS
+                        // driver-side workspaces of a forward that fell
+                        // through to stock — bytes c10's stock_resv cannot
+                        // see, and bytes that FREE when the stage ends.
+                        // Persisting that peak as permanent context is how
+                        // maltose's 12 GB cards ratcheted to 1042 MiB
+                        // "growth", carved 10240 MiB — 36 MiB under the
+                        // max-dims sdxl hires cost — and answered
+                        // cold_infeasible to every hires+LoRA job in prod
+                        // (2026-08-25 14:10). lanes_concurrent is the exact
+                        // per-device stages-in-flight count.
+                        if (stock_ok &&
+                            fb::Tracer::instance()
+                                    .snapshot(cuda_index_)
+                                    .lanes_concurrent == 0) {
                             const auto* fence_ar =
                                 fb::FbCudaAllocator::instance().arena(
                                     cuda_index_);
@@ -1740,7 +1757,17 @@ void Gpu::start_nvml_probe() {
                             // zeroed stock figure would attribute a whole
                             // stock spill to the context and poison the
                             // high-water file for every later boot.
-                            if (stock_ok) {
+                            // IDLE CARDS ONLY — same reasoning as the
+                            // fence-floor ratchet above: a mid-stage sample
+                            // persists a transient driver-side peak as
+                            // permanent context and starves the next boot's
+                            // carve. The drift WARNING itself still fires
+                            // regardless — visibility is not gated, only the
+                            // persisted figure is.
+                            if (stock_ok &&
+                                fb::Tracer::instance()
+                                        .snapshot(cuda_index_)
+                                        .lanes_concurrent == 0) {
                                 const std::size_t offcarve =
                                     total_b - carve - free_b;
                                 if (offcarve > stock_resv)

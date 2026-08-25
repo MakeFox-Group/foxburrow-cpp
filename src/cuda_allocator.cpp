@@ -1260,8 +1260,27 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // ledger and never runs an unload hook, so it cannot re-enter
                 // this allocator. Anyone adding a hook-like callback to that
                 // chain must re-check this call site.
-                if (n >= (std::size_t(256) << 20) &&
-                    a->pending_free_bytes() >= n) {
+                // MEASURE THE GATE ITSELF. lactose reports pending_free
+                // spiking to 9756 MiB in the once-a-minute alloc-outcomes line
+                // while a 3253 MiB ask is refused by carve AND stock — and yet
+                // settle-first has fired ZERO times, on a build that logs all
+                // three of its outcomes. Either pending really is below the ask
+                // at the instant of the allocate (it reads 0 in 59 of 67
+                // samples, so it does drain fast) or this gate is not on that
+                // allocation's path at all, and a sample taken six seconds
+                // away cannot tell those apart. Record what the gate ACTUALLY
+                // saw, bounded, so the two numbers finally come from the same
+                // instant.
+                const std::size_t gate_pending = a->pending_free_bytes();
+                if (n >= (std::size_t(256) << 20)) {
+                    static std::atomic<std::uint32_t> gate_seen{0};
+                    if (gate_seen.fetch_add(1, std::memory_order_relaxed) < 200)
+                        spdlog::info("[settle-gate] dev={} ask={} MiB "
+                                     "pending_at_gate={} MiB -> {}",
+                                     dev, n >> 20, gate_pending >> 20,
+                                     gate_pending >= n ? "DRAIN" : "skipped");
+                }
+                if (n >= (std::size_t(256) << 20) && gate_pending >= n) {
                     // EXHAUSTIVE, not one tranche. settle_wait syncs only the
                     // FRONT event of each stream queue; when a stage parks
                     // dozens of small blocks on one stream — Gemma3 streamed

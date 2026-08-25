@@ -1730,8 +1730,12 @@ void Gpu::start_nvml_probe() {
                     // shortfall.
                     const std::size_t modeled =
                         carve + reserved_vram_bytes() + kDriftSlack;
+                    // Dead-band: a shortfall inside one fence floor is
+                    // measurement noise between two racing snapshots
+                    // (observed: a 10 MiB "drift" line mid-soak), not a
+                    // foreign consumer worth an [error].
                     if (carve > 0 && total_b > modeled &&
-                        free_cur < total_b - modeled) {
+                        free_cur + fb::kDriverFenceFloor < total_b - modeled) {
                         const auto tnow = std::chrono::steady_clock::now();
                         if (last_drift_warn.time_since_epoch().count() == 0 ||
                             tnow - last_drift_warn >=

@@ -659,13 +659,13 @@ FbCudaAllocator::getDeviceStats(c10::DeviceIndex device) {
             ds.allocated_bytes[agg].current =
                 static_cast<int64_t>(st.va_live);
             ds.allocated_bytes[agg].peak =
-                static_cast<int64_t>(st.va_live);   // peak tracking: watchdog reads current
+                static_cast<int64_t>(st.va_live_peak);
             ds.reserved_bytes[agg].current =
                 static_cast<int64_t>(st.committed + st.pool_held);
             ds.reserved_bytes[agg].peak =
-                static_cast<int64_t>(st.committed + st.pool_held);
+                static_cast<int64_t>(st.committed_peak);
             ds.active_bytes[agg].current = static_cast<int64_t>(st.va_live);
-            ds.active_bytes[agg].peak    = static_cast<int64_t>(st.va_live);
+            ds.active_bytes[agg].peak    = static_cast<int64_t>(st.va_live_peak);
             return ds;
         }
     }
@@ -676,6 +676,8 @@ void FbCudaAllocator::resetAccumulatedStats(c10::DeviceIndex device) {
     if (fallback_ != nullptr) fallback_->resetAccumulatedStats(device);
 }
 void FbCudaAllocator::resetPeakStats(c10::DeviceIndex device) {
+    if (Arena* a = instance().arena(static_cast<int>(device)))
+        a->reset_space_peaks();
     if (fallback_ != nullptr) fallback_->resetPeakStats(device);
 }
 

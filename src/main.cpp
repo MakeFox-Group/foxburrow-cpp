@@ -2018,9 +2018,11 @@ int main(int argc, char** argv) {
                          ini.defaults.fp8_nan_trace_amax
                              ? " (plus per-layer output amax)" : "");
         if (ini.defaults.arena_verify)
-            spdlog::warn("[fb-arena] arena_verify is ON — every allocation is "
-                         "checked against the band's live blocks. Diagnostic; "
-                         "leave it off in normal operation.");
+            spdlog::warn("[fb-arena] arena_verify is ON but currently a NO-OP: "
+                         "the band overlap verify died with the bands and the "
+                         "VMM ledger cross-check that replaces it has not been "
+                         "written yet (audit finding, WORKING_PLAN log). Do "
+                         "not rely on it during the soak.");
         fb::set_slot_evict_hook([](int device, const std::string& tenant) -> bool {
             if (!foxburrow::Gpus::initialised()) return false;
             auto& gpus = foxburrow::Gpus::instance();

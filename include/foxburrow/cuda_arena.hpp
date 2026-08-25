@@ -987,6 +987,8 @@ public:
     // pool window so trim and eviction never touch replay-read granules.
     void pin_span(Span s) noexcept   { space_.pin(s, VmmSpace::kPinPool); }
     void unpin_span(Span s) noexcept { space_.unpin(s, VmmSpace::kPinPool); }
+    // resetPeakStats passthrough.
+    void reset_space_peaks() noexcept { space_.reset_peaks(); }
 
     // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,
     // largest first (fewest tenants displaced for the room). Pinned slots are

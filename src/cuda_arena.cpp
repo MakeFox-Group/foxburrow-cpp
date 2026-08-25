@@ -741,6 +741,7 @@ bool WeightSlot::release() noexcept {
 std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes,
                                                 const std::string& tenant) {
     if (!carved()) return std::nullopt;
+    if (abandoned_.load(std::memory_order_acquire)) return std::nullopt;
 
     // AN UNNAMED OCCUPANT GETS NO SLOT.
     //
@@ -1085,6 +1086,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
 bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes,
                         const std::string& tenant) {
     if (!carved() || depth == 0 || entry_bytes == 0) return false;
+    if (abandoned_.load(std::memory_order_acquire)) return false;
     std::unique_lock<std::mutex> lk(mu_);
     for (auto& r : rings_) {
         if (r.key() != key) continue;
@@ -2172,6 +2174,12 @@ Span Arena::abandon() noexcept {
     const std::size_t parked = pending_bytes_ + poisoned_bytes_;
     pending_bytes_  = 0;
     poisoned_bytes_ = 0;
+    // PROPAGATE (audit CRITICAL): without this the space still answers
+    // initialised-and-healthy, and plan_fill/ensure_ring — which only
+    // checked carved() — would drive REAL cuMem calls into a dying context.
+    // Under the banded design that same gap was inert (Band::alloc was pure
+    // arithmetic); under VMM it is driver traffic on a dead device.
+    space_.abandon();
     abandoned_.store(true, std::memory_order_release);
     spdlog::error("[fb-alloc] dev={} arena ABANDONED: {} event(s) discarded "
                   "unqueried, {} MiB parked bytes written off; span of {} MiB "

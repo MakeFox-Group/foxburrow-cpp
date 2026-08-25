@@ -213,6 +213,8 @@ public:
         std::size_t va_largest_free   = 0;
         std::size_t committed         = 0;   // MAPPED granule bytes
         std::size_t committed_idle    = 0;   // MAPPED, ref==0 (lazy-decommit LRU)
+        std::size_t va_live_peak      = 0;   // high-water of va_live
+        std::size_t committed_peak    = 0;   // high-water of committed
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
         std::size_t quarantined       = 0;
@@ -221,6 +223,9 @@ public:
         bool        va_alarm          = false;  // >= 80 percent of reservation consumed
     };
     [[nodiscard]] Stats stats() const noexcept;
+
+    // resetPeakStats support: collapse the high-water marks to current.
+    void reset_peaks() noexcept;
 
     // The number a single new allocation can actually get right now without
     // eviction: min(largest free VA run, committed-idle + pool + uncommitted
@@ -282,10 +287,14 @@ private:
     std::optional<Span> va_take_locked_(std::size_t bytes, End end) noexcept;
     void                va_give_locked_(Span s) noexcept;
     long                gindex_(std::uintptr_t p) const noexcept;   // -1 if not ours
-    bool commit_range_(Span s, Backing backing) noexcept;           // takes/drops mu_ itself
-    void unmap_granule_locked_run_(std::vector<std::pair<std::uintptr_t,
-                                   CUmemGenericAllocationHandle>>& out,
-                                   std::size_t gi) noexcept;
+    // Harvest up to `granules` of the OLDEST idle (mapped, ref==0, unpinned,
+    // unquarantined, per-granule) granules: mark them unmapped and hand back
+    // their (va, handle) pairs for the CALLER to cuMemUnmap outside mu_.
+    // The in-alloc self-trim rung (2.5.d "trim own pool") and nothing else.
+    std::size_t harvest_idle_locked_(
+        std::size_t granules,
+        std::vector<std::pair<std::uintptr_t,
+                              CUmemGenericAllocationHandle>>& out) noexcept;
 
     int          device_ = -1;
     std::size_t  gran_   = 0;
@@ -297,6 +306,16 @@ private:
     std::condition_variable   commit_cv_;   // waiters on COMMITTING granules / capture gate
 
     std::vector<Chunk>        chunks_;
+    // Per-chunk churn frontiers: the lowest VA the high end has ever taken
+    // and the highest VA the low end has ever taken. va_take prefers spans
+    // INSIDE the toured region — whose granules are already mapped under
+    // lazy decommit — and only advances a frontier when the toured VA
+    // genuinely cannot fit the ask. Without this the high-end bump marched
+    // through virgin VA committing fresh granules forever (measured on the
+    // first glucose soak minute: drv_calls 280k and the whole 31 GiB budget
+    // committed at 6.7 GiB live).
+    std::vector<std::uintptr_t> hi_frontier_;
+    std::vector<std::uintptr_t> lo_frontier_;
     std::size_t               va_reserved_ = 0;
     // Flat granule table across chunks (chunk-major). granule_base_[i] is the
     // table index of chunks_[i]'s first granule.
@@ -320,6 +339,8 @@ private:
     std::size_t   committed_bytes_ = 0;   // MAPPED
     std::size_t   in_flight_bytes_ = 0;   // COMMITTING
     std::size_t   va_live_bytes_   = 0;
+    std::size_t   va_live_peak_    = 0;
+    std::size_t   committed_peak_  = 0;
     std::size_t   quarantined_bytes_ = 0;
     std::uint64_t lru_clock_ = 0;
     std::atomic<std::uint64_t> va_calls_{0};

@@ -899,6 +899,11 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         // fr already excludes the boot context (the driver subtracted it),
         // so B = fr - fence_floor — no double count (the lactose lesson).
         std::size_t budget = fr > fence_floor ? fr - fence_floor : 0;
+        // An explicit capacity is an OPERATOR CEILING, not a target: the
+        // scratch-only mode (fb_arena_weights=off) must leave stock most of
+        // the card, and an explicit fb_arena_mib keeps meaning what it says.
+        if (per_device.capacity > 0 && per_device.capacity < budget)
+            budget = per_device.capacity;
         budget &= ~((std::size_t(2) << 20) - 1);   // granule-round down
 
         Arena::CarveRequest req = per_device;

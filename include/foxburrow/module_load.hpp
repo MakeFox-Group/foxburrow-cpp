@@ -462,9 +462,16 @@ void load_module_from_weights(Module& m,
     // and the activation has the middle plus that band to spread over. Slower
     // per block, but it FINISHES -- "allow streaming for the larger gens".
     constexpr std::size_t kResidentActivationShareNum = 7, kResidentActivationShareDen = 10;
-    const std::size_t scratch = a->scratch_capacity();
+    // Re-based (WORKING_PLAN section 4): scratch_capacity() is the whole
+    // budget B under the unified space — there is no separate middle — so
+    // the resident test charges the component's OWN weights against it
+    // first. The 70% share is kept until the soak re-measures it; the
+    // note_video_streamed side effect is deterministic again (B is a boot
+    // constant, not a re-carve-dependent split).
+    const std::size_t budget  = a->scratch_capacity();
+    const std::size_t scratch = budget > weight_bytes ? budget - weight_bytes : 0;
     const bool act_fits_scratch =
-        scratch == 0 || activation_bytes <= scratch * kResidentActivationShareNum / kResidentActivationShareDen;
+        budget == 0 || activation_bytes <= scratch * kResidentActivationShareNum / kResidentActivationShareDen;
     const bool resident = fit.fits_ever && act_fits_scratch;
     spdlog::info("[stream] {} fit: weights {} MiB + activation {} MiB = {} MiB "
                  "vs ceiling {} MiB; activation vs {}% of scratch {} MiB -> {}{}",

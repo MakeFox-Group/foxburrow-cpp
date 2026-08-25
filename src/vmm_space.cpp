@@ -599,9 +599,24 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
             (void)a.MemRelease(h);
         }
-        spdlog::info("[vmm] dev={} driver-shortfall self-trim: {} idle "
-                     "granule(s) RELEASED to the driver, retrying {} MiB",
-                     device_, victims.size(), bytes >> 20);
+        // FAST ATTACK on the squeeze (AIMD): a MemCreate failure IS the
+        // measurement that the card cannot hold the current ledger beside
+        // the foreign set, and the 5 s watchdog is far too slow to hold the
+        // line against demand that recommits a released batch within a
+        // second (measured: 12.5k driver-shortfall events in five minutes,
+        // ~96 GiB round-tripped). Each failure adds 128 MiB; the watchdog
+        // decays it slowly once failures stop.
+        set_budget_squeeze(squeeze_.load(std::memory_order_relaxed) +
+                           (std::size_t(128) << 20));
+        static std::atomic<std::uint64_t> dtrims{0};
+        const auto dk = dtrims.fetch_add(1, std::memory_order_relaxed);
+        if (dk < 16 || (dk & 0xFFu) == 0)
+            spdlog::info("[vmm] dev={} driver-shortfall self-trim: {} idle "
+                         "granule(s) RELEASED, squeeze raised to {} MiB, "
+                         "retrying {} MiB (occurrence {})",
+                         device_, victims.size(),
+                         squeeze_.load(std::memory_order_relaxed) >> 20,
+                         bytes >> 20, dk + 1);
         ++trim_attempts;
         continue;
     }

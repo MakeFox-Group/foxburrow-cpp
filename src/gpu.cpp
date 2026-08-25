@@ -1662,8 +1662,19 @@ void Gpu::start_nvml_probe() {
                         const std::size_t ceil_ours =
                             free_b + ours > fb::kDriverFenceFloor
                                 ? free_b + ours - fb::kDriverFenceFloor : 0;
+                        const std::size_t identity =
+                            B > ceil_ours ? B - ceil_ours : 0;
+                        // SLOW DECAY (AIMD's other half): the driver-
+                        // shortfall rung raises the squeeze 128 MiB per
+                        // MemCreate failure; this cycle lowers it at most
+                        // 256 MiB per ~5 s once failures stop, and never
+                        // below the measured identity. A hard overwrite
+                        // here re-armed the storm every cycle.
+                        const std::size_t cur = st.budget_squeeze;
+                        const std::size_t decayed =
+                            cur > (256ull << 20) ? cur - (256ull << 20) : 0;
                         fence_ar->set_budget_squeeze(
-                            B > ceil_ours ? B - ceil_ours : 0);
+                            std::max(identity, decayed));
                     }
                 }
                 // The drift check further down must see the POST-trim free,

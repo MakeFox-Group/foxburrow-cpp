@@ -230,8 +230,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // THE REFUSAL LADDER LIVES HERE (2.5.d): attempt -> on budget/driver
     // shortfall, fund the commit from the committed-idle LRU (lazy decommit
     // holds ref==0 granules MAPPED; unmapping them both releases budget and
-    // returns driver memory) -> retry. Two self-trims bound the loop.
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    // returns driver memory) -> retry. Two self-trims bound the ladder;
+    // peer-publish waits retry without consuming a self-trim (they spend
+    // time, not memory) and are bounded by their own counter.
+    int trim_attempts = 0;
+    int wait_retries  = 0;
+    for (;;) {
 
     // Phase A (locked): take VA, classify granules, reserve budget.
     Span span{};
@@ -246,6 +250,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     std::vector<std::size_t> reffed;
     std::size_t need_new_bytes = 0;
     bool budget_short = false;
+    bool retry_attempt = false;
 
     // Exact unwind, mu_ held: transition our COMMITTING granules back,
     // decrement precisely our refs, give the VA back.
@@ -295,17 +300,15 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                     reffed.push_back(static_cast<std::size_t>(gi));
                     break;
                 case GState::committing:
-                    // A peer is mid-commit on this granule: wait for its
-                    // publish, bounded, then re-examine. Never waits on the
-                    // driver — only on the peer's publish step.
-                    commit_cv_.wait_for(lk, std::chrono::milliseconds(kCaptureWaitMs),
-                                        [&] { return granules_[static_cast<std::size_t>(gi)].state != GState::committing; });
-                    if (granules_[static_cast<std::size_t>(gi)].state == GState::mapped) {
-                        ++granules_[static_cast<std::size_t>(gi)].refs;
-                        reffed.push_back(static_cast<std::size_t>(gi));
-                    } else {
-                        wait_fail = true;
-                    }
+                    // A peer is mid-commit on this granule. NEVER wait here:
+                    // the old in-place wait released mu_ with THIS span half
+                    // classified, and a concurrent self-trim could steal our
+                    // not-yet-visited granules — its stale cuMemUnmap then
+                    // landed on the mapping we published moments later
+                    // (audit CRITICAL). Unwind fully, wait for the peer's
+                    // publish with nothing of ours exposed, retry the
+                    // attempt from a clean slate.
+                    wait_fail = true;
                     break;
                 case GState::unmapped:
                     gr.state = GState::committing;
@@ -316,39 +319,64 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             }
         }
         if (wait_fail) {
-            // A peer's commit failed or stalled under us: unwind exactly and
-            // let the caller's ladder retry.
             unwind_locked();
-            res.fail = Fail::commit_oom;
             commit_cv_.notify_all();
-            static std::atomic<std::uint64_t> n{0};
-            const auto k = n.fetch_add(1, std::memory_order_relaxed);
-            if (k < 8 || (k & 0xFFu) == 0)
-                spdlog::warn("[vmm] dev={} REFUSED {} MiB: peer commit "
-                             "stalled/failed under the ask (occurrence {})",
-                             device_, bytes >> 20, k + 1);
-            return res;
+            if (++wait_retries > 32) {
+                static std::atomic<std::uint64_t> n{0};
+                const auto k = n.fetch_add(1, std::memory_order_relaxed);
+                if (k < 8 || (k & 0xFFu) == 0)
+                    spdlog::warn("[vmm] dev={} REFUSED {} MiB: peer commits "
+                                 "kept the span busy through {} retries "
+                                 "(occurrence {})",
+                                 device_, bytes >> 20, wait_retries, k + 1);
+                res.fail = Fail::commit_oom;
+                return res;
+            }
+            // Bounded nap for the peer's publish — with NOTHING of ours
+            // held: no refs, no VA, no COMMITTING claims. The predicate is
+            // coarse (any publish wakes us) and that is fine; the retry
+            // re-classifies from scratch.
+            commit_cv_.wait_for(lk, std::chrono::milliseconds(100),
+                                [] { return false; });
+            retry_attempt = true;
         }
 
-        // Budget ledger (TOCTOU-closed): count what this alloc will create
-        // fresh. Pool pops convert pool_held -> committed (net zero). The
-        // squeeze term is the watchdog's live foreign-pressure measurement
-        // (2.2.e): committed demand yields to a foreign consumer instead of
-        // fighting it 5 s at a time over the fence.
-        const std::size_t pool_can_cover =
-            std::min(pool_.size() * gran_, need_commit.size() * gran_);
-        need_new_bytes = need_commit.size() * gran_ - pool_can_cover;
-        const std::size_t eff_budget =
-            budget_ - squeeze_.load(std::memory_order_relaxed);
-        if (committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
-                need_new_bytes > eff_budget) {
-            unwind_locked();
-            commit_cv_.notify_all();
-            budget_short = true;   // fall to the self-trim rung below
-        } else {
-            in_flight_bytes_ += need_commit.size() * gran_;
+        if (!wait_fail) {
+            // ZERO NEW PHYSICAL MEMORY: served entirely from mapped
+            // granules. This return must precede the budget check — an
+            // allocation that commits nothing cannot violate any budget,
+            // but the squeeze can push eff_budget below an already-admitted
+            // footprint, and running the check anyway turned the pass-1 hot
+            // path into spurious commit_ooms exactly during the foreign-
+            // pressure windows it exists to survive (audit CRITICAL).
+            if (need_commit.empty()) {
+                res.fail = Fail::ok; res.span = span;
+                return res;
+            }
+
+            // Budget ledger (TOCTOU-closed): count what this alloc will
+            // create fresh. Pool pops convert pool_held -> committed (net
+            // zero). The squeeze term is the watchdog's live foreign-
+            // pressure measurement (2.2.e): committed demand yields to a
+            // foreign consumer instead of fighting it 5 s at a time over
+            // the fence.
+            const std::size_t pool_can_cover =
+                std::min(pool_.size() * gran_, need_commit.size() * gran_);
+            need_new_bytes = need_commit.size() * gran_ - pool_can_cover;
+            const std::size_t eff_budget =
+                budget_ - squeeze_.load(std::memory_order_relaxed);
+            if (committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
+                    need_new_bytes > eff_budget) {
+                unwind_locked();
+                commit_cv_.notify_all();
+                budget_short = true;   // fall to the self-trim rung below
+            } else {
+                in_flight_bytes_ += need_commit.size() * gran_;
+            }
         }
     }
+
+    if (retry_attempt) continue;
 
     if (budget_short) {
         // SELF-TRIM RUNG. The budget is spoken for but much of it can be
@@ -356,7 +384,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // fund exactly this commit, pool their handles, retry. Without this
         // rung the space refused a 1739 MiB ask while holding 24 GiB idle —
         // incident class 1 reborn one layer down.
-        if (attempt == 2 || capture_gate_up()) {
+        if (trim_attempts >= 2 || capture_gate_up()) {
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0) {
@@ -365,7 +393,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              "self-trims — committed={} MiB inflight={} MiB "
                              "pool={} MiB need_new={} MiB squeeze={} MiB "
                              "budget={} MiB{} (occurrence {})",
-                             device_, bytes >> 20, attempt,
+                             device_, bytes >> 20, trim_attempts,
                              committed_bytes_ >> 20, in_flight_bytes_ >> 20,
                              (pool_.size() * gran_) >> 20,
                              need_new_bytes >> 20,
@@ -413,13 +441,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             spdlog::info("[vmm] dev={} self-trim funded a {} MiB ask: {} idle "
                          "granule(s) RELEASED (occurrence {})",
                          device_, bytes >> 20, victims.size(), k + 1);
+        ++trim_attempts;
         continue;   // retry the whole attempt
-    }
-
-    // Nothing to commit: served entirely from mapped space.
-    if (need_commit.empty()) {
-        res.fail = Fail::ok; res.span = span;
-        return res;
     }
 
     // Capture gate (WORKING_PLAN 2.8.a): no cuMem call while ANY device
@@ -504,7 +527,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 va_calls_.fetch_add(1, std::memory_order_relaxed);
                 (void)a.MemUnmap(d.va, gran_);
                 pool_.push_back(d.h);
-                granules_[d.gi].state = GState::unmapped;
+                granules_[d.gi].state  = GState::unmapped;
+                granules_[d.gi].handle = {};
             }
             unwind_locked();
         }
@@ -516,13 +540,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // granules fund this — and they must be RELEASED, not pooled: a
         // pooled handle still holds its physical allocation, so pooling
         // would return zero bytes to the driver that just said no.
-        if (attempt == 2 || capture_gate_up()) {
+        if (trim_attempts >= 2 || capture_gate_up()) {
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0)
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER refused the "
                              "commit after {} self-trims (occurrence {})",
-                             device_, bytes >> 20, attempt, k + 1);
+                             device_, bytes >> 20, trim_attempts, k + 1);
             res.fail = Fail::commit_oom; return res;
         }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
@@ -547,14 +571,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         spdlog::info("[vmm] dev={} driver-shortfall self-trim: {} idle "
                      "granule(s) RELEASED to the driver, retrying {} MiB",
                      device_, victims.size(), bytes >> 20);
+        ++trim_attempts;
         continue;
     }
     res.fail = Fail::ok; res.span = span;
     return res;
 
-    }   // attempt loop
-    res.fail = Fail::commit_oom;
-    return res;
+    }   // ladder loop (every exit above returns or continues)
 }
 
 std::size_t VmmSpace::harvest_idle_locked_(

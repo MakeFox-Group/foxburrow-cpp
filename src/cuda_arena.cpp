@@ -4006,7 +4006,9 @@ std::string Arena::occupancy() const {
             const auto& lh = lane_heap_[i];
             os << ", heap " << (lh.live() >> 20) << "/" << (lh.capacity() >> 20)
                << "MiB live, bump " << (lh.extent() >> 20) << "MiB, peak "
-               << (lh.peak() >> 20) << "MiB";
+               << (lh.peak() >> 20) << "MiB, largest_free "
+               << (lh.largest_free() >> 20) << "MiB in " << lh.free_blocks()
+               << " hole(s)";
         }
         os << "]";
     }

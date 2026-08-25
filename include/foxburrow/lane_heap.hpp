@@ -146,6 +146,22 @@ public:
     // at reset time.
     [[nodiscard]] std::uint64_t extent()   const { return cur_; }
 
+    // THE ONE NUMBER THAT SEPARATES "FULL" FROM "SHATTERED". live/extent say
+    // how much is committed; they cannot say whether the rest is one run or a
+    // hundred crumbs, and those two states need opposite fixes — a bigger
+    // region for the first, a different placement rule for the second.
+    // Reported at the escalation site so the log answers it directly instead
+    // of leaving it to be inferred from a synthetic replay.
+    [[nodiscard]] std::uint64_t largest_free() const {
+        std::uint64_t best = cap_ > cur_ ? cap_ - cur_ : 0;   // the bump gap
+        for (const auto& kv : free_by_off_) {
+            const auto len = blocks_[static_cast<std::size_t>(kv.second)].len;
+            if (len > best) best = len;
+        }
+        return best;
+    }
+    [[nodiscard]] std::size_t free_blocks() const { return free_by_off_.size(); }
+
 private:
     struct Block {
         std::uint64_t off = 0;

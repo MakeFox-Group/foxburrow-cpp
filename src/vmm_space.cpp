@@ -397,19 +397,21 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             res.fail = Fail::commit_oom;
             return res;
         }
+        // RELEASE, never pool: committed+pool is invariant under pooling, so
+        // a pooled self-trim can never clear the very check that failed
+        // (measured: "BUDGET after 2 self-trims ... committed=30738 pool=306
+        // need_new=24" — the sum sat 10 MiB over budget forever). The later
+        // fresh MemCreate costs 0.05 ms/granule; correctness costs nothing.
         for (const auto& [va, h] : victims) {
-            va_calls_.fetch_add(1, std::memory_order_relaxed);
+            va_calls_.fetch_add(2, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
-        }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (const auto& [va, h] : victims) { (void)va; pool_.push_back(h); }
+            (void)a.MemRelease(h);
         }
         static std::atomic<std::uint64_t> trims{0};
         const auto k = trims.fetch_add(1, std::memory_order_relaxed);
         if (k < 16 || (k & 0xFFu) == 0)
             spdlog::info("[vmm] dev={} self-trim funded a {} MiB ask: {} idle "
-                         "granule(s) unmapped to the pool (occurrence {})",
+                         "granule(s) RELEASED (occurrence {})",
                          device_, bytes >> 20, victims.size(), k + 1);
         continue;   // retry the whole attempt
     }

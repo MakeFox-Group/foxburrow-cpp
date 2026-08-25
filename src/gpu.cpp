@@ -1648,21 +1648,22 @@ void Gpu::start_nvml_probe() {
                     // (measured: driver-free 1-15 MiB, GEMM INTERNAL_ERROR,
                     // first soak hour).
                     if (meminfo_ok) {
+                        // PURE IDENTITY, no model terms: the ledger may hold
+                        // exactly what leaves the fence floor free at full
+                        // commitment. driver_free = total − foreign − ours,
+                        // so the ceiling on ours is free_now + ours_now −
+                        // fence_floor; squeeze is however far B overshoots
+                        // it. The earlier model-relative form went to zero
+                        // whenever the post-warm re-anchor absorbed the very
+                        // growth B never knew about (measured: squeeze=0
+                        // beside 16 straight DRIVER-refused commits).
                         const std::size_t ours = st.committed + st.pool_held;
-                        // Stock's cached segments are OUR process's driver
-                        // memory too (boot-window allocations, uncarved
-                        // fallbacks) — counting them as foreign inflates the
-                        // squeeze and manufactures budget pressure.
-                        const std::size_t modeled_foreign =
-                            reserved_vram_bytes() +
-                            (stock_ok ? stock_resv : 0);
-                        const std::size_t foreign_now =
-                            total_b > free_b + ours
-                                ? total_b - free_b - ours : 0;
-                        const std::size_t squeeze =
-                            foreign_now > modeled_foreign
-                                ? foreign_now - modeled_foreign : 0;
-                        fence_ar->set_budget_squeeze(squeeze);
+                        const std::size_t B    = fence_ar->span().bytes;
+                        const std::size_t ceil_ours =
+                            free_b + ours > fb::kDriverFenceFloor
+                                ? free_b + ours - fb::kDriverFenceFloor : 0;
+                        fence_ar->set_budget_squeeze(
+                            B > ceil_ours ? B - ceil_ours : 0);
                     }
                 }
                 // The drift check further down must see the POST-trim free,

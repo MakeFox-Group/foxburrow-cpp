@@ -571,6 +571,26 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
       INI floor — the trim engine held the fence (pool-first, ~380 MiB per
       cycle to floor+margin, 11.9 GiB committed-idle available). The
       fence_floor re-sizing decision (2.2.b) waits on more soak data.
+    - Soak hour 1 found two REAL defects, fixed in ebdff43: (a) the space
+      refused commit_oom with 24 GiB committed-idle (no self-trim rung —
+      2.5.d's "trim own pool" was missing; incident class 1 reborn one
+      layer down); (b) the high-end VA bump marched through virgin VA
+      committing forever (drv_calls 280k/min, whole budget committed at
+      6.7 GiB live) — va_take now prefers toured VA whose granules are
+      already mapped. The background audit of 2c78656 found two CRITICALs,
+      both fixed in ebdff43: exact-unwind (the early-break sweep
+      decremented boundary granules shared with live neighbor spans) and
+      abandon propagation (plan_fill/ensure_ring could reach real cuMem
+      calls on a dying device). e59c4f7 adds 2.2.e fence reconciliation:
+      the watchdog posts measured foreign pressure as a live budget
+      squeeze (fresh each cycle, clamped B/4, never persisted) — without
+      it the space re-committed to boot-time B while cuDNN/NVENC grew and
+      cuBLAS' internal cudaMallocs died at driver-free 1-15 MiB. The
+      driver-shortfall self-trim RELEASES victims (a pooled handle still
+      holds physical memory). Audit MEDIUMs: getDeviceStats peaks now real
+      (va_live/committed peaks + resetPeakStats); arena_verify honestly
+      logs as a no-op until a VMM ledger cross-check exists; large-handle
+      backing remains per-granule (case-13 work, already logged).
 
 6. ACCEPTANCE TESTS
 

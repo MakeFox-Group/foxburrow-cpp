@@ -507,6 +507,26 @@ public:
         if (prep_ref) declare_after(*prep_ref);
     }
     StageRole role() const override { return StageRole::Head; }
+    // RETRIABLE — the same trivially-safe case as LtxTextEncodeStage (0a73fd6),
+    // and for the same measured reason. The runner's backstop frees real memory
+    // for this stage and then discards the job:
+    //   OOM on stage sdxl_text_encode — hard-evicted (N MiB freed);
+    //   NOT retrying in place (retriable=false)
+    // Across the fleet on 2026-08-25 that pattern threw away 367 GiB of
+    // successful evictions in 101 events; sdxl_text_encode is 2 of them.
+    //
+    // Nothing here is consumed. run() takes NO StageBus argument by name — it
+    // never calls take() or publish() — and the stage declares no data input,
+    // only a control `after` edge, which consumes nothing. Its one side effect
+    // is writing ctx->encoded into SdxlBaseContextRegistry keyed by job_id, and
+    // re-encoding the same prompt from the same request is idempotent, so a
+    // second attempt rewrites an identical value.
+    //
+    // The OTHER three stages in that census (vae_decode_final, denoise_base,
+    // denoise_hires — 99 of the 101) call bus.take() directly and are NOT
+    // safe to flag this way; they need take_or_cached first. Do not copy this
+    // line onto them.
+    bool retriable() const override { return true; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kSdxlClipBothWeightsBytes;
     }

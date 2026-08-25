@@ -1831,7 +1831,15 @@ void Gpu::start_nvml_probe() {
                                     }
                                 }
                             }
-                            spdlog::error(
+                            // ERROR only when the fence is actually breached;
+                            // a modeled shortfall with a healthy driver floor
+                            // is the squeeze doing its job (first VMM soak
+                            // printed ~20 of these an hour at free >= 600 MiB
+                            // and every one read as an incident).
+                            spdlog::log(
+                                free_cur < fb::kDriverFenceFloor
+                                    ? spdlog::level::err
+                                    : spdlog::level::warn,
                                 "[cuda:{}] FOREIGN DRIFT: driver-free {} MiB "
                                 "but the model says >= {} MiB should be free "
                                 "(total {} − committed {} − reserve+slack {}). "

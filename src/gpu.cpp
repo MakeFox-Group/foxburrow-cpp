@@ -1639,6 +1639,12 @@ void Gpu::start_nvml_probe() {
                     if (st.va_live >= hw) { hw = st.va_live; age = 0; }
                     else if (++age >= 12) { hw = st.va_live; age = 0; }  // ~60 s window
                 }
+                // The drift check further down must see the POST-trim free,
+                // or every successful trim is followed by a stale-snapshot
+                // FOREIGN DRIFT error (measured on the first soak minute:
+                // trim released 378 MiB at .562 and the drift line printed
+                // free=1 MiB at .574 from the cycle-top snapshot).
+                std::size_t free_cur = free_b;
                 if (meminfo_ok && free_b < fb::kDriverFenceFloor) {
                     // Release physical back to the driver: POOLED handles
                     // first (free to give), then ref==0 idle granules LRU,
@@ -1666,6 +1672,7 @@ void Gpu::start_nvml_probe() {
                             cudaGetLastError();
                         }
                     }
+                    free_cur = free_now;
                     const auto tnow = std::chrono::steady_clock::now();
                     if (free_now < fb::kDriverFenceFloor &&
                         (last_fence_warn.time_since_epoch().count() == 0 ||
@@ -1724,7 +1731,7 @@ void Gpu::start_nvml_probe() {
                     const std::size_t modeled =
                         carve + reserved_vram_bytes() + kDriftSlack;
                     if (carve > 0 && total_b > modeled &&
-                        free_b < total_b - modeled) {
+                        free_cur < total_b - modeled) {
                         const auto tnow = std::chrono::steady_clock::now();
                         if (last_drift_warn.time_since_epoch().count() == 0 ||
                             tnow - last_drift_warn >=
@@ -1788,10 +1795,10 @@ void Gpu::start_nvml_probe() {
                                 "(total {} − committed {} − reserve+slack {}). "
                                 "~{} MiB un-modeled (of which self-process "
                                 "growth: {}) is eating the fence.",
-                                cuda_index_, free_b >> 20,
+                                cuda_index_, free_cur >> 20,
                                 (total_b - modeled) >> 20, total_b >> 20,
                                 carve >> 20, (modeled - carve) >> 20,
-                                ((total_b - modeled) - free_b) >> 20,
+                                ((total_b - modeled) - free_cur) >> 20,
                                 self_grow < 0 ? std::string("unknown")
                                               : std::to_string(self_grow)
                                                     + " MiB");

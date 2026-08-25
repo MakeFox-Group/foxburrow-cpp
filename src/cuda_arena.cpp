@@ -3246,9 +3246,25 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
                     // placements per process, with lifetime, direction and
                     // offset -- the sequence the [vram-tr] snapshots cannot
                     // show. Bounded so it costs nothing after warm-up.
+                    // The >=256 MiB gate excludes exactly the traffic the
+                    // low/high segregation was written for: the positional
+                    // census shows a ~7 MiB long-lived set spread across all
+                    // eight slices of the middle when it should be packed into
+                    // the first one, and this trace is the only thing that can
+                    // say whether those blocks reach the small-transient branch
+                    // at all or arrive under some other lifetime. Trace a
+                    // bounded prefix of the SMALL placements too, on its own
+                    // counter so the big ones keep their budget.
                     static std::atomic<std::uint32_t> traced{0};
-                    if (&b == &middle_ && bytes >= (std::size_t(256) << 20)) {
-                        const auto k = traced.fetch_add(1, std::memory_order_relaxed);
+                    static std::atomic<std::uint32_t> traced_small{0};
+                    const bool trace_small =
+                        &b == &middle_ && bytes < (std::size_t(256) << 20)
+                        && traced_small.fetch_add(1, std::memory_order_relaxed) < 250;
+                    if (&b == &middle_ && (bytes >= (std::size_t(256) << 20)
+                                           || trace_small)) {
+                        const auto k = trace_small
+                            ? 0u
+                            : traced.fetch_add(1, std::memory_order_relaxed);
                         if (k < 600)
                             spdlog::info("[mid-place] dev={} lt={} {} MiB {} @+{} MiB "
                                          "(part {} MiB, lo {} hi {})",

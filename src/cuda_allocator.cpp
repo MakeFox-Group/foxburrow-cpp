@@ -2100,8 +2100,18 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                 persisted_ctx > 0
                     ? persisted_growth + foxburrow::kDriverFenceFloor
                     : 0;
-            const std::size_t reserve = std::max(
-                {floor_reserve, scaled, measured_reserve, persisted_reserve});
+            // MEASUREMENT SUPERSEDES GUESS (owner arena rules): the 512 MiB
+            // cushion and the 3% scale are class guesses for a card with no
+            // history. Once a persisted growth measurement exists it IS the
+            // answer — keeping the guesses in the max would let a 512 guess
+            // out-vote a 266 MiB measurement and strand the difference
+            // (lactose 5080: exactly the margin between the H3 DiT streaming
+            // and resident). The fence floor + drift ratchet remain the
+            // backstop if a card's growth later exceeds its high-water.
+            const std::size_t reserve =
+                persisted_ctx > 0
+                    ? std::max(floor_reserve, persisted_reserve)
+                    : std::max({floor_reserve, scaled, measured_reserve});
             req.capacity = (fr > reserve) ? (fr - reserve) : 0;
             req.capacity &= ~((std::size_t(256) << 20) - 1);
             if (req.capacity < (std::size_t(512) << 20)) req.capacity = std::size_t(512) << 20;

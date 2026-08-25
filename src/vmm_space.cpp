@@ -73,10 +73,6 @@ VmmSpace::InitReport VmmSpace::init(int device, std::size_t physical_budget,
             chunks_.push_back({static_cast<std::uintptr_t>(p), chunk});
             granule_base_.push_back(granules_.size());
             granules_.resize(granules_.size() + chunk / gran_);
-            // Churn frontiers start fully virgin: the high frontier at the
-            // chunk's top, the low at its base.
-            hi_frontier_.push_back(static_cast<std::uintptr_t>(p) + chunk);
-            lo_frontier_.push_back(static_cast<std::uintptr_t>(p));
             va_give_locked_({static_cast<std::uintptr_t>(p), chunk});
             va_reserved_ += chunk;
         } else {
@@ -107,34 +103,29 @@ VmmSpace::InitReport VmmSpace::init(int device, std::size_t physical_budget,
 
 std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, End end) noexcept {
     // TWO PASSES (the lazy-decommit reuse contract). Pass 1 considers only
-    // spans that fall INSIDE the toured region — VA this end has taken
-    // before, whose granules are therefore still MAPPED — so steady-state
-    // churn re-serves mapped granules with zero driver calls. Pass 2 (only
-    // when the toured region cannot fit the ask) expands the frontier into
-    // virgin VA, whose commit the budget ledger then funds. Without pass 1
-    // the high-end bump marched through virgin VA forever: measured on the
-    // first glucose soak minute, drv_calls 280k and the whole 31 GiB budget
-    // committed at 6.7 GiB live.
-    const auto chunk_of = [&](std::uintptr_t p) -> long {
-        for (std::size_t i = 0; i < chunks_.size(); ++i)
-            if (p >= chunks_[i].base && p < chunks_[i].base + chunks_[i].bytes)
-                return static_cast<long>(i);
-        return -1;
-    };
-    const auto toured = [&](std::uintptr_t addr, std::size_t sz) -> bool {
-        // The span that WOULD be taken from this block, per direction.
-        if (end == End::high) {
-            const std::uintptr_t base = addr + sz - bytes;
-            const long ci = chunk_of(base);
-            return ci >= 0 && base >= hi_frontier_[static_cast<std::size_t>(ci)];
+    // spans whose granules are CURRENTLY MAPPED — a take there is zero
+    // driver calls. Pass 2 (only when no mapped span fits) takes anything,
+    // and the commit path funds it. The first cut of this preference used
+    // "historically toured" VA instead of mapped-now, and trim's holes in
+    // the toured region kept the commit churn alive (2.4M driver calls in
+    // seven minutes on the second soak window); mapped-now is the property
+    // the pass actually needs.
+    const auto span_mapped = [&](std::uintptr_t addr, std::size_t sz) -> bool {
+        const std::uintptr_t base =
+            end == End::high ? addr + sz - bytes : addr;
+        const std::uintptr_t glo = base & ~(gran_ - 1);
+        const std::uintptr_t ghi = align_up_(base + bytes, gran_);
+        for (std::uintptr_t g = glo; g < ghi; g += gran_) {
+            const long gi = gindex_(g);
+            if (gi < 0 ||
+                granules_[static_cast<std::size_t>(gi)].state != GState::mapped)
+                return false;
         }
-        const std::uintptr_t e = addr + bytes;
-        const long ci = chunk_of(addr);
-        return ci >= 0 && e <= lo_frontier_[static_cast<std::size_t>(ci)];
+        return true;
     };
 
     for (int pass = 0; pass < 2; ++pass) {
-        const bool toured_only = (pass == 0);
+        const bool mapped_only = (pass == 0);
         // Search from the ask's own size class upward; inside a class pick
         // the lowest (End::low) or highest (End::high) addressed fit.
         for (int b = bucket_for_(bytes); b < kBuckets; ++b) {
@@ -144,13 +135,13 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, End end) noexce
             std::size_t    chosen_bytes = 0;
             if (end == End::low) {
                 for (const auto& [addr, sz] : bk)
-                    if (sz >= bytes && (!toured_only || toured(addr, sz))) {
+                    if (sz >= bytes && (!mapped_only || span_mapped(addr, sz))) {
                         chosen = addr; chosen_bytes = sz; break;
                     }
             } else {
                 for (auto it = bk.rbegin(); it != bk.rend(); ++it)
                     if (it->second >= bytes &&
-                        (!toured_only || toured(it->first, it->second))) {
+                        (!mapped_only || span_mapped(it->first, it->second))) {
                         chosen = it->first; chosen_bytes = it->second; break;
                     }
             }
@@ -169,14 +160,6 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, End end) noexce
                 base = chosen + chosen_bytes - bytes;
                 if (chosen_bytes > bytes)
                     va_give_locked_({chosen, chosen_bytes - bytes});
-            }
-            // Frontier ratchet (pass 2 genuinely expands; pass 1 is a no-op
-            // by construction).
-            if (const long ci = chunk_of(base); ci >= 0) {
-                auto& hf = hi_frontier_[static_cast<std::size_t>(ci)];
-                auto& lf = lo_frontier_[static_cast<std::size_t>(ci)];
-                if (end == End::high) { if (base < hf) hf = base; }
-                else                  { if (base + bytes > lf) lf = base + bytes; }
             }
             live_spans_[base] = bytes;
             va_live_bytes_ += bytes;

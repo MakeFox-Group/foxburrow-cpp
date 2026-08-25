@@ -322,16 +322,6 @@ private:
     std::condition_variable   commit_cv_;   // waiters on COMMITTING granules / capture gate
 
     std::vector<Chunk>        chunks_;
-    // Per-chunk churn frontiers: the lowest VA the high end has ever taken
-    // and the highest VA the low end has ever taken. va_take prefers spans
-    // INSIDE the toured region — whose granules are already mapped under
-    // lazy decommit — and only advances a frontier when the toured VA
-    // genuinely cannot fit the ask. Without this the high-end bump marched
-    // through virgin VA committing fresh granules forever (measured on the
-    // first glucose soak minute: drv_calls 280k and the whole 31 GiB budget
-    // committed at 6.7 GiB live).
-    std::vector<std::uintptr_t> hi_frontier_;
-    std::vector<std::uintptr_t> lo_frontier_;
     std::size_t               va_reserved_ = 0;
     // Flat granule table across chunks (chunk-major). granule_base_[i] is the
     // table index of chunks_[i]'s first granule.

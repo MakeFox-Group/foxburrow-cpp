@@ -404,12 +404,31 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             res.fail = Fail::commit_oom;   // genuine, or capture forbids cuMem
             return res;
         }
-        const std::size_t need_g =
-            (need_new_bytes + gran_ - 1) / gran_ + 1;   // +1 slack granule
+        // BATCHED (the per-ask form was a driver-call storm: 12,906
+        // self-trim events grinding 516k granules through release/recommit
+        // in four minutes, because an eviction leaves its granules
+        // committed-IDLE and every next ask paid the ledger down one ask
+        // at a time). Take the whole ledger overshoot plus the ask plus a
+        // 256 MiB margin in ONE harvest: the overshoot part is RELEASED
+        // (total driver-held must genuinely drop below eff_budget), the
+        // rest is POOLED so the ask and its successors remap at one call
+        // per granule instead of create+map.
+        std::size_t overshoot_g = 0;
+        std::size_t need_g      = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const std::size_t eff =
+                budget_ - squeeze_.load(std::memory_order_relaxed);
+            const std::size_t held =
+                committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_;
+            overshoot_g = held > eff ? (held - eff + gran_ - 1) / gran_ : 0;
+            need_g = (need_new_bytes + gran_ - 1) / gran_ +
+                     (std::size_t(256) << 20) / gran_;
+        }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            (void)harvest_idle_locked_(need_g, victims);
+            (void)harvest_idle_locked_(overshoot_g + need_g, victims);
         }
         if (victims.empty()) {
             static std::atomic<std::uint64_t> n{0};
@@ -425,22 +444,30 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             res.fail = Fail::commit_oom;
             return res;
         }
-        // RELEASE, never pool: committed+pool is invariant under pooling, so
-        // a pooled self-trim can never clear the very check that failed
-        // (measured: "BUDGET after 2 self-trims ... committed=30738 pool=306
-        // need_new=24" — the sum sat 10 MiB over budget forever). The later
-        // fresh MemCreate costs 0.05 ms/granule; correctness costs nothing.
+        // The overshoot slice is RELEASED (committed+pool must genuinely
+        // drop below eff_budget — pooling is invariant in that sum), the
+        // remainder is POOLED for one-call remaps.
+        std::size_t released = 0;
         for (const auto& [va, h] : victims) {
-            va_calls_.fetch_add(2, std::memory_order_relaxed);
+            va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
-            (void)a.MemRelease(h);
+            if (released < overshoot_g) {
+                va_calls_.fetch_add(1, std::memory_order_relaxed);
+                (void)a.MemRelease(h);
+                ++released;
+            } else {
+                std::lock_guard<std::mutex> lk(mu_);
+                pool_.push_back(h);
+            }
         }
         static std::atomic<std::uint64_t> trims{0};
         const auto k = trims.fetch_add(1, std::memory_order_relaxed);
         if (k < 16 || (k & 0xFFu) == 0)
-            spdlog::info("[vmm] dev={} self-trim funded a {} MiB ask: {} idle "
-                         "granule(s) RELEASED (occurrence {})",
-                         device_, bytes >> 20, victims.size(), k + 1);
+            spdlog::info("[vmm] dev={} budget self-trim: {} granule(s) "
+                         "harvested for a {} MiB ask — {} released, {} "
+                         "pooled (occurrence {})",
+                         device_, victims.size(), bytes >> 20, released,
+                         victims.size() - released, k + 1);
         ++trim_attempts;
         continue;   // retry the whole attempt
     }
@@ -551,8 +578,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
+            // Ask + 256 MiB margin: one storm event buys headroom for the
+            // next ~128 asks instead of every ask paying its own.
             std::lock_guard<std::mutex> lk(mu_);
-            (void)harvest_idle_locked_(need_commit.size() + 1, victims);
+            (void)harvest_idle_locked_(
+                need_commit.size() + (std::size_t(256) << 20) / gran_,
+                victims);
         }
         if (victims.empty()) {
             static std::atomic<std::uint64_t> n2{0};

@@ -47,6 +47,8 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <climits>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -148,24 +150,56 @@ struct TerminalRecord {
     std::string state;         // "done" / "failed" / "cancelled"
     std::string error;         // failed only
     std::string error_class;   // failed only
+    // The ACCEPTED CLAIM epoch of the attempt this terminal describes,
+    // captured from g_claim_fence BEFORE prune erases it (audit of 4a51740,
+    // CRITICAL). The bot compares it against the epoch of the attempt it is
+    // currently processing: a re-dispatch — even back to this same burrow —
+    // carries a strictly greater epoch, so a stale buffered terminal can
+    // never be applied to a newer attempt. {0,0} = fence already gone
+    // (pre-claim failure); the bot then falls back to its ownership guards.
+    std::uint32_t epoch_gen = 0;
+    std::uint32_t epoch_seq = 0;
 };
 std::map<std::string, TerminalRecord> g_term_outbox;
 constexpr std::size_t kTermOutboxCap = 2048;   // runaway backstop, never near it
 
+// The accepted-claim epoch for a job, read from the fence. MUST be called
+// BEFORE prune_claim_fence for the same id — the terminal handlers capture it
+// first for exactly that reason. {0,0} when no fence entry exists.
+foxburrow::Epoch fence_epoch(const std::string& job_id) {
+    std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+    if (auto it = g_claim_fence.find(job_id); it != g_claim_fence.end())
+        return it->second;
+    return {};
+}
+
 void outbox_note_terminal(const std::string& job_id, std::string state,
+                          foxburrow::Epoch attempt,
                           std::string error = {}, std::string error_class = {}) {
     std::lock_guard<std::mutex> lk(g_term_outbox_mu);
     if (g_term_outbox.size() >= kTermOutboxCap &&
         g_term_outbox.find(job_id) == g_term_outbox.end()) {
         // The bot acking normally keeps this list near-empty; hitting the cap
-        // means the bot is gone. Dropping the OLDEST loses least: reconcile
-        // still covers whatever falls off.
+        // means the bot is gone. Drop the NUMERICALLY smallest job id — ids
+        // are monotonic, so that IS the oldest. (std::map::begin() is
+        // lexicographic; "10000000" < "9999999" as strings — audit MEDIUM.)
+        auto victim = g_term_outbox.begin();
+        unsigned long long vmin = ULLONG_MAX;
+        for (auto it = g_term_outbox.begin(); it != g_term_outbox.end(); ++it) {
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(it->first.c_str(), &end, 10);
+            const unsigned long long key =
+                (errno == 0 && end && *end == '\0') ? v : 0;   // non-numeric sorts oldest
+            if (key < vmin) { vmin = key; victim = it; }
+        }
         spdlog::warn("[term-outbox] at cap {} — dropping oldest entry '{}'",
-                     kTermOutboxCap, g_term_outbox.begin()->first);
-        g_term_outbox.erase(g_term_outbox.begin());
+                     kTermOutboxCap, victim->first);
+        g_term_outbox.erase(victim);
     }
     g_term_outbox[job_id] = TerminalRecord{std::move(state), std::move(error),
-                                           std::move(error_class)};
+                                           std::move(error_class),
+                                           attempt.gen, attempt.seq};
 }
 
 void outbox_clear(const std::string& job_id) {
@@ -2410,6 +2444,11 @@ nlohmann::json StatusBroadcaster::build_snapshot() {
                 t["state"] = rec.state;
                 if (!rec.error.empty())       t["error"]       = rec.error;
                 if (!rec.error_class.empty()) t["error_class"] = rec.error_class;
+                // The attempt this terminal belongs to — the bot refuses to
+                // apply it to any newer attempt (audit CRITICAL). {0,0} =
+                // unknown; the bot then relies on its ownership guards alone.
+                t["epoch_gen"] = rec.epoch_gen;
+                t["epoch_seq"] = rec.epoch_seq;
                 terms.push_back(std::move(t));
             }
             snap["terminal_jobs"] = std::move(terms);
@@ -6053,8 +6092,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // Terminal → release the job's admitted lane slot(s). No-op for jobs
         // that never admitted (e.g. WS tag, which releases inline).
         lane_release_job(ev.job_id);
+        const auto term_epoch = fence_epoch(ev.job_id);   // BEFORE the prune
         prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
-        outbox_note_terminal(ev.job_id, "done");   // at-least-once (term-outbox)
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -6083,14 +6122,20 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                 }
             }
         }
+        // AFTER the delivery attempt, not before it (audit of 4a51740, HIGH):
+        // noted first, the unsynchronised 5 s heartbeat could present the
+        // terminal to the bot ahead of the result frame and the bot would
+        // re-queue a job whose success was already on the wire. Same-session
+        // WS frames are FIFO, so any status frame built from here on
+        // serialises after the result push queued above.
+        outbox_note_terminal(ev.job_id, "done", term_epoch);
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobFailed>([progress_forget](const JobFailed& ev) {
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
+        const auto term_epoch = fence_epoch(ev.job_id);   // BEFORE the prune
         prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
-        outbox_note_terminal(ev.job_id, "failed", ev.error,
-                             std::string(foxburrow::to_string(ev.error_class)));
         // This frame is built by hand rather than through frame_for, so it never
         // reached frame_for's terminal branch — every failed job leaked one
         // progress-floor entry for the life of the process.
@@ -6115,13 +6160,16 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                 ws_push_result_ready(*sp, *info, ev.job_id);
             }
         }
+        // After the live delivery — see the JobDone note (audit HIGH).
+        outbox_note_terminal(ev.job_id, "failed", term_epoch, ev.error,
+                             std::string(foxburrow::to_string(ev.error_class)));
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobCancelled>([frame_for](const JobCancelled& ev) {
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
+        const auto term_epoch = fence_epoch(ev.job_id);   // BEFORE the prune
         prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
-        outbox_note_terminal(ev.job_id, "cancelled");
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -6132,6 +6180,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                 ws_push_result_ready(*sp, *info, ev.job_id);
             }
         }
+        // After the live delivery — see the JobDone note (audit HIGH).
+        outbox_note_terminal(ev.job_id, "cancelled", term_epoch);
         StatusBroadcaster::get().notify_dirty();
     });
 

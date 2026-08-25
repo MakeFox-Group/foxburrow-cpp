@@ -1770,8 +1770,17 @@ std::vector<std::string> ModelRegistry::lora_names() const {
 std::vector<ModelEntry> ModelRegistry::list_checkpoints_of_kind(ModelKind kind) const {
     std::vector<ModelEntry> out;
     std::shared_lock lock(mu_);
-    out.reserve(ckpt_by_lname_.size());
-    for (auto& [_, e] : ckpt_by_lname_) {
+    // Over by_path_, NOT ckpt_by_lname_. The name map deliberately holds only
+    // the user-selectable checkpoint kinds (DiTs), so asking it for
+    // H3TextEncoder / H3VideoVAE / any component kind returned EMPTY by
+    // construction — which made the h3_components advertisement list only the
+    // DiTs, which made the bot unable to see which burrows hold which text
+    // encoders, which is how sucrose was handed an H3 job whose bf16 TE it
+    // does not have (2026-08-25, fatal "requested text_encoder not found" on
+    // a user job). The kind filter below makes the two maps equivalent for
+    // checkpoint kinds; for component kinds only this one can answer.
+    out.reserve(by_path_.size());
+    for (auto& [_, e] : by_path_) {
         if (e->kind == kind && e->status == HashStatus::Ready) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),

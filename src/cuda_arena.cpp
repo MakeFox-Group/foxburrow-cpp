@@ -3141,7 +3141,34 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     // the dedicated video weights band keeps them from overflowing into it.
     constexpr std::size_t kBigTransient = std::size_t(1) << 30;   // 1 GiB
     const bool big_transient = (lt == Lifetime::Transient && bytes >= kBigTransient);
-    const bool low_side = is_weighty || big_transient;
+    // ...AND THE SMALL END OF THE SAME PROBLEM. Everything below the big class
+    // grew High together, so a long-lived 7 MiB per-layer block and a 367 MiB
+    // activation competed for the same holes at the same end and interleaved.
+    // Measured on lactose 2026-08-25, the middle at the moment of the refusal:
+    //
+    //   middle[322/3551MiB live, virgin 15MiB, largest_free 354MiB
+    //          {live 1x112MiB 28x7MiB | holes 354 297 255 243 217 171 165 151 +19}]
+    //
+    // 28 blocks of 7 MiB — the LTX text encoder's per-layer set, escalated here
+    // once the 618 MiB lane heap filled — shattering 3.2 GiB into 27 holes. The
+    // ask was 367 MiB and the largest hole 354 MiB: short by 13 MiB, with the
+    // card holding gigabytes.
+    //
+    // The two populations are 7 MiB and 367 MiB, so size separates them
+    // cleanly. Send the small churn to the LOW end, where it packs against the
+    // weights that already ascend, and leave the high end as one run for the
+    // activations that need it.
+    //
+    // DIRECTION MATTERS AND IS NOT SYMMETRIC. An earlier attempt moved the
+    // LARGE asks to the Low end instead (commit 7859506) and was catastrophic:
+    // on a 12 GB image card that pulled every ~1.1 GiB SDXL VAE tile into the
+    // weights' territory and drove stock OOMs from 3.6/min to 1400/min. This
+    // moves ONLY blocks at or below a sixty-fourth of the middle, so every ask
+    // large enough to have been measured keeps the placement it has today.
+    const std::size_t small_class = middle_.span().bytes / 64;
+    const bool small_transient = (lt == Lifetime::Transient && small_class != 0
+                                  && bytes <= small_class);
+    const bool low_side = is_weighty || big_transient || small_transient;
     const auto grow = low_side ? Band::Grow::Low : Band::Grow::High;
 
     // NO PREFERRED BAND IS NOT A REFUSAL. This used to `return std::nullopt`
@@ -3248,6 +3275,14 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             // is the DiT's dedicated band and normally full).
             if (auto s = claim_placed(middle_,  /*low=*/true)) return s;
             if (auto s = claim_placed(weights_, /*low=*/true)) return s;
+        } else if (small_transient) {
+            // The small churn packs at the LOW end of the middle so it cannot
+            // checkerboard the high end. Its spill into the weights band stays
+            // HIGH, though: the weights band's whole purpose is a contiguous
+            // run ascending from its base, and seeding small long-lived blocks
+            // at that base is the one thing guaranteed to destroy it.
+            if (auto s = claim_placed(middle_,  /*low=*/true))  return s;
+            if (auto s = claim_placed(weights_, /*low=*/false)) return s;
         } else {
             if (auto s = claim_placed(middle_,  /*low=*/false)) return s;
             if (auto s = claim_placed(weights_, /*low=*/false)) return s;
@@ -3275,6 +3310,9 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             } else if (big_transient) {
                 if (auto s = claim_in(middle_, true)) return s;
                 if (auto s = claim_in(weights_, true)) return s;
+            } else if (small_transient) {
+                if (auto s = claim_in(middle_, true)) return s;
+                if (auto s = claim_in(weights_, false)) return s;
             } else {
                 if (auto s = claim_in(middle_, false)) return s;
                 if (auto s = claim_in(weights_, false)) return s;

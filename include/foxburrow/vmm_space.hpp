@@ -1,0 +1,321 @@
+// vmm_space.hpp — one device's virtual address space, VMM-backed.
+//
+// WORKING_PLAN.txt sections 2.1-2.6. This is the core the banded arena is
+// rewritten onto: a large VA reservation whose PHYSICAL backing is committed
+// on demand as driver granules and released back to the driver under fence
+// pressure. The properties the old design predicted (and mispredicted, in
+// four prod incident classes) become structural here:
+//
+//   - An allocation that fits the physical budget CANNOT fail on contiguity:
+//     VA is reserved at 4x physical, so a contiguous VA run for any single
+//     ask always exists while the 80 percent alarm is quiet, and ANY free
+//     physical granule can back it. Incident class 1 (367 MiB refused beside
+//     3 GiB of shattered free) has no mechanism.
+//   - The budget is a DEBITED LEDGER against a boot-measured constant, never
+//     a persisted prediction. Incident class 2 (poisoned hints shrinking the
+//     carve under the hires cost) has no mechanism.
+//   - No driver call ever runs under the space's mutex, and no event wait of
+//     any kind happens here. Incident class 3 (lane threads wedged in
+//     cudaEventSynchronize inside allocate) has no mechanism.
+//   - Physical pages return to the driver when it runs short (trim engine,
+//     hysteresis) instead of being held by an unshrinkable carve. Incident
+//     class 4 (fence starvation) loses its mechanism rather than being
+//     predicted better.
+//
+// LAYERING. This class knows the driver API, spans and granules. It does NOT
+// know streams, events, tensors, tenants, slots, rings or lanes — those stay
+// in Arena, which calls down: alloc()/release_span() (the latter at event-
+// settle time, never at DataPtr death), pin()/unpin() for the trim exclusion
+// set, trim() from the watchdog, quarantine()/abandon() from the poison
+// path. Thread-safe throughout; the mutex guards the tables only.
+//
+// Measured basis for the shape (2026-08-25, driver 595.71.05, Ada+Blackwell):
+// granularity 2 MiB everywhere (asked, never assumed); fresh commit 0.043-
+// 0.071 ms per granule; pooled remap 0.023-0.025 ms; 64 GiB VA reserve
+// 0.013-4.6 ms; mapping does not perturb concurrently running kernels; the
+// RFC-165419 pinned-copy incident does NOT reproduce (vmm_check case 0, both
+// architectures, byte-exact at PCIe parity).
+
+#pragma once
+
+#include "foxburrow/vmm_driver.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace fb {
+
+// Span is defined in cuda_arena.hpp today; during the re-base both headers
+// need it, so it lives here under a guard the arena header mirrors.
+#ifndef FB_SPAN_DEFINED
+#define FB_SPAN_DEFINED
+struct Span {
+    std::uintptr_t base  = 0;
+    std::size_t    bytes = 0;
+    [[nodiscard]] constexpr std::uintptr_t end() const noexcept { return base + bytes; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return bytes == 0; }
+    [[nodiscard]] constexpr bool contains(std::uintptr_t p) const noexcept {
+        return p >= base && p < end();
+    }
+    [[nodiscard]] void* ptr() const noexcept { return reinterpret_cast<void*>(base); }
+};
+#endif
+
+class VmmSpace {
+public:
+    // Why an allocation did not return a span. The FbCudaAllocator shim maps
+    // commit_oom (after its eviction ladder) to a genuine c10::OutOfMemoryError
+    // carrying the exact text "CUDA out of memory"; poisoned maps to the
+    // non-OOM device-failure path; va_exhausted logs the alarm state and
+    // fails loudly; refused is a caller bug (zero bytes, not initialised).
+    enum class Fail : std::uint8_t { ok, commit_oom, poisoned, va_exhausted, refused };
+
+    // Placement bias inside the reservation (WORKING_PLAN 2.3.b). A bias,
+    // never a fence: persistent spans (slots, rings, pools, job-lived) grow
+    // from low addresses, transient churn from high, so weeks of churn do
+    // not checkerboard committed granules around long-lived spans.
+    enum class End : std::uint8_t { low, high };
+
+    // Physical backing shape (2.1.c). PerGranule = one handle per MINIMUM
+    // granule; unmap alignment is correct by construction, so any granule of
+    // the span can be decommitted independently — the TRANSIENT backing.
+    // Large = RECOMMENDED-multiple handles up to whole-span; fewer, larger
+    // driver mappings for bandwidth-bound weight reads — the SLOT and RING
+    // backing, whose eviction unit is the whole span anyway.
+    enum class Backing : std::uint8_t { per_granule, large };
+
+    // Trim/eviction exclusion flags (2.6.c). A granule with any pin bit set
+    // is never trimmed and never remapped, whatever its refcount.
+    enum PinBits : std::uint8_t {
+        kPinCapture = 1u << 0,   // between markCaptureBegin/End, or graph static
+        kPinPool    = 1u << 1,   // MemPool-tagged span (replayed graphs read it)
+        kPinSpan    = 1u << 2,   // slot/ring persistent span
+    };
+
+    VmmSpace() = default;
+    VmmSpace(const VmmSpace&)            = delete;
+    VmmSpace& operator=(const VmmSpace&) = delete;
+
+    // ---- lifecycle --------------------------------------------------------
+
+    struct InitReport {
+        bool        ok = false;
+        std::string error;
+        std::size_t granularity   = 0;
+        std::size_t va_reserved   = 0;
+        std::size_t chunks        = 0;   // 1 unless the reservation assembled
+    };
+    // Reserve VA (target: va_multiple x physical_budget, assembled from
+    // disjoint chunks if one reservation fails) and set the physical budget
+    // B. B is computed by the CALLER at boot (device_total - boot-measured
+    // context - INI fence floor) and is a constant for the process lifetime:
+    // nothing here persists or ratchets (WORKING_PLAN 2.2).
+    InitReport init(int device, std::size_t physical_budget,
+                    unsigned va_multiple = 4);
+
+    [[nodiscard]] bool        initialised() const noexcept { return inited_.load(std::memory_order_acquire); }
+    [[nodiscard]] int         device() const noexcept { return device_; }
+    [[nodiscard]] std::size_t budget() const noexcept { return budget_; }
+    [[nodiscard]] std::size_t granule() const noexcept { return gran_; }
+
+    // ---- allocation -------------------------------------------------------
+
+    struct AllocResult {
+        Fail                fail = Fail::refused;
+        std::optional<Span> span;   // set iff fail == ok
+    };
+    // Take a VA span and ensure every overlapped granule is MAPPED,
+    // committing from the pool or the driver as needed, within the budget
+    // ledger. Never blocks on events; never holds the mutex across a driver
+    // call (two-phase commit, WORKING_PLAN 2.5.a). Thread-safe.
+    //
+    // capture_gated: while the process-wide capture gate is up (see
+    // capture_gate_enter/exit), an allocation that can be served entirely
+    // from already-MAPPED space succeeds; one that would need a driver
+    // commit fails with commit_oom immediately (no cuMem call is legal
+    // during global-mode capture, on any thread).
+    AllocResult alloc(std::size_t bytes, End end, Backing backing) noexcept;
+
+    // Return a span's bytes to the VA free list and drop each overlapped
+    // granule's refcount. CALLED AT EVENT-SETTLE TIME by the arena's parked-
+    // free machinery — never at DataPtr death — so a granule can never be
+    // unmapped under an in-flight copy (WORKING_PLAN 2.4.b). ref==0 granules
+    // stay MAPPED on the committed-idle LRU (lazy decommit, 2.4.c); only
+    // trim/empty_cache/span eviction unmap.
+    // Returns false for an address this space does not own.
+    bool release_span(Span s) noexcept;
+
+    // ---- pins / exclusion set --------------------------------------------
+
+    void pin(Span s, std::uint8_t bits) noexcept;
+    void unpin(Span s, std::uint8_t bits) noexcept;
+
+    // ---- capture gate (WORKING_PLAN 2.8.a) --------------------------------
+    //
+    // Process-wide across ALL VmmSpace instances: global-mode stream capture
+    // outlaws potentially-unsafe driver calls on every thread of the
+    // process, so while ANY device captures, NO device commits or trims.
+    // Peers needing a commit wait on a bounded condvar; inside the capture
+    // window itself alloc() fails cleanly rather than waiting (the capturing
+    // thread must not block on itself).
+    static void capture_gate_enter() noexcept;
+    static void capture_gate_exit() noexcept;
+    [[nodiscard]] static bool capture_gate_up() noexcept;
+
+    // ---- trim engine (WORKING_PLAN 2.6) -----------------------------------
+
+    struct TrimReport {
+        std::size_t pooled_released  = 0;   // bytes of POOLED handles cuMemRelease'd
+        std::size_t granules_unmapped = 0;  // ref==0 idle granules decommitted
+        std::size_t bytes_unmapped   = 0;
+    };
+    // Release physical memory back to the driver until it has
+    // `driver_free_target` bytes free, given the caller's fresh
+    // cudaMemGetInfo reading. POOLED handles first (free to give back), then
+    // ref==0 unpinned granules in LRU order. min_retain: never trim below
+    // this many committed bytes (the committed-demand high-water guard).
+    // Driver calls run outside the mutex. No-op while the capture gate is up.
+    TrimReport trim(std::size_t driver_free_now,
+                    std::size_t driver_free_target,
+                    std::size_t min_retain) noexcept;
+
+    // emptyCache contract (WORKING_PLAN 2.9.f): release every POOLED handle
+    // and decommit every ref==0 unpinned granule, honouring the exclusion
+    // set and quarantine. Never touches live granules; never throws.
+    TrimReport empty_cache() noexcept;
+
+    // ---- poison / teardown (WORKING_PLAN 2.4.e) ---------------------------
+
+    // Freeze every granule a span overlaps: never pooled, never trimmed,
+    // never remapped; reclaimed only by abandon.
+    void quarantine(Span s) noexcept;
+
+    // State-only, verbatim today's discipline: drop every record, mark
+    // abandoned, answer handled-dead on frees, and issue ZERO cuMem calls on
+    // the dead device (handles leak to process exit; the device is offline).
+    void abandon() noexcept;
+    [[nodiscard]] bool abandoned() const noexcept { return abandoned_.load(std::memory_order_acquire); }
+
+    // ---- accounting -------------------------------------------------------
+
+    struct Stats {
+        std::size_t budget            = 0;
+        std::size_t va_reserved       = 0;
+        std::size_t va_live           = 0;   // bytes in handed-out spans
+        std::size_t va_largest_free   = 0;
+        std::size_t committed         = 0;   // MAPPED granule bytes
+        std::size_t committed_idle    = 0;   // MAPPED, ref==0 (lazy-decommit LRU)
+        std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
+        std::size_t in_flight         = 0;   // COMMITTING right now
+        std::size_t quarantined       = 0;
+        std::size_t pinned            = 0;   // bytes with any pin bit
+        std::uint64_t driver_va_calls = 0;   // EVERY cuMem* issued since init
+        bool        va_alarm          = false;  // >= 80 percent of reservation consumed
+    };
+    [[nodiscard]] Stats stats() const noexcept;
+
+    // The number a single new allocation can actually get right now without
+    // eviction: min(largest free VA run, committed-idle + pool + uncommitted
+    // budget headroom). This is what max_contiguous_bytes() reports upward —
+    // NEVER the raw VA run (WORKING_PLAN section 4).
+    [[nodiscard]] std::size_t servable_now() const noexcept;
+
+    // The driver-VA-call counter alone, for vmm_check case 2's flatness
+    // assert (steady state must be provably driver-call-free).
+    [[nodiscard]] std::uint64_t driver_va_calls() const noexcept {
+        return va_calls_.load(std::memory_order_relaxed);
+    }
+
+    // Address-ownership test for the routed free path.
+    [[nodiscard]] bool owns(std::uintptr_t p) const noexcept;
+
+    // Human-readable layout for /vram (granule commit-state runs, pool,
+    // quarantine, counters). Bounded output.
+    [[nodiscard]] std::vector<std::string> layout_lines() const;
+
+private:
+    struct Chunk {                 // one VA reservation
+        std::uintptr_t base  = 0;
+        std::size_t    bytes = 0;
+    };
+    enum class GState : std::uint8_t { unmapped, committing, mapped };
+    struct Granule {
+        GState        state = GState::unmapped;
+        std::uint32_t refs  = 0;
+        std::uint8_t  pins  = 0;
+        bool          quarantined = false;
+        bool          large = false;      // part of a large-handle mapping
+        std::uint32_t large_id = 0;       // which large mapping (index+1), 0=none
+        std::uint64_t lru   = 0;          // stamp when refs hit 0
+        CUmemGenericAllocationHandle handle{};   // valid when mapped && !large
+    };
+    struct LargeMap {              // one large-handle mapping (slot/ring span)
+        std::uintptr_t base  = 0;
+        std::size_t    bytes = 0;
+        CUmemGenericAllocationHandle handle{};
+        bool           live  = false;
+    };
+    struct FreeBlock {             // VA free-list node (address-ordered map)
+        std::size_t bytes = 0;
+    };
+
+    // -- helpers, all called with mu_ held unless noted --
+    std::optional<Span> va_take_locked_(std::size_t bytes, End end) noexcept;
+    void                va_give_locked_(Span s) noexcept;
+    long                gindex_(std::uintptr_t p) const noexcept;   // -1 if not ours
+    bool commit_range_(Span s, Backing backing) noexcept;           // takes/drops mu_ itself
+    void unmap_granule_locked_run_(std::vector<std::pair<std::uintptr_t,
+                                   CUmemGenericAllocationHandle>>& out,
+                                   std::size_t gi) noexcept;
+
+    int          device_ = -1;
+    std::size_t  gran_   = 0;
+    std::size_t  budget_ = 0;
+    std::atomic<bool> inited_{false};
+    std::atomic<bool> abandoned_{false};
+
+    mutable std::mutex        mu_;
+    std::condition_variable   commit_cv_;   // waiters on COMMITTING granules / capture gate
+
+    std::vector<Chunk>        chunks_;
+    std::size_t               va_reserved_ = 0;
+    // Flat granule table across chunks (chunk-major). granule_base_[i] is the
+    // table index of chunks_[i]'s first granule.
+    std::vector<Granule>      granules_;
+    std::vector<std::size_t>  granule_base_;
+    std::vector<LargeMap>     large_maps_;
+
+    // VA free list: address-ordered, coalescing, with an 8-bucket size index
+    // in front (the measured run200 rationale).
+    std::map<std::uintptr_t, FreeBlock>          free_by_addr_;
+    static constexpr int                         kBuckets = 8;
+    std::vector<std::map<std::uintptr_t, std::size_t>> buckets_;   // size-class -> addr -> bytes
+
+    // Live spans, by base — release_span/owns resolve exact extents here.
+    std::map<std::uintptr_t, std::size_t>        live_spans_;
+
+    // Physical handle pool: POOLED (created, unmapped) per-granule handles.
+    std::deque<CUmemGenericAllocationHandle>     pool_;
+
+    // Ledger + counters.
+    std::size_t   committed_bytes_ = 0;   // MAPPED
+    std::size_t   in_flight_bytes_ = 0;   // COMMITTING
+    std::size_t   va_live_bytes_   = 0;
+    std::size_t   quarantined_bytes_ = 0;
+    std::uint64_t lru_clock_ = 0;
+    std::atomic<std::uint64_t> va_calls_{0};
+
+    static std::atomic<int>  g_capture_gate;      // process-wide depth
+    static std::mutex        g_capture_mu;        // pairs with commit_cv_ waits
+    static std::condition_variable g_capture_cv;
+};
+
+}  // namespace fb

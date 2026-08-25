@@ -352,6 +352,7 @@ add_library(foxburrow_core STATIC
     src/vae_cache.cpp
     src/cuda_arena.cpp
     src/vmm_driver.cpp
+    src/vmm_space.cpp
     src/host_monitor.cpp
     src/ledger.cpp
     src/band_hint.cpp

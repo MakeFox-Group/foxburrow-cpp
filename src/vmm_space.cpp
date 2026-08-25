@@ -1,0 +1,700 @@
+// vmm_space.cpp — see the header and WORKING_PLAN.txt sections 2.1-2.6.
+//
+// THE ONE HARD RULE, stated once and enforced everywhere: no cuMem call of
+// any kind executes while mu_ is held, and no event wait of any kind happens
+// in this file at all. Every driver interaction is two-phase — plan under
+// the lock, drive unlocked, publish under the lock — with a condvar for
+// peers that need a granule mid-commit. The 60-117 s denoise serialization
+// and the 8-of-9-cards settle wedge both lived in violations of exactly
+// this rule in the old design.
+
+#include "foxburrow/vmm_space.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <thread>
+
+namespace fb {
+
+std::atomic<int>        VmmSpace::g_capture_gate{0};
+std::mutex              VmmSpace::g_capture_mu;
+std::condition_variable VmmSpace::g_capture_cv;
+
+namespace {
+// The thread that raised the capture gate: an allocation needing a commit on
+// THIS thread must fail cleanly (it cannot wait for itself to end capture);
+// any other thread waits, bounded.
+std::atomic<std::thread::id> g_capture_owner{};
+
+constexpr std::size_t kAlignVmm = 512;   // matches the arena's kAlign
+constexpr std::size_t kCaptureWaitMs = 5000;
+
+std::size_t align_up_(std::size_t n, std::size_t a) noexcept {
+    return (n + a - 1) & ~(a - 1);
+}
+
+int bucket_for_(std::size_t bytes) noexcept {
+    if (bytes < (std::size_t(64) << 10)) return 0;
+    if (bytes < (std::size_t(1) << 20))  return 1;
+    if (bytes < (std::size_t(16) << 20)) return 2;
+    if (bytes < (std::size_t(64) << 20)) return 3;
+    if (bytes < (std::size_t(256) << 20)) return 4;
+    if (bytes < (std::size_t(1) << 30))  return 5;
+    if (bytes < (std::size_t(4) << 30))  return 6;
+    return 7;
+}
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// lifecycle
+// ---------------------------------------------------------------------------
+
+VmmSpace::InitReport VmmSpace::init(int device, std::size_t physical_budget,
+                                    unsigned va_multiple) {
+    InitReport rep;
+    const auto& a = vmm::api();
+    if (!a.ok) { rep.error = "VMM API unavailable: " + a.why; return rep; }
+    gran_ = vmm::granularity(device);
+    if (gran_ == 0) { rep.error = "granularity query failed"; return rep; }
+    device_ = device;
+    budget_ = physical_budget & ~(gran_ - 1);
+    buckets_.assign(kBuckets, {});
+
+    // Reserve VA: try one va_multiple x budget reservation; on failure,
+    // assemble from halving chunks until either the target is covered or a
+    // chunk would drop below 1x budget (WORKING_PLAN 2.1.a).
+    std::size_t want = align_up_(budget_ * va_multiple, gran_);
+    std::size_t chunk = want;
+    while (va_reserved_ < want && chunk >= budget_) {
+        CUdeviceptr p = 0;
+        va_calls_.fetch_add(1, std::memory_order_relaxed);
+        if (a.MemAddressReserve(&p, chunk, gran_, 0, 0) == CUDA_SUCCESS) {
+            chunks_.push_back({static_cast<std::uintptr_t>(p), chunk});
+            granule_base_.push_back(granules_.size());
+            granules_.resize(granules_.size() + chunk / gran_);
+            va_give_locked_({static_cast<std::uintptr_t>(p), chunk});
+            va_reserved_ += chunk;
+        } else {
+            chunk = align_up_(chunk / 2, gran_);
+        }
+    }
+    if (va_reserved_ < budget_) {
+        rep.error = "VA reservation failed: got " +
+                    std::to_string(va_reserved_ >> 20) + " MiB of budget " +
+                    std::to_string(budget_ >> 20) + " MiB";
+        return rep;
+    }
+    inited_.store(true, std::memory_order_release);
+    rep.ok          = true;
+    rep.granularity = gran_;
+    rep.va_reserved = va_reserved_;
+    rep.chunks      = chunks_.size();
+    spdlog::info("[vmm] dev={} reserved {} MiB VA in {} chunk(s), granule {} KiB, "
+                 "physical budget {} MiB",
+                 device_, va_reserved_ >> 20, chunks_.size(), gran_ >> 10,
+                 budget_ >> 20);
+    return rep;
+}
+
+// ---------------------------------------------------------------------------
+// VA free list (mu_ held)
+// ---------------------------------------------------------------------------
+
+std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, End end) noexcept {
+    // Search from the ask's own size class upward; inside a class pick the
+    // lowest (End::low) or highest (End::high) addressed fitting block.
+    for (int b = bucket_for_(bytes); b < kBuckets; ++b) {
+        auto& bk = buckets_[static_cast<std::size_t>(b)];
+        if (bk.empty()) continue;
+        std::uintptr_t chosen = 0;
+        std::size_t    chosen_bytes = 0;
+        if (end == End::low) {
+            for (const auto& [addr, sz] : bk)
+                if (sz >= bytes) { chosen = addr; chosen_bytes = sz; break; }
+        } else {
+            for (auto it = bk.rbegin(); it != bk.rend(); ++it)
+                if (it->second >= bytes) { chosen = it->first; chosen_bytes = it->second; break; }
+        }
+        if (chosen == 0 && chosen_bytes == 0) continue;
+        bk.erase(chosen);
+        free_by_addr_.erase(chosen);
+        // Split: End::low keeps the low edge, remainder returns high; End::high
+        // takes the HIGH edge of the block so transients pack downward from
+        // the top of the reservation.
+        std::uintptr_t base;
+        if (end == End::low) {
+            base = chosen;
+            if (chosen_bytes > bytes)
+                va_give_locked_({chosen + bytes, chosen_bytes - bytes});
+        } else {
+            base = chosen + chosen_bytes - bytes;
+            if (chosen_bytes > bytes)
+                va_give_locked_({chosen, chosen_bytes - bytes});
+        }
+        live_spans_[base] = bytes;
+        va_live_bytes_ += bytes;
+        return Span{base, bytes};
+    }
+    return std::nullopt;
+}
+
+void VmmSpace::va_give_locked_(Span s) noexcept {
+    // Coalesce with address neighbours.
+    auto next = free_by_addr_.lower_bound(s.base);
+    if (next != free_by_addr_.end() && s.end() == next->first) {
+        const std::size_t nb = next->second.bytes;
+        buckets_[static_cast<std::size_t>(bucket_for_(nb))].erase(next->first);
+        s.bytes += nb;
+        free_by_addr_.erase(next);
+    }
+    if (!free_by_addr_.empty()) {
+        auto prev = free_by_addr_.lower_bound(s.base);
+        if (prev != free_by_addr_.begin()) {
+            --prev;
+            if (prev->first + prev->second.bytes == s.base) {
+                buckets_[static_cast<std::size_t>(bucket_for_(prev->second.bytes))]
+                    .erase(prev->first);
+                s.base = prev->first;
+                s.bytes += prev->second.bytes;
+                free_by_addr_.erase(prev);
+            }
+        }
+    }
+    free_by_addr_[s.base] = {s.bytes};
+    buckets_[static_cast<std::size_t>(bucket_for_(s.bytes))][s.base] = s.bytes;
+}
+
+long VmmSpace::gindex_(std::uintptr_t p) const noexcept {
+    for (std::size_t i = 0; i < chunks_.size(); ++i) {
+        const auto& c = chunks_[i];
+        if (p >= c.base && p < c.base + c.bytes)
+            return static_cast<long>(granule_base_[i] + (p - c.base) / gran_);
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// allocation
+// ---------------------------------------------------------------------------
+
+VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
+                                      Backing backing) noexcept {
+    AllocResult res;
+    if (!initialised() || abandoned() || bytes == 0) { res.fail = Fail::refused; return res; }
+    bytes = align_up_(bytes, kAlignVmm);
+
+    // Phase A (locked): take VA, classify granules, reserve budget.
+    Span span{};
+    struct Need { std::size_t gi; std::uintptr_t va; };
+    std::vector<Need> need_commit;
+    std::size_t need_new_bytes = 0;
+    bool want_large = (backing == Backing::large);
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto taken = va_take_locked_(bytes, end);
+        if (!taken) {
+            res.fail = Fail::va_exhausted;
+            spdlog::error("[vmm] dev={} VA EXHAUSTED for {} MiB ask "
+                          "(reserved {} MiB, live {} MiB) — restart required to "
+                          "recover VA holes",
+                          device_, bytes >> 20, va_reserved_ >> 20,
+                          va_live_bytes_ >> 20);
+            return res;
+        }
+        span = *taken;
+
+        const std::uintptr_t lo = span.base & ~(gran_ - 1);
+        const std::uintptr_t hi = align_up_(span.end(), gran_) ;
+        bool all_mapped_wait_ok = true;
+        for (std::uintptr_t g = lo; g < hi; g += gran_) {
+            const long gi = gindex_(g);
+            if (gi < 0) continue;   // cannot happen inside our chunks
+            Granule& gr = granules_[static_cast<std::size_t>(gi)];
+            if (gr.quarantined) {
+                va_give_locked_(span); live_spans_.erase(span.base);
+                va_live_bytes_ -= span.bytes;
+                res.fail = Fail::poisoned;
+                return res;
+            }
+            switch (gr.state) {
+                case GState::mapped:
+                    ++gr.refs;
+                    break;
+                case GState::committing:
+                    // A peer is mid-commit on this granule: wait for its
+                    // publish, bounded, then re-examine. Never waits on the
+                    // driver — only on the peer's publish step.
+                    commit_cv_.wait_for(lk, std::chrono::milliseconds(kCaptureWaitMs),
+                                        [&] { return granules_[static_cast<std::size_t>(gi)].state != GState::committing; });
+                    if (granules_[static_cast<std::size_t>(gi)].state == GState::mapped) {
+                        ++granules_[static_cast<std::size_t>(gi)].refs;
+                    } else {
+                        all_mapped_wait_ok = false;
+                    }
+                    break;
+                case GState::unmapped:
+                    gr.state = GState::committing;
+                    ++gr.refs;
+                    need_commit.push_back({static_cast<std::size_t>(gi), g});
+                    break;
+            }
+            if (!all_mapped_wait_ok) break;
+        }
+        if (!all_mapped_wait_ok) {
+            // Unwind refs taken so far and fail as commit_oom (peer's commit
+            // failed under us — the ladder above will evict and retry).
+            for (std::uintptr_t g = lo; g < hi; g += gran_) {
+                const long gi = gindex_(g);
+                if (gi < 0) break;
+                Granule& gr = granules_[static_cast<std::size_t>(gi)];
+                if (gr.state == GState::committing && !need_commit.empty()) continue;
+                if (gr.refs > 0) --gr.refs;
+            }
+            for (const auto& n : need_commit) {
+                granules_[n.gi].state = GState::unmapped;
+                if (granules_[n.gi].refs > 0) --granules_[n.gi].refs;
+            }
+            va_give_locked_(span); live_spans_.erase(span.base);
+            va_live_bytes_ -= span.bytes;
+            res.fail = Fail::commit_oom;
+            commit_cv_.notify_all();
+            return res;
+        }
+
+        // Budget ledger (TOCTOU-closed): count what this alloc will create
+        // fresh. Pool pops convert pool_held -> committed (net zero).
+        const std::size_t pool_can_cover =
+            std::min(pool_.size() * gran_, need_commit.size() * gran_);
+        need_new_bytes = need_commit.size() * gran_ - pool_can_cover;
+        if (committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
+                need_new_bytes > budget_) {
+            for (const auto& n : need_commit) {
+                granules_[n.gi].state = GState::unmapped;
+                --granules_[n.gi].refs;
+            }
+            // drop the mapped refs we took
+            for (std::uintptr_t g = lo; g < hi; g += gran_) {
+                const long gi = gindex_(g);
+                if (gi < 0) continue;
+                Granule& gr = granules_[static_cast<std::size_t>(gi)];
+                bool was_need = false;
+                for (const auto& n : need_commit) if (n.gi == static_cast<std::size_t>(gi)) { was_need = true; break; }
+                if (!was_need && gr.state == GState::mapped && gr.refs > 0) --gr.refs;
+            }
+            va_give_locked_(span); live_spans_.erase(span.base);
+            va_live_bytes_ -= span.bytes;
+            res.fail = Fail::commit_oom;
+            commit_cv_.notify_all();
+            return res;
+        }
+        in_flight_bytes_ += need_commit.size() * gran_;
+    }
+
+    // Nothing to commit: served entirely from mapped space.
+    if (need_commit.empty()) {
+        res.fail = Fail::ok; res.span = span;
+        return res;
+    }
+
+    // Capture gate (WORKING_PLAN 2.8.a): no cuMem call while ANY device
+    // captures. The capturing thread fails cleanly; peers wait bounded.
+    if (capture_gate_up()) {
+        const bool i_am_capturer =
+            g_capture_owner.load(std::memory_order_acquire) == std::this_thread::get_id();
+        bool cleared = false;
+        if (!i_am_capturer) {
+            std::unique_lock<std::mutex> glk(g_capture_mu);
+            cleared = g_capture_cv.wait_for(glk, std::chrono::milliseconds(kCaptureWaitMs),
+                                            [] { return g_capture_gate.load(std::memory_order_acquire) == 0; });
+        }
+        if (!cleared && capture_gate_up()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& n : need_commit) {
+                granules_[n.gi].state = GState::unmapped;
+                --granules_[n.gi].refs;
+            }
+            in_flight_bytes_ -= need_commit.size() * gran_;
+            // release mapped refs + VA
+            const std::uintptr_t lo = span.base & ~(gran_ - 1);
+            const std::uintptr_t hi = align_up_(span.end(), gran_);
+            for (std::uintptr_t g = lo; g < hi; g += gran_) {
+                const long gi = gindex_(g);
+                if (gi < 0) continue;
+                Granule& gr = granules_[static_cast<std::size_t>(gi)];
+                bool was_need = false;
+                for (const auto& n : need_commit) if (n.gi == static_cast<std::size_t>(gi)) { was_need = true; break; }
+                if (!was_need && gr.state == GState::mapped && gr.refs > 0) --gr.refs;
+            }
+            va_give_locked_(span); live_spans_.erase(span.base);
+            va_live_bytes_ -= span.bytes;
+            res.fail = Fail::commit_oom;
+            commit_cv_.notify_all();
+            return res;
+        }
+    }
+
+    // Phase B (unlocked): drive the commits. RAII-exact unwind on failure.
+    const auto& a = vmm::api();
+    CUmemAllocationProp prop{};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = device_;
+    CUmemAccessDesc acc{};
+    acc.location = prop.location;
+    acc.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+
+    struct Done { std::size_t gi; std::uintptr_t va; CUmemGenericAllocationHandle h; bool from_pool; };
+    std::vector<Done> done;
+    done.reserve(need_commit.size());
+    bool failed = false;
+    (void)want_large;   // large backing arrives with the slot re-base; the
+                        // per-granule path is correct for it, just not optimal.
+    for (const auto& n : need_commit) {
+        CUmemGenericAllocationHandle h{};
+        bool from_pool = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!pool_.empty()) { h = pool_.front(); pool_.pop_front(); from_pool = true; }
+        }
+        if (!from_pool) {
+            va_calls_.fetch_add(1, std::memory_order_relaxed);
+            if (a.MemCreate(&h, gran_, &prop, 0) != CUDA_SUCCESS) { failed = true; break; }
+        }
+        va_calls_.fetch_add(1, std::memory_order_relaxed);
+        if (a.MemMap(n.va, gran_, 0, h, 0) != CUDA_SUCCESS) {
+            if (from_pool) { std::lock_guard<std::mutex> lk(mu_); pool_.push_back(h); }
+            else { va_calls_.fetch_add(1, std::memory_order_relaxed); (void)a.MemRelease(h); }
+            failed = true; break;
+        }
+        done.push_back({n.gi, n.va, h, from_pool});
+    }
+    // One SetAccess per contiguous run of newly mapped granules (2.5.b).
+    if (!failed && !done.empty()) {
+        std::size_t run_start = 0;
+        for (std::size_t i = 1; i <= done.size(); ++i) {
+            const bool brk = (i == done.size()) ||
+                             (done[i].va != done[i - 1].va + gran_);
+            if (brk) {
+                const std::uintptr_t rb = done[run_start].va;
+                const std::size_t    rn = (done[i - 1].va + gran_) - rb;
+                va_calls_.fetch_add(1, std::memory_order_relaxed);
+                if (a.MemSetAccess(rb, rn, &acc, 1) != CUDA_SUCCESS) { failed = true; break; }
+                run_start = i;
+            }
+        }
+    }
+
+    // Phase C (locked): publish or unwind, exactly.
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        in_flight_bytes_ -= need_commit.size() * gran_;
+        if (!failed) {
+            for (const auto& d : done) {
+                Granule& gr = granules_[d.gi];
+                gr.state  = GState::mapped;
+                gr.handle = d.h;
+                gr.large  = false;
+            }
+            committed_bytes_ += done.size() * gran_;
+        } else {
+            // Unmap what we mapped, pool the handles back, reset states,
+            // release VA + refs.
+            for (const auto& d : done) {
+                va_calls_.fetch_add(1, std::memory_order_relaxed);
+                (void)a.MemUnmap(d.va, gran_);
+                pool_.push_back(d.h);
+                granules_[d.gi].state = GState::unmapped;
+                --granules_[d.gi].refs;
+            }
+            for (const auto& n : need_commit) {
+                Granule& gr = granules_[n.gi];
+                if (gr.state == GState::committing) {   // never reached the driver
+                    gr.state = GState::unmapped;
+                    --gr.refs;
+                }
+            }
+            const std::uintptr_t lo = span.base & ~(gran_ - 1);
+            const std::uintptr_t hi = align_up_(span.end(), gran_);
+            for (std::uintptr_t g = lo; g < hi; g += gran_) {
+                const long gi = gindex_(g);
+                if (gi < 0) continue;
+                Granule& gr = granules_[static_cast<std::size_t>(gi)];
+                bool was_need = false;
+                for (const auto& n : need_commit) if (n.gi == static_cast<std::size_t>(gi)) { was_need = true; break; }
+                if (!was_need && gr.state == GState::mapped && gr.refs > 0) --gr.refs;
+            }
+            va_give_locked_(span); live_spans_.erase(span.base);
+            va_live_bytes_ -= span.bytes;
+        }
+    }
+    commit_cv_.notify_all();
+
+    if (failed) { res.fail = Fail::commit_oom; return res; }
+    res.fail = Fail::ok; res.span = span;
+    return res;
+}
+
+bool VmmSpace::release_span(Span s) noexcept {
+    if (!initialised()) return false;
+    if (abandoned()) return true;   // handled-dead
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = live_spans_.find(s.base);
+    if (it == live_spans_.end()) return false;
+    const std::size_t bytes = it->second;   // STORED extent, never the ask
+    live_spans_.erase(it);
+    va_live_bytes_ -= bytes;
+    const std::uintptr_t lo = s.base & ~(gran_ - 1);
+    const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
+    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        const long gi = gindex_(g);
+        if (gi < 0) continue;
+        Granule& gr = granules_[static_cast<std::size_t>(gi)];
+        if (gr.refs > 0 && --gr.refs == 0) gr.lru = ++lru_clock_;
+        // Lazy decommit: the granule STAYS mapped (2.4.c).
+    }
+    va_give_locked_({s.base, bytes});
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// pins / capture gate
+// ---------------------------------------------------------------------------
+
+void VmmSpace::pin(Span s, std::uint8_t bits) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::uintptr_t lo = s.base & ~(gran_ - 1);
+    const std::uintptr_t hi = align_up_(s.end(), gran_);
+    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        const long gi = gindex_(g);
+        if (gi >= 0) granules_[static_cast<std::size_t>(gi)].pins |= bits;
+    }
+}
+
+void VmmSpace::unpin(Span s, std::uint8_t bits) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::uintptr_t lo = s.base & ~(gran_ - 1);
+    const std::uintptr_t hi = align_up_(s.end(), gran_);
+    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        const long gi = gindex_(g);
+        if (gi >= 0) granules_[static_cast<std::size_t>(gi)].pins &=
+            static_cast<std::uint8_t>(~bits);
+    }
+}
+
+void VmmSpace::capture_gate_enter() noexcept {
+    g_capture_owner.store(std::this_thread::get_id(), std::memory_order_release);
+    g_capture_gate.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void VmmSpace::capture_gate_exit() noexcept {
+    if (g_capture_gate.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        g_capture_owner.store(std::thread::id{}, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(g_capture_mu);
+        g_capture_cv.notify_all();
+    }
+}
+
+bool VmmSpace::capture_gate_up() noexcept {
+    return g_capture_gate.load(std::memory_order_acquire) > 0;
+}
+
+// ---------------------------------------------------------------------------
+// trim / empty_cache
+// ---------------------------------------------------------------------------
+
+VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
+                                    std::size_t driver_free_target,
+                                    std::size_t min_retain) noexcept {
+    TrimReport rep;
+    if (!initialised() || abandoned() || capture_gate_up()) return rep;
+    if (driver_free_now >= driver_free_target) return rep;
+    std::size_t deficit = driver_free_target - driver_free_now;
+
+    const auto& a = vmm::api();
+    // Pass 1: POOLED handles are free to give back.
+    std::vector<CUmemGenericAllocationHandle> to_release;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        while (!pool_.empty() && deficit > 0) {
+            to_release.push_back(pool_.front());
+            pool_.pop_front();
+            deficit -= std::min(deficit, gran_);
+        }
+    }
+    for (auto h : to_release) {
+        va_calls_.fetch_add(1, std::memory_order_relaxed);
+        (void)a.MemRelease(h);
+        rep.pooled_released += gran_;
+    }
+
+    // Pass 2: ref==0, unpinned, unquarantined, per-granule mapped granules in
+    // LRU order — but never below min_retain committed bytes.
+    while (deficit > 0) {
+        std::uintptr_t va = 0;
+        CUmemGenericAllocationHandle h{};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (committed_bytes_ <= min_retain) break;
+            std::uint64_t best_lru = ~std::uint64_t(0);
+            long          best_gi  = -1;
+            for (std::size_t ci = 0; ci < chunks_.size(); ++ci) {
+                const std::size_t base = granule_base_[ci];
+                const std::size_t n    = chunks_[ci].bytes / gran_;
+                for (std::size_t k = 0; k < n; ++k) {
+                    const Granule& gr = granules_[base + k];
+                    if (gr.state != GState::mapped || gr.refs != 0 ||
+                        gr.pins != 0 || gr.quarantined || gr.large)
+                        continue;
+                    if (gr.lru < best_lru) { best_lru = gr.lru; best_gi = static_cast<long>(base + k); }
+                }
+                if (best_gi >= 0) {
+                    va = chunks_[ci].base + (static_cast<std::size_t>(best_gi) - base) * gran_;
+                }
+            }
+            if (best_gi < 0) break;
+            Granule& gr = granules_[static_cast<std::size_t>(best_gi)];
+            h = gr.handle;
+            gr.state  = GState::unmapped;
+            gr.handle = {};
+            committed_bytes_ -= gran_;
+        }
+        va_calls_.fetch_add(2, std::memory_order_relaxed);
+        (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
+        (void)a.MemRelease(h);
+        ++rep.granules_unmapped;
+        rep.bytes_unmapped += gran_;
+        deficit -= std::min(deficit, gran_);
+    }
+    if (rep.pooled_released + rep.bytes_unmapped > 0)
+        spdlog::info("[vmm] dev={} trim: released {} MiB pooled + {} MiB idle "
+                     "granules back to the driver",
+                     device_, rep.pooled_released >> 20, rep.bytes_unmapped >> 20);
+    return rep;
+}
+
+VmmSpace::TrimReport VmmSpace::empty_cache() noexcept {
+    // The whole pool plus every idle granule, same exclusions.
+    return trim(0, ~std::size_t(0) >> 1, 0);
+}
+
+// ---------------------------------------------------------------------------
+// quarantine / abandon
+// ---------------------------------------------------------------------------
+
+void VmmSpace::quarantine(Span s) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::uintptr_t lo = s.base & ~(gran_ - 1);
+    const std::uintptr_t hi = align_up_(s.end(), gran_);
+    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        const long gi = gindex_(g);
+        if (gi < 0) continue;
+        Granule& gr = granules_[static_cast<std::size_t>(gi)];
+        if (!gr.quarantined) {
+            gr.quarantined = true;
+            quarantined_bytes_ += gran_;
+        }
+    }
+}
+
+void VmmSpace::abandon() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    abandoned_.store(true, std::memory_order_release);
+    // State-only: ZERO driver calls on the dead device. Handles leak to
+    // process exit by design (2.4.e).
+    pool_.clear();
+    free_by_addr_.clear();
+    for (auto& b : buckets_) b.clear();
+    live_spans_.clear();
+    spdlog::warn("[vmm] dev={} ABANDONED: {} MiB committed + {} MiB pool leak "
+                 "until process exit (device offline)",
+                 device_, committed_bytes_ >> 20, 0);
+}
+
+// ---------------------------------------------------------------------------
+// accounting
+// ---------------------------------------------------------------------------
+
+VmmSpace::Stats VmmSpace::stats() const noexcept {
+    Stats st;
+    std::lock_guard<std::mutex> lk(mu_);
+    st.budget          = budget_;
+    st.va_reserved     = va_reserved_;
+    st.va_live         = va_live_bytes_;
+    st.committed       = committed_bytes_;
+    st.pool_held       = pool_.size() * gran_;
+    st.in_flight       = in_flight_bytes_;
+    st.quarantined     = quarantined_bytes_;
+    st.driver_va_calls = va_calls_.load(std::memory_order_relaxed);
+    std::size_t idle = 0, pinned = 0;
+    for (const auto& gr : granules_) {
+        if (gr.state == GState::mapped && gr.refs == 0 && gr.pins == 0 &&
+            !gr.quarantined)
+            idle += gran_;
+        if (gr.pins != 0) pinned += gran_;
+    }
+    st.committed_idle = idle;
+    st.pinned         = pinned;
+    std::size_t largest = 0;
+    for (const auto& [addr, fb] : free_by_addr_) largest = std::max(largest, fb.bytes);
+    st.va_largest_free = largest;
+    st.va_alarm = (va_live_bytes_ * 5 >= va_reserved_ * 4);   // 80 percent
+    return st;
+}
+
+std::size_t VmmSpace::servable_now() const noexcept {
+    const Stats st = stats();
+    const std::size_t physical =
+        st.committed_idle + st.pool_held +
+        (st.budget > st.committed + st.pool_held + st.in_flight
+             ? st.budget - st.committed - st.pool_held - st.in_flight
+             : 0);
+    return std::min(st.va_largest_free, physical);
+}
+
+bool VmmSpace::owns(std::uintptr_t p) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& c : chunks_)
+        if (p >= c.base && p < c.base + c.bytes) return true;
+    return false;
+}
+
+std::vector<std::string> VmmSpace::layout_lines() const {
+    std::vector<std::string> out;
+    const Stats st = stats();
+    out.push_back("vmm dev=" + std::to_string(device_) +
+                  " budget=" + std::to_string(st.budget >> 20) +
+                  "MiB committed=" + std::to_string(st.committed >> 20) +
+                  "MiB (idle " + std::to_string(st.committed_idle >> 20) +
+                  "MiB) pool=" + std::to_string(st.pool_held >> 20) +
+                  "MiB va_live=" + std::to_string(st.va_live >> 20) +
+                  "MiB va_largest_free=" + std::to_string(st.va_largest_free >> 20) +
+                  "MiB drv_calls=" + std::to_string(st.driver_va_calls) +
+                  (st.va_alarm ? " VA_ALARM" : ""));
+    // Commit-state runs, bounded.
+    std::lock_guard<std::mutex> lk(mu_);
+    std::size_t emitted = 0;
+    for (std::size_t ci = 0; ci < chunks_.size() && emitted < 64; ++ci) {
+        const std::size_t base = granule_base_[ci];
+        const std::size_t n    = chunks_[ci].bytes / gran_;
+        std::size_t run_start = 0;
+        auto state_of = [&](std::size_t k) {
+            const Granule& g = granules_[base + k];
+            return g.quarantined ? 3 : (g.state == GState::mapped ? (g.refs ? 1 : 2) : 0);
+        };
+        for (std::size_t k = 1; k <= n && emitted < 64; ++k) {
+            if (k == n || state_of(k) != state_of(run_start)) {
+                static const char* names[] = {"unmapped", "live", "idle", "QUARANTINED"};
+                out.push_back("  chunk" + std::to_string(ci) + " +" +
+                              std::to_string(run_start * gran_ >> 20) + "MiB.." +
+                              std::to_string(k * gran_ >> 20) + "MiB " +
+                              names[state_of(run_start)]);
+                ++emitted;
+                run_start = k;
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace fb

@@ -507,7 +507,52 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
         it->second.stage->set_error(error);
         it->second.stage->set_state(StageState::Failed);
         job_id = it->second.stage->job_id();
-        auto by_job = stages_by_job_.find(job_id);
+
+        // GENERATION FENCE, job-record edition. Stage ids are minted under a
+        // per-admission generation ("job#i" for gen 0, "job~G#i" after) exactly
+        // so a zombie from a prior run cannot alias the current run's stages —
+        // but the JOB record was left shared across generations, and that gap
+        // is a prod outage shape: a late stage-failure from generation G-1
+        // lands here AFTER the bot has re-claimed the same job_id and submit()
+        // installed a fresh Queued record for generation G. This function then
+        // (a) flipped that fresh record Failed, so admit_stage_dag refused the
+        // new DAG ("install nothing when terminal", D#6) and the job sat with
+        // no stages until the bot's 20 s orphan reconcile, and (b) CASCADED
+        // the failure onto generation G's freshly-minted stages and erased its
+        // decomposition index — killing the very run that was supposed to
+        // recover. Measured 2026-08-25: ~3% of all jobs eating a 20 s orphan
+        // cycle in steady state, and under a backlog flood (post-wedge
+        // restart, 13:55) nearly every re-queued job cycling repeatedly while
+        // users saw "Attempt 5 of 5" cancellations.
+        //
+        // The fence: a stage may terminalize the JOB, cascade, or drop the
+        // decomposition index ONLY if it belongs to the job's CURRENT
+        // generation. A stale stage still terminalizes ITSELF (its record, its
+        // state, its own retained inputs) and still publishes its StageFailed
+        // so lane bookkeeping releases — it just cannot reach across into a
+        // generation it does not own. Parsing the id is the honest source: the
+        // generation IS the id's namespace, admit_gen_ holds current+1.
+        std::uint32_t stage_gen = 0;
+        if (id.size() > job_id.size() && id[job_id.size()] == '~')
+            stage_gen = static_cast<std::uint32_t>(
+                std::strtoul(id.c_str() + job_id.size() + 1, nullptr, 10));
+        std::uint32_t cur_gen = 0;
+        if (auto g = admit_gen_.find(job_id); g != admit_gen_.end() && g->second > 0)
+            cur_gen = g->second - 1;
+        const bool stale_gen = stage_gen < cur_gen;
+        if (stale_gen) {
+            spdlog::warn("[gen-fence] stale stage {} (generation {}) failed after "
+                         "job {} was re-admitted at generation {} — terminalizing "
+                         "the stage only; job record, cascade and index untouched",
+                         id, stage_gen, job_id, cur_gen);
+        }
+
+        auto by_job = stale_gen ? stages_by_job_.end()
+                                : stages_by_job_.find(job_id);
+        if (stale_gen) {
+            // The stale stage still releases its OWN retained inputs below.
+            job_stages.push_back(it->second.stage);
+        }
         if (by_job != stages_by_job_.end()) {
             job_stage_ids = by_job->second;   // copy: cleared on the StageBus after we drop mu_
             job_stages.reserve(by_job->second.size() + 1);
@@ -527,7 +572,7 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
             }
         }
         sb = stage_bus_;
-        auto j = jobs_.find(job_id);
+        auto j = stale_gen ? jobs_.end() : jobs_.find(job_id);
         if (j != jobs_.end()) {
             // Terminal-idempotent at the JOB level: only flip the job Failed
             // and publish JobFailed if it is not already terminal. A composite

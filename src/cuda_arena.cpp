@@ -4009,6 +4009,10 @@ std::string Arena::occupancy() const {
                << (lh.peak() >> 20) << "MiB, largest_free "
                << (lh.largest_free() >> 20) << "MiB in " << lh.free_blocks()
                << " hole(s)";
+            // And WHAT is pinning it. A size-keyed placement rule can only
+            // separate the pins from the traffic if the two populations do not
+            // overlap in size, so the distribution has to be read, not assumed.
+            if (lh.free_blocks() > 1) os << " {" << lh.census() << "}";
         }
         os << "]";
     }

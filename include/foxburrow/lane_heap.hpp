@@ -22,11 +22,15 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <map>
+#include <sstream>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -161,6 +165,34 @@ public:
         return best;
     }
     [[nodiscard]] std::size_t free_blocks() const { return free_by_off_.size(); }
+
+    // WHAT IS ACTUALLY PINNING THE REGION. largest_free says the free space is
+    // shattered; it cannot say what by. The blocks still live at the moment of
+    // an escalation are the pins, and their size distribution is what decides
+    // whether a placement rule can separate them from the traffic they are
+    // fragmenting — a rule keyed on size only works if the two populations do
+    // not overlap. Live blocks are bucketed by MiB (they come in a handful of
+    // shapes, so this collapses to a few entries) and the largest holes are
+    // listed in order. Bounded output; called only on the escalation path.
+    [[nodiscard]] std::string census(std::size_t max_holes = 8) const {
+        std::map<std::uint64_t, std::size_t> by_mib;   // MiB -> count
+        for (const auto& kv : by_offset_)
+            ++by_mib[kv.second >> 20];
+        std::ostringstream os;
+        os << "live";
+        for (auto it = by_mib.rbegin(); it != by_mib.rend(); ++it)
+            os << ' ' << it->second << "x" << it->first << "MiB";
+        std::vector<std::uint64_t> holes;
+        holes.reserve(free_by_off_.size());
+        for (const auto& kv : free_by_off_)
+            holes.push_back(blocks_[static_cast<std::size_t>(kv.second)].len);
+        std::sort(holes.begin(), holes.end(), std::greater<std::uint64_t>());
+        os << " | holes";
+        for (std::size_t i = 0; i < holes.size() && i < max_holes; ++i)
+            os << ' ' << (holes[i] >> 20) << "MiB";
+        if (holes.size() > max_holes) os << " +" << (holes.size() - max_holes) << " more";
+        return os.str();
+    }
 
 private:
     struct Block {

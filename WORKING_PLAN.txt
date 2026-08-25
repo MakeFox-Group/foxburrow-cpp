@@ -616,6 +616,17 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
       ladder); live_hw guard mismatch for cuda_index >= 32 (unreachable on
       this fleet). The plan's promised GState transition asserts remain
       unwritten — they would have caught the classify race in CI.
+    - OWNER DIRECTIVE 2026-08-25 ~18:52: no more synthetic test workloads
+      on glucose — real prod traffic IS the soak from here ("let real prod
+      work show you the bugs"). The canonical-testset gate (6.2) is
+      superseded for the glucose validation phase by prod-traffic
+      observation: the monitors watch NaN/oom-retry/reassign deltas,
+      drv_calls slope, and the squeeze. Partial testset evidence banked
+      before the directive: run 8 reached 150/278 with 148 ok, 2 err,
+      0 NaN on commit 0136cbe. Deployed since: caf39d0 (drift severity)
+      and 06002a8 (pass 1 scores VA candidates by fresh-commit cost —
+      92k budget self-trims in one run traced to all-or-nothing matching
+      against H3's ~10 rotating big shapes).
 
 6. ACCEPTANCE TESTS
 

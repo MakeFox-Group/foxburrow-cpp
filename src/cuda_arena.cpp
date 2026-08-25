@@ -3184,8 +3184,25 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     // weights' territory and drove stock OOMs from 3.6/min to 1400/min. This
     // moves ONLY blocks at or below a sixty-fourth of the middle, so every ask
     // large enough to have been measured keeps the placement it has today.
-    const std::size_t small_class = middle_.span().bytes / 64;
+    // TWO GUARDS, both learned the hard way.
+    //
+    // A CEILING, because a fraction of a big band stops describing "churn".
+    // The measured population is 7 MiB; middle/64 is 55 MiB on lactose but
+    // 201 MiB on a 5090's 12.6 GiB middle, which would sweep real SDXL
+    // activations into a rule written for per-layer scraps. 64 MiB is ~9x the
+    // measured block and still far below anything that needs a contiguous run.
+    //
+    // AND NOT ON A CLASS-REGIONED MIDDLE. Where low_reserve_ is set (the video
+    // tuning, capacity >= 24 GiB) the LOW end is not spare space — it is the
+    // reserved region for the >=1 GiB class, H3's fused qkv and its
+    // activations. Sending the small churn Low there would seed pins into
+    // precisely the run that region exists to keep contiguous, which is the
+    // fragmentation this whole change is trying to remove, moved to a worse
+    // place. Those cards keep today's behaviour exactly.
+    const std::size_t small_class =
+        std::min<std::size_t>(middle_.span().bytes / 64, std::size_t(64) << 20);
     const bool small_transient = (lt == Lifetime::Transient && small_class != 0
+                                  && middle_.low_reserve() == 0
                                   && bytes <= small_class);
     const bool low_side = is_weighty || big_transient || small_transient;
     const auto grow = low_side ? Band::Grow::Low : Band::Grow::High;

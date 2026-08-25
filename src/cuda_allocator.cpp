@@ -2053,8 +2053,16 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             // pinned at 3-9 MiB under video with the formula reserve alone —
             // the max() of all three is what keeps the fence honest.
             const std::size_t measured_ctx = (tot > fr) ? (tot - fr) : 0;
-            const std::size_t measured_reserve =
-                measured_ctx + (std::size_t(512) << 20);
+            // THE RESERVE COVERS FUTURE GROWTH ONLY. `fr` already excludes
+            // the context materialized by carve time, so a reserve of
+            // "measured_ctx + cushion" DOUBLE-COUNTED the context: it was
+            // subtracted once by the driver (out of fr) and again by us
+            // (out of the carve). Measured on lactose's 16 GiB 5080
+            // (owner-spotted, 2026-08-25): 431 MiB double-count + a 512 MiB
+            // guess cushion against 138 MiB of real post-carve growth
+            // stranded ~800 MiB — the exact margin by which the w4a8 H3 DiT
+            // missed residency and paid 40 re-streams of 12 GB per clip.
+            const std::size_t measured_reserve = std::size_t(512) << 20;
             // THE PREVIOUS RUN'S HIGH WATER, when one exists. The 512 MiB
             // cushion above is a class guess for post-carve growth, and the
             // 2026-08-24 maltose run outgrew it: mixed anima+sdxl traffic
@@ -2082,21 +2090,27 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
                              dev, persisted_ctx >> 20, tot >> 22);
                 persisted_ctx = tot / 4;
             }
+            // Same double-count rule as measured_reserve: the hint is the
+            // TOTAL off-carve high-water, which includes the context already
+            // materialized at boot (excluded from fr by the driver). Only
+            // the growth BEYOND boot needs reserving, plus the fence floor.
+            const std::size_t persisted_growth =
+                persisted_ctx > measured_ctx ? persisted_ctx - measured_ctx : 0;
             const std::size_t persisted_reserve =
                 persisted_ctx > 0
-                    ? persisted_ctx + foxburrow::kDriverFenceFloor
-                    : 0;   // + the fence floor the probe polices (shared const)
+                    ? persisted_growth + foxburrow::kDriverFenceFloor
+                    : 0;
             const std::size_t reserve = std::max(
                 {floor_reserve, scaled, measured_reserve, persisted_reserve});
             req.capacity = (fr > reserve) ? (fr - reserve) : 0;
             req.capacity &= ~((std::size_t(256) << 20) - 1);
             if (req.capacity < (std::size_t(512) << 20)) req.capacity = std::size_t(512) << 20;
             spdlog::info("[fb-carve] dev={} auto-size: free {} MiB - {} MiB reserve "
-                         "(floor {} MiB, 3% {} MiB, measured ctx {} MiB + 512, "
-                         "persisted overhead {} MiB) => {} MiB",
+                         "(floor {} MiB, 3% {} MiB, boot ctx {} MiB excluded by fr, "
+                         "growth cushion 512, persisted growth {} MiB) => {} MiB",
                          dev, fr >> 20, reserve >> 20, floor_reserve >> 20,
                          scaled >> 20, measured_ctx >> 20,
-                         persisted_ctx >> 20, req.capacity >> 20);
+                         persisted_growth >> 20, req.capacity >> 20);
 
             // BANDS SCALE WITH THIS CARD, like the capacity above them. The
             // caller sized the bands from the fleet-minimum arena (the request

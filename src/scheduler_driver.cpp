@@ -1283,11 +1283,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // 20ms short tick, and it still stands -- we do not arm it. The
                 // difference is that the job is no longer parked here while we
                 // wait: it goes back where another burrow can see it.
+                // SAY BUSY, NOT "WON'T FIT". The old text led with "won't fit
+                // on cuda:N", which reads as a VRAM refusal and sent the owner
+                // hunting a memory bug on a card that was merely full — twice.
+                // classify_error keys on the "co-residency" token (kept), not
+                // on the prefix, so the wording is free to tell the truth: this
+                // is a slot-occupancy busy signal, and the job re-routes.
                 wq.on_stage_failed(
                     s->id(),
-                    "won't fit on cuda:" + std::to_string(dec.home_gpu)
-                        + " (co-residency: per-type lane cap reached on this "
-                          "burrow) — reassign");
+                    "busy on cuda:" + std::to_string(dec.home_gpu)
+                        + " — all lanes of this type in use (co-residency: "
+                          "per-type lane cap reached on this burrow; a slot "
+                          "refusal, not a VRAM one) — reassign");
                 continue;
             }
             if (dec.accepted) {

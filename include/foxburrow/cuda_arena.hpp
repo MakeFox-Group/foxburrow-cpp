@@ -23,8 +23,8 @@
 #pragma once
 
 #include "foxburrow/alloc_owner.hpp"
-#include "foxburrow/lane_heap.hpp"   // P6 binding v1
 #include "foxburrow/ring_model.hpp"  // [ring-ab] parity twins
+#include "foxburrow/vmm_space.hpp"   // the VMM core the arena rides on
 
 #include <memory>
 
@@ -147,7 +147,8 @@ void set_evictable_lister(EvictableLister fn) noexcept;
 void list_evictable(int device,
                     std::vector<std::pair<std::string, std::size_t>>& out) noexcept;
 
-// Arm the overlap assertion (see Band::verify_no_overlap_). Startup only.
+// Arm the arena's self-check assertions (VmmSpace ledger cross-checks and the
+// slot-overlap verify). Startup only.
 extern bool g_arena_verify;
 void set_arena_verify(bool on) noexcept;
 
@@ -221,6 +222,14 @@ std::string lane_activity_snapshot(int device);
 // Addresses
 // ---------------------------------------------------------------------------
 
+// The driver fence floor (WORKING_PLAN 2.2.b): driver-free below this is
+// foreign starvation — the trim engine's trigger and the budget's third
+// term. INI-declared ([defaults] fence_floor_mb) with this as the compiled
+// default; sized to cover the largest measured single foreign burst (NVENC
+// session open, cuDNN plan growth). Moved here from band_hint.hpp, which
+// dies with the hint machinery.
+inline constexpr std::size_t kDriverFenceFloor = 128ull << 20;
+
 // 512 B matches what the caching allocator guaranteed, so nothing that was
 // happy before can become unhappy. Under-aligning is not free: at::_scaled_mm
 // TORCH_CHECKs outright and SageAttention's cp.async.cg.shared.global faults.
@@ -235,18 +244,8 @@ constexpr std::size_t align_up(std::size_t n, std::size_t a = kAlign) noexcept {
     return (n + a - 1) & ~(a - 1);
 }
 
-// A half-open address range.
-struct Span {
-    std::uintptr_t base  = 0;
-    std::size_t    bytes = 0;
-
-    [[nodiscard]] constexpr std::uintptr_t end() const noexcept { return base + bytes; }
-    [[nodiscard]] constexpr bool empty() const noexcept { return bytes == 0; }
-    [[nodiscard]] constexpr bool contains(std::uintptr_t p) const noexcept {
-        return p >= base && p < end();
-    }
-    [[nodiscard]] void* ptr() const noexcept { return reinterpret_cast<void*>(base); }
-};
+// A half-open address range. Defined in vmm_space.hpp (FB_SPAN_DEFINED);
+// the shape is unchanged from the banded design.
 
 inline constexpr int kMaxDevices = 16;
 
@@ -255,210 +254,30 @@ inline constexpr int kMaxDevices = 16;
 // never carved, so owner() finds nothing and every free forwards to stock.
 // ---------------------------------------------------------------------------
 
-// A bump allocator with a segregated free list. The free list is NOT optional:
-// measured on real SDXL traffic, 84.7% of frees in a denoise are INTERIOR (the
-// block is dead but trapped behind a live one), because every eager op is
-// h = f(h) -- the input dies while the output lives. Without reuse a band would
-// need its full bump extent (310,875 MiB measured at 1024^2) instead of its live
-// set (6,789 MiB): a 45.8x difference.
-//
-// 8 size buckets, best-fit within a bucket. A linear scan over all blocks would
-// be O(n) per allocation, and an 8-LoRA job makes ~14,000 allocations per
-// forward -- quadratic is not acceptable there.
-class Band {
-public:
-    Band() = default;
-    Band(Span span, const char* name) noexcept
-        : span_(span), name_(name), bump_hi_(span.bytes) {}
+// THE BAND IS GONE (WORKING_PLAN.txt 2.11.a). Placement geometry inside a
+// fixed carve was the mechanism behind every 2026-08-25 incident class; the
+// VmmSpace member below replaces the whole family: bands, the LaneHeap, the
+// elastic big-transient region, and the settle ladders. What follows is the
+// one piece of the Band's surface that outlives it.
 
-    [[nodiscard]] Span        span() const noexcept { return span_; }
-    [[nodiscard]] const char* name() const noexcept { return name_; }
-    [[nodiscard]] std::size_t capacity() const noexcept { return span_.bytes; }
-    [[nodiscard]] std::size_t live() const noexcept { return live_; }
-    [[nodiscard]] std::size_t peak() const noexcept { return peak_; }
-    [[nodiscard]] std::size_t bump() const noexcept { return bump_lo_; }
-    [[nodiscard]] std::size_t headroom() const noexcept { return bump_hi_ - bump_lo_; }
-
-    // THE LARGEST SINGLE ALLOCATION THIS BAND CAN STILL SERVE.
-    //
-    // Not the same number as free bytes, and the difference is the whole point:
-    // free bytes are a SUM over a scattered free list, and one request needs one
-    // contiguous block. Coalescing merges ADJACENT free blocks; it cannot merge
-    // two holes separated by a live one.
-    //
-    // MEASURED on Glucose: middle[6738/8138MiB live, virgin 0MiB] -- 1400 MiB
-    // free -- refusing a 1153 MiB tile 32 times in one second, each miss
-    // falling through to stock, which then failed against 323 MiB of driver
-    // memory. Anything that sizes ONE allocation must ask this, not free().
-    [[nodiscard]] std::size_t largest_free_block() const noexcept;
-    // Same question the LaneHeap census answers, for a Band: is the free space
-    // one run or rubble, and what is it rubble AROUND. live/virgin cannot
-    // distinguish a band that is full from one that has gigabytes free in
-    // pieces too small to use, and those need opposite fixes.
-    [[nodiscard]] std::string free_census(std::size_t max_holes = 8) const;
-
-    // Best fit among FREED blocks (the virgin run excluded): the size of the
-    // smallest hole `want` would fit in, or 0 if none does. Lets a caller ask
-    // "can this be carved out of a hole" rather than only "is there room".
-    [[nodiscard]] std::size_t smallest_fitting_free(std::size_t want) const noexcept;
-
-    // Free bytes immediately BEFORE and AFTER [base, base+bytes), plus the
-    // virgin gap when the range abuts it. Answers "if this span were released,
-    // how big a contiguous run would it become" -- which is the question a
-    // victim choice should ask when the reason for evicting is that no run is
-    // left, not that the card is out of bytes.
-    // Address-ordered FREE runs, absolute addresses, virgin frontier included
-    // as one trailing run. Feeds hole-targeted eviction planning: the question
-    // there is not "how much is free" but "where the free bytes SIT", which no
-    // aggregate above can answer.
-    void free_atoms(std::vector<std::pair<std::uintptr_t, std::size_t>>& out) const;
-
-    [[nodiscard]] std::size_t free_adjacent(std::uintptr_t base,
-                                            std::size_t bytes) const noexcept;
-
-    // Address-ordered map of this band's LIVE and FREE blocks + the virgin
-    // frontier, for the OOM inventory. The shadow-based dump is blind to
-    // transients (they replay through a shadow lane-heap, never the ledger it
-    // prints), so this is the ONLY way to SEE the activation blocks that
-    // fragment the middle. Appends "  <label> LIVE|FREE|VIRGIN <size>" lines.
-    void append_map(const char* label, std::vector<std::string>& out) const;
-
-    // Reserve the low `bytes` of this band for LOW-side (big) allocations only;
-    // HIGH-side (small) allocations are confined above it. See low_reserve_.
-    void set_low_reserve(std::size_t bytes) noexcept { low_reserve_ = bytes; }
-    [[nodiscard]] std::size_t low_reserve() const noexcept { return low_reserve_; }
-
-    // WHICH END VIRGIN SPACE COMES FROM.
-    //
-    // This is the two-ended geometry the design is built around: weights ascend
-    // from the left, scratch descends from the right, and the untouched gap sits
-    // between them. One cursor cannot express that -- with a single left-to-
-    // right bump, a 6.4 GiB set of weight slots overflowing into the middle
-    // landed interleaved with transients, and afterwards no single 1,154 MiB
-    // VAE tile activation could find contiguous room in an 8 GiB band. That was
-    // 33 allocator OOM throws per stress run, every one of them on a card with
-    // gigabytes free.
-    //
-    // It stays a BIAS, not a fence: the free-list reuse pass above this runs
-    // first and is address-agnostic, so a hole left on the weight side is served
-    // to scratch without hesitation. Only genuinely untouched space is directed.
-    enum class Grow { Low, High };
-
-    [[nodiscard]] std::optional<Span> alloc(std::size_t bytes,
-                                            Grow grow = Grow::Low) noexcept;
-    // SETTLE_TRUTH_REBUILD step 1: answer WHERE a claim would land RIGHT
-    // NOW — first fit over the freed buckets plus the virgin gap,
-    // direction-aware. Claimability is the band's constitutional question;
-    // claim_at remains the only executor. 0 = nothing servable.
-    [[nodiscard]] std::uintptr_t place(std::size_t bytes,
-                                       bool low) const noexcept;
-    // Ledger-as-placer execution primitive (MUST item 2a): serve a request
-    // AT a specific base chosen elsewhere. Splits a containing freed block
-    // into [prefix-freed][claimed][suffix-freed], or claims from virgin
-    // space by filing the skipped virgin run as a freed block. Fails (and
-    // mutates nothing) if any byte of the range is live or outside the band.
-    [[nodiscard]] std::optional<Span> claim_at(std::uintptr_t base,
-                                               std::size_t bytes) noexcept;
-    bool                              free(std::uintptr_t base) noexcept;
-    [[nodiscard]] bool                owns(std::uintptr_t p) const noexcept {
-        return span_.contains(p);
-    }
-    // Size of the live block at `base`, or 0 if this band did not hand it out.
-    // Only for accounting a deferred free -- the block itself stays live until
-    // its events retire.
-    [[nodiscard]] std::size_t block_bytes(std::uintptr_t base) const noexcept;
-
-    struct DrainReport {
-        std::size_t   residual_bytes  = 0;
-        std::uint32_t residual_blocks = 0;
-        std::size_t   peak_bytes      = 0;
-        // Filled by Arena::drain_lane, for the shadow's mirror: whether the
-        // lane's transient heap was actually reset (it is skipped while
-        // residual readers hold blocks), and the span it covers. The shadow
-        // mirrors the decision rather than assuming it, and sweeps whatever
-        // it still holds inside a span the arena has just declared empty.
-        bool           heap_reset = false;
-        std::uintptr_t span_base  = 0;
-        std::size_t    span_bytes = 0;
-        [[nodiscard]] bool clean() const noexcept { return residual_blocks == 0; }
-    };
-    DrainReport drain() noexcept;
-
-private:
-    static constexpr int kBuckets = 8;
-    struct Block {
-        std::uintptr_t base  = 0;
-        std::size_t    bytes = 0;
-        bool           freed = false;
-        int            next  = -1;   // intrusive free-list link
-    };
-    [[nodiscard]] static int bucket_of(std::size_t bytes) noexcept;
-
-    // Address-ordered index of every block, so free() can find its immediate
-    // neighbours in O(log n) and MERGE with them. Splitting without merging is
-    // progressive fragmentation with extra steps: the band hands out ever
-    // smaller pieces and never puts them back together.
-    void rebuild_index_() noexcept;
-    void verify_no_overlap_(Span out) const noexcept;
-
-    Span               span_{};
-    const char*        name_ = "";
-    // The two frontiers. Virgin space is [bump_lo_, bump_hi_); they meet when
-    // the band is exhausted. bump_hi_ is initialised to span_.bytes by init_().
-    std::size_t        bump_lo_ = 0;
-    std::size_t        bump_hi_ = 0;
-    // STRICT SIZE PARTITION (0 = off). When set, offsets [0, low_reserve_) are
-    // the LOW side and [low_reserve_, span) the HIGH side, and place()/free()
-    // never let one side reuse or coalesce the other's space. Big transients
-    // grow Low into the reserved run; the small-tensor churn stays High and
-    // physically cannot checkerboard it. Set on the video card's middle.
-    std::size_t        low_reserve_ = 0;
-    std::size_t        live_ = 0;
-    std::size_t        peak_ = 0;
-    std::vector<Block> blocks_;
-    std::map<std::uintptr_t, int> by_addr_;
-    int                free_head_[kBuckets]{-1, -1, -1, -1, -1, -1, -1, -1};
-};
-
-// ---------------------------------------------------------------------------
-// WeightSlot — a fixed home for one model component
-// ---------------------------------------------------------------------------
-//
-// THE mechanism the whole design rests on. A slot is a fixed span keyed by the
-// LAYOUT HASH of the module that lives in it. Loading walks
-// named_parameters() then named_buffers() and bump-allocates each tensor, so
-// two checkpoints with the same layout hash land at BYTE-IDENTICAL offsets.
-//
-// That makes a model swap a memcpy: reset the bump cursor, walk the same module
-// in the same order, and every tensor gets back the address it had last time.
-// No cudaMalloc, no cudaFree, no second copy resident while the first is still
-// referenced -- so peak occupancy during a swap equals steady-state occupancy,
-// where the caching allocator needs 2x. It is also why a captured CUDA graph
-// survives eviction: graphs bake pointer arguments at capture, and a reloaded
-// component comes back at the same pointers.
-//
+// What drain_lane reports at a stage boundary — wholesale reclaim of the
+// lane's transient blocks plus the residual tripwire (>16 MiB left at a
+// boundary is an upstream leak, not normal).
 // Keyed by layout hash alone, deliberately. Family and subkind are labels;
 // the hash IS the structural identity, and it is computed from the module the
 // loader is about to fill, so nothing has to be plumbed down to reach it.
 using LayoutKey = std::uint64_t;
 
-// ---------------------------------------------------------------------------
-// RingSlot — block streaming, for ANY component of ANY engine
-// ---------------------------------------------------------------------------
-//
-// A streamed component cycles a small window of blocks through VRAM while the
-// rest of it lives on the host. Done with ordinary allocations that is the worst
-// traffic the arena sees: a streaming LTX forward is 5,664 weight allocations
-// and 5,664 frees, ~283,000 alloc/free pairs per job, freed OUT OF ORDER by
-// construction (block k+2 is allocated before block k is freed) and on a
-// different stream from the one that reads them.
-//
-// The ring makes that traffic disappear. `depth` fixed sub-slots, each sized at
-// the largest block's footprint, indexed by (block_index % depth), with a
-// block's parameters bump-allocated inside its entry in named_parameters()
-// order. Same block index always lands on the same bytes, so a streamed forward
-// costs ZERO allocations after the first cycle and the streamed footprint is
-// exactly depth x max_block_bytes -- a number you can put in an admission
+struct DrainReport {
+    std::size_t   residual_bytes  = 0;
+    std::uint32_t residual_blocks = 0;
+    std::size_t   peak_bytes      = 0;
+    bool           heap_reset = false;   // kept for report-shape compatibility
+    std::uintptr_t span_base  = 0;
+    std::size_t    span_bytes = 0;
+    [[nodiscard]] bool clean() const noexcept { return residual_blocks == 0; }
+};
+
 // decision, which a bump cursor can never give you.
 //
 // Deliberately NOT tied to an engine or a component kind. The arena owns the
@@ -709,7 +528,17 @@ public:
         return carved_.load(std::memory_order_acquire);
     }
     [[nodiscard]] int  device() const noexcept { return device_; }
+    // span().bytes is the PHYSICAL budget B (WORKING_PLAN section 4) — a
+    // per-card boot constant, NEVER the VA reservation. span().base is the
+    // first VA chunk's base, for display only; address-containment questions
+    // go through owns_address()/the ArenaTable, because the reservation can
+    // be several disjoint chunks.
     [[nodiscard]] Span span() const noexcept { return span_; }
+    // The VA reservation windows, for ArenaTable::freeze's address routing.
+    [[nodiscard]] std::vector<Span> va_windows() const;
+    [[nodiscard]] bool owns_address(std::uintptr_t p) const noexcept {
+        return space_.owns(p);
+    }
 
     void bind_device(int d) noexcept { device_ = d; }
 
@@ -795,9 +624,17 @@ public:
     // Placement is a BIAS, not a fence: try the preferred band, then the
     // middle, then any other band with room. Refusing a request that fits
     // somewhere is the behaviour this design exists to delete.
-    [[nodiscard]] std::optional<Span> allocate(std::size_t bytes, Lifetime lt,
-                                               std::uint32_t lane) noexcept;
-    bool                              deallocate(std::uintptr_t base) noexcept;
+    // Typed result (WORKING_PLAN 2.5.e): the shim converts commit_oom — after
+    // its eviction ladder — into a genuine c10::OutOfMemoryError carrying the
+    // exact text "CUDA out of memory"; poisoned drives the offline path and
+    // never the retry ladder; va_exhausted fails loudly with the alarm state.
+    struct AllocOut {
+        VmmSpace::Fail      fail = VmmSpace::Fail::refused;
+        std::optional<Span> span;   // set iff fail == ok
+    };
+    [[nodiscard]] AllocOut allocate(std::size_t bytes, Lifetime lt,
+                                    std::uint32_t lane) noexcept;
+    bool                   deallocate(std::uintptr_t base) noexcept;
 
     // STREAM-ORDERED REUSE. Without this the arena is only correct for
     // single-stream work.
@@ -846,23 +683,9 @@ public:
     [[nodiscard]] bool abandoned() const noexcept {
         return abandoned_.load(std::memory_order_acquire);
     }
-    // P6 placement parity: the FIRST-CHOICE band for (lifetime, lane) — the
-    // same routing allocate() tries before the middle fallback. Lets the
-    // shadow probe ask "would the Ledger's in-band placement match?" instead
-    // of comparing against the whole carve. {0,0} = no preferred band.
-    [[nodiscard]] Span preferred_band_span(Lifetime lt,
-                                           std::uint32_t lane) const noexcept;
-    // The band that ACTUALLY contains `addr` — which is not always the
-    // preferred one, and that difference is why the placement A/B reads the way
-    // it does. A transient whose lane band is full spills to the middle (and a
-    // large one can reach the weight side), so comparing the served address
-    // against the FIRST-CHOICE band's window guarantees a miss for every
-    // spilled block. Measured on glucose: agreement frozen at 891 of 135,168 on
-    // dev 0 and 840 of 548,864 on dev 1 — 0.2-0.7%, and falling, because the
-    // agree counter simply stops moving once traffic routinely spills.
-    // Address-range test, so heap- and ring-served blocks resolve to the band
-    // whose span they sit in. {0,0} when the address is outside the carve.
-    [[nodiscard]] Span owning_band_span(std::uintptr_t addr) const noexcept;
+    // preferred_band_span / owning_band_span are DELETED with the shadow
+    // ledger's placement A/B (WORKING_PLAN 2.11.b): there are no bands to
+    // compare placements against.
     // Ring absorption's observability gate: {count, total bytes} of the
     // block-streaming ring entries — the last slot-shaped machinery the
     // Ledger doesn't own. Read by [alloc-outcomes].
@@ -885,7 +708,20 @@ public:
     };
     [[nodiscard]] StreamStats stream_stats() const noexcept;
 
-    Band::DrainReport drain_lane(std::uint32_t lane) noexcept;
+    DrainReport drain_lane(std::uint32_t lane) noexcept;
+
+    // {live, peak} transient bytes for a lane since its last drain — the
+    // stage-watermark feed. TRANSIENTS ONLY, which is the fix for the
+    // contaminated ws profiles (the shadow's lane watermark attributed
+    // whole-model weight mints to whichever lane's thread loaded them;
+    // measured: sdxl "live" p95 24.8 GiB on a 32 GiB card). Weights never
+    // enter the lane index, so peak - live is a real workspace number.
+    [[nodiscard]] std::pair<std::size_t, std::size_t>
+    lane_watermark(std::uint32_t lane) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (lane >= kMaxLanes) return {0, 0};
+        return {lane_live_bytes_[lane], lane_peak_[lane]};
+    }
 
     [[nodiscard]] std::size_t free_middle() const noexcept;
     [[nodiscard]] std::size_t weights_live() const noexcept;
@@ -932,7 +768,11 @@ public:
     // (correct, cheap, what a one-lane card does every time) and evicting a
     // CONCURRENT peer's (thrash, and on an oversubscribed card, failure). Stage
     // pins mark the second: a pin means a live forward is reading those bytes.
-    [[nodiscard]] std::size_t seatable_bytes() const noexcept;
+    //
+    // seatable_bytes() itself is DELETED as a public query (WORKING_PLAN
+    // section 4): its only caller was the disabled admission gate at
+    // scheduler_driver.cpp 390-415. The DISCIPLINE it encoded survives as the
+    // internal admitted-working-set debit ledger (plan 2.7.b).
 
     // ---- feasibility -----------------------------------------------------
     //
@@ -957,14 +797,14 @@ public:
     };
     [[nodiscard]] Feasibility can_fit(std::size_t bytes) const;
 
-    // Capacity of the band that serves a stage's ACTIVATION (the middle). The
-    // resident-or-stream decision needs this separately from the ceiling: a
-    // DiT sits in the weights band, but its activation must be PLACED in the
-    // middle, and "weights + activation < whole card" says nothing about that.
+    // The stable per-card budget B (WORKING_PLAN section 4). Under the unified
+    // space there is no separate activation region: weights and activations
+    // draw from the same physical budget, so the resident-or-stream decision
+    // tests activation <= a fraction of (B - its own weight bytes) at the one
+    // live caller (module_load.hpp), which makes note_video_streamed
+    // deterministic again.
     [[nodiscard]] std::size_t scratch_capacity() const noexcept;
-    // The weights band's size. Paired with scratch_capacity(): together they
-    // are the split a re-carve moves.
-    [[nodiscard]] std::size_t weights_capacity() const noexcept;
+    // weights_capacity() is DELETED (section 4): its only caller was dead code.
 
     // The ceiling on its own: every byte we could hand out if we gave up
     // everything not currently pinned by a running stage.
@@ -1100,12 +940,8 @@ public:
     // a few hundred microseconds is throwing away work that is about to fit.
     std::size_t settle_pending() noexcept;
 
-    // Open/close the elastic big-transient region (see big_heap_ above).
-    // begin clamps `bytes` to what the middle can spare (60% of its capacity)
-    // and returns false -- harmlessly, behavior as before -- if even a clamped
-    // region cannot be placed. Reentrant begin while a region is open fails.
-    bool big_region_begin(std::size_t bytes) noexcept;
-    void big_region_end() noexcept;
+    // big_region_begin/end are DELETED with the elastic region (2.11.a): the
+    // unified space serves any transient the budget allows, contiguously.
 
     // Settle deferred frees by WAITING for their events — step 4's pattern
     // (snapshot the per-stream head events, drop mu_, synchronize, retake,
@@ -1130,6 +966,28 @@ public:
     // labels them "pending_free" rather than live or hole.
     [[nodiscard]] std::vector<Span> pending_spans() const noexcept;
 
+    // ---- VMM space pass-throughs (the shim and the watchdog drive these) --
+    //
+    // The space's ledger, verbatim (getDeviceStats, the fence watchdog, the
+    // /vram reshape all read it).
+    [[nodiscard]] VmmSpace::Stats space_stats() const noexcept {
+        return space_.stats();
+    }
+    // Trim engine (WORKING_PLAN 2.6): called from the ~5 s watchdog cycle
+    // with a fresh cudaMemGetInfo reading, never per-allocation.
+    VmmSpace::TrimReport trim_space(std::size_t driver_free_now,
+                                    std::size_t driver_free_target,
+                                    std::size_t min_retain) noexcept {
+        return space_.trim(driver_free_now, driver_free_target, min_retain);
+    }
+    // emptyCache contract (2.9.f): settle what events allow, reap free
+    // slots, then release pooled handles and decommit idle granules.
+    VmmSpace::TrimReport empty_cache() noexcept;
+    // MemPool span tagging (2.8): the shim pins spans allocated inside a
+    // pool window so trim and eviction never touch replay-read granules.
+    void pin_span(Span s) noexcept   { space_.pin(s, VmmSpace::kPinPool); }
+    void unpin_span(Span s) noexcept { space_.unpin(s, VmmSpace::kPinPool); }
+
     // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,
     // largest first (fewest tenants displaced for the room). Pinned slots are
     // never named: a pin means a live stage is reading those bytes. The caller
@@ -1138,29 +996,9 @@ public:
     // reap_free_slots() and retry.
     [[nodiscard]] std::vector<std::string> plan_reclaim(std::size_t bytes) const;
 
-    // HOLE-TARGETED eviction plan: the tenants whose eviction extends existing
-    // free runs into ONE contiguous hole of at least `bytes`, chosen to evict
-    // the fewest bytes over all such windows.
-    //
-    // plan_reclaim answers "whose eviction covers the DEFICIT" and is blind to
-    // WHERE the freed bytes land; under fragmentation it frees scraps that
-    // never coalesce and the retry still misses. Measured (2026-08-23,
-    // maltose): ask=2305 MiB refused with largest_free=2292 — 13 MiB short —
-    // then a stock OOM, with idle tenants sitting directly beside the hole.
-    // This plan is the contiguity-aware complement: it walks the middle band's
-    // address-ordered free runs and the unpinned slots between them, and names
-    // the cheapest set of neighbours that turns a too-small hole into a
-    // fitting one.
-    //
-    // Windows are confined to the MIDDLE band's span: a hole straddling the
-    // weights/middle boundary cannot be served by either band's allocate, so
-    // planning across it would evict for a hole no request can use. Returns
-    // empty when no window works (a live transient or pinned slot interrupts
-    // every candidate run) or when a pure-free window already fits (nothing to
-    // evict — the miss is not a contiguity miss). Same locking contract as
-    // plan_reclaim: hooks run OUTSIDE the lock, then reap_free_slots() and
-    // retry.
-    [[nodiscard]] std::vector<std::string> plan_hole_evictions(std::size_t bytes) const;
+    // plan_hole_evictions is DELETED (WORKING_PLAN 2.11.a): contiguity misses
+    // have no mechanism under VMM — any ask that fits the physical budget gets
+    // contiguous VA by construction.
 
     // Pin/unpin a slot by its occupant. A pinned slot refuses refill and is
     // never named by plan_reclaim -- which is what makes "evict, then fill" safe
@@ -1274,8 +1112,7 @@ private:
     std::atomic<bool>  carved_{false};
     int                device_ = -1;
     Span               span_{};
-    std::vector<Band>      lanes_;
-    // LEFT edge. SEVERAL PER LAYOUT, not one.
+    // SEVERAL PER LAYOUT, not one.
     //
     // It was one per layout, and that made the card's capacity for models equal
     // to one: every SDXL checkpoint shares five layout keys, so a second model's
@@ -1407,42 +1244,22 @@ private:
     // pin/unpin stay symmetric; the protection itself lives on the residency
     // row, which is what the evictable lister consults.
     std::unordered_map<std::string, std::uint32_t> band_pins_;
-    Band               weights_;   // LEFT edge fallback for unslotted weights.
-    Band               job_;
-    Band               pool_;
-    Band               workspace_;
-    Band               middle_;
-    // P6 §5.5, unconditional since the demolition: LaneHeaps serve the
-    // lane-band spans — the only lane-transient path. Heap-served addresses are tracked so frees
-    // route to the heap, never to the Band that did not issue them.
-    foxburrow::LaneHeap lane_heap_[kMaxLanes];
-
-    // ELASTIC BIG-TRANSIENT REGION (the "solve it forever" for the 44k-token
-    // class). A video job's >=1 GiB transients are few, similar-sized and
-    // near-LIFO -- but interleaved with the job's persistent tensors they
-    // fragment the middle until no multi-GiB run exists (measured 04:02:
-    // 10.3 GiB free in <=2.9 GiB runs, a 4.7 GiB ask refused, job dead).
-    // The fix: at job admission -- while the middle is still one run -- claim
-    // ONE block sized to the job's activation estimate and serve the big class
-    // from it through a LaneHeap. The region is opened/closed by the lane that
-    // samples; only that lane's big asks ride it (same-stream reuse is what
-    // makes immediate hole reuse safe). Frees arrive through the deferred-
-    // event path like any arena block; the region's backing block returns to
-    // the middle when the last inner block settles after close.
-    foxburrow::LaneHeap big_heap_;
-    Span                big_region_{};
-    Band*               big_region_band_ = nullptr;   // owning band for the close
-    std::uint32_t       big_region_lane_ = ~0u;
-    bool                big_region_closing_ = false;
+    // THE core (WORKING_PLAN 2.1-2.6). Everything the six bands, the
+    // LaneHeap and the elastic region used to be.
+    VmmSpace           space_;
+    // Live-transient index (plan 2.3.e): base -> {lane, bytes}, entries added
+    // on Transient serves, erased where the bytes genuinely return to service
+    // (the immediate tail and release_immediate_locked_). drain_lane's
+    // stage-boundary residual tripwire (>16 MiB left = upstream leak) reads
+    // it per lane; the free path resolves a base's length from it. One flat
+    // map, the shape lane_heap_live_ had, because the free path looks up by
+    // ADDRESS and only drain_lane ever filters by lane.
+    std::unordered_map<std::uintptr_t,
+                       std::pair<std::uint32_t, std::size_t>> lane_live_;
+    std::size_t        lane_live_bytes_[kMaxLanes]{};
+    std::size_t        lane_peak_[kMaxLanes]{};
     // What carve() was last handed. See last_request().
     CarveRequest        last_req_{};
-    struct BigLive { std::size_t bytes = 0; cudaStream_t stream = nullptr; };
-    std::unordered_map<std::uintptr_t, BigLive> big_heap_live_;
-    // Heap-served address → {lane, aligned length}: length feeds the defer
-    // path's pending accounting; lane routes the eventual settle.
-    std::unordered_map<std::uintptr_t,
-                       std::pair<std::uint32_t, std::uint64_t>>
-        lane_heap_live_;
     mutable std::mutex mu_;
 };
 
@@ -1483,7 +1300,11 @@ private:
         std::uintptr_t end   = 0;
         Arena*         arena = nullptr;
     };
-    Entry             entries_[kMaxDevices]{};
+    // One entry per VA WINDOW, not per device: a reservation that assembled
+    // from disjoint chunks contributes several. 4x headroom over the device
+    // count covers the measured fallback shapes with room to spare.
+    static constexpr int kMaxEntries = kMaxDevices * 4;
+    Entry             entries_[kMaxEntries]{};
     int               count_ = 0;
     std::atomic<bool> frozen_{false};
 };

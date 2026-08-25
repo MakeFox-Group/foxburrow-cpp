@@ -395,7 +395,7 @@ bool CardResidency::pin(TenantId t) {
         it->second.used = Clock::now();
         tenant = it->second.e.tenant;
     }
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) { a->pin_tenant(tenant); fb::FbCudaAllocator::shadow_pin_tenant(device_, tenant, true); }
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->pin_tenant(tenant);
     return true;
 }
 
@@ -440,7 +440,7 @@ void CardResidency::unpin(TenantId t) {
         --it->second.pins;
         tenant = it->second.e.tenant;
     }
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) { a->unpin_tenant(tenant); fb::FbCudaAllocator::shadow_pin_tenant(device_, tenant, false); }
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->unpin_tenant(tenant);
 }
 
 std::string CardResidency::tenant_name(TenantId t) const {
@@ -468,77 +468,11 @@ std::uint64_t CardResidency::tenant_generation(TenantId t) const {
         if (it == s.rows.end()) return 0;
         tenant = it->second.e.tenant;
     }
-    // Third read transfer (P6 slot authority): under fb_slot_pins=ledger the
-    // refill-detection generation comes from the Ledger (bumped by
-    // mark_refilled at the wholesale mirror), with the slot's own gen as
-    // scoring shadow — a disagreement is a refill one side missed.
-    if (fb::FbCudaAllocator::slot_authority_ledger()) {
-        const auto led =
-            fb::FbCudaAllocator::shadow_tenant_generation(device_, tenant);
-        if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
-            const auto slot = a->tenant_generation(tenant);
-            static std::atomic<std::uint64_t> disagreements{0};
-            // ONLY THE SURPRISING DIRECTION IS A WARNING.
-            //
-            // slot > ledger is the NORMAL state and is now understood:
-            // WeightSlot::rename() bumps the slot counter and the Ledger
-            // deliberately does not, because the bytes kept their tenant. Every
-            // rename therefore produced a warning — 11 in a seven-minute window
-            // here — for a condition nothing can act on. This file's own rule
-            // about a diagnostic that cries wolf on the normal path applies: it
-            // sends the next person hunting past the real problem.
-            //
-            // ledger > slot is the direction that should not happen: the Ledger
-            // only advances on a real refill, and a refill bumps the slot too.
-            // That one stays a warning.
-            if (slot != 0 && led > slot) {
-                const auto n = ++disagreements;
-                if (n <= 8 || (n & 0x3Fu) == 0)
-                    spdlog::warn("[derive-ab] dev={} GENERATION DISAGREEMENT on "
-                                 "'{}': ledger={} AHEAD of slot={} — the Ledger "
-                                 "recorded a refill the slot did not.",
-                                 device_, tenant, led, slot);
-            } else if (slot > led) {
-                spdlog::debug("[derive-ab] dev={} '{}' ledger={} behind slot={} "
-                              "(rename bumps the slot only) — expected",
-                              device_, tenant, led, slot);
-            }
-            // THE ANSWER IS THE HIGHER OF THE TWO. Not "the ledger, with
-            // exceptions" — that is what this was, and the exceptions had eaten
-            // the rule.
-            //
-            // The mirror into the Ledger is LOSSY BY CONSTRUCTION and cannot be
-            // made otherwise: mark_refilled runs only on the wholesale refill
-            // mirror, while WeightSlot::rename() bumps the slot's own counter
-            // and deliberately does NOT tell the Ledger, because the bytes kept
-            // their tenant and a rename is not a refill in the Ledger's terms.
-            // So the Ledger legitimately sits behind, and every attempt to call
-            // one side authoritative has had to grow a special case:
-            //
-            //   led == 0  a tenant the Ledger never saw answers 0, which is
-            //             indistinguishable from "known, never changed" (run210
-            //             prod NaN, 06:57:56 — the replaced-weights guard went
-            //             blind exactly when a slot refill had bumped the real
-            //             generation, and [derive-ab] fired 7 s before it).
-            //   led == 1  the Ledger mints at 1 and stays there. Measured here:
-            //             'unet-fp8:novaFurryXL_V160' ledger=1 slot=3,
-            //             'novaFurryXL_V160.clip_g' ledger=1 slot=2. Returning
-            //             the stale 1 makes TenancyPins::release compare 1 to 1,
-            //             conclude nothing moved, and leave the "PINNED TENANT
-            //             WAS REFILLED" guard blind for precisely the tenants
-            //             that DO get refilled — which is why it had never once
-            //             fired despite [fb-slot] REFILL lines in the same log.
-            //
-            // Both are the same fact: a counter that only ever bumps UP is
-            // safe to read as a maximum, and the lower side is a missed mirror
-            // rather than evidence of anything. The three branches this
-            // replaced already computed exactly max(led, slot) in every case;
-            // saying so directly is what stops the next special case being
-            // bolted on.
-            return std::max(led, slot);
-        }
-        return led;
-    }
+    // The generation is the ARENA's own counter now: the shadow ledger (and
+    // its lossy mirror, whose led==0/led==1 special cases this block used to
+    // document at length) is deleted with the VMM re-base. WeightSlot's gen
+    // bumps on every begin_fill and rename, which is exactly what the
+    // replaced-weights guard needs.
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_))
         return a->tenant_generation(tenant);
     return 0;

@@ -237,6 +237,17 @@ public:
     // Address-ownership test for the routed free path.
     [[nodiscard]] bool owns(std::uintptr_t p) const noexcept;
 
+    // Length of the live span whose base is exactly `p`, 0 if none. The
+    // arena's deferred-free path needs the byte count BEFORE the span
+    // settles (pending accounting, tracer), and the stored extent is the
+    // only honest source — never the caller's recollection of the ask.
+    [[nodiscard]] std::size_t live_bytes_at(std::uintptr_t p) const noexcept;
+
+    // The VA reservation windows (usually one; several when the reservation
+    // assembled from disjoint chunks). Frozen after init, so callers may
+    // cache them. For the ArenaTable's address routing.
+    [[nodiscard]] std::vector<Span> va_windows() const;
+
     // Human-readable layout for /vram (granule commit-state runs, pool,
     // quarantine, counters). Bounded output.
     [[nodiscard]] std::vector<std::string> layout_lines() const;

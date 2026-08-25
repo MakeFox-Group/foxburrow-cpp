@@ -236,8 +236,12 @@ std::size_t planner_discounted_ceiling(int device) {
     if (auto* a = fb::FbCudaAllocator::instance().arena(device))
         ceiling = a->span().bytes;
     if (ceiling == 0) return 0;
-    const std::size_t unsettled =
-        fb::FbCudaAllocator::shadow_unsettled_bytes(device);
+    // Settle discount from the ARENA's own parked-free count (the shadow's
+    // unsettled view is deleted with the shadow); the ceiling/4 cap keeps
+    // its measured rationale (run198 ready-pool stall).
+    std::size_t unsettled = 0;
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device))
+        unsettled = a->pending_free_bytes();
     ceiling -= std::min<std::size_t>({ceiling, unsettled, ceiling / 4});
     return ceiling;
 }
@@ -619,8 +623,9 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
     // don't admit against bytes that cannot be served this instant — while
     // Band::place-served claims (settle-truth rebuild) carry the
     // fine-grained protection the uncapped form was overpaying for.
-    const std::size_t unsettled =
-        fb::FbCudaAllocator::shadow_unsettled_bytes(device);
+    std::size_t unsettled = 0;
+    if (auto* a2 = fb::FbCudaAllocator::instance().arena(device))
+        unsettled = a2->pending_free_bytes();
     ceiling -= std::min({ceiling, unsettled, ceiling / 4});
     s.book.set_budget({ceiling, ceiling});
 

@@ -659,6 +659,20 @@ bool VmmSpace::owns(std::uintptr_t p) const noexcept {
     return false;
 }
 
+std::size_t VmmSpace::live_bytes_at(std::uintptr_t p) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = live_spans_.find(p);
+    return it == live_spans_.end() ? 0 : it->second;
+}
+
+std::vector<Span> VmmSpace::va_windows() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<Span> out;
+    out.reserve(chunks_.size());
+    for (const auto& c : chunks_) out.push_back(Span{c.base, c.bytes});
+    return out;
+}
+
 std::vector<std::string> VmmSpace::layout_lines() const {
     std::vector<std::string> out;
     const Stats st = stats();

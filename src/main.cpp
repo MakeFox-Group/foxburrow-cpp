@@ -253,41 +253,34 @@ int main(int argc, char** argv) {
                     a != nullptr && a->carved()) {
                     (void)a->settle_pending();
                     if (ab_tick && !a->abandoned()) {
-                        // P6 outcome metrics — the authority-flip gate's
-                        // inputs, one line per device per minute: stock
-                        // fallthroughs (deltas: every one is a byte the
-                        // carve failed to serve), the arena's largest free
-                        // block, and the shadow Ledger's largest contiguous
-                        // free run for the same instant.
+                        // Outcome metrics, one line per device per minute.
+                        // On a carved device ANY stock_falls delta is now a
+                        // bug report — the stock fall-through is deleted —
+                        // and oom counts genuine budget refusals. The space
+                        // ledger terms beside them say why.
                         static std::array<std::uint64_t, fb::kMaxDevices>
-                            prev_falls{}, prev_bytes{}, prev_fit{},
-                            prev_oom{};
+                            prev_falls{}, prev_bytes{}, prev_oom{};
                         const auto ss =
                             fb::FbCudaAllocator::instance().stock_stats(d);
-                        const auto [hs, he] =
-                            fb::FbCudaAllocator::shadow_heap_score(d);
+                        const auto st = a->space_stats();
                         spdlog::info(
                             "[alloc-outcomes] dev={} stock_falls=+{} "
-                            "(ledger_would_fit=+{}) stock_oom=+{} "
-                            "stock_bytes=+{}MiB "
-                            "arena_largest_free={}MiB ledger_free_contig={}MiB "
-                            "pending_free={}MiB "
-                            "laneheap={}/{} served want_peak={}MiB "
+                            "arena_oom=+{} stock_bytes=+{}MiB "
+                            "servable_now={}MiB committed={}MiB (idle {}MiB) "
+                            "pool={}MiB pending_free={}MiB drv_calls={} "
                             "rings={}x{}MiB",
                             d, ss.falls - prev_falls[d],
-                            ss.ledger_would_fit - prev_fit[d],
                             ss.oom - prev_oom[d],
                             (ss.bytes - prev_bytes[d]) >> 20,
                             a->max_contiguous_bytes() >> 20,
-                            fb::FbCudaAllocator::shadow_free_contiguous(d) >> 20,
+                            st.committed >> 20, st.committed_idle >> 20,
+                            st.pool_held >> 20,
                             a->pending_free_bytes() >> 20,
-                            hs, hs + he,
-                            fb::FbCudaAllocator::shadow_heap_want_peak(d) >> 20,
+                            st.driver_va_calls,
                             a->ring_summary().first,
                             a->ring_summary().second >> 20);
                         prev_falls[d] = ss.falls;
                         prev_bytes[d] = ss.bytes;
-                        prev_fit[d]   = ss.ledger_would_fit;
                         prev_oom[d]   = ss.oom;
 
                         // H2D ROUTE CENSUS, one line per device per minute.
@@ -2056,21 +2049,12 @@ int main(int argc, char** argv) {
                               "stock allocation on that card", oc.device, oc.detail);
             }
         }
-        // P6 slot authority, UNCONDITIONAL since the demolition: pins,
-        // occupancy and generation answer from the shadow's owner-audited
-        // view (fb_slot_pins retired after the derive-ab windows; slot
-        // state remains scoring shadow until its own deletion step).
-        fb::set_slot_pin_authority(
-            [](int dev, const std::string& tenant) {
-                return fb::FbCudaAllocator::shadow_tenant_pinned(dev, tenant);
-            },
-            true);
-        fb::set_slot_occupancy_authority(
-            [](int dev, const std::string& tenant) -> std::uint64_t {
-                return fb::FbCudaAllocator::shadow_tenant_bytes(dev, tenant);
-            },
-            true);
-        fb::FbCudaAllocator::set_slot_authority_ledger(true);
+        // Slot authority reverted to the slot table's own state with the
+        // shadow ledger's deletion (WORKING_PLAN 2.11.b): pins land on the
+        // slots via residency's pin_tenant propagation, occupancy is
+        // occupied(), generation is the slot's own counter. derive-ab had
+        // measured the two views identical before the shadow ever took the
+        // seat, so this is a return, not a change.
         // Test hook (AFTER carve — the counter lives on the arena): fake the
         // D52 dying-device signal on one card so the poison→offline
         // announcement (and later the quiesce sequence) can be demonstrated

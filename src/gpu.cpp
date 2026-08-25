@@ -281,13 +281,8 @@ void Gpu::log_breakdown(std::string_view label) {
     auto* a = fb::FbCudaAllocator::instance().arena(device().index());
     if (a == nullptr) return;
     spdlog::info("[vram] {} — {}", label, a->describe());
-    for (const auto& l : fb::FbCudaAllocator::shadow_map_lines(device().index()))
-        spdlog::info("[vram]{}", l);
-    // ARENA-TRUTH transient map: the shadow above is blind to activation blocks
-    // (they replay through a shadow lane-heap, never its ledger). This shows the
-    // middle band's real LIVE/FREE layout + the lane heaps' live transients, so
-    // "12.6 GiB free" can be seen for what it is — fragmented free-list vs. live
-    // intermediates that cannot be moved.
+    // ARENA-TRUTH map: the space's granule/VA layout plus the per-lane live
+    // transients. The shadow-ledger rendering is deleted with the shadow.
     for (const auto& l : a->transient_map_lines())
         spdlog::info("[vram-tr]{}", l);
 }
@@ -540,18 +535,20 @@ std::vector<std::string> vram_map_lines(int device) {
     std::vector<std::string> out;
     Gpu& card = Gpus::instance().card(device);
     auto* arena = card.arena();
-    // P6 step d, UNCONDITIONAL since the demolition: the map serves from
-    // the shadow Ledger (fb_map_source retired; the Tracer rendering it
-    // replaced is deleted below it).
-    const std::size_t carve_mb =
+    // The map serves from the ARENA itself now (the shadow Ledger rendering
+    // is deleted with the shadow): the space's granule/VA layout, the slot
+    // table, and the per-lane live transients.
+    const std::size_t budget_mb =
         (arena != nullptr && arena->carved()) ? arena->span().bytes >> 20
                                               : 0;
     out.push_back("VRAM dev=" + std::to_string(device) +
-                  " (left to right, carve " + std::to_string(carve_mb) +
-                  " MiB, LEDGER source) is holding:");
-    auto lines = fb::FbCudaAllocator::shadow_map_lines(device);
-    out.insert(out.end(), std::make_move_iterator(lines.begin()),
-               std::make_move_iterator(lines.end()));
+                  " (budget " + std::to_string(budget_mb) +
+                  " MiB, VMM source) is holding:");
+    if (arena != nullptr && arena->carved()) {
+        auto lines = arena->transient_map_lines();
+        out.insert(out.end(), std::make_move_iterator(lines.begin()),
+                   std::make_move_iterator(lines.end()));
+    }
     return out;
 }
 

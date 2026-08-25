@@ -73,72 +73,24 @@ public:
     // steps 1-3) — abandoning under live stages is the corruption D52 closed.
     bool abandon_device(int device) noexcept;
 
-    // Tracer→Ledger step b A/B surface: the SHADOW Ledger's view of the
-    // device rendered in the approved map vocabulary (name=size [lifetime],
-    // free_space_hole, pending_free). Served additively next to the Tracer
-    // map so the two accountants can be diffed from live data; the Tracer
-    // map stays authoritative until the diff gate passes. Empty when the
-    // shadow has not minted on the device.
-    static std::vector<std::string> shadow_map_lines(int device);
-
-    // Tracer→Ledger step c: the shadow's per-lane stage watermark. Returns
-    // {live, peak} bytes; reset_peak collapses peak to live at a stage
-    // boundary — the runner's bracket A/B-logs it against the Tracer's
-    // live_peak on the same boundary.
-    static std::pair<std::uint64_t, std::uint64_t>
-    shadow_lane_watermark(int device, std::uint32_t lane, bool reset_peak);
-
-    // P6 outcome metrics: cumulative stock fallthroughs (count, bytes) —
-    // every one is a byte the carve failed to serve — and the shadow
-    // Ledger's largest contiguous free run. The reaper's [alloc-outcomes]
-    // line reads these; the authority-flip gate compares them across
-    // sources under identical load.
+    // THE SHADOW LEDGER IS DELETED (WORKING_PLAN 2.11.b). Its structural
+    // tripwires (double-serve, unknown-free) are superseded by the VmmSpace
+    // ledger's own asserts; its placement/occupancy authority reverted to
+    // the slot table's own state, which derive-ab had measured identical.
+    // Outcome metrics kept: cumulative stock fallthroughs (count, bytes) and
+    // stock OOMs — on a carved device any nonzero value is now a bug report,
+    // because the stock fall-through is deleted with the shadow.
     struct StockStats {
-        std::uint64_t falls = 0, bytes = 0, ledger_would_fit = 0, oom = 0;
+        std::uint64_t falls = 0, bytes = 0, oom = 0;
     };
     [[nodiscard]] StockStats stock_stats(int device) const noexcept {
         if (device < 0 || device >= kMaxDevices) return {};
         return {stock_falls_[device].load(std::memory_order_relaxed),
                 stock_bytes_[device].load(std::memory_order_relaxed),
-                stock_ledger_would_fit_[device].load(
-                    std::memory_order_relaxed),
                 stock_oom_[device].load(std::memory_order_relaxed)};
     }
-    static std::uint64_t shadow_free_contiguous(int device);
-    // Freed-but-unsettled bytes (DataPtr dead, stream events not yet
-    // retired): the exact optimism in free_contiguous at this instant, and
-    // the discount a Ledger-as-placer applies before admitting (MUST 1-2).
-    static std::uint64_t shadow_unsettled_bytes(int device);
-    // Derived-state prerequisite (P6): residency pins reach the shadow's
-    // tenants (same tenant string keys both), so a Ledger-side pin check
-    // can answer what the slot table's pins_ answers today. Owner-audited
-    // on the Ledger side ("residency" is the owner).
-    static void shadow_pin_tenant(int device, const std::string& tenant,
-                                  bool pin);
-    // The derived-state probe's read side: is this tenant pinned in the
-    // Ledger's view? Unknown tenants answer false (never minted under a
-    // scope = nothing the Ledger would protect).
-    [[nodiscard]] static bool shadow_tenant_pinned(int device,
-                                                   const std::string& tenant);
-    [[nodiscard]] static std::uint64_t
-    shadow_tenant_bytes(int device, const std::string& tenant);
-    [[nodiscard]] static std::uint64_t
-    shadow_tenant_generation(int device, const std::string& tenant);
-    // Whether the slot-authority family (fb_slot_pins=ledger) is armed —
-    // residency's generation read consults this to pick its source.
-    [[nodiscard]] static bool slot_authority_ledger() noexcept {
-        return slot_auth_ledger_;
-    }
-    static void set_slot_authority_ledger(bool on) noexcept {
-        slot_auth_ledger_ = on;
-    }
-    // P6 §5.5 LaneHeap shadow score: {served, escalated} transient replays —
-    // escalated = the heap (at today's lane-band size) would have needed a
-    // Ledger re-grant. The binding's go/no-go number.
-    static std::pair<std::uint64_t, std::uint64_t> shadow_heap_score(int device);
-    // The largest region a lane WANTED (live+request at escalation, max over
-    // lanes) — what the binding sizes regions from.
-    static std::uint64_t shadow_heap_want_peak(int device);
+    // Residency's generation reads go straight to the arena now.
+    [[nodiscard]] static bool slot_authority_ledger() noexcept { return false; }
 
     // Carve every enabled device. Must run AFTER the model inventory is known
     // (so band sizing is informed) and BEFORE any lane can capture a CUDA
@@ -148,27 +100,6 @@ public:
     // tenants were evicted. Safe to call when it already fits (no-op) and not
     // re-entrant. See the definition for why the miss path alone is too late.
     static std::size_t make_room(int dev, std::size_t bytes);
-
-    // P1 shadow: mirror a lane's transient-band drain (the wholesale cursor
-    // reset has no per-block frees for the shadow to observe). Called by the
-    // runner's stage bracket right after Arena::drain_lane.
-    // Carries the arena's actual decision (heap_reset) and the lane's span:
-    // the shadow mirrors a reset that happened, does nothing for one that
-    // was skipped, and sweeps any ghost it still holds inside a span the
-    // arena has just declared empty.
-    static void shadow_note_lane_drain(int device, std::uint32_t lane,
-                                       bool heap_reset,
-                                       std::uintptr_t span_base,
-                                       std::size_t span_bytes);
-    // Mirror a slot occupant's rename (the in-place LoRA bake: same bytes,
-    // same slot, new name). The Ledger keys tenants by id but every read
-    // through residency resolves BY NAME, so a rename the Ledger never heard
-    // of leaves the bytes filed under the old name and hands the new name a
-    // fresh tenant -- whose generation is 1. That is the "PINNED TENANT WAS
-    // REFILLED ... 1806 -> 1" report: the pin read the old name's counter,
-    // the release read the new name's. Called right after Arena::rename_tenant.
-    static void shadow_rename_tenant(int device, const std::string& from,
-                                     const std::string& to);
 
     // The stock fallback allocator (null before install). Read-only access for
     // diagnostics — the OOM inventory prints its allocated/reserved figures.
@@ -278,21 +209,20 @@ public:
     void set_workspace_grant(int device, std::size_t bytes) noexcept;
     [[nodiscard]] std::size_t workspace_grant(int device) const noexcept;
 
-private:
-    FbCudaAllocator() = default;
-
     // Free path. Static so its address is stable for the process lifetime and
-    // safe to freeze into a DataPtr that outlives main().
+    // safe to freeze into a DataPtr that outlives main(). Public: the serve
+    // helper freezes it into every arena DataPtr.
     static void release(void* ctx);
     static void release_arena(void* p);
 
+private:
+    FbCudaAllocator() = default;
+
     std::array<Arena, kMaxDevices>       arenas_{};
-    // P6 outcome metrics (see stock_stats).
+    // Outcome metrics (see stock_stats).
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_falls_{};
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_bytes_{};
-    std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_ledger_would_fit_{};
     std::array<std::atomic<std::uint64_t>, kMaxDevices> stock_oom_{};
-    static inline std::atomic<bool> slot_auth_ledger_{false};
     ArenaTable                           table_;
     tc::CUDAAllocator*                   fallback_ = nullptr;
     std::array<std::size_t, kMaxDevices> workspace_grant_{};
@@ -300,28 +230,17 @@ private:
 };
 
 
-// RAII for the elastic big-transient region (Arena::big_region_begin/end).
-// Construct at video-job admission with the job's activation estimate; the
-// destructor closes the region (the backing block returns to the middle when
-// its last inner block settles). A begin that cannot place leaves behavior
-// exactly as before -- the region is an optimization, never a requirement.
+// The elastic big-transient region is DELETED with the bands (WORKING_PLAN
+// 2.11.a): under the unified VMM space any transient the budget allows gets
+// contiguous VA by construction, so there is no region to open. The RAII
+// shell is kept as an inert no-op until the Phase 4 caller audit removes the
+// construction sites (video-job admission paths).
 class BigTransientRegion {
 public:
-    BigTransientRegion(int device, std::size_t bytes) : device_(device) {
-        if (auto* a = FbCudaAllocator::instance().arena(device_))
-            active_ = a->big_region_begin(bytes);
-    }
-    ~BigTransientRegion() {
-        if (active_)
-            if (auto* a = FbCudaAllocator::instance().arena(device_))
-                a->big_region_end();
-    }
+    BigTransientRegion(int, std::size_t) {}
     BigTransientRegion(const BigTransientRegion&) = delete;
     BigTransientRegion& operator=(const BigTransientRegion&) = delete;
-    [[nodiscard]] bool active() const noexcept { return active_; }
-private:
-    int  device_;
-    bool active_ = false;
+    [[nodiscard]] bool active() const noexcept { return false; }
 };
 
 }  // namespace fb

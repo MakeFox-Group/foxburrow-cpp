@@ -124,20 +124,9 @@ inline void allocate_storage_on(torch::nn::Module& m,
             const auto lay = module_layout(m, float_dtype);
             const auto& tenant = fb::WeightTenantScope::current();
             if (auto plan = arena->plan_fill(lay.hash, lay.bytes, tenant)) {
-                // [derive-ab] — the slot-authority probe, safety direction:
-                // the arena granted a refill displacing must_evict, so the
-                // Ledger's pin view must agree it was unpinned. A TRUE here
-                // is the arena about to evict what the Ledger protects —
-                // the exact disagreement the derived-state flip must never
-                // inherit. (Ledger pins landed via shadow_pin_tenant.)
-                if (!plan->must_evict.empty() &&
-                    fb::FbCudaAllocator::shadow_tenant_pinned(
-                        dev.index(), plan->must_evict)) {
-                    spdlog::warn("[derive-ab] dev={} arena evicts '{}' that "
-                                 "the Ledger holds PINNED — slot/ledger pin "
-                                 "views diverge",
-                                 dev.index(), plan->must_evict);
-                }
+                // (The shadow-ledger pin cross-check that sat here is deleted
+                // with the shadow; plan_fill's own pin authority is the slot
+                // table, fed by the same residency propagation.)
                 // 1. EVICT FOR REAL. forget_label runs the displaced tenancy's
                 //    unload hook, which drops the owner's module and releases
                 //    the tensors referencing this slot. Only after that is the

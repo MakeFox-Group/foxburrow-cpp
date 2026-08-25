@@ -630,13 +630,18 @@ void GpuRunner::loop() {
                         fb::Tracer::instance().stage_begin(d, l, tag);
                     }
                     ~TraceBracket() {
-                        // Step c: read the shadow's carve-domain watermark
-                        // and stash it BEFORE stage_end — record() inside
-                        // stage_end consumes it into the journal row's
-                        // live_peak_carve, next to the Tracer's live_peak.
-                        const auto [slive, speak] =
-                            fb::FbCudaAllocator::shadow_lane_watermark(
-                                dev, lane, /*reset_peak=*/true);
+                        // The stage watermark comes from the ARENA's own
+                        // lane-transient accounting now (transients only —
+                        // the shadow's lane watermark counted whole-model
+                        // weight loads against the loading lane, which is
+                        // the documented ws-profile contamination). Peak
+                        // resets at drain_lane, i.e. the same boundary.
+                        std::pair<std::size_t, std::size_t> wm{0, 0};
+                        if (auto* a =
+                                fb::FbCudaAllocator::instance().arena(dev))
+                            wm = a->lane_watermark(lane);
+                        const auto slive = wm.first;
+                        const auto speak = wm.second;
                         foxburrow::StageProfiler::instance().stash_carve_peak(
                             dev, lane, speak);
                         // THE MEASURED WORKING SET. `slive` is the resident
@@ -721,14 +726,6 @@ void GpuRunner::loop() {
                                              s.immediate, a->pending_free_bytes() >> 20);
                             }
                             const auto r = a->drain_lane(lane);
-                            // Mirror the wholesale transient reset in the P1
-                            // shadow — it has no per-block frees to observe.
-                            // It gets the arena's DECISION (the reset is
-                            // skipped while residual readers hold blocks) and
-                            // the span, so it mirrors what happened and sweeps
-                            // any ghost inside a span just declared empty.
-                            fb::FbCudaAllocator::shadow_note_lane_drain(
-                                dev, lane, r.heap_reset, r.span_base, r.span_bytes);
                             // A small residual is normal and is COMPACTED, not
                             // leaked: a couple of sub-MiB blocks legitimately
                             // cross a stage boundary (a StageBus payload not yet

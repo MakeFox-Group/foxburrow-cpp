@@ -5282,11 +5282,6 @@ void handle_one_request(
                     // right, every extent NAMED off its live owner object —
                     // queryable any time, same lines the OOM inventory prints.
                     j["map"] = foxburrow::vram_map_lines(card.cuda_index());
-                    // Tracer→Ledger step b A/B: the shadow's rendering of the
-                    // same carve, additive; the Tracer map above stays
-                    // authoritative until the two diff clean over a soak.
-                    j["map_shadow"] =
-                        fb::FbCudaAllocator::shadow_map_lines(card.cuda_index());
 
                     // Capability class. Quantization is a per-card fork of one
                     // master and the forks are large enough to flip

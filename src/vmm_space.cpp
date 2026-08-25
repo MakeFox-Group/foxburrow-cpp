@@ -110,40 +110,75 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, End end) noexce
     // the toured region kept the commit churn alive (2.4M driver calls in
     // seven minutes on the second soak window); mapped-now is the property
     // the pass actually needs.
-    const auto span_mapped = [&](std::uintptr_t addr, std::size_t sz) -> bool {
+    // How many granules of the WOULD-BE take-span are not currently mapped —
+    // the number of fresh commits this choice costs. 0 = free reuse.
+    const auto span_unmapped = [&](std::uintptr_t addr,
+                                   std::size_t sz) -> std::size_t {
         const std::uintptr_t base =
             end == End::high ? addr + sz - bytes : addr;
         const std::uintptr_t glo = base & ~(gran_ - 1);
         const std::uintptr_t ghi = align_up_(base + bytes, gran_);
+        std::size_t n = 0;
         for (std::uintptr_t g = glo; g < ghi; g += gran_) {
             const long gi = gindex_(g);
             if (gi < 0 ||
                 granules_[static_cast<std::size_t>(gi)].state != GState::mapped)
-                return false;
+                ++n;
         }
-        return true;
+        return n;
     };
 
     for (int pass = 0; pass < 2; ++pass) {
         const bool mapped_only = (pass == 0);
-        // Search from the ask's own size class upward; inside a class pick
-        // the lowest (End::low) or highest (End::high) addressed fit.
+        // Search from the ask's own size class upward. Pass 1 SCORES up to
+        // kScoreK fitting candidates per bucket by fresh-commit cost and
+        // takes a zero-cost span if one exists, else the cheapest seen —
+        // all-or-nothing here made every big video ask miss (H3 cycles ~10
+        // distinct big shapes; the freed mosaic rarely fits the next shape
+        // exactly, and each miss fired a budget self-trim: occurrence 92k
+        // in one run). Pass 2 takes anything, address-preferred.
+        constexpr int kScoreK = 4;
         for (int b = bucket_for_(bytes); b < kBuckets; ++b) {
             auto& bk = buckets_[static_cast<std::size_t>(b)];
             if (bk.empty()) continue;
             std::uintptr_t chosen = 0;
             std::size_t    chosen_bytes = 0;
-            if (end == End::low) {
-                for (const auto& [addr, sz] : bk)
-                    if (sz >= bytes && (!mapped_only || span_mapped(addr, sz))) {
-                        chosen = addr; chosen_bytes = sz; break;
+            if (mapped_only) {
+                std::size_t best_cost = ~std::size_t(0);
+                int scored = 0;
+                const auto consider = [&](std::uintptr_t addr, std::size_t sz) {
+                    const std::size_t c = span_unmapped(addr, sz);
+                    if (c < best_cost) { best_cost = c; chosen = addr; chosen_bytes = sz; }
+                    ++scored;
+                };
+                if (end == End::low) {
+                    for (const auto& [addr, sz] : bk) {
+                        if (sz < bytes) continue;
+                        consider(addr, sz);
+                        if (best_cost == 0 || scored >= kScoreK) break;
                     }
+                } else {
+                    for (auto it = bk.rbegin(); it != bk.rend(); ++it) {
+                        if (it->second < bytes) continue;
+                        consider(it->first, it->second);
+                        if (best_cost == 0 || scored >= kScoreK) break;
+                    }
+                }
+                // A candidate that would commit more than a quarter of the
+                // ask fresh is not "reuse" — let pass 2's address policy
+                // decide instead of laundering a bad pick through pass 1.
+                if (chosen != 0 &&
+                    best_cost * gran_ * 4 > bytes && best_cost > 0) {
+                    chosen = 0; chosen_bytes = 0;
+                }
             } else {
-                for (auto it = bk.rbegin(); it != bk.rend(); ++it)
-                    if (it->second >= bytes &&
-                        (!mapped_only || span_mapped(it->first, it->second))) {
-                        chosen = it->first; chosen_bytes = it->second; break;
-                    }
+                if (end == End::low) {
+                    for (const auto& [addr, sz] : bk)
+                        if (sz >= bytes) { chosen = addr; chosen_bytes = sz; break; }
+                } else {
+                    for (auto it = bk.rbegin(); it != bk.rend(); ++it)
+                        if (it->second >= bytes) { chosen = it->first; chosen_bytes = it->second; break; }
+                }
             }
             if (chosen == 0 && chosen_bytes == 0) continue;
             bk.erase(chosen);

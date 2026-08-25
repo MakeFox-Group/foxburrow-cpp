@@ -645,6 +645,29 @@ int Band::bucket_of(std::size_t bytes) noexcept {
     return 7;
 }
 
+std::string Band::free_census(std::size_t max_holes) const {
+    std::map<std::size_t, std::size_t> live_by_mib;   // MiB -> count
+    std::vector<std::size_t>           holes;
+    for (const auto& b : blocks_) {
+        if (b.bytes == 0) continue;                   // tombstone
+        if (b.freed) holes.push_back(b.bytes);
+        else         ++live_by_mib[b.bytes >> 20];
+    }
+    std::sort(holes.begin(), holes.end(), std::greater<std::size_t>());
+    std::ostringstream os;
+    os << "live";
+    std::size_t shown = 0;
+    for (auto it = live_by_mib.rbegin();
+         it != live_by_mib.rend() && shown < 6; ++it, ++shown)
+        os << ' ' << it->second << "x" << it->first << "MiB";
+    if (live_by_mib.size() > shown) os << " +" << (live_by_mib.size() - shown) << " sizes";
+    os << " | holes";
+    for (std::size_t i = 0; i < holes.size() && i < max_holes; ++i)
+        os << ' ' << (holes[i] >> 20) << "MiB";
+    if (holes.size() > max_holes) os << " +" << (holes.size() - max_holes) << " more";
+    return os.str();
+}
+
 std::size_t Band::largest_free_block() const noexcept {
     if (span_.bytes == 0) return 0;
     // The virgin frontier is one contiguous run by construction, and it is
@@ -3985,11 +4008,18 @@ std::string Arena::occupancy() const {
     auto band = [](const Band& b) {
         std::ostringstream o;
         o << (b.live() >> 20) << "/" << (b.capacity() >> 20)
-          << "MiB live, virgin " << (b.headroom() >> 20) << "MiB";
+          << "MiB live, virgin " << (b.headroom() >> 20) << "MiB, largest_free "
+          << (b.largest_free_block() >> 20) << "MiB";
         return o.str();
     };
     std::ostringstream os;
+    // THE MIDDLE IS WHERE A SPILLED ASK ACTUALLY DIES, so it gets the census
+    // too. The lane heap census answered its own question and in doing so
+    // showed the heap was never the obstacle for a big ask — a 367 MiB
+    // transient cannot fit a 618 MiB heap holding anything at all, so it
+    // escalates CORRECTLY and the refusal happens one level down, here.
     os << "weights[" << band(weights_) << "] middle[" << band(middle_)
+       << " {" << middle_.free_census() << "}"
        << "] ws[" << band(workspace_) << "] job[" << band(job_)
        << "] pool[" << band(pool_) << "]";
     for (std::size_t i = 0; i < lanes_.size(); ++i) {

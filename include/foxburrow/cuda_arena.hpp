@@ -291,6 +291,11 @@ public:
     // falling through to stock, which then failed against 323 MiB of driver
     // memory. Anything that sizes ONE allocation must ask this, not free().
     [[nodiscard]] std::size_t largest_free_block() const noexcept;
+    // Same question the LaneHeap census answers, for a Band: is the free space
+    // one run or rubble, and what is it rubble AROUND. live/virgin cannot
+    // distinguish a band that is full from one that has gigabytes free in
+    // pieces too small to use, and those need opposite fixes.
+    [[nodiscard]] std::string free_census(std::size_t max_holes = 8) const;
 
     // Best fit among FREED blocks (the virgin run excluded): the size of the
     // smallest hole `want` would fit in, or 0 if none does. Lets a caller ask

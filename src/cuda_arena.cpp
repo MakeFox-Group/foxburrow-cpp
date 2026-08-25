@@ -7,6 +7,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -654,8 +655,26 @@ std::string Band::free_census(std::size_t max_holes) const {
         else         ++live_by_mib[b.bytes >> 20];
     }
     std::sort(holes.begin(), holes.end(), std::greater<std::size_t>());
+    // WHERE the live bytes sit, not just how big they are. The size-bucketed
+    // list below cannot distinguish "the small churn packed against the low
+    // frontier" from "the small churn scattered evenly through the band", and
+    // those are exactly the two states the low/high segregation is meant to
+    // tell apart — so the first read of this census could not score its own
+    // fix. Eight equal slices of the span, live MiB in each.
+    std::array<std::size_t, 8> slice{};
+    if (span_.bytes != 0) {
+        for (const auto& b : blocks_) {
+            if (b.bytes == 0 || b.freed) continue;
+            const auto rel = b.base > span_.base ? b.base - span_.base : 0;
+            auto idx = static_cast<std::size_t>((rel * 8) / span_.bytes);
+            if (idx > 7) idx = 7;
+            slice[idx] += b.bytes;
+        }
+    }
     std::ostringstream os;
-    os << "live";
+    os << "byloc";
+    for (const auto s : slice) os << ' ' << (s >> 20);
+    os << "MiB | live";
     std::size_t shown = 0;
     for (auto it = live_by_mib.rbegin();
          it != live_by_mib.rend() && shown < 6; ++it, ++shown)

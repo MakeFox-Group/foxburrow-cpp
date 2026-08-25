@@ -1,6 +1,5 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
-#include "foxburrow/band_hint.hpp"        // ctx_overhead_note — see drift watchdog
 #include "foxburrow/gpu.hpp"
 
 #include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
@@ -1624,103 +1623,98 @@ void Gpu::start_nvml_probe() {
                         stock_ok = true;
                     } catch (...) {}
                 }
-                if (meminfo_ok && free_b < kDriverFenceFloor) {
+                // TRIM ENGINE (WORKING_PLAN 2.6): this probe cycle IS the
+                // trim cadence — never per-allocation. The committed-demand
+                // high-water over a ~60 s sliding window is the min-retain,
+                // so a job's own warm set never trims mid-job.
+                static std::array<std::size_t, 32> live_hw{};
+                static std::array<int, 32>         hw_age{};
+                fb::Arena* fence_ar =
+                    fb::FbCudaAllocator::instance().arena(cuda_index_);
+                if (fence_ar != nullptr && cuda_index_ >= 0 &&
+                    cuda_index_ < 32) {
+                    const auto st = fence_ar->space_stats();
+                    auto& hw = live_hw[static_cast<std::size_t>(cuda_index_)];
+                    auto& age = hw_age[static_cast<std::size_t>(cuda_index_)];
+                    if (st.va_live >= hw) { hw = st.va_live; age = 0; }
+                    else if (++age >= 12) { hw = st.va_live; age = 0; }  // ~60 s window
+                }
+                if (meminfo_ok && free_b < fb::kDriverFenceFloor) {
+                    // Release physical back to the driver: POOLED handles
+                    // first (free to give), then ref==0 idle granules LRU,
+                    // until the floor plus a 256 MiB margin is restored.
+                    if (fence_ar != nullptr) {
+                        const auto tr = fence_ar->trim_space(
+                            free_b,
+                            fb::kDriverFenceFloor + (256ull << 20),
+                            live_hw[static_cast<std::size_t>(
+                                std::max(0, std::min(cuda_index_, 31)))]);
+                        if (tr.pooled_released + tr.bytes_unmapped > 0)
+                            spdlog::info(
+                                "[cuda:{}] [fence-trim] released {} MiB of "
+                                "pooled handles, decommitted {} granules "
+                                "({} MiB) back to the driver",
+                                cuda_index_, tr.pooled_released >> 20,
+                                tr.granules_unmapped,
+                                tr.bytes_unmapped >> 20);
+                    }
+                    std::size_t free_now = free_b;
+                    {
+                        std::size_t t2 = 0;
+                        if (cudaMemGetInfo(&free_now, &t2) != cudaSuccess) {
+                            free_now = free_b;
+                            cudaGetLastError();
+                        }
+                    }
                     const auto tnow = std::chrono::steady_clock::now();
-                    if (last_fence_warn.time_since_epoch().count() == 0 ||
-                        tnow - last_fence_warn >= std::chrono::seconds(60)) {
+                    if (free_now < fb::kDriverFenceFloor &&
+                        (last_fence_warn.time_since_epoch().count() == 0 ||
+                         tnow - last_fence_warn >= std::chrono::seconds(60))) {
                         last_fence_warn = tnow;
                         spdlog::warn("[cuda:{}] FOREIGN FENCE PRESSURE: {} MiB free "
-                                     "outside managed memory (total {} MiB). The next "
-                                     "driver-side allocation — an NVENC session, context "
-                                     "growth — will fail in the foreign code, not ours.",
-                                     cuda_index_, free_b >> 20, total_b >> 20);
-                        // GIVE THE DRIVER ITS FLOOR BACK. The bytes below the
-                        // floor are almost always stock's CACHE: big transients
-                        // that miss the arena fall to the c10 allocator, whose
-                        // freed segments are cached, never returned — so
-                        // driver-free ratchets down over hours and the next
-                        // INTERNAL cudaMalloc (a cuBLAS workspace, a cuDNN
-                        // plan, an NVENC session) fails INSIDE libtorch/CUDA
-                        // with CUBLAS_STATUS_INTERNAL_ERROR / "unknown error"
-                        // — the 2026-08-24 maltose bursts, which "self-healed"
-                        // precisely when c10's own OOM handler emptied the
-                        // cache. Do preventively what that handler does
-                        // reactively. emptyCache only releases UNUSED cached
-                        // blocks (live tensors are untouched) and this runs at
-                        // most once per 60 s per card, on the probe thread.
+                                     "outside managed memory (total {} MiB) even "
+                                     "after trim. The next driver-side allocation — "
+                                     "an NVENC session, context growth — will fail "
+                                     "in the foreign code, not ours.",
+                                     cuda_index_, free_now >> 20, total_b >> 20);
+                        // Stock's cache can still hold the remainder on a
+                        // card that also ran uncarved traffic; flushing it is
+                        // what c10's own OOM handler does reactively.
                         c10::cuda::CUDACachingAllocator::emptyCache();
                         std::size_t free_after = 0, tot_after = 0;
                         if (cudaMemGetInfo(&free_after, &tot_after) ==
                             cudaSuccess) {
-                            spdlog::warn(
+                            spdlog::info(
                                 "[cuda:{}] [fence-floor] stock cache flushed: "
                                 "reserved {} MiB (live {} MiB) — driver-free "
                                 "{} -> {} MiB",
                                 cuda_index_, stock_resv >> 20,
-                                stock_live >> 20, free_b >> 20,
+                                stock_live >> 20, free_now >> 20,
                                 free_after >> 20);
                         }
-                        // RATCHET HERE TOO. The hint writer originally lived
-                        // only inside the drift-warn block below — and folding
-                        // the persisted figure into the drift MODEL (the fix
-                        // for its 333 false alarms) also silenced the writer:
-                        // cuda:7 sat pinned at 55 MiB free for two hours, 53
-                        // fence-floor firings, its context grown past its own
-                        // ratchet — and no new high-water was recorded,
-                        // because the alarm that carried the measurement had
-                        // been correctly quieted. A card AT the floor is the
-                        // one whose overhead most needs re-measuring; same
-                        // stock subtraction, same high-water dedup, same 60 s
-                        // rate limit as the warn above.
-                        // IDLE CARDS ONLY — the ratchet records the FLOOR, not
-                        // a peak. Context overhead is what the driver holds
-                        // when nothing is running; measured mid-stage, the
-                        // off-carve figure also contains cuDNN/cuBLAS
-                        // driver-side workspaces of a forward that fell
-                        // through to stock — bytes c10's stock_resv cannot
-                        // see, and bytes that FREE when the stage ends.
-                        // Persisting that peak as permanent context is how
-                        // maltose's 12 GB cards ratcheted to 1042 MiB
-                        // "growth", carved 10240 MiB — 36 MiB under the
-                        // max-dims sdxl hires cost — and answered
-                        // cold_infeasible to every hires+LoRA job in prod
-                        // (2026-08-25 14:10). lanes_concurrent is the exact
-                        // per-device stages-in-flight count.
-                        if (stock_ok &&
-                            fb::Tracer::instance()
-                                    .snapshot(cuda_index_)
-                                    .lanes_concurrent == 0) {
-                            const auto* fence_ar =
-                                fb::FbCudaAllocator::instance().arena(
-                                    cuda_index_);
-                            const std::size_t fence_carve =
-                                (fence_ar != nullptr && fence_ar->carved())
-                                    ? fence_ar->span().bytes
-                                    : 0;
-                            if (fence_carve > 0 &&
-                                total_b > fence_carve + free_b) {
-                                const std::size_t oc =
-                                    total_b - fence_carve - free_b;
-                                if (oc > stock_resv)
-                                    foxburrow::ctx_overhead_note(
-                                        foxburrow::cuda_uuid_string(
-                                            cuda_index_),
-                                        oc - stock_resv);
-                            }
-                        }
+                        // No hint writer here any more: the ctx-overhead
+                        // ratchet is DELETED with the reserve model (plan
+                        // 2.11.c). Nothing persists, nothing can poison the
+                        // next boot — the budget is re-measured fresh there.
                     }
                 }
-                // §5.1.3 foreign-fence WATCHDOG (reconcile, not just floor):
-                // outside the carve the driver should hold total − carve −
+                // Foreign-fence WATCHDOG (reconcile, not just floor). Under
+                // lazy decommit our real driver-side footprint is COMMITTED
+                // physical (mapped granules + pooled handles), not the
+                // budget: the driver should hold total − committed − pool −
                 // modeled-reserve. Persistent shortfall means something
                 // un-modeled is growing in the foreign region — the drift
                 // the fence exists to make LOUD instead of silently eating
-                // the reserve until a session open dies.
+                // the reserve until a session open dies. The WARN survives
+                // the redesign; only the hint writers died (plan 2.6.d).
                 if (total_b > 0) {
                     const auto* ar =
                         fb::FbCudaAllocator::instance().arena(cuda_index_);
-                    const std::size_t carve =
-                        (ar != nullptr && ar->carved()) ? ar->span().bytes : 0;
+                    std::size_t carve = 0;   // our committed driver footprint
+                    if (ar != nullptr && ar->carved()) {
+                        const auto st = ar->space_stats();
+                        carve = st.committed + st.pool_held;
+                    }
                     constexpr std::size_t kDriftSlack = 256ull << 20;
                     // STATIC model. reserved_vram_bytes() is re-anchored at
                     // startup AFTER the pinned taggers load and warm
@@ -1736,43 +1730,12 @@ void Gpu::start_nvml_probe() {
                             tnow - last_drift_warn >=
                                 std::chrono::seconds(120)) {
                             last_drift_warn = tnow;
-                            // FEED THE NEXT CARVE. The off-carve occupancy
-                            // this watchdog just measured — minus stock's
-                            // cached segments, so a transient spill cannot
-                            // inflate a permanent figure — IS the driver-side
-                            // overhead the next boot's reserve must cover.
-                            // Persisted high-water per card (band_hint), read
-                            // back by carve_all. This closes the loop the
-                            // flat 512 MiB cushion approximated: the cushion
-                            // was outgrown by late kernel/plan loading on the
-                            // mixed image cards (2026-08-24, driver-free
-                            // pinned ~100 MiB), and the fix is the
-                            // measurement itself, not a bigger constant.
-                            // stock_resv/stock_ok are the cycle's PRE-FLUSH
-                            // snapshot — see the top of this block. A cycle
-                            // whose stats query failed records NOTHING: a
-                            // zeroed stock figure would attribute a whole
-                            // stock spill to the context and poison the
-                            // high-water file for every later boot.
-                            // IDLE CARDS ONLY — same reasoning as the
-                            // fence-floor ratchet above: a mid-stage sample
-                            // persists a transient driver-side peak as
-                            // permanent context and starves the next boot's
-                            // carve. The drift WARNING itself still fires
-                            // regardless — visibility is not gated, only the
-                            // persisted figure is.
-                            if (stock_ok &&
-                                fb::Tracer::instance()
-                                        .snapshot(cuda_index_)
-                                        .lanes_concurrent == 0) {
-                                const std::size_t offcarve =
-                                    total_b - carve - free_b;
-                                if (offcarve > stock_resv)
-                                    foxburrow::ctx_overhead_note(
-                                        foxburrow::cuda_uuid_string(
-                                            cuda_index_),
-                                        offcarve - stock_resv);
-                            }
+                            // The ctx-overhead hint writer that sat here is
+                            // DELETED with the reserve model (plan 2.11.c):
+                            // nothing measured mid-run persists to the next
+                            // boot, so a poisoned figure cannot shrink any
+                            // card's budget again. The measurement below is
+                            // for THIS log line only.
                             // ATTRIBUTION, not suppression: the shortfall is
                             // real either way, but "our own process grew
                             // after startup" (a family's first job lazily
@@ -1822,7 +1785,7 @@ void Gpu::start_nvml_probe() {
                             spdlog::error(
                                 "[cuda:{}] FOREIGN DRIFT: driver-free {} MiB "
                                 "but the model says >= {} MiB should be free "
-                                "(total {} − carve {} − reserve+slack {}). "
+                                "(total {} − committed {} − reserve+slack {}). "
                                 "~{} MiB un-modeled (of which self-process "
                                 "growth: {}) is eating the fence.",
                                 cuda_index_, free_b >> 20,

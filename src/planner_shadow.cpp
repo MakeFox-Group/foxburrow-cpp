@@ -13,7 +13,6 @@
 
 #include "foxburrow/planner_shadow.hpp"
 
-#include "foxburrow/band_hint.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"
@@ -343,42 +342,13 @@ std::size_t planner_family_working_set(int device, const char* family) {
     std::size_t base = 0;
     if (meas.samples >= kMinSamples && meas.weights_bytes > 0) {
         base = meas.weights_bytes + meas.workspace_bytes;
-    } else if (const auto h = admission_hint_get(cuda_uuid_string(device),
-                                                 family ? family : "");
-               h.per_model_bytes > 0) {
-        // THIS RUN has not measured enough yet, but a previous one did. Without
-        // this the warm-up spends its first 16 stages on default_family_ws
-        // (10 GiB for sdxl), clamped to 0.7x span = 7347 MiB on a 12 GiB card,
-        // which reads as `used 7347 + need 7347 > ceiling 10496` and refuses a
-        // SECOND checkpoint until the learner catches up. Every restart re-
-        // entered the exact state the measurement exists to end.
-        base = h.per_model_bytes + h.workspace_bytes;
-    } else if (const std::size_t band = band_hint_get(cuda_uuid_string(device));
-               band > 0) {
-        // No admission hint for THIS family yet, but the card has recorded the
-        // weight set it actually held. That is a measured number and it is a
-        // far better cold-start estimate than a per-family constant: on the
-        // 5070 it is 4956 MiB against default_family_ws's 10240, which is the
-        // difference between admitting a second checkpoint and refusing one on
-        // a card with 6677 MiB free. It can OVER-charge on a card that held
-        // several models at once, so it yields to the per-family hint above
-        // and to the live learner as soon as either exists.
-        //
-        // AND IT MUST ONLY EVER LOWER THE ESTIMATE, which is the whole reason
-        // it exists: on the 5070 it reads 4956 MiB against default_family_ws's
-        // 10240 and that difference is what admits a second checkpoint. It is a
-        // CARD-level number, so for a family whose own footprint is small it
-        // does the opposite — RealESRGAN_x2plus, a ~64 MiB upscaler, inherited
-        // the card's whole weight set and then the 0.7x span clamp, and was
-        // charged 20966 MiB on the 5090 and 7347 MiB on the 5070. Measured on
-        // glucose: 21 upscale stages completed against 40 admit-rejects, i.e.
-        // the family was refused more often than it ran, for want of memory it
-        // never wanted.
-        //
-        // Taking the min keeps the intended win (4956 < 10240 still wins) and
-        // removes the inversion (2048 < 20966 now wins).
-        base = std::min(band, default_family_ws(family));
     } else {
+        // The persisted admission/band hints that used to bridge this gap
+        // are DELETED with the reserve model (WORKING_PLAN 2.11.c): nothing
+        // measured in one run may steer the next — poisoned persistence is
+        // incident class 2. The warm-up pays ~16 stages of default_family_ws
+        // conservatism per restart, the accepted price of a budget no stale
+        // file can shrink; the live learner takes over from there.
         base = default_family_ws(family);
     }
     const auto now = std::chrono::steady_clock::now();
@@ -526,24 +496,11 @@ void planner_note_stage_watermark(int device, const char* family,
     // in ninety seconds, 2026-08-20). The band was never too small to hold the
     // models, only too small to keep them out of the activation space.
     //
-    // Carve happens before any load, so this measurement cannot be taken then
-    // -- it has to be remembered from the run before. Keyed by UUID, never by
-    // index: cuda:0 was the 5090 this morning and the 5070 this afternoon.
-    // EVERY stage feeds the activation reserve, not just the sixteenth. The
-    // number that matters is the WORST workspace this card has been asked for,
-    // and a 2048x2048 hires decode may be the only one of its kind in an hour.
-    if (ws > 0) activation_reserve_note(cuda_uuid_string(device), ws);
-
-    if (nsamples >= 16 && weights_p95 > 0) {
-        const auto uuid = cuda_uuid_string(device);
-        band_hint_note(uuid, weights_p95);
-        // ...and the admission terms, so a restart does not spend its whole
-        // warm-up refusing a second checkpoint against default_family_ws.
-        const auto m = planner_measured_working_set(device, family);
-        if (m.weights_bytes > 0)
-            admission_hint_note(uuid, family,
-                                AdmissionHint{m.weights_bytes, m.workspace_bytes});
-    }
+    // The hint WRITERS that fed the next carve from here are DELETED with
+    // the reserve model (2.11.c): under the VMM budget there is no carve to
+    // size, and nothing measured mid-run persists across a restart.
+    (void)weights_p95;
+    (void)nsamples;
     spdlog::debug("[ws-learn] dev={} family={} stage={} px={} live={}MiB "
                   "ws={}MiB", device, family, stage ? stage : "?", pixels,
                   live_bytes >> 20, ws >> 20);

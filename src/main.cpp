@@ -26,7 +26,6 @@
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/broker.hpp"
-#include "foxburrow/band_hint.hpp"
 #include "foxburrow/header_cache.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/fp8_quant.hpp"
@@ -826,12 +825,11 @@ int main(int argc, char** argv) {
                                          n, n == 1 ? "y" : "ies", used >> 20);
                         }
                     }
-                    // Same directory, same reason: a number we measure once and
-                    // want back after a restart. MUST be set before carve_all()
-                    // further down, which reads it to size the weights band --
-                    // an unset dir makes band_hint_get return 0 and the carve
-                    // silently falls back to capacity/8, which is the bug.
-                    foxburrow::set_band_hint_dir(cdir);
+                    // (The band-hint directory registration that lived here is
+                    // deleted with the persisted-hint machinery, WORKING_PLAN
+                    // 2.11.c. Old hint files in this cache dir are simply
+                    // never read again; they stay on disk untouched until the
+                    // fleet-wide success cleanup.)
                 }
                 // EVERY CHECKPOINT HEADER, RESIDENT FOR THE PROCESS (owner,
                 // 2026-08-20). A header answers every sizing question the
@@ -2132,33 +2130,30 @@ int main(int argc, char** argv) {
             const int d = g.cuda_index();
             if (d < 0) continue;
             const auto* ar = fb::FbCudaAllocator::instance().arena(d);
-            const std::size_t carve =
-                (ar != nullptr && ar->carved()) ? ar->span().bytes : 0;
+            // Under lazy decommit our driver-side footprint is COMMITTED
+            // physical, not the budget — the same terms the drift watchdog
+            // models against.
+            std::size_t ours = 0;
+            if (ar != nullptr && ar->carved()) {
+                const auto st = ar->space_stats();
+                ours = st.committed + st.pool_held;
+            }
             std::size_t free_b = 0, total_b = 0;
             if (cudaSetDevice(d) != cudaSuccess ||
                 cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
                 cudaGetLastError();
                 continue;
             }
-            if (total_b <= free_b + carve) continue;
-            const std::size_t measured = total_b - free_b - carve;
-            // The PERSISTED overhead too, not just this instant's measurement.
-            // carve_all already shrank the carve by the previous run's
-            // high-water (ctx_overhead_get) — but this model didn't know
-            // that, so once the context grew into the space deliberately
-            // left for it, the drift watchdog warned about the very bytes
-            // the reserve exists to hold: 333 bogus [error] FOREIGN DRIFT
-            // lines in one 90-minute window on a boot whose driver floor
-            // was actually HEALTHY (min-free 177 MiB, zero CUDA errors).
-            // Model and carve must count the same reserve or the watchdog
-            // cries wolf exactly when the fix works.
-            const std::size_t persisted = foxburrow::ctx_overhead_get(
-                foxburrow::cuda_uuid_string(d));
-            g.raise_ctx_overhead(std::max(measured, persisted));
+            if (total_b <= free_b + ours) continue;
+            const std::size_t measured = total_b - free_b - ours;
+            // THIS RUN's measurement only: the persisted high-water is
+            // deleted with the reserve model (2.11.c) — a poisoned figure
+            // shrinking a boot's budget was incident class 2.
+            g.raise_ctx_overhead(measured);
             spdlog::info("gpu[cuda:{}] post-warm reserve re-anchor: {} MiB "
-                         "driver-side outside the carve (ctx+cubins+plans), "
-                         "persisted high-water {} MiB — model takes the max",
-                         d, measured >> 20, persisted >> 20);
+                         "driver-side outside our committed set "
+                         "(ctx+cubins+plans), measured fresh this boot",
+                         d, measured >> 20);
         }
     }
 

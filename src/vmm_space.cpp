@@ -342,12 +342,17 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
 
         // Budget ledger (TOCTOU-closed): count what this alloc will create
-        // fresh. Pool pops convert pool_held -> committed (net zero).
+        // fresh. Pool pops convert pool_held -> committed (net zero). The
+        // squeeze term is the watchdog's live foreign-pressure measurement
+        // (2.2.e): committed demand yields to a foreign consumer instead of
+        // fighting it 5 s at a time over the fence.
         const std::size_t pool_can_cover =
             std::min(pool_.size() * gran_, need_commit.size() * gran_);
         need_new_bytes = need_commit.size() * gran_ - pool_can_cover;
+        const std::size_t eff_budget =
+            budget_ - squeeze_.load(std::memory_order_relaxed);
         if (committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
-                need_new_bytes > budget_) {
+                need_new_bytes > eff_budget) {
             unwind_locked();
             commit_cv_.notify_all();
             budget_short = true;   // fall to the self-trim rung below
@@ -488,7 +493,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
 
     if (failed) {
         // The DRIVER refused (MemCreate/Map under foreign pressure). Idle
-        // granules fund this too: unmapping returns driver memory directly.
+        // granules fund this — and they must be RELEASED, not pooled: a
+        // pooled handle still holds its physical allocation, so pooling
+        // would return zero bytes to the driver that just said no.
         if (attempt == 2 || capture_gate_up()) { res.fail = Fail::commit_oom; return res; }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
@@ -497,15 +504,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
         if (victims.empty()) { res.fail = Fail::commit_oom; return res; }
         for (const auto& [va, h] : victims) {
-            va_calls_.fetch_add(1, std::memory_order_relaxed);
+            va_calls_.fetch_add(2, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
-        }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (const auto& [va, h] : victims) { (void)va; pool_.push_back(h); }
+            (void)a.MemRelease(h);
         }
         spdlog::info("[vmm] dev={} driver-shortfall self-trim: {} idle "
-                     "granule(s) unmapped, retrying {} MiB",
+                     "granule(s) RELEASED to the driver, retrying {} MiB",
                      device_, victims.size(), bytes >> 20);
         continue;
     }

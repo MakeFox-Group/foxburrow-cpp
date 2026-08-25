@@ -1638,6 +1638,27 @@ void Gpu::start_nvml_probe() {
                     auto& age = hw_age[static_cast<std::size_t>(cuda_index_)];
                     if (st.va_live >= hw) { hw = st.va_live; age = 0; }
                     else if (++age >= 12) { hw = st.va_live; age = 0; }  // ~60 s window
+                    // FENCE RECONCILIATION (2.2.e): measure what the foreign
+                    // set holds beyond the boot model and post it as a
+                    // budget squeeze, fresh each cycle (relaxes when the
+                    // foreign set shrinks — nothing ratchets, nothing
+                    // persists). Without this the space re-commits to its
+                    // boot-time B while cuDNN plans and NVENC sessions grow,
+                    // and cuBLAS' INTERNAL cudaMallocs die in the tug-of-war
+                    // (measured: driver-free 1-15 MiB, GEMM INTERNAL_ERROR,
+                    // first soak hour).
+                    if (meminfo_ok) {
+                        const std::size_t ours = st.committed + st.pool_held;
+                        const std::size_t modeled_foreign =
+                            reserved_vram_bytes();
+                        const std::size_t foreign_now =
+                            total_b > free_b + ours
+                                ? total_b - free_b - ours : 0;
+                        const std::size_t squeeze =
+                            foreign_now > modeled_foreign
+                                ? foreign_now - modeled_foreign : 0;
+                        fence_ar->set_budget_squeeze(squeeze);
+                    }
                 }
                 // The drift check further down must see the POST-trim free,
                 // or every successful trim is followed by a stale-snapshot

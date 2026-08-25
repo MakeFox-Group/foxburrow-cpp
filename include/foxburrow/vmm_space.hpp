@@ -126,6 +126,21 @@ public:
     [[nodiscard]] std::size_t budget() const noexcept { return budget_; }
     [[nodiscard]] std::size_t granule() const noexcept { return gran_; }
 
+    // FENCE RECONCILIATION (WORKING_PLAN 2.2.e). The watchdog measures the
+    // foreign set's growth beyond the boot model each ~5 s cycle and posts
+    // it here; the commit ledger enforces budget - squeeze so the space
+    // stops re-committing into memory a foreign consumer now holds. Posted
+    // fresh every cycle — it relaxes when the foreign set shrinks, unlike
+    // the deleted persisted ratchets. Clamped to budget/4 so a wild
+    // measurement cannot starve the card (the maltose ratchet lesson).
+    void set_budget_squeeze(std::size_t bytes) noexcept {
+        squeeze_.store(std::min(bytes, budget_ / 4),
+                       std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::size_t budget_squeeze() const noexcept {
+        return squeeze_.load(std::memory_order_relaxed);
+    }
+
     // ---- allocation -------------------------------------------------------
 
     struct AllocResult {
@@ -341,6 +356,7 @@ private:
     std::size_t   va_live_bytes_   = 0;
     std::size_t   va_live_peak_    = 0;
     std::size_t   committed_peak_  = 0;
+    std::atomic<std::size_t> squeeze_{0};   // fence reconciliation (2.2.e)
     std::size_t   quarantined_bytes_ = 0;
     std::uint64_t lru_clock_ = 0;
     std::atomic<std::uint64_t> va_calls_{0};

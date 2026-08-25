@@ -989,6 +989,11 @@ public:
     void unpin_span(Span s) noexcept { space_.unpin(s, VmmSpace::kPinPool); }
     // resetPeakStats passthrough.
     void reset_space_peaks() noexcept { space_.reset_peaks(); }
+    // Fence reconciliation (2.2.e): the watchdog posts the measured foreign
+    // pressure each cycle; the space's ledger yields that much budget.
+    void set_budget_squeeze(std::size_t b) noexcept {
+        space_.set_budget_squeeze(b);
+    }
 
     // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,
     // largest first (fewest tenants displaced for the room). Pinned slots are

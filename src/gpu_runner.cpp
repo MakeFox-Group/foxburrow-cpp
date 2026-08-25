@@ -1325,15 +1325,30 @@ void GpuRunner::loop() {
                     // that misleads is worse than none. A validation error's
                     // memory state is noise; a CUDA/cuBLAS/cuDNN error's is
                     // the whole point.
+                    // MATCH ERROR SIGNATURES, NOT THE WORD "cuda". The first
+                    // narrowing tested for the bare substrings "CUDA"/"cuda",
+                    // which matches the DEVICE NAME every message carries:
+                    // "gate admission timeout: no admission grant within 2s on
+                    // cuda:0" (2026-08-25, glucose) printed the full cudaMalloc
+                    // forensics and asserted the GEMM had died on an internal
+                    // allocation, when nothing had reached a GEMM at all and
+                    // driver-free was a healthy 491 MiB. That is the same
+                    // misleading-forensics failure the narrowing was added to
+                    // stop, just one level further in. Name the signatures a
+                    // real CUDA/cuBLAS/cuDNN fault actually carries.
+                    const std::string_view what{e.what()};
+                    const auto has = [&](std::string_view needle) {
+                        return what.find(needle) != std::string_view::npos;
+                    };
                     const bool cuda_class =
-                        std::string_view(e.what()).find("CUDA") !=
-                            std::string_view::npos ||
-                        std::string_view(e.what()).find("cuda") !=
-                            std::string_view::npos ||
-                        std::string_view(e.what()).find("CUBLAS") !=
-                            std::string_view::npos ||
-                        std::string_view(e.what()).find("cuDNN") !=
-                            std::string_view::npos;
+                        has("CUDA error") || has("CUDA_ERROR") ||
+                        has("cudaError") || has("cudaMalloc") ||
+                        has("CUBLAS_STATUS") || has("cuBLAS") ||
+                        has("cuDNN") || has("CUDNN_STATUS") ||
+                        has("device-side assert") ||
+                        has("illegal memory access") ||
+                        has("misaligned address") ||
+                        has("unknown error");
                     if (cuda_class) {
                     // FAILURE-INSTANT FORENSICS (2026-08-24 cublas bursts).
                     // CUBLAS_STATUS_INTERNAL_ERROR / "unknown error" from a

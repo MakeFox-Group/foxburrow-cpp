@@ -2313,6 +2313,23 @@ public:
         declare_output({kSlotLtxCtx, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
+    // RETRIABLE, and the absence of this override was costing whole jobs.
+    //
+    // The runner's OOM backstop already frees exactly the right memory here —
+    // on lactose it logs "hard-evicted (1385 MiB freed)", the idle LTX-VAE that
+    // this stage does not use — and then throws the job away anyway with
+    // "NOT retrying in place (retriable=false)". The eviction that would have
+    // let the stage succeed happens, and is then wasted, and the job bounces to
+    // another burrow with error_class=capacity.
+    //
+    // Nothing here is consumed. This is a Head with NO declared input: run()
+    // never calls bus.take(), it reads the job's own request and calls
+    // bus.publish() as its last statement, so an OOM inside the encode leaves
+    // nothing published and nothing taken. The retriable() contract's
+    // requirement — inputs via take_or_cached — is vacuous for a stage with no
+    // inputs. LtxConnectStage, which DOES consume an input, has been marked
+    // retriable all along; this one was simply missed.
+    bool retriable() const override { return true; }
     std::size_t expected_vram_cost(const Gpu& g) const override {
         // Device-aware: the installed Gemma build costs a different amount on a
         // Blackwell card (NVFP4 stays packed) than on Ada (dequantised to BF16).

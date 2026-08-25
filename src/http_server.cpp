@@ -120,6 +120,59 @@ void prune_claim_fence(const std::string& job_id) {
     g_claim_fence.erase(job_id);
 }
 
+// ── Terminal outbox: AT-LEAST-ONCE terminal delivery ─────────────────────────
+//
+// A job's terminal used to be delivered exactly once — one WS frame at one
+// instant on one socket. Lost in a reconnect window, it was never said again:
+// the bot kept the job PROCESSING until the 20 s reconcile guessed (2026-08-25,
+// jobs 31664672/31664674 — a user-visible stall for a truth this daemon knew).
+//
+// Every terminal now ALSO lands here, and every status frame (5 s heartbeat)
+// re-presents the unacknowledged ones as `terminal_jobs` until the bot answers
+// with an `ack_terminals` WS frame. A lost frame, a reconnect, a bot restart —
+// the truth re-arrives within one heartbeat of any of them, every time.
+//
+// NEVER TWICE (owner requirement): a stale terminal must not touch a job that
+// has since been re-dispatched. Two guards, one per side:
+//   here  — JobSubmitted (every admission AND re-admission) erases the job's
+//           outbox entry, so a job re-running on THIS burrow can never have its
+//           old terminal re-presented;
+//   bot   — an entry is applied only to a job the bot still holds PROCESSING
+//           on THIS burrow, and acked-without-action otherwise.
+// The ack itself may be lost; that is harmless — the entry re-presents and the
+// bot re-acks. Everything is idempotent. In-memory like the claim fence: a
+// daemon restart drops the outbox AND the jobs, and the bot's reconcile
+// (absent from active_jobs) already owns that case.
+std::mutex g_term_outbox_mu;
+struct TerminalRecord {
+    std::string state;         // "done" / "failed" / "cancelled"
+    std::string error;         // failed only
+    std::string error_class;   // failed only
+};
+std::map<std::string, TerminalRecord> g_term_outbox;
+constexpr std::size_t kTermOutboxCap = 2048;   // runaway backstop, never near it
+
+void outbox_note_terminal(const std::string& job_id, std::string state,
+                          std::string error = {}, std::string error_class = {}) {
+    std::lock_guard<std::mutex> lk(g_term_outbox_mu);
+    if (g_term_outbox.size() >= kTermOutboxCap &&
+        g_term_outbox.find(job_id) == g_term_outbox.end()) {
+        // The bot acking normally keeps this list near-empty; hitting the cap
+        // means the bot is gone. Dropping the OLDEST loses least: reconcile
+        // still covers whatever falls off.
+        spdlog::warn("[term-outbox] at cap {} — dropping oldest entry '{}'",
+                     kTermOutboxCap, g_term_outbox.begin()->first);
+        g_term_outbox.erase(g_term_outbox.begin());
+    }
+    g_term_outbox[job_id] = TerminalRecord{std::move(state), std::move(error),
+                                           std::move(error_class)};
+}
+
+void outbox_clear(const std::string& job_id) {
+    std::lock_guard<std::mutex> lk(g_term_outbox_mu);
+    g_term_outbox.erase(job_id);
+}
+
 // Side map: job id → its CURRENTLY-active placements, keyed by stage id
 // (the job id itself for an atomic Job's single placement). Each entry is the
 // GPU a still-running unit of work sits on. Populated from JobAssigned (atomic
@@ -2344,6 +2397,24 @@ nlohmann::json StatusBroadcaster::build_snapshot() {
             active.push_back(id);
         snap["active_jobs"] = std::move(active);
     }
+    // Terminal outbox: every unacknowledged terminal, re-presented on EVERY
+    // status frame until the bot acks (ack_terminals). See the outbox note at
+    // the top of this file — this is what makes a terminal unlosable.
+    {
+        std::lock_guard<std::mutex> lk(g_term_outbox_mu);
+        if (!g_term_outbox.empty()) {
+            nlohmann::json terms = nlohmann::json::array();
+            for (const auto& [id, rec] : g_term_outbox) {
+                nlohmann::json t;
+                t["id"]    = id;
+                t["state"] = rec.state;
+                if (!rec.error.empty())       t["error"]       = rec.error;
+                if (!rec.error_class.empty()) t["error_class"] = rec.error_class;
+                terms.push_back(std::move(t));
+            }
+            snap["terminal_jobs"] = std::move(terms);
+        }
+    }
     return snap;
 }
 
@@ -3427,6 +3498,20 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["ok"]     = ok;
         if (!ok) a["reason"] = reason;
         session->push_json(a);
+    } else if (type == "ack_terminals") {
+        // The bot confirms it has PROCESSED these terminal_jobs entries (or
+        // determined they no longer apply) — drop them from the outbox so the
+        // status frames stop re-presenting them. Idempotent: acking an id that
+        // is already gone (or was cleared by a re-admission) is a no-op, so a
+        // lost ack simply repeats on the next frame. No reply frame needed —
+        // the next status frame's terminal_jobs (or its absence) IS the state.
+        if (auto ids = j.find("ids"); ids != j.end() && ids->is_array()) {
+            std::size_t n = 0;
+            for (const auto& x : *ids) {
+                if (x.is_string()) { outbox_clear(x.get<std::string>()); ++n; }
+            }
+            spdlog::debug("[term-outbox] bot acked {} terminal(s)", n);
+        }
     } else if (type == "rename_lora") {
         // Filename-only LoRA rename. The daemon owns the
         // path: it does the on-disk rename + an in-place
@@ -5819,6 +5904,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         return f.dump();
     };
     bus.subscribe<JobSubmitted>([frame_for](const JobSubmitted& ev) {
+        // NEVER TWICE: a (re)admission of this id invalidates any buffered
+        // terminal from a previous run — see the outbox note at the top.
+        outbox_clear(ev.job_id);
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -5966,6 +6054,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // that never admitted (e.g. WS tag, which releases inline).
         lane_release_job(ev.job_id);
         prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
+        outbox_note_terminal(ev.job_id, "done");   // at-least-once (term-outbox)
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -6000,6 +6089,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
         prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
+        outbox_note_terminal(ev.job_id, "failed", ev.error,
+                             std::string(foxburrow::to_string(ev.error_class)));
         // This frame is built by hand rather than through frame_for, so it never
         // reached frame_for's terminal branch — every failed job leaked one
         // progress-floor entry for the life of the process.
@@ -6030,6 +6121,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
         prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
+        outbox_note_terminal(ev.job_id, "cancelled");
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";

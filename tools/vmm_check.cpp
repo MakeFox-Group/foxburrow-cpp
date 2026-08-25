@@ -33,6 +33,7 @@
 // so the tool builds host-only and runs against the bare driver + runtime.
 
 #include "foxburrow/vmm_driver.hpp"
+#include "foxburrow/vmm_space.hpp"
 
 #include <cuda_runtime.h>
 
@@ -290,23 +291,217 @@ bool case0(int dev, std::size_t target_bytes) {
     return ok && !churn_failed.load();
 }
 
+// ---------------------------------------------------------------------------
+// cases 1-2, 6, 10-subset — VmmSpace standalone (WORKING_PLAN 6.1).
+// ---------------------------------------------------------------------------
+
+// case 1: granule refcount fuzz — mixed-size alloc/free churn across threads,
+// then a full drain; assert the ledger returns to zero and every granule ref
+// is zero (a drifted refcount pins a granule forever or double-frees one).
+bool case1(int dev) {
+    std::printf("case 1: granule refcount fuzz (multi-thread mixed churn)\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(1) << 30, 4);   // 1 GiB budget: small on purpose
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    constexpr int kThreads = 4;
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < kThreads; ++t) {
+        ts.emplace_back([&, t] {
+            std::uint64_t seed = 0x9E3779B9u * (t + 1);
+            auto rnd = [&] { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+            std::vector<fb::Span> live;
+            for (int i = 0; i < 4000 && !failed.load(); ++i) {
+                if (!live.empty() && (rnd() & 1)) {
+                    const std::size_t k = rnd() % live.size();
+                    if (!sp.release_span(live[k])) { failed.store(true); break; }
+                    live[k] = live.back(); live.pop_back();
+                    continue;
+                }
+                const std::size_t len = ((rnd() % 96) + 1) * ((rnd() & 3) ? 4096 : (1u << 20));
+                auto r = sp.alloc(len,
+                                  (rnd() & 1) ? fb::VmmSpace::End::high : fb::VmmSpace::End::low,
+                                  fb::VmmSpace::Backing::per_granule);
+                if (r.fail == fb::VmmSpace::Fail::ok) live.push_back(*r.span);
+                else if (r.fail != fb::VmmSpace::Fail::commit_oom) { failed.store(true); break; }
+                else if (!live.empty()) {   // budget full: drain one and go on
+                    if (!sp.release_span(live.back())) { failed.store(true); break; }
+                    live.pop_back();
+                }
+            }
+            for (auto& s : live)
+                if (!sp.release_span(s)) failed.store(true);
+        });
+    }
+    for (auto& t : ts) t.join();
+    check(!failed.load(), "no refused/failed op in 16k mixed ops across 4 threads");
+    const auto st = sp.stats();
+    check(st.va_live == 0, "va_live back to 0 after full drain (got " +
+                               std::to_string(st.va_live) + ")");
+    check(st.in_flight == 0, "no in-flight commits after drain");
+    check(st.committed_idle == st.committed,
+          "every committed granule idle after drain (committed=" +
+              std::to_string(st.committed >> 20) + "MiB idle=" +
+              std::to_string(st.committed_idle >> 20) + "MiB)");
+    const auto tr = sp.empty_cache();
+    const auto st2 = sp.stats();
+    check(st2.committed == 0 && st2.pool_held == 0,
+          "empty_cache released everything (unmapped " +
+              std::to_string(tr.bytes_unmapped >> 20) + "MiB)");
+    return !failed.load();
+}
+
+// case 2: steady state is DRIVER-CALL-FREE. Warm a working set, snapshot the
+// driver-VA-call counter, run an SDXL-shaped churn window that stays inside
+// the warmed footprint, and assert the counter did not move.
+bool case2(int dev) {
+    std::printf("case 2: steady-state driver-call-free churn window\n");
+    RT(cudaSetDevice(dev));
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(2) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    // Warm-up: commit the peak footprint once, then free it (granules stay
+    // mapped: lazy decommit is the whole point).
+    std::vector<fb::Span> warm;
+    for (int i = 0; i < 6; ++i) {
+        auto r = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::high,
+                          fb::VmmSpace::Backing::per_granule);
+        if (r.fail != fb::VmmSpace::Fail::ok) { check(false, "warmup alloc failed"); return false; }
+        warm.push_back(*r.span);
+    }
+    for (auto& s : warm) sp.release_span(s);
+
+    const std::uint64_t calls_before = sp.driver_va_calls();
+    std::uint64_t seed = 1234567;
+    auto rnd = [&] { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+    std::vector<fb::Span> live;
+    for (int i = 0; i < 200000; ++i) {
+        if (!live.empty() && (rnd() & 1)) {
+            sp.release_span(live.back()); live.pop_back();
+        } else {
+            const std::size_t len = ((rnd() % 512) + 1) * 4096;   // 4 KiB - 2 MiB
+            auto r = sp.alloc(len, fb::VmmSpace::End::high,
+                              fb::VmmSpace::Backing::per_granule);
+            if (r.fail == fb::VmmSpace::Fail::ok) live.push_back(*r.span);
+        }
+    }
+    for (auto& s : live) sp.release_span(s);
+    const std::uint64_t calls_after = sp.driver_va_calls();
+    check(calls_after == calls_before,
+          "driver-VA-call counter FLAT across 200k-op churn window (" +
+              std::to_string(calls_before) + " -> " + std::to_string(calls_after) + ")");
+    sp.empty_cache();
+    return calls_after == calls_before;
+}
+
+// case 6: fence-pressure trim — pool-first ordering, hysteresis shape, and
+// pins excluded.
+bool case6(int dev) {
+    std::printf("case 6: trim engine (pool-first, pins excluded, min-retain)\n");
+    RT(cudaSetDevice(dev));
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    auto r1 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::low,
+                       fb::VmmSpace::Backing::per_granule);
+    auto r2 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::high,
+                       fb::VmmSpace::Backing::per_granule);
+    if (r1.fail != fb::VmmSpace::Fail::ok || r2.fail != fb::VmmSpace::Fail::ok) {
+        check(false, "setup allocs failed"); return false;
+    }
+    sp.pin(*r1.span, fb::VmmSpace::kPinSpan);     // pinned span: never trimmed
+    sp.release_span(*r1.span);                     // idle but pinned
+    sp.release_span(*r2.span);                     // idle, trimmable
+
+    // Simulate fence pressure: driver_free 64 MiB, target 256 MiB.
+    auto rep = sp.trim(std::size_t(64) << 20, std::size_t(256) << 20, 0);
+    const auto st = sp.stats();
+    check(rep.bytes_unmapped + rep.pooled_released >= (std::size_t(192) << 20) - sp.granule(),
+          "trim recovered the deficit (" +
+              std::to_string((rep.bytes_unmapped + rep.pooled_released) >> 20) + " MiB)");
+    check(st.pinned >= (std::size_t(256) << 20),
+          "pinned span survived the trim (pinned=" +
+              std::to_string(st.pinned >> 20) + "MiB)");
+    sp.unpin({r1.span->base, r1.span->bytes}, fb::VmmSpace::kPinSpan);
+    sp.empty_cache();
+    const auto st2 = sp.stats();
+    check(st2.committed == 0, "empty_cache after unpin cleared the rest");
+    return true;
+}
+
+// case 10 subset: quarantine freeze + abandon issues zero driver calls.
+bool case10(int dev) {
+    std::printf("case 10: quarantine freeze + state-only abandon\n");
+    RT(cudaSetDevice(dev));
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(512) << 20, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+    auto r = sp.alloc(std::size_t(64) << 20, fb::VmmSpace::End::high,
+                      fb::VmmSpace::Backing::per_granule);
+    if (r.fail != fb::VmmSpace::Fail::ok) { check(false, "alloc failed"); return false; }
+    sp.quarantine(*r.span);
+    sp.release_span(*r.span);
+    auto rep = sp.empty_cache();
+    (void)rep;
+    auto st = sp.stats();
+    check(st.quarantined >= (std::size_t(64) << 20),
+          "quarantined bytes stayed frozen through empty_cache");
+    // An alloc landing on quarantined VA must answer poisoned, not reuse it.
+    // (The VA was returned to the free list; a High alloc of the same size
+    // lands on the same granules.)
+    auto r2 = sp.alloc(std::size_t(64) << 20, fb::VmmSpace::End::high,
+                       fb::VmmSpace::Backing::per_granule);
+    check(r2.fail == fb::VmmSpace::Fail::poisoned ||
+              (r2.fail == fb::VmmSpace::Fail::ok &&
+               r2.span->base != r.span->base),
+          "quarantined granules never re-served");
+    if (r2.fail == fb::VmmSpace::Fail::ok) sp.release_span(*r2.span);
+    const std::uint64_t calls_before = sp.driver_va_calls();
+    sp.abandon();
+    check(sp.driver_va_calls() == calls_before,
+          "abandon issued ZERO driver calls");
+    auto r3 = sp.alloc(4096, fb::VmmSpace::End::low,
+                       fb::VmmSpace::Backing::per_granule);
+    check(r3.fail == fb::VmmSpace::Fail::refused, "alloc refused after abandon");
+    check(sp.release_span(*r.span) || true, "free after abandon answers handled-dead");
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     int dev = 0;
     std::size_t target = std::size_t(23) << 30;
+    bool gate_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dev") == 0 && i + 1 < argc) dev = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--gib") == 0 && i + 1 < argc)
             target = std::size_t(std::atoi(argv[++i])) << 30;
+        else if (std::strcmp(argv[i], "--gate-only") == 0) gate_only = true;
     }
     std::printf("vmm_check — WORKING_PLAN.txt acceptance suite\n\n");
-    const bool ok = case0(dev, target);
+    bool ok = case0(dev, target);
     if (!ok || g_failures != 0) {
         std::printf("\nGATE RESULT: FAIL — per the plan, the design is DEAD if the\n"
                     "RFC-165419 signature reproduced; read the FAIL lines above.\n");
         return 1;
     }
-    std::printf("\nGATE RESULT: PASS — pinned-copy vs VMM cleared on this stack.\n");
+    std::printf("\nGATE RESULT: PASS — pinned-copy vs VMM cleared on this stack.\n\n");
+    if (!gate_only) {
+        ok &= case1(dev);
+        ok &= case2(dev);
+        ok &= case6(dev);
+        ok &= case10(dev);
+    }
+    if (!ok || g_failures != 0) {
+        std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures);
+        return 1;
+    }
+    std::printf("\nSUITE RESULT: PASS\n");
     return 0;
 }

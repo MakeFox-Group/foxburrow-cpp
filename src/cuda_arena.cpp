@@ -857,6 +857,26 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
 
     if (idx < 0) {
         const std::size_t want = align_up(bytes, kSlotAlign);
+        // UNDER PRESSURE, REFILL IN PLACE — the rule that keeps steady-state
+        // model switches driver-call-free. A new slot may only be carved out
+        // of genuinely UNCOMMITTED budget headroom. Once committed+pool
+        // fills the effective budget, carving anyway just makes the ladder
+        // evict and reap an older slot, releasing and recommitting its whole
+        // span through the driver — measured as ~900k driver calls in three
+        // minutes of checkpoint churn (~10k per switch), where an identity
+        // refill of the same-layout LRU slot costs ZERO driver traffic (same
+        // span, cursor reset, the H2D copy it needed anyway). The banded
+        // design had this property by construction; this rule restores it.
+        if (lru_base != 0) {
+            const auto sst = space_.stats();
+            const std::size_t eff = sst.budget - sst.budget_squeeze;
+            if (sst.committed + sst.pool_held + want > eff)
+                idx = slot_index_at_(key, lru_base);
+        }
+    }
+
+    if (idx < 0) {
+        const std::size_t want = align_up(bytes, kSlotAlign);
         // A NEW SLOT, while the budget can give the span. Large-handle
         // backing: a slot's eviction unit is its whole span, and the fewer,
         // larger driver mappings are the TLB shape the weight reads want

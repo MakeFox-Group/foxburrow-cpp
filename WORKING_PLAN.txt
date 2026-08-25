@@ -591,6 +591,31 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
       (va_live/committed peaks + resetPeakStats); arena_verify honestly
       logs as a no-op until a VMM ledger cross-check exists; large-handle
       backing remains per-granule (case-13 work, already logged).
+    - Refusal-reason instrumentation (b71eae1) immediately named two more:
+      the budget self-trim POOLED its victims (committed+pool invariant
+      under pooling — the failed check could never clear) and the squeeze
+      was model-relative (the post-warm re-anchor absorbed foreign growth
+      and zeroed it while the driver refused 16 straight commits). Fixed
+      521652d: budget rung RELEASES; squeeze is the pure identity
+      B - (free + ours - fence_floor). 24df9e2: VA pass 1 requires
+      mapped-NOW granules (trim holes made "toured" a lie; 2.4M drv calls
+      in 7 min). Second audit round found two more CRITICALs, fixed
+      5896258: the classify loop's in-place condvar wait released mu_ with
+      the span half classified (concurrent harvest could unmap granules
+      the call then published over) — committing peers now cause a full
+      unwind + bounded nap + clean retry; and zero-commit allocations now
+      return BEFORE the budget ledger (the squeeze was refusing the
+      fully-mapped hot path).
+    - DEFERRED from the second audit (accepted for the soak, fix before
+      fleet deploy unless the soak says otherwise): harvest ledger
+      decrement vs. unlocked release TOCTOU (bounded soft over-commit; the
+      driver still enforces reality); reserved_bytes.peak omits pool_held;
+      capture-gate checked once per self-trim rung, not re-verified per
+      driver call; a mid-Phase-B alloc can still reach the driver if
+      abandon lands concurrently (driver errors route to the failure
+      ladder); live_hw guard mismatch for cuda_index >= 32 (unreachable on
+      this fleet). The plan's promised GState transition asserts remain
+      unwritten — they would have caught the classify race in CI.
 
 6. ACCEPTANCE TESTS
 

@@ -540,6 +540,38 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
       sdxl_helpers.cpp, anima_pipeline.cpp, image_ops.cpp, upscale_op.cpp.
     Phase 5, acceptance and rollout, per section 6.
 
+    IMPLEMENTATION LOG (kept honest as phases land; deviations recorded
+    here the moment they are made, never discovered later):
+    - Phases 2-4 landed 2026-08-25 as commits 2c78656 (arena+shim re-base,
+      shadow ledger deleted end to end), 46d8556 (trim engine on the
+      watchdog, all four hint kinds' readers and writers deleted:
+      band_hint, activation_reserve, ctx_overhead, admission_hint;
+      band_hint.{hpp,cpp} removed), 9aa7378 (module_load resident test on
+      B, operator capacity ceiling), 7ae82ce (drift check post-trim).
+    - DEVIATION per-lane magazines (2.3.c): NOT implemented in the first
+      cut. The lock profile matches the proven banded code (one mutex per
+      device, no driver calls under it), and the magazine layer adds real
+      drain/stream-affinity interactions. Case 3's 4-lane latency gate
+      decides: if it regresses against the banded binary, magazines go in
+      before acceptance; if not, they stay out.
+    - DEVIATION allocateWithAddress: refuses loudly on carved devices
+      instead of the native VMM claim. No caller exists in this stack;
+      case 4's reachability probe watches for one, and the claim path is
+      implemented if it ever fires. Uncarved devices forward to stock.
+    - The slot-pin/occupancy authority was armed to the shadow in CODE
+      (unconditional, main.cpp), not via INI; the 2.11.b check therefore
+      resolved to reverting plan_fill's no-hook path to slot-side pins
+      (the pre-P6 behavior derive-ab measured identical). The parallel-4
+      NaN re-test folds into the canonical testset gate.
+    - Boot budget check (2.2.d) lives in carve_all; fence_floor rides
+      [defaults] fb_arena_reserve_mib (existing fleet knob) max'd with the
+      compiled 128 MiB default, now declared in cuda_arena.hpp.
+    - First soak datum (glucose 5090, 2026-08-25 16:37): post-boot foreign
+      growth ~660 MiB beyond boot ctx under LTX+SDXL load with the 256 MiB
+      INI floor — the trim engine held the fence (pool-first, ~380 MiB per
+      cycle to floor+margin, 11.9 GiB committed-idle available). The
+      fence_floor re-sizing decision (2.2.b) waits on more soak data.
+
 6. ACCEPTANCE TESTS
 
 6.1 vmm_check (real CUDA, run on glucose; all cases must pass before the

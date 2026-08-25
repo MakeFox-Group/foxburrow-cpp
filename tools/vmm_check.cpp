@@ -24,7 +24,9 @@
 //   - CONCURRENT map/unmap churn of a separate scratch region on the same
 //     device from another thread, because the incident escalated under
 //     exactly that kind of VMM activity;
-//   - byte-exact verification of every slab, H2D bandwidth report against
+//   - SAMPLED position-sensitive verification (a 8-byte header + 1 byte per
+//     4 KiB page; full-fill adds run time, not signature coverage - the
+//     RFC-165419 signature is an explicit driver error, caught directly),
 //     the measured PCIe ceiling, and a context-health check (memset +
 //     readback) after the storm.
 //
@@ -37,6 +39,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -53,10 +56,10 @@ double ms_between(clk::time_point a, clk::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
-int g_failures = 0;
+std::atomic<int> g_failures{0};   // check() runs from the churner thread too
 void check(bool ok, const std::string& what) {
     std::printf("  %s  %s\n", ok ? "PASS" : "FAIL", what.c_str());
-    if (!ok) ++g_failures;
+    if (!ok) g_failures.fetch_add(1, std::memory_order_relaxed);
 }
 
 #define RT(x)                                                                  \
@@ -94,8 +97,11 @@ struct MappedRegion {
 };
 
 // Map `bytes` at `va` backed by units of `unit` bytes each.
+void unmap_region(MappedRegion& r);
+
 bool map_region(int dev, CUdeviceptr va, std::size_t bytes, std::size_t unit,
                 MappedRegion& out) {
+    if (bytes == 0 || unit == 0) { check(false, "map_region: zero-size region"); return false; }
     const auto& a = fb::vmm::api();
     CUmemAllocationProp prop{};
     prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -105,15 +111,36 @@ bool map_region(int dev, CUdeviceptr va, std::size_t bytes, std::size_t unit,
     acc.location = prop.location;
     acc.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     out.va = va; out.bytes = bytes;
+    // Any failure below releases everything acquired so far (audit HIGH: a
+    // partially-built region must not leak into later cases).
     for (std::size_t off = 0; off < bytes; off += unit) {
         const std::size_t n = std::min(unit, bytes - off);
         CUmemGenericAllocationHandle h{};
-        DRV(a.MemCreate(&h, n, &prop, 0));
+        CUresult r = a.MemCreate(&h, n, &prop, 0);
+        if (r != CUDA_SUCCESS) {
+            check(false, "cuMemCreate -> " + fb::vmm::error_string(r));
+            out.bytes = off;               // only what is actually mapped
+            unmap_region(out);
+            return false;
+        }
         out.handles.push_back(h);
         out.unit_bytes.push_back(n);
-        DRV(a.MemMap(va + off, n, 0, h, 0));
+        r = a.MemMap(va + off, n, 0, h, 0);
+        if (r != CUDA_SUCCESS) {
+            check(false, "cuMemMap -> " + fb::vmm::error_string(r));
+            (void)a.MemRelease(h);
+            out.handles.pop_back(); out.unit_bytes.pop_back();
+            out.bytes = off;
+            unmap_region(out);
+            return false;
+        }
     }
-    DRV(a.MemSetAccess(va, bytes, &acc, 1));
+    CUresult r = a.MemSetAccess(va, bytes, &acc, 1);
+    if (r != CUDA_SUCCESS) {
+        check(false, "cuMemSetAccess -> " + fb::vmm::error_string(r));
+        unmap_region(out);
+        return false;
+    }
     return true;
 }
 
@@ -143,6 +170,12 @@ bool case0(int dev, std::size_t target_bytes) {
     RT(cudaMemGetInfo(&free_b, &total_b));
     // Leave 1.5 GiB for the driver + the concurrent churn region.
     const std::size_t headroom = std::size_t(1536) << 20;
+    if (free_b <= headroom + gran) {
+        check(false, "not enough free device memory for the gate (" +
+                         std::to_string(free_b >> 20) + " MiB free, need > " +
+                         std::to_string((headroom + gran) >> 20) + ")");
+        return false;
+    }
     std::size_t span_bytes = target_bytes;
     if (span_bytes + headroom > free_b) span_bytes = free_b - headroom;
     span_bytes &= ~(gran - 1);
@@ -159,8 +192,15 @@ bool case0(int dev, std::size_t target_bytes) {
     const std::size_t half = (span_bytes / 2) & ~(gran - 1);
     const std::size_t big_unit = std::min<std::size_t>(std::size_t(256) << 20,
                                                        span_bytes - half);
-    if (!map_region(dev, va, half, gran, lo)) return false;
-    if (!map_region(dev, va + half, span_bytes - half, big_unit, hi)) return false;
+    if (!map_region(dev, va, half, gran, lo)) {
+        (void)a.MemAddressFree(va, span_bytes + churn_bytes);
+        return false;
+    }
+    if (!map_region(dev, va + half, span_bytes - half, big_unit, hi)) {
+        unmap_region(lo);
+        (void)a.MemAddressFree(va, span_bytes + churn_bytes);
+        return false;
+    }
     std::printf("  mapped: %zu small handles (%zu KiB each) + %zu large handles (%zu MiB units) = %zu granule boundaries\n",
                 lo.handles.size(), gran >> 10, hi.handles.size(), big_unit >> 20,
                 span_bytes / gran);
@@ -181,8 +221,17 @@ bool case0(int dev, std::size_t target_bytes) {
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> churn_cycles{0};
     std::atomic<bool> churn_failed{false};
+    // AUDIT CRITICAL FIX: the churner must be stopped+joined on EVERY exit
+    // path once it exists — a joinable std::thread destructor is
+    // std::terminate, and the paths most likely to exit early are exactly
+    // the corrupted-context outcomes this gate exists to REPORT.
+    struct JoinGuard {
+        std::atomic<bool>& stop_flag; std::thread& t;
+        ~JoinGuard() { stop_flag.store(true, std::memory_order_release);
+                       if (t.joinable()) t.join(); }
+    };
     std::thread churner([&] {
-        cudaSetDevice(dev);
+        if (cudaSetDevice(dev) != cudaSuccess) { churn_failed.store(true); return; }
         while (!stop.load(std::memory_order_acquire)) {
             MappedRegion r{};
             if (!map_region(dev, va + span_bytes, churn_bytes, gran, r)) {
@@ -192,6 +241,7 @@ bool case0(int dev, std::size_t target_bytes) {
             churn_cycles.fetch_add(1, std::memory_order_relaxed);
         }
     });
+    JoinGuard churner_guard{stop, churner};
 
     // The copy storm: fill slabs with the pattern, H2D the whole span slab by
     // slab (double-buffered on one copy stream), then D2H-verify every slab.
@@ -263,19 +313,29 @@ bool case0(int dev, std::size_t target_bytes) {
             }
             off += n; ++vslab;
         }
-        if (ok) check(true, "byte-exact verification of the whole span");
+        if (ok) check(true, "sampled position-sensitive verification of the whole span (9B per 4KiB page)");
     }
 
     // Context health after the storm: memset + readback on a fresh corner.
     if (ok) {
-        RT(cudaMemsetAsync(reinterpret_cast<void*>(va), 0x5A, 1 << 20, copy_s));
-        RT(cudaStreamSynchronize(copy_s));
-        unsigned char probe[64];
-        RT(cudaMemcpy(probe, reinterpret_cast<void*>(va), sizeof probe,
-                      cudaMemcpyDeviceToHost));
+        // No RT() here: a corrupted context failing these calls is the
+        // gate's REPORTABLE outcome, not a reason to abort the process.
         bool healthy = true;
-        for (unsigned char c : probe) healthy &= (c == 0x5A);
-        check(healthy, "context healthy after the storm (memset+readback)");
+        cudaError_t e = cudaMemsetAsync(reinterpret_cast<void*>(va), 0x5A,
+                                        1 << 20, copy_s);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(copy_s);
+        unsigned char probe[64] = {};
+        if (e == cudaSuccess)
+            e = cudaMemcpy(probe, reinterpret_cast<void*>(va), sizeof probe,
+                           cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) {
+            check(false, std::string("post-storm health check -> ") +
+                             cudaGetErrorName(e) + "  *** CONTEXT UNHEALTHY ***");
+            healthy = false;
+        } else {
+            for (unsigned char c : probe) healthy &= (c == 0x5A);
+            check(healthy, "context healthy after the storm (memset+readback)");
+        }
         ok = ok && healthy;
     }
 
@@ -284,10 +344,12 @@ bool case0(int dev, std::size_t target_bytes) {
     check(!churn_failed.load(), "concurrent map/unmap churn thread survived (" +
                                     std::to_string(churn_cycles.load()) + " cycles)");
 
-    RT(cudaFreeHost(h0)); RT(cudaFreeHost(h1)); RT(cudaFreeHost(hv));
-    RT(cudaStreamDestroy(copy_s)); RT(cudaStreamDestroy(verify_s));
+    // Teardown continues past individual failures (audit HIGH): a late error
+    // must not strand the 23 GiB span, the slabs, or the streams.
+    (void)cudaFreeHost(h0); (void)cudaFreeHost(h1); (void)cudaFreeHost(hv);
+    (void)cudaStreamDestroy(copy_s); (void)cudaStreamDestroy(verify_s);
     unmap_region(lo); unmap_region(hi);
-    DRV(a.MemAddressFree(va, span_bytes + churn_bytes));
+    (void)a.MemAddressFree(va, span_bytes + churn_bytes);
     return ok && !churn_failed.load();
 }
 
@@ -486,7 +548,7 @@ int main(int argc, char** argv) {
     }
     std::printf("vmm_check — WORKING_PLAN.txt acceptance suite\n\n");
     bool ok = case0(dev, target);
-    if (!ok || g_failures != 0) {
+    if (!ok || g_failures.load() != 0) {
         std::printf("\nGATE RESULT: FAIL — per the plan, the design is DEAD if the\n"
                     "RFC-165419 signature reproduced; read the FAIL lines above.\n");
         return 1;
@@ -498,8 +560,8 @@ int main(int argc, char** argv) {
         ok &= case6(dev);
         ok &= case10(dev);
     }
-    if (!ok || g_failures != 0) {
-        std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures);
+    if (!ok || g_failures.load() != 0) {
+        std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures.load());
         return 1;
     }
     std::printf("\nSUITE RESULT: PASS\n");

@@ -517,6 +517,16 @@ target_compile_options(hole_evict_check PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
+# vmm_check — acceptance suite for the VMM arena (WORKING_PLAN.txt section 6).
+# Case 0 is the Phase 0 go/no-go gate. Host-compiled (no kernels, no libtorch):
+# runtime API + the dlsym-bound driver table, so it runs against the bare stack.
+add_executable(vmm_check tools/vmm_check.cpp src/vmm_driver.cpp)
+target_include_directories(vmm_check PRIVATE include)
+target_link_libraries(vmm_check PRIVATE CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
+target_compile_options(vmm_check PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
 # st_roundtrip — acceptance for the safetensors writer, read back through the
 # tree's own reader. HOST-ONLY, default target, same reasoning as layout_check.
 add_executable(st_roundtrip tools/st_roundtrip.cpp)

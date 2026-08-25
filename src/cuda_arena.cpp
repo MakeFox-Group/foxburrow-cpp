@@ -3116,29 +3116,8 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     // every gap < 1 GiB — no 2.4 GiB run, though the card had the room and the
     // blocks are live tensors that cannot be moved.) Weights also grow Low, but
     // the dedicated video weights band keeps them from overflowing into it.
-    //
-    // THE THRESHOLD IS A FRACTION OF THE BAND, NOT A CONSTANT. 1 GiB was
-    // measured against a ~14 GiB middle (H3 on a 5090) — i.e. "an ask worth
-    // about a fourteenth of the band must not compete with small churn for
-    // holes". Frozen as an absolute it says nothing on a card whose middle is
-    // a fifth of that size: lactose's LTX-only 5080 has a 3445 MiB middle, so
-    // a 367 MiB text-encode activation — 11% of the band, unambiguously the
-    // big class here — was filed as small churn, grew from the HIGH end
-    // alongside ~30 live ~7 MiB per-layer blocks, and every one of those pins
-    // split the free space it needed. Measured 2026-08-25: middle 217/3445
-    // live with largest_free 283-365 MiB, the 367 MiB ask refused, and every
-    // LTX job on that burrow bounced to another host with error_class=capacity.
-    // Same rule, re-derived from THIS band at runtime, using the ratio the H3
-    // tuning actually measured: 1 GiB out of a ~14 GiB middle, i.e. band/14.
-    // That divisor is chosen so NO measured block changes class on the cards
-    // the constant was tuned on — glucose's 5090 carries a 12.6 GiB middle, so
-    // the boundary lands at 921 MiB, still above the 897 and 448 MiB blocks the
-    // trace calls medium and still below the 1196/1795/2393 MiB blocks it calls
-    // big. Only bands far smaller than the one that produced the constant move.
-    const std::size_t mid_bytes = middle_.span().bytes;
-    const std::size_t big_class =
-        mid_bytes != 0 ? mid_bytes / 14 : (std::size_t(1) << 30);
-    const bool big_transient = (lt == Lifetime::Transient && bytes >= big_class);
+    constexpr std::size_t kBigTransient = std::size_t(1) << 30;   // 1 GiB
+    const bool big_transient = (lt == Lifetime::Transient && bytes >= kBigTransient);
     const bool low_side = is_weighty || big_transient;
     const auto grow = low_side ? Band::Grow::Low : Band::Grow::High;
 

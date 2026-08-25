@@ -232,9 +232,18 @@ std::size_t planner_discounted_ceiling(int device) {
     // models (race-free at admit time), where planner_headroom subtracts the
     // book (only what has reached a granting stage).
     std::size_t ceiling = 0;
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device))
+    std::size_t squeeze = 0;
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device)) {
         ceiling = a->span().bytes;
+        squeeze = a->space_stats().budget_squeeze;
+    }
     if (ceiling == 0) return 0;
+    // The live fence-reconciliation squeeze comes off the ADMISSION ceiling
+    // first: when a foreign consumer (cuDNN plans, NVENC) holds part of the
+    // budget, fewer concurrent stages get admitted — backpressure lands
+    // here, at accept time, instead of as mid-stage commit_ooms after the
+    // work is half done and the user already charged.
+    ceiling -= std::min(ceiling, squeeze);
     // Settle discount from the ARENA's own parked-free count (the shadow's
     // unsettled view is deleted with the shadow); the ceiling/4 cap keeps
     // its measured rationale (run198 ready-pool stall).

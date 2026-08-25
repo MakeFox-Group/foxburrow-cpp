@@ -230,6 +230,7 @@ public:
         std::size_t committed_idle    = 0;   // MAPPED, ref==0 (lazy-decommit LRU)
         std::size_t va_live_peak      = 0;   // high-water of va_live
         std::size_t committed_peak    = 0;   // high-water of committed
+        std::size_t budget_squeeze    = 0;   // live fence-reconciliation term
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
         std::size_t quarantined       = 0;

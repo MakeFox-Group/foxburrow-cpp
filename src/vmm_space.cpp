@@ -338,6 +338,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             unwind_locked();
             res.fail = Fail::commit_oom;
             commit_cv_.notify_all();
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 8 || (k & 0xFFu) == 0)
+                spdlog::warn("[vmm] dev={} REFUSED {} MiB: peer commit "
+                             "stalled/failed under the ask (occurrence {})",
+                             device_, bytes >> 20, k + 1);
             return res;
         }
 
@@ -368,6 +374,22 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // rung the space refused a 1739 MiB ask while holding 24 GiB idle —
         // incident class 1 reborn one layer down.
         if (attempt == 2 || capture_gate_up()) {
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 16 || (k & 0x3Fu) == 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET after {} "
+                             "self-trims — committed={} MiB inflight={} MiB "
+                             "pool={} MiB need_new={} MiB squeeze={} MiB "
+                             "budget={} MiB{} (occurrence {})",
+                             device_, bytes >> 20, attempt,
+                             committed_bytes_ >> 20, in_flight_bytes_ >> 20,
+                             (pool_.size() * gran_) >> 20,
+                             need_new_bytes >> 20,
+                             squeeze_.load(std::memory_order_relaxed) >> 20,
+                             budget_ >> 20,
+                             capture_gate_up() ? " CAPTURE-GATED" : "", k + 1);
+            }
             res.fail = Fail::commit_oom;   // genuine, or capture forbids cuMem
             return res;
         }
@@ -378,7 +400,20 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             std::lock_guard<std::mutex> lk(mu_);
             (void)harvest_idle_locked_(need_g, victims);
         }
-        if (victims.empty()) { res.fail = Fail::commit_oom; return res; }
+        if (victims.empty()) {
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 16 || (k & 0x3Fu) == 0)
+                spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET and no idle "
+                             "granule to self-trim (all committed is live/"
+                             "pinned) — need_new={} MiB squeeze={} MiB "
+                             "(occurrence {})",
+                             device_, bytes >> 20, need_new_bytes >> 20,
+                             squeeze_.load(std::memory_order_relaxed) >> 20,
+                             k + 1);
+            res.fail = Fail::commit_oom;
+            return res;
+        }
         for (const auto& [va, h] : victims) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
@@ -496,13 +531,29 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // granules fund this — and they must be RELEASED, not pooled: a
         // pooled handle still holds its physical allocation, so pooling
         // would return zero bytes to the driver that just said no.
-        if (attempt == 2 || capture_gate_up()) { res.fail = Fail::commit_oom; return res; }
+        if (attempt == 2 || capture_gate_up()) {
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 16 || (k & 0x3Fu) == 0)
+                spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER refused the "
+                             "commit after {} self-trims (occurrence {})",
+                             device_, bytes >> 20, attempt, k + 1);
+            res.fail = Fail::commit_oom; return res;
+        }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
             std::lock_guard<std::mutex> lk(mu_);
             (void)harvest_idle_locked_(need_commit.size() + 1, victims);
         }
-        if (victims.empty()) { res.fail = Fail::commit_oom; return res; }
+        if (victims.empty()) {
+            static std::atomic<std::uint64_t> n2{0};
+            const auto k2 = n2.fetch_add(1, std::memory_order_relaxed);
+            if (k2 < 16 || (k2 & 0x3Fu) == 0)
+                spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER refused and "
+                             "no idle granule to release (occurrence {})",
+                             device_, bytes >> 20, k2 + 1);
+            res.fail = Fail::commit_oom; return res;
+        }
         for (const auto& [va, h] : victims) {
             va_calls_.fetch_add(2, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
@@ -756,6 +807,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.quarantined     = quarantined_bytes_;
     st.va_live_peak    = va_live_peak_;
     st.committed_peak  = committed_peak_;
+    st.budget_squeeze  = squeeze_.load(std::memory_order_relaxed);
     st.driver_va_calls = va_calls_.load(std::memory_order_relaxed);
     std::size_t idle = 0, pinned = 0;
     for (const auto& gr : granules_) {

@@ -266,14 +266,14 @@ int main(int argc, char** argv) {
                             "[alloc-outcomes] dev={} stock_falls=+{} "
                             "arena_oom=+{} stock_bytes=+{}MiB "
                             "servable_now={}MiB committed={}MiB (idle {}MiB) "
-                            "pool={}MiB pending_free={}MiB drv_calls={} "
-                            "rings={}x{}MiB",
+                            "pool={}MiB squeeze={}MiB pending_free={}MiB "
+                            "drv_calls={} rings={}x{}MiB",
                             d, ss.falls - prev_falls[d],
                             ss.oom - prev_oom[d],
                             (ss.bytes - prev_bytes[d]) >> 20,
                             a->max_contiguous_bytes() >> 20,
                             st.committed >> 20, st.committed_idle >> 20,
-                            st.pool_held >> 20,
+                            st.pool_held >> 20, st.budget_squeeze >> 20,
                             a->pending_free_bytes() >> 20,
                             st.driver_va_calls,
                             a->ring_summary().first,

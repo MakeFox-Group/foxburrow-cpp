@@ -1649,8 +1649,13 @@ void Gpu::start_nvml_probe() {
                     // first soak hour).
                     if (meminfo_ok) {
                         const std::size_t ours = st.committed + st.pool_held;
+                        // Stock's cached segments are OUR process's driver
+                        // memory too (boot-window allocations, uncarved
+                        // fallbacks) — counting them as foreign inflates the
+                        // squeeze and manufactures budget pressure.
                         const std::size_t modeled_foreign =
-                            reserved_vram_bytes();
+                            reserved_vram_bytes() +
+                            (stock_ok ? stock_resv : 0);
                         const std::size_t foreign_now =
                             total_b > free_b + ours
                                 ? total_b - free_b - ours : 0;

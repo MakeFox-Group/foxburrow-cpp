@@ -313,6 +313,27 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         return true;
     };
 
+    // PRIVATE STASH: physical handles harvested by OUR self-trim, reserved
+    // for THIS ask. Trims used to release+pool their harvest and retry —
+    // and under an H3 commit storm the shared pool was emptied by peers
+    // between our trim and our retry, EVERY time (glucose 06:09: pool=0 on
+    // every retry while drv_calls jumped ~50k between consecutive refusal
+    // lines; the ask refused 6x with 15 GiB idle on the card). The stash
+    // makes trim -> retry deterministic: nobody else can pop it. It counts
+    // as driver-held in the budget check and drains back to the shared
+    // pool on every exit via the guard below.
+    std::vector<CUmemGenericAllocationHandle> stash;
+    struct StashDrain {
+        std::vector<CUmemGenericAllocationHandle>& s;
+        VmmSpace& sp;
+        ~StashDrain() {
+            if (s.empty()) return;
+            std::lock_guard<std::mutex> lk(sp.mu_);
+            for (const auto& h : s) sp.pool_.push_back(h);
+            s.clear();
+        }
+    } _stash_drain{stash, *this};
+
     for (;;) {
 
     // Phase A (locked): take VA, classify granules, reserve budget.
@@ -438,13 +459,22 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // pressure measurement (2.2.e): committed demand yields to a
             // foreign consumer instead of fighting it 5 s at a time over
             // the fence.
+            const std::size_t need_bytes  = need_commit.size() * gran_;
+            const std::size_t stash_bytes = stash.size() * gran_;
+            const std::size_t stash_cover = std::min(stash_bytes, need_bytes);
             const std::size_t pool_can_cover =
-                std::min(pool_.size() * gran_, need_commit.size() * gran_);
-            need_new_bytes = need_commit.size() * gran_ - pool_can_cover;
+                std::min(pool_.size() * gran_, need_bytes - stash_cover);
+            need_new_bytes = need_bytes - stash_cover - pool_can_cover;
             const std::size_t eff_budget =
                 budget_ - squeeze_.load(std::memory_order_relaxed);
-            if (committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
-                    need_new_bytes > eff_budget) {
+            // need_new == 0 commits NOTHING NEW to the driver (stash/pool
+            // pops are driver-held either way) — same principle as the
+            // zero-commit fast path above, and what makes a stash-funded
+            // retry deterministic instead of re-losing the budget race to
+            // a peer's commit storm.
+            if (need_new_bytes > 0 &&
+                committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
+                    stash_bytes + need_new_bytes > eff_budget) {
                 unwind_locked();
                 commit_cv_.notify_all();
                 budget_short = true;   // fall to the self-trim rung below
@@ -556,9 +586,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             return res;
         }
         // The overshoot slice is RELEASED (committed+pool must genuinely
-        // drop below eff_budget — pooling is invariant in that sum), the
-        // remainder is POOLED for one-call remaps.
-        std::size_t released = 0;
+        // drop below eff_budget — pooling is invariant in that sum). The
+        // ask's own slice goes to the PRIVATE STASH — pooling it lost the
+        // race to peer commit storms (see the stash comment above) — and
+        // only the remainder is POOLED for peers' one-call remaps.
+        std::size_t released = 0, stashed = 0;
+        const std::size_t stash_want = need_commit.size();
         for (const auto& [va, h] : victims) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
@@ -566,6 +599,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 va_calls_.fetch_add(1, std::memory_order_relaxed);
                 (void)a.MemRelease(h);
                 ++released;
+            } else if (stash.size() < stash_want) {
+                stash.push_back(h);
+                ++stashed;
             } else {
                 std::lock_guard<std::mutex> lk(mu_);
                 pool_.push_back(h);
@@ -576,9 +612,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (k < 16 || (k & 0xFFu) == 0)
             spdlog::info("[vmm] dev={} budget self-trim: {} granule(s) "
                          "harvested for a {} MiB ask — {} released, {} "
-                         "pooled (occurrence {})",
+                         "stashed, {} pooled (occurrence {})",
                          device_, victims.size(), bytes >> 20, released,
-                         victims.size() - released, k + 1);
+                         stashed, victims.size() - released - stashed, k + 1);
         ++trim_attempts;
         continue;   // retry the whole attempt
     }
@@ -612,7 +648,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     for (const auto& n : need_commit) {
         CUmemGenericAllocationHandle h{};
         bool from_pool = false;
-        {
+        // STASH FIRST — it is this ask's reserved physical, and it needs no
+        // lock: the vector is local to this call. Then the shared pool.
+        if (!stash.empty()) {
+            h = stash.back();
+            stash.pop_back();
+            from_pool = true;
+        } else {
             std::lock_guard<std::mutex> lk(mu_);
             if (!pool_.empty()) { h = pool_.front(); pool_.pop_front(); from_pool = true; }
         }

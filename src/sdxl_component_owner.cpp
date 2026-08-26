@@ -1,4 +1,5 @@
 #include "foxburrow/residency.hpp"
+#include "foxburrow/cuda_allocator.hpp"   // emptyStockCache in invalidate_components
 #include "foxburrow/gpus.hpp"   // was reached transitively via the ledger header
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/stage_bus.hpp"                // notify_component_load (loading <component> events)
@@ -169,7 +170,10 @@ void SDXLPipeline::invalidate_components() {
     if (tok_vae_ != kNoTenant) unload_vae();
     if (device_.is_cuda()) {
         c10::cuda::CUDAGuard guard(device_);
-        c10::cuda::CUDACachingAllocator::emptyCache();
+        // STOCK only — this runs on EVERY pipeline shed (~9/min fleet-wide
+        // on maltose); the full sweep decommitted every card's idle per
+        // shed (see lora.cpp bake flush).
+        fb::FbCudaAllocator::instance().emptyStockCache();
     }
 }
 

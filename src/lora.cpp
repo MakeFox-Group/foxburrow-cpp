@@ -1,4 +1,5 @@
 #include "foxburrow/lora.hpp"
+#include "foxburrow/cuda_allocator.hpp"   // emptyStockCache for the bake flushes
 #include "foxburrow/thread_guard.hpp"
 #include "foxburrow/lora_bake.hpp"
 
@@ -1264,7 +1265,15 @@ int bake_module_inplace(
         }
         running = torch::Tensor();
         if (device.is_cuda() && staged_since_release >= budget) {
-            c10::cuda::CUDACachingAllocator::emptyCache();
+            // STOCK cache only. Under banded this call was a stock-only
+            // no-op for years; the VMM re-base silently turned it into a
+            // fleet-wide driver decommit — ~6 sweeps per bake, every ~1.5 s
+            // fleet-steady-state, 2.8 TB re-churned in 30 min on maltose,
+            // and each bake destroyed its own staging reuse: bake times went
+            // 950 ms → 10.9 s mean (the 2026-08-26 denoise regression).
+            // Freed arena staging returns to its bands at DataPtr death; the
+            // sweep added nothing but the churn.
+            fb::FbCudaAllocator::instance().emptyStockCache();
             staged_since_release = 0;
             ++flushes;
         }
@@ -1318,7 +1327,8 @@ int bake_module_inplace(
     // retained transient behind (matters most on the tightest cards, where the tail can be well under budget
     // yet still ~hundreds of MiB the resident baked UNet must now share the card with).
     if (device.is_cuda() && staged_since_release > 0) {
-        c10::cuda::CUDACachingAllocator::emptyCache();
+        // STOCK only — see the budget-triggered flush above.
+        fb::FbCudaAllocator::instance().emptyStockCache();
         ++flushes;
     }
     // Same triage as sanitize_baked_component, adapted to in-place: no clean
@@ -1495,7 +1505,8 @@ static Weights bake_component_gpu(
         l_stage += ns_elapsed(_ds);
         running = torch::Tensor();   // drop the GPU f32 now so the release below can reclaim it
         if (staged_since_release >= budget) {
-            c10::cuda::CUDACachingAllocator::emptyCache();
+            // STOCK only — see bake_module_inplace's flush comment.
+            fb::FbCudaAllocator::instance().emptyStockCache();
             staged_since_release = 0;
         }
     }

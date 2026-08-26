@@ -1,5 +1,6 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/vae_cache.hpp"
+#include "foxburrow/cuda_allocator.hpp"   // emptyStockCache for the drop path
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/gpus.hpp"
@@ -390,7 +391,9 @@ void VAECache::drop(const std::string& identity, const std::string& qualifier,
     }
     if (dropped && device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
-        c10::cuda::CUDACachingAllocator::emptyCache();
+        // STOCK only — the fleet-wide arena sweep here was a banded-era
+        // no-op turned steady-state churn (see lora.cpp bake flush).
+        fb::FbCudaAllocator::instance().emptyStockCache();
     }
 }
 

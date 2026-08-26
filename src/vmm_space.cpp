@@ -644,13 +644,25 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
         // FAST ATTACK on the squeeze (AIMD): a MemCreate failure IS the
         // measurement that the card cannot hold the current ledger beside
-        // the foreign set, and the 5 s watchdog is far too slow to hold the
-        // line against demand that recommits a released batch within a
-        // second (measured: 12.5k driver-shortfall events in five minutes,
-        // ~96 GiB round-tripped). Each failure adds 128 MiB; the watchdog
-        // decays it slowly once failures stop.
-        set_budget_squeeze(squeeze_.load(std::memory_order_relaxed) +
-                           (std::size_t(128) << 20));
+        // the foreign set. RATE-LIMITED to one attack per 250 ms: failures
+        // arrive in bursts of hundreds (every lane's asks fail together in
+        // the same driver-empty instant), and per-failure attacks drove the
+        // squeeze to the B/4 cap in one burst — 7.5 GiB of capacity handed
+        // away for a ~2 GiB foreign need, minutes of decay to earn it back.
+        {
+            static std::atomic<std::int64_t> last_attack_ms{0};
+            const auto now_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            auto prev = last_attack_ms.load(std::memory_order_relaxed);
+            if (now_ms - prev >= 250 &&
+                last_attack_ms.compare_exchange_strong(
+                    prev, now_ms, std::memory_order_relaxed))
+                set_budget_squeeze(
+                    squeeze_.load(std::memory_order_relaxed) +
+                    (std::size_t(128) << 20));
+        }
         static std::atomic<std::uint64_t> dtrims{0};
         const auto dk = dtrims.fetch_add(1, std::memory_order_relaxed);
         if (dk < 16 || (dk & 0xFFu) == 0)

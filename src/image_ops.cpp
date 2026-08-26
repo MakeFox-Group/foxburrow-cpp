@@ -1,6 +1,7 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/residency.hpp"
 #include "foxburrow/image_ops.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/birefnet.hpp"
@@ -275,7 +276,13 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
         at::cuda::getCurrentCUDAStream(device.index()).synchronize();
-        c10::cuda::CUDACachingAllocator::emptyCache();
+        // STOCK cache only. The full emptyCache also decommitted every
+        // carved arena's idle granules on EVERY device — 15-17 GiB of
+        // lazy-decommit pool nuked per /bgremove, forcing peers to
+        // re-commit and starving concurrent big transients (the arenas
+        // reclaim their own idle under pressure; only the stock pool has
+        // the monotonic growth this drain exists for).
+        fb::FbCudaAllocator::instance().emptyStockCache();
     }
     const std::uint8_t* a   = alpha.data_ptr<std::uint8_t>();
     const std::uint8_t* src = img_hwc.data_ptr<std::uint8_t>();

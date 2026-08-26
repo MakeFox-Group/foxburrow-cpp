@@ -233,6 +233,7 @@ public:
         std::size_t budget_squeeze    = 0;   // live fence-reconciliation term
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
+        std::size_t stash             = 0;   // ALL callers' private trim stashes
         std::size_t quarantined       = 0;
         std::size_t pinned            = 0;   // bytes with any pin bit
         std::uint64_t driver_va_calls = 0;   // EVERY cuMem* issued since init

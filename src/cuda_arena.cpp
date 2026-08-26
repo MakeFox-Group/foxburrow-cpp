@@ -874,7 +874,8 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // sites fixed — a peer's mid-commit is driver-held NOW, and
             // pretending otherwise picks a fresh carve that the space's
             // own (in_flight-aware) budget check then thrashes against.
-            if (sst.committed + sst.pool_held + sst.in_flight + want > eff)
+            if (sst.committed + sst.pool_held + sst.in_flight + sst.stash +
+                    want > eff)
                 idx = slot_index_at_(key, lru_base);
         }
     }

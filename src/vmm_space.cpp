@@ -522,11 +522,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 std::lock_guard<std::mutex> lk(mu_);
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET after {} "
                              "self-trims and {} idle-wait(s) — committed={} "
-                             "MiB inflight={} MiB pool={} MiB need_new={} MiB "
-                             "squeeze={} MiB budget={} MiB{} (occurrence {})",
+                             "MiB inflight={} MiB pool={} MiB stash={} MiB "
+                             "(all {} MiB) need_new={} MiB squeeze={} MiB "
+                             "budget={} MiB{} (occurrence {})",
                              device_, bytes >> 20, trim_attempts, idle_waits,
                              committed_bytes_ >> 20, in_flight_bytes_ >> 20,
                              (pool_.size() * gran_) >> 20,
+                             (stash.size() * gran_) >> 20,
+                             stash_outstanding_.load(std::memory_order_relaxed) >> 20,
                              need_new_bytes >> 20,
                              squeeze_.load(std::memory_order_relaxed) >> 20,
                              budget_ >> 20,
@@ -1101,6 +1104,14 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.committed       = committed_bytes_;
     st.pool_held       = pool_.size() * gran_;
     st.in_flight       = in_flight_bytes_;
+    // Stashed handles are live cuMemCreate allocations the NVML probe
+    // charges to this process; leaving them out of the export made the
+    // watchdog's identity read a trim's own harvest as FOREIGN pressure —
+    // squeeze inflated, eff_budget shrank for the very ask holding the
+    // stash, which trimmed more and stashed more (the self-feeding
+    // "4.6 GiB self-process growth" loop on maltose cold loads, and the
+    // second face of the in_flight hole 45a32ea closed).
+    st.stash           = stash_outstanding_.load(std::memory_order_relaxed);
     st.quarantined     = quarantined_bytes_;
     st.va_live_peak    = va_live_peak_;
     st.committed_peak  = committed_peak_;

@@ -116,6 +116,14 @@ public:
     // --- c10::DeviceAllocator ---------------------------------------------
     bool initialized() override;
     void emptyCache(c10::MempoolId_t mempool_id = {0, 0}) override;
+    // Drain ONLY the stock fallback's cache, leaving every carved arena's
+    // lazy-decommit pool alone. This is what the per-op hygiene drains
+    // (bgremove/upscale) actually wanted: the stock pool's monotonic
+    // growth was their target, and routing them through full emptyCache
+    // decommitted 15-17 GiB of arena idle FLEET-WIDE per call — the
+    // granule whipsaw that starved every concurrent big transient
+    // (glucose 06:55-07:00).
+    void emptyStockCache();
     void recordStream(const c10::DataPtr& ptr, c10::Stream stream) override;
     c10::CachingDeviceAllocator::DeviceStats getDeviceStats(
         c10::DeviceIndex device) override;

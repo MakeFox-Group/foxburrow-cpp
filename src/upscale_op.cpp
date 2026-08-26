@@ -235,7 +235,9 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard guard(device);
         at::cuda::getCurrentCUDAStream(device.index()).synchronize();
-        c10::cuda::CUDACachingAllocator::emptyCache();
+        // STOCK cache only — see image_ops.cpp: the full emptyCache nuked
+        // every arena's idle granules fleet-wide per /upscale.
+        fb::FbCudaAllocator::instance().emptyStockCache();
     }
     return out;
 }

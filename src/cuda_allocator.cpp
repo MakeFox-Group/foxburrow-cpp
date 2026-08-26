@@ -620,6 +620,10 @@ void FbCudaAllocator::emptyCache(c10::MempoolId_t mempool_id) {
     if (fallback_ != nullptr) fallback_->emptyCache(mempool_id);
 }
 
+void FbCudaAllocator::emptyStockCache() {
+    if (fallback_ != nullptr) fallback_->emptyCache({0, 0});
+}
+
 void FbCudaAllocator::recordStream(const c10::DataPtr& ptr, c10::Stream stream) {
     recordStream(ptr, c10::cuda::CUDAStream(stream));
 }

@@ -348,6 +348,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
     } _stash_drain{stash, *this};
 
+    // The pinned retry window (see unwind_locked's comment).
+    Span kept_span{};
+    bool have_kept = false;
+
     for (;;) {
 
     // Phase A (locked): take VA, classify granules, reserve budget.
@@ -366,8 +370,17 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     bool retry_attempt = false;
 
     // Exact unwind, mu_ held: transition our COMMITTING granules back,
-    // decrement precisely our refs, give the VA back.
-    const auto unwind_locked = [&] {
+    // decrement precisely our refs. keep_va=true KEEPS the VA span for the
+    // next ladder iteration: re-taking a window per retry made every retry
+    // classify a DIFFERENT slice of the churned mosaic, with a different
+    // (often larger) fresh-commit need the previous trim's stash no longer
+    // covered — measured 07:08 as back-to-back "1228 MiB" refusals whose
+    // trims stashed the full need and whose retries still came up
+    // need_new>0 against a moved target. VA is the uncontended resource
+    // (80+ GiB free); pinning the window pins need_commit, which makes
+    // trim -> stash -> retry finally deterministic. Kept spans are dropped
+    // on every FINAL exit via drop_kept_locked.
+    const auto unwind_locked = [&](bool keep_va = false) {
         for (const auto& n : need_commit) {
             Granule& gr = granules_[n.gi];
             if (gr.state == GState::committing) gr.state = GState::unmapped;
@@ -376,14 +389,31 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             Granule& gr = granules_[gi];
             if (gr.refs > 0) --gr.refs;
         }
-        va_give_locked_(span);
-        live_spans_.erase(span.base);
-        va_live_bytes_ -= span.bytes;
+        if (keep_va) {
+            kept_span = span;
+            have_kept = true;
+        } else {
+            va_give_locked_(span);
+            live_spans_.erase(span.base);
+            va_live_bytes_ -= span.bytes;
+            have_kept = false;
+        }
+    };
+    // For refusal returns OUTSIDE the classify lock: give a kept span back.
+    const auto drop_kept = [&] {
+        if (!have_kept) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        va_give_locked_(kept_span);
+        live_spans_.erase(kept_span.base);
+        va_live_bytes_ -= kept_span.bytes;
+        have_kept = false;
     };
 
     {
         std::unique_lock<std::mutex> lk(mu_);
-        auto taken = va_take_locked_(bytes, end);
+        std::optional<Span> taken;
+        if (have_kept) taken = kept_span;
+        else           taken = va_take_locked_(bytes, end);
         if (!taken) {
             res.fail = Fail::va_exhausted;
             spdlog::error("[vmm] dev={} VA EXHAUSTED for {} MiB ask "
@@ -432,7 +462,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             }
         }
         if (wait_fail) {
-            unwind_locked();
+            // Keep the VA through the nap: the peer holds a boundary
+            // granule, not our address space, and re-taking a window per
+            // nap made the retry chase the packing frontier forever.
+            unwind_locked(/*keep_va=*/true);
             commit_cv_.notify_all();
             if (++wait_retries > 32) {
                 static std::atomic<std::uint64_t> n{0};
@@ -442,6 +475,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                                  "kept the span busy through {} retries "
                                  "(occurrence {})",
                                  device_, bytes >> 20, wait_retries, k + 1);
+                va_give_locked_(kept_span);
+                live_spans_.erase(kept_span.base);
+                va_live_bytes_ -= kept_span.bytes;
+                have_kept = false;
                 res.fail = Fail::commit_oom;
                 return res;
             }
@@ -494,7 +531,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
                     stash_outstanding_.load(std::memory_order_relaxed) +
                     need_new_bytes > eff_budget) {
-                unwind_locked();
+                unwind_locked(/*keep_va=*/true);
                 commit_cv_.notify_all();
                 budget_short = true;   // fall to the self-trim rung below
             } else {
@@ -535,6 +572,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              budget_ >> 20,
                              capture_gate_up() ? " CAPTURE-GATED" : "", k + 1);
             }
+            drop_kept();
             res.fail = Fail::commit_oom;   // genuine, or capture forbids cuMem
             return res;
         }
@@ -609,6 +647,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              need_new_bytes >> 20,
                              squeeze_.load(std::memory_order_relaxed) >> 20,
                              k + 1);
+            drop_kept();
             res.fail = Fail::commit_oom;
             return res;
         }
@@ -744,7 +783,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 granules_[d.gi].state  = GState::unmapped;
                 granules_[d.gi].handle = {};
             }
-            unwind_locked();
+            unwind_locked(/*keep_va=*/true);   // driver rung may retry here
         }
     }
     commit_cv_.notify_all();
@@ -766,6 +805,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              "(occurrence {})",
                              device_, bytes >> 20, trim_attempts, idle_waits,
                              k + 1);
+            drop_kept();
             res.fail = Fail::commit_oom; return res;
         }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
@@ -793,6 +833,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              "no idle granule to release after {} idle-wait(s) "
                              "(occurrence {})",
                              device_, bytes >> 20, idle_waits, k2 + 1);
+            drop_kept();
             res.fail = Fail::commit_oom; return res;
         }
         // STASH the ask's slice, release only the margin. This rung's old

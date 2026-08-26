@@ -761,10 +761,29 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              device_, bytes >> 20, idle_waits, k2 + 1);
             res.fail = Fail::commit_oom; return res;
         }
+        // STASH the ask's slice, release only the margin. This rung's old
+        // rule — "release everything, pooling returns zero bytes to the
+        // driver" — was right about relieving the DRIVER but wrong about
+        // funding the ASK: the retry re-created from the very bytes just
+        // released, racing every other lane's churn for them and losing
+        // (lactose 06:34: two release-retry rounds against the sampler's
+        // own 10k-calls/s churn, stage bounced). Handles we keep and REMAP
+        // need no MemCreate at all, so the ask stops depending on the
+        // driver's free list entirely; only the 256 MiB margin beyond the
+        // ask is genuinely handed back.
+        std::size_t d_stashed = 0, d_released = 0;
+        const std::size_t d_want = need_commit.size();
         for (const auto& [va, h] : victims) {
-            va_calls_.fetch_add(2, std::memory_order_relaxed);
+            va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
-            (void)a.MemRelease(h);
+            if (stash.size() < d_want) {
+                stash.push_back(h);
+                ++d_stashed;
+            } else {
+                va_calls_.fetch_add(1, std::memory_order_relaxed);
+                (void)a.MemRelease(h);
+                ++d_released;
+            }
         }
         // FAST ATTACK on the squeeze (AIMD): a MemCreate failure IS the
         // measurement that the card cannot hold the current ledger beside
@@ -791,9 +810,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         const auto dk = dtrims.fetch_add(1, std::memory_order_relaxed);
         if (dk < 16 || (dk & 0xFFu) == 0)
             spdlog::info("[vmm] dev={} driver-shortfall self-trim: {} idle "
-                         "granule(s) RELEASED, squeeze raised to {} MiB, "
-                         "retrying {} MiB (occurrence {})",
-                         device_, victims.size(),
+                         "granule(s) harvested ({} stashed, {} released), "
+                         "squeeze raised to {} MiB, retrying {} MiB "
+                         "(occurrence {})",
+                         device_, victims.size(), d_stashed, d_released,
                          squeeze_.load(std::memory_order_relaxed) >> 20,
                          bytes >> 20, dk + 1);
         ++trim_attempts;

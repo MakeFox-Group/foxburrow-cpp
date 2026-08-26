@@ -1657,7 +1657,17 @@ void Gpu::start_nvml_probe() {
                         // whenever the post-warm re-anchor absorbed the very
                         // growth B never knew about (measured: squeeze=0
                         // beside 16 straight DRIVER-refused commits).
-                        const std::size_t ours = st.committed + st.pool_held;
+                        // in_flight is OURS: Phase B of a slot commit holds
+                        // driver memory for seconds (a cold 4.9 GiB UNet on
+                        // maltose's shared driver) before it publishes into
+                        // committed. Leaving it out made the identity read
+                        // our own mid-commit as FOREIGN pressure and peg the
+                        // squeeze at the B/4 clamp — the card strangled
+                        // itself for the crime of loading a model
+                        // (2026-08-26 maltose warm-up storms; the drift
+                        // model below had the same hole).
+                        const std::size_t ours =
+                            st.committed + st.pool_held + st.in_flight;
                         const std::size_t B    = fence_ar->span().bytes;
                         const std::size_t ceil_ours =
                             free_b + ours > fb::kDriverFenceFloor
@@ -1757,7 +1767,10 @@ void Gpu::start_nvml_probe() {
                     std::size_t carve = 0;   // our committed driver footprint
                     if (ar != nullptr && ar->carved()) {
                         const auto st = ar->space_stats();
-                        carve = st.committed + st.pool_held;
+                        // + in_flight for the same reason as the identity
+                        // squeeze above: a mid-commit slot is ours, not
+                        // foreign drift.
+                        carve = st.committed + st.pool_held + st.in_flight;
                     }
                     constexpr std::size_t kDriftSlack = 256ull << 20;
                     // STATIC model. reserved_vram_bytes() is re-anchored at

@@ -1666,9 +1666,12 @@ void Gpu::start_nvml_probe() {
                         // itself for the crime of loading a model
                         // (2026-08-26 maltose warm-up storms; the drift
                         // model below had the same hole).
-                        const std::size_t ours =
-                            st.committed + st.pool_held + st.in_flight +
-                            st.stash;
+                        // st.physical is THE number: driver-held bytes from
+                        // the create/release pair itself. The 4-term sum it
+                        // replaces still missed mid-trim victims (unmapped
+                        // from committed, not yet released, held in a local
+                        // vector no ledger term sees).
+                        const std::size_t ours = st.physical;
                         const std::size_t B    = fence_ar->span().bytes;
                         const std::size_t ceil_ours =
                             free_b + ours > fb::kDriverFenceFloor
@@ -1768,12 +1771,8 @@ void Gpu::start_nvml_probe() {
                     std::size_t carve = 0;   // our committed driver footprint
                     if (ar != nullptr && ar->carved()) {
                         const auto st = ar->space_stats();
-                        // + in_flight and + stash for the same reason as the
-                        // identity squeeze above: a mid-commit slot and a
-                        // trim's harvested handles are ours, not foreign
-                        // drift.
-                        carve = st.committed + st.pool_held + st.in_flight +
-                                st.stash;
+                        // st.physical — see the identity squeeze above.
+                        carve = st.physical;
                     }
                     constexpr std::size_t kDriftSlack = 256ull << 20;
                     // STATIC model. reserved_vram_bytes() is re-anchored at

@@ -234,6 +234,12 @@ public:
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
         std::size_t stash             = 0;   // ALL callers' private trim stashes
+        // Driver-held physical, from the ONE place it can be true: +gran on
+        // every successful MemCreate, -gran on every MemRelease. Includes
+        // committed, pool, stash, mid-Phase-B and mid-trim victims — the
+        // last two are representable in NO other Stats term (the maltose
+        // "self-process growth" residual after stash joined the ledger).
+        std::size_t physical          = 0;
         std::size_t quarantined       = 0;
         std::size_t pinned            = 0;   // bytes with any pin bit
         std::uint64_t driver_va_calls = 0;   // EVERY cuMem* issued since init
@@ -337,6 +343,8 @@ private:
     // 2f5d3b5). Atomic: read without mu_ in the checks, adjusted at every
     // stash push/pop/drain.
     std::atomic<std::size_t>  stash_outstanding_{0};
+    // See Stats::physical. Adjusted ONLY beside the driver calls themselves.
+    std::atomic<std::size_t>  physical_bytes_{0};
 
     std::vector<Chunk>        chunks_;
     std::size_t               va_reserved_ = 0;

@@ -318,6 +318,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         for (const auto& h : grab) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemRelease(h);
+            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
         }
         return true;
     };
@@ -673,6 +674,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             if (released < overshoot_g) {
                 va_calls_.fetch_add(1, std::memory_order_relaxed);
                 (void)a.MemRelease(h);
+            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
                 ++released;
             } else if (stash.size() < stash_want) {
                 stash_put(h);
@@ -740,12 +742,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (!from_pool && !from_stash) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             if (a.MemCreate(&h, gran_, &prop, 0) != CUDA_SUCCESS) { failed = true; break; }
+            physical_bytes_.fetch_add(gran_, std::memory_order_relaxed);
         }
         va_calls_.fetch_add(1, std::memory_order_relaxed);
         if (a.MemMap(n.va, gran_, 0, h, 0) != CUDA_SUCCESS) {
             if (from_stash) { stash_put(h); }
             else if (from_pool) { std::lock_guard<std::mutex> lk(mu_); pool_.push_back(h); }
-            else { va_calls_.fetch_add(1, std::memory_order_relaxed); (void)a.MemRelease(h); }
+            else { va_calls_.fetch_add(1, std::memory_order_relaxed); (void)a.MemRelease(h);
+            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed); }
             failed = true; break;
         }
         done.push_back({n.gi, n.va, h, from_pool, from_stash});
@@ -866,6 +870,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             } else {
                 va_calls_.fetch_add(1, std::memory_order_relaxed);
                 (void)a.MemRelease(h);
+            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
                 ++d_released;
             }
         }
@@ -1055,6 +1060,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
     for (auto h : to_release) {
         va_calls_.fetch_add(1, std::memory_order_relaxed);
         (void)a.MemRelease(h);
+            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
         rep.pooled_released += gran_;
     }
 
@@ -1092,6 +1098,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
         va_calls_.fetch_add(2, std::memory_order_relaxed);
         (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
         (void)a.MemRelease(h);
+            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
         ++rep.granules_unmapped;
         rep.bytes_unmapped += gran_;
         deficit -= std::min(deficit, gran_);
@@ -1162,6 +1169,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     // "4.6 GiB self-process growth" loop on maltose cold loads, and the
     // second face of the in_flight hole 45a32ea closed).
     st.stash           = stash_outstanding_.load(std::memory_order_relaxed);
+    st.physical        = physical_bytes_.load(std::memory_order_relaxed);
     st.quarantined     = quarantined_bytes_;
     st.va_live_peak    = va_live_peak_;
     st.committed_peak  = committed_peak_;

@@ -627,6 +627,20 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
       and 06002a8 (pass 1 scores VA candidates by fresh-commit cost —
       92k budget self-trims in one run traced to all-or-nothing matching
       against H3's ~10 rotating big shapes).
+    - Real-traffic soak iterations (evening 2026-08-25): e0e9ae1 (budget
+      overshoot covers the ask), 433059f (AIMD attack rate-limited to one
+      per 250 ms — a failure burst had slammed the squeeze to the B/4 cap,
+      7.5 GiB of capacity given away), edff047 (watchdog posts the
+      measured identity verbatim; the slow-decay floor kept a stale
+      squeeze for minutes and threw an 80 MiB ask as OOM with 2.9 GiB
+      driver-free — the single user-visible event of the soak, one job
+      reassigned). Since edff047: zero OOM throws, zero stock falls,
+      squeeze truthful (150-400 MiB), full-budget utilization under
+      H3+SDXL co-residency. OPEN (case 13): driver-call churn during
+      video phases (~14k calls/s worst observed pre-fixes; still elevated)
+      — design direction is size-class span caching or large-handle
+      backing for the big-transient class; measure step times vs the
+      banded binary before building it.
 
 6. ACCEPTANCE TESTS
 

@@ -20,11 +20,13 @@
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"
 #include "foxburrow/safetensors.hpp"   // capture_file_to_host
+#include "foxburrow/stage_bus.hpp"     // ComponentLoadScope for the host-master build
 
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -351,6 +353,24 @@ protected:
 
         if (host_fn_) {
             const bool had = static_cast<bool>(this->master());
+            // BILL THE COLD HOST-MASTER BUILD AS LOAD. This multi-GiB
+            // build-from-source (49 GiB for Qwen3VL) runs lazily on the first
+            // use per process, OUTSIDE the family loader's ComponentLoadScope
+            // below — so the stage that drew the short straw billed it as
+            // COMPUTE: measured 2026-08-26 09:26, 'loading text encoder
+            // 255ms / text encode 1m' on the first H3 after a restart. Open
+            // the scope only when the master is actually absent, so the warm
+            // path publishes nothing.
+            std::optional<foxburrow::ComponentLoadScope> _host_build_ls;
+            if (!had) {
+                using foxburrow::StageKind;
+                StageKind k = StageKind::LOAD_CHECKPOINT;
+                if (subkind_.find("text") != std::string::npos)     k = StageKind::LOAD_TEXT_ENCODER;
+                else if (subkind_.find("dit") != std::string::npos) k = StageKind::LOAD_DIT;
+                else if (subkind_.find("vae") != std::string::npos) k = StageKind::LOAD_VAE;
+                else if (subkind_.find("vlm") != std::string::npos) k = StageKind::LOAD_VLM;
+                _host_build_ls.emplace(k, label_);
+            }
             const auto installed = this->install_master_once([&] {
                 // GATE THE FILE READ. The permit used to be taken only in the
                 // `else` branch below, around the family loader -- but when

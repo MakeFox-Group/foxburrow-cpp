@@ -1,3 +1,4 @@
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 
@@ -82,6 +83,16 @@ public:
 protected:
     DeviceCopy materialise(Gpu& g) override {
         fb::AllocOwnerScope _own(alloc_owner_ref());
+        // WEIGHTS lifetime + NAMED tenant — same hole, same fix as the
+        // bgremover (see bgremover_cache.cpp): without these the ESRGAN
+        // weights load as anonymous TRANSIENT bytes that VMM reclaims at
+        // stage boundaries out from under the retained DeviceCopy.
+        fb::LifetimeScope     _fb_weights(fb::Lifetime::Weights);
+        // "rrdbnet" to MATCH the ComponentTenancy row's subkind below — the
+        // arena slot is named by this tenant string and pin_tenant looks it
+        // up by the row's derivation; a mismatch re-creates the unprotected
+        // state with extra steps.
+        fb::WeightTenantScope _fb_tenant(component_tenant(label_, "rrdbnet"));
         const torch::Device dev = g.device();
         // Time the cold load as its own LOAD_ESRGAN row so it is not folded
         // into the ESRGAN stage. No-op outside a stage run (e.g. prewarm).

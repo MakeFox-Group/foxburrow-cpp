@@ -1,4 +1,6 @@
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
+#include "foxburrow/residency.hpp"    // component_tenant
 
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
@@ -71,6 +73,19 @@ public:
 protected:
     DeviceCopy materialise(Gpu& g) override {
         fb::AllocOwnerScope _own(alloc_owner_ref());
+        // WEIGHTS lifetime + NAMED tenant, exactly like component_model's
+        // materialise — and for the same measured reasons. Without the
+        // lifetime these ~GB of BiRefNet weights inherited the enclosing
+        // stage's TRANSIENT lifetime; without the tenant the h2d staged them
+        // as '<unnamed>' and residency's pin found nothing to protect. Under
+        // the banded arena that meant rare recycling (two blank outputs
+        // 2026-08-25); under VMM transient spans are reclaimed at every
+        // stage boundary, so EVERY bgremove after the first ran over
+        // clobbered weights and produced a 100%-transparent alpha while
+        // reporting success (all outputs blank from carbo's first VMM boot
+        // 2026-08-26 06:26 until this fix).
+        fb::LifetimeScope     _fb_weights(fb::Lifetime::Weights);
+        fb::WeightTenantScope _fb_tenant(component_tenant(label_, "birefnet"));
         const torch::Device dev = g.device();
         spdlog::info("bgremover: loading '{}' on {}", label_, dev.str());
         ComponentLoadScope load_scope(StageKind::LOAD_BGREMOVE, stage_model_or(label_));

@@ -1664,17 +1664,16 @@ void Gpu::start_nvml_probe() {
                                 ? free_b + ours - fb::kDriverFenceFloor : 0;
                         const std::size_t identity =
                             B > ceil_ours ? B - ceil_ours : 0;
-                        // SLOW DECAY (AIMD's other half): the driver-
-                        // shortfall rung raises the squeeze 128 MiB per
-                        // MemCreate failure; this cycle lowers it at most
-                        // 256 MiB per ~5 s once failures stop, and never
-                        // below the measured identity. A hard overwrite
-                        // here re-armed the storm every cycle.
-                        const std::size_t cur = st.budget_squeeze;
-                        const std::size_t decayed =
-                            cur > (256ull << 20) ? cur - (256ull << 20) : 0;
-                        fence_ar->set_budget_squeeze(
-                            std::max(identity, decayed));
+                        // TRUST THE MEASUREMENT. The slow-decay floor that
+                        // sat here kept a burst's squeeze elevated for
+                        // minutes after the pressure vanished — measured: an
+                        // 80 MiB ask thrown as OOM (job reassigned) with
+                        // 2.9 GiB driver-free, because evictions cannot
+                        // clear a squeeze-based refusal. With the attack
+                        // rate-limited to 128 MiB per 250 ms, a genuine
+                        // storm re-arms within a second of this overwrite,
+                        // so the identity is safe to post verbatim.
+                        fence_ar->set_budget_squeeze(identity);
                     }
                 }
                 // The drift check further down must see the POST-trim free,

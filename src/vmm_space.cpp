@@ -271,6 +271,48 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     int trim_attempts = 0;
     int wait_retries  = 0;
     int idle_waits    = 0;
+
+    // Bounded wait for a granule to go ref-free. Epoch-predicated on
+    // idle_epoch_ (bumped by release_span under mu_), so ONLY a real idle
+    // transition wakes it early — commit/unwind traffic on commit_cv_
+    // cannot burn the 3-wait budget (audit MEDIUM on e1d6a9f). Returns
+    // false once the budget is spent or capture forbids waiting. Callers
+    // hold NOTHING when they call this: every path to it has unwound.
+    const auto wait_for_idle = [&]() noexcept -> bool {
+        if (capture_gate_up() || idle_waits >= 3) return false;
+        ++idle_waits;
+        std::unique_lock<std::mutex> lk(mu_);
+        const std::uint64_t e0 = idle_epoch_;
+        (void)idle_cv_.wait_for(lk, std::chrono::milliseconds(100),
+                                [&] { return idle_epoch_ != e0; });
+        return true;
+    };
+
+    // Release every pooled handle back to the driver — the budget rung's
+    // and driver rung's shared escape. Handles are swapped out under mu_
+    // and released OUTSIDE it (audit CRITICAL on e1d6a9f: MemRelease under
+    // mu_ is the driver-call-under-lock shape this file exists to kill).
+    // Capture re-checked after the swap: if a capture started in the gap,
+    // the handles go back untouched and the raid reports failure.
+    const auto raid_pool = [&]() noexcept -> bool {
+        std::deque<CUmemGenericAllocationHandle> grab;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (pool_.empty()) return false;
+            grab.swap(pool_);
+        }
+        if (capture_gate_up()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& h : grab) pool_.push_back(h);
+            return false;
+        }
+        for (const auto& h : grab) {
+            va_calls_.fetch_add(1, std::memory_order_relaxed);
+            (void)a.MemRelease(h);
+        }
+        return true;
+    };
+
     for (;;) {
 
     // Phase A (locked): take VA, classify granules, reserve budget.
@@ -421,15 +463,19 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // rung the space refused a 1739 MiB ask while holding 24 GiB idle —
         // incident class 1 reborn one layer down.
         if (trim_attempts >= 2 || capture_gate_up()) {
+            // Trims exhausted is not the end: the idle-wait has ITS OWN
+            // budget (audit HIGH on e1d6a9f — two partial harvests used to
+            // starve the wait entirely and refuse with idle_waits still 0).
+            if (wait_for_idle()) continue;
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0) {
                 std::lock_guard<std::mutex> lk(mu_);
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET after {} "
-                             "self-trims — committed={} MiB inflight={} MiB "
-                             "pool={} MiB need_new={} MiB squeeze={} MiB "
-                             "budget={} MiB{} (occurrence {})",
-                             device_, bytes >> 20, trim_attempts,
+                             "self-trims and {} idle-wait(s) — committed={} "
+                             "MiB inflight={} MiB pool={} MiB need_new={} MiB "
+                             "squeeze={} MiB budget={} MiB{} (occurrence {})",
+                             device_, bytes >> 20, trim_attempts, idle_waits,
                              committed_bytes_ >> 20, in_flight_bytes_ >> 20,
                              (pool_.size() * gran_) >> 20,
                              need_new_bytes >> 20,
@@ -487,33 +533,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             //      memory we are holding for reuse; releasing them both
             //      lowers the budget sum and hands the driver real bytes.
             //  (2) WAIT OUT THE STAGE BOUNDARY, bounded: release_span
-            //      notifies commit_cv_, so a short wait catches the next
-            //      free burst; 3x100 ms costs less than killing a stage
-            //      whose inputs are consumed (not retriable in place).
+            //      bumps idle_epoch_ and notifies idle_cv_, so the wait
+            //      wakes on a REAL free burst; 3x100 ms costs less than
+            //      killing a stage whose inputs are consumed (not
+            //      retriable in place).
             if (!capture_gate_up()) {
-                bool raided = false;
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    if (!pool_.empty()) {
-                        for (const auto& h : pool_) {
-                            va_calls_.fetch_add(1, std::memory_order_relaxed);
-                            (void)a.MemRelease(h);
-                        }
-                        raided = true;
-                        pool_.clear();
-                    }
-                }
-                if (raided) { ++trim_attempts; continue; }
-                if (idle_waits < 3) {
-                    ++idle_waits;
-                    std::unique_lock<std::mutex> lk(mu_);
-                    // NO predicate: wake EARLY on release_span's notify (a
-                    // free burst is exactly what we are waiting for); a
-                    // spurious wake just re-ladders, which is harmless.
-                    (void)commit_cv_.wait_for(lk,
-                                              std::chrono::milliseconds(100));
-                    continue;   // re-ladder; waits do not consume trims
-                }
+                if (raid_pool()) { ++trim_attempts; continue; }
+                if (wait_for_idle()) continue;   // waits do not consume trims
             }
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
@@ -653,12 +679,17 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // pooled handle still holds its physical allocation, so pooling
         // would return zero bytes to the driver that just said no.
         if (trim_attempts >= 2 || capture_gate_up()) {
+            // Same as the budget rung's gate: exhausted trims still leave
+            // the idle-wait its own budget (audit HIGH on e1d6a9f).
+            if (wait_for_idle()) continue;
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0)
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER refused the "
-                             "commit after {} self-trims (occurrence {})",
-                             device_, bytes >> 20, trim_attempts, k + 1);
+                             "commit after {} self-trims and {} idle-wait(s) "
+                             "(occurrence {})",
+                             device_, bytes >> 20, trim_attempts, idle_waits,
+                             k + 1);
             res.fail = Fail::commit_oom; return res;
         }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
@@ -676,29 +707,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // idle is a mid-stage window that a bounded wait outlives.
             // Nothing of ours is held here — Phase C unwound on failure.
             if (!capture_gate_up()) {
-                bool raided = false;
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    if (!pool_.empty()) {
-                        for (const auto& h : pool_) {
-                            va_calls_.fetch_add(1, std::memory_order_relaxed);
-                            (void)a.MemRelease(h);
-                        }
-                        raided = true;
-                        pool_.clear();
-                    }
-                }
-                if (raided) { ++trim_attempts; continue; }
-                if (idle_waits < 3) {
-                    ++idle_waits;
-                    std::unique_lock<std::mutex> lk(mu_);
-                    // NO predicate: wake EARLY on release_span's notify (a
-                    // free burst is exactly what we are waiting for); a
-                    // spurious wake just re-ladders, which is harmless.
-                    (void)commit_cv_.wait_for(lk,
-                                              std::chrono::milliseconds(100));
-                    continue;
-                }
+                if (raid_pool()) { ++trim_attempts; continue; }
+                if (wait_for_idle()) continue;
             }
             static std::atomic<std::uint64_t> n2{0};
             const auto k2 = n2.fetch_add(1, std::memory_order_relaxed);
@@ -819,10 +829,15 @@ bool VmmSpace::release_span(Span s) noexcept {
         // Lazy decommit: the granule STAYS mapped (2.4.c).
     }
     va_give_locked_({s.base, bytes});
-    // Newly idle granules are what the ladder's bounded idle-wait is
-    // sleeping for — wake it. notify under the lock we already hold;
-    // waiters re-take mu_ and re-ladder from scratch.
-    if (freed_idle) commit_cv_.notify_all();
+    // Newly idle granules are what the ladder's bounded idle-wait sleeps
+    // for. Bump the epoch and notify idle_cv_ ONLY — commit_cv_'s
+    // peer-nappers are waiting on publishes, not frees, and herd-waking
+    // them on every span free is pure mu_ churn (audit MEDIUM x2 on
+    // e1d6a9f).
+    if (freed_idle) {
+        ++idle_epoch_;
+        idle_cv_.notify_all();
+    }
     return true;
 }
 

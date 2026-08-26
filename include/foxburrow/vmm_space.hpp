@@ -320,6 +320,13 @@ private:
 
     mutable std::mutex        mu_;
     std::condition_variable   commit_cv_;   // waiters on COMMITTING granules / capture gate
+    // Idle-wait channel, SEPARATE from commit_cv_ on purpose: release_span
+    // bumps idle_epoch_ and notifies idle_cv_ ONLY when a granule truly went
+    // ref-free, so the ladder's bounded idle-wait cannot be burned down by
+    // commit/unwind notify traffic, and commit_cv_'s peer-nappers are not
+    // herd-woken by every span free. Both guarded by mu_.
+    std::condition_variable   idle_cv_;
+    std::uint64_t             idle_epoch_ = 0;
 
     std::vector<Chunk>        chunks_;
     std::size_t               va_reserved_ = 0;

@@ -186,44 +186,53 @@ void SDXLPipeline::clear_loras_all() {
     // loaded flags, tok_lora_ and the slot bytes. The mutex used to guard only
     // destruction, so the hook could read clip_l_loaded_ as true and then
     // dereference *clip_l_ while this thread nulled it.
-    std::lock_guard<std::mutex> _life_lk(life_->m);
-    // Deliberately does NOT clear_loras() the modules any more.
-    //
-    // clip_l_/clip_g_/unet_ are SHARED content-keyed device copies. Stripping
-    // their factors from here mutated weights other lanes on this card are using,
-    // with no exclusive guard held, and — like the release paths — left each
-    // copy's applied_lora_sig claiming a stack that was no longer there, so the
-    // next request with that stack took the SHARED path and ran against clean
-    // weights.
-    //
-    // What this function legitimately owns is THIS manager's LoRA accounting, so
-    // that is all it touches. The factors themselves belong to the copy and are
-    // governed by its sig: the next requester's LoraScope clears and re-applies
-    // under an exclusive guard whenever the stack differs.
-    if (tok_lora_ != kNoTenant) {
-        card().forget_model(tok_lora_);
-        tok_lora_ = kNoTenant;
+    TenantId victim = kNoTenant;
+    {
+        std::lock_guard<std::mutex> _life_lk(life_->m);
+        // Deliberately does NOT clear_loras() the modules any more.
+        //
+        // clip_l_/clip_g_/unet_ are SHARED content-keyed device copies. Stripping
+        // their factors from here mutated weights other lanes on this card are using,
+        // with no exclusive guard held, and — like the release paths — left each
+        // copy's applied_lora_sig claiming a stack that was no longer there, so the
+        // next request with that stack took the SHARED path and ran against clean
+        // weights.
+        //
+        // What this function legitimately owns is THIS manager's LoRA accounting, so
+        // that is all it touches. The factors themselves belong to the copy and are
+        // governed by its sig: the next requester's LoraScope clears and re-applies
+        // under an exclusive guard whenever the stack differs.
+        std::swap(victim, tok_lora_);
+        lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
     }
-    lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
+    // OUTSIDE life_->m: forget_model runs the entry's unload hook SYNCHRONOUSLY,
+    // and that hook takes life_->m — calling it under the guard above deadlocked
+    // the thread against itself and wedged the lane (glucose 2026-08-26 02:24).
+    // The token and bytes are already cleared, so the hook sees no factors of
+    // ours and retires the row without touching the modules.
+    if (victim != kNoTenant) card().forget_model(victim);
 }
 
 void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
                                                TenancyPins* hold) {
     // Guarded by life_->m like the other mutators — it writes lora_slot_bytes_
     // and tok_lora_, the SAME fields the at-output unload hook writes under that
-    // mutex. It was the one mutator the previous pass missed. Calls only
-    // card().forget_model / set_model_bytes / register_model, none of which
-    // invoke this manager's hook, so there is no re-entrancy on this mutex.
+    // mutex. set_model_bytes and register_model never invoke this manager's
+    // hook, so they are safe under the guard — but forget_model DOES run the
+    // hook synchronously, and the hook takes life_->m, so the forget is
+    // deferred to AFTER the guard drops (same-thread deadlock otherwise —
+    // glucose 2026-08-26 02:24 wedged a lane exactly here via the
+    // clear_loras_all twin of this call).
+    TenantId victim = kNoTenant;
+    {
     std::lock_guard<std::mutex> _life_lk(life_->m);
     lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
     const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
 
     if (tok_lora_ != kNoTenant) {
         if (total == 0) {                    // nothing attached anywhere
-            card().forget_model(tok_lora_);
-            tok_lora_ = kNoTenant;
-            return;
-        }
+            std::swap(victim, tok_lora_);
+        } else {
         // RESIZE IN PLACE — never forget+re-register a live entry here.
         // ensure_vram_for_stage_adm pins the tok_lora_ it observes at
         // admission and transfers that exact token to the stage's
@@ -238,8 +247,9 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
         // job would report success with the LoRA missing from the output.
         if (card().set_model_bytes(tok_lora_, total)) return;
         tok_lora_ = kNoTenant;   // evicted under us → re-register
+        }
     }
-    if (total == 0) return;   // nothing attached anywhere → no entry
+    if (total > 0) {
     ComponentTenancy e;
     e.family         = "lora";
     e.subkind        = "at_output";
@@ -337,6 +347,11 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
     // the tenancy that someone else has to remember to clear.
     tok_lora_ = card().register_model(std::move(e));
     if (hold) hold->adopt(card().cuda_index(), tok_lora_);
+    }   // total > 0
+    }   // life_->m scope
+    // OUTSIDE life_->m — see the header comment: forget_model runs the unload
+    // hook synchronously and the hook takes life_->m.
+    if (victim != kNoTenant) card().forget_model(victim);
 }
 
 // SDXLPipeline::register_load is DELETED — it was dead, and it did not

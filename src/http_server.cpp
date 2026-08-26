@@ -1909,7 +1909,13 @@ void ws_handle_claim(WSSession& session,
             if (const auto* ft = foxburrow::FamilyRegistry::instance().find(gj->family())) {
                 const auto lanes = foxburrow::WorkQueue::instance().live_lane_counts();
                 for (const auto& fcap : ft->capabilities) {
-                    const std::size_t fam_total = dispatcher.total_for_capability(fcap);
+                    // GROSS ceiling: the gate compares total in-flight
+                    // against it, so subtracting running work here counted
+                    // every running job twice (the maltose half-capacity
+                    // outage, 2026-08-26).
+                    const std::size_t fam_total =
+                        dispatcher.total_for_capability(
+                            fcap, /*subtract_running=*/false);
                     if (fam_total == 0) continue;
                     const std::size_t fam_cap = fam_total
                         + static_cast<std::size_t>(ovp > 0 ? ovp : 0);

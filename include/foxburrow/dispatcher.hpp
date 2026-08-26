@@ -575,7 +575,8 @@ public:
 
     // Per-capability total capable workers (same semantics as
     // max_concurrent_for_capability but ignoring busy/queued state).
-    std::size_t total_for_capability(const std::string& cap) const;
+    std::size_t total_for_capability(const std::string& cap,
+                                     bool subtract_running = true) const;
 
     // ── Honest Slots (wire v2) ──────────────────────────────────────────
     // One physical admission promise the burrow can back RIGHT NOW. Each

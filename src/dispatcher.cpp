@@ -2446,7 +2446,8 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
     return n;
 }
 
-std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
+std::size_t Dispatcher::total_for_capability(const std::string& cap,
+                                             bool subtract_running) const {
     if (cap.empty()) return 0;
     const char* defining = family_defining_stage(cap);
     // COUNT PER CARD, then apply that card's per-type cap.
@@ -2515,8 +2516,19 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
             // what admission will actually do, so the bot never sends the work
             // in the first place -- rejection before acceptance, which costs the
             // job nothing, instead of rejection after, which costs it a retry.
-            const std::size_t running = card.family_job_count(fam_key);
-            allowed = (running >= allowed) ? 0 : allowed - running;
+            //
+            // subtract_running=false is the GROSS ceiling for the ACCEPT
+            // GATE, which compares total in-flight against this number.
+            // Feeding it the net-of-running figure double-counted the
+            // running jobs — measured on maltose 2026-08-26: 9 cards,
+            // 5 busy, net total 4, gate test "5 in flight >= cap 4" →
+            // every new claim refused wont_fit; the burrow permanently
+            // self-capped at ~half its cards while the fleet queue backed
+            // up 47 deep.
+            if (subtract_running) {
+                const std::size_t running = card.family_job_count(fam_key);
+                allowed = (running >= allowed) ? 0 : allowed - running;
+            }
 
             // The GROUP cap binds too. `video:1` means one video job per card
             // whatever engine it is, so an LTX job already running must zero the
@@ -2526,14 +2538,21 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
             if (allowed > 0 && family_is_video(famv)) {
                 const int glim = card.max_parallel_for("video");
                 if (glim >= 0) {
-                    std::size_t vrunning = 0;
-                    for (const ModelFamily vf : kVideoFamilies)
-                        vrunning += card.family_job_count(
-                            std::string(family_to_string(vf)));
-                    const std::size_t vfree =
-                        (vrunning >= static_cast<std::size_t>(glim))
-                            ? 0 : static_cast<std::size_t>(glim) - vrunning;
-                    allowed = std::min(allowed, vfree);
+                    if (subtract_running) {
+                        std::size_t vrunning = 0;
+                        for (const ModelFamily vf : kVideoFamilies)
+                            vrunning += card.family_job_count(
+                                std::string(family_to_string(vf)));
+                        const std::size_t vfree =
+                            (vrunning >= static_cast<std::size_t>(glim))
+                                ? 0 : static_cast<std::size_t>(glim) - vrunning;
+                        allowed = std::min(allowed, vfree);
+                    } else {
+                        // Gross form: the group cap clamps, running does not
+                        // subtract.
+                        allowed = std::min(allowed,
+                                           static_cast<std::size_t>(glim));
+                    }
                 }
             }
         }

@@ -278,12 +278,21 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // cannot burn the 3-wait budget (audit MEDIUM on e1d6a9f). Returns
     // false once the budget is spent or capture forbids waiting. Callers
     // hold NOTHING when they call this: every path to it has unwound.
+    // 6 x 500 ms: a video DiT frees its transients at ~2 s STEP boundaries
+    // (lazy decommit means those frees raise idle but never lower committed,
+    // so only a TRIM can monetize them into budget headroom). The old
+    // 3 x 100 ms budget could not span a step — the ladder burned its trims
+    // on mid-step scraps (harvests of ~300 granules beside "idle 15 GiB"
+    // stats taken a step-boundary later) and the burst arrived after the
+    // cap. Callers REFUND trim_attempts when this returns true: new idle is
+    // new material, and the cap's job is bounding futile re-trims of the
+    // same starved state, not forbidding progress.
     const auto wait_for_idle = [&]() noexcept -> bool {
-        if (capture_gate_up() || idle_waits >= 3) return false;
+        if (capture_gate_up() || idle_waits >= 6) return false;
         ++idle_waits;
         std::unique_lock<std::mutex> lk(mu_);
         const std::uint64_t e0 = idle_epoch_;
-        (void)idle_cv_.wait_for(lk, std::chrono::milliseconds(100),
+        (void)idle_cv_.wait_for(lk, std::chrono::milliseconds(500),
                                 [&] { return idle_epoch_ != e0; });
         return true;
     };
@@ -552,7 +561,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // Trims exhausted is not the end: the idle-wait has ITS OWN
             // budget (audit HIGH on e1d6a9f — two partial harvests used to
             // starve the wait entirely and refuse with idle_waits still 0).
-            if (wait_for_idle()) continue;
+            if (wait_for_idle()) { trim_attempts = 0; continue; }
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0) {
@@ -634,7 +643,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             //      retriable in place).
             if (!capture_gate_up()) {
                 if (raid_pool()) { ++trim_attempts; continue; }
-                if (wait_for_idle()) continue;   // waits do not consume trims
+                if (wait_for_idle()) { trim_attempts = 0; continue; }   // waits do not consume trims
             }
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
@@ -796,7 +805,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (trim_attempts >= 2 || capture_gate_up()) {
             // Same as the budget rung's gate: exhausted trims still leave
             // the idle-wait its own budget (audit HIGH on e1d6a9f).
-            if (wait_for_idle()) continue;
+            if (wait_for_idle()) { trim_attempts = 0; continue; }
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0)
@@ -824,7 +833,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // Nothing of ours is held here — Phase C unwound on failure.
             if (!capture_gate_up()) {
                 if (raid_pool()) { ++trim_attempts; continue; }
-                if (wait_for_idle()) continue;
+                if (wait_for_idle()) { trim_attempts = 0; continue; }
             }
             static std::atomic<std::uint64_t> n2{0};
             const auto k2 = n2.fetch_add(1, std::memory_order_relaxed);

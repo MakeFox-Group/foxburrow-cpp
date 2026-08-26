@@ -1751,6 +1751,19 @@ void Gpu::start_nvml_probe() {
                     const auto* ar =
                         fb::FbCudaAllocator::instance().arena(cuda_index_);
                     std::size_t carve = 0;   // our committed driver footprint
+                    // SAME-INSTANT PAIR, or the line lies: free_cur from the
+                    // cycle top vs a carve read here straddles any flush or
+                    // commit burst the probe body itself triggered — measured
+                    // as phantom "27 GiB un-modeled, self-growth 0" lines
+                    // every warm-up (2026-08-26 08:57-09:03). Telemetry only,
+                    // but a diagnostic that cries wolf at [error] is worse
+                    // than none.
+                    {
+                        std::size_t f2 = 0, t2 = 0;
+                        if (cudaMemGetInfo(&f2, &t2) == cudaSuccess)
+                            free_cur = f2;
+                        cudaGetLastError();
+                    }
                     if (ar != nullptr && ar->carved()) {
                         const auto st = ar->space_stats();
                         // st.physical — see the identity squeeze above.

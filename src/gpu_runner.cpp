@@ -496,6 +496,13 @@ void GpuRunner::loop() {
                 auto& stage = **sp;
                 const std::int64_t t0_wall = foxburrow::now_utc_ms();
                 const auto t0 = std::chrono::steady_clock::now();
+                // Load baseline PER INVOCATION: the thread-local load total
+                // is reset once per work item, but run_and_finish is
+                // re-invoked in place on the OOM-retry paths — the audit
+                // caught load_ms accumulating across attempts until it
+                // exceeded the attempt's own wall. The delta from here is
+                // this attempt's load and nothing else's.
+                const std::int64_t load_ms0 = foxburrow::stage_load_total_ms();
 
                 // ---- one-task-per-GPU audit ----------------------------------
                 // Placement rejects a card that is Busy or has pending_work, but
@@ -843,56 +850,34 @@ void GpuRunner::loop() {
                 // component-load time that ran inside it (loads publish their own LOAD_* rows via
                 // ComponentLoadScope). Clamp so an OOM-retried stage (loads counted twice) can't go < 0.
                 const std::int64_t wall_ms = std::max<std::int64_t>(0, t1_wall - t0_wall);
-                std::int64_t load_ms = foxburrow::stage_load_total_ms();
-                // Contention and VRAM waits come out too — see the audit above.
-                // Without this, a stage that merely landed behind another job
-                // reports that other job's runtime as its own compute.
-                std::int64_t wait_ms =
-                    foxburrow::stage_vram_wait_ms() + overlap_ms;
-
-                // THE PARTS MUST NOT EXCEED THE WHOLE.
-                //
-                // vram-wait and card contention are measured independently and
-                // routinely cover the SAME milliseconds: a stage blocked inside
-                // ensure_vram while another stage holds the card is, at the same
-                // instant, both "waiting for VRAM" and "sharing the card". Adding
-                // them double-counts that overlap. Component loads can overlap
-                // both, and an OOM-retried stage counts its loads twice.
-                //
-                // Left unclamped this is not merely a cosmetic log defect. comp_ms
-                // clamps to 0, and the row published below spans
-                // [t1_wall - comp_ms, t1_wall] — so the stage lands in queue_stages
-                // with started_at == ended_at: duration_ms 0, and a zero-width
-                // window for the GPU/CPU energy lookup, which then reports no
-                // energy for a stage that genuinely burned some. Observed on
-                // glucose 2026-08-19:
-                //   h3_image_encode billed 6038ms wall = 0ms compute
-                //                        + 736ms load + 6037ms contention
-                //   (736 + 6037 = 6773 > 6038)
-                //
-                // The audit comment above records the same symptom being fixed
-                // once before, for the contention CLOCK. This is the remaining
-                // path to it.
-                //
-                // Load is preserved first because it is directly measured against
-                // its own scope and cannot overlap itself; wait takes whatever
-                // wall time is left. The anomaly is logged rather than silently
-                // absorbed, so a future double-count is visible instead of just
-                // producing suspiciously round compute figures.
-                if (load_ms + wait_ms > wall_ms) {
-                    spdlog::debug("[gpu-{}] stage {} timing overlap: wall={}ms but "
-                                  "load={}ms + wait={}ms = {}ms; clamping wait",
-                                  lane_.index(), stage.op_tag(), wall_ms,
-                                  load_ms, wait_ms, load_ms + wait_ms);
-                    load_ms = std::min(load_ms, wall_ms);
-                    wait_ms = wall_ms - load_ms;
-                }
+                // THIS ATTEMPT's load only (delta from the invocation
+                // baseline), clamped to the wall it ran inside.
+                std::int64_t load_ms = std::min<std::int64_t>(
+                    std::max<std::int64_t>(
+                        0, foxburrow::stage_load_total_ms() - load_ms0),
+                    wall_ms);
+                // COMPUTE = WALL − LOAD, and nothing else. The old arithmetic
+                // also subtracted a "contention/vram-wait" term, and the
+                // 2026-08-26 audit showed both halves of that label were
+                // wrong: stage_vram_wait_ms() is a dead meter (zero callers
+                // feed it), and the contention half is Gpu::contended_ms — a
+                // CARD-WIDE co-residency clock that runs whenever two lanes
+                // share the card. On a 3-lane card under normal load that
+                // clock overlaps essentially every stage's entire wall, so
+                // compute clamped to 0 on perfectly healthy stages, the
+                // published timing row collapsed to zero width, and the
+                // energy lookup attributed nothing to work that genuinely
+                // burned power. Sharing a card is a normal execution
+                // condition, not lost time; it is reported as an OVERLAY
+                // below, never subtracted.
                 const std::int64_t comp_ms =
-                    std::max<std::int64_t>(0, wall_ms - load_ms - wait_ms);
-                if (wait_ms > 0) {
-                    spdlog::info("[gpu-{}] stage {} billed {:.0f}ms wall = {}ms compute "
-                                 "+ {}ms load + {}ms contention/vram-wait",
-                                 lane_.index(), stage.op_tag(), dur_ms, comp_ms, load_ms, wait_ms);
+                    std::max<std::int64_t>(0, wall_ms - load_ms);
+                if (load_ms > 0 || overlap_ms > 0) {
+                    spdlog::info("[gpu-{}] stage {} billed {:.0f}ms wall = "
+                                 "{}ms compute + {}ms load ({}ms co-resident)",
+                                 lane_.index(), stage.op_tag(), dur_ms,
+                                 comp_ms, load_ms,
+                                 std::min<std::int64_t>(overlap_ms, wall_ms));
                 }
                 foxburrow::publish_stage_timing(
                     stage.id(), stage.job_id(), lane_.index(),

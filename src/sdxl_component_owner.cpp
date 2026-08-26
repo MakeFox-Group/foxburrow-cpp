@@ -225,129 +225,129 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
     // clear_loras_all twin of this call).
     TenantId victim = kNoTenant;
     {
-    std::lock_guard<std::mutex> _life_lk(life_->m);
-    lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
-    const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
+        std::lock_guard<std::mutex> _life_lk(life_->m);
+        lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
+        const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
 
-    if (tok_lora_ != kNoTenant) {
-        if (total == 0) {                    // nothing attached anywhere
-            std::swap(victim, tok_lora_);
-        } else {
-        // RESIZE IN PLACE — never forget+re-register a live entry here.
-        // ensure_vram_for_stage_adm pins the tok_lora_ it observes at
-        // admission and transfers that exact token to the stage's
-        // TenancyPins, which unpins precisely that token on release.
-        // Swapping in a fresh (unpinned) token afterwards would leave the
-        // LoRA factors evictable for the whole denoise: an OOM inside the
-        // forward runs recover_one_oom, which skips only pinned+active
-        // entries, and this entry's evict_priority of 0.10 makes it the
-        // lowest-scored thing on the card. Its unload hook calls
-        // clear_loras() on the live modules, so the retry and every
-        // remaining sampler step would silently run on a CLEAN UNet and the
-        // job would report success with the LoRA missing from the output.
-        if (card().set_model_bytes(tok_lora_, total)) return;
-        tok_lora_ = kNoTenant;   // evicted under us → re-register
-        }
-    }
-    if (total > 0) {
-    ComponentTenancy e;
-    e.family         = "lora";
-    e.subkind        = "at_output";
-    e.label          = label_;     // the checkpoint these LoRAs decorate
-    e.bytes          = total;
-    // loaded_at / last_used / access_count / pinned are no longer declared by
-    // the caller. They are the residency's own bookkeeping, stamped when it
-    // adopts the tenancy and updated on touch() and pin() -- a caller that set
-    // them was asserting facts about a record it did not own, and could get
-    // them wrong without anything noticing.
-    e.evict_priority = kLoraEvictPriority;
-    // On eviction the registry calls this; drop the at-output factors so the
-    // decorated components revert to clean base (no reload — the weights were
-    // never mutated). Clears the token so a later clear_loras_all is a no-op.
-    e.unload = [this, life = life_]() -> bool {
-        std::lock_guard<std::mutex> lk(life->m);
-        if (!life->alive) return true;   // SDXLPipeline destroyed — no-op, not UAF
-        // Clear a component's factors and its applied-sig TOGETHER, or neither.
-        //
-        // Two things have to hold for a clear to be legitimate here:
-        //
-        //  (1) WE MUST STILL HOLD THE HANDLE. The clears used to be gated on the
-        //      loaded flags while the sig resets were unconditional — so in the
-        //      normal between-stages state (handles released, flags false) this
-        //      hook cleared NO factors and reset EVERY sig, leaving a dirty copy
-        //      advertising "clean". The next request with no LoRA then matched the
-        //      emptied sig, took LoraScope's SHARED path, skipped the clear, and
-        //      encoded through the previous request's factors. That is the exact
-        //      inverse of the lie the release paths were fixed for.
-        //
-        //  (2) WE MUST OWN THE COPY EXCLUSIVELY. These are SHARED content-keyed
-        //      device copies; under parallel_stages > 1 a sibling lane can be
-        //      mid-forward on the very factors we are about to strip. try_lock,
-        //      not lock: eviction is reachable from inside a stage that already
-        //      holds this same guard through its own LoraScope, so blocking here
-        //      would self-deadlock. Failing to acquire means someone is using it,
-        //      which is itself the answer.
-        //
-        // Anything we cannot clear is still physically resident, so its bytes are
-        // still real and the honest answer is to DECLINE rather than let the
-        // ledger debit memory that was never freed. The next stage re-acquires the
-        // handles, so a later attempt succeeds.
-        // PER SLOT, not per component. A slot carrying ZERO bytes has no factors
-        // of ours attached, so there is nothing to clear and it must not block
-        // the unload — requiring CLIP-L, CLIP-G and UNet to be simultaneously
-        // loaded made this hook unable to EVER return true, because no SDXL path
-        // produces that state: the CLIPs are released before get_unet() runs, on
-        // both the single and batch paths, and encode_prompts_only is CLIP-only.
-        //
-        // A slot that DOES carry bytes but whose handle is gone still declines,
-        // and that remains the honest answer: release_clip_handles and
-        // release_unet_handle deliberately leave the factors on the shared
-        // copies, so those bytes really are resident and reporting them freed
-        // would under-count the card by exactly that much.
-        const bool clip_has_factors = lora_slot_bytes_[static_cast<int>(LoraSlot::Clip)] > 0;
-        const bool unet_has_factors = lora_slot_bytes_[static_cast<int>(LoraSlot::Unet)] > 0;
-        bool all_cleared = true;
-        auto clear_one = [&](auto& holder, bool loaded, bool has_factors,
-                             const std::shared_ptr<std::shared_mutex>& mu,
-                             const std::shared_ptr<std::string>& sig) {
-            if (!has_factors) return;                    // nothing of ours here
-            if (!loaded || !holder) { all_cleared = false; return; }
-            if (mu) {
-                std::unique_lock<std::shared_mutex> ex(*mu, std::try_to_lock);
-                if (!ex.owns_lock()) { all_cleared = false; return; }
-                foxburrow::clear_loras(*holder);
-                if (sig) sig->clear();
-                return;
+        if (tok_lora_ != kNoTenant) {
+            if (total == 0) {                // nothing attached anywhere
+                std::swap(victim, tok_lora_);
+            } else {
+                // RESIZE IN PLACE — never forget+re-register a live entry here.
+                // ensure_vram_for_stage_adm pins the tok_lora_ it observes at
+                // admission and transfers that exact token to the stage's
+                // TenancyPins, which unpins precisely that token on release.
+                // Swapping in a fresh (unpinned) token afterwards would leave the
+                // LoRA factors evictable for the whole denoise: an OOM inside the
+                // forward runs recover_one_oom, which skips only pinned+active
+                // entries, and this entry's evict_priority of 0.10 makes it the
+                // lowest-scored thing on the card. Its unload hook calls
+                // clear_loras() on the live modules, so the retry and every
+                // remaining sampler step would silently run on a CLEAN UNet and the
+                // job would report success with the LoRA missing from the output.
+                if (card().set_model_bytes(tok_lora_, total)) return;
+                tok_lora_ = kNoTenant;   // evicted under us → re-register
             }
-            foxburrow::clear_loras(*holder);
-            if (sig) sig->clear();
-        };
-        clear_one(clip_l_, clip_l_loaded_, clip_has_factors, clip_l_mu_, clip_l_sig_);
-        clear_one(clip_g_, clip_g_loaded_, clip_has_factors, clip_g_mu_, clip_g_sig_);
-        clear_one(unet_,   unet_loaded_,   unet_has_factors, unet_mu_,   unet_sig_);
-        if (!all_cleared) return false;   // bytes still resident — do not lie
-        tok_lora_ = kNoTenant;
-        // Factors are gone from every component; a later apply starts fresh.
-        lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
-        return true;
-    };
-    // PIN AT CREATE when the caller has a live stage guard.
-    //
-    // ensure_vram_for_stage builds its pin set from the tok_lora_ it can SEE at
-    // that moment, and on a stage's first at-output apply that token does not
-    // exist yet — the factors are applied, and only then does this function mint
-    // the entry. Registering it unpinned left it evictable for the whole
-    // encode/denoise it decorates, and with evict_priority 0.10 it is the
-    // lowest-scored thing on the card, i.e. the first victim. Its unload hook
-    // strips the factors from the live modules, so the rest of the sampler would
-    // run on a CLEAN UNet and the job would report success with the LoRA missing.
-    //
-    // adopt() is what keeps it balanced: the guard takes the pin and drops it on
-    // release, so there is exactly one owner of this pin rather than a flag on
-    // the tenancy that someone else has to remember to clear.
-    tok_lora_ = card().register_model(std::move(e));
-    if (hold) hold->adopt(card().cuda_index(), tok_lora_);
-    }   // total > 0
+        }
+        if (total > 0) {
+            ComponentTenancy e;
+            e.family         = "lora";
+            e.subkind        = "at_output";
+            e.label          = label_;     // the checkpoint these LoRAs decorate
+            e.bytes          = total;
+            // loaded_at / last_used / access_count / pinned are no longer declared by
+            // the caller. They are the residency's own bookkeeping, stamped when it
+            // adopts the tenancy and updated on touch() and pin() -- a caller that set
+            // them was asserting facts about a record it did not own, and could get
+            // them wrong without anything noticing.
+            e.evict_priority = kLoraEvictPriority;
+            // On eviction the registry calls this; drop the at-output factors so the
+            // decorated components revert to clean base (no reload — the weights were
+            // never mutated). Clears the token so a later clear_loras_all is a no-op.
+            e.unload = [this, life = life_]() -> bool {
+                std::lock_guard<std::mutex> lk(life->m);
+                if (!life->alive) return true;   // SDXLPipeline destroyed — no-op, not UAF
+                // Clear a component's factors and its applied-sig TOGETHER, or neither.
+                //
+                // Two things have to hold for a clear to be legitimate here:
+                //
+                //  (1) WE MUST STILL HOLD THE HANDLE. The clears used to be gated on the
+                //      loaded flags while the sig resets were unconditional — so in the
+                //      normal between-stages state (handles released, flags false) this
+                //      hook cleared NO factors and reset EVERY sig, leaving a dirty copy
+                //      advertising "clean". The next request with no LoRA then matched the
+                //      emptied sig, took LoraScope's SHARED path, skipped the clear, and
+                //      encoded through the previous request's factors. That is the exact
+                //      inverse of the lie the release paths were fixed for.
+                //
+                //  (2) WE MUST OWN THE COPY EXCLUSIVELY. These are SHARED content-keyed
+                //      device copies; under parallel_stages > 1 a sibling lane can be
+                //      mid-forward on the very factors we are about to strip. try_lock,
+                //      not lock: eviction is reachable from inside a stage that already
+                //      holds this same guard through its own LoraScope, so blocking here
+                //      would self-deadlock. Failing to acquire means someone is using it,
+                //      which is itself the answer.
+                //
+                // Anything we cannot clear is still physically resident, so its bytes are
+                // still real and the honest answer is to DECLINE rather than let the
+                // ledger debit memory that was never freed. The next stage re-acquires the
+                // handles, so a later attempt succeeds.
+                // PER SLOT, not per component. A slot carrying ZERO bytes has no factors
+                // of ours attached, so there is nothing to clear and it must not block
+                // the unload — requiring CLIP-L, CLIP-G and UNet to be simultaneously
+                // loaded made this hook unable to EVER return true, because no SDXL path
+                // produces that state: the CLIPs are released before get_unet() runs, on
+                // both the single and batch paths, and encode_prompts_only is CLIP-only.
+                //
+                // A slot that DOES carry bytes but whose handle is gone still declines,
+                // and that remains the honest answer: release_clip_handles and
+                // release_unet_handle deliberately leave the factors on the shared
+                // copies, so those bytes really are resident and reporting them freed
+                // would under-count the card by exactly that much.
+                const bool clip_has_factors = lora_slot_bytes_[static_cast<int>(LoraSlot::Clip)] > 0;
+                const bool unet_has_factors = lora_slot_bytes_[static_cast<int>(LoraSlot::Unet)] > 0;
+                bool all_cleared = true;
+                auto clear_one = [&](auto& holder, bool loaded, bool has_factors,
+                                     const std::shared_ptr<std::shared_mutex>& mu,
+                                     const std::shared_ptr<std::string>& sig) {
+                    if (!has_factors) return;                    // nothing of ours here
+                    if (!loaded || !holder) { all_cleared = false; return; }
+                    if (mu) {
+                        std::unique_lock<std::shared_mutex> ex(*mu, std::try_to_lock);
+                        if (!ex.owns_lock()) { all_cleared = false; return; }
+                        foxburrow::clear_loras(*holder);
+                        if (sig) sig->clear();
+                        return;
+                    }
+                    foxburrow::clear_loras(*holder);
+                    if (sig) sig->clear();
+                };
+                clear_one(clip_l_, clip_l_loaded_, clip_has_factors, clip_l_mu_, clip_l_sig_);
+                clear_one(clip_g_, clip_g_loaded_, clip_has_factors, clip_g_mu_, clip_g_sig_);
+                clear_one(unet_,   unet_loaded_,   unet_has_factors, unet_mu_,   unet_sig_);
+                if (!all_cleared) return false;   // bytes still resident — do not lie
+                tok_lora_ = kNoTenant;
+                // Factors are gone from every component; a later apply starts fresh.
+                lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
+                return true;
+            };
+            // PIN AT CREATE when the caller has a live stage guard.
+            //
+            // ensure_vram_for_stage builds its pin set from the tok_lora_ it can SEE at
+            // that moment, and on a stage's first at-output apply that token does not
+            // exist yet — the factors are applied, and only then does this function mint
+            // the entry. Registering it unpinned left it evictable for the whole
+            // encode/denoise it decorates, and with evict_priority 0.10 it is the
+            // lowest-scored thing on the card, i.e. the first victim. Its unload hook
+            // strips the factors from the live modules, so the rest of the sampler would
+            // run on a CLEAN UNet and the job would report success with the LoRA missing.
+            //
+            // adopt() is what keeps it balanced: the guard takes the pin and drops it on
+            // release, so there is exactly one owner of this pin rather than a flag on
+            // the tenancy that someone else has to remember to clear.
+            tok_lora_ = card().register_model(std::move(e));
+            if (hold) hold->adopt(card().cuda_index(), tok_lora_);
+        }   // total > 0
     }   // life_->m scope
     // OUTSIDE life_->m — see the header comment: forget_model runs the unload
     // hook synchronously and the hook takes life_->m.

@@ -92,8 +92,21 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
         // bookkeeping this file exists to remove. Keyed on tenant, not label --
         // an SDXL checkpoint has three components sharing one label, and
         // matching on the label collapsed them into a single row.
+        //
+        // A RETIRING row is NOT reusable, same as pin() refuses it. forget()
+        // has already captured its unload closure and will erase the row when
+        // the hook returns true -- adopting it here handed the caller a token
+        // about to be erased, with the caller's pin refused (pin() declines
+        // retiring rows and TenancyPins::adopt records nothing on refusal), so
+        // the caller's freshly applied factors ran the whole stage unpinned
+        // and untracked. Mint a fresh row instead; the retiring one keeps its
+        // own token and forget() erases only that. If the hook DECLINES, the
+        // old row comes back live beside the new one -- transient duplicate
+        // accounting, warned about in forget(), resolved by the next eviction
+        // pass -- which is the conservative direction: the card looks fuller
+        // than it is, never emptier.
         for (auto& [t, r] : s.rows) {
-            if (r.live && r.e.tenant == e.tenant) {
+            if (r.live && !r.retiring && r.e.tenant == e.tenant) {
                 r.e    = std::move(e);
                 r.used = Clock::now();
                 return t;   // already counted; re-pinning here would leak a pin
@@ -173,7 +186,23 @@ bool CardResidency::forget(TenantId t) {
     // forwarding through this module, so its tensors still point into these
     // bytes. Retiring the row anyway hands the slot back to its band and lets
     // scratch land on top of a live UNet.
-    if (!released) return false;
+    if (!released) {
+        // adopt() skips retiring rows and mints fresh ones, so a decline can
+        // leave TWO live rows naming one tenant until the next eviction pass
+        // retires this one. Say so -- a silent duplicate reads as double the
+        // bytes with no explanation.
+        for (const auto& [t2, r2] : s.rows)
+            if (t2 != t && r2.live && r2.e.tenant == it->second.e.tenant) {
+                spdlog::warn("[residency] dev={} '{}' declined retirement but "
+                             "was superseded mid-hook; tokens {} and {} both "
+                             "live until the old one is re-evicted",
+                             device_, it->second.e.tenant,
+                             static_cast<unsigned long long>(t),
+                             static_cast<unsigned long long>(t2));
+                break;
+            }
+        return false;
+    }
     // RE-CHECK PINS before erasing. pin() now refuses retiring rows, so no pin
     // can land during the hook window and this should never fire -- but erasing
     // a pinned row is the exact failure that stranded a slot's pin count

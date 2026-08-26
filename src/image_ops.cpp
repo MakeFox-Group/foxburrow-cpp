@@ -265,6 +265,22 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
         }
     }
     auto alpha = birefnet_postprocess_alpha(logit, H, W);
+    // An all-zero mask is overwhelmingly the corrupt-weights signature, not a
+    // legitimate answer: NaN logits saturate to alpha=0 through the uint8
+    // conversion, and shipping that as HTTP 200 is how every bgremove ran
+    // blank for a day (2026-08-26) with nothing noticing. Evict the suspect
+    // resident copy so the RETRY reloads fresh weights, then fail the stage
+    // retriably.
+    if (alpha.max().item<std::uint8_t>() == 0) {
+        if (device.is_cuda() && Gpus::initialised()) {
+            Gpu& card = Gpus::instance().card(device.index());
+            if (card.has_residency())
+                (void)card.retire_tenant(component_tenant(mname, "birefnet"));
+        }
+        throw std::runtime_error(
+            "bgremove: all-zero alpha mask — corrupt resident weights "
+            "suspected; copy evicted, retry will reload");
+    }
     // Drop intermediates and drain the caching allocator. Same rationale
     // as run_upscale: BiRefNet produces a logit tensor at the input
     // resolution which can be tens of MiB at high-res; without an

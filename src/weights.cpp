@@ -184,8 +184,29 @@ struct SlabPacker {
     cudaStream_t              stream{};
     std::vector<torch::Tensor>& keep_alive;
     std::uint64_t             slabs = 0, packed = 0;
+    // THE SLAB IS READ ASYNCHRONOUSLY. Since f686c09 pinned it, copy_h2d's
+    // pinned fast path enqueues ONE async DMA that reads host.p directly and
+    // returns — and the next add()'s memcpy overwrote the slab while that DMA
+    // was still in flight: torn fp16 weights, NaN forwards. The blast radius
+    // was exactly the models with PAGEABLE masters (pinned sources bypass the
+    // slab) — the bgremover and upscaler — whose corrupt resident copies then
+    // served 100%-blank alpha for every job (prod 2026-08-25/26). One event
+    // per slab, awaited before any reuse of the buffer AND before the
+    // destructor frees pinned memory the DMA may still be reading.
+    cudaEvent_t               slab_done{};
+    bool                      slab_pending = false;
+
+    void await_slab_() {
+        if (!slab_pending) return;
+        (void)cudaEventSynchronize(slab_done);
+        slab_pending = false;
+    }
 
     explicit SlabPacker(std::vector<torch::Tensor>& keep) : keep_alive(keep) {}
+    ~SlabPacker() {
+        await_slab_();
+        if (slab_done) (void)cudaEventDestroy(slab_done);
+    }
 
     bool add(torch::Tensor& dst, const torch::Tensor& src, LoadStats& stats) {
         const std::size_t n = static_cast<std::size_t>(src.nbytes());
@@ -217,6 +238,9 @@ struct SlabPacker {
         device = dev;
         stream = at::cuda::getCurrentCUDAStream(dev).stream();
         if (host.size() + n > kSlab) flush();
+        // The previous slab's DMA must land before this write reuses the
+        // buffer (see slab_done above).
+        await_slab_();
         const std::size_t off = host.size();
         host.resize(off + n);
         std::memcpy(host.data() + off, src.data_ptr(), n);
@@ -240,6 +264,14 @@ struct SlabPacker {
         for (const auto& e : ents)
             cudaMemcpyAsync(e.dst, base + e.off, e.n,
                             cudaMemcpyDeviceToDevice, stream);
+        // Mark when this slab's reads are over so the next reuse can wait for
+        // exactly that, instead of racing the DMA (see slab_done above).
+        if (!slab_done)
+            (void)cudaEventCreateWithFlags(&slab_done, cudaEventDisableTiming);
+        if (slab_done) {
+            (void)cudaEventRecord(slab_done, stream);
+            slab_pending = true;
+        }
         keep_alive.push_back(std::move(scratch));
         ++slabs;
         host.clear();

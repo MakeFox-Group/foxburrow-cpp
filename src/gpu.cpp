@@ -1647,47 +1647,29 @@ void Gpu::start_nvml_probe() {
                     // and cuBLAS' INTERNAL cudaMallocs die in the tug-of-war
                     // (measured: driver-free 1-15 MiB, GEMM INTERNAL_ERROR,
                     // first soak hour).
-                    if (meminfo_ok) {
-                        // PURE IDENTITY, no model terms: the ledger may hold
-                        // exactly what leaves the fence floor free at full
-                        // commitment. driver_free = total − foreign − ours,
-                        // so the ceiling on ours is free_now + ours_now −
-                        // fence_floor; squeeze is however far B overshoots
-                        // it. The earlier model-relative form went to zero
-                        // whenever the post-warm re-anchor absorbed the very
-                        // growth B never knew about (measured: squeeze=0
-                        // beside 16 straight DRIVER-refused commits).
-                        // in_flight is OURS: Phase B of a slot commit holds
-                        // driver memory for seconds (a cold 4.9 GiB UNet on
-                        // maltose's shared driver) before it publishes into
-                        // committed. Leaving it out made the identity read
-                        // our own mid-commit as FOREIGN pressure and peg the
-                        // squeeze at the B/4 clamp — the card strangled
-                        // itself for the crime of loading a model
-                        // (2026-08-26 maltose warm-up storms; the drift
-                        // model below had the same hole).
-                        // st.physical is THE number: driver-held bytes from
-                        // the create/release pair itself. The 4-term sum it
-                        // replaces still missed mid-trim victims (unmapped
-                        // from committed, not yet released, held in a local
-                        // vector no ledger term sees).
-                        const std::size_t ours = st.physical;
-                        const std::size_t B    = fence_ar->span().bytes;
-                        const std::size_t ceil_ours =
-                            free_b + ours > fb::kDriverFenceFloor
-                                ? free_b + ours - fb::kDriverFenceFloor : 0;
-                        const std::size_t identity =
-                            B > ceil_ours ? B - ceil_ours : 0;
-                        // TRUST THE MEASUREMENT. The slow-decay floor that
-                        // sat here kept a burst's squeeze elevated for
-                        // minutes after the pressure vanished — measured: an
-                        // 80 MiB ask thrown as OOM (job reassigned) with
-                        // 2.9 GiB driver-free, because evictions cannot
-                        // clear a squeeze-based refusal. With the attack
-                        // rate-limited to 128 MiB per 250 ms, a genuine
-                        // storm re-arms within a second of this overwrite,
-                        // so the identity is safe to post verbatim.
-                        fence_ar->set_budget_squeeze(identity);
+                    {
+                        // REACTIVE ONLY (owner design rule, 2026-08-26): the
+                        // budget was assigned at boot precisely so runtime
+                        // policy never depends on NVML/cudaMemGetInfo. The
+                        // measured-identity posting that sat here was a
+                        // night-long source of self-strangulation: it read
+                        // our own in-flight commits, trim stashes, mid-trim
+                        // victims, and NVML attribution lag as FOREIGN
+                        // pressure and shrank eff_budget with them — four
+                        // accounting patches later it still lagged bursts.
+                        // The one honest foreign-pressure signal is the
+                        // driver itself refusing MemCreate, and the ladder's
+                        // AIMD attack already raises the squeeze on exactly
+                        // that. The watchdog's job is now only to DECAY it:
+                        // halve per 5 s tick, so a burst's squeeze is gone
+                        // within ~30 s of the pressure ending, and a genuine
+                        // sustained storm re-arms itself faster than we
+                        // decay (attacks are rate-limited to 128 MiB/250 ms;
+                        // one failure per ~5 s sustains the level). Driver
+                        // free/NVML readings below remain telemetry only.
+                        const std::size_t cur = st.budget_squeeze;
+                        if (cur > 0)
+                            fence_ar->set_budget_squeeze(cur / 2);
                     }
                 }
                 // The drift check further down must see the POST-trim free,

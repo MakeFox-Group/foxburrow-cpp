@@ -22,6 +22,10 @@
 #include <spdlog/spdlog.h>
 
 #include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <map>
 #include <chrono>
 #include <cmath>
 #include <algorithm>
@@ -135,18 +139,100 @@ DomainShadow& shadow_of(int device) {
     return doms[device];
 }
 
-// The profile store, reloaded from the journal on a slow cadence so the
-// shadow reserves against the newest measurements without re-reading the
-// directory on every stage. Guarded by its own mutex.
+// The profile store, served as an immutable SNAPSHOT that callers only
+// read. NOTHING on a caller thread ever parses: the 2026-08-26 prod
+// outage was this cache's 60 s expiry re-parsing a 122 MB journal with
+// nlohmann INLINE — under the DISPATCHER LOCK via
+// worker_family_pixel_ceiling_locked — so every admission, stage start,
+// demand advertisement and HTTP status blocked for the parse, every
+// minute, fleet-wide (maltose runs this same code and lost 3 of 9 cards'
+// advertisements to it; glucose stages billed whole walls as
+// contention). Refresh runs on a detached background thread,
+// single-flight, and INCREMENTALLY: per-file byte offsets, only newly
+// appended lines ingested into a clone, then an atomic snapshot swap.
+// A shrunk/removed file triggers one full off-thread rebuild.
 struct ProfileCache {
-    std::mutex mu;
-    planner::ProfileStore store;
+    std::mutex mu;   // guards the snapshot pointer + refresh stamps ONLY
+    std::shared_ptr<const planner::ProfileStore> snap;   // may be null pre-first-refresh
     std::chrono::steady_clock::time_point loaded{};
-    bool ever = false;
+    std::atomic<bool> refreshing{false};
+    // Refresher-thread-only state (no lock needed): bytes already ingested
+    // per journal file.
+    std::map<std::string, std::uintmax_t> offsets;
 };
 ProfileCache& profiles() {
     static ProfileCache pc;
     return pc;
+}
+
+// Take the current snapshot (never blocks on parsing; null until the first
+// background refresh lands) and kick a refresh if the snapshot is stale and
+// none is in flight.
+std::shared_ptr<const planner::ProfileStore> profile_snapshot() {
+    ProfileCache& pc = profiles();
+    std::shared_ptr<const planner::ProfileStore> out;
+    bool kick = false;
+    {
+        std::lock_guard<std::mutex> lk(pc.mu);
+        out = pc.snap;
+        const auto now = std::chrono::steady_clock::now();
+        if ((pc.snap == nullptr ||
+             now - pc.loaded > std::chrono::seconds(60)) &&
+            !pc.refreshing.exchange(true))
+            kick = true;
+    }
+    if (kick) {
+        std::thread([]() {
+            ProfileCache& pc = profiles();
+            try {
+                namespace fs = std::filesystem;
+                const std::string dir = "data/profiles";
+                // Detect shrink/removal → full rebuild; else incremental.
+                bool full = false;
+                std::map<std::string, std::uintmax_t> sizes;
+                std::error_code ec;
+                for (const auto& e : fs::directory_iterator(dir, ec)) {
+                    if (!e.is_regular_file()) continue;
+                    sizes[e.path().string()] = e.file_size();
+                }
+                for (const auto& [p, off] : pc.offsets)
+                    if (sizes.count(p) == 0 || sizes[p] < off) { full = true; break; }
+                std::shared_ptr<planner::ProfileStore> next;
+                if (full || pc.offsets.empty()) {
+                    next = std::make_shared<planner::ProfileStore>();
+                    next->load_directory(dir);
+                    pc.offsets.clear();
+                    for (const auto& [p, sz] : sizes) pc.offsets[p] = sz;
+                } else {
+                    // Clone the current aggregates, ingest only new bytes.
+                    {
+                        std::lock_guard<std::mutex> lk(pc.mu);
+                        next = pc.snap
+                                   ? std::make_shared<planner::ProfileStore>(*pc.snap)
+                                   : std::make_shared<planner::ProfileStore>();
+                    }
+                    for (const auto& [p, sz] : sizes) {
+                        auto& off = pc.offsets[p];   // 0 for a new file
+                        if (sz <= off) continue;
+                        std::ifstream f(p);
+                        if (!f) continue;
+                        f.seekg(static_cast<std::streamoff>(off));
+                        std::string line;
+                        while (std::getline(f, line))
+                            if (!line.empty()) (void)next->ingest_line(line);
+                        off = sz;
+                    }
+                }
+                std::lock_guard<std::mutex> lk(pc.mu);
+                pc.snap   = std::move(next);
+                pc.loaded = std::chrono::steady_clock::now();
+            } catch (const std::exception& e) {
+                spdlog::warn("[ws-learn] profile refresh failed: {}", e.what());
+            } catch (...) {}
+            pc.refreshing.store(false, std::memory_order_release);
+        }).detach();
+    }
+    return out;
 }
 
 // Measured working set for (family, stage): the p95 live-peak the profiler
@@ -154,29 +240,23 @@ ProfileCache& profiles() {
 // caller then falls back to the declared figure.
 std::size_t profiled_working_set(const char* family, const char* stage,
                                  std::size_t pixels) {
-    ProfileCache& pc = profiles();
-    std::lock_guard<std::mutex> lk(pc.mu);
-    const auto now = std::chrono::steady_clock::now();
-    if (!pc.ever || now - pc.loaded > std::chrono::seconds(60)) {
-        pc.store = planner::ProfileStore{};
-        pc.store.load_directory("data/profiles");
-        pc.loaded = now;
-        pc.ever   = true;
-    }
+    const auto store = profile_snapshot();
+    if (store == nullptr) return 0;   // no data yet: caller falls back
+    const auto& pcs = *store;
     if (family == nullptr) return 0;
     if (stage != nullptr) {
         // Geometry-specific bucket first — a 1024² decode (~6 GiB p95) and a
         // 2048² decode (~22 GiB) are different jobs, and charging every decode
         // the worst geometry is exactly the over-reservation the soak exposed.
         if (pixels > 0) {
-            if (auto st = pc.store.lookup(stage, family, pixels))
+            if (auto st = pcs.lookup(stage, family, pixels))
                 return st->live_peak_p95;
         }
         // No sample at this geometry yet: the worst bucket for this stage is a
         // safe conservative floor, better than the family's worst stage.
-        if (auto st = pc.store.lookup_any(stage, family)) return st->live_peak_p95;
+        if (auto st = pcs.lookup_any(stage, family)) return st->live_peak_p95;
     }
-    auto fam = pc.store.worst_for_family(family);
+    auto fam = pcs.worst_for_family(family);
     return fam ? fam->live_peak_p95 : 0;
 }
 
@@ -548,16 +628,9 @@ MeasuredWorkingSet planner_measured_working_set(int device, const char* family) 
 std::size_t planner_measured_feasible_pixels(const char* family,
                                              std::size_t budget_bytes) {
     if (family == nullptr || budget_bytes == 0) return 0;
-    ProfileCache& pc = profiles();
-    std::lock_guard<std::mutex> lk(pc.mu);
-    const auto now = std::chrono::steady_clock::now();
-    if (!pc.ever || now - pc.loaded > std::chrono::seconds(60)) {
-        pc.store = planner::ProfileStore{};
-        pc.store.load_directory("data/profiles");
-        pc.loaded = now;
-        pc.ever   = true;
-    }
-    return pc.store.max_feasible_pixels(family, budget_bytes);
+    const auto store = profile_snapshot();
+    if (store == nullptr) return 0;   // no data yet: formula ceiling stands
+    return store->max_feasible_pixels(family, budget_bytes);
 }
 
 ShadowVerdict planner_shadow_observe(int device, const char* family,

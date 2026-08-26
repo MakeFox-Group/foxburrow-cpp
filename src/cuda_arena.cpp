@@ -870,7 +870,11 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         if (lru_base != 0) {
             const auto sst = space_.stats();
             const std::size_t eff = sst.budget - sst.budget_squeeze;
-            if (sst.committed + sst.pool_held + want > eff)
+            // + in_flight: same undercount the watchdog's identity/drift
+            // sites fixed — a peer's mid-commit is driver-held NOW, and
+            // pretending otherwise picks a fresh carve that the space's
+            // own (in_flight-aware) budget check then thrashes against.
+            if (sst.committed + sst.pool_held + sst.in_flight + want > eff)
                 idx = slot_index_at_(key, lru_base);
         }
     }

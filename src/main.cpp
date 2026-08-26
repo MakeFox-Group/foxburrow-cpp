@@ -2138,7 +2138,10 @@ int main(int argc, char** argv) {
             std::size_t ours = 0;
             if (ar != nullptr && ar->carved()) {
                 const auto st = ar->space_stats();
-                ours = st.committed + st.pool_held;
+                // + in_flight: a sibling card's warm thread mid-commit at
+                // re-anchor time is ours; missing it inflates this card's
+                // ctx-overhead reserve for the whole process lifetime.
+                ours = st.committed + st.pool_held + st.in_flight;
             }
             std::size_t free_b = 0, total_b = 0;
             if (cudaSetDevice(d) != cudaSuccess ||

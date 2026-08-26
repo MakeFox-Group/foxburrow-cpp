@@ -327,6 +327,15 @@ private:
     // herd-woken by every span free. Both guarded by mu_.
     std::condition_variable   idle_cv_;
     std::uint64_t             idle_epoch_ = 0;
+    // Total bytes currently held in ALL in-flight callers' private stashes.
+    // A stash is call-local (invisible to peers by design — that is its
+    // fairness guarantee), but the bytes are real driver memory already
+    // subtracted from committed_bytes_ by the harvest, so every budget
+    // check must count the AGGREGATE or two concurrent stash-holding
+    // callers can push true driver-held past eff_budget (audit HIGH on
+    // 2f5d3b5). Atomic: read without mu_ in the checks, adjusted at every
+    // stash push/pop/drain.
+    std::atomic<std::size_t>  stash_outstanding_{0};
 
     std::vector<Chunk>        chunks_;
     std::size_t               va_reserved_ = 0;

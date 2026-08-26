@@ -905,9 +905,15 @@ std::size_t ltx_measured_keep_bytes(bool fp4_cores) {
         total += tf->sum_bytes_with_prefix("");
 
         // Connectors live inside the DiT file under their own prefixes and are
-        // loaded wholesale. Measured the same way rather than assumed.
-        total += df->sum_bytes_with_prefix("connector.")
-               + df->sum_bytes_with_prefix("audio_connector.");
+        // loaded wholesale. Measured the same way rather than assumed. These
+        // MUST be the loader's real key prefixes (ltx_dit.cpp uses the same
+        // strings) — the short forms "connector."/"audio_connector." matched
+        // nothing and silently contributed 0, under-counting the family keep
+        // estimate by ~3.8 GiB.
+        total += df->sum_bytes_with_prefix(
+                     "model.diffusion_model.video_embeddings_connector.")
+               + df->sum_bytes_with_prefix(
+                     "model.diffusion_model.audio_embeddings_connector.");
     } catch (const std::exception& e) {
         spdlog::warn("[ltx] measured keep-estimate unavailable ({}) — falling back "
                      "to the vram_coeff constants", e.what());

@@ -323,11 +323,25 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // as driver-held in the budget check and drains back to the shared
     // pool on every exit via the guard below.
     std::vector<CUmemGenericAllocationHandle> stash;
+    // Every stash size change mirrors into stash_outstanding_ (see the
+    // header comment there) — use these, never raw push/pop.
+    const auto stash_put = [&](CUmemGenericAllocationHandle h) {
+        stash.push_back(h);
+        stash_outstanding_.fetch_add(gran_, std::memory_order_relaxed);
+    };
+    const auto stash_take = [&]() -> CUmemGenericAllocationHandle {
+        CUmemGenericAllocationHandle h = stash.back();
+        stash.pop_back();
+        stash_outstanding_.fetch_sub(gran_, std::memory_order_relaxed);
+        return h;
+    };
     struct StashDrain {
         std::vector<CUmemGenericAllocationHandle>& s;
         VmmSpace& sp;
         ~StashDrain() {
             if (s.empty()) return;
+            sp.stash_outstanding_.fetch_sub(s.size() * sp.gran_,
+                                            std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(sp.mu_);
             for (const auto& h : s) sp.pool_.push_back(h);
             s.clear();
@@ -472,9 +486,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // zero-commit fast path above, and what makes a stash-funded
             // retry deterministic instead of re-losing the budget race to
             // a peer's commit storm.
+            //
+            // stash_outstanding_ (ALL callers' stashes), not just ours: a
+            // peer mid-retry holds real driver bytes no shared counter
+            // otherwise sees.
             if (need_new_bytes > 0 &&
                 committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
-                    stash_bytes + need_new_bytes > eff_budget) {
+                    stash_outstanding_.load(std::memory_order_relaxed) +
+                    need_new_bytes > eff_budget) {
                 unwind_locked();
                 commit_cv_.notify_all();
                 budget_short = true;   // fall to the self-trim rung below
@@ -531,8 +550,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             std::lock_guard<std::mutex> lk(mu_);
             const std::size_t eff =
                 budget_ - squeeze_.load(std::memory_order_relaxed);
+            // + all outstanding stashes (ours included): the harvest already
+            // subtracted them from committed_bytes_, but they are still
+            // driver-held, and sizing the overshoot without them
+            // under-releases on a second trim round (audit HIGH on 2f5d3b5).
             const std::size_t held =
-                committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_;
+                committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
+                stash_outstanding_.load(std::memory_order_relaxed);
             // The overshoot must cover the ASK too: releasing exactly
             // held - eff leaves the sum AT eff, and the retry's need_new
             // then overshoots by itself — measured live as "BUDGET after 2
@@ -600,7 +624,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 (void)a.MemRelease(h);
                 ++released;
             } else if (stash.size() < stash_want) {
-                stash.push_back(h);
+                stash_put(h);
                 ++stashed;
             } else {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -641,34 +665,39 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     }
 
     // Phase B (unlocked): drive the commits. Exact unwind on failure.
-    struct Done { std::size_t gi; std::uintptr_t va; CUmemGenericAllocationHandle h; bool from_pool; };
+    // PROVENANCE per handle: a stash-origin handle must go BACK to the
+    // stash on any failure, never to the shared pool — Phase C's unwind
+    // used to donate the ask's own reserved physical to its racing peers,
+    // defeating the stash exactly when a partial Phase B failure meant the
+    // driver storm was at its worst (audit HIGH on 2f5d3b5/84bb914).
+    struct Done { std::size_t gi; std::uintptr_t va; CUmemGenericAllocationHandle h; bool from_pool; bool from_stash; };
     std::vector<Done> done;
     done.reserve(need_commit.size());
     bool failed = false;
     for (const auto& n : need_commit) {
         CUmemGenericAllocationHandle h{};
-        bool from_pool = false;
+        bool from_pool = false, from_stash = false;
         // STASH FIRST — it is this ask's reserved physical, and it needs no
         // lock: the vector is local to this call. Then the shared pool.
         if (!stash.empty()) {
-            h = stash.back();
-            stash.pop_back();
-            from_pool = true;
+            h = stash_take();
+            from_stash = true;
         } else {
             std::lock_guard<std::mutex> lk(mu_);
             if (!pool_.empty()) { h = pool_.front(); pool_.pop_front(); from_pool = true; }
         }
-        if (!from_pool) {
+        if (!from_pool && !from_stash) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             if (a.MemCreate(&h, gran_, &prop, 0) != CUDA_SUCCESS) { failed = true; break; }
         }
         va_calls_.fetch_add(1, std::memory_order_relaxed);
         if (a.MemMap(n.va, gran_, 0, h, 0) != CUDA_SUCCESS) {
-            if (from_pool) { std::lock_guard<std::mutex> lk(mu_); pool_.push_back(h); }
+            if (from_stash) { stash_put(h); }
+            else if (from_pool) { std::lock_guard<std::mutex> lk(mu_); pool_.push_back(h); }
             else { va_calls_.fetch_add(1, std::memory_order_relaxed); (void)a.MemRelease(h); }
             failed = true; break;
         }
-        done.push_back({n.gi, n.va, h, from_pool});
+        done.push_back({n.gi, n.va, h, from_pool, from_stash});
     }
     // One SetAccess per contiguous run of newly mapped granules (2.5.b).
     if (!failed && !done.empty()) {
@@ -701,12 +730,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             if (committed_bytes_ > committed_peak_)
                 committed_peak_ = committed_bytes_;
         } else {
-            // Unmap what we mapped, pool the handles back, reset states,
-            // then the exact ref/VA unwind.
+            // Unmap what we mapped; handles go back WHERE THEY CAME FROM —
+            // stash-origin to the stash (still ours for the retry), the
+            // rest to the shared pool. Then the exact ref/VA unwind.
             for (const auto& d : done) {
                 va_calls_.fetch_add(1, std::memory_order_relaxed);
                 (void)a.MemUnmap(d.va, gran_);
-                pool_.push_back(d.h);
+                if (d.from_stash) stash_put(d.h);
+                else              pool_.push_back(d.h);
                 granules_[d.gi].state  = GState::unmapped;
                 granules_[d.gi].handle = {};
             }
@@ -777,7 +808,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
             if (stash.size() < d_want) {
-                stash.push_back(h);
+                stash_put(h);
                 ++d_stashed;
             } else {
                 va_calls_.fetch_add(1, std::memory_order_relaxed);

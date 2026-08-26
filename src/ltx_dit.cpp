@@ -1254,6 +1254,10 @@ void LtxDiTImpl::load(const WeightSource& f, const std::filesystem::path& path,
     // Gated on streaming like H3's carve: a streamed DiT has no fixed home,
     // so a slot for it is pure waste (pre-VMM the banded arena silently
     // refused the span; VMM would happily commit it).
+    // NOTE: closed enumeration — if a future checkpoint nests ANOTHER
+    // component under P that this loader does not materialize, the slot
+    // re-widens (safely, but wastefully) until its prefix is subtracted
+    // here too.
     const std::size_t _dit_slot_bytes =
         cfg_.stream_blocks
             ? 0

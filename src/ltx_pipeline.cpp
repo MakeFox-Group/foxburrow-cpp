@@ -1,4 +1,5 @@
 #include "foxburrow/residency.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 
 #include "foxburrow/progress.hpp"   // report_step: per-step progress + cancel poll
@@ -518,12 +519,13 @@ LtxPipeline::~LtxPipeline() = default;
 
 void LtxPipeline::set_bundle(Bundle bundle) { bundle_ = std::move(bundle); }
 
-// Hand the freed blocks back to the driver. Dropping the module holder only
-// returns them to the caching allocator, which still counts as device_used and
-// will still OOM the next component's load.
+// Stock-only. The banded-era rationale ("still counts as device_used and will
+// OOM the next component's load") no longer holds: under VMM the dropped
+// module's granules are idle-reusable in the arena without a driver
+// round-trip, and the per-call full sweep here was part of the fleet-wide
+// sweep<->remap driver-lock thrash (2026-08-27).
 void LtxPipeline::release_free_vram() {
-    c10::cuda::CUDAGuard g(device_.index());
-    c10::cuda::CUDACachingAllocator::emptyCache();
+    fb::FbCudaAllocator::instance().emptyStockCache();
 }
 
 void LtxPipeline::invalidate_loaded() {

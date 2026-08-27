@@ -7,6 +7,7 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/flux2_pipeline.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 
 #include "foxburrow/flux2_dit.hpp"
 #include "foxburrow/progress.hpp"               // report_step: progress + cancel poll
@@ -197,9 +198,10 @@ struct Flux2Pipeline::Impl {
     }
 
     void empty_cache() {
+        // Stock-only — same class as the other pipelines' release paths
+        // (sweep<->remap driver-lock thrash, 2026-08-27).
         if (device.is_cuda()) {
-            c10::cuda::CUDAGuard g(device);
-            c10::cuda::CUDACachingAllocator::emptyCache();
+            fb::FbCudaAllocator::instance().emptyStockCache();
         }
     }
 

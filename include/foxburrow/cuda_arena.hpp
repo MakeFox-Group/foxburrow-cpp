@@ -230,6 +230,13 @@ std::string lane_activity_snapshot(int device);
 // dies with the hint machinery.
 inline constexpr std::size_t kDriverFenceFloor = 128ull << 20;
 
+// The bounded rescue quantum for out-of-arena driver consumers (NVENC
+// session class ~512 MiB — the encoder valve's measured threshold; cuBLAS/
+// cuDNN workspace class sits below it). Used by the OOM backstop, the video
+// reclaim ladder, and the NVENC valve when they ask yield_to_driver for
+// room. Same policy-constant class as kDriverFenceFloor above.
+inline constexpr std::size_t kDriverRescueBytes = 512ull << 20;
+
 // 512 B matches what the caching allocator guaranteed, so nothing that was
 // happy before can become unhappy. Under-aligning is not free: at::_scaled_mm
 // TORCH_CHECKs outright and SageAttention's cp.async.cg.shared.global faults.
@@ -998,6 +1005,10 @@ public:
     // shortfall that persists into a quiescent tick is a permanent wall.
     void raise_squeeze_floor(std::size_t to) noexcept {
         space_.raise_squeeze_floor(to);
+    }
+    // Bounded idle->driver rescue (see VmmSpace::yield_to_driver).
+    std::size_t yield_to_driver(std::size_t bytes) noexcept {
+        return space_.yield_to_driver(bytes);
     }
 
     // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,

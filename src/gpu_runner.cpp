@@ -1156,11 +1156,22 @@ void GpuRunner::loop() {
                         freed = 0;
                     }
                 } else {
+                    // STOCK + BOUNDED YIELD, never the full sweep. The full
+                    // sweep here was the fleet-wide amplifier (3M driver
+                    // calls/min, 19-32 s decodes, 2026-08-27) — but stock-
+                    // only alone starves the DRIVER-side failures this
+                    // backstop also catches (cuBLAS/cuDNN internal
+                    // cudaMallocs, cubin loads, NVENC-init phrases in
+                    // is_oom — audit findings C3/C4/C8). Arena room comes
+                    // from the hard-evict + ladder; DRIVER room comes from a
+                    // bounded this-card yield of LRU idle granules.
                     try {
-                        c10::cuda::CUDAGuard g(lane_.card().device());
-                        c10::cuda::CUDACachingAllocator::emptyCache();
+                        fb::FbCudaAllocator::instance().emptyStockCache();
+                        if (auto* ar = fb::FbCudaAllocator::instance().arena(
+                                lane_.card().cuda_index()))
+                            (void)ar->yield_to_driver(fb::kDriverRescueBytes);
                     } catch (const std::exception& te) {
-                        spdlog::error("[gpu-{}] OOM emptyCache failed: {}",
+                        spdlog::error("[gpu-{}] OOM stock+yield drain failed: {}",
                                       lane_.index(), te.what());
                     }
                 }
@@ -1243,9 +1254,20 @@ void GpuRunner::loop() {
                                 if (s.pinned || vkeep.count(s.token) != 0) continue;
                                 rf += lane_.card().unload_model(s.token);     // drained image now unpinned → freed
                             }
+                            // Stock + bounded yield. The unloads returned the
+                            // models' granules to arena-idle — fine for the
+                            // stage's ARENA allocs, but the encode stage's
+                            // need is DRIVER-side (NVENC session/DPB/NV12
+                            // surface — audit finding C0): idle-committed
+                            // granules are invisible to nvEncOpenEncodeSession.
+                            // Yield a bounded slice of them to the driver so
+                            // the retry is funded directly instead of leaning
+                            // on the encoder valve's sweep.
                             try {
-                                c10::cuda::CUDAGuard cg(lane_.card().device());
-                                c10::cuda::CUDACachingAllocator::emptyCache();
+                                fb::FbCudaAllocator::instance().emptyStockCache();
+                                if (auto* ar = fb::FbCudaAllocator::instance().arena(
+                                        lane_.card().cuda_index()))
+                                    (void)ar->yield_to_driver(fb::kDriverRescueBytes);
                             } catch (...) {}
                             spdlog::warn("[gpu-{}] VIDEO OOM reclaim {} pass {}: freed {:.0f} MiB — retrying",
                                          lane_.index(), (*sp)->op_tag(), pass, rf / (1024.0 * 1024.0));

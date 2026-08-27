@@ -289,6 +289,20 @@ public:
     };
     [[nodiscard]] Stats stats() const noexcept;
 
+    // TARGETED IDLE->DRIVER YIELD (the 2026-08-27 audit's verdict). The
+    // old full emptyCache sweeps were the process's only converter of idle
+    // arena granules into driver-free bytes — crude (they decommitted
+    // EVERYTHING, causing the sweep<->remap driver-lock storms), but load-
+    // bearing for every out-of-arena consumer: NVENC sessions, cuBLAS/cuDNN
+    // internal cudaMallocs, first-use cubin loads, foreign processes.
+    // Removing them without a replacement starves all of those (10 confirmed
+    // HIGH findings). This is the bounded replacement: decommit ONLY enough
+    // LRU idle granules (pins/quarantine/refs excluded — harvest's rules) to
+    // yield `bytes` back to the driver, on THIS device only. Ignores the
+    // periodic trim's high-water retention by design — this is demand-driven
+    // rescue, not housekeeping. Returns bytes actually yielded.
+    std::size_t yield_to_driver(std::size_t bytes) noexcept;
+
     // resetPeakStats support: collapse the high-water marks to current.
     void reset_peaks() noexcept;
 

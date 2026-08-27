@@ -1,4 +1,5 @@
 #include "foxburrow/minimax_h3_pipeline.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/component_model.hpp"
@@ -684,7 +685,10 @@ void MinimaxH3Pipeline::invalidate_loaded() {
 }
 
 void MinimaxH3Pipeline::release_free_vram() {
-    c10::cuda::CUDACachingAllocator::emptyCache();
+    // Stock-only: under VMM the unloaded components' granules are already
+    // idle-reusable in the arena; decommitting them per call was part of the
+    // fleet-wide sweep<->remap driver-lock thrash (2026-08-27).
+    fb::FbCudaAllocator::instance().emptyStockCache();
 }
 
 GeneratedImage MinimaxH3Pipeline::generate(const GenerateParams&) {

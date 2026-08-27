@@ -1,4 +1,5 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
+#include "foxburrow/cuda_allocator.hpp"   // emptyStockCache on family switch
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/residency.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -1094,11 +1095,13 @@ Pipeline* ensure_pipeline(WorkerT* w,
             }
             freed_any = true;
         }
-        // emptyCache only when something was actually released — it is a global
-        // allocator operation and pointless if we kept everything.
+        // Stock-only, and only when something was actually released. Family
+        // switches fire constantly at peak on the video co-tenant cards; the
+        // full sweep here decommitted the just-released pipeline's granules
+        // that the incoming family immediately re-mapped — part of the
+        // sweep<->remap driver-lock thrash (2026-08-27).
         if (freed_any) {
-            c10::cuda::CUDAGuard g(w->device);
-            c10::cuda::CUDACachingAllocator::emptyCache();
+            fb::FbCudaAllocator::instance().emptyStockCache();
         }
     }
     // Track the new family BEFORE the SDXL early-return below.

@@ -1768,10 +1768,23 @@ void Gpu::start_nvml_probe() {
                                      "an NVENC session, context growth — will fail "
                                      "in the foreign code, not ours.",
                                      cuda_index_, free_now >> 20, total_b >> 20);
-                        // Stock's cache can still hold the remainder on a
-                        // card that also ran uncarved traffic; flushing it is
-                        // what c10's own OOM handler does reactively.
-                        c10::cuda::CUDACachingAllocator::emptyCache();
+                        // Stock flush PLUS the squeeze converter (audit
+                        // findings C2/C3): the AIMD squeeze measures how
+                        // much the foreign set needs, but on a warm card the
+                        // zero-commit fast path never pays it down — nothing
+                        // turned squeeze into DRIVER-free bytes once the full
+                        // sweep here was retired. Yield exactly the measured
+                        // squeeze from this card's idle set, bounded, so a
+                        // genuine foreign consumer (or NVENC, or cuBLAS)
+                        // actually receives the memory the fence identity
+                        // says it is owed.
+                        fb::FbCudaAllocator::instance().emptyStockCache();
+                        {
+                            const std::size_t owed =
+                                fence_ar->space_stats().budget_squeeze;
+                            if (owed > 0)
+                                (void)fence_ar->yield_to_driver(owed);
+                        }
                         std::size_t free_after = 0, tot_after = 0;
                         if (cudaMemGetInfo(&free_after, &tot_after) ==
                             cudaSuccess) {

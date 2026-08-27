@@ -965,6 +965,29 @@ std::size_t VmmSpace::harvest_idle_locked_(
     return take;
 }
 
+std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
+    if (!initialised() || bytes == 0) return 0;
+    std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        (void)harvest_idle_locked_((bytes + gran_ - 1) / gran_, victims);
+    }
+    if (victims.empty()) return 0;
+    // Unmap + release OUTSIDE mu_ (the MemRelease-under-lock audit rule).
+    const auto& a = vmm::api();
+    for (const auto& [va, h] : victims) {
+        va_calls_.fetch_add(2, std::memory_order_relaxed);
+        (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
+        (void)a.MemRelease(h);
+        physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+    }
+    const std::size_t yielded = victims.size() * gran_;
+    spdlog::info("[vmm] dev={} yield-to-driver: {} MiB decommitted "
+                 "({} MiB asked) — bounded rescue for an out-of-arena "
+                 "consumer", device_, yielded >> 20, bytes >> 20);
+    return yielded;
+}
+
 void VmmSpace::reset_peaks() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     va_live_peak_   = va_live_bytes_;

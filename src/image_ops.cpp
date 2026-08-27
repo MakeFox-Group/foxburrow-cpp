@@ -149,17 +149,25 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
         auto tag_body = [&] {
             return tagger->forward_image(img_hwc, device, c10::kHalf);
         };
+        // Stock-only drain on the retry (the long-deferred follow-up): the
+        // full sweep decommitted EVERY idle arena granule to the driver, and
+        // under VMM the co-tenant stages immediately re-mapped them — the
+        // sweep<->remap ping-pong was measured at 3M driver calls/minute on
+        // maltose dev=5 (2026-08-27 16:22), serializing every card's kernel
+        // launches behind the driver's global lock (19-32 s VAE decodes,
+        // predicted 0.5 s). The tagger's own retry only needs stock blocks
+        // back; arena room is the VMM ladder's job.
         try {
             probs = tag_body();
         } catch (const c10::OutOfMemoryError&) {
-            { c10::cuda::CUDAGuard g(device); cca::emptyCache(); }
+            fb::FbCudaAllocator::instance().emptyStockCache();
             probs = tag_body();   // one retry after drain; propagate if it OOMs again
         } catch (const c10::Error& e) {
             // Not every c10::Error is an OOM; retrying an unrelated fault after
-            // an emptyCache would mask it as a memory problem.
+            // a drain would mask it as a memory problem.
             const std::string what = e.what();
             if (what.find("out of memory") == std::string::npos) throw;
-            { c10::cuda::CUDAGuard g(device); cca::emptyCache(); }
+            fb::FbCudaAllocator::instance().emptyStockCache();
             probs = tag_body();
         }
 

@@ -28,6 +28,7 @@
 
 #include <cuda_runtime.h>   // cudaMemGetInfo for the honest open-session diagnostic
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] nvenc_max_sessions (INI, not env)
+#include "foxburrow/cuda_allocator.hpp"   // bounded yield_to_driver at session open
 
 #include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -425,15 +426,30 @@ public:
         // stock's unused segments back to the driver before opening; the
         // arena's carve is untouched.
         {
+            // BOUNDED, THIS-DEVICE-ONLY. The full c10 emptyCache this valve
+            // used to call swept EVERY carved arena in the process; with
+            // lazy decommit keeping steady-state driver-free below 512 MiB,
+            // that meant an all-device sweep at essentially every session
+            // open — an encode-synchronized re-instance of the sweep<->remap
+            // driver-lock storm (2026-08-27 audit, findings C0/C5/C6/C7).
+            // yield_to_driver decommits only enough LRU idle granules on
+            // THIS card to fund the session, and emptyStockCache still
+            // returns the stock fallback's hoard.
             std::size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                free_b < (512ull << 20)) {
-                c10::cuda::CUDACachingAllocator::emptyCache();
+            int dev = -1;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                free_b < fb::kDriverRescueBytes) {
+                fb::FbCudaAllocator::instance().emptyStockCache();
+                std::size_t got = 0;
+                if (auto* ar = fb::FbCudaAllocator::instance().arena(dev))
+                    got = ar->yield_to_driver(fb::kDriverRescueBytes - free_b);
                 std::size_t after_b = 0;
                 (void)cudaMemGetInfo(&after_b, &total_b);
-                spdlog::info("nvenc: driver pool starved ({} MiB free) — returned "
-                             "stock cache to the driver, now {} MiB free",
-                             free_b >> 20, after_b >> 20);
+                spdlog::info("nvenc: driver pool starved ({} MiB free) — "
+                             "yielded {} MiB from dev {} idle + stock, now "
+                             "{} MiB free",
+                             free_b >> 20, got >> 20, dev, after_b >> 20);
             }
         }
 

@@ -266,7 +266,8 @@ int main(int argc, char** argv) {
                             "[alloc-outcomes] dev={} stock_falls=+{} "
                             "arena_oom=+{} stock_bytes=+{}MiB "
                             "servable_now={}MiB committed={}MiB (idle {}MiB) "
-                            "pool={}MiB squeeze={}MiB pending_free={}MiB "
+                            "pool={}MiB squeeze={}MiB (floor {}MiB) "
+                            "pending_free={}MiB "
                             "drv_calls={} rings={}x{}MiB",
                             d, ss.falls - prev_falls[d],
                             ss.oom - prev_oom[d],
@@ -274,6 +275,7 @@ int main(int argc, char** argv) {
                             a->max_contiguous_bytes() >> 20,
                             st.committed >> 20, st.committed_idle >> 20,
                             st.pool_held >> 20, st.budget_squeeze >> 20,
+                            st.squeeze_floor >> 20,
                             a->pending_free_bytes() >> 20,
                             st.driver_va_calls,
                             a->ring_summary().first,
@@ -1400,16 +1402,28 @@ int main(int argc, char** argv) {
     // FreeMemoryCallback analysis warned about (that active-eviction callback
     // is deliberately deferred; the runner hard-evict+retry backstop covers
     // the recovery half). Registered once, globally on the allocator.
+    // Labels match what the pluggable allocator actually feeds this callback:
+    // arg2 is the FAILED ASK (observed: 40 MiB, equal to the fb-oom line's
+    // ask), and args 3/4 are the allocator's own view (va_live / committed),
+    // NOT the card — the old "device_total/device_free" labels printed
+    // free > total on maltose and sent the triage toward a phantom 10 GiB
+    // card. The driver's real numbers are queried here directly (a log-path
+    // cudaMemGetInfo is telemetry, not policy).
     c10::cuda::CUDACachingAllocator::attachOutOfMemoryObserver(
-        [](int64_t device, std::size_t allocated, std::size_t device_total,
-           std::size_t device_free) {
-            spdlog::error("[cuda:{}] ALLOCATOR OOM about to throw — allocated={:.0f} "
-                          "MiB, device_total={:.0f} MiB, device_free={:.0f} MiB. "
-                          "Admission/eviction failed to keep this card under "
-                          "budget; runner backstop will hard-evict + retry.",
-                          device, allocated / (1024.0 * 1024.0),
-                          device_total / (1024.0 * 1024.0),
-                          device_free / (1024.0 * 1024.0));
+        [](int64_t device, std::size_t ask, std::size_t alloc_view_total,
+           std::size_t alloc_view_free) {
+            std::size_t drv_free = 0, drv_total = 0;
+            (void)cudaMemGetInfo(&drv_free, &drv_total);
+            spdlog::error("[cuda:{}] ALLOCATOR OOM about to throw — failed "
+                          "ask={:.0f} MiB, allocator-view={:.0f}/{:.0f} MiB, "
+                          "driver free={:.0f} of {:.0f} MiB. Admission/eviction "
+                          "failed to keep this card under budget; runner "
+                          "backstop will hard-evict + retry.",
+                          device, ask / (1024.0 * 1024.0),
+                          alloc_view_free / (1024.0 * 1024.0),
+                          alloc_view_total / (1024.0 * 1024.0),
+                          drv_free / (1024.0 * 1024.0),
+                          drv_total / (1024.0 * 1024.0));
         });
     // OomRejectionObserver's signature is
     // (device, alloc_size, total_allocated, device_total) — the last two were

@@ -40,7 +40,9 @@
 
 #include "foxburrow/vmm_driver.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -134,11 +136,40 @@ public:
     // the deleted persisted ratchets. Clamped to budget/4 so a wild
     // measurement cannot starve the card (the maltose ratchet lesson).
     void set_budget_squeeze(std::size_t bytes) noexcept {
-        squeeze_.store(std::min(bytes, budget_ / 4),
+        squeeze_.store(std::min(std::max(bytes, squeeze_floor()),
+                                budget_ / 4),
                        std::memory_order_relaxed);
     }
     [[nodiscard]] std::size_t budget_squeeze() const noexcept {
         return squeeze_.load(std::memory_order_relaxed);
+    }
+
+    // LEARNED SQUEEZE FLOOR. The fast-decay squeeze above models foreign
+    // pressure as transient, but some of what MemCreate failures measure is
+    // permanent — chiefly this process's own lazy first-use context growth
+    // (cubins, cuDNN plans, per-thread cuBLAS scratch), which never returns.
+    // With no floor the watchdog's halving forgets the wall within seconds,
+    // the ledger re-inflates to the full budget, and the card re-probes the
+    // driver wall forever (2049 shortfall occurrences in one glucose boot;
+    // on 12 GiB maltose cards the probe lands with idle==0 and KILLS the
+    // stage). Each shortfall attack stamps its post-attack squeeze here;
+    // set_budget_squeeze() clamps decay at the floor, and the floor itself
+    // halves per 10 minutes since its last raise (lazily, no timer), so a
+    // genuinely transient foreign consumer still releases the capacity.
+    // Driven ONLY by real MemCreate failures — never NVML (telemetry-only).
+    void raise_squeeze_floor(std::size_t to) noexcept {
+        const std::size_t v = std::min(to, budget_ / 4);
+        if (v <= squeeze_floor()) return;
+        squeeze_floor_.store(v, std::memory_order_relaxed);
+        squeeze_floor_stamp_ms_.store(steady_ms_(), std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::size_t squeeze_floor() const noexcept {
+        const std::size_t f = squeeze_floor_.load(std::memory_order_relaxed);
+        if (!f) return 0;
+        const auto age = steady_ms_() -
+                         squeeze_floor_stamp_ms_.load(std::memory_order_relaxed);
+        const auto halvings = age / (10 * 60 * 1000);
+        return halvings >= 63 ? 0 : f >> halvings;
     }
 
     // ---- allocation -------------------------------------------------------
@@ -231,6 +262,7 @@ public:
         std::size_t va_live_peak      = 0;   // high-water of va_live
         std::size_t committed_peak    = 0;   // high-water of committed
         std::size_t budget_squeeze    = 0;   // live fence-reconciliation term
+        std::size_t squeeze_floor     = 0;   // learned permanent-shortfall floor
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
         std::size_t stash             = 0;   // ALL callers' private trim stashes
@@ -373,6 +405,13 @@ private:
     std::size_t   va_live_peak_    = 0;
     std::size_t   committed_peak_  = 0;
     std::atomic<std::size_t> squeeze_{0};   // fence reconciliation (2.2.e)
+    std::atomic<std::size_t> squeeze_floor_{0};        // learned permanent shortfall
+    std::atomic<std::int64_t> squeeze_floor_stamp_ms_{0};  // last raise (steady ms)
+    static std::int64_t steady_ms_() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
     std::size_t   quarantined_bytes_ = 0;
     std::uint64_t lru_clock_ = 0;
     std::atomic<std::uint64_t> va_calls_{0};

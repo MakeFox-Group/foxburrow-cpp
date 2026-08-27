@@ -1678,6 +1678,14 @@ void Gpu::start_nvml_probe() {
                         // decay (attacks are rate-limited to 128 MiB/250 ms;
                         // one failure per ~5 s sustains the level). Driver
                         // free/NVML readings below remain telemetry only.
+                        // The setter clamps this decay at the space's
+                        // LEARNED FLOOR (raise_squeeze_floor, stamped by the
+                        // attacks themselves), so the permanent part of the
+                        // shortfall — own first-use context growth — is not
+                        // handed back to the ledger every 30 s to be
+                        // re-discovered by another wall probe. The floor
+                        // halves per 10 min since its last raise, so truly
+                        // transient foreign pressure still releases fully.
                         const std::size_t cur = st.budget_squeeze;
                         if (cur > 0)
                             fence_ar->set_budget_squeeze(cur / 2);

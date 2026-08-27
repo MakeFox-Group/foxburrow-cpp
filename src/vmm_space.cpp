@@ -890,21 +890,28 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             auto prev = last_attack_ms.load(std::memory_order_relaxed);
             if (now_ms - prev >= 250 &&
                 last_attack_ms.compare_exchange_strong(
-                    prev, now_ms, std::memory_order_relaxed))
+                    prev, now_ms, std::memory_order_relaxed)) {
                 set_budget_squeeze(
                     squeeze_.load(std::memory_order_relaxed) +
                     (std::size_t(128) << 20));
+                // What this failure just measured is at least partly
+                // permanent (own-context first-use growth) — hold it as a
+                // slow-decay floor so the watchdog's halving stops handing
+                // the wall back to the ledger every few seconds.
+                raise_squeeze_floor(
+                    squeeze_.load(std::memory_order_relaxed));
+            }
         }
         static std::atomic<std::uint64_t> dtrims{0};
         const auto dk = dtrims.fetch_add(1, std::memory_order_relaxed);
         if (dk < 16 || (dk & 0xFFu) == 0)
             spdlog::info("[vmm] dev={} driver-shortfall self-trim: {} idle "
                          "granule(s) harvested ({} stashed, {} released), "
-                         "squeeze raised to {} MiB, retrying {} MiB "
-                         "(occurrence {})",
+                         "squeeze raised to {} MiB (floor {} MiB), retrying "
+                         "{} MiB (occurrence {})",
                          device_, victims.size(), d_stashed, d_released,
                          squeeze_.load(std::memory_order_relaxed) >> 20,
-                         bytes >> 20, dk + 1);
+                         squeeze_floor() >> 20, bytes >> 20, dk + 1);
         ++trim_attempts;
         continue;
     }
@@ -1174,6 +1181,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.va_live_peak    = va_live_peak_;
     st.committed_peak  = committed_peak_;
     st.budget_squeeze  = squeeze_.load(std::memory_order_relaxed);
+    st.squeeze_floor   = squeeze_floor();
     st.driver_va_calls = va_calls_.load(std::memory_order_relaxed);
     std::size_t idle = 0, pinned = 0;
     for (const auto& gr : granules_) {

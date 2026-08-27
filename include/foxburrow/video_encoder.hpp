@@ -124,5 +124,9 @@ private:
 // animated PNG / CPU encoder) when this returns false rather than catching the
 // exception from encode_video_h264().
 bool nvenc_available();
+// Open NVENC sessions right now (the session gate's live count). The
+// watchdog's ctx-reserve ratchet samples the driver footprint only when this
+// is zero, so transient encoder memory never inflates the modeled reserve.
+std::size_t nvenc_sessions_in_use();
 
 }  // namespace foxburrow

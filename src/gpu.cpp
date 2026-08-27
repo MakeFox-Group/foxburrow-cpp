@@ -1,6 +1,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/video_encoder.hpp"   // nvenc_sessions_in_use (ctx ratchet quiescence)
 
 #include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
 #include "foxburrow/model.hpp"          // to_string(ModelSubkind) for key_matches_entry
@@ -1413,6 +1414,16 @@ void Gpu::start_nvml_probe() {
         // misses, so only the floor is armed.
         auto last_fence_warn = std::chrono::steady_clock::time_point{};
         auto last_drift_warn = std::chrono::steady_clock::time_point{};
+        // Ctx-reserve ratchet state (see the drift branch): consecutive
+        // shortfall cycles, the per-boot raise ceiling, and the NVML-self
+        // baseline captured at the probe's first successful per-process read
+        // (i.e. ~boot, before real jobs grow the context) so self_grow
+        // measures GROWTH instead of subtracting the mixed reserve — the old
+        // form subtracted ~620 MiB of non-attributed driver carve from an
+        // attributed-only quantity and printed 0 while we grew ~600 MiB.
+        int         drift_streak        = 0;
+        std::size_t ctx_ratchet_ceiling = 0;
+        std::size_t nvml_self_baseline  = 0;
 
         // ENERGY METER SOURCE. The driver keeps a per-card energy counter
         // (millijoules since driver load, integrated on the card far faster
@@ -1764,10 +1775,12 @@ void Gpu::start_nvml_probe() {
                             free_cur = f2;
                         cudaGetLastError();
                     }
+                    std::size_t space_in_flight = 0;   // ratchet quiescence
                     if (ar != nullptr && ar->carved()) {
                         const auto st = ar->space_stats();
                         // st.physical — see the identity squeeze above.
                         carve = st.physical;
+                        space_in_flight = st.in_flight;
                     }
                     constexpr std::size_t kDriftSlack = 256ull << 20;
                     // STATIC model. reserved_vram_bytes() is re-anchored at
@@ -1781,6 +1794,93 @@ void Gpu::start_nvml_probe() {
                     // measurement noise between two racing snapshots
                     // (observed: a 10 MiB "drift" line mid-soak), not a
                     // foreign consumer worth an [error].
+                    // CTX-RESERVE RATCHET (in-run, upward-only, never
+                    // persisted — plan 2.11.c holds; the squeeze stays
+                    // purely reactive per the no-NVML-in-policy rule, this
+                    // adjusts TELEMETRY's model only). The empirical hunt
+                    // (2026-08-26 evening) proved the recurring ~300 MiB
+                    // shortfall is our own lazy first-use context — each
+                    // family's first real job loads its cubins/cuDNN plans/
+                    // handle scratch, saturating in ~90 min to a per-boot
+                    // ceiling ~830 MiB above the post-warm anchor, then flat
+                    // for hours while drv_calls grew 5.5x. Absorb it: after
+                    // a persistent shortfall (~2 min of 5 s cycles), sampled
+                    // only while QUIESCENT (no in-flight commits, no NVENC
+                    // session whose transient memory would pollute the
+                    // sample), raise the ctx term to the measured non-arena
+                    // footprint, capped at boot ctx + 512 MiB so a genuine
+                    // foreign co-tenant stays LOUD instead of being modeled
+                    // away.
+                    if (ctx_ratchet_ceiling == 0)
+                        ctx_ratchet_ceiling =
+                            cuda_ctx_bytes_.load(std::memory_order_acquire) +
+                            (512ull << 20);
+                    // NVML-self helper + first-cycle baseline (see the
+                    // declarations at the loop top).
+                    const auto nvml_self_used = [&]() -> long long {
+                        unsigned int n = 0;
+                        if (nvmlDeviceGetComputeRunningProcesses(dev, &n,
+                                                                 nullptr)
+                                != NVML_ERROR_INSUFFICIENT_SIZE || n == 0)
+                            return -1;
+                        std::vector<nvmlProcessInfo_t> procs(n + 4);
+                        unsigned int cap =
+                            static_cast<unsigned int>(procs.size());
+                        if (nvmlDeviceGetComputeRunningProcesses(
+                                dev, &cap, procs.data()) != NVML_SUCCESS)
+                            return -1;
+                        const auto self_pid =
+                            static_cast<unsigned int>(::getpid());
+                        for (unsigned int k = 0; k < cap; ++k)
+                            if (procs[k].pid == self_pid &&
+                                procs[k].usedGpuMemory != ~0ull)
+                                return static_cast<long long>(
+                                    procs[k].usedGpuMemory);
+                        return -1;
+                    };
+                    if (nvml_self_baseline == 0) {
+                        const long long u = nvml_self_used();
+                        if (u >= 0)
+                            nvml_self_baseline =
+                                static_cast<std::size_t>(u) > carve
+                                    ? static_cast<std::size_t>(u) - carve
+                                    : 1;
+                    }
+                    if (carve > 0 && total_b > modeled &&
+                        free_cur + fb::kDriverFenceFloor < total_b - modeled) {
+                        ++drift_streak;
+                        if (drift_streak >= 24 && space_in_flight == 0 &&
+                            nvenc_sessions_in_use() == 0) {
+                            const std::size_t occupied =
+                                total_b > free_cur ? total_b - free_cur : 0;
+                            const std::size_t nonarena =
+                                occupied > carve + cudnn_ws_bytes_.load(
+                                                        std::memory_order_acquire)
+                                    ? occupied - carve -
+                                          cudnn_ws_bytes_.load(
+                                              std::memory_order_acquire)
+                                    : 0;
+                            const std::size_t want =
+                                std::min(nonarena, ctx_ratchet_ceiling);
+                            if (want > cuda_ctx_bytes_.load(
+                                           std::memory_order_acquire)) {
+                                spdlog::info(
+                                    "[cuda:{}] ctx-reserve ratchet: absorbing "
+                                    "{} MiB of measured first-use context "
+                                    "growth into the modeled reserve (was {} "
+                                    "MiB, ceiling {} MiB) — drift telemetry "
+                                    "now measures beyond this level",
+                                    cuda_index_, want >> 20,
+                                    cuda_ctx_bytes_.load(
+                                        std::memory_order_acquire) >> 20,
+                                    ctx_ratchet_ceiling >> 20);
+                                raise_ctx_overhead(want);
+                            }
+                            drift_streak = 0;
+                        }
+                    } else {
+                        drift_streak = 0;
+                    }
                     if (carve > 0 && total_b > modeled &&
                         free_cur + fb::kDriverFenceFloor < total_b - modeled) {
                         const auto tnow = std::chrono::steady_clock::now();
@@ -1802,42 +1902,29 @@ void Gpu::start_nvml_probe() {
                             // Split the number via NVML per-process usage so
                             // the line says which it is. A failed query
                             // reports the split as unknown.
+                            // GROWTH vs the first-cycle baseline — the old
+                            // form subtracted reserved_vram_bytes(), a MIXED
+                            // quantity whose ~620 MiB of non-attributed
+                            // driver/GSP carve does not appear in the
+                            // attributed nvml figure, so up to that much
+                            // genuine self growth printed as 0 (measured
+                            // 2026-08-26: '0' beside ~600 MiB of real
+                            // first-use context growth).
                             long long self_grow = -1;
                             {
-                                unsigned int n = 0;
-                                if (nvmlDeviceGetComputeRunningProcesses(
-                                        dev, &n, nullptr)
-                                        == NVML_ERROR_INSUFFICIENT_SIZE
-                                    && n > 0) {
-                                    std::vector<nvmlProcessInfo_t> procs(n + 4);
-                                    unsigned int cap = static_cast<unsigned int>(
-                                        procs.size());
-                                    if (nvmlDeviceGetComputeRunningProcesses(
-                                            dev, &cap, procs.data())
-                                            == NVML_SUCCESS) {
-                                        const auto self_pid =
-                                            static_cast<unsigned int>(::getpid());
-                                        for (unsigned int k = 0; k < cap; ++k) {
-                                            if (procs[k].pid != self_pid)
-                                                continue;
-                                            const unsigned long long used =
-                                                procs[k].usedGpuMemory;
-                                            if (used == ~0ull) break;
-                                            const std::size_t nonarena =
-                                                used > carve
-                                                    ? static_cast<std::size_t>(
-                                                          used) - carve
-                                                    : 0;
-                                            self_grow = nonarena >
-                                                        reserved_vram_bytes()
-                                                ? static_cast<long long>(
-                                                      (nonarena -
-                                                       reserved_vram_bytes())
-                                                      >> 20)
-                                                : 0;
-                                            break;
-                                        }
-                                    }
+                                const long long u = nvml_self_used();
+                                if (u >= 0 && nvml_self_baseline > 0) {
+                                    const std::size_t nonarena =
+                                        static_cast<std::size_t>(u) > carve
+                                            ? static_cast<std::size_t>(u) -
+                                                  carve
+                                            : 0;
+                                    self_grow =
+                                        nonarena > nvml_self_baseline
+                                            ? static_cast<long long>(
+                                                  (nonarena -
+                                                   nvml_self_baseline) >> 20)
+                                            : 0;
                                 }
                             }
                             // ERROR only when the fence is actually breached;

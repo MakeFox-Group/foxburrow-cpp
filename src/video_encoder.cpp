@@ -310,6 +310,15 @@ private:
     std::condition_variable cv_;
     int limit_ = 6;
     int in_use_ = 0;
+
+public:
+    // For the watchdog's ctx-reserve ratchet: it must only sample the card's
+    // driver-side footprint when no NVENC session's transient memory can
+    // pollute the measurement.
+    int sessions_in_use() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return in_use_;
+    }
 };
 
 struct SessionSlot {
@@ -869,6 +878,10 @@ void inspect_frames(const torch::Tensor& frames, int& layout, int64_t& height, i
 // ---------------------------------------------------------------------------
 
 bool nvenc_available() { return nvenc_api().ok; }
+
+std::size_t nvenc_sessions_in_use() {
+    return static_cast<std::size_t>(SessionGate::instance().sessions_in_use());
+}
 
 // ---------------------------------------------------------------------------
 // VideoEncoderSession — streaming encode

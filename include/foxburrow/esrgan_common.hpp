@@ -39,6 +39,11 @@ struct EsrganTiledResult {
 // `keep` is copied and the upscaler's own registry token is added, so the weights can
 // never be evicted out from under the forward. `reg` may be null / `dev` non-CUDA, in
 // which case the forward runs without OOM recovery (same as every caller did inline).
+// `self_pin`: the caller's OWN pin on slot.registry_token, if it holds one
+// (upscale op and Anima do; SDXL hires does not). The output sanity check
+// must release it before retiring a corrupt copy — CardResidency::forget()
+// declines while pins > 0, so retiring under the caller's own pin was a
+// guaranteed no-op and the "copy evicted" claim in the throw was false.
 EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
                                        Gpu* card,
                                        const UpscalerSlot& slot,
@@ -49,6 +54,7 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
                                        int tile_batch,
                                        int tile_pad,
                                        bool channels_last,
-                                       int tile_size_override = 0);
+                                       int tile_size_override = 0,
+                                       TenancyPins* self_pin = nullptr);
 
 }  // namespace foxburrow

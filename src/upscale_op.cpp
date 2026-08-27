@@ -188,7 +188,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
         device, (device.is_cuda() ? &Gpus::instance().card(device.index()) : nullptr), slot, net,
         img01, /*keep=*/{}, /*budget=*/0,
         eff_tile_batch, params.tile_pad, params.channels_last,
-        /*tile_size_override=*/tile_size);
+        /*tile_size_override=*/tile_size, /*self_pin=*/&aux_resv);
     torch::Tensor up = up_res.img01;
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard guard(device);

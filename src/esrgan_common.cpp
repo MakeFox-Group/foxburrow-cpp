@@ -2,6 +2,8 @@
 #include "foxburrow/esrgan_common.hpp"
 #include "foxburrow/gpu.hpp"
 
+#include <spdlog/spdlog.h>
+
 
 #include <algorithm>
 
@@ -17,7 +19,8 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
                                        int tile_batch,
                                        int tile_pad,
                                        bool channels_last,
-                                       int tile_size_override)
+                                       int tile_size_override,
+                                       TenancyPins* self_pin)
 {
     EsrganTiledResult out;
 
@@ -71,14 +74,25 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
         flat = in_sd > 0.05 && out_sd < 0.01;
     }
     if (nonfinite || flat) {
+        bool evicted = false;
         if (card && dev.is_cuda() && !slot.tenant.empty() &&
-            card->has_residency())
-            (void)card->retire_tenant(slot.tenant);
+            card->has_residency()) {
+            // Our own pin blocks the retire (forget() declines at pins > 0)
+            // — drop it first. The tensors stay alive through slot.net's
+            // shared_ptr; only the registry row and its slot are released.
+            if (self_pin) *self_pin = TenancyPins{};
+            evicted = card->retire_tenant(slot.tenant) > 0;
+            if (!evicted)
+                spdlog::warn("esrgan: retire_tenant('{}') evicted nothing "
+                             "(still pinned or already gone) — the corrupt "
+                             "copy may survive for the retry", slot.tenant);
+        }
         throw std::runtime_error(
             std::string("esrgan: ") +
             (nonfinite ? "non-finite output" : "flat output from textured input") +
-            " — corrupt resident weights suspected; copy evicted, retry "
-            "will reload");
+            std::string(" — corrupt resident weights suspected; ") +
+            (evicted ? "copy evicted, retry will reload"
+                     : "copy NOT evicted, retry may repeat"));
     }
     return out;
 }

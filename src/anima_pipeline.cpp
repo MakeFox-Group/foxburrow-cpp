@@ -1576,7 +1576,8 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     auto up_res = esrgan_tiled_upscale(
         dev, (dev.is_cuda() ? &Gpus::instance().card(dev.index()) : nullptr), slot, net,
         img01, /*keep=*/{}, budget,
-        /*tile_batch=*/1, /*tile_pad=*/10, /*channels_last=*/false);
+        /*tile_batch=*/1, /*tile_pad=*/10, /*channels_last=*/false,
+        /*tile_size_override=*/0, /*self_pin=*/&aux_resv);
     torch::Tensor up01 = up_res.img01;
 
     // Resize the ESRGAN result (scale·in) to the exact hires target, then back to [-1,1].

@@ -90,7 +90,10 @@ calib_load(const CalibId& id, const std::string& layout_digest, std::size_t expe
     if (!f) return std::nullopt;
     Header h{};
     f.read(reinterpret_cast<char*>(&h), sizeof(h));
-    if (!f || std::memcmp(h.magic, "FBCALIB1", 8) != 0) return std::nullopt;
+    // Compare against the struct's own default so save and load can never
+    // drift again (the FBCALIB1->2 bump updated only the writer at first —
+    // every freshly-saved file was unreadable and every load recalibrated).
+    if (!f || std::memcmp(h.magic, Header{}.magic, 8) != 0) return std::nullopt;
     // Every field is re-checked rather than trusted: this file outlives the process that
     // wrote it, and a mismatch must read as "calibrate", never as "apply anyway".
     if (h.count != expect_n) return std::nullopt;

@@ -882,14 +882,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // squeeze to the B/4 cap in one burst — 7.5 GiB of capacity handed
         // away for a ~2 GiB foreign need, minutes of decay to earn it back.
         {
-            static std::atomic<std::int64_t> last_attack_ms{0};
-            const auto now_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count();
-            auto prev = last_attack_ms.load(std::memory_order_relaxed);
+            // Per-INSTANCE (= per-device) limiter: the old function-local
+            // static was one window shared by every card in the process, so
+            // on a 9-card box simultaneous shortfalls let only one device
+            // per 250 ms attack — and, now, learn its squeeze floor.
+            const auto now_ms = steady_ms_();
+            auto prev = last_attack_ms_.load(std::memory_order_relaxed);
             if (now_ms - prev >= 250 &&
-                last_attack_ms.compare_exchange_strong(
+                last_attack_ms_.compare_exchange_strong(
                     prev, now_ms, std::memory_order_relaxed)) {
                 set_budget_squeeze(
                     squeeze_.load(std::memory_order_relaxed) +

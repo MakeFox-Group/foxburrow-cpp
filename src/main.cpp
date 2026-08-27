@@ -1402,28 +1402,36 @@ int main(int argc, char** argv) {
     // FreeMemoryCallback analysis warned about (that active-eviction callback
     // is deliberately deferred; the runner hard-evict+retry backstop covers
     // the recovery half). Registered once, globally on the allocator.
-    // Labels match what the pluggable allocator actually feeds this callback:
-    // arg2 is the FAILED ASK (observed: 40 MiB, equal to the fb-oom line's
-    // ask), and args 3/4 are the allocator's own view (va_live / committed),
-    // NOT the card — the old "device_total/device_free" labels printed
-    // free > total on maltose and sent the triage toward a phantom 10 GiB
-    // card. The driver's real numbers are queried here directly (a log-path
-    // cudaMemGetInfo is telemetry, not policy).
+    // Arg semantics depend on WHICH allocator fires the observer: arg2 is
+    // always the FAILED ASK, but args 3/4 are (va_live, committed) when the
+    // arena's throw_oom fires it, and (setMemoryFraction ceiling, real
+    // cudaMemGetInfo free) when torch's native path does (Shadow mode /
+    // uncarved devices). The old "device_total/device_free" labels asserted
+    // the native meaning universally and printed free > total on maltose
+    // (committed > va_live under lazy decommit), sending the triage toward
+    // a phantom 10 GiB card. The one number that is trustworthy on BOTH
+    // paths is the driver query made right here (log-path telemetry, not
+    // policy) — lead with it, print args 3/4 under path-qualified names.
     c10::cuda::CUDACachingAllocator::attachOutOfMemoryObserver(
-        [](int64_t device, std::size_t ask, std::size_t alloc_view_total,
-           std::size_t alloc_view_free) {
+        [](int64_t device, std::size_t ask, std::size_t obs_a3,
+           std::size_t obs_a4) {
             std::size_t drv_free = 0, drv_total = 0;
-            (void)cudaMemGetInfo(&drv_free, &drv_total);
+            if (cudaMemGetInfo(&drv_free, &drv_total) != cudaSuccess) {
+                drv_free = drv_total = 0;
+                (void)cudaGetLastError();
+            }
             spdlog::error("[cuda:{}] ALLOCATOR OOM about to throw — failed "
-                          "ask={:.0f} MiB, allocator-view={:.0f}/{:.0f} MiB, "
-                          "driver free={:.0f} of {:.0f} MiB. Admission/eviction "
-                          "failed to keep this card under budget; runner "
-                          "backstop will hard-evict + retry.",
+                          "ask={:.0f} MiB, driver free={:.0f} of {:.0f} MiB; "
+                          "observer args a3={:.0f} a4={:.0f} MiB (arena path: "
+                          "va_live/committed; native path: capped-total/"
+                          "driver-free). Admission/eviction failed to keep "
+                          "this card under budget; runner backstop will "
+                          "hard-evict + retry.",
                           device, ask / (1024.0 * 1024.0),
-                          alloc_view_free / (1024.0 * 1024.0),
-                          alloc_view_total / (1024.0 * 1024.0),
                           drv_free / (1024.0 * 1024.0),
-                          drv_total / (1024.0 * 1024.0));
+                          drv_total / (1024.0 * 1024.0),
+                          obs_a3 / (1024.0 * 1024.0),
+                          obs_a4 / (1024.0 * 1024.0));
         });
     // OomRejectionObserver's signature is
     // (device, alloc_size, total_allocated, device_total) — the last two were

@@ -159,9 +159,18 @@ public:
     // Driven ONLY by real MemCreate failures — never NVML (telemetry-only).
     void raise_squeeze_floor(std::size_t to) noexcept {
         const std::size_t v = std::min(to, budget_ / 4);
-        if (v <= squeeze_floor()) return;
-        squeeze_floor_.store(v, std::memory_order_relaxed);
+        // '<', not '<=': when squeeze is pinned at the budget_/4 cap every
+        // attack arrives with v exactly equal to the floor, and an
+        // early-return on equality would freeze the stamp — the floor would
+        // decay away after 10 quiet-stamp minutes while shortfalls were
+        // still firing, reopening a slow sawtooth of the very wall re-probe
+        // this floor exists to stop. Equality must RE-STAMP.
+        if (v < squeeze_floor()) return;
+        // Stamp before value: a reader between the two stores then sees
+        // old-floor/new-stamp (floor briefly held a touch high — harmless)
+        // instead of new-floor/old-stamp (floor spuriously over-decayed).
         squeeze_floor_stamp_ms_.store(steady_ms_(), std::memory_order_relaxed);
+        squeeze_floor_.store(v, std::memory_order_relaxed);
     }
     [[nodiscard]] std::size_t squeeze_floor() const noexcept {
         const std::size_t f = squeeze_floor_.load(std::memory_order_relaxed);
@@ -407,6 +416,7 @@ private:
     std::atomic<std::size_t> squeeze_{0};   // fence reconciliation (2.2.e)
     std::atomic<std::size_t> squeeze_floor_{0};        // learned permanent shortfall
     std::atomic<std::int64_t> squeeze_floor_stamp_ms_{0};  // last raise (steady ms)
+    std::atomic<std::int64_t> last_attack_ms_{0};      // AIMD attack rate limit (per device)
     static std::int64_t steady_ms_() noexcept {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())

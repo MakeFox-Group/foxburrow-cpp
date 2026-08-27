@@ -994,6 +994,11 @@ public:
     void set_budget_squeeze(std::size_t b) noexcept {
         space_.set_budget_squeeze(b);
     }
+    // Watchdog-side floor learning (see VmmSpace::raise_squeeze_floor): a
+    // shortfall that persists into a quiescent tick is a permanent wall.
+    void raise_squeeze_floor(std::size_t to) noexcept {
+        space_.raise_squeeze_floor(to);
+    }
 
     // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,
     // largest first (fewest tenants displaced for the room). Pinned slots are

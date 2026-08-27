@@ -914,6 +914,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 // genuine idle-time walls (ctx growth) persist and are
                 // learned. See the decay branch in gpu.cpp.
                 (void)peers_in_flight;
+            }
         }
         static std::atomic<std::uint64_t> dtrims{0};
         const auto dk = dtrims.fetch_add(1, std::memory_order_relaxed);

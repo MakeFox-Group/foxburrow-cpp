@@ -1422,6 +1422,7 @@ void Gpu::start_nvml_probe() {
         // form subtracted ~620 MiB of non-attributed driver carve from an
         // attributed-only quantity and printed 0 while we grew ~600 MiB.
         int         drift_streak        = 0;
+        int         floor_streak        = 0;   // consecutive quiescent shortfall ticks
         std::size_t ctx_ratchet_ceiling = 0;
         std::size_t nvml_self_baseline  = 0;
 
@@ -1695,15 +1696,28 @@ void Gpu::start_nvml_probe() {
                         // happened to straddle an idle tick releases too.
                         const std::size_t cur = st.budget_squeeze;
                         {
+                            // TWO consecutive quiescent ticks, not one: a
+                            // single observation can catch a transient
+                            // foreign blip that merely coincided with an
+                            // idle instant (audit MEDIUM on 5ee0fe5). With
+                            // the squeeze halving every tick, the condition
+                            // holding across two ticks means attacks are
+                            // RECURRING at idle — that is a persistent
+                            // wall, not a coincidence. The 8s recency
+                            // window covers a tick period stretched by
+                            // slow-pass driver calls under pressure.
                             const auto now_ms =
                                 std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now().time_since_epoch())
                                     .count();
-                            if (cur > st.squeeze_floor &&
+                            const bool wall_now =
+                                cur > st.squeeze_floor &&
                                 st.in_flight == 0 &&
                                 st.last_shortfall_ms > 0 &&
-                                now_ms - st.last_shortfall_ms < 6000)
+                                now_ms - st.last_shortfall_ms < 8000;
+                            if (wall_now && floor_streak >= 1)
                                 fence_ar->raise_squeeze_floor(cur);
+                            floor_streak = wall_now ? floor_streak + 1 : 0;
                         }
                         if (cur > 0)
                             fence_ar->set_budget_squeeze(cur / 2);

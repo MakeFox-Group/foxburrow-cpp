@@ -822,7 +822,6 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             res.fail = Fail::commit_oom; return res;
         }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
-        std::size_t peers_in_flight = 0;
         {
             // Ask + 256 MiB margin: one storm event buys headroom for the
             // next ~128 asks instead of every ask paying its own.
@@ -830,11 +829,6 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             (void)harvest_idle_locked_(
                 need_commit.size() + (std::size_t(256) << 20) / gran_,
                 victims);
-            // For the floor gate below: OTHER callers' bytes mid-commit
-            // right now (this call's own slice is already accounted in
-            // in_flight_bytes_, so subtract what we asked for).
-            peers_in_flight = in_flight_bytes_ > bytes
-                                  ? in_flight_bytes_ - bytes : 0;
         }
         if (victims.empty()) {
             // Same two escapes as the budget rung (see there): the pool is
@@ -913,7 +907,6 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 // flight) — self-inflicted bursts decay before an idle tick,
                 // genuine idle-time walls (ctx growth) persist and are
                 // learned. See the decay branch in gpu.cpp.
-                (void)peers_in_flight;
             }
         }
         static std::atomic<std::uint64_t> dtrims{0};

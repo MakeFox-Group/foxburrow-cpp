@@ -22,7 +22,12 @@ std::filesystem::path& dir_ref() { static std::filesystem::path d; return d; }
 // One fixed-size header, then the floats. A struct rather than JSON because this is
 // read on the load path of every promoted model and holds nothing a human edits.
 struct Header {
-    char          magic[8] = {'F','B','C','A','L','I','B','1'};
+    // '2': FBCALIB1 files can carry the 1/448 poisoned scales minted while
+    // the dynamic quantiser's no-observation sentinel was foldable into the
+    // calibration max (2026-08-23 torn-slab window) — nothing else in the
+    // key distinguishes them, so the whole generation is orphaned. They
+    // regenerate on the next calibration with the sentinel now masked.
+    char          magic[8] = {'F','B','C','A','L','I','B','2'};
     std::uint32_t count    = 0;
     std::uint32_t arch     = 0;
     std::uint64_t layout   = 0;   // low 64 bits of the layer-name digest

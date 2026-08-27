@@ -1,5 +1,6 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/esrgan_common.hpp"
+#include "foxburrow/gpu.hpp"
 
 
 #include <algorithm>
@@ -52,6 +53,32 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
         })();
     } else {
         out.img01 = rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
+    }
+
+    // OUTPUT SANITY — the self-heal bgremove got after the torn-slab
+    // incident, applied to the other victim. A torn or clobbered resident
+    // RRDBNet does not throw: it ships a structurally damaged upscale at
+    // HTTP 200, and in the enhance DAG (no base denoise — this forward IS
+    // the enhance) the 0.33 hires polish cannot repair it. Non-finite
+    // values survive the clamp (clamp propagates NaN), and a flat output
+    // from a textured input is the torn-weights signature. On either,
+    // retire the resident copy so the retry reloads from the host master.
+    const bool nonfinite = !out.img01.isfinite().all().item<bool>();
+    bool flat = false;
+    if (!nonfinite) {
+        const double in_sd  = img01.std().item<double>();
+        const double out_sd = out.img01.std().item<double>();
+        flat = in_sd > 0.05 && out_sd < 0.01;
+    }
+    if (nonfinite || flat) {
+        if (card && dev.is_cuda() && !slot.tenant.empty() &&
+            card->has_residency())
+            (void)card->retire_tenant(slot.tenant);
+        throw std::runtime_error(
+            std::string("esrgan: ") +
+            (nonfinite ? "non-finite output" : "flat output from textured input") +
+            " — corrupt resident weights suspected; copy evicted, retry "
+            "will reload");
     }
     return out;
 }

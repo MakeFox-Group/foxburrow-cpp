@@ -652,7 +652,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     acc = at::zeros({1}, q.x_scale.options());
                     act_scale_epoch_stamp_();
                 }
-                at::maximum_out(acc, acc, q.x_scale);
+                at::maximum_out(acc, acc, calib_observable_(q.x_scale));
             }
             if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
                 freeze_act_scale_from_device_();
@@ -873,7 +873,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     acc = at::zeros({1}, x.options().dtype(torch::kFloat));
                     act_scale_epoch_stamp_();
                 }
-                at::maximum_out(acc, acc, qd.scale);
+                at::maximum_out(acc, acc, calib_observable_(qd.scale));
             }
             // AUTO-FREEZE ON A FORWARD COUNT — never on the headroom value.
             //
@@ -1711,6 +1711,21 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         if (!t.defined()) return 0.0f;
         const float v = t.max().item<float>();
         return std::isfinite(v) ? v : 0.0f;
+    }
+    // A calibration OBSERVATION must be a measurement, not a synthetic. The
+    // dynamic quantiser substitutes gmax = 1.0 (scale = 1/448) when a forward
+    // held nothing finite/positive — all-zero or NaN activations, e.g. torn
+    // upstream weights. Folding that sentinel into the running max froze and
+    // PERSISTED half the layers of nine checkpoints at a hard-clipping 1/448
+    // during the 2026-08-23 torn-slab window. Mask it to the accumulator's
+    // identity (zero) device-side, no host sync. A genuine amax of exactly
+    // 1.0f is also skipped: the 8x at-use headroom and any neighbouring
+    // forward with amax != 1.0f cover that layer.
+    [[nodiscard]] static at::Tensor calib_observable_(const at::Tensor& scale) {
+        const float kSentinel =
+            1.0f / static_cast<float>(foxburrow::fp8::kE4M3Max);
+        return at::where(scale.ne(kSentinel), scale,
+                         at::zeros_like(scale));
     }
     // Copy-constructible by construction (std::function is), so Cloneable stays happy.
     std::function<void()> on_calib_frozen_;

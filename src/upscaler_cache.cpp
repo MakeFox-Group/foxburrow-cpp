@@ -318,6 +318,7 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
     const DeviceCopy copy = master->copy_on(gpu);
     out.net            = copy.as<RRDBNet>();
     out.registry_token = copy.token();
+    out.tenant         = component_tenant(name, "rrdbnet");
     return out;
 }
 

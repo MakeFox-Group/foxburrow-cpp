@@ -24,6 +24,11 @@ namespace foxburrow {
 struct UpscalerSlot {
     RRDBNet net{nullptr};                       // libtorch model
     TenantId registry_token = kNoTenant;
+    // Registry tenant name (component_tenant(name, "rrdbnet")) so the tiled
+    // forward can retire a copy whose output proves it corrupt — the same
+    // self-heal bgremove got after the torn-slab incident; without it a
+    // degraded ESRGAN ships silently at HTTP 200.
+    std::string tenant;
 };
 
 // Process-wide cache of loaded RRDBNet upscalers, indexed by stem-name

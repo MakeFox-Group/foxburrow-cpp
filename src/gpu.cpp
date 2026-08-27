@@ -1679,14 +1679,32 @@ void Gpu::start_nvml_probe() {
                         // one failure per ~5 s sustains the level). Driver
                         // free/NVML readings below remain telemetry only.
                         // The setter clamps this decay at the space's
-                        // LEARNED FLOOR (raise_squeeze_floor, stamped by the
-                        // attacks themselves), so the permanent part of the
-                        // shortfall — own first-use context growth — is not
-                        // handed back to the ledger every 30 s to be
-                        // re-discovered by another wall probe. The floor
-                        // halves per 10 min since its last raise, so truly
-                        // transient foreign pressure still releases fully.
+                        // LEARNED FLOOR. The floor is raised HERE, not by
+                        // the attacks: a wall measured at the failing
+                        // instant cannot tell self-pressure from a
+                        // permanent one (attack-path stamping pinned
+                        // sucrose at the cap via peer collisions, then
+                        // glucose at 3.7 GiB and maltose at 1.1-3.7 GiB per
+                        // card via a load's own attacks). Quiescence can:
+                        // raise the floor only when a shortfall fired
+                        // within the last tick AND nothing is mid-commit —
+                        // a self-inflicted burst is gone before an idle
+                        // tick, while the ctx-growth wall persists at idle
+                        // and is learned. The floor still halves per 10 min
+                        // since its last raise, so a transient that
+                        // happened to straddle an idle tick releases too.
                         const std::size_t cur = st.budget_squeeze;
+                        {
+                            const auto now_ms =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+                            if (cur > st.squeeze_floor &&
+                                st.in_flight == 0 &&
+                                st.last_shortfall_ms > 0 &&
+                                now_ms - st.last_shortfall_ms < 6000)
+                                fence_ar->raise_squeeze_floor(cur);
+                        }
                         if (cur > 0)
                             fence_ar->set_budget_squeeze(cur / 2);
                     }

@@ -272,6 +272,7 @@ public:
         std::size_t committed_peak    = 0;   // high-water of committed
         std::size_t budget_squeeze    = 0;   // live fence-reconciliation term
         std::size_t squeeze_floor     = 0;   // learned permanent-shortfall floor
+        std::int64_t last_shortfall_ms = 0;  // steady-clock ms of last driver attack
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
         std::size_t stash             = 0;   // ALL callers' private trim stashes

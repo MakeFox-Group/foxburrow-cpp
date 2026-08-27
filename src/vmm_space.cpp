@@ -900,21 +900,20 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 set_budget_squeeze(
                     squeeze_.load(std::memory_order_relaxed) +
                     (std::size_t(128) << 20));
-                // FLOOR ONLY FROM QUIET-TIME WALLS. A failure measured while
-                // ANOTHER caller has bytes mid-commit is (at least partly)
-                // our own transient co-tenancy — on sucrose every H3/LTX
-                // weight load empties the driver for a few seconds, and
-                // stamping the floor from the SDXL asks that collide with it
-                // ratcheted the floor to the budget/4 cap and HELD it there
-                // (each collision re-stamps at the cap, so the 10-min decay
-                // never got to run): dev=0 sat squeezed 7.7 GiB with 7.7 GiB
-                // driver-free, OOMing 12-56 MiB asks for hours. The squeeze
-                // still attacks (transient, decays in ~30 s); only the
-                // PERMANENT lesson is gated on nobody else committing.
-                if (peers_in_flight < gran_)
-                    raise_squeeze_floor(
-                        squeeze_.load(std::memory_order_relaxed));
-            }
+                // NO floor stamp here. The attack path stamped the floor
+                // twice and was wrong both times: first from peer collisions
+                // during video loads (sucrose pinned floor=cap for hours),
+                // then — with a peers-in-flight gate — from a video load's
+                // OWN ladder attacks, which have no peers by definition
+                // (glucose pinned floor=3690 MiB and refused 30 MiB asks
+                // with 3.2 GiB driver-free). The failing instant cannot
+                // distinguish self-pressure from a permanent wall. The
+                // watchdog can: it raises the floor only when a shortfall
+                // happened recently AND the space is quiescent (nothing in
+                // flight) — self-inflicted bursts decay before an idle tick,
+                // genuine idle-time walls (ctx growth) persist and are
+                // learned. See the decay branch in gpu.cpp.
+                (void)peers_in_flight;
         }
         static std::atomic<std::uint64_t> dtrims{0};
         const auto dk = dtrims.fetch_add(1, std::memory_order_relaxed);
@@ -1196,6 +1195,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.committed_peak  = committed_peak_;
     st.budget_squeeze  = squeeze_.load(std::memory_order_relaxed);
     st.squeeze_floor   = squeeze_floor();
+    st.last_shortfall_ms = last_attack_ms_.load(std::memory_order_relaxed);
     st.driver_va_calls = va_calls_.load(std::memory_order_relaxed);
     std::size_t idle = 0, pinned = 0;
     for (const auto& gr : granules_) {

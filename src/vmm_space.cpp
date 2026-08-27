@@ -822,6 +822,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             res.fail = Fail::commit_oom; return res;
         }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
+        std::size_t peers_in_flight = 0;
         {
             // Ask + 256 MiB margin: one storm event buys headroom for the
             // next ~128 asks instead of every ask paying its own.
@@ -829,6 +830,11 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             (void)harvest_idle_locked_(
                 need_commit.size() + (std::size_t(256) << 20) / gran_,
                 victims);
+            // For the floor gate below: OTHER callers' bytes mid-commit
+            // right now (this call's own slice is already accounted in
+            // in_flight_bytes_, so subtract what we asked for).
+            peers_in_flight = in_flight_bytes_ > bytes
+                                  ? in_flight_bytes_ - bytes : 0;
         }
         if (victims.empty()) {
             // Same two escapes as the budget rung (see there): the pool is
@@ -894,12 +900,20 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 set_budget_squeeze(
                     squeeze_.load(std::memory_order_relaxed) +
                     (std::size_t(128) << 20));
-                // What this failure just measured is at least partly
-                // permanent (own-context first-use growth) — hold it as a
-                // slow-decay floor so the watchdog's halving stops handing
-                // the wall back to the ledger every few seconds.
-                raise_squeeze_floor(
-                    squeeze_.load(std::memory_order_relaxed));
+                // FLOOR ONLY FROM QUIET-TIME WALLS. A failure measured while
+                // ANOTHER caller has bytes mid-commit is (at least partly)
+                // our own transient co-tenancy — on sucrose every H3/LTX
+                // weight load empties the driver for a few seconds, and
+                // stamping the floor from the SDXL asks that collide with it
+                // ratcheted the floor to the budget/4 cap and HELD it there
+                // (each collision re-stamps at the cap, so the 10-min decay
+                // never got to run): dev=0 sat squeezed 7.7 GiB with 7.7 GiB
+                // driver-free, OOMing 12-56 MiB asks for hours. The squeeze
+                // still attacks (transient, decays in ~30 s); only the
+                // PERMANENT lesson is gated on nobody else committing.
+                if (peers_in_flight < gran_)
+                    raise_squeeze_floor(
+                        squeeze_.load(std::memory_order_relaxed));
             }
         }
         static std::atomic<std::uint64_t> dtrims{0};

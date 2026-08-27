@@ -1779,7 +1779,12 @@ void Gpu::start_nvml_probe() {
                         // actually receives the memory the fence identity
                         // says it is owed.
                         fb::FbCudaAllocator::instance().emptyStockCache();
-                        {
+                        // fence_ar is nullptr on an uncarved card (carve
+                        // failure is a survived degraded mode) — and a
+                        // stock-run card is exactly the card likely to
+                        // breach the fence floor. Guard like trim_space
+                        // above does (verify audit F1/C2).
+                        if (fence_ar != nullptr) {
                             const std::size_t owed =
                                 fence_ar->space_stats().budget_squeeze;
                             if (owed > 0)

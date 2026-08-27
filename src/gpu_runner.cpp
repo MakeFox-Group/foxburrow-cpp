@@ -1155,25 +1155,28 @@ void GpuRunner::loop() {
                                       "in a sticky error state): {}", lane_.index(), te.what());
                         freed = 0;
                     }
-                } else {
-                    // STOCK + BOUNDED YIELD, never the full sweep. The full
-                    // sweep here was the fleet-wide amplifier (3M driver
-                    // calls/min, 19-32 s decodes, 2026-08-27) — but stock-
-                    // only alone starves the DRIVER-side failures this
-                    // backstop also catches (cuBLAS/cuDNN internal
-                    // cudaMallocs, cubin loads, NVENC-init phrases in
-                    // is_oom — audit findings C3/C4/C8). Arena room comes
-                    // from the hard-evict + ladder; DRIVER room comes from a
-                    // bounded this-card yield of LRU idle granules.
-                    try {
-                        fb::FbCudaAllocator::instance().emptyStockCache();
-                        if (auto* ar = fb::FbCudaAllocator::instance().arena(
-                                lane_.card().cuda_index()))
-                            (void)ar->yield_to_driver(fb::kDriverRescueBytes);
-                    } catch (const std::exception& te) {
-                        spdlog::error("[gpu-{}] OOM stock+yield drain failed: {}",
-                                      lane_.index(), te.what());
-                    }
+                }
+                // STOCK + BOUNDED YIELD on BOTH branches, never the full
+                // sweep. The full sweep here was the fleet-wide amplifier
+                // (3M driver calls/min, 19-32 s decodes, 2026-08-27) — but
+                // stock-only alone starves the DRIVER-side failures this
+                // backstop also catches (cuBLAS/cuDNN internal cudaMallocs,
+                // cubin loads, NVENC-init phrases in is_oom — audit findings
+                // C3/C4/C8). The teardown branch above frees ARENA room
+                // (retired tenants become idle granules) but hands the
+                // driver nothing, so a driver-side failure retried after
+                // teardown-only still hit the same wall (verify audit:
+                // "the quantum is never yielded on the failing path").
+                // Hoisted out of the else so the retry below is funded on
+                // every path; bounded, this card only.
+                try {
+                    fb::FbCudaAllocator::instance().emptyStockCache();
+                    if (auto* ar = fb::FbCudaAllocator::instance().arena(
+                            lane_.card().cuda_index()))
+                        (void)ar->yield_to_driver(fb::kDriverRescueBytes);
+                } catch (const std::exception& te) {
+                    spdlog::error("[gpu-{}] OOM stock+yield drain failed: {}",
+                                  lane_.index(), te.what());
                 }
                 // In-place retry after the hard-evict. Safe for atomic Jobs (their
                 // run() is self-contained/idempotent) AND for RETRIABLE stages: those

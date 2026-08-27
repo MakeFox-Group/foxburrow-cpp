@@ -966,7 +966,12 @@ std::size_t VmmSpace::harvest_idle_locked_(
 }
 
 std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
-    if (!initialised() || bytes == 0) return 0;
+    // Same non-harvest guards as trim(): no cuMem traffic while ANY device
+    // captures (a MemUnmap under a live graph capture is an invalidated
+    // graph at best), and an abandoned space has a zero-driver-calls
+    // contract (verify audit findings on 5fac31e).
+    if (!initialised() || abandoned() || capture_gate_up() || bytes == 0)
+        return 0;
     std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
     {
         std::lock_guard<std::mutex> lk(mu_);

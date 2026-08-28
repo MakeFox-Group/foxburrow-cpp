@@ -108,7 +108,14 @@ torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (auto it = input_cache_.find(input_idx); it != input_cache_.end()) {
             if (it->second.defined() && it->second.device() != dev) {
-                it->second = it->second.to(dev);
+                // GPU->GPU through the host: arena granules carry an access
+                // descriptor for their owning device only, and the prod box
+                // has no P2P between any pair, so a direct device-to-device
+                // copy fails with cudaErrorInvalidValue. Same rule as
+                // StageBus::take's migration (see the long note there).
+                it->second = (it->second.device().is_cuda() && dev.is_cuda())
+                    ? it->second.to(torch::kCPU).to(dev)
+                    : it->second.to(dev);
             }
             return it->second;   // by-value copy — safe once the lock drops
         }

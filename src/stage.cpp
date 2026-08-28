@@ -584,7 +584,30 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         // `t` still holds the SOURCE tensor if `to()` throws (the assignment
         // never happens), so putting it back is exact.
         try {
-            t = t.to(want_device, /*non_blocking=*/true);
+            // GPU->GPU GOES THROUGH THE HOST. ATen's cross-device copy
+            // (copy_device_to_device) issues a direct device-to-device
+            // memcpy, which requires peer access between the two cards.
+            // Our VMM arena maps every granule with an access descriptor
+            // for the OWNING device only (vmm_space.cpp, CUmemAccessDesc
+            // acc.location = prop.location), so a peer read of arena
+            // memory fails with cudaErrorInvalidValue — and on the 9-card
+            // prod box P2P is unavailable between EVERY pair anyway
+            // (nvidia-smi topo -p2p r: all NS/CNS/TNS), so there is no
+            // peer path to grant. Measured 2026-08-28: 257 'CUDA error:
+            // invalid argument' failures in one maltose boot, every one a
+            // cross-card stage handoff (anima_dit_sample on cuda:3 ->
+            // anima_vae_decode on cuda:0).
+            //
+            // Staging through pinned-free host memory costs one D2H + one
+            // H2D on a path that only fires when the scheduler moved the
+            // job to another card — the same round trip evacuate_to_host
+            // already pays deliberately for host limbo.
+            if (t.device().is_cuda() && want_device.is_cuda()) {
+                t = t.to(torch::kCPU, /*non_blocking=*/false)
+                     .to(want_device, /*non_blocking=*/true);
+            } else {
+                t = t.to(want_device, /*non_blocking=*/true);
+            }
             if (want_device.is_cuda()) {
                 c10::cuda::CUDAGuard g(want_device);
                 at::cuda::getCurrentCUDAStream(want_device.index()).synchronize();

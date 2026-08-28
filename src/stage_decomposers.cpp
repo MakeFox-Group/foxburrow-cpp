@@ -3099,6 +3099,16 @@ public:
         declare_input(wave);
     }
     StageRole role() const override { return StageRole::TailDrain; }
+    // OOM-RETRIABLE, same rationale as LtxEncodeVideoStage: NVENC's session,
+    // DPB and NV12 surface come from the DRIVER pool, and the runner's
+    // backstop (stock drain + bounded yield_to_driver) hands the driver
+    // exactly what NVENC draws from — so an in-place retry genuinely can
+    // succeed, and the video-OOM reclaim ladder (which requires a retriable
+    // video stage) applies. Without this an H3 encode OOM failed the WHOLE
+    // job and re-ran text-encode + 40 sampling steps from scratch.
+    // Inputs move to take_or_cached so a retry reuses the already-decoded
+    // clip AND wave instead of re-taking two consumed bus slots.
+    bool retriable() const override { return true; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // NVENC ALLOCATES OUTSIDE THE TORCH CACHING ALLOCATOR, so none of this is
         // visible to the ledger unless the stage declares it: the NV12 input
@@ -3131,8 +3141,8 @@ public:
             g.device(), "h3", "encode_video", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0);
 
-        auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
-        auto wave = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
+        auto clip = take_or_cached(bus, 0, g.device());
+        auto wave = take_or_cached(bus, 1, g.device());
         JobResult r;
         r.content_type = "video/mp4";
         r.bytes = pipe->stage_encode_video(req, geo_, clip, wave);

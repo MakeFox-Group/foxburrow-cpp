@@ -147,14 +147,32 @@ if(NOT DEFINED Torch_DIR)
         set(Torch_DIR "$ENV{HOME}/libtorch/share/cmake/Torch")
     endif()
 endif()
-# NOTE: the -gencode flags our .cu files are built with come from libtorch, not
-# from CMAKE_CUDA_ARCHITECTURES above. With TORCH_CUDA_ARCH_LIST unset, libtorch
-# auto-detects the GPUs present in the BUILD machine — which is what we want, so
-# each burrow builds for its own cards. The consequence to remember: a card added
-# after the last configure is not covered until the burrow is re-configured and
-# rebuilt on that machine. Set TORCH_CUDA_ARCH_LIST in the environment to
-# override (e.g. "8.6;8.9;12.0+PTX") when cross-building for other hosts.
+# NOTE (CORRECTED 2026-08-28): find_package(Torch) forces
+# CMAKE_CUDA_ARCHITECTURES to OFF and injects its OWN auto-detected -gencode
+# flags into CMAKE_CUDA_FLAGS, so the list set above was INERT — every .cu got
+# only the arches of whatever cards sat in the box at first configure, cached
+# forever as CUDA_GPU_DETECT_OUTPUT (a later `cmake --build` never re-probes).
+#
+# "Each burrow builds for its own cards" was the stated intent, but the fleet
+# does not work that way: the deploy recipe SCPs ONE binary built on glucose
+# (a single cc12.0 5090) to every host. Measured on glucose 2026-08-28: every
+# kernel compiled `-gencode arch=compute_120,code=sm_120` and nothing else —
+# so on maltose's cc8.6 3090 Ti and cc8.9 4070-class cards our kernels have no
+# executable image at all. That is the "no kernel image is available" errors
+# (46 in one 6 h maltose window, exclusively on the non-Blackwell cards) and
+# the long-standing "fp8 warm-up fails on 6/9 maltose cards" mystery.
+#
+# Reassert the list AFTER Torch has had its say, stripping the injected
+# -gencode tokens first — the same mechanism src/sage/sage3/CMakeLists.txt
+# already uses for its own target, lifted to cover every CUDA target here.
+# TORCH_CUDA_ARCH_LIST still wins when explicitly set, for cross-builds.
 find_package(Torch REQUIRED)
+
+if(NOT DEFINED CACHE{TORCH_CUDA_ARCH_LIST} AND NOT DEFINED ENV{TORCH_CUDA_ARCH_LIST})
+    string(REGEX REPLACE "-gencode[= ]arch=[^ ]+" "" CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")
+    set(CMAKE_CUDA_ARCHITECTURES 86-real 89-real 120-real 120-virtual)
+    message(STATUS "CUDA archs reasserted after Torch: ${CMAKE_CUDA_ARCHITECTURES}")
+endif()
 
 # SAY IT HERE, not 200 compiler errors later. Building against < 2.13 fails in
 # cuda_allocator.hpp ("marked override, but does not override") and, because

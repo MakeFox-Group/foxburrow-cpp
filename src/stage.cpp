@@ -603,8 +603,19 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
             // job to another card — the same round trip evacuate_to_host
             // already pays deliberately for host limbo.
             if (t.device().is_cuda() && want_device.is_cuda()) {
-                t = t.to(torch::kCPU, /*non_blocking=*/false)
-                     .to(want_device, /*non_blocking=*/true);
+                // PINNED staging buffer, not pageable. The clip tensors that
+                // cross cards are 1.6-2.8 GiB (h3/ltx fp32 RGB); a pageable
+                // round trip runs far under the 13.87 GB/s this fleet
+                // actually achieves on pinned transfers, and the D2H is
+                // synchronous, so the destination lane's runner thread eats
+                // the whole difference. empty_strided_cpu with a pinned
+                // allocator gives us one throwaway page-locked buffer for
+                // the hop; it frees with the temporary.
+                auto host = at::empty_strided(
+                    t.sizes(), t.strides(),
+                    t.options().device(torch::kCPU).pinned_memory(true));
+                host.copy_(t, /*non_blocking=*/false);
+                t = host.to(want_device, /*non_blocking=*/true);
             } else {
                 t = t.to(want_device, /*non_blocking=*/true);
             }

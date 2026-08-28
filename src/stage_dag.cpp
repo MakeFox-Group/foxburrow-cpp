@@ -1,5 +1,8 @@
 #include "foxburrow/stage.hpp"
 
+#include <ATen/cuda/CUDAContext.h>   // source-stream drain before a cross-card D2H
+#include <c10/cuda/CUDAGuard.h>
+
 namespace foxburrow {
 
 Stage::Stage(JobId job_id, OpTag op_tag,
@@ -113,9 +116,27 @@ torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
                 // has no P2P between any pair, so a direct device-to-device
                 // copy fails with cudaErrorInvalidValue. Same rule as
                 // StageBus::take's migration (see the long note there).
-                it->second = (it->second.device().is_cuda() && dev.is_cuda())
-                    ? it->second.to(torch::kCPU).to(dev)
-                    : it->second.to(dev);
+                //
+                // SOURCE-DEVICE DRAIN before the D2H. StageBus::take fences
+                // this handoff on the producer's recorded event (both
+                // streams) after cross-card reads returned half-written
+                // latents; this path has no event to block on — the cache
+                // holds a bare tensor, not the bus slot. Until c8ab976 the
+                // copy always threw before reaching the GPU, so the gap was
+                // never exercised; now that it succeeds, drain the SOURCE
+                // card's stream so the D2H cannot read kernels still in
+                // flight. It fires only on a cross-card retry, where the
+                // job has already paid an OOM teardown.
+                if (it->second.device().is_cuda() && dev.is_cuda()) {
+                    const auto src = it->second.device();
+                    {
+                        c10::cuda::CUDAGuard g(src);
+                        at::cuda::getCurrentCUDAStream(src.index()).synchronize();
+                    }
+                    it->second = it->second.to(torch::kCPU).to(dev);
+                } else {
+                    it->second = it->second.to(dev);
+                }
             }
             return it->second;   // by-value copy — safe once the lock drops
         }

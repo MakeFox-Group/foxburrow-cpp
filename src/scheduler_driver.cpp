@@ -1490,24 +1490,39 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // if this were to cover every lane the stage would sit pooled forever
         // instead of failing. Single-card burrows (sucrose) and the case where a
         // stage has already OOM'd everywhere therefore keep today's behaviour.
+        std::set<int> oom_lanes;
         if (const auto oomed = ps.stage->oom_devices(); !oomed.empty()) {
-            std::set<int> oom_lanes;
-            std::size_t online = 0;
             for (std::size_t bg = 0; bg < active_job_.size(); ++bg) {
                 const auto& c =
                     foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card();
                 if (c.power_status() != foxburrow::Gpu::Power::Online) continue;
-                ++online;
                 if (oomed.count(c.cuda_index())) oom_lanes.insert(static_cast<int>(bg));
             }
-            if (!oom_lanes.empty() && oom_lanes.size() < online) {
-                blocked.insert(oom_lanes.begin(), oom_lanes.end());
-                spdlog::debug("scheduler: stage {} avoiding {} lane(s) that OOM'd it",
-                              ps.stage->id(), oom_lanes.size());
-            }
         }
-        auto decision = scheduler_.place(*ps.stage, blocked);
+        std::set<int> blocked_pref = blocked;
+        blocked_pref.insert(oom_lanes.begin(), oom_lanes.end());
+        auto decision = scheduler_.place(*ps.stage, blocked_pref);
         auto* pl = std::get_if<Placement>(&decision);
+        if (!pl && !oom_lanes.empty()) {
+            // PREFERENCE, NOT A CONSTRAINT. Counting online lanes to decide
+            // whether the exclusion is safe was wrong: eligibility is per
+            // family, not per host. Exactly one maltose card allows ltx (the
+            // other eight deny the capability) and lactose is the same shape,
+            // so excluding the OOM'd card there leaves ZERO eligible lanes —
+            // and a blocked lane rejects TRANSIENTLY, so the stage would sit
+            // Pooled forever, never running and never failing, until the stall
+            // reaper took it. Re-placing without the exclusion is the only
+            // formulation that cannot wedge whatever the capability map says:
+            // worst case we land exactly where today's code would have.
+            decision = scheduler_.place(*ps.stage, blocked);
+            pl = std::get_if<Placement>(&decision);
+            if (pl)
+                spdlog::info("scheduler: stage {} had to return to a card that OOM'd it "
+                             "— no other eligible lane", ps.stage->id());
+        } else if (pl && !oom_lanes.empty()) {
+            spdlog::info("scheduler: stage {} placed off {} lane(s) that OOM'd it",
+                         ps.stage->id(), oom_lanes.size());
+        }
         if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) {
             // A pooled (head/denoise) stage place() rejects is EITHER transient (best GPU busy right now →
             // leave it Pooled, re-evaluated next tick when a card frees) OR structural (won't fit on ANY

@@ -370,8 +370,29 @@ private:
     // unquarantined, per-granule) granules: mark them unmapped and hand back
     // their (va, handle) pairs for the CALLER to cuMemUnmap outside mu_.
     // The in-alloc self-trim rung (2.5.d "trim own pool") and nothing else.
+    //
+    // [ex_lo, ex_hi) is a half-open VA range the scan SKIPS; pass 0,0 for no
+    // exclusion. It exists for exactly one caller: alloc()'s budget rung,
+    // which harvests while holding its OWN retry window pinned by
+    // unwind_locked(keep_va=true). unwind_locked drops refs but deliberately
+    // does NOT restamp gr.lru (only release_span does, at the "gr.lru =
+    // ++lru_clock_" line), so the caller's own just-unwound span granules
+    // carry the OLDEST stamps on the card and this oldest-first scan
+    // cannibalises them first. The retry then re-classifies them as unmapped,
+    // need_commit GROWS, and the stash sized from the previous need_commit no
+    // longer covers it — the "refused 76 MiB over, forever" shape, papered
+    // over today by the rung's 256 MiB pooled margin. Measured on maltose
+    // 2026-08-28 (boot 21:14, 82,177 rung entries in 124 min): "dev=4 budget
+    // self-trim: 177 granule(s) harvested for a 87 MiB ask — 38 released, 11
+    // stashed, 128 pooled" — an 87 MiB ask is 44 granules of which only 11
+    // needed commit, i.e. 33 were already mapped, ref-dropped by the unwind,
+    // and squarely in the harvest's oldest-first head. Excluding the window
+    // makes need_commit stable across the retry, which makes need_new
+    // provably 0 whenever the stash covered, which is what makes trim ->
+    // stash -> retry a ONE-round operation.
     std::size_t harvest_idle_locked_(
         std::size_t granules,
+        std::uintptr_t ex_lo, std::uintptr_t ex_hi,
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
 

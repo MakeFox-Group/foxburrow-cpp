@@ -290,10 +290,31 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     const auto wait_for_idle = [&]() noexcept -> bool {
         if (capture_gate_up() || idle_waits >= 6) return false;
         ++idle_waits;
-        std::unique_lock<std::mutex> lk(mu_);
-        const std::uint64_t e0 = idle_epoch_;
-        (void)idle_cv_.wait_for(lk, std::chrono::milliseconds(500),
-                                [&] { return idle_epoch_ != e0; });
+        bool woke = false;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            const std::uint64_t e0 = idle_epoch_;
+            woke = idle_cv_.wait_for(lk, std::chrono::milliseconds(500),
+                                     [&] { return idle_epoch_ != e0; });
+        }
+        // INSTRUMENTATION ONLY — no behaviour change (2026-08-28). Today only
+        // the TERMINAL rungs log, so the population that matters most is
+        // invisible: asks that sleep here one to six times and then SUCCEED.
+        // Those are the only mechanism in this ladder with the right
+        // magnitude for maltose's +1700 ms VAE-decode gap (each turn is a
+        // 500 ms quantum; the gap is ~3.4 quanta), and no counter in the
+        // process can currently confirm or refute it — the 16 "no idle
+        // granule" lines per boot are only the asks that spent all six.
+        // Rate-limited with this file's usual 1-in-256 idiom, emitted with
+        // mu_ already released.
+        static std::atomic<std::uint64_t> n{0};
+        const auto k = n.fetch_add(1, std::memory_order_relaxed);
+        if (k < 16 || (k & 0xFFu) == 0)
+            spdlog::info("[vmm] dev={} idle-wait #{} of 6 for a {} MiB ask — "
+                         "{} (occurrence {})",
+                         device_, idle_waits, bytes >> 20,
+                         woke ? "woke on a real free" : "timed out at 500 ms",
+                         k + 1);
         return true;
     };
 
@@ -590,11 +611,44 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // self-trim events grinding 516k granules through release/recommit
         // in four minutes, because an eviction leaves its granules
         // committed-IDLE and every next ask paid the ledger down one ask
-        // at a time). Take the whole ledger overshoot plus the ask plus a
-        // 256 MiB margin in ONE harvest: the overshoot part is RELEASED
-        // (total driver-held must genuinely drop below eff_budget), the
-        // rest is POOLED so the ask and its successors remap at one call
-        // per granule instead of create+map.
+        // at a time). ONE harvest funds the ask plus a 256 MiB pooled
+        // margin, so the ask and its successors remap at one call per
+        // granule instead of create+map.
+        //
+        // RE-PLACEMENT IS NOT NEW PHYSICAL, so this rung RELEASES only the
+        // ledger's genuine excess and never the ask. Proof, from the budget
+        // check above (it is guarded by "need_new_bytes > 0 &&", and
+        // need_new = need_bytes - stash_cover - pool_can_cover):
+        //
+        //   RELEASE a victim -> committed -= gran, so held -= gran.
+        //   STASH   a victim -> committed -= gran, stash_outstanding += gran,
+        //                       so held is UNCHANGED, but stash_cover
+        //                       += gran, so need_new -= gran.
+        //   POOL    a victim -> committed -= gran, pool += gran, so held is
+        //                       UNCHANGED, but pool_can_cover += gran, so
+        //                       need_new -= gran.
+        //
+        // All three move (held + need_new) down by exactly one granule. The
+        // release therefore contributes NOTHING to this ask's progress that
+        // stashing or pooling does not contribute more cheaply — it merely
+        // guarantees a matching MemCreate later for the same bytes. Sizing
+        // the overshoot as held + ask + 64 MiB made every ask on a card
+        // parked at its ceiling hand ~ask+64 MiB back to the driver and take
+        // it straight back: measured on maltose 2026-08-28 (boot 21:14,
+        // 82,177 rung entries in 124 min = 11/s process-wide across 9 cards)
+        // as lines like "dev=4 ... 177 granule(s) harvested for a 87 MiB ask
+        // — 38 released, 11 stashed, 128 pooled" and, on a thin idle set,
+        // "dev=5 ... 29 granule(s) harvested for a 288 MiB ask — 29
+        // released, 0 stashed, 0 pooled", where the release slice consumed
+        // the entire harvest and the ask funded nothing of itself at all.
+        // Glucose runs the same rung 29,697 times per boot with the same
+        // shape ("332 harvested ... 237 released, 95 stashed, 0 pooled").
+        //
+        // held > eff is now the ONLY authority to release, and it is
+        // non-zero exactly when the squeeze rose under an already-admitted
+        // footprint — memory that genuinely must go back. That case still
+        // converges in one rung, and it converges more precisely than
+        // before because it releases the excess and not a byte more.
         std::size_t overshoot_g = 0;
         std::size_t need_g      = 0;
         {
@@ -608,22 +662,29 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             const std::size_t held =
                 committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
                 stash_outstanding_.load(std::memory_order_relaxed);
-            // The overshoot must cover the ASK too: releasing exactly
-            // held - eff leaves the sum AT eff, and the retry's need_new
-            // then overshoots by itself — measured live as "BUDGET after 2
-            // self-trims ... need_new=80" refused 76 MiB over, forever.
-            // 64 MiB slack absorbs squeeze movement between attempts.
-            const std::size_t must_drop =
-                held + need_new_bytes + (std::size_t(64) << 20);
-            overshoot_g = must_drop > eff
-                              ? (must_drop - eff + gran_ - 1) / gran_ : 0;
+            overshoot_g = held > eff ? (held - eff + gran_ - 1) / gran_ : 0;
+            // UNCHANGED, deliberately: the 256 MiB pooled margin is
+            // pre-existing (098f5c8) and load-bearing — it is what lets the
+            // NEXT ask of this shape find pool_can_cover >= need_bytes and
+            // skip this rung entirely. Re-tuning it is a separate change
+            // that needs its own measurement, not a rider on a release fix.
             need_g = (need_new_bytes + gran_ - 1) / gran_ +
                      (std::size_t(256) << 20) / gran_;
         }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            (void)harvest_idle_locked_(overshoot_g + need_g, victims);
+            // EXCLUDE OUR OWN PINNED RETRY WINDOW (see harvest_idle_locked_'s
+            // header comment). have_kept is always true here: the budget
+            // check reached this rung through unwind_locked(keep_va=true).
+            // The range is granule-aligned outward so a boundary granule
+            // half-covered by the window is protected too.
+            const std::uintptr_t ex_lo =
+                have_kept ? (kept_span.base & ~(gran_ - 1)) : 0;
+            const std::uintptr_t ex_hi =
+                have_kept ? align_up_(kept_span.end(), gran_) : 0;
+            (void)harvest_idle_locked_(overshoot_g + need_g, ex_lo, ex_hi,
+                                       victims);
         }
         if (victims.empty()) {
             // Zero idle is usually a WINDOW, not a state: mid-stage every
@@ -661,11 +722,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             res.fail = Fail::commit_oom;
             return res;
         }
-        // The overshoot slice is RELEASED (committed+pool must genuinely
-        // drop below eff_budget — pooling is invariant in that sum). The
-        // ask's own slice goes to the PRIVATE STASH — pooling it lost the
-        // race to peer commit storms (see the stash comment above) — and
-        // only the remainder is POOLED for peers' one-call remaps.
+        // The overshoot slice — the ledger's GENUINE excess only, normally
+        // zero — is RELEASED. The ask's own slice goes to the PRIVATE STASH
+        // (pooling it lost the race to peer commit storms; see the stash
+        // comment above), and the remainder is POOLED for peers' one-call
+        // remaps. Disposition order is unchanged: with overshoot_g at its
+        // steady-state 0 the release branch is dead and every victim flows
+        // to the stash and then the pool, so `released` in the log line
+        // below is now the deploy's own verification signal.
         std::size_t released = 0, stashed = 0;
         const std::size_t stash_want = need_commit.size();
         for (const auto& [va, h] : victims) {
@@ -689,9 +753,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (k < 16 || (k & 0xFFu) == 0)
             spdlog::info("[vmm] dev={} budget self-trim: {} granule(s) "
                          "harvested for a {} MiB ask — {} released, {} "
-                         "stashed, {} pooled (occurrence {})",
+                         "stashed of {} wanted, {} pooled (occurrence {})",
                          device_, victims.size(), bytes >> 20, released,
-                         stashed, victims.size() - released - stashed, k + 1);
+                         stashed, stash_want,
+                         victims.size() - released - stashed, k + 1);
         ++trim_attempts;
         continue;   // retry the whole attempt
     }
@@ -826,9 +891,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // Ask + 256 MiB margin: one storm event buys headroom for the
             // next ~128 asks instead of every ask paying its own.
             std::lock_guard<std::mutex> lk(mu_);
+            // NO exclusion here (0,0), deliberately: the DRIVER refused. A
+            // real shortfall outranks our own latency, so this rung stays
+            // free to take any idle granule on the card, our own window's
+            // included — exactly today's behaviour.
             (void)harvest_idle_locked_(
                 need_commit.size() + (std::size_t(256) << 20) / gran_,
-                victims);
+                0, 0, victims);
         }
         if (victims.empty()) {
             // Same two escapes as the budget rung (see there): the pool is
@@ -930,12 +999,16 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
 
 std::size_t VmmSpace::harvest_idle_locked_(
     std::size_t granules,
+    std::uintptr_t ex_lo, std::uintptr_t ex_hi,
     std::vector<std::pair<std::uintptr_t,
                           CUmemGenericAllocationHandle>>& out) noexcept {
     // Oldest-first over every idle candidate, one pass: collect, order by
     // LRU stamp, take the head. Candidates are ref==0 MAPPED per-granule
     // granules with no pins and no quarantine — the same exclusion set trim
-    // honours (2.6.c).
+    // honours (2.6.c) — MINUS the caller's own pinned retry window (see the
+    // header): those granules are idle only because the caller unwound to
+    // come here, and tearing them down grows the very need_commit the
+    // harvest is funding.
     struct Cand { std::uint64_t lru; std::size_t gi; std::uintptr_t va; };
     std::vector<Cand> cands;
     for (std::size_t ci = 0; ci < chunks_.size(); ++ci) {
@@ -946,8 +1019,9 @@ std::size_t VmmSpace::harvest_idle_locked_(
             if (gr.state != GState::mapped || gr.refs != 0 ||
                 gr.pins != 0 || gr.quarantined || gr.large)
                 continue;
-            cands.push_back({gr.lru, base + k,
-                             chunks_[ci].base + k * gran_});
+            const std::uintptr_t va = chunks_[ci].base + k * gran_;
+            if (ex_hi > ex_lo && va >= ex_lo && va < ex_hi) continue;
+            cands.push_back({gr.lru, base + k, va});
         }
     }
     if (cands.empty()) return 0;
@@ -975,7 +1049,9 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        (void)harvest_idle_locked_((bytes + gran_ - 1) / gran_, victims);
+        // No exclusion (0,0): this is demand-driven rescue for an
+        // out-of-arena consumer, and it has no retry window of its own.
+        (void)harvest_idle_locked_((bytes + gran_ - 1) / gran_, 0, 0, victims);
     }
     if (victims.empty()) return 0;
     // Unmap + release OUTSIDE mu_ (the MemRelease-under-lock audit rule).

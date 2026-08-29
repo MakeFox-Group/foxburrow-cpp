@@ -631,8 +631,15 @@ Arena::LayoutView Arena::layout_view() const {
 
     std::lock_guard<std::mutex> lk(mu_);
     v.arena        = span_;
-    v.admissible   = st.budget > st.va_live + pending_bytes_
-                        ? st.budget - st.va_live - pending_bytes_ : 0;
+    // Same squeeze subtraction admissible_bytes() makes — this feeds
+    // /api/v1/vram/map, so without it every capacity dashboard reports room
+    // the allocator will not hand out.
+    {
+        const std::size_t eff =
+            st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
+        v.admissible = eff > st.va_live + pending_bytes_
+                          ? eff - st.va_live - pending_bytes_ : 0;
+    }
     v.pending_free = pending_bytes_;
     v.poisoned     = poisoned_bytes_ + st.quarantined;
     v.max_contiguous = space_.servable_now();

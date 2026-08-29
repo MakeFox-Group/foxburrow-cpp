@@ -280,6 +280,17 @@ public:
     // pageable, and there is no per-model pinned allocation at all.)
     [[nodiscard]] virtual std::size_t host_bytes() const noexcept = 0;
 
+    // NUMA node this master's host bytes physically live on, or -1 when it has
+    // no master yet / the box is not NUMA / the loader was unbound. First-touch
+    // put them there; nothing migrates them afterwards, because they are pinned.
+    //
+    // The host pool needs this to evict the RIGHT bytes: on a multi-node box a
+    // single flat budget lets one node fill while the LRU happily evicts
+    // masters from another, freeing nothing where the pressure actually is.
+    // -1 by default: a model with no host master has no node to be charged to,
+    // and the pool's per-node accounting simply skips it. Model overrides.
+    [[nodiscard]] virtual int host_node() const noexcept { return -1; }
+
     // Does this model BLOCK-STREAM its weights rather than hold them all
     // resident? (LTX DiT, Wan, Flux2/Z-Image DiT + Qwen3.)
     //
@@ -716,6 +727,16 @@ public:
     [[nodiscard]] std::size_t host_bytes() const noexcept override {
         const auto m = master();
         return m ? m->bytes() : 0;
+    }
+
+    // The NUMA node these host bytes physically sit on. First-touch put them
+    // there when the loading GpuRunner read the file, and pinned pages never
+    // migrate afterwards, so this is stable for the master's whole life.
+    // The host pool charges its per-node ceiling against this — see
+    // ModelPool::resident_bytes_on_node_locked_.
+    [[nodiscard]] int host_node() const noexcept override {
+        const auto m = master();
+        return m ? m->home_node() : -1;
     }
 
     // Enumerate the host ALLOCATIONS this master keeps alive, by identity.

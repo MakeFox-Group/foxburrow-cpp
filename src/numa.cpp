@@ -142,6 +142,30 @@ int current_node() {
     return node_of_cpu(cpu);
 }
 
+std::size_t node_memory_bytes(int node) {
+    if (node < 0) return 0;
+    // "Node 1 MemTotal:       264226896 kB" — take the field after the colon.
+    std::ifstream f(std::filesystem::path(kSysNodeDir) /
+                    ("node" + std::to_string(node)) / "meminfo");
+    if (!f) return 0;
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto mt = line.find("MemTotal:");
+        if (mt == std::string::npos) continue;
+        std::istringstream is(line.substr(mt + std::strlen("MemTotal:")));
+        unsigned long long kb = 0;
+        if (!(is >> kb)) return 0;
+        return static_cast<std::size_t>(kb) * 1024ULL;
+    }
+    return 0;
+}
+
+std::size_t total_node_memory_bytes() {
+    std::size_t n = 0;
+    for (int node : active_nodes()) n += node_memory_bytes(node);
+    return n;
+}
+
 bool unbind_thread() {
     cpu_set_t set;
     CPU_ZERO(&set);

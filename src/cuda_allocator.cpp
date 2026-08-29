@@ -316,7 +316,17 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                static_cast<int64_t>(st.committed));
         } catch (...) { /* an observer must never mask the OOM */ }
     }
-    const auto observed = st.budget > st.va_live ? st.budget - st.va_live : 0;
+    // SQUEEZE-ADJUSTED, like Arena::admissible_bytes(). This string is the
+    // first thing anyone reads after an OOM, and answering from the raw budget
+    // is what made the last incident look impossible: it printed "1187 MiB
+    // admissible" beside "driver free 215 MiB" on a card whose squeeze was
+    // 1183 MiB, so the honest figure was 5 MiB. A diagnostic that disagrees
+    // with the gate it is describing sends the next reader hunting the wrong
+    // bug — see the alloc paths in vmm_space.cpp, which spend budget-squeeze.
+    const auto eff_budget =
+        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
+    const auto observed =
+        eff_budget > st.va_live ? eff_budget - st.va_live : 0;
     c10::reportOutOfMemoryToProfiler(
         static_cast<int64_t>(n), st.va_live, st.committed,
         c10::Device(c10::DeviceType::CUDA, static_cast<c10::DeviceIndex>(dev)));

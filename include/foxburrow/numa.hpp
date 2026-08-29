@@ -52,4 +52,19 @@ int         current_node();
 // NUMA node owning CPU `cpu` (scan of node cpulists), or -1 if unknown.
 int         node_of_cpu(int cpu);
 
+// PHYSICAL MEMORY behind `node`, from /sys/.../node<N>/meminfo MemTotal.
+// 0 if it cannot be read.
+//
+// Needed because NODES ARE NOT EQUAL and sizing a host pool as if they were
+// is how maltose wedged: 528 GB on node 0, 264 GB on node 1, five GPUs on
+// each. A master is first-touched by the GpuRunner that loads it, so half the
+// pool wants to live on the half-sized node. A 590 GiB pool therefore asked
+// ~295 GiB of a 264 GB node, node 1 ran out, and because pinned pages are
+// immovable kcompactd1 burned 40% of a core against 29.9 BILLION failed page
+// migrations while every host allocation touching that node stalled.
+std::size_t node_memory_bytes(int node);
+
+// Sum of node_memory_bytes over active_nodes(). 0 if unknown.
+std::size_t total_node_memory_bytes();
+
 }  // namespace foxburrow::numa

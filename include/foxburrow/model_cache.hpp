@@ -191,8 +191,13 @@ public:
     void set_priority_lookup(std::function<double(ModelType)> f);
 
 private:
+    // `node`: the NUMA node the incoming master will land on (first-touch, so
+    // the producing thread's node), or -1 when unknown / single-node. Relieving
+    // the FLAT budget alone is not enough on a multi-node box: the bytes about
+    // to be pinned land on one specific node, and evicting a master that lives
+    // on a different one frees nothing where the pressure is.
     void evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&,
-                       const ContentKey* keep = nullptr);
+                       const ContentKey* keep = nullptr, int node = -1);
     void touch_lru_(const ContentKey&);
 
     PoolId      id_;
@@ -216,6 +221,31 @@ private:
     // Summed live under mu_. Entries number in the tens and host_bytes() is a
     // load, so this is cheap and, unlike a counter, cannot drift.
     [[nodiscard]] std::size_t resident_bytes_locked_() const;
+
+    // Same sum, restricted to masters whose host bytes live on `node`.
+    [[nodiscard]] std::size_t resident_bytes_on_node_locked_(int node) const;
+
+    // PER-NODE CEILING, or 0 when this box has one node (then the flat budget
+    // is the whole truth and every node path below is inert).
+    //
+    // NODES ARE NOT EQUAL, and a flat pool budget silently assumes they are.
+    // Maltose: 528 GB on node 0, 264 GB on node 1, five GPUs on each. A master
+    // is first-touched by the GpuRunner that loads it, so ~half a 590 GiB pool
+    // wanted to live on a 264 GB node. Node 1 exhausted, and because the pages
+    // are pinned they are immovable: kcompactd1 burned 40% of a core against
+    // 29.9 billion failed migrations while every host allocation touching that
+    // node stalled. Small GPU stages went 10-15x slower than the same work on
+    // a healthy host — a VAE decode at 5885 ms against glucose's 398 ms.
+    //
+    // The global LRU could not fix it: evicting a node-0 master frees nothing
+    // on node 1. Pressure has to be measured and relieved PER NODE.
+    //
+    // Derived from each node's real MemTotal, never a constant — see
+    // no-guessed-sizes. Returns 0 for an unknown node so callers fall back to
+    // the flat budget alone.
+    [[nodiscard]] std::size_t node_ceiling_(int node) const;
+    // node -> ceiling bytes. Empty on single-node boxes.
+    std::unordered_map<int, std::size_t> node_ceilings_;
 
     // Bytes PROMISED to producers that have not inserted yet. Counted against
     // the budget alongside the resident sum so concurrent cold produces of

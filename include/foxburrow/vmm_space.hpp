@@ -219,7 +219,30 @@ public:
     [[nodiscard]] std::size_t floor_cap() const noexcept {
         const std::size_t hw = phys_granted_hw_.load(std::memory_order_relaxed);
         if (hw == 0) return budget_ / 4;              // no evidence yet
-        return budget_ > hw ? budget_ - hw : 0;
+        const std::size_t measured = budget_ > hw ? budget_ - hw : 0;
+        // NEVER BELOW THE OUT-OF-ARENA RESERVE.
+        //
+        // `budget_ - granted` bounds what the driver will serve THIS SPACE.
+        // It says nothing about the other consumers inside the same process —
+        // cuBLAS/cuDNN workspaces, NVENC sessions, cubin loads — which
+        // allocate through the driver directly and are invisible to this
+        // ledger. The floor was inadvertently reserving room for them, and
+        // capping it purely on arena evidence starved them: within twenty
+        // minutes of the first deploy glucose drove granted to 30,714 of a
+        // 31,058 MiB budget, the cap collapsed to 344 MiB, committed reached
+        // 30,330 MiB and driver-free hit 1 MiB, and cuBLAS's INTERNAL
+        // cudaMalloc failed -- CUBLAS_STATUS_INTERNAL_ERROR twice, recovered
+        // only by falling back to the unfused path. Zero such errors in the
+        // preceding boot.
+        //
+        // kDriverRescueBytes (cuda_arena.hpp) is this process's already-
+        // measured figure for that class: "NVENC session class ~512 MiB --
+        // the encoder valve's measured threshold; cuBLAS/cuDNN workspace
+        // class sits below it". Restated here rather than included because
+        // cuda_arena.hpp includes THIS header, not the other way round; if
+        // that figure is ever re-measured, both must move together.
+        constexpr std::size_t kOutOfArenaReserve = 512ull << 20;
+        return std::max(measured, kOutOfArenaReserve);
     }
 
     // Phase-B commit loop: no lock held, no driver call added.

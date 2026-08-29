@@ -285,6 +285,16 @@ public:
         std::size_t quarantined       = 0;
         std::size_t pinned            = 0;   // bytes with any pin bit
         std::uint64_t driver_va_calls = 0;   // EVERY cuMem* issued since init
+        // REUSE CENSUS. All CUMULATIVE since init — delta them between two
+        // [alloc-outcomes] lines exactly like driver_va_calls, which costs
+        // nothing and perturbs nothing. Nothing in the process could report
+        // the reuse hit rate before these existed, so every estimate of what
+        // the reuse path was doing was a guess; interior/allocs is the number
+        // that decides whether the interior pass earns its keep.
+        std::uint64_t allocs           = 0;  // alloc() calls that returned ok
+        std::uint64_t allocs_zero_call = 0;  // ... served with need_commit empty
+        std::uint64_t interior_takes   = 0;  // ... where the interior pass found the run
+        std::uint64_t rung_entries     = 0;  // budget self-trim rung entries
         bool        va_alarm          = false;  // >= 80 percent of reservation consumed
     };
     [[nodiscard]] Stats stats() const noexcept;
@@ -461,6 +471,12 @@ private:
     std::size_t   quarantined_bytes_ = 0;
     std::uint64_t lru_clock_ = 0;
     std::atomic<std::uint64_t> va_calls_{0};
+    // See Stats' reuse census. Relaxed atomics: never read to make a decision,
+    // only to be printed, so no ordering is required anywhere.
+    std::atomic<std::uint64_t> allocs_{0};
+    std::atomic<std::uint64_t> allocs_zero_call_{0};
+    std::atomic<std::uint64_t> interior_takes_{0};
+    std::atomic<std::uint64_t> rung_entries_{0};
 
     static std::atomic<int>  g_capture_gate;      // process-wide depth
     static std::mutex        g_capture_mu;        // pairs with commit_cv_ waits

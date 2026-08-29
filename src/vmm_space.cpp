@@ -840,8 +840,18 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
         if (!from_pool && !from_stash) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
-            if (a.MemCreate(&h, gran_, &prop, 0) != CUDA_SUCCESS) { failed = true; break; }
+            if (a.MemCreate(&h, gran_, &prop, 0) != CUDA_SUCCESS) {
+                // The driver's ceiling, stated by the driver, at the instant
+                // it states it. RESETS the granted-physical high water: every
+                // grant older than a refusal is stale evidence. Only
+                // cuMemCreate counts here — MemMap and MemSetAccess failing
+                // say nothing about capacity. See VmmSpace::floor_cap().
+                note_mem_create_refused();
+                failed = true; break;
+            }
             physical_bytes_.fetch_add(gran_, std::memory_order_relaxed);
+            // The driver just served this much: raise the proven ceiling.
+            note_mem_create_grant();
         }
         va_calls_.fetch_add(1, std::memory_order_relaxed);
         if (a.MemMap(n.va, gran_, 0, h, 0) != CUDA_SUCCESS) {
@@ -1345,6 +1355,8 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.committed_peak  = committed_peak_;
     st.budget_squeeze  = squeeze_.load(std::memory_order_relaxed);
     st.squeeze_floor   = squeeze_floor();
+    st.floor_cap       = floor_cap();
+    st.phys_granted_hw = phys_granted_hw_.load(std::memory_order_relaxed);
     st.last_shortfall_ms = last_attack_ms_.load(std::memory_order_relaxed);
     st.driver_va_calls = va_calls_.load(std::memory_order_relaxed);
     st.allocs           = allocs_.load(std::memory_order_relaxed);

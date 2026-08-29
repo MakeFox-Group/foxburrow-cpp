@@ -157,8 +157,37 @@ public:
     // halves per 10 minutes since its last raise (lazily, no timer), so a
     // genuinely transient foreign consumer still releases the capacity.
     // Driven ONLY by real MemCreate failures — never NVML (telemetry-only).
+    // GRANTED-PHYSICAL CEILING — the only MEASURED bound on this floor.
+    //
+    // The floor's INPUT is the AIMD squeeze (gpu.cpp passes cur =
+    // st.budget_squeeze), and that squeeze is produced solely by
+    // squeeze_ + 128 MiB per failed commit, at most one attack per 250 ms. So
+    // its magnitude counts how LONG a shortfall episode lasted, not how many
+    // bytes are missing: 2840/128 = 22 attacks, i.e. 5.5 s of any episode
+    // saturates it at the budget_/4 SHAPE constant. Nothing in the old
+    // arithmetic bounded the floor by anything the card had measured.
+    //
+    // Measured, maltose boot 2026-08-28 23:33 -> 08-29 15:32: the floor rose
+    // 96-110 times and fell 50-60 times per card (the 10-minute halving DOES
+    // fire — the raise simply has ~2x its frequency and ~216x its authority:
+    // 512 MiB/s up against 2.4 MiB/s down), ending at 2805-2840 MiB on seven
+    // of nine cards, exactly budget/4. Against that, what the driver had
+    // actually demonstrated over the same boot:
+    //     dev=0  granted 11358 MiB of budget 11360  (deficit 2 MiB, floor 2840)
+    //     dev=4  granted 11346 MiB of budget 11346  (deficit 0 MiB, floor 2836)
+    //     dev=7  granted 11110 MiB of budget 11222  (deficit 112 MiB, floor 2805)
+    // and the deepest deficit at a GENUINE refusal was 408-512 MiB. The floor
+    // was confiscating 5.5x to 1400x the real wall, and by 13:46 dev=7 was
+    // refusing 256-512 MiB asks with 2043 MiB driver-free — the floor had
+    // begun manufacturing the very refusals it exists to prevent.
+    //
+    // cuMemCreate SUCCEEDING while this space holds P bytes is the driver
+    // stating it will serve P. budget_ - P is therefore a PROVEN upper bound
+    // on the permanent deficit, per device, with no constant in it. Applied on
+    // write AND on read, so a ceiling that tightens takes the floor with it at
+    // once rather than waiting out a 10-minute halving.
     void raise_squeeze_floor(std::size_t to) noexcept {
-        const std::size_t v = std::min(to, budget_ / 4);
+        const std::size_t v = std::min(std::min(to, budget_ / 4), floor_cap());
         // '<', not '<=': when squeeze is pinned at the budget_/4 cap every
         // attack arrives with v exactly equal to the floor, and an
         // early-return on equality would freeze the stamp — the floor would
@@ -173,12 +202,43 @@ public:
         squeeze_floor_.store(v, std::memory_order_relaxed);
     }
     [[nodiscard]] std::size_t squeeze_floor() const noexcept {
+        const std::size_t cap = floor_cap();
         const std::size_t f = squeeze_floor_.load(std::memory_order_relaxed);
         if (!f) return 0;
         const auto age = steady_ms_() -
                          squeeze_floor_stamp_ms_.load(std::memory_order_relaxed);
         const auto halvings = age / (10 * 60 * 1000);
-        return halvings >= 63 ? 0 : f >> halvings;
+        return std::min(halvings >= 63 ? std::size_t(0) : f >> halvings, cap);
+    }
+
+    // The MEASURED deficit: budget bytes the driver has demonstrated it will
+    // NOT hand this space. Returns budget_/4 until there is evidence, so boot
+    // behaviour is unchanged. Note this only BINDS once the high water exceeds
+    // 0.75 * budget_ — that threshold is not chosen, it is simply where this
+    // bound crosses the clamp that was already there.
+    [[nodiscard]] std::size_t floor_cap() const noexcept {
+        const std::size_t hw = phys_granted_hw_.load(std::memory_order_relaxed);
+        if (hw == 0) return budget_ / 4;              // no evidence yet
+        return budget_ > hw ? budget_ - hw : 0;
+    }
+
+    // Phase-B commit loop: no lock held, no driver call added.
+    // GRANT — cuMemCreate returned CUDA_SUCCESS, so the driver has served us
+    // physical_bytes_. A benign race between two committing threads can only
+    // store the LOWER of two readings, i.e. leave the cap looser than ideal;
+    // it can never fabricate a tighter one.
+    void note_mem_create_grant() noexcept {
+        const std::size_t p = physical_bytes_.load(std::memory_order_relaxed);
+        if (p > phys_granted_hw_.load(std::memory_order_relaxed))
+            phys_granted_hw_.store(p, std::memory_order_relaxed);
+    }
+    // REFUSE — cuMemCreate ITSELF failed. Never MemMap, never MemSetAccess:
+    // neither is a statement about driver capacity. Freshest reading wins
+    // outright, because every grant older than a refusal is stale evidence.
+    // This is what makes the cap self-timing off the driver: no window, no clock.
+    void note_mem_create_refused() noexcept {
+        phys_granted_hw_.store(physical_bytes_.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
     }
 
     // ---- allocation -------------------------------------------------------
@@ -272,6 +332,8 @@ public:
         std::size_t committed_peak    = 0;   // high-water of committed
         std::size_t budget_squeeze    = 0;   // live fence-reconciliation term
         std::size_t squeeze_floor     = 0;   // learned permanent-shortfall floor
+        std::size_t floor_cap         = 0;   // budget - granted-physical high water
+        std::size_t phys_granted_hw   = 0;   // most physical the driver has served
         std::int64_t last_shortfall_ms = 0;  // steady-clock ms of last driver attack
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
@@ -432,6 +494,10 @@ private:
     std::atomic<std::size_t>  stash_outstanding_{0};
     // See Stats::physical. Adjusted ONLY beside the driver calls themselves.
     std::atomic<std::size_t>  physical_bytes_{0};
+    // High water of physical_bytes_ across cuMemCreate GRANTS, reset to the
+    // instantaneous holding by every cuMemCreate REFUSAL. See floor_cap().
+    // One word per device; nothing accumulates and nothing is timed.
+    std::atomic<std::size_t>  phys_granted_hw_{0};
 
     std::vector<Chunk>        chunks_;
     std::size_t               va_reserved_ = 0;

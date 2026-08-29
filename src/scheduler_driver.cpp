@@ -1476,6 +1476,36 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         .total_vram_bytes() >= (std::size_t(24) << 30))
                     blocked.insert(static_cast<int>(bg));
         }
+        // OOM RETRY GOES SOMEWHERE ELSE. requeue_stage's whole premise is that
+        // "the stage's working set very likely fits a card that isn't in this
+        // state" — but nothing made the retry land on a different card, and the
+        // card that just OOM'd scores BEST for it: warm_bonus rewards the model
+        // this card loaded seconds ago. So both attempts died on the same starved
+        // card, the job bounced to the bot as capacity, came back as a fresh
+        // generation, and reloaded every component from disk. Prod cost of that
+        // loop: jobs touching 5-7 cards, seventeen repeats of one 6 s CLIP-G load,
+        // and 110+ s of GPU time billed to a user for a single image.
+        //
+        // Advisory, never a wedge: a blocked lane produces a TRANSIENT reject, so
+        // if this were to cover every lane the stage would sit pooled forever
+        // instead of failing. Single-card burrows (sucrose) and the case where a
+        // stage has already OOM'd everywhere therefore keep today's behaviour.
+        if (const auto oomed = ps.stage->oom_devices(); !oomed.empty()) {
+            std::set<int> oom_lanes;
+            std::size_t online = 0;
+            for (std::size_t bg = 0; bg < active_job_.size(); ++bg) {
+                const auto& c =
+                    foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card();
+                if (c.power_status() != foxburrow::Gpu::Power::Online) continue;
+                ++online;
+                if (oomed.count(c.cuda_index())) oom_lanes.insert(static_cast<int>(bg));
+            }
+            if (!oom_lanes.empty() && oom_lanes.size() < online) {
+                blocked.insert(oom_lanes.begin(), oom_lanes.end());
+                spdlog::debug("scheduler: stage {} avoiding {} lane(s) that OOM'd it",
+                              ps.stage->id(), oom_lanes.size());
+            }
+        }
         auto decision = scheduler_.place(*ps.stage, blocked);
         auto* pl = std::get_if<Placement>(&decision);
         if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) {

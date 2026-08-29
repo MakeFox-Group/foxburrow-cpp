@@ -2355,8 +2355,25 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // What a NEW allocation can get right now without eviction: the budget
     // less handed-out spans less frees still parked behind events. One pool —
     // the reachability split between bands died with them.
-    return st.budget > st.va_live + pending_bytes_
-               ? st.budget - st.va_live - pending_bytes_ : 0;
+    //
+    // MINUS THE SQUEEZE, because that is what alloc() actually spends against:
+    // both commit paths in VmmSpace size themselves on
+    // `budget_ - squeeze_` (vmm_space.cpp), and squeeze_ is the AIMD term
+    // recording memory the driver has demonstrably REFUSED to give us. Leaving
+    // it out here made admission and allocation answer the same question
+    // differently: on a maltose 12 GiB card with a ~987 MiB learned floor we
+    // advertised 1187 MiB admissible while the driver held 215 MiB free, so the
+    // card kept accepting work it could not seat and then died allocating ONE
+    // MiB — logged as "OOM after the arena reported room". The hard-evict that
+    // follows frees 0 MiB, because the missing bytes were never ours to evict.
+    //
+    // Being honest here costs nothing real: the squeezed bytes could not have
+    // been served anyway. It converts a guaranteed OOM (and the retry/bounce/
+    // reload storm behind it) into an ordinary "not right now" deferral.
+    const std::size_t eff =
+        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
+    return eff > st.va_live + pending_bytes_
+               ? eff - st.va_live - pending_bytes_ : 0;
 }
 
 std::size_t Arena::max_contiguous_bytes() const noexcept {

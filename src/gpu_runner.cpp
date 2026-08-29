@@ -1408,6 +1408,13 @@ void GpuRunner::loop() {
                         // another card throws "Expected a proper Tensor but got None" — which
                         // masks the OOM as a tensor error. It can't re-run locally.
                         if ((*sp)->retriable()) {
+                            // Remember the card that starved us so the retry does not
+                            // come straight back here. Without this the re-queue was
+                            // decorative: this card is the warmest one for the stage
+                            // (it just loaded the model), so the placer re-picked it,
+                            // OOM'd again, and burned the whole retry budget on one
+                            // card in seconds.
+                            (*sp)->note_oom_device(lane_.card().cuda_index());
                             requeued = WorkQueue::instance().requeue_stage((*sp)->id());
                             if (!requeued)
                                 spdlog::error("[gpu-{}] OOM: stage {} exhausted its re-queue budget "

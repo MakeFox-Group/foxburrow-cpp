@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <set>
 #include <unordered_map>
 #include <optional>
 #include <unordered_set>
@@ -209,6 +210,37 @@ public:
     static constexpr int kMaxRequeues = 2;
     int  requeue_count() const { return requeue_count_; }
     void note_requeue() { ++requeue_count_; }
+
+    // CUDA ordinals that already failed this stage with an unrecoverable OOM.
+    // The re-queue above only works if the retry lands somewhere ELSE, and
+    // nothing made that true: place() re-scores from scratch, and the card that
+    // just OOM'd is the WARMEST card in the fleet for this stage — it loaded the
+    // model moments ago — so warm_bonus pulled the retry straight back onto it.
+    // Both attempts then died on the same starved card within seconds and the
+    // whole job bounced to the bot, re-admitted as a new generation, and reloaded
+    // every component again. Prod showed one job burning five generations and
+    // seventeen repeats of a single 6 s CLIP-G load, all of it billed to the user
+    // as GPU time.
+    //
+    // Recorded per stage object, so it lives exactly as long as one generation's
+    // retry budget. Advisory only: the driver drops the exclusion when it would
+    // leave nowhere to run (see scheduler_driver's ready-stage placement).
+    //
+    // LOCKED, and returned BY VALUE. The write happens on the gpu_runner thread
+    // inside the OOM handler; the read happens on the scheduler-driver thread
+    // while placing ready stages. Those are different threads with no lock in
+    // common on this path, and a std::set being rebalanced under a concurrent
+    // iteration is a torn tree in a daemon that runs for weeks. Its own mutex
+    // rather than mu_: that one guards error_, and an insert has no business
+    // queueing behind an error-string read.
+    std::set<int> oom_devices() const {
+        std::lock_guard lk(oom_mu_);
+        return oom_devices_;
+    }
+    void note_oom_device(int cuda_index) {
+        std::lock_guard lk(oom_mu_);
+        oom_devices_.insert(cuda_index);
+    }
     void clear_input_cache();   // release cached inputs — runner calls this on success
 
 protected:
@@ -253,6 +285,8 @@ private:
     std::unordered_map<int, torch::Tensor> input_cache_;
     int oom_attempts_ = 0;
     int requeue_count_ = 0;
+    mutable std::mutex oom_mu_;   // protects oom_devices_
+    std::set<int> oom_devices_;   // CUDA ordinals that OOM'd this stage
 
     mutable std::mutex mu_;   // protects error_
     std::string        error_;

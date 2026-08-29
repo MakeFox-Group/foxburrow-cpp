@@ -204,6 +204,20 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         // Falls back to malloc if page-locking is refused. Pinned memory is a
         // finite system resource and a burrow holding many masters can exhaust
         // it; a pageable master is slow, a failed load is fatal.
+        // STEER THIS ALLOCATION IF THIS THREAD'S NODE IS NEARLY FULL.
+        //
+        // Held across BOTH the page-lock and the pread below: cudaHostAlloc
+        // faults the pages in and the read is what writes them, so both must
+        // run under one binding or the buffer straddles two nodes.
+        //
+        // Exhaustion, not locality — see numa::AllocSteer. A GpuRunner is bound
+        // to its GPU's node for life, so on a box whose sockets hold unequal
+        // RAM the cache piles onto whichever node its GPUs happen to sit on
+        // until that node has no free pages left, at which point every
+        // allocation there stalls behind compaction that can never succeed
+        // (our pages are pinned, so they never migrate). Steering keeps the
+        // master usable by every GPU while the starved node stops growing.
+        const numa::AllocSteer steer(data_section_bytes);
         for (int attempt = 0; ; ++attempt) {
             if (cudaHostAlloc(&self->resident_buffer_, data_section_bytes,
                               cudaHostAllocDefault) == cudaSuccess) {

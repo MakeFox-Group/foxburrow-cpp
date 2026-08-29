@@ -3,7 +3,6 @@
 #include "foxburrow/gpus.hpp"   // evict_to_fit_ debits device copies via the ledger
 
 #include "foxburrow/model_loader_gate.hpp"   // cold-load concurrency permit
-#include "foxburrow/numa.hpp"                 // per-node ceilings for the host pool
 
 #include <spdlog/spdlog.h>
 
@@ -17,54 +16,7 @@ namespace foxburrow {
 // ---------------------------------------------------------------------------
 
 ModelPool::ModelPool(PoolId id, std::size_t size_bytes, bool forever)
-    : id_(std::move(id)), max_bytes_(size_bytes), forever_(forever) {
-    // Split the pool across nodes IN PROPORTION TO THE MEMORY EACH ONE HAS.
-    // Measured from MemTotal per node, never a constant or an even split — an
-    // even split is exactly the assumption that wedged maltose (528 GB vs
-    // 264 GB, five GPUs each).
-    const auto nodes = numa::active_nodes();
-    if (nodes.size() < 2) return;                 // single node: flat budget is the truth
-    const std::size_t total = numa::total_node_memory_bytes();
-    if (total == 0) return;                       // can't read /sys — stay flat
-    for (int n : nodes) {
-        const std::size_t nb = numa::node_memory_bytes(n);
-        if (nb == 0) continue;
-        // Integer math on byte counts: multiply first (max_bytes_ is GiB-scale,
-        // nb is host-RAM-scale, so the product stays far inside 64 bits).
-        node_ceilings_[n] = static_cast<std::size_t>(
-            (static_cast<__uint128_t>(max_bytes_) * nb) / total);
-    }
-    if (!node_ceilings_.empty()) {
-        std::string detail;
-        for (const auto& [n, c] : node_ceilings_)
-            detail += " node" + std::to_string(n) + "=" +
-                      std::to_string(c >> 30) + "GiB";
-        spdlog::info("[pool {}] {} GiB split across {} NUMA nodes by capacity:{}",
-                     id_, max_bytes_ >> 30, node_ceilings_.size(), detail);
-    }
-}
-
-std::size_t ModelPool::node_ceiling_(int node) const {
-    if (node < 0) return 0;
-    auto it = node_ceilings_.find(node);
-    return it == node_ceilings_.end() ? 0 : it->second;
-}
-
-std::size_t ModelPool::resident_bytes_on_node_locked_(int node) const {
-    if (node < 0) return 0;
-    // Same pointer-dedup as resident_bytes_locked_ — one allocation shared by an
-    // SDXL bag and the masters carved out of it must be charged to its node once.
-    std::size_t n = 0;
-    std::unordered_set<const void*> seen;
-    for (const auto& [k, e] : map_) {
-        (void)k;
-        if (!e.model || e.model->host_node() != node) continue;
-        e.model->for_each_host_alloc([&](const void* p, std::size_t bytes) {
-            if (p && seen.insert(p).second) n += bytes;
-        });
-    }
-    return n;
-}
+    : id_(std::move(id)), max_bytes_(size_bytes), forever_(forever) {}
 
 void ModelPool::set_on_evict(OnEvict cb) {
     std::lock_guard lk(mu_);
@@ -166,7 +118,7 @@ void ModelPool::touch_lru_(const ContentKey& k) {
 }
 
 void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&,
-                              const ContentKey* keep, int node) {
+                              const ContentKey* keep) {
     if (max_bytes_ == 0 || forever_) return;
     // Coldest first, but a type whose evict_priority is below 1 goes ahead of
     // its neighbours even when recency would tie -- that is how "baked variants
@@ -277,61 +229,6 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
         lru_.erase(victim);
         if (on_evict_) on_evict_(k);
     }
-
-    // ---- SECOND PASS: relieve the NODE the incoming bytes will land on -----
-    //
-    // The loop above balances the pool as a whole, which on a multi-node box is
-    // the wrong conservation law. Pinned host pages do not migrate, so a master
-    // charged to node 1 can only be relieved by evicting another master on
-    // node 1 — dropping one from node 0 leaves node 1 exactly as full and the
-    // kernel still unable to satisfy the allocation. That is how maltose ended
-    // up with kcompactd1 spinning on a permanently exhausted node while the
-    // pool believed it was inside its budget.
-    //
-    // Runs only where it can mean something: a real node, a ceiling derived
-    // from that node's own MemTotal, and a multi-node box (node_ceilings_ is
-    // empty otherwise, so single-node hosts never enter this at all).
-    const std::size_t ceiling = node_ceiling_(node);
-    if (ceiling == 0) return;
-    while (resident_bytes_on_node_locked_(node) + incoming > ceiling) {
-        // Coldest-first among THIS node's evictable masters. The scoring in the
-        // pass above weighs priority and reload cost across the whole pool;
-        // here the candidate set is already narrowed to one node, and taking
-        // its coldest is both sufficient and easier to reason about.
-        auto victim = lru_.end();
-        for (auto it = lru_.end(); it != lru_.begin();) {
-            --it;
-            auto m = map_.find(*it);
-            if (m == map_.end() || !m->second.model) continue;
-            if (m->second.model->host_node() != node) continue;
-            if (m->second.model->host_bytes() == 0) continue;   // frees nothing
-            if (keep && *it == *keep) continue;
-            if (m->second.model.use_count() > 1) continue;      // a job holds it
-            victim = it;
-            break;
-        }
-        if (victim == lru_.end()) {
-            // Everything on this node is in use, pinned by policy, or weightless.
-            // Stop rather than spin: would_overflow() is what refuses the job,
-            // and refusing beats thrashing a node we cannot drain.
-            spdlog::debug("[pool {}] node {} over its {} GiB share and nothing "
-                          "evictable there", id_, node, ceiling >> 30);
-            break;
-        }
-        const ContentKey k = *victim;
-        if (auto m = map_.find(k); m != map_.end()) {
-            if (m->second.model.use_count() == 1 && Gpus::initialised()) {
-                for (Gpu* g : Gpus::instance().all()) {
-                    if (!g) continue;
-                    if (const auto tok = m->second.model->device_token_on(*g))
-                        g->unload_model(tok);
-                }
-            }
-            map_.erase(m);
-        }
-        lru_.erase(victim);
-        if (on_evict_) on_evict_(k);
-    }
 }
 
 std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
@@ -410,9 +307,7 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes) {
     // never evicts, so there is nothing to make room WITH — the reservation is
     // still recorded, because its job there is to let would_overflow see the
     // in-flight bytes and fail the load by name rather than silently overshoot.
-    // The RESERVING thread is the one that will produce and therefore
-    // first-touch these bytes, so its node is where they will land.
-    if (!forever_) evict_to_fit_(bytes, lk, nullptr, numa::current_node());
+    if (!forever_) evict_to_fit_(bytes, lk);
     pending_ += bytes;
     return HostReservation{this, bytes};
 }
@@ -542,8 +437,7 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
                     " MiB). Raise its size_gib or move a type out of it."));
                 made.reset();
             } else {
-                evict_to_fit_(bytes, lk, nullptr,
-                              made ? made->host_node() : numa::current_node());
+                evict_to_fit_(bytes, lk);
                 lru_.push_front(key);
                 map_.emplace(key, Entry{made, lru_.begin()});
                 made->touch();

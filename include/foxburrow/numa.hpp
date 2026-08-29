@@ -52,19 +52,57 @@ int         current_node();
 // NUMA node owning CPU `cpu` (scan of node cpulists), or -1 if unknown.
 int         node_of_cpu(int cpu);
 
-// PHYSICAL MEMORY behind `node`, from /sys/.../node<N>/meminfo MemTotal.
-// 0 if it cannot be read.
+// PHYSICAL memory behind `node`, and FREE memory on it right now, from
+// /sys/.../node<N>/meminfo. 0 if unreadable.
 //
-// Needed because NODES ARE NOT EQUAL and sizing a host pool as if they were
-// is how maltose wedged: 528 GB on node 0, 264 GB on node 1, five GPUs on
-// each. A master is first-touched by the GpuRunner that loads it, so half the
-// pool wants to live on the half-sized node. A 590 GiB pool therefore asked
-// ~295 GiB of a 264 GB node, node 1 ran out, and because pinned pages are
-// immovable kcompactd1 burned 40% of a core against 29.9 BILLION failed page
-// migrations while every host allocation touching that node stalled.
+// NODES ARE NOT EQUAL. Maltose carries 516 GB on node 0 and 258 GB on node 1
+// after an upgrade that filled one socket, with five GPUs on each — and a
+// GpuRunner is bound to its GPU's node for life, so demand splits by GPU
+// COUNT while capacity does not. Half the host cache tried to live on a node
+// that received none of the new RAM.
 std::size_t node_memory_bytes(int node);
+std::size_t node_free_bytes(int node);
 
 // Sum of node_memory_bytes over active_nodes(). 0 if unknown.
 std::size_t total_node_memory_bytes();
+
+// The active node with the most free memory, or -1 if that can't be told.
+int         roomiest_node();
+
+// RAII: for the lifetime of this object, land big host allocations made by
+// this thread on a node that has room, then put the thread back.
+//
+// This is about EXHAUSTION, not locality. Cross-node reads are cheap here —
+// UPI vastly outruns a Gen3 x16 link — and the model cache is keyed by content
+// with no node in the key, so any GPU may already use any master wherever it
+// sits. Nothing needs isolating, and capping a node's share and evicting to
+// hold the cap would only partition GPUs away from models.
+//
+// What actually hurts is a node with no free pages: every allocation by a
+// thread bound to it enters reclaim, and our pages are PINNED, so they can be
+// neither reclaimed nor migrated. kcompactd then retries compaction that can
+// never succeed — measured on maltose at ~40% of a core against 29.9 billion
+// failed migrations — and everything touching that node stalls behind it.
+//
+// So when this thread's own node lacks room for `want_bytes` plus a margin,
+// the allocation is placed on the roomiest node instead. The master stays
+// usable by every GPU, and the starved node stops accumulating pinned pages.
+//
+// No-op on single-node boxes, when the home node has room, or when no other
+// node has more.
+class AllocSteer {
+public:
+    explicit AllocSteer(std::size_t want_bytes);
+    ~AllocSteer();
+    AllocSteer(const AllocSteer&)            = delete;
+    AllocSteer& operator=(const AllocSteer&) = delete;
+
+    // Node the allocation was steered TO, or -1 if it was left alone.
+    [[nodiscard]] int steered_to() const noexcept { return steered_to_; }
+
+private:
+    int restore_to_ = -1;   // home node to rebind on destruction, -1 = untouched
+    int steered_to_ = -1;
+};
 
 }  // namespace foxburrow::numa

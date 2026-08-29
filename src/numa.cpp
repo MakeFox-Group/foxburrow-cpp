@@ -142,28 +142,78 @@ int current_node() {
     return node_of_cpu(cpu);
 }
 
-std::size_t node_memory_bytes(int node) {
+namespace {
+// MemTotal and MemFree both come out of one per-node file, one line each.
+std::size_t node_meminfo_field(int node, const char* field) {
     if (node < 0) return 0;
-    // "Node 1 MemTotal:       264226896 kB" — take the field after the colon.
     std::ifstream f(std::filesystem::path(kSysNodeDir) /
                     ("node" + std::to_string(node)) / "meminfo");
     if (!f) return 0;
     std::string line;
     while (std::getline(f, line)) {
-        const auto mt = line.find("MemTotal:");
-        if (mt == std::string::npos) continue;
-        std::istringstream is(line.substr(mt + std::strlen("MemTotal:")));
+        const auto at = line.find(field);
+        if (at == std::string::npos) continue;
+        std::istringstream is(line.substr(at + std::strlen(field)));
         unsigned long long kb = 0;
         if (!(is >> kb)) return 0;
         return static_cast<std::size_t>(kb) * 1024ULL;
     }
     return 0;
 }
+}  // namespace
+
+std::size_t node_memory_bytes(int node) { return node_meminfo_field(node, "MemTotal:"); }
+std::size_t node_free_bytes(int node)   { return node_meminfo_field(node, "MemFree:"); }
 
 std::size_t total_node_memory_bytes() {
     std::size_t n = 0;
     for (int node : active_nodes()) n += node_memory_bytes(node);
     return n;
+}
+
+int roomiest_node() {
+    int best = -1;
+    std::size_t most = 0;
+    for (int n : active_nodes()) {
+        const std::size_t f = node_free_bytes(n);
+        if (f > most) { most = f; best = n; }
+    }
+    return best;
+}
+
+AllocSteer::AllocSteer(std::size_t want_bytes) {
+    if (want_bytes == 0) return;
+    const auto nodes = active_nodes();
+    if (nodes.size() < 2) return;              // nothing to steer between
+    const int home = current_node();
+    if (home < 0) return;                      // unbound thread: kernel decides
+
+    // Leave a slice of the node genuinely free rather than filling it to the
+    // brim: a node at zero free IS the failure state this exists to avoid, and
+    // the last allocation that fits is still the one that starts the endless
+    // compaction. Sized as a FRACTION OF THE NODE, never a byte constant, so it
+    // scales with whatever hardware this is (5% is ~13 GB on maltose's small
+    // node, ~26 GB on its large one).
+    const std::size_t keep_free = node_memory_bytes(home) / 20;
+    if (node_free_bytes(home) >= want_bytes + keep_free) return;   // home has room
+
+    const int alt = roomiest_node();
+    if (alt < 0 || alt == home) return;
+    if (node_free_bytes(alt) < want_bytes + keep_free) return;     // nowhere better
+    if (!bind_thread_to_node(alt)) return;
+
+    restore_to_ = home;
+    steered_to_ = alt;
+    spdlog::info("numa: steering a {} MiB host allocation from node {} ({} MiB free) "
+                 "to node {} ({} MiB free)",
+                 want_bytes >> 20, home, node_free_bytes(home) >> 20,
+                 alt, node_free_bytes(alt) >> 20);
+}
+
+AllocSteer::~AllocSteer() {
+    // Put the thread back even if the allocation threw: a GpuRunner is bound to
+    // its GPU's node for life and everything downstream assumes that still holds.
+    if (restore_to_ >= 0) bind_thread_to_node(restore_to_);
 }
 
 bool unbind_thread() {

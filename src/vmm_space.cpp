@@ -1235,10 +1235,27 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
                     if (gr.state != GState::mapped || gr.refs != 0 ||
                         gr.pins != 0 || gr.quarantined || gr.large)
                         continue;
-                    if (gr.lru < best_lru) { best_lru = gr.lru; best_gi = static_cast<long>(base + k); }
-                }
-                if (best_gi >= 0) {
-                    va = chunks_[ci].base + (static_cast<std::size_t>(best_gi) - base) * gran_;
+                    if (gr.lru < best_lru) {
+                        best_lru = gr.lru;
+                        best_gi  = static_cast<long>(base + k);
+                        // STAMP THE VA WITH THE WINNER'S OWN CHUNK, HERE.
+                        //
+                        // This used to be computed after the inner loop, from
+                        // the CURRENT chunk's base — against a best_gi that may
+                        // belong to an EARLIER chunk, because best_lru carries
+                        // across the outer iteration. `best_gi - base` is
+                        // size_t, so once ci advances past the winner's chunk
+                        // the subtraction underflows and we cuMemUnmap a
+                        // garbage address while releasing a live handle.
+                        //
+                        // Dormant today only because every host reports "VA in
+                        // 1 chunk(s)" — but init() assembles the reservation
+                        // from HALVING chunks whenever a single one fails, so a
+                        // memory-pressured boot arms this silently. Computing
+                        // it at the moment of selection makes the chunk and the
+                        // index correct by construction.
+                        va = chunks_[ci].base + (k * gran_);
+                    }
                 }
             }
             if (best_gi < 0) break;

@@ -649,6 +649,30 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // footprint — memory that genuinely must go back. That case still
         // converges in one rung, and it converges more precisely than
         // before because it releases the excess and not a byte more.
+        //
+        // WHAT THIS REPLACED, AND WHY THAT SLACK IS NOW OBSOLETE. The removed
+        // sizing was `held + need_new_bytes + 64 MiB`, added deliberately by
+        // e0e9ae1 against a live failure: "BUDGET after 2 self-trims ...
+        // need_new=80 refused 76 MiB over, forever". That was NOT re-base
+        // debris, and deleting it without this note would leave the next
+        // reader to rediscover the hard way why it existed.
+        //
+        // It was a workaround for a precondition that no longer holds. At
+        // e0e9ae1's time the budget check was UNGUARDED, so driving need_new
+        // to zero did not admit the ask — `held` alone still had to sit under
+        // eff, and pooling leaves held invariant. Releasing exactly held-eff
+        // parked the sum AT eff and eff+80 > eff refused, forever. Releasing
+        // more was the only lever it had. 2f5d3b5 then added the
+        // `need_new_bytes > 0 &&` guard at the head of that check, and 50c4683
+        // pinned the VA window across retries. With both in place a full
+        // harvest stashes the entire shortfall, the retry computes
+        // need_new == 0 BEFORE the check (stash_cover/pool_can_cover are
+        // resolved upstream of it), and the check is short-circuited outright
+        // — held becomes irrelevant and the rung converges however close to
+        // eff the card sits. The short-harvest case is unchanged in rate:
+        // release moves held by V*gran, stash moves need_new by the same
+        // V*gran, so both advance identically — the stash just costs two
+        // driver calls per granule where the release costs four.
         std::size_t overshoot_g = 0;
         std::size_t need_g      = 0;
         {
@@ -664,10 +688,16 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 stash_outstanding_.load(std::memory_order_relaxed);
             overshoot_g = held > eff ? (held - eff + gran_ - 1) / gran_ : 0;
             // UNCHANGED, deliberately: the 256 MiB pooled margin is
-            // pre-existing (098f5c8) and load-bearing — it is what lets the
-            // NEXT ask of this shape find pool_can_cover >= need_bytes and
-            // skip this rung entirely. Re-tuning it is a separate change
-            // that needs its own measurement, not a rider on a release fix.
+            // pre-existing (098f5c8). Re-tuning it is a separate change that
+            // needs its own measurement, not a rider on a release fix.
+            //
+            // Its stated purpose — letting the NEXT ask of this shape find
+            // pool_can_cover >= need_bytes and skip the rung — only holds for
+            // COLD SMALL asks. Measured post-patch, a large ask swallows the
+            // whole margin into the stash instead (glucose, verbatim:
+            // "0 released, 644 stashed of 644 wanted, 0 pooled"), because
+            // stash_want is need_commit.size(). Do not reason about this
+            // margin as if it always survives the harvest that creates it.
             need_g = (need_new_bytes + gran_ - 1) / gran_ +
                      (std::size_t(256) << 20) / gran_;
         }

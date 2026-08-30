@@ -6,6 +6,7 @@
 #include <mutex>
 
 #include "foxburrow/component_id.hpp"          // content_tag / payload_hash_of
+#include "foxburrow/cuda_allocator.hpp"        // emptyStockCache — stock-only flushes
 #include "foxburrow/component_model.hpp"         // content-addressed shared component masters
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
@@ -294,8 +295,14 @@ struct ZImagePipeline::Impl {
 
     void empty_cache() {
         if (device.is_cuda()) {
-            c10::cuda::CUDAGuard g(device);
-            c10::cuda::CUDACachingAllocator::emptyCache();
+            // STOCK only — the full sweep is the 51648e9 regression class: on a
+            // carved device cca::emptyCache routes through the installed
+            // allocator and decommits every idle arena granule, which on
+            // maltose made each shed cost the card its warm set (denoise
+            // regression). zimage is served by NO burrow today, so this was
+            // dormant — the conversion is done now so enabling the family
+            // somewhere does not re-run that incident.
+            fb::FbCudaAllocator::instance().emptyStockCache();
         }
     }
     void unload_qwen() {
@@ -1249,18 +1256,18 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
     int tile_overlap   = req.vae_tile_overlap;
     bool auto_picked   = false;
     if (tile_lat <= 0 && device.is_cuda()) {
-        // Drain PyTorch's caching allocator BEFORE measuring free.
-        // The DiT sample stage leaves multi-GiB activation blocks in
-        // the caching pool that cudaMemGetInfo counts as "used" but
-        // the next allocation would reuse them. Without the drain,
-        // free shows ~1 GiB on the 5080 even though the actual
-        // budget is 8+ GiB — that forced tiled VAE decode at every
-        // resolution above 1152², and the FLUX-VAE tiled path
-        // produces structured-noise output at those scales.
-        {
-            c10::cuda::CUDAGuard g(device);
-            c10::cuda::CUDACachingAllocator::emptyCache();
-        }
+        // Drain the STOCK caching pool before measuring free — and only stock.
+        // The original problem was the stock pool's multi-GiB activation blocks
+        // polluting cudaMemGetInfo (free showed ~1 GiB on the 5080 against an
+        // 8+ GiB budget, forcing tiled decode, and the FLUX-VAE tiled path
+        // produces structured noise). The comment BELOW this block already
+        // records that the arena replaced that pool and the measurement now
+        // comes from the arena's own figure — so the FULL sweep here was
+        // working around a problem that no longer exists, while carrying the
+        // 51648e9 regression class (it decommits every idle arena granule on a
+        // carved device). Stock-only keeps the one part that still helps on an
+        // uncarved card and costs nothing on a carved one.
+        fb::FbCudaAllocator::instance().emptyStockCache();
         // The arena's own free figure, not a cudaMemGetInfo poll. The poll was
         // polluted by the caching pool -- which is what the emptyCache above was
         // working around -- and there is no such pool now. Fall back to a live

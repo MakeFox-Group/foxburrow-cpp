@@ -301,6 +301,49 @@ public:
     static void capture_gate_exit() noexcept;
     [[nodiscard]] static bool capture_gate_up() noexcept;
 
+    // A CLAIM ON THE DRIVER. Constructing one asserts "this thread is about to
+    // issue cuMem calls"; it FAILS (operator bool == false) if the capture gate
+    // is up. WORKING_PLAN 2.8.a demands that NO cuMem call runs inside a capture
+    // window, and a bare capture_gate_up() test only NARROWS that — the gate was
+    // checked once per rung and the driver-call loops that followed were
+    // unguarded.
+    //
+    // It cannot simply be pushed narrower on the trim rungs: harvest_idle_locked_
+    // has already marked its granules unmapped and cleared their handles under
+    // mu_, and unmapped->mapped is precisely the illegal transition set_gstate_
+    // names as the classify race. So the claim is taken BEFORE the harvest and
+    // held across the disposition.
+    //
+    // NON-BLOCKING BY DESIGN. capture_gate_enter() does NOT wait on live claims:
+    // any such wait needs a timeout constant nobody has measured, and on expiry
+    // it would log-and-proceed anyway — buying no guarantee in exchange for a
+    // guessed constant. What this DOES buy is exposure dropping from "a whole
+    // rung or a whole trim" to "one driver-call batch already in flight when the
+    // gate rose", at zero wait cost.
+    //
+    // NEVER construct one while mu_ is held: the single lock order in this file
+    // is g_capture_mu -> mu_.
+    class DriverClaim {
+    public:
+        DriverClaim() noexcept {
+            std::lock_guard<std::mutex> lk(g_capture_mu);
+            if (g_capture_gate.load(std::memory_order_acquire) != 0) return;
+            g_cumem_active.fetch_add(1, std::memory_order_acq_rel);
+            held_ = true;
+        }
+        ~DriverClaim() noexcept { release(); }
+        DriverClaim(const DriverClaim&)            = delete;
+        DriverClaim& operator=(const DriverClaim&) = delete;
+        explicit operator bool() const noexcept { return held_; }
+        void release() noexcept {
+            if (!held_) return;
+            held_ = false;
+            g_cumem_active.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    private:
+        bool held_ = false;
+    };
+
     // ---- trim engine (WORKING_PLAN 2.6) -----------------------------------
 
     struct TrimReport {
@@ -599,6 +642,8 @@ private:
     std::atomic<std::uint64_t> rung_entries_{0};
 
     static std::atomic<int>  g_capture_gate;      // process-wide depth
+    static std::atomic<int>  g_cumem_active;      // live DriverClaims, process-wide
+                                                  // (observability; nothing waits on it)
     static std::mutex        g_capture_mu;        // pairs with commit_cv_ waits
     static std::condition_variable g_capture_cv;
 };

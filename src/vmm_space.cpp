@@ -19,6 +19,7 @@
 namespace fb {
 
 std::atomic<int>        VmmSpace::g_capture_gate{0};
+std::atomic<int>        VmmSpace::g_cumem_active{0};
 std::mutex              VmmSpace::g_capture_mu;
 std::condition_variable VmmSpace::g_capture_cv;
 
@@ -373,16 +374,17 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // Capture re-checked after the swap: if a capture started in the gap,
     // the handles go back untouched and the raid reports failure.
     const auto raid_pool = [&]() noexcept -> bool {
+        // Claim FIRST, before the pool is emptied. This used to swap the pool
+        // out, re-test the gate, and put every handle back on a loss — a
+        // needless round trip that also left the pool momentarily empty for
+        // peers. Claiming first makes that branch unreachable, so it is gone.
+        DriverClaim claim;
+        if (!claim) return false;
         std::deque<CUmemGenericAllocationHandle> grab;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (pool_.empty()) return false;
             grab.swap(pool_);
-        }
-        if (capture_gate_up()) {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (const auto& h : grab) pool_.push_back(h);
-            return false;
         }
         for (const auto& h : grab) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
@@ -725,6 +727,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // release moves held by V*gran, stash moves need_new by the same
         // V*gran, so both advance identically — the stash just costs two
         // driver calls per granule where the release costs four.
+        // CLAIM BEFORE THE HARVEST, not after: once harvest_idle_locked_ has
+        // taken the granules there is no legal way back to MAPPED, so a gate
+        // that rises mid-rung cannot be honoured by bailing later.
+        DriverClaim claim;
+        if (!claim) { ++trim_attempts; continue; }   // gate rose; bounded by the
+                                                     // trim_attempts >= 2 exit
         std::size_t overshoot_g = 0;
         std::size_t need_g      = 0;
         {
@@ -864,6 +872,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
     }
 
+    // Claim the driver for Phase B. The wait above can clear the gate and then
+    // lose a race to a capture that rises in the gap; retry the ladder rather
+    // than downgrade a rare race to commit_oom.
+    DriverClaim claim;
+    if (!claim) { ++wait_retries; continue; }
+
     // Phase B (unlocked): drive the commits. Exact unwind on failure.
     // PROVENANCE per handle: a stash-origin handle must go BACK to the
     // stash on any failure, never to the shared pool — Phase C's unwind
@@ -928,6 +942,23 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
     }
 
+    // Phase C.0 (UNLOCKED, failure path only): tear down what we mapped BEFORE
+    // taking mu_. This removes the file's ONLY cuMemUnmap-under-mu_, which the
+    // hard rule at the top of this file forbids outright and which an exhaustive
+    // grep of `a.Mem` confirms was the sole such site.
+    //
+    // Safe to do unlocked: these granules are still COMMITTING, so classify
+    // unwinds and naps on them and harvest skips them — no peer can reach them,
+    // and there is no window to race. The rest of the rollback (stash_put /
+    // pool_ push, set_gstate_, handle clear) is pure table work and stays under
+    // mu_ below.
+    if (failed) {
+        for (const auto& d : done) {
+            va_calls_.fetch_add(1, std::memory_order_relaxed);
+            (void)a.MemUnmap(d.va, gran_);
+        }
+    }
+
     // Phase C (locked): publish or unwind, exactly.
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -946,8 +977,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // stash-origin to the stash (still ours for the retry), the
             // rest to the shared pool. Then the exact ref/VA unwind.
             for (const auto& d : done) {
-                va_calls_.fetch_add(1, std::memory_order_relaxed);
-                (void)a.MemUnmap(d.va, gran_);
+                // The MemUnmap for these ran in Phase C.0, unlocked.
                 if (d.from_stash) stash_put(d.h);
                 else              pool_.push_back(d.h);
                 set_gstate_(granules_[d.gi], GState::unmapped, "commit-rollback");
@@ -971,6 +1001,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
     }
     commit_cv_.notify_all();
+    // MUST be released HERE: the driver rung below sleeps up to 500 ms in
+    // wait_for_idle, and holding the claim across that would keep
+    // g_cumem_active non-zero — and a capture warning firing — for the same time.
+    claim.release();
 
     if (failed) {
         // The DRIVER refused (MemCreate/Map under foreign pressure). Idle
@@ -992,6 +1026,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             drop_kept();
             res.fail = Fail::commit_oom; return res;
         }
+        // Claim before the harvest — same reason as the budget rung above.
+        DriverClaim claim;
+        if (!claim) { ++trim_attempts; continue; }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
             // Ask + 256 MiB margin: one storm event buys headroom for the
@@ -1156,8 +1193,12 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     // captures (a MemUnmap under a live graph capture is an invalidated
     // graph at best), and an abandoned space has a zero-driver-calls
     // contract (verify audit findings on 5fac31e).
-    if (!initialised() || abandoned() || capture_gate_up() || bytes == 0)
+    if (!initialised() || abandoned() || bytes == 0)
         return 0;
+    // Held across the harvest AND the releases below, for the same reason trim
+    // holds one: the granules are unmapped under mu_ before the driver calls run.
+    DriverClaim claim;
+    if (!claim) return 0;
     std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1249,8 +1290,16 @@ void VmmSpace::unpin(Span s, std::uint8_t bits) noexcept {
 }
 
 void VmmSpace::capture_gate_enter() noexcept {
+    // Take g_capture_mu so the gate rise and DriverClaim's gate test are ordered
+    // against each other: no claim can be created after the gate is up and then
+    // go unseen here. NO WAIT is added — see the DriverClaim note in the header
+    // for why a timed handshake is deliberately not shipped.
+    std::lock_guard<std::mutex> lk(g_capture_mu);
     g_capture_owner.store(std::this_thread::get_id(), std::memory_order_release);
     g_capture_gate.fetch_add(1, std::memory_order_acq_rel);
+    if (const int n = g_cumem_active.load(std::memory_order_acquire); n > 0)
+        spdlog::warn("[vmm] capture gate raised with {} cuMem batch(es) still in "
+                     "flight — a graph captured now may be invalidated", n);
 }
 
 void VmmSpace::capture_gate_exit() noexcept {
@@ -1273,7 +1322,12 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
                                     std::size_t driver_free_target,
                                     std::size_t min_retain) noexcept {
     TrimReport rep;
-    if (!initialised() || abandoned() || capture_gate_up()) return rep;
+    if (!initialised() || abandoned()) return rep;
+    // Held for the WHOLE trim, not tested once: both passes below issue driver
+    // calls after harvesting under mu_, and a gate rising mid-trim cannot be
+    // honoured by bailing out once granules are already unmapped.
+    DriverClaim claim;
+    if (!claim) return rep;   // capture window: no cuMem traffic (2.8.a)
     if (driver_free_now >= driver_free_target) return rep;
     std::size_t deficit = driver_free_target - driver_free_now;
 

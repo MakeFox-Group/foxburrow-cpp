@@ -641,6 +641,42 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
       — design direction is size-class span caching or large-handle
       backing for the big-transient class; measure step times vs the
       banded binary before building it.
+    - ACCEPTANCE SUITE RUN 2026-08-30 02:31, glucose, commit b69d1f4.
+      One-time owner exception to the 2026-08-25 no-synthetic-workloads
+      directive ("Getting this CORRECT is more important"). foxburrow was
+      stopped for the run and restarted immediately after; glucose had a
+      job in flight and it was killed, which the owner had authorised
+      ("It's okay to interrupt work for testing").
+        vmm_check --dev 0:  SUITE RESULT: PASS, exit 0.
+        Case 0 GO/NO-GO: PASS — pinned-copy vs VMM cleared on this stack,
+          so the RFC-165419 signature did NOT reproduce and the design is
+          not dead. This gate had never been recorded as run.
+        Case 1: no refused/failed op in 16k mixed ops across 4 threads;
+          va_live back to 0 after full drain; no in-flight commits after
+          drain; every committed granule idle (committed=734 idle=734);
+          empty_cache released everything (734 MiB).
+        Case 2: driver-VA-call counter FLAT across a 200k-op churn window
+          (1543 -> 1543).
+        Case 6: trim recovered the deficit (192 MiB); pinned span survived
+          (256 MiB); empty_cache after unpin cleared the rest.
+        Case 10: quarantined bytes frozen through empty_cache; quarantined
+          granules never re-served; abandon issued ZERO driver calls; alloc
+          refused after abandon; free after abandon answered handled-dead.
+      WHAT THIS RUN WAS ACTUALLY FOR: b69d1f4 had just added the granule
+      state-transition validator this log had recorded as never written,
+      and the same night deleted the learned squeeze floor, changed the
+      squeeze decay to a flat kDriverRescueBytes reserve, and removed the
+      dead Granule::large/large_id fields. The validator was completely
+      unexercised outside ordinary prod traffic, and an over-strict
+      transition table would have spammed ERROR in production. It emitted
+      ZERO "ILLEGAL GRANULE TRANSITION" lines across the 16k-op 4-thread
+      mix and the 200k-op churn window, so the four legal transitions are
+      confirmed complete under concurrent map/unmap stress.
+      NOT covered by this run: cases 3, 4, 5, 7, 8, 9 are not implemented
+      in tools/vmm_check.cpp (main runs 0, 1, 2, 6, 10 only). Case 3 is
+      the 4-lane latency gate that the per-lane-magazines deviation was
+      supposed to be decided by, so that deviation remains formally
+      undecided — see the resolution pass below.
 
 6. ACCEPTANCE TESTS
 

@@ -215,6 +215,7 @@ void VmmSpace::set_gstate_(Granule& gr, GState to, const char* site) noexcept {
             case GState::unmapped:   return 0;
             case GState::committing: return 1;
             case GState::mapped:     return 2;
+            case GState::draining:   return 3;
         }
         return 0;
     };
@@ -222,10 +223,11 @@ void VmmSpace::set_gstate_(Granule& gr, GState to, const char* site) noexcept {
         (from == GState::unmapped   && to == GState::committing) ||
         (from == GState::committing && to == GState::mapped)     ||
         (from == GState::committing && to == GState::unmapped)   ||
-        (from == GState::mapped     && to == GState::unmapped);
+        (from == GState::mapped     && to == GState::draining)   ||
+        (from == GState::draining   && to == GState::unmapped);
     if (!legal) {
-        const char* names[3] = {"unmapped", "committing", "mapped"};
-        const int   pair     = idx(from) * 3 + idx(to);
+        const char* names[4] = {"unmapped", "committing", "mapped", "draining"};
+        const int   pair     = idx(from) * 4 + idx(to);
         const std::uint32_t bit = 1u << pair;
         if ((gstate_violations_seen_ & bit) == 0) {
             gstate_violations_seen_ |= bit;
@@ -244,6 +246,10 @@ void VmmSpace::set_gstate_(Granule& gr, GState to, const char* site) noexcept {
                 : (from == GState::unmapped && to == GState::unmapped)
                     ? "unmapped->unmapped is a DOUBLE RELEASE and corrupts "
                       "committed_bytes_."
+                : (from == GState::mapped && to == GState::unmapped)
+                    ? "mapped->unmapped BYPASSED DRAINING — a reclaimer skipped "
+                      "the claimed state, reopening the VA-reuse window where a "
+                      "peer cuMemMaps over a still-live mapping."
                     : "no known cause — treat as an accounting corruption.");
         }
         assert(legal && "illegal granule state transition (see log)");
@@ -398,7 +404,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // out, re-test the gate, and put every handle back on a loss — a
         // needless round trip that also left the pool momentarily empty for
         // peers. Claiming first makes that branch unreachable, so it is gone.
-        DriverClaim claim;
+        DriverClaim claim(*this);
         if (!claim) return false;
         std::deque<CUmemGenericAllocationHandle> grab;
         {
@@ -584,6 +590,17 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                     // (audit CRITICAL). Unwind fully, wait for the peer's
                     // publish with nothing of ours exposed, retry the
                     // attempt from a clean slate.
+                    wait_fail = true;
+                    break;
+                case GState::draining:
+                    // A harvester/trim claimed this granule and its cuMemUnmap
+                    // has not landed yet. Treating it as unmapped here was the
+                    // VA-reuse window: this thread would cuMemCreate+cuMemMap
+                    // over the still-live mapping, the driver rejects the
+                    // double-map, and the ask failed to its own ladder for no
+                    // real reason. Same discipline as committing: unwind,
+                    // nap, retry — the claimant flips it to unmapped the
+                    // moment its unmap returns.
                     wait_fail = true;
                     break;
                 case GState::unmapped:
@@ -795,7 +812,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // CLAIM BEFORE THE HARVEST, not after: once harvest_idle_locked_ has
         // taken the granules there is no legal way back to MAPPED, so a gate
         // that rises mid-rung cannot be honoured by bailing later.
-        DriverClaim claim;
+        DriverClaim claim(*this);
         if (!claim) { ++trim_attempts; continue; }   // gate rose; bounded by the
                                                      // trim_attempts >= 2 exit
         std::size_t overshoot_g = 0;
@@ -897,12 +914,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // steady-state 0 the release branch is dead and every victim flows
         // to the stash and then the pool, so `released` in the log line
         // below is now the deploy's own verification signal.
-        std::size_t released = 0, stashed = 0;
+        std::size_t released = 0, stashed = 0, n_done = 0;
         const std::size_t stash_want = need_commit.size();
         for (const auto& [va, h] : victims) {
             if (abandoned()) break;   // 2.4.e
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
+            ++n_done;   // this victim's mapping is gone; drain-final below
             // PER-VICTIM decrement in each of the three dispositions, never one
             // batch after the loop: stash_put and pool_.push_back bump counters
             // that are ALREADY terms in the admission sum, so a batch decrement
@@ -923,6 +941,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
             }
         }
+        finalize_drained_(victims, n_done);   // unmaps landed; VAs reusable
         static std::atomic<std::uint64_t> trims{0};
         const auto k = trims.fetch_add(1, std::memory_order_relaxed);
         if (k < 16 || (k & 0xFFu) == 0)
@@ -960,7 +979,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // Claim the driver for Phase B. The wait above can clear the gate and then
     // lose a race to a capture that rises in the gap; retry the ladder rather
     // than downgrade a rare race to commit_oom.
-    DriverClaim claim;
+    DriverClaim claim(*this);
     if (!claim) { ++wait_retries; continue; }
 
     // Phase B (unlocked): drive the commits. Exact unwind on failure.
@@ -1153,7 +1172,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // still in scope here (already released), and a shadowing `claim` is a
         // trap for the next edit — release the wrong one and the fix silently
         // stops working.
-        DriverClaim rung_claim;
+        DriverClaim rung_claim(*this);
         if (!rung_claim) { ++trim_attempts; continue; }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
@@ -1200,12 +1219,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // need no MemCreate at all, so the ask stops depending on the
         // driver's free list entirely; only the 256 MiB margin beyond the
         // ask is genuinely handed back.
-        std::size_t d_stashed = 0, d_released = 0;
+        std::size_t d_stashed = 0, d_released = 0, d_done = 0;
         const std::size_t d_want = need_commit.size();
         for (const auto& [va, h] : victims) {
             if (abandoned()) break;   // 2.4.e
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
+            ++d_done;
             if (stash.size() < d_want) {
                 stash_put(h);                    // bumps stash_outstanding_
                 harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
@@ -1218,6 +1238,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 ++d_released;
             }
         }
+        finalize_drained_(victims, d_done);   // unmaps landed; VAs reusable
         // FAST ATTACK on the squeeze (AIMD): a MemCreate failure IS the
         // measurement that the card cannot hold the current ledger beside
         // the foreign set. RATE-LIMITED to one attack per 250 ms: failures
@@ -1313,7 +1334,11 @@ std::size_t VmmSpace::harvest_idle_locked_(
     for (std::size_t i = 0; i < take; ++i) {
         Granule& gr = granules_[cands[i].gi];
         out.emplace_back(cands[i].va, gr.handle);
-        set_gstate_(gr, GState::unmapped, "harvest_idle");
+        // draining, NOT unmapped: the caller's cuMemUnmap has not run yet, and
+        // marking unmapped here reopened the VA-reuse window (classify would
+        // hand this VA to a peer that then cuMemMaps over the live mapping).
+        // The caller finalizes draining -> unmapped after its unmap lands.
+        set_gstate_(gr, GState::draining, "harvest_idle");
         gr.handle = {};
         committed_bytes_ -= gran_;
     }
@@ -1322,6 +1347,24 @@ std::size_t VmmSpace::harvest_idle_locked_(
     // admission check cannot see them as free.
     harvest_inflight_.fetch_add(take * gran_, std::memory_order_relaxed);
     return take;
+}
+
+void VmmSpace::finalize_drained_(
+    const std::vector<std::pair<std::uintptr_t,
+                                CUmemGenericAllocationHandle>>& victims,
+    std::size_t n_done) noexcept {
+    if (n_done == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (std::size_t i = 0; i < n_done && i < victims.size(); ++i) {
+        const long gi = gindex_(victims[i].first);
+        if (gi < 0) continue;
+        Granule& gr = granules_[static_cast<std::size_t>(gi)];
+        // Only our own claim: a granule some later actor already recycled
+        // (impossible today — draining blocks classify — but cheap to guard)
+        // is left alone rather than yanked out of its new life.
+        if (gr.state == GState::draining)
+            set_gstate_(gr, GState::unmapped, "drain-final");
+    }
 }
 
 std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
@@ -1333,7 +1376,7 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
         return 0;
     // Held across the harvest AND the releases below, for the same reason trim
     // holds one: the granules are unmapped under mu_ before the driver calls run.
-    DriverClaim claim;
+    DriverClaim claim(*this);
     if (!claim) return 0;
     std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
     {
@@ -1345,14 +1388,17 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     if (victims.empty()) return 0;
     // Unmap + release OUTSIDE mu_ (the MemRelease-under-lock audit rule).
     const auto& a = vmm::api();
+    std::size_t y_done = 0;
     for (const auto& [va, h] : victims) {
         if (abandoned()) break;   // 2.4.e
         va_calls_.fetch_add(2, std::memory_order_relaxed);
         (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
         (void)a.MemRelease(h);
+        ++y_done;
         physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
         harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
     }
+    finalize_drained_(victims, y_done);   // unmaps landed; VAs reusable
     const std::size_t yielded = victims.size() * gran_;
     spdlog::info("[vmm] dev={} yield-to-driver: {} MiB decommitted "
                  "({} MiB asked) — bounded rescue for an out-of-arena "
@@ -1464,7 +1510,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
     // Held for the WHOLE trim, not tested once: both passes below issue driver
     // calls after harvesting under mu_, and a gate rising mid-trim cannot be
     // honoured by bailing out once granules are already unmapped.
-    DriverClaim claim;
+    DriverClaim claim(*this);
     if (!claim) return rep;   // capture window: no cuMem traffic (2.8.a)
     if (driver_free_now >= driver_free_target) return rep;
     std::size_t deficit = driver_free_target - driver_free_now;
@@ -1535,7 +1581,12 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
             if (best_gi < 0) break;
             Granule& gr = granules_[static_cast<std::size_t>(best_gi)];
             h = gr.handle;
-            set_gstate_(gr, GState::unmapped, "trim");
+            // draining, not unmapped — the cuMemUnmap below runs OUTSIDE mu_,
+            // and marking unmapped here is the VA-reuse window. Finalized
+            // after the driver calls land; on an abandoned break it stays
+            // draining forever, the honest record of a mapping that leaks
+            // with the context.
+            set_gstate_(gr, GState::draining, "trim");
             gr.handle = {};
             committed_bytes_ -= gran_;
             // Out of committed_bytes_ and not yet unmapped: charge until it is.
@@ -1547,6 +1598,16 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
         (void)a.MemRelease(h);
             physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
         harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
+        {
+            // drain-final: the unmap has landed, the VA may be re-served.
+            std::lock_guard<std::mutex> lk(mu_);
+            const long gi = gindex_(va);
+            if (gi >= 0) {
+                Granule& gr2 = granules_[static_cast<std::size_t>(gi)];
+                if (gr2.state == GState::draining)
+                    set_gstate_(gr2, GState::unmapped, "trim-final");
+            }
+        }
         ++rep.granules_unmapped;
         rep.bytes_unmapped += gran_;
         deficit -= std::min(deficit, gran_);
@@ -1583,18 +1644,29 @@ void VmmSpace::quarantine(Span s) noexcept {
 }
 
 void VmmSpace::abandon() noexcept {
-    std::lock_guard<std::mutex> lk(mu_);
-    // ZERO THE HARVEST COUNTER *BEFORE* PUBLISHING abandoned_, not after.
-    // harvest_inflight_ is lock-free and the disposition loops read abandoned()
-    // once per victim, so with the store ordered the other way a thread could
-    // see abandoned()==false for victim K, then run its fetch_sub AFTER the
-    // zeroing, underflowing an unsigned counter to ~2^64. Harmless today —
-    // its only reader is alloc()'s Phase-A check, which is unreachable once
-    // abandoned_ is true — but it is a landmine for any future reader, and
-    // ordering it correctly costs nothing.
-    harvest_inflight_.store(0, std::memory_order_relaxed);
+    // PUBLISH FIRST, THEN DRAIN THE DRIVER (owner order, 2026-08-30). With
+    // abandoned_ visible, every NEW DriverClaim fails; taking drv_gate_
+    // exclusive then waits out exactly the batches already inside their cuMem
+    // calls. When the unique lock is granted, the driver is quiet and stays
+    // quiet — the old "up to one in-flight call per thread" residual is
+    // closed. The hang trade-off is documented at DriverClaim.
+    //
+    // The gate is taken and RELEASED before mu_: the batches hold drv_gate_
+    // shared while taking mu_ inside, so holding exclusive across our own mu_
+    // acquisition below would deadlock against a batch that holds shared and
+    // wants mu_. Order everywhere is drv_gate_ -> mu_, never inverted.
     abandoned_.store(true, std::memory_order_release);
-    // State-only: ZERO driver calls on the dead device. Handles leak to
+    { std::unique_lock<std::shared_mutex> drain(drv_gate_); }
+    std::lock_guard<std::mutex> lk(mu_);
+    // Zero the harvest counter AFTER the drain. The old underflow race — a
+    // disposition thread reading abandoned()==false for victim K and running
+    // its fetch_sub after this zeroing — is now structurally impossible: every
+    // disposition loop runs under a shared drv_gate_ hold, and the drain above
+    // waited all of those out before we got here. No fetch_sub can follow this
+    // store, on any interleaving.
+    harvest_inflight_.store(0, std::memory_order_relaxed);
+    // State-only from here: ZERO further driver calls on the dead device (the
+    // gate guarantees it now, not just the per-victim checks). Handles leak to
     // process exit by design (2.4.e).
     //
     // Capture the pool BEFORE clearing it. The literal `0` this used to pass was
@@ -1602,10 +1674,6 @@ void VmmSpace::abandon() noexcept {
     // device death — how much physical just leaked — always printed zero.
     const std::size_t pool_leak = pool_.size() * gran_;
     pool_.clear();
-    // (harvest_inflight_ was zeroed above, before abandoned_ was published —
-    // see the ordering note there. The 2.4.e `break`s in the disposition loops
-    // stop mid-loop and would otherwise leak it, permanently over-charging an
-    // admission check that will never run again.)
     free_by_addr_.clear();
     for (auto& b : buckets_) b.clear();
     live_spans_.clear();

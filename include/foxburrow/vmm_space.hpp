@@ -49,6 +49,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -323,11 +324,35 @@ public:
     //
     // NEVER construct one while mu_ is held: the single lock order in this file
     // is g_capture_mu -> mu_.
+    // NOW ALSO THE ABANDON FENCE (owner order, 2026-08-30: close the last
+    // race). The claim additionally holds the space's drv_gate_ SHARED for the
+    // batch; abandon() sets abandoned_ and then takes drv_gate_ EXCLUSIVE,
+    // which waits out exactly the batches already in flight and no more. A new
+    // claim taken after abandoned_ is set fails, so once abandon() returns,
+    // ZERO further cuMem calls can be issued on the space — the "up to one
+    // in-flight call per thread" residual is closed.
+    //
+    // THE ACCEPTED RISK, stated where it lives: abandon() now waits for
+    // in-flight driver calls to return, and on a poisoned context a driver
+    // call can in principle hang; the wait was previously refused for exactly
+    // that reason and the owner ordered it closed with that trade-off on the
+    // table. The exposure is bounded to calls already inside the driver at
+    // abandon time — and a cuMem call that never returns means the driver is
+    // dead and the process was lost regardless.
+    //
+    // LOCK ORDER: drv_gate_ (shared) -> g_capture_mu, and drv_gate_ -> mu_
+    // inside the batches. Nothing takes drv_gate_ while holding either. The
+    // gate is acquired BEFORE g_capture_mu so a claim blocked behind a pending
+    // abandon does not hold g_capture_mu and stall capture enter/exit.
     class DriverClaim {
     public:
-        DriverClaim() noexcept {
+        explicit DriverClaim(VmmSpace& sp) noexcept : gate_(sp.drv_gate_) {
+            if (sp.abandoned()) { gate_.unlock(); return; }
             std::lock_guard<std::mutex> lk(g_capture_mu);
-            if (g_capture_gate.load(std::memory_order_acquire) != 0) return;
+            if (g_capture_gate.load(std::memory_order_acquire) != 0) {
+                gate_.unlock();
+                return;
+            }
             g_cumem_active.fetch_add(1, std::memory_order_acq_rel);
             held_ = true;
         }
@@ -339,8 +364,10 @@ public:
             if (!held_) return;
             held_ = false;
             g_cumem_active.fetch_sub(1, std::memory_order_acq_rel);
+            gate_.unlock();
         }
     private:
+        std::shared_lock<std::shared_mutex> gate_;
         bool held_ = false;
     };
 
@@ -471,7 +498,16 @@ private:
         std::uintptr_t base  = 0;
         std::size_t    bytes = 0;
     };
-    enum class GState : std::uint8_t { unmapped, committing, mapped };
+    // draining (owner order, 2026-08-30: close the VA-reuse window): a harvest
+    // or trim has CLAIMED this granule under mu_ — ledger debited, handle
+    // captured — but its cuMemUnmap has not run yet. Its VA sits on the free
+    // list (lazy decommit gave it back at release), so before this state
+    // existed a peer could take that VA, classify the granule unmapped→
+    // committing, and cuMemMap over the still-live mapping; the driver rejects
+    // the double-map and the peer failed to its own ladder. classify now naps
+    // on draining exactly as it does on committing, and the harvester flips
+    // draining→unmapped only AFTER its unmap has landed.
+    enum class GState : std::uint8_t { unmapped, committing, mapped, draining };
     struct Granule {
         GState        state = GState::unmapped;
         std::uint32_t refs  = 0;
@@ -532,11 +568,28 @@ private:
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
 
+    // Flip the first n_done harvested victims draining -> unmapped, under mu_.
+    // Called by every harvest consumer AFTER its cuMemUnmaps have landed —
+    // that ordering is the whole point of the draining state. n_done, not
+    // victims.size(): an abandoned() break leaves the tail un-unmapped, and
+    // those granules stay draining forever on a written-off space, which is
+    // the honest record (their mappings leak with the context).
+    void finalize_drained_(
+        const std::vector<std::pair<std::uintptr_t,
+                                    CUmemGenericAllocationHandle>>& victims,
+        std::size_t n_done) noexcept;
+
     int          device_ = -1;
     std::size_t  gran_   = 0;
     std::size_t  budget_ = 0;
     std::atomic<bool> inited_{false};
     std::atomic<bool> abandoned_{false};
+    // The abandon fence — see DriverClaim. Batches hold it SHARED across their
+    // cuMem calls; abandon() takes it EXCLUSIVE after publishing abandoned_,
+    // which drains exactly the in-flight batches. Declared here (not static)
+    // because it is per-DEVICE state: one dying card must not stall claims on
+    // its healthy siblings.
+    mutable std::shared_mutex drv_gate_;
 
     mutable std::mutex        mu_;
     std::condition_variable   commit_cv_;   // waiters on COMMITTING granules / capture gate
@@ -594,19 +647,22 @@ private:
     // THE GRANULE STATE MACHINE, ENFORCED. WORKING_PLAN 2.4 promised
     // transition asserts and section 5's log records that they "remain
     // unwritten — they would have caught the classify race in CI". This is
-    // them. Legal transitions, and there are only four:
+    // them. Legal transitions, and there are only five:
     //
     //     unmapped   -> committing   classify picked it for this ask
     //     committing -> mapped       cuMemMap + SetAccess succeeded
     //     committing -> unmapped     commit failed, or RAII unwind
-    //     mapped     -> unmapped     release / harvest / trim gave it back
+    //     mapped     -> draining     harvest/trim claimed it; unmap pending
+    //     draining   -> unmapped     the claimant's cuMemUnmap has landed
     //
     // Anything else is a bug with a name. unmapped -> mapped is the classify
     // race itself (5896258): the classify loop's condvar wait released mu_
     // with the span half classified, a concurrent harvest unmapped granules
     // underneath it, and the call then published over them. mapped ->
     // committing is a double-commit. unmapped -> unmapped is a double-release,
-    // which silently corrupts committed_bytes_.
+    // which silently corrupts committed_bytes_. mapped -> unmapped DIRECTLY is
+    // now illegal too: it means a reclaimer skipped draining, reopening the
+    // VA-reuse window where a peer cuMemMaps over a still-live mapping.
     //
     // NOT an abort(). This is a production daemon serving users; killing it on
     // an invariant violation turns a bounded accounting bug into a fleet

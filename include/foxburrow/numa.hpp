@@ -55,18 +55,33 @@ int         node_of_cpu(int cpu);
 // PHYSICAL memory behind `node`, and FREE memory on it right now, from
 // /sys/.../node<N>/meminfo. 0 if unreadable.
 //
-// NODES ARE NOT EQUAL. Maltose carries 516 GB on node 0 and 258 GB on node 1
-// after an upgrade that filled one socket, with five GPUs on each — and a
-// GpuRunner is bound to its GPU's node for life, so demand splits by GPU
-// COUNT while capacity does not. Half the host cache tried to live on a node
-// that received none of the new RAM.
+// NODES ARE NOT EQUAL. Maltose carries 503.77 GiB on node 0 and 252.00 GiB on
+// node 1 after an upgrade that filled one socket.
+//
+// THE SECOND HALF OF THIS COMMENT USED TO BE WRONG and it misdirected a whole
+// investigation on 2026-08-30. It claimed a GpuRunner is bound to its GPU's
+// node for life so demand splits by GPU COUNT. Cold loads do NOT run on a
+// GpuRunner: scheduler_driver.cpp dispatches them on a DETACHED, UNBOUND
+// std::thread, so first touch splits by CPU count (24/24) and the measured
+// pool split is 52.5/47.5 — not the 5/9 = 56% a GPU-count story predicts.
+//
+// And the imbalance is NOT what makes maltose slow. Measured over a live 60 s
+// window: maltose kcompactd1 burned 0 ticks and 0 failed migrations, while
+// GLUCOSE — the fast reference host, 4 SYMMETRIC nodes — burned 804 ticks and
+// 1,948,288 failed migrations, with 1538 s of memory PSI against maltose's
+// 14.26 s. Single-node lactose carries 222,435 compact_stalls. The maltose
+// gap is memory bandwidth (504-1008 GB/s vs 1792) plus VRAM pressure, and
+// `ps` reporting kcompactd1 at "39.1% CPU" is TIME/ELAPSED over the process
+// lifetime — arithmetic, not activity. Measure ticks/60s from /proc/<pid>/stat.
 std::size_t node_memory_bytes(int node);
 std::size_t node_free_bytes(int node);
 
 // Sum of node_memory_bytes over active_nodes(). 0 if unknown.
 std::size_t total_node_memory_bytes();
 
-// The active node with the most free memory, or -1 if that can't be told.
+// The active node with the largest free FRACTION OF ITS OWN CAPACITY, or -1 if
+// that can't be told. Not "most free bytes": that converges on equal ABSOLUTE
+// headroom, which is a non-proportional split when nodes differ in size.
 int         roomiest_node();
 
 // RAII: for the lifetime of this object, land big host allocations made by

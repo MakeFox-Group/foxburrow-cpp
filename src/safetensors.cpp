@@ -210,13 +210,23 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         // faults the pages in and the read is what writes them, so both must
         // run under one binding or the buffer straddles two nodes.
         //
-        // Exhaustion, not locality — see numa::AllocSteer. A GpuRunner is bound
-        // to its GPU's node for life, so on a box whose sockets hold unequal
-        // RAM the cache piles onto whichever node its GPUs happen to sit on
-        // until that node has no free pages left, at which point every
-        // allocation there stalls behind compaction that can never succeed
-        // (our pages are pinned, so they never migrate). Steering keeps the
-        // master usable by every GPU while the starved node stops growing.
+        // Exhaustion, not locality — see numa::AllocSteer. On a box whose
+        // sockets hold unequal RAM the cache grows on both nodes until the
+        // small one has no free pages left, at which point allocations there
+        // stall behind compaction that can never succeed (our pages are
+        // pinned, so they never migrate). Steering keeps the master usable by
+        // every GPU while the starved node stops growing.
+        //
+        // NOT because "a GpuRunner is bound to its GPU's node for life" — that
+        // was the old wording here and it is wrong. Cold loads run on a
+        // DETACHED, UNBOUND std::thread from scheduler_driver.cpp, so first
+        // touch splits by CPU count, not GPU count: measured 52.5/47.5 on
+        // maltose's 24/24 CPUs, where a GPU-count story predicts 5/9 = 56%.
+        //
+        // AND THE IMBALANCE IS NOT WHY MALTOSE IS SLOW — do not re-enter that
+        // rabbit hole. Over a live 60 s window maltose kcompactd1 burned ZERO
+        // ticks while symmetric-NUMA glucose burned 804 and 1.95M failed
+        // migrations. The gap is memory bandwidth plus VRAM pressure.
         const numa::AllocSteer steer(data_section_bytes);
         for (int attempt = 0; ; ++attempt) {
             if (cudaHostAlloc(&self->resident_buffer_, data_section_bytes,

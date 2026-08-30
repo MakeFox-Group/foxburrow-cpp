@@ -1478,14 +1478,21 @@ int main(int argc, char** argv) {
         foxburrow::PinnedStagingRing::instance().configure(cnt, bb);
     }
 
-    // The ONLY page-locked host memory in the process is the per-device
-    // PinnedStagingRing configured above. The pinned MODEL cache (cudaHostAlloc
-    // of whole safetensors data sections, plus bilateral NUMA mirrors) has been
-    // removed: it was off by default, so it was dead code, and it was the wrong
-    // trade anyway — a ~15 GB/s host memcpy into a small pinned buffer is fully
-    // hidden behind the ~5.7 GB/s PCIe ceiling, so pinning the cache bought no
-    // bandwidth while locking tens of GB away from the page cache / ZFS ARC that
-    // make the next cold load fast.
+    // THIS COMMENT WAS FALSE AND COST AN INVESTIGATION. It used to claim the
+    // PinnedStagingRing is "the ONLY page-locked host memory in the process"
+    // and that the pinned MODEL cache "has been removed". The bilateral NUMA
+    // MIRRORS were removed; the pinned model cache was not. safetensors.cpp
+    // cudaHostAlloc's whole data sections and reads straight into them (see
+    // [[safetensors-pinned-at-read]] — peak host is 1x the file, never 2x), and
+    // that is hundreds of GiB of page-locked memory on maltose. Reading this
+    // paragraph in 2026-08-30 sent a NUMA investigation to the wrong file
+    // entirely, looking for a pool that main.cpp said did not exist.
+    //
+    // What DID stay true: the ring is the only pinned memory main.cpp itself
+    // configures, and mirroring the cache across nodes was the wrong trade — a
+    // ~15 GB/s host memcpy into a small pinned buffer hides fully behind the
+    // ~5.7 GB/s PCIe ceiling, so it bought no bandwidth while locking tens of
+    // GB away from the page cache / ZFS ARC that make the next cold load fast.
 
     // -------- foxburrow event bus must outlive Dispatcher so that its
     // ModelRegistry can attach before scanning. ----------------------

@@ -171,12 +171,25 @@ std::size_t total_node_memory_bytes() {
     return n;
 }
 
+// Largest free FRACTION OF ITS OWN CAPACITY, not largest absolute free bytes.
+// "Most free bytes" converges on EQUAL ABSOLUTE HEADROOM, which on a box whose
+// nodes differ in size is by construction a non-proportional split.
+//
+// HONEST SCOPE: on this fleet as it stands, this picks the SAME node as the old
+// predicate in every state measurable on 2026-08-30, so it is not a performance
+// change and must not be reported as one. What actually caps the small node is
+// the cliff guard in AllocSteer below, and that already works. This is
+// correctness for a future 3+-node asymmetric host, where "most free bytes" can
+// keep selecting a large node that is proportionally fuller than a small one.
 int roomiest_node() {
     int best = -1;
-    std::size_t most = 0;
+    double most = -1.0;
     for (int n : active_nodes()) {
-        const std::size_t f = node_free_bytes(n);
-        if (f > most) { most = f; best = n; }
+        const std::size_t cap = node_memory_bytes(n);
+        if (cap == 0) continue;
+        const double frac = static_cast<double>(node_free_bytes(n)) /
+                            static_cast<double>(cap);
+        if (frac > most) { most = frac; best = n; }
     }
     return best;
 }

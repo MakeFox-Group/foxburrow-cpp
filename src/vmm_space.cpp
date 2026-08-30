@@ -387,6 +387,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             grab.swap(pool_);
         }
         for (const auto& h : grab) {
+            if (abandoned()) break;   // 2.4.e: no cuMem on a dead device;
+                                      // the rest leak with the context
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemRelease(h);
             physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
@@ -424,7 +426,11 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             sp.stash_outstanding_.fetch_sub(s.size() * sp.gran_,
                                             std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(sp.mu_);
-            for (const auto& h : s) sp.pool_.push_back(h);
+            // Post-abandon the space has written its tables off (2.4.e): drop
+            // the handles instead of growing a pool that will never be released.
+            // They leak with the context, by contract.
+            if (!sp.abandoned())
+                for (const auto& h : s) sp.pool_.push_back(h);
             s.clear();
         }
     } _stash_drain{stash, *this};
@@ -484,6 +490,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // For refusal returns OUTSIDE the classify lock: give a kept span back.
     const auto drop_kept = [&] {
         if (!have_kept) return;
+        // Post-abandon the space has written its tables off (2.4.e) — do not
+        // repopulate a free list that has already been cleared.
+        if (abandoned()) { have_kept = false; return; }
         std::lock_guard<std::mutex> lk(mu_);
         va_give_locked_(kept_span);
         live_spans_.erase(kept_span.base);
@@ -823,6 +832,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         std::size_t released = 0, stashed = 0;
         const std::size_t stash_want = need_commit.size();
         for (const auto& [va, h] : victims) {
+            if (abandoned()) break;   // 2.4.e
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
             if (released < overshoot_g) {
@@ -889,6 +899,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     done.reserve(need_commit.size());
     bool failed = false;
     for (const auto& n : need_commit) {
+        // 2.4.e: ZERO cuMem calls on a dead device. Checked per GRANULE, not per
+        // call — abandon() runs on a poisoned context where a driver call can
+        // hang, so it must never WAIT for us the way the capture gate could.
+        // That bounds exposure at one in-flight call per thread, which is as
+        // close to zero as a non-waiting abandon can get. The residual is stated
+        // in the commit, not hidden.
+        if (abandoned()) { failed = true; break; }
         CUmemGenericAllocationHandle h{};
         bool from_pool = false, from_stash = false;
         // STASH FIRST — it is this ask's reserved physical, and it needs no
@@ -927,6 +944,11 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         done.push_back({n.gi, n.va, h, from_pool, from_stash});
     }
     // One SetAccess per contiguous run of newly mapped granules (2.5.b).
+    // Set `failed`, do NOT merely skip: skipping would leave failed == false and
+    // Phase C would PUBLISH these granules as GState::mapped with access never
+    // granted — a deliberate state-machine lie, in a file that just grew
+    // transition tripwires to catch exactly that.
+    if (abandoned()) failed = true;
     if (!failed && !done.empty()) {
         std::size_t run_start = 0;
         for (std::size_t i = 1; i <= done.size(); ++i) {
@@ -952,7 +974,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // and there is no window to race. The rest of the rollback (stash_put /
     // pool_ push, set_gstate_, handle clear) is pure table work and stays under
     // mu_ below.
-    if (failed) {
+    if (failed && !abandoned()) {
         for (const auto& d : done) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(d.va, gran_);
@@ -1005,6 +1027,22 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // wait_for_idle, and holding the claim across that would keep
     // g_cumem_active non-zero — and a capture warning firing — for the same time.
     claim.release();
+
+    // A DEVICE THAT DIED MID-ALLOC EXITS TYPED, NOT AS OOM. commit_oom is
+    // converted by the shim into a c10::OutOfMemoryError that feeds the runner's
+    // RETRY ladder, and retrying onto a dead device is the one thing that must
+    // not happen. Fail::poisoned is the non-OOM device-failure code that drives
+    // the offline/abandon path, and the arena already excludes it from both
+    // retry paths.
+    //
+    // FIRES ON THE SUCCESS PATH TOO, deliberately: an alloc that fully published
+    // on a device that died mid-call must still not hand the span back. It leaks
+    // with the context, by contract (2.4.e).
+    if (abandoned()) {
+        drop_kept();
+        res.fail = Fail::poisoned;
+        return res;
+    }
 
     if (failed) {
         // The DRIVER refused (MemCreate/Map under foreign pressure). Idle
@@ -1074,6 +1112,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         std::size_t d_stashed = 0, d_released = 0;
         const std::size_t d_want = need_commit.size();
         for (const auto& [va, h] : victims) {
+            if (abandoned()) break;   // 2.4.e
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
             if (stash.size() < d_want) {
@@ -1210,6 +1249,7 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     // Unmap + release OUTSIDE mu_ (the MemRelease-under-lock audit rule).
     const auto& a = vmm::api();
     for (const auto& [va, h] : victims) {
+        if (abandoned()) break;   // 2.4.e
         va_calls_.fetch_add(2, std::memory_order_relaxed);
         (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
         (void)a.MemRelease(h);
@@ -1343,6 +1383,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
         }
     }
     for (auto h : to_release) {
+        if (abandoned()) break;   // 2.4.e
         va_calls_.fetch_add(1, std::memory_order_relaxed);
         (void)a.MemRelease(h);
             physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
@@ -1397,6 +1438,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
             gr.handle = {};
             committed_bytes_ -= gran_;
         }
+        if (abandoned()) break;   // 2.4.e
         va_calls_.fetch_add(2, std::memory_order_relaxed);
         (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
         (void)a.MemRelease(h);
@@ -1441,13 +1483,18 @@ void VmmSpace::abandon() noexcept {
     abandoned_.store(true, std::memory_order_release);
     // State-only: ZERO driver calls on the dead device. Handles leak to
     // process exit by design (2.4.e).
+    //
+    // Capture the pool BEFORE clearing it. The literal `0` this used to pass was
+    // evaluated after pool_.clear(), so the one figure an operator needs at
+    // device death — how much physical just leaked — always printed zero.
+    const std::size_t pool_leak = pool_.size() * gran_;
     pool_.clear();
     free_by_addr_.clear();
     for (auto& b : buckets_) b.clear();
     live_spans_.clear();
     spdlog::warn("[vmm] dev={} ABANDONED: {} MiB committed + {} MiB pool leak "
                  "until process exit (device offline)",
-                 device_, committed_bytes_ >> 20, 0);
+                 device_, committed_bytes_ >> 20, pool_leak >> 20);
 }
 
 // ---------------------------------------------------------------------------

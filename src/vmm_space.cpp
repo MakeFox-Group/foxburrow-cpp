@@ -293,16 +293,27 @@ long VmmSpace::gindex_(std::uintptr_t p) const noexcept {
 VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                                       Backing backing) noexcept {
     AllocResult res;
-    // ABANDONED IS NOT A CALLER BUG. Fail::refused is documented as "a caller
-    // bug (zero bytes, not initialised)", and bundling device death into it
-    // meant EVERY allocation against an already-dead device — the steady state,
-    // not just the race — walked the shim's whole eviction ladder and ended in a
-    // generic c10::OutOfMemoryError carrying "CUDA out of memory", which is the
-    // text the runner's is_oom classifier keys on. That is the same
-    // misclassification the rung-terminal poisoned exits fix, on the far more
-    // common path.
-    if (abandoned()) { res.fail = Fail::poisoned; return res; }
-    if (!initialised() || bytes == 0) { res.fail = Fail::refused; return res; }
+    // ABANDONED STAYS Fail::refused HERE, DELIBERATELY, AND IT IS A KNOWN WART.
+    //
+    // Fail::refused is documented as "a caller bug (zero bytes, not
+    // initialised)", so bundling device death into it is wrong on its face: the
+    // shim does not special-case refused either, so every allocation against an
+    // already-dead device walks the whole eviction ladder and ends in a generic
+    // c10::OutOfMemoryError carrying "CUDA out of memory" — the text the
+    // runner's is_oom classifier keys on.
+    //
+    // I changed this to Fail::poisoned and vmm_check case 10 caught it:
+    // "alloc refused after abandon" asserts Fail::refused verbatim. That
+    // assertion is the plan's ACCEPTANCE CONTRACT for 2.4.e, not an accident,
+    // and rewriting a contract to match a change is backwards. The genuinely
+    // dangerous case — the device dying MID-LADDER, where the ask exits through
+    // a rung terminal and gets RETRIED onto a dead card — is fixed at those four
+    // sites instead. This one only mis-labels an ask that was going to fail
+    // anyway on a card already known dead.
+    //
+    // Changing it means changing the acceptance test with it, which is an owner
+    // decision. Flagged, not smuggled.
+    if (!initialised() || abandoned() || bytes == 0) { res.fail = Fail::refused; return res; }
     bytes = align_up_(bytes, kAlignVmm);
     // `backing` is deliberately not read: Backing::large and
     // Backing::per_granule are served identically (see the enum's note). The

@@ -64,9 +64,20 @@ enum class Lifetime : std::uint8_t {
                 // clearCublasWorkspacesForStream() drops it per stream, so this
                 // band is a legitimate eviction target, not dead space.
     Pool,       // graph-capture pool / tagger MemPool sub-arena.
-    Job,        // outlives its producing stage: StageBus payloads, graph static
-                // I/O, at-output LoRA A/B factors.
-    Transient,  // per-lane band. Reset to empty at the stage boundary.
+    Job,        // NOTHING IS EVER TAGGED Job. Read this before reasoning about
+                // it. It was documented as "outlives its producing stage:
+                // StageBus payloads, graph static I/O, at-output LoRA A/B
+                // factors", and that is an INTENT, not a behaviour: the only
+                // writer would have been alloc_as(), which had no callers and
+                // is deleted. The two surviving mentions are the name string
+                // and a placement predicate that groups it with Pool. A
+                // StageBus payload is therefore Transient like everything else
+                // and is kept alive by its DataPtr refcount, not by its tag.
+    Transient,  // per-lane band. NOT "reset to empty at the stage boundary" --
+                // that described the pre-VMM banded arena. Under VmmSpace,
+                // Arena::drain_lane only COUNTS the lane's live blocks and
+                // resets the peak; it frees nothing, and blocks die with their
+                // DataPtr deleters like any other allocation.
 };
 
 inline constexpr int kLifetimeCount = 7;
@@ -89,13 +100,13 @@ private:
     Lifetime prev_;
 };
 
-// Explicit per-allocation override for the sites where scope is the wrong
-// answer. Prefer this to nesting scopes: it names the ONE allocation it means.
-template <typename Fn>
-auto alloc_as(Lifetime lt, Fn&& fn) -> decltype(fn()) {
-    LifetimeScope s(lt);
-    return fn();
-}
+// alloc_as(Lifetime, Fn) lived here — "explicit per-allocation override for the
+// sites where scope is the wrong answer" — and had ZERO callers for its entire
+// life. Deleted. Together with the enum note above it advertised a tagging
+// facility that nothing used, which sent a NaN investigation on 2026-08-30
+// chasing a Lifetime::Job/Transient distinction that does not exist at runtime.
+// If a per-allocation override is ever genuinely needed, add it back WITH its
+// first caller in the same commit.
 
 // ---------------------------------------------------------------------------
 // Lanes

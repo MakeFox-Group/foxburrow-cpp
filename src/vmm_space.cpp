@@ -250,9 +250,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     AllocResult res;
     if (!initialised() || abandoned() || bytes == 0) { res.fail = Fail::refused; return res; }
     bytes = align_up_(bytes, kAlignVmm);
-    const bool want_large = (backing == Backing::large);
-    (void)want_large;   // large backing is case-13 work; per-granule is
-                        // correct for it, just not optimal.
+    // `backing` is deliberately not read: Backing::large and
+    // Backing::per_granule are served identically (see the enum's note). The
+    // `want_large` local that used to be computed here and immediately
+    // discarded is gone -- it read as an unfinished branch rather than a
+    // settled decision.
+    (void)backing;
 
     const auto& a = vmm::api();
     CUmemAllocationProp prop{};
@@ -889,7 +892,6 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 Granule& gr = granules_[d.gi];
                 gr.state  = GState::mapped;
                 gr.handle = d.h;
-                gr.large  = false;
             }
             committed_bytes_ += done.size() * gran_;
             if (committed_bytes_ > committed_peak_)
@@ -1068,7 +1070,7 @@ std::size_t VmmSpace::harvest_idle_locked_(
         for (std::size_t k = 0; k < n; ++k) {
             const Granule& gr = granules_[base + k];
             if (gr.state != GState::mapped || gr.refs != 0 ||
-                gr.pins != 0 || gr.quarantined || gr.large)
+                gr.pins != 0 || gr.quarantined)
                 continue;
             const std::uintptr_t va = chunks_[ci].base + k * gran_;
             if (ex_hi > ex_lo && va >= ex_lo && va < ex_hi) continue;
@@ -1249,7 +1251,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
                 for (std::size_t k = 0; k < n; ++k) {
                     const Granule& gr = granules_[base + k];
                     if (gr.state != GState::mapped || gr.refs != 0 ||
-                        gr.pins != 0 || gr.quarantined || gr.large)
+                        gr.pins != 0 || gr.quarantined)
                         continue;
                     if (gr.lru < best_lru) {
                         best_lru = gr.lru;

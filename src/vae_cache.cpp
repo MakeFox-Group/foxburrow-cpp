@@ -145,7 +145,22 @@ protected:
     DeviceCopy materialise(Gpu& g) override {
         fb::AllocOwnerScope _own(alloc_owner_ref());
         const torch::Device dev = g.device();
-        spdlog::info("VAE: loading on {} subkind={} label='{}'", dev.str(), subkind_, label_);
+        // `label_` is fixed when the cache ENTRY is constructed, so for a
+        // SHARED standalone VAE it names whichever checkpoint first
+        // materialised it — not the pipeline loading it now. That read as a
+        // wrong-model bug during the 2026-08-29 lactose NaN hunt: the line
+        // said label='novaFurryXL_V120' while the live pipeline was
+        // yiffInHell_VANTABLACK, and an investigator had to prove it was
+        // harmless before moving on. Say which it is instead of implying
+        // ownership.
+        if (std::string_view(subkind_) == "standalone")
+            spdlog::info("VAE: loading on {} subkind={} shared entry "
+                         "(first materialised by '{}'; NOT the current "
+                         "pipeline's checkpoint)",
+                         dev.str(), subkind_, label_);
+        else
+            spdlog::info("VAE: loading on {} subkind={} label='{}'",
+                         dev.str(), subkind_, label_);
         ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or(label_));
 
         auto model = std::make_shared<AutoencoderKL>(/*include_encoder=*/true);

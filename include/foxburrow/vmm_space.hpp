@@ -92,6 +92,11 @@ public:
     // Large = RECOMMENDED-multiple handles up to whole-span; fewer, larger
     // driver mappings for bandwidth-bound weight reads — the SLOT and RING
     // backing, whose eviction unit is the whole span anyway.
+    // BOTH VALUES BEHAVE IDENTICALLY TODAY. `large` is accepted and served
+    // per-granule; there is no large-handle path and no granule is ever tagged
+    // as belonging to one. Kept as a caller-side intent marker only. Do not
+    // write code that assumes `large` changes the mapping strategy — it does
+    // not, and the flags that used to imply it were dead and are gone.
     enum class Backing : std::uint8_t { per_granule, large };
 
     // Trim/eviction exclusion flags (2.6.c). A granule with any pin bit set
@@ -428,10 +433,16 @@ private:
         std::uint32_t refs  = 0;
         std::uint8_t  pins  = 0;
         bool          quarantined = false;
-        bool          large = false;      // part of a large-handle mapping
-        std::uint32_t large_id = 0;       // which large mapping (index+1), 0=none
+        // `large` and `large_id` lived here and were DEAD: large_id had exactly
+        // one occurrence in the tree (its own declaration) and `large` was only
+        // ever assigned false, which made the `|| gr.large` guards in
+        // harvest_idle_locked_ and trim vacuous and the "valid when mapped &&
+        // !large" note below a promise about a state that cannot occur. Removed
+        // rather than documented: a reader auditing eviction should not have to
+        // discover that an exclusion flag never excludes anything. If large
+        // handles are ever implemented, reintroduce them WITH the writer.
         std::uint64_t lru   = 0;          // stamp when refs hit 0
-        CUmemGenericAllocationHandle handle{};   // valid when mapped && !large
+        CUmemGenericAllocationHandle handle{};   // valid when mapped
     };
     struct LargeMap {              // one large-handle mapping (slot/ring span)
         std::uintptr_t base  = 0;

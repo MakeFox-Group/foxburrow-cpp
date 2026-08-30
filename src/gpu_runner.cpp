@@ -733,14 +733,22 @@ void GpuRunner::loop() {
                                              s.immediate, a->pending_free_bytes() >> 20);
                             }
                             const auto r = a->drain_lane(lane);
-                            // A small residual is normal and is COMPACTED, not
-                            // leaked: a couple of sub-MiB blocks legitimately
-                            // cross a stage boundary (a StageBus payload not yet
-                            // retagged Job), and drain() keeps exactly those,
-                            // reclaims everything else, and pulls the bump
-                            // cursor back. Only a LARGE residual means something
-                            // took a Transient lifetime it had no right to --
-                            // that is the signal worth a line in the log.
+                            // WHAT drain_lane ACTUALLY DOES: it walks lane_live_,
+                            // counts the lane's live blocks, and resets
+                            // lane_peak_. IT FREES NOTHING. The previous comment
+                            // here said it "keeps exactly those, reclaims
+                            // everything else, and pulls the bump cursor back" —
+                            // true of the pre-VMM banded arena, false since, and
+                            // it cost a NaN investigation on 2026-08-30 a whole
+                            // refuted hypothesis (that the 4.9 GiB UNet load was
+                            // overwriting a reclaimed conditioning tensor).
+                            // Blocks crossing this boundary die with their
+                            // DataPtr deleters, not here.
+                            //
+                            // So this line is a TRIPWIRE, not a reclaim: a large
+                            // residual means a stage left more live on the lane
+                            // than it should have. It does not mean anything was
+                            // freed, and a residual is not a leak by itself.
                             constexpr std::size_t kResidualWarnBytes = 16ull << 20;
                             if (r.residual_bytes > kResidualWarnBytes) {
                                 spdlog::warn("[fb-band] dev={} lane={} left {} MiB in "

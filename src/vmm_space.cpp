@@ -385,13 +385,18 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             std::lock_guard<std::mutex> lk(mu_);
             if (pool_.empty()) return false;
             grab.swap(pool_);
+            // Out of pool_ and not yet given back: charge it until released.
+            harvest_inflight_.fetch_add(grab.size() * gran_,
+                                        std::memory_order_relaxed);
         }
         for (const auto& h : grab) {
             if (abandoned()) break;   // 2.4.e: no cuMem on a dead device;
-                                      // the rest leak with the context
+                                      // the rest leak with the context, and
+                                      // abandon() zeroes harvest_inflight_
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemRelease(h);
             physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+            harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
         }
         return true;
     };
@@ -617,12 +622,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // retry deterministic instead of re-losing the budget race to
             // a peer's commit storm.
             //
-            // stash_outstanding_ (ALL callers' stashes), not just ours: a
-            // peer mid-retry holds real driver bytes no shared counter
-            // otherwise sees.
+            // stash_outstanding_ (ALL callers' stashes) AND harvest_inflight_
+            // (bytes a peer's harvest or trim debited from the ledger but has
+            // not yet handed back to the driver), not just ours: both are real
+            // driver-held bytes that no other counter in this sum sees.
             if (need_new_bytes > 0 &&
                 committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
                     stash_outstanding_.load(std::memory_order_relaxed) +
+                    harvest_inflight_.load(std::memory_order_relaxed) +
                     need_new_bytes > eff_budget) {
                 unwind_locked(/*keep_va=*/true);
                 commit_cv_.notify_all();
@@ -835,17 +842,24 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             if (abandoned()) break;   // 2.4.e
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
+            // PER-VICTIM decrement in each of the three dispositions, never one
+            // batch after the loop: stash_put and pool_.push_back bump counters
+            // that are ALREADY terms in the admission sum, so a batch decrement
+            // would double-charge every victim that lands in either.
             if (released < overshoot_g) {
                 va_calls_.fetch_add(1, std::memory_order_relaxed);
                 (void)a.MemRelease(h);
             physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+                harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
                 ++released;
             } else if (stash.size() < stash_want) {
-                stash_put(h);
+                stash_put(h);                    // bumps stash_outstanding_
+                harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
                 ++stashed;
             } else {
                 std::lock_guard<std::mutex> lk(mu_);
-                pool_.push_back(h);
+                pool_.push_back(h);              // bumps pool_.size()
+                harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
             }
         }
         static std::atomic<std::uint64_t> trims{0};
@@ -1116,12 +1130,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
             if (stash.size() < d_want) {
-                stash_put(h);
+                stash_put(h);                    // bumps stash_outstanding_
+                harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
                 ++d_stashed;
             } else {
                 va_calls_.fetch_add(1, std::memory_order_relaxed);
                 (void)a.MemRelease(h);
             physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+                harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
                 ++d_released;
             }
         }
@@ -1224,6 +1240,10 @@ std::size_t VmmSpace::harvest_idle_locked_(
         gr.handle = {};
         committed_bytes_ -= gran_;
     }
+    // These bytes are now in NO ledger term until the caller's disposition loop
+    // unmaps/releases/stashes/pools each one. Charge them explicitly so a peer's
+    // admission check cannot see them as free.
+    harvest_inflight_.fetch_add(take * gran_, std::memory_order_relaxed);
     return take;
 }
 
@@ -1254,6 +1274,7 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
         (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
         (void)a.MemRelease(h);
         physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+        harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
     }
     const std::size_t yielded = victims.size() * gran_;
     spdlog::info("[vmm] dev={} yield-to-driver: {} MiB decommitted "
@@ -1379,6 +1400,8 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
         while (!pool_.empty() && deficit > 0) {
             to_release.push_back(pool_.front());
             pool_.pop_front();
+            // Out of pool_ and not yet released: charge until the driver has it.
+            harvest_inflight_.fetch_add(gran_, std::memory_order_relaxed);
             deficit -= std::min(deficit, gran_);
         }
     }
@@ -1387,6 +1410,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
         va_calls_.fetch_add(1, std::memory_order_relaxed);
         (void)a.MemRelease(h);
             physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+        harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
         rep.pooled_released += gran_;
     }
 
@@ -1437,12 +1461,15 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
             set_gstate_(gr, GState::unmapped, "trim");
             gr.handle = {};
             committed_bytes_ -= gran_;
+            // Out of committed_bytes_ and not yet unmapped: charge until it is.
+            harvest_inflight_.fetch_add(gran_, std::memory_order_relaxed);
         }
         if (abandoned()) break;   // 2.4.e
         va_calls_.fetch_add(2, std::memory_order_relaxed);
         (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
         (void)a.MemRelease(h);
             physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+        harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
         ++rep.granules_unmapped;
         rep.bytes_unmapped += gran_;
         deficit -= std::min(deficit, gran_);
@@ -1489,6 +1516,10 @@ void VmmSpace::abandon() noexcept {
     // device death — how much physical just leaked — always printed zero.
     const std::size_t pool_leak = pool_.size() * gran_;
     pool_.clear();
+    // Any in-flight harvest is written off with the tables: the 2.4.e `break`s in
+    // the disposition loops stop mid-loop and would otherwise leak this counter,
+    // permanently over-charging an admission check that will never run again.
+    harvest_inflight_.store(0, std::memory_order_relaxed);
     free_by_addr_.clear();
     for (auto& b : buckets_) b.clear();
     live_spans_.clear();

@@ -556,6 +556,34 @@ private:
     // 2f5d3b5). Atomic: read without mu_ in the checks, adjusted at every
     // stash push/pop/drain.
     std::atomic<std::size_t>  stash_outstanding_{0};
+    // Bytes whose physical handles were taken OUT of committed_bytes_ or pool_
+    // under mu_ but whose cuMemUnmap/cuMemRelease has not run yet: THE DRIVER
+    // STILL HOLDS THEM. harvest_idle_locked_, both trim passes and raid_pool all
+    // move the ledger under the lock and drive the driver outside it, and for
+    // that window a peer's budget check saw bytes as free that nobody had given
+    // back. The peer passes admission, its cuMemCreate fails, it takes the
+    // driver rung and the AIMD raises the squeeze by 128 MiB — that squeeze
+    // giveaway is the measurable harm.
+    //
+    // DECREMENTED PER VICTIM, AT THE MOMENT OF DISPOSITION — never in a batch
+    // after the loop. A batch decrement DOUBLE-COUNTS every victim that lands in
+    // the stash or the pool, because stash_put/pool_.push_back bump counters
+    // that are already terms in the admission sum; the over-count then peaks at
+    // victims.size()*gran_ exactly when true in-flight is zero. At the victim
+    // counts this file's own comments record (644 stashed; 177 granules) that
+    // would be 0.35-1.29 GiB of phantom charge visible to every peer for the
+    // 16-45 ms the unmap loop runs — tipping peers into budget_short and paying
+    // a full harvest each, which is the driver-call storm 098f5c8/e0e9ae1 exist
+    // to kill.
+    //
+    // NOT physical_bytes_ instead: that misses a peer's not-yet-created Phase-B
+    // granules (which in_flight_bytes_ covers), and physical + in_flight
+    // double-counts every Phase-B granule already created — reintroducing the
+    // same phantom magnitude. The per-victim counter is the only exact form.
+    //
+    // Atomic: read WITHOUT mu_ in the admission check, exactly like
+    // stash_outstanding_. Zeroed by abandon(), which writes the tables off.
+    std::atomic<std::size_t>  harvest_inflight_{0};
     // See Stats::physical. Adjusted ONLY beside the driver calls themselves.
     std::atomic<std::size_t>  physical_bytes_{0};
     // High water of physical_bytes_ across cuMemCreate GRANTS. Monotone; see

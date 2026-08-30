@@ -357,6 +357,60 @@ void align_chunk_counts(EncodedSide& a, EncodedSide& b,
     pad_encoded_to(b, target, clip_l, clip_g, bpe, device);
 }
 
+// ---- CONDITIONING TRIPWIRE for the paths encode_prompts_only does NOT cover.
+//
+// The tripwire added earlier guarded only SDXLPipeline::encode_prompts_only.
+// Four paths encode LOCALLY and were unguarded: regional prompting (that
+// function early-returns on detect_regional_keywords), advanced conditioning
+// (forces can_use_pre = false), the plain !can_use_pre fallback, and
+// sdxl_generate_batch_impl. A NaN on any of them reproduces lactose job
+// 31823940 exactly — 16 steps x 3 retries x two runs before the user cancelled.
+//
+// PLACED AT THE CONVERGENCE POINTS, not per encode: every local encode site ends
+// in the CFG batch or the regional stacks, so 2-3 readbacks cover all of them
+// rather than nine.
+//
+// COST — AND THIS IS NOT THE SYNC THE ORIGINAL DEFERRAL FEARED. That note said
+// these paths "do not otherwise sync". They do: encode_prompt -> apply_emphasis
+// blocks on .item<float>() TWICE per chunk PER ENCODER, unconditionally, with no
+// early-out for all-1.0 weights — 4N blocking readbacks per encode_prompt call.
+// The CPU is already serialised against the CLIP forward at chunk granularity;
+// there is no run-ahead to lose. This adds ONE readback of ONE stacked flag
+// vector on a stream those .item()s have already drained.
+void check_conditioning_finite(
+    const std::vector<std::pair<std::string, torch::Tensor>>& ts,
+    torch::Device device, const char* where)
+{
+    std::vector<torch::Tensor> flags;
+    std::vector<const std::string*> names;
+    for (const auto& [n, t] : ts) {
+        if (!t.defined() || !t.is_floating_point()) continue;
+        flags.push_back(at::isfinite(t).all());
+        names.push_back(&n);
+    }
+    if (flags.empty()) return;
+    // ONE stack, ONE readback — not one .item() per tensor. Same rule the
+    // encode_prompts_only probe follows: this can run while the CLIP LoraScope
+    // is held EXCLUSIVELY, so a per-tensor block would make every sibling lane
+    // on the card wait out all of it.
+    const torch::Tensor probe = torch::stack(flags).to(torch::kCPU);
+    const bool* ok = probe.data_ptr<bool>();
+    std::string bad;
+    for (std::size_t i = 0; i < names.size(); ++i)
+        if (!ok[i]) { if (!bad.empty()) bad += ", "; bad += *names[i]; }
+    if (bad.empty()) return;
+    // NO PROMPT TEXT — same rule as the encode_prompts_only fingerprint: this is
+    // an adult-content workload and this line lands in a log everyone greps.
+    // Tensor names only.
+    spdlog::error("[{}] [encode-tripwire] NON-FINITE CONDITIONING at {}: {} — "
+                  "failing the stage at the point of production; the encoders "
+                  "are dropped so the re-run reloads them COLD.",
+                  device.str(), where, bad);
+    throw NonFiniteConditioning(
+        "text encoder produced a non-finite conditioning tensor (" +
+        std::string(where) + ": " + bad + ")");
+}
+
 // Static helper holding the full SDXL generation pipeline. Called by
 // SDXLPipeline::generate() at the bottom of this file.
 // Stage-DAG resume mode. When `resume_base_image` is non-null, the function
@@ -791,6 +845,23 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         for (auto& kv : cache) target = std::max(target, kv.second.num_chunks);
         for (auto& kv : cache) pad_encoded_to(kv.second, target, clip_l, clip_g, bpe, device);
 
+        // EVERY cache entry can be swapped in by the step schedule (build_neg /
+        // build_pos below wire them into adv_neg/adv_pos), so checking only the
+        // one that reaches context_batch would miss most of them. One stacked
+        // readback for the whole cache; bounded by the composable-subprompt cap
+        // times schedule entries, which is what keeps this a bounded check.
+        {
+            std::vector<std::pair<std::string, torch::Tensor>> probe;
+            probe.reserve(cache.size() * 2);
+            int ci = 0;
+            for (auto& kv : cache) {
+                const std::string tag = "cache[" + std::to_string(ci++) + "]";
+                probe.emplace_back(tag + ".sequence", kv.second.sequence);
+                probe.emplace_back(tag + ".pooled",   kv.second.pooled);
+            }
+            check_conditioning_finite(probe, device, "advanced-cond cache");
+        }
+
         auto build_neg = [&](std::vector<ScheduledPrompt>& sch, std::vector<CondEntry>& out) {
             for (auto& e : sch) out.push_back({e.end_at_step, cache.at(e.text)});
         };
@@ -897,6 +968,15 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         }
     }
 
+    // The regional stacks are the ONLY conditioning the attn-mode UNet reads;
+    // they never reach context_batch, so they need their own check.
+    if (regional_active)
+        check_conditioning_finite(
+            {{"region_embeds_stack",        region_embeds_stack},
+             {"uncond_region_embeds_stack", uncond_region_embeds_stack},
+             {"base_embeds_stack",          base_embeds_stack}},
+            device, "regional stacks");
+
     // ---------- SDXL added cond (size cond + pooled) ----------
     // For regional attention, the cond pooled comes from the first region's
     // prompt (A1111 / regional-prompter convention). Shared negative pooled
@@ -914,6 +994,22 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // Batch [uncond, cond] together for CFG.
     auto context_batch    = torch::cat({neg.sequence, pos.sequence}, /*dim=*/0).to(dtype);
     auto added_cond_batch = torch::cat({added_cond_neg, added_cond_pos}, /*dim=*/0).to(dtype);
+
+    // GATED ON !can_use_pre — and that gate IS the cost argument.
+    //
+    // When can_use_pre is true, pos/neg are async H2D copies from `pre`: NO
+    // apply_emphasis runs on that path, so there are no existing .item() syncs
+    // to ride and this check would be a genuinely NEW device sync on the common
+    // path. It would also buy nothing — encode_prompts_only already probed those
+    // exact tensors before its D2H.
+    //
+    // When can_use_pre is false, this function encoded locally (plain fallback)
+    // or the regional path shares pos/neg — both already carrying 4N blocking
+    // readbacks per encode.
+    if (!can_use_pre)
+        check_conditioning_finite({{"context_batch",    context_batch},
+                                   {"added_cond_batch", added_cond_batch}},
+                                  device, "cfg batch");
 
     // Latent-mode prep: pre-build N (uncond, cond) context_batch/added_cond
     // pairs, one per region. The UNet sees a different conditioning each
@@ -3647,6 +3743,17 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         auto pos = encode_prompt(clip_l, clip_g, bpe, reqs[i].positive_prompt, device);
         auto neg = encode_prompt(clip_l, clip_g, bpe, reqs[i].negative_prompt, device);
         align_chunk_counts(pos, neg, clip_l, clip_g, bpe, device);
+        // The batch path encodes locally and encode_prompts_only never runs for
+        // it. PER REQUEST rather than at a convergence point because the fused
+        // batch cats all N together — naming WHICH request went non-finite is
+        // what makes the failure actionable. The same 4N-readback argument
+        // applies: encode_prompt was just called twice, immediately above.
+        check_conditioning_finite(
+            {{"batch[" + std::to_string(i) + "].pos.sequence", pos.sequence},
+             {"batch[" + std::to_string(i) + "].pos.pooled",   pos.pooled},
+             {"batch[" + std::to_string(i) + "].neg.sequence", neg.sequence},
+             {"batch[" + std::to_string(i) + "].neg.pooled",   neg.pooled}},
+            device, "batch encode");
         poses.push_back(std::move(pos));
         negs.push_back(std::move(neg));
     }

@@ -641,6 +641,7 @@ public:
                        .get_or_create(job_id());
         const SDXLPipeline::EncodedPrompts* pre =
             ctx->encoded.pos_sequence.defined() ? &ctx->encoded : nullptr;
+        try {
         if (hires_) {
             // Hires refine: noise-add + UNet denoise on the SUPPLIED upscaled+encoded latent (x_hr). The
             // ctx x_final/width/height are overwritten with the post-hires result for the final decode.
@@ -655,6 +656,24 @@ public:
             ctx->x_final = pd.x_final;
             ctx->width   = pd.width;
             ctx->height  = pd.height;
+        }
+        } catch (const NonFiniteConditioning&) {
+            // IDENTICAL to SdxlTextEncodeStage's catch, and for the identical
+            // reason: the LOCAL encode paths reached from here (regional,
+            // advanced-cond, the plain !can_use_pre fallback) use the SAME shared
+            // content-keyed CLIP copies, so releasing handles is not enough — the
+            // retry would hit the same device copy and reproduce the NaN.
+            // unload_clip_* drops the payload-keyed entry; the hook rechecks
+            // use_count so a copy another pipeline still holds survives.
+            //
+            // Done HERE, not inside sdxl_generate_impl, so that function's
+            // LoraScope guards and vram_hold have already unwound before
+            // card().unload_model() runs the unload hook SYNCHRONOUSLY — that
+            // hook takes life_->m, and calling it under the guard is what
+            // deadlocked a lane on glucose 2026-08-26 02:24.
+            pipe->unload_clip_l();
+            pipe->unload_clip_g();
+            throw;
         }
         ctx->produced = true;
         bus.publish(id(), kSlotSdxlXFinal,

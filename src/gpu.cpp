@@ -1748,10 +1748,37 @@ void Gpu::start_nvml_probe() {
                         // taking ~400 MiB off the budget would silently stop
                         // max-dims hires being placed on every 12 GiB card.
                         // This touches neither span() nor budget.
+                        // CONVERGE TO THE RESERVE FROM BOTH DIRECTIONS, and
+                        // only on a card that has actually shown pressure.
+                        //
+                        // `if (cur > reserve) set(max(cur/2, reserve))` was the
+                        // first cut and it does NOT deliver a reserve: a card
+                        // sitting BELOW 512 fails the test, so it never decays
+                        // and never rises either. Measured within 5 minutes of
+                        // the first deploy — maltose cards latched at
+                        // squeeze=128MiB and glucose sat at squeeze=0MiB, i.e.
+                        // the standing reserve this whole clamp exists to
+                        // provide was absent on every card, and 128 is BELOW
+                        // the 326 median that produced b6's cublasGemmEx kills.
+                        // That is the regression the audit blocked on, shipped
+                        // by the fix meant to prevent it.
+                        //
+                        // The `cur > 0` gate keeps this honest: a card that has
+                        // never had a cuMemCreate failure has demonstrated no
+                        // out-of-arena pressure and is charged NOTHING, exactly
+                        // as under the old learned floor (which also started at
+                        // zero and only appeared after attacks). One attack is
+                        // enough to arm the reserve, and from then on the card
+                        // holds a flat 512 MiB for the boot: spikes above it
+                        // still halve away every ~5 s tick, and it never
+                        // ratchets past it. Bounded, unlearned, symmetric.
                         const std::size_t cur = st.budget_squeeze;
-                        if (cur > fb::kDriverRescueBytes)
-                            fence_ar->set_budget_squeeze(
-                                std::max(cur / 2, fb::kDriverRescueBytes));
+                        if (cur > 0) {
+                            const std::size_t next =
+                                std::max(cur / 2, fb::kDriverRescueBytes);
+                            if (next != cur)
+                                fence_ar->set_budget_squeeze(next);
+                        }
                     }
                 }
                 // The drift check further down must see the POST-trim free,

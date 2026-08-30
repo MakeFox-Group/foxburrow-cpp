@@ -293,7 +293,16 @@ long VmmSpace::gindex_(std::uintptr_t p) const noexcept {
 VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                                       Backing backing) noexcept {
     AllocResult res;
-    if (!initialised() || abandoned() || bytes == 0) { res.fail = Fail::refused; return res; }
+    // ABANDONED IS NOT A CALLER BUG. Fail::refused is documented as "a caller
+    // bug (zero bytes, not initialised)", and bundling device death into it
+    // meant EVERY allocation against an already-dead device — the steady state,
+    // not just the race — walked the shim's whole eviction ladder and ended in a
+    // generic c10::OutOfMemoryError carrying "CUDA out of memory", which is the
+    // text the runner's is_oom classifier keys on. That is the same
+    // misclassification the rung-terminal poisoned exits fix, on the far more
+    // common path.
+    if (abandoned()) { res.fail = Fail::poisoned; return res; }
+    if (!initialised() || bytes == 0) { res.fail = Fail::refused; return res; }
     bytes = align_up_(bytes, kAlignVmm);
     // `backing` is deliberately not read: Backing::large and
     // Backing::per_granule are served identically (see the enum's note). The
@@ -434,8 +443,25 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // Post-abandon the space has written its tables off (2.4.e): drop
             // the handles instead of growing a pool that will never be released.
             // They leak with the context, by contract.
-            if (!sp.abandoned())
+            if (!sp.abandoned()) {
                 for (const auto& h : s) sp.pool_.push_back(h);
+                // THE SECOND SITE THAT CAN RAISE committed + pool, and the
+                // Phase-C comment's "exactly ONE site" proof was WRONG to omit
+                // it. These handles are NOT a from_pool push-back restoring its
+                // own pop: harvest_idle_locked_ debited them from
+                // committed_bytes_ and they lived only in stash_outstanding_,
+                // which is not a term in committed + pool. So an ask that
+                // populated a stash and then exited early — va_exhausted, the
+                // wait_retries refusal, or the capture-gate refusal, all
+                // reachable AFTER a rung has stashed — raises the sum here
+                // without ever reaching Phase C, and reserved_peak_ would
+                // under-report: the exact peak < current break this counter
+                // exists to eliminate, on a narrower path.
+                const std::size_t reserved_now =
+                    sp.committed_bytes_ + sp.pool_.size() * sp.gran_;
+                if (reserved_now > sp.reserved_peak_)
+                    sp.reserved_peak_ = reserved_now;
+            }
             s.clear();
         }
     } _stash_drain{stash, *this};
@@ -674,7 +700,19 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              capture_gate_up() ? " CAPTURE-GATED" : "", k + 1);
             }
             drop_kept();
-            res.fail = Fail::commit_oom;   // genuine, or capture forbids cuMem
+            // POISONED, NOT commit_oom, IF THE DEVICE DIED UNDER US. The
+            // Fail::poisoned exit added after Phase C only covers asks that
+            // reach Phase B; these four rung-terminal refusals sit EARLIER in
+            // the ladder and can be reached without ever getting there — and a
+            // rung can spin for up to 2 trim_attempts x 6 x 500 ms of
+            // wait_for_idle, which is ample room for main.cpp's 120 s lane
+            // deadline to abandon the device mid-loop. Returning commit_oom
+            // there hands the shim a c10::OutOfMemoryError carrying the exact
+            // text "CUDA out of memory", which is what the runner's is_oom
+            // classifier keys on — i.e. the ask gets RETRIED onto a dead
+            // device, the one thing the poisoned exit exists to prevent.
+            res.fail = abandoned() ? Fail::poisoned
+                                   : Fail::commit_oom;   // genuine, or capture
             return res;
         }
         // BATCHED (the per-ask form was a driver-call storm: 12,906
@@ -793,6 +831,18 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                                        victims);
         }
         if (victims.empty()) {
+            // RELEASE THE CLAIM BEFORE THE ESCAPES. Everything below this line
+            // is either a nested claim of its own (raid_pool takes one) or a
+            // pure condvar wait with NO driver call at all — and wait_for_idle
+            // sleeps up to 500 ms. Holding our claim across that is exactly the
+            // pattern the Phase-B site fixes with its "MUST be released HERE"
+            // note, and it was never applied to the two rung-local claims:
+            // g_cumem_active would read non-zero for half a second with nothing
+            // in flight, so a capture landing in that window logs a FALSE
+            // "capture gate raised with N cuMem batch(es) still in flight" and
+            // the exposure the DriverClaim design promises to bound —
+            // "one driver-call batch already in flight" — becomes a whole wait.
+            claim.release();
             // Zero idle is usually a WINDOW, not a state: mid-stage every
             // granule is reffed by live transients, and the stage boundary
             // that frees thousands of them is milliseconds away (measured
@@ -825,7 +875,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              squeeze_.load(std::memory_order_relaxed) >> 20,
                              k + 1);
             drop_kept();
-            res.fail = Fail::commit_oom;
+            res.fail = abandoned() ? Fail::poisoned : Fail::commit_oom;
             return res;
         }
         // The overshoot slice — the ledger's GENUINE excess only, normally
@@ -1021,15 +1071,23 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             }
             unwind_locked(/*keep_va=*/true);   // driver rung may retry here
         }
-        // THE ONLY SITE THAT CAN RAISE committed + pool. The publish branch grows
-        // committed by the freshly created granules; the rollback branch grows the
-        // pool by those same handles without a publish. Every other transition in
-        // this file is NON-INCREASING in the sum: harvest dips then refills at or
-        // below its pre-value, StashDrain moves bytes a harvest already debited,
-        // the raid restore undoes its own swap, the from_pool push-back restores
-        // its own pop, and trim only decreases. So one update here covers both
-        // branches and nothing else needs one — do NOT scatter copies into the
-        // pool push sites, they cannot raise it.
+        // ONE OF TWO SITES THAT CAN RAISE committed + pool. The publish branch
+        // grows committed by the freshly created granules; the rollback branch
+        // grows the pool by those same handles without a publish.
+        //
+        // THE OTHER IS StashDrain's destructor, and an earlier version of this
+        // comment claimed this was the ONLY site and was wrong. It dismissed
+        // StashDrain as "moves bytes a harvest already debited" — true, but the
+        // debit came out of committed_bytes_ while the bytes then sat in
+        // stash_outstanding_, which is NOT a term in committed + pool, so
+        // pushing them to the pool genuinely raises the sum. See the update
+        // there.
+        //
+        // The rest of the file really is non-increasing in the sum: harvest
+        // dips then refills at or below its pre-value, the raid restore undoes
+        // its own swap, the from_pool push-back restores its own pop, and trim
+        // only decreases. Do NOT scatter further copies into the pool push
+        // sites — those cannot raise it.
         {
             const std::size_t reserved_now =
                 committed_bytes_ + pool_.size() * gran_;
@@ -1076,11 +1134,16 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              device_, bytes >> 20, trim_attempts, idle_waits,
                              k + 1);
             drop_kept();
-            res.fail = Fail::commit_oom; return res;
+            res.fail = abandoned() ? Fail::poisoned : Fail::commit_oom;
+            return res;
         }
         // Claim before the harvest — same reason as the budget rung above.
-        DriverClaim claim;
-        if (!claim) { ++trim_attempts; continue; }
+        // NAMED rung_claim, not `claim`: the function-scope Phase-B claim is
+        // still in scope here (already released), and a shadowing `claim` is a
+        // trap for the next edit — release the wrong one and the fix silently
+        // stops working.
+        DriverClaim rung_claim;
+        if (!rung_claim) { ++trim_attempts; continue; }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
             // Ask + 256 MiB margin: one storm event buys headroom for the
@@ -1095,6 +1158,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 0, 0, victims);
         }
         if (victims.empty()) {
+            // Release before the escapes — same reason as the budget rung.
+            rung_claim.release();
             // Same two escapes as the budget rung (see there): the pool is
             // exactly what the driver needs back after saying no, and zero
             // idle is a mid-stage window that a bounded wait outlives.
@@ -1111,7 +1176,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                              "(occurrence {})",
                              device_, bytes >> 20, idle_waits, k2 + 1);
             drop_kept();
-            res.fail = Fail::commit_oom; return res;
+            res.fail = abandoned() ? Fail::poisoned : Fail::commit_oom;
+            return res;
         }
         // STASH the ask's slice, release only the margin. This rung's old
         // rule — "release everything, pooling returns zero bytes to the
@@ -1507,6 +1573,15 @@ void VmmSpace::quarantine(Span s) noexcept {
 
 void VmmSpace::abandon() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
+    // ZERO THE HARVEST COUNTER *BEFORE* PUBLISHING abandoned_, not after.
+    // harvest_inflight_ is lock-free and the disposition loops read abandoned()
+    // once per victim, so with the store ordered the other way a thread could
+    // see abandoned()==false for victim K, then run its fetch_sub AFTER the
+    // zeroing, underflowing an unsigned counter to ~2^64. Harmless today —
+    // its only reader is alloc()'s Phase-A check, which is unreachable once
+    // abandoned_ is true — but it is a landmine for any future reader, and
+    // ordering it correctly costs nothing.
+    harvest_inflight_.store(0, std::memory_order_relaxed);
     abandoned_.store(true, std::memory_order_release);
     // State-only: ZERO driver calls on the dead device. Handles leak to
     // process exit by design (2.4.e).
@@ -1516,10 +1591,10 @@ void VmmSpace::abandon() noexcept {
     // device death — how much physical just leaked — always printed zero.
     const std::size_t pool_leak = pool_.size() * gran_;
     pool_.clear();
-    // Any in-flight harvest is written off with the tables: the 2.4.e `break`s in
-    // the disposition loops stop mid-loop and would otherwise leak this counter,
-    // permanently over-charging an admission check that will never run again.
-    harvest_inflight_.store(0, std::memory_order_relaxed);
+    // (harvest_inflight_ was zeroed above, before abandoned_ was published —
+    // see the ordering note there. The 2.4.e `break`s in the disposition loops
+    // stop mid-loop and would otherwise leak it, permanently over-charging an
+    // admission check that will never run again.)
     free_by_addr_.clear();
     for (auto& b : buckets_) b.clear();
     live_spans_.clear();

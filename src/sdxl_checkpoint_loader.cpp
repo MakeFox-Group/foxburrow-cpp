@@ -334,13 +334,16 @@ SDXLCheckpoint load_sdxl_checkpoint(
     }
     // materialise_threads is INI-tunable and used verbatim when > 0. A steer
     // binds every worker to ONE node's CPUs for the materialise, so an operator
-    // setting it above a node's CPU count would oversubscribe that node. Cap the
+    // setting it above that node's CPU count would oversubscribe it. Cap the
     // STEER, not the threads: decline rather than pack.
-    const numa::AllocSteer steer(
-        static_cast<int>(n_threads) <=
-                numa::node_cpu_count(numa::current_node())
-            ? master_bytes
-            : 0);
+    //
+    // The cap is passed IN and checked inside, against the node AllocSteer
+    // actually picks. An earlier version tested node_cpu_count(current_node())
+    // here — the caller's HOME node — which is the wrong node: the target is
+    // chosen by free FRACTION and has no relationship to home's CPU count, so
+    // on any host where the roomiest-memory node is not also the widest node
+    // that guard passed while still packing n_threads onto a narrower one.
+    const numa::AllocSteer steer(master_bytes, static_cast<int>(n_threads));
 
     std::vector<std::thread> threads;
     threads.reserve(n_threads);

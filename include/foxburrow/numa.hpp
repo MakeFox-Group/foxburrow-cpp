@@ -115,7 +115,12 @@ int         roomiest_node();
 // node has more.
 class AllocSteer {
 public:
-    explicit AllocSteer(std::size_t want_bytes);
+    // min_cpus: if non-zero, DECLINE the steer when the node this would bind to
+    // has fewer than that many CPUs. Pass the number of worker threads that will
+    // inherit this affinity. It is checked inside, against the node actually
+    // chosen — a caller cannot do it, because the target is picked by free
+    // FRACTION and has no relationship to the caller's own node's CPU count.
+    explicit AllocSteer(std::size_t want_bytes, int min_cpus = 0);
     ~AllocSteer();
     AllocSteer(const AllocSteer&)            = delete;
     AllocSteer& operator=(const AllocSteer&) = delete;

@@ -207,7 +207,7 @@ int roomiest_node() {
     return best;
 }
 
-AllocSteer::AllocSteer(std::size_t want_bytes) {
+AllocSteer::AllocSteer(std::size_t want_bytes, int min_cpus) {
     if (want_bytes == 0) return;
     const auto nodes = active_nodes();
     if (nodes.size() < 2) return;              // nothing to steer between
@@ -226,6 +226,16 @@ AllocSteer::AllocSteer(std::size_t want_bytes) {
     const int alt = roomiest_node();
     if (alt < 0 || alt == home) return;
     if (node_free_bytes(alt) < want_bytes + keep_free) return;     // nowhere better
+    // OVERSUBSCRIPTION CAP, CHECKED AGAINST THE NODE WE WOULD ACTUALLY BIND TO.
+    //
+    // A caller that is about to spawn N workers inheriting this affinity passes
+    // N here. The check MUST be against `alt`, not the caller's home node: the
+    // caller cannot know `alt` — roomiest_node() picks by free FRACTION, which
+    // has no relationship to CPU count — so a guard written on the caller's side
+    // tests the wrong node's CPUs and would still happily pack N workers onto a
+    // node with fewer than N. Declining the steer is the safe direction: the
+    // allocation simply lands where the kernel would have put it.
+    if (min_cpus > 0 && node_cpu_count(alt) < min_cpus) return;
     if (!bind_thread_to_node(alt)) return;
 
     restore_to_ = home;

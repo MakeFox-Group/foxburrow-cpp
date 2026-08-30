@@ -1354,6 +1354,16 @@ void VmmSpace::finalize_drained_(
                                 CUmemGenericAllocationHandle>>& victims,
     std::size_t n_done) noexcept {
     if (n_done == 0) return;
+    // ONE mu_ hold for the whole batch, deliberately — and the bound that
+    // makes it legal: the loop body is gindex_ (a scan over chunks_, which is
+    // ONE entry on every host in this fleet — the multi-chunk case is the
+    // reservation fallback) plus one state store, and the batch is capped by
+    // the rung's need + 256 MiB margin. At the largest harvest the file's
+    // comments record (644 granules) that is ~644 compare-and-stores, low
+    // single-digit microseconds. trim pass 2 relocks per granule only because
+    // its DRIVER calls sit between pick and finalize; here every unmap already
+    // landed before entry. If chunks_ ever grows materially, switch to
+    // per-victim locking to match trim's pattern.
     std::lock_guard<std::mutex> lk(mu_);
     for (std::size_t i = 0; i < n_done && i < victims.size(); ++i) {
         const long gi = gindex_(victims[i].first);
@@ -1784,11 +1794,19 @@ std::vector<std::string> VmmSpace::layout_lines() const {
         std::size_t run_start = 0;
         auto state_of = [&](std::size_t k) {
             const Granule& g = granules_[base + k];
-            return g.quarantined ? 3 : (g.state == GState::mapped ? (g.refs ? 1 : 2) : 0);
+            // draining gets its own bucket: it is a sub-millisecond transient
+            // normally, so seeing it in this dump at all means a drainer is
+            // stuck (or the space is abandoned with a leaked tail) — folding
+            // it into "unmapped" hid exactly the granule an operator would be
+            // staring at this dump to explain.
+            if (g.quarantined) return 3;
+            if (g.state == GState::draining) return 4;
+            return g.state == GState::mapped ? (g.refs ? 1 : 2) : 0;
         };
         for (std::size_t k = 1; k <= n && emitted < 64; ++k) {
             if (k == n || state_of(k) != state_of(run_start)) {
-                static const char* names[] = {"unmapped", "live", "idle", "QUARANTINED"};
+                static const char* names[] = {"unmapped", "live", "idle",
+                                              "QUARANTINED", "DRAINING"};
                 out.push_back("  chunk" + std::to_string(ci) + " +" +
                               std::to_string(run_start * gran_ >> 20) + "MiB.." +
                               std::to_string(k * gran_ >> 20) + "MiB " +

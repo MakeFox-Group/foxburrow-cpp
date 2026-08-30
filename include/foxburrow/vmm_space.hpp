@@ -589,6 +589,15 @@ private:
     // which drains exactly the in-flight batches. Declared here (not static)
     // because it is per-DEVICE state: one dying card must not stall claims on
     // its healthy siblings.
+    // PLATFORM ASSUMPTION, stated so a toolchain change cannot arm it
+    // silently: the fence's liveness argument — "abandon() cannot be starved
+    // by a stream of new claims" — requires a WRITER-NON-STARVING rwlock under
+    // std::shared_mutex. glibc's pthread_rwlock has been writer-non-starving
+    // since 2.25 and is the only deployed backend on this fleet. The C++
+    // standard leaves reader/writer priority UNSPECIFIED, so a build against a
+    // reader-preferring backend (some libc++ configs) would let continuous
+    // allocation activity starve abandon() indefinitely — a liveness bug, not
+    // a deadlock, further mitigated by the caller quiescing lanes first.
     mutable std::shared_mutex drv_gate_;
 
     mutable std::mutex        mu_;

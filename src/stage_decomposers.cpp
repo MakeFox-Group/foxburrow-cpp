@@ -542,7 +542,39 @@ public:
         // on the same GPU isn't blocked.
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
-        ctx->encoded = pipe->encode_prompts_only(req);
+        try {
+            ctx->encoded = pipe->encode_prompts_only(req);
+        } catch (const NonFiniteConditioning&) {
+            // Force a COLD reacquire on the job re-run. Releasing the handles
+            // is deliberately NOT enough: that keeps the module in the
+            // content-addressed cache, so the retry hits the SAME device copy
+            // and reproduces the same NaN -- which is exactly what job
+            // 31823940's 23:35:31 re-run did, with the allocator quiescent.
+            // unload_clip_* releases the handle AND asks the cache to drop the
+            // payload-keyed entry; the hook rechecks use_count, so a copy
+            // another pipeline still holds survives.
+            //
+            // Done HERE, not inside encode_prompts_only, so that function's
+            // LoraScope guards and vram_hold have already unwound before
+            // card().unload_model() runs the unload hook SYNCHRONOUSLY and
+            // that hook takes life_->m -- calling it under the guard deadlocked
+            // the thread against itself and wedged a lane on glucose
+            // 2026-08-26 02:24 (see sdxl_component_owner.cpp:212-217).
+            //
+            // THIS IS ALSO THE EXPERIMENT, and it is why this mitigation is
+            // worth landing before the root cause is known. In the log as it
+            // stands, warm/cold and prompt-content are PERFECTLY CONFOUNDED:
+            // the failing prompt was only ever encoded on a warm resident copy
+            // and the clean prompt only ever on freshly loaded weights, so
+            // "the warm copy was corrupted" and "this prompt deterministically
+            // NaNs CLIP-G" predict the observed log identically. Forcing the
+            // re-run cold breaks the confound. Clean on reload => the resident
+            // copy was corrupt (residency/allocator). NaN again on fresh
+            // weights => deterministic content-dependent CLIP-G arithmetic.
+            pipe->unload_clip_l();
+            pipe->unload_clip_g();
+            throw;
+        }
         set_state(StageState::Done);
     }
 private:

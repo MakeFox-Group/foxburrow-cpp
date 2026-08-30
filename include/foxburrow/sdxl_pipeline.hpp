@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace foxburrow {
@@ -47,6 +48,14 @@ using VAEAuxFinder = std::function<std::optional<torch::Device>(
 using UpscalerAuxFinder = std::function<std::optional<torch::Device>(
     const std::string& model_name,
     std::size_t predicted_bytes)>;
+
+// Thrown by SDXLPipeline::encode_prompts_only when its OWN output is
+// non-finite. A DISTINCT type, not a bare runtime_error, so the text-encode
+// stage can force a cold reacquire of the encoders and rethrow without also
+// catching OOM (which has its own retry/evict semantics).
+struct NonFiniteConditioning : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 // SDXL family pipeline. Owns its SdxlComponentOwner (CLIP-L, CLIP-G, UNet, VAE).
 // Bundles for SDXL are just `{ primary: <checkpoint> }`.

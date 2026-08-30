@@ -4124,6 +4124,51 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     auto neg = encode_prompt(clip_l, clip_g, bpe_, req.negative_prompt,
                              (*this).device());
     align_chunk_counts(pos, neg, clip_l, clip_g, bpe_, (*this).device());
+    // ---- ENCODER OUTPUT TRIPWIRE (MITIGATION, not the cure) --------------
+    // lactose 2026-08-29 boot 23:13:26, job 31823940: this encode returned a
+    // 2x1925x2048 context that was entirely NaN, and so were both pooled
+    // vectors. EVERY existing tripwire fires downstream of here, so the
+    // daemon spent 16 steps x 3 retries x two whole runs -- 48 s of
+    // user-visible burn -- proving over and over that a conditioning which
+    // was already dead produced a dead latent, and the user cancelled. Its
+    // own [nan-provenance] printed the correct verdict ("conditioning NaN =>
+    // text encoder side") only at the very end. Detect it where it is made.
+    //
+    // Checked on the DEVICE tensors, BEFORE the D2H below, so the four
+    // reductions ride the synchronisation the very next line performs anyway
+    // (.detach().cpu() is a blocking copy). One 4-byte readback for all four
+    // flags. NO sync is added to the hot path.
+    //
+    // WHICH tensor is bad names the producer, and that is the diagnostic
+    // value: pooled comes from CLIP-G's stack over CHUNK 0 ALONE (see
+    // encode_prompt, "A1111: pooled comes from first chunk only"), so a bad
+    // pooled implicates CLIP-G on 77 tokens -- identical work to a 1-chunk
+    // prompt, which is why prompt LENGTH cannot be the cause however tempting
+    // the 25-chunk correlation looks. A bad sequence with clean pooled
+    // implicates CLIP-L (the first 768 of the 2048 channels).
+    {
+        const torch::Tensor probe = torch::stack({
+            at::isfinite(pos.sequence).all(),
+            at::isfinite(pos.pooled).all(),
+            at::isfinite(neg.sequence).all(),
+            at::isfinite(neg.pooled).all(),
+        }).to(torch::kCPU);
+        const bool* ok = probe.data_ptr<bool>();
+        if (!(ok[0] && ok[1] && ok[2] && ok[3])) {
+            spdlog::error("[{}] [encode-tripwire] NON-FINITE CONDITIONING from "
+                          "'{}': pos.sequence={} pos.pooled={} neg.sequence={} "
+                          "neg.pooled={} (1=finite) | pos_chunks={} neg_chunks={}. "
+                          "pooled is CLIP-G-only (chunk 0); sequence-only means "
+                          "CLIP-L. Failing the stage; the encoders are dropped so "
+                          "the re-run reloads them COLD.",
+                          (*this).device().str(), (*this).label(),
+                          int(ok[0]), int(ok[1]), int(ok[2]), int(ok[3]),
+                          pos.num_chunks, neg.num_chunks);
+            throw NonFiniteConditioning(
+                "text encoder produced a non-finite conditioning tensor — "
+                "failing the stage at the point of production");
+        }
+    }
     out.pos_sequence = pos.sequence.detach().cpu();
     out.pos_pooled   = pos.pooled.detach().cpu();
     out.pos_chunks   = pos.num_chunks;

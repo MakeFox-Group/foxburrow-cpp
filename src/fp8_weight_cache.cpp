@@ -1,5 +1,6 @@
 #include "foxburrow/fp8_weight_cache.hpp"
 
+#include "foxburrow/numa.hpp"   // AllocSteer — place the SURVIVING master
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/safetensors_writer.hpp"
 #include "foxburrow/weights.hpp"
@@ -200,6 +201,19 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
         // the master owns, so the file drops at the end of this scope.
         std::size_t pinned = 0;
         bool pin_warned = false;
+        // STEER THE SURVIVOR. Every tensor below is pin_memory()'d into
+        // page-locked memory the MASTER owns, and the file is dropped at the end
+        // of this scope — so this loop, not the AllocSteer around the file read,
+        // is what decides which node carries the master's fresh allocations.
+        // Steering only the file buffer places the transient and leaves the
+        // survivor wherever the thread happened to be. (Blocks served from
+        // PyTorch's CachingHostAllocator free list keep the node of their first
+        // allocation; a steer governs misses.)
+        //
+        // materialize() does no dtype conversion here, so the file's own parsed
+        // header sum is the EXACT byte count — no guessed size. ONE ctor for the
+        // whole restore, never one per key: the ctor is ~100-220 us of sysfs.
+        const numa::AllocSteer steer(f->sum_bytes_with_prefix(""));
         for (const auto& k : keys) {
             auto v = f->materialize(k);
             at::Tensor host_t;

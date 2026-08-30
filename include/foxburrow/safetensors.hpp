@@ -110,9 +110,16 @@ public:
 
     // NUMA node this file's host data (resident buffer + post-math `ready_`
     // tensors) was first-touched on, or -1 if unknown/single-node. Captured at
-    // open() from the loading (GpuRunner) thread, which is bound to its GPU's
-    // node — so this is the node the model is "homed" on. The scheduler uses it
-    // to prefer routing this model's work to same-node GPUs.
+    // open() from whatever thread ran the load — which is NOT bound to a GPU's
+    // node: cold loads run on a detached, unbound std::thread. So this records
+    // where the pages actually landed, not where any policy put them.
+    //
+    // NO POLICY READS IT. It is propagated into Weights and into the baked bag,
+    // and then consumed by nothing. The "the scheduler uses it to prefer routing
+    // this model's work to same-node GPUs" claim that used to sit here describes
+    // code that does not exist. Kept as an honest label; do not build policy on
+    // it without adding a reader, and note it goes STALE the moment an
+    // AllocSteer fires, because the steer runs after open() records this.
     int home_node() const { return home_node_; }
     // Was the data section page-locked at read time? When true, everything
     // materialize() hands back is already DMA-ready and a caller building a

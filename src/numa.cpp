@@ -142,6 +142,11 @@ int current_node() {
     return node_of_cpu(cpu);
 }
 
+int node_cpu_count(int node) {
+    if (node < 0) return 0;
+    return static_cast<int>(cpulist_for_node(node).size());
+}
+
 namespace {
 // MemTotal and MemFree both come out of one per-node file, one line each.
 std::size_t node_meminfo_field(int node, const char* field) {
@@ -232,8 +237,12 @@ AllocSteer::AllocSteer(std::size_t want_bytes) {
 }
 
 AllocSteer::~AllocSteer() {
-    // Put the thread back even if the allocation threw: a GpuRunner is bound to
-    // its GPU's node for life and everything downstream assumes that still holds.
+    // Put the thread back even if the allocation threw. NOT because "a GpuRunner
+    // is bound to its GPU's node for life" — that was the old wording and it is
+    // FALSE: cold loads run on a DETACHED, UNBOUND std::thread, as this header's
+    // corrected note already records. The real reason is narrower and
+    // sufficient: this object BORROWS a thread it does not own, and a borrowed
+    // thread is handed back with the affinity it arrived with.
     if (restore_to_ >= 0) bind_thread_to_node(restore_to_);
 }
 

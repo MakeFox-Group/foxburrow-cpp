@@ -18,6 +18,7 @@
 // call sites were audited and already capture owning shared_ptrs by value.
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
+#include "foxburrow/numa.hpp"          // AllocSteer — place the SURVIVING master
 #include "foxburrow/residency.hpp"
 #include "foxburrow/safetensors.hpp"   // capture_file_to_host
 #include "foxburrow/stage_bus.hpp"     // ComponentLoadScope for the host-master build
@@ -63,7 +64,42 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
     std::size_t n = 0;
     std::size_t pinned = 0;
     bool pin_warned = false;
-    for (const auto& k : f.keys()) {
+    const auto file_keys = f.keys();   // keys() returns BY VALUE; one copy, reused
+                                       // by the sizing pass and the main loop
+
+    // STEER THE SURVIVOR, NOT ONLY THE TRANSIENT — BUT ONLY WHEN THERE IS ONE.
+    //
+    // On the zero-copy branch below (f.host_pinned() && !ready) the master IS the
+    // file's data section, which the AllocSteer in SafetensorsFile::open already
+    // steered; there is nothing here to place, and AllocSteer(0) returns before
+    // it opens a single sysfs file. Only the COPYING branch allocates, and what
+    // it allocates OUTLIVES the file — so on ready=true masters and on the
+    // pin-failed-at-read-time fallback, this is what decides the node.
+    //
+    // Both conditions are LOOP-INVARIANT, so it is decided once. Never inside
+    // the loop: an AllocSteer ctor is ~100-220 us of sysfs and this loop runs
+    // 1,600-8,635 times.
+    const bool zero_copy = f.host_pinned() && !ready;
+    std::size_t copy_bytes = 0;
+    if (!zero_copy) {
+        // From the parsed header — no guessed size. materialize_ready converts to
+        // `dt`, so the master's bytes are numel * elementSize(dt), NOT the file's
+        // byte count when the stored dtype differs (the packed fp8/NVFP4 case).
+        const std::size_t esz = static_cast<std::size_t>(c10::elementSize(dt));
+        for (const auto& k : file_keys) {
+            if (k.size() < prefix.size() ||
+                k.compare(0, prefix.size(), prefix) != 0) continue;
+            const auto e = f.get(k);
+            if (!e) continue;
+            if (!ready) { copy_bytes += e->bytes; continue; }
+            std::size_t numel = 1;
+            for (const auto d : e->shape) numel *= static_cast<std::size_t>(d);
+            copy_bytes += numel * esz;
+        }
+    }
+    const numa::AllocSteer steer(copy_bytes);   // no-op at 0 bytes
+
+    for (const auto& k : file_keys) {
         if (k.size() < prefix.size() || k.compare(0, prefix.size(), prefix) != 0) continue;
         // materialize(), NOT materialize_ready(): the latter converts to an
         // inference dtype, which would unpack NVFP4/fp8 and defeat the point.

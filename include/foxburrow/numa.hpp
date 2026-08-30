@@ -49,6 +49,14 @@ bool        unbind_thread();
 // this returns that node. Used to label a host allocation's home node.
 int         current_node();
 
+// How many CPUs `node` has, from its cpulist. 0 if unknown.
+//
+// Exists so a caller that is about to bind N worker threads to ONE node can
+// decline the steer when N exceeds that node's CPU count — binding more workers
+// than a node has CPUs oversubscribes it for the whole operation. Reuses the
+// same cpulist parse AllocSteer already performs; no new file is read.
+int         node_cpu_count(int node);
+
 // NUMA node owning CPU `cpu` (scan of node cpulists), or -1 if unknown.
 int         node_of_cpu(int cpu);
 

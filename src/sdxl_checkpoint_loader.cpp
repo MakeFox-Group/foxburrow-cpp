@@ -282,6 +282,66 @@ SDXLCheckpoint load_sdxl_checkpoint(
     //      the first was producing.
     // Collect instead, always join, then rethrow on this thread where the
     // caller's handler is.
+    // STEER THE SURVIVORS, ONCE, ON THE PARENT.
+    //
+    // SafetensorsFile::open already runs an AllocSteer around the file's data
+    // section — and on THIS path that buffer is a pure TRANSIENT: worker()
+    // pin_memory()s every routed tensor into fresh page-locked memory the bags
+    // own, and the file dies with this function. Steering only the transient
+    // INVERTS the intent. Measured on glucose 2026-08-30:
+    //   02:07:30.961 numa: steering a 6616 MiB host allocation from node 2
+    //                (1301 MiB free) to node 0 (90755 MiB free)
+    //   02:07:45.409 load done — TOTAL 14472 ms, 6456.7 MiB resident
+    // The 6616 MiB transient moved to the roomy node; the 6456.7 MiB SURVIVOR
+    // was then allocated unsteered, back onto the node with 1301 MiB free.
+    //
+    // ON THE PARENT, BEFORE THE SPAWN, because a pthread inherits a copy of the
+    // creating thread's affinity mask: one AllocSteer covers every worker.
+    // Per-worker steers would race the same node_free_bytes() reading and
+    // multiply the ctor cost by n_threads. It must outlive the join below.
+    //
+    // NOT per tensor: an AllocSteer ctor is ~16-35 sysfs reads (~100 us
+    // declining, ~220 us steering). 2,267 of those is 227 ms of pure syscall on
+    // a path that is otherwise memcpy.
+    //
+    // Sized from the parsed header (no guessed constant): the master is
+    // materialize_ready(key, target_dtype), so its bytes are
+    // numel * elementSize(target_dtype) over the keys that actually route.
+    // DELIBERATELY UNDER-STATED: materialize_ready memoizes the converted
+    // tensor on the file, so when the file dtype differs from target_dtype the
+    // real stage-4 peak is up to ~2x this. Under-sizing errs toward declining a
+    // steer or picking a node that fits 1x — the safe direction. Over-sizing
+    // would decline steers that should fire.
+    //
+    // CAVEAT so nobody over-reads this: pin_memory() goes through PyTorch's
+    // CachingHostAllocator, which serves from a free list and never returns its
+    // large reserved segment. A steer therefore governs cache MISSES only; a
+    // block reused from the free list keeps the node of its FIRST allocation.
+    std::size_t master_bytes = 0;
+    {
+        const std::size_t esz =
+            static_cast<std::size_t>(c10::elementSize(target_dtype));
+        for (const std::string& k : keys_snapshot) {
+            if (route_tensor(k, *out.unet, *out.clip_l, *out.clip_g,
+                             out.vae ? out.vae.get() : nullptr).first == nullptr)
+                continue;
+            const auto e = file->get(k);
+            if (!e) continue;
+            std::size_t numel = 1;
+            for (const auto d : e->shape) numel *= static_cast<std::size_t>(d);
+            master_bytes += numel * esz;
+        }
+    }
+    // materialise_threads is INI-tunable and used verbatim when > 0. A steer
+    // binds every worker to ONE node's CPUs for the materialise, so an operator
+    // setting it above a node's CPU count would oversubscribe that node. Cap the
+    // STEER, not the threads: decline rather than pack.
+    const numa::AllocSteer steer(
+        static_cast<int>(n_threads) <=
+                numa::node_cpu_count(numa::current_node())
+            ? master_bytes
+            : 0);
+
     std::vector<std::thread> threads;
     threads.reserve(n_threads);
     std::mutex err_mu;

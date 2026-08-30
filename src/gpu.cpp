@@ -1803,7 +1803,17 @@ void Gpu::start_nvml_probe() {
                             const std::size_t span_b = fence_ar->span().bytes;
                             const std::size_t upper  =
                                 span_b > cur ? span_b - cur : 0;
-                            if (span_b > 0 && span_b <= (std::size_t(13) << 30) &&
+                            // ONLY when the SQUEEZE is what pushed it under.
+                            // A card whose span was never above the floor is
+                            // simply not a hires card — lactose's 4060 Ti
+                            // (7352 MiB, tag+upscale only) tripped the first
+                            // version of this check with squeeze=0, which is
+                            // pure noise: it was never going to serve max-dims
+                            // hires and the boot check already owns that case.
+                            // span >= floor > span - squeeze is precisely "the
+                            // reserve ate hires capability", which is the only
+                            // thing this tripwire is for.
+                            if (span_b >= fb::kHiresFloor &&
                                 upper < fb::kHiresFloor &&
                                 (last_hires_warn.time_since_epoch().count() == 0 ||
                                  std::chrono::steady_clock::now() - last_hires_warn >=

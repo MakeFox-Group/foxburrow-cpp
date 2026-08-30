@@ -1001,11 +1001,6 @@ public:
     void set_budget_squeeze(std::size_t b) noexcept {
         space_.set_budget_squeeze(b);
     }
-    // Watchdog-side floor learning (see VmmSpace::raise_squeeze_floor): a
-    // shortfall that persists into a quiescent tick is a permanent wall.
-    void raise_squeeze_floor(std::size_t to) noexcept {
-        space_.raise_squeeze_floor(to);
-    }
     // Bounded idle->driver rescue (see VmmSpace::yield_to_driver).
     std::size_t yield_to_driver(std::size_t bytes) noexcept {
         return space_.yield_to_driver(bytes);

@@ -266,7 +266,7 @@ int main(int argc, char** argv) {
                             "[alloc-outcomes] dev={} stock_falls=+{} "
                             "arena_oom=+{} stock_bytes=+{}MiB "
                             "servable_now={}MiB committed={}MiB (idle {}MiB) "
-                            "pool={}MiB squeeze={}MiB (floor {}MiB cap {}MiB granted {}MiB) "
+                            "pool={}MiB squeeze={}MiB (granted {}MiB) "
                             "pending_free={}MiB "
                             "drv_calls={} allocs={} zero_call={} interior={} "
                             "rung={} rings={}x{}MiB",
@@ -276,11 +276,11 @@ int main(int argc, char** argv) {
                             a->max_contiguous_bytes() >> 20,
                             st.committed >> 20, st.committed_idle >> 20,
                             st.pool_held >> 20, st.budget_squeeze >> 20,
-                            // cap = budget - granted-physical high water: the
-                            // MEASURED ceiling on the floor. If floor tracks cap
-                            // the bound is binding; if cap stays at budget/4 the
-                            // driver has never refused and nothing is confiscated.
-                            st.squeeze_floor >> 20, st.floor_cap >> 20,
+                            // granted = high water of physical the driver has
+                            // served this space. TELEMETRY: it saturates within
+                            // the first minute of a boot, so it is NOT a
+                            // measure of the permanent deficit — it is here to
+                            // show when a card genuinely cannot be filled.
                             st.phys_granted_hw >> 20,
                             a->pending_free_bytes() >> 20,
                             // CUMULATIVE, like drv_calls — delta two lines to

@@ -135,121 +135,61 @@ public:
     // fresh every cycle — it relaxes when the foreign set shrinks, unlike
     // the deleted persisted ratchets. Clamped to budget/4 so a wild
     // measurement cannot starve the card (the maltose ratchet lesson).
+    //
+    // THE DECAY NOW REACHES ZERO. A LEARNED FLOOR used to clamp it, and it is
+    // deleted — six iterations, six production failure modes, and by the last
+    // one it had stopped being a learner at all. Two measurements retire it:
+    //
+    //  1. ITS INPUT IS NOT A QUANTITY OF BYTES. gpu.cpp fed it the AIMD
+    //     squeeze, which is built only by squeeze_ + 128 MiB per failed
+    //     commit, rate-limited to one attack per 250 ms. Its magnitude
+    //     therefore measures how LONG a shortfall episode lasted, not how many
+    //     bytes are missing — 5.5 s of any episode saturates it at the
+    //     budget_/4 SHAPE constant. And its arming gate (a shortfall within
+    //     the last tick) ANTI-CORRELATES with genuine refusals: maltose dev=5
+    //     armed it 2305 times with ZERO refusals and carried the fleet's
+    //     highest floor, while dev=1 armed it 15 times against 449 real
+    //     refusals and carried the lowest.
+    //
+    //  2. ITS OUTPUT HAD DEGENERATED INTO A CONSTANT. floor_cap() was
+    //     max(budget_ - phys_granted_hw_, 512 MiB), and phys_granted_hw_
+    //     reaches budget_ in the first MINUTE of a boot: glucose 2026-08-29
+    //     read `granted 31054MiB` of a 31058 MiB budget 57 s after carve, so
+    //     `measured` was 4 MiB and the cap read exactly 512 MiB on every
+    //     sample of the boot thereafter. Two hundred lines of stamps,
+    //     streaks, quiescence gates, 10-minute halvings and a CAS high water
+    //     were computing kOutOfArenaReserve. That is a guessed constant with
+    //     scar tissue around it, and the no-guessed-constants rule rejects it.
+    //
+    // What is REAL and is NOT deleted: a permanent ~400-650 MiB per-boot
+    // deficit per card, from this process's lazy first-use context growth
+    // (cubins, cuDNN plans, per-thread cuBLAS scratch). The floor was a broken
+    // instrument that happened to land near it. It is covered instead by the
+    // driver-free rescue on the watchdog's fence branch (gpu.cpp), which is
+    // sized from a shortfall the tick just MEASURED — see the comment there,
+    // and re-source that call site in the same commit as any change here or
+    // the process loses its only proactive give-back.
     void set_budget_squeeze(std::size_t bytes) noexcept {
-        squeeze_.store(std::min(std::max(bytes, squeeze_floor()),
-                                budget_ / 4),
-                       std::memory_order_relaxed);
+        squeeze_.store(std::min(bytes, budget_ / 4), std::memory_order_relaxed);
     }
     [[nodiscard]] std::size_t budget_squeeze() const noexcept {
         return squeeze_.load(std::memory_order_relaxed);
     }
 
-    // LEARNED SQUEEZE FLOOR. The fast-decay squeeze above models foreign
-    // pressure as transient, but some of what MemCreate failures measure is
-    // permanent — chiefly this process's own lazy first-use context growth
-    // (cubins, cuDNN plans, per-thread cuBLAS scratch), which never returns.
-    // With no floor the watchdog's halving forgets the wall within seconds,
-    // the ledger re-inflates to the full budget, and the card re-probes the
-    // driver wall forever (2049 shortfall occurrences in one glucose boot;
-    // on 12 GiB maltose cards the probe lands with idle==0 and KILLS the
-    // stage). Each shortfall attack stamps its post-attack squeeze here;
-    // set_budget_squeeze() clamps decay at the floor, and the floor itself
-    // halves per 10 minutes since its last raise (lazily, no timer), so a
-    // genuinely transient foreign consumer still releases the capacity.
-    // Driven ONLY by real MemCreate failures — never NVML (telemetry-only).
-    // GRANTED-PHYSICAL CEILING — the only MEASURED bound on this floor.
-    //
-    // The floor's INPUT is the AIMD squeeze (gpu.cpp passes cur =
-    // st.budget_squeeze), and that squeeze is produced solely by
-    // squeeze_ + 128 MiB per failed commit, at most one attack per 250 ms. So
-    // its magnitude counts how LONG a shortfall episode lasted, not how many
-    // bytes are missing: 2840/128 = 22 attacks, i.e. 5.5 s of any episode
-    // saturates it at the budget_/4 SHAPE constant. Nothing in the old
-    // arithmetic bounded the floor by anything the card had measured.
-    //
-    // Measured, maltose boot 2026-08-28 23:33 -> 08-29 15:32: the floor rose
-    // 96-110 times and fell 50-60 times per card (the 10-minute halving DOES
-    // fire — the raise simply has ~2x its frequency and ~216x its authority:
-    // 512 MiB/s up against 2.4 MiB/s down), ending at 2805-2840 MiB on seven
-    // of nine cards, exactly budget/4. Against that, what the driver had
-    // actually demonstrated over the same boot:
-    //     dev=0  granted 11358 MiB of budget 11360  (deficit 2 MiB, floor 2840)
-    //     dev=4  granted 11346 MiB of budget 11346  (deficit 0 MiB, floor 2836)
-    //     dev=7  granted 11110 MiB of budget 11222  (deficit 112 MiB, floor 2805)
-    // and the deepest deficit at a GENUINE refusal was 408-512 MiB. The floor
-    // was confiscating 5.5x to 1400x the real wall, and by 13:46 dev=7 was
-    // refusing 256-512 MiB asks with 2043 MiB driver-free — the floor had
-    // begun manufacturing the very refusals it exists to prevent.
-    //
-    // cuMemCreate SUCCEEDING while this space holds P bytes is the driver
-    // stating it will serve P. budget_ - P is therefore a PROVEN upper bound
-    // on the permanent deficit, per device, with no constant in it. Applied on
-    // write AND on read, so a ceiling that tightens takes the floor with it at
-    // once rather than waiting out a 10-minute halving.
-    void raise_squeeze_floor(std::size_t to) noexcept {
-        const std::size_t v = std::min(std::min(to, budget_ / 4), floor_cap());
-        // '<', not '<=': when squeeze is pinned at the budget_/4 cap every
-        // attack arrives with v exactly equal to the floor, and an
-        // early-return on equality would freeze the stamp — the floor would
-        // decay away after 10 quiet-stamp minutes while shortfalls were
-        // still firing, reopening a slow sawtooth of the very wall re-probe
-        // this floor exists to stop. Equality must RE-STAMP.
-        if (v < squeeze_floor()) return;
-        // Stamp before value: a reader between the two stores then sees
-        // old-floor/new-stamp (floor briefly held a touch high — harmless)
-        // instead of new-floor/old-stamp (floor spuriously over-decayed).
-        squeeze_floor_stamp_ms_.store(steady_ms_(), std::memory_order_relaxed);
-        squeeze_floor_.store(v, std::memory_order_relaxed);
-    }
-    [[nodiscard]] std::size_t squeeze_floor() const noexcept {
-        const std::size_t cap = floor_cap();
-        const std::size_t f = squeeze_floor_.load(std::memory_order_relaxed);
-        if (!f) return 0;
-        const auto age = steady_ms_() -
-                         squeeze_floor_stamp_ms_.load(std::memory_order_relaxed);
-        const auto halvings = age / (10 * 60 * 1000);
-        return std::min(halvings >= 63 ? std::size_t(0) : f >> halvings, cap);
-    }
-
-    // The MEASURED deficit: budget bytes the driver has demonstrated it will
-    // NOT hand this space. Returns budget_/4 until there is evidence, so boot
-    // behaviour is unchanged. Note this only BINDS once the high water exceeds
-    // 0.75 * budget_ — that threshold is not chosen, it is simply where this
-    // bound crosses the clamp that was already there.
-    [[nodiscard]] std::size_t floor_cap() const noexcept {
-        const std::size_t hw = phys_granted_hw_.load(std::memory_order_relaxed);
-        if (hw == 0) return budget_ / 4;              // no evidence yet
-        const std::size_t measured = budget_ > hw ? budget_ - hw : 0;
-        // NEVER BELOW THE OUT-OF-ARENA RESERVE.
-        //
-        // `budget_ - granted` bounds what the driver will serve THIS SPACE.
-        // It says nothing about the other consumers inside the same process —
-        // cuBLAS/cuDNN workspaces, NVENC sessions, cubin loads — which
-        // allocate through the driver directly and are invisible to this
-        // ledger. The floor was inadvertently reserving room for them, and
-        // capping it purely on arena evidence starved them: within twenty
-        // minutes of the first deploy glucose drove granted to 30,714 of a
-        // 31,058 MiB budget, the cap collapsed to 344 MiB, committed reached
-        // 30,330 MiB and driver-free hit 1 MiB, and cuBLAS's INTERNAL
-        // cudaMalloc failed -- CUBLAS_STATUS_INTERNAL_ERROR twice, recovered
-        // only by falling back to the unfused path. Zero such errors in the
-        // preceding boot.
-        //
-        // kDriverRescueBytes (cuda_arena.hpp) is this process's already-
-        // measured figure for that class: "NVENC session class ~512 MiB --
-        // the encoder valve's measured threshold; cuBLAS/cuDNN workspace
-        // class sits below it". Restated here rather than included because
-        // cuda_arena.hpp includes THIS header, not the other way round; if
-        // that figure is ever re-measured, both must move together.
-        constexpr std::size_t kOutOfArenaReserve = 512ull << 20;
-        return std::max(measured, kOutOfArenaReserve);
-    }
-
     // Phase-B commit loop: no lock held, no driver call added.
-    // GRANT — cuMemCreate returned CUDA_SUCCESS, so the driver has served us
-    // physical_bytes_. A benign race between two committing threads can only
-    // store the LOWER of two readings, i.e. leave the cap looser than ideal;
-    // it can never fabricate a tighter one.
+    //
+    // TELEMETRY ONLY. NOT A POLICY INPUT — and specifically NOT a bound on the
+    // permanent deficit, which is the mistake d4b73ac and ca1c8ba both made and
+    // both paid for in production. The high water is set while the card FIRST
+    // FILLS, which is before this process's lazy cubin/plan/handle-scratch
+    // growth has happened at all. Measured glucose 2026-08-29: `granted`
+    // reached 31054 of a 31058 MiB budget 57 s into the boot, while the same
+    // card's real non-arena footprint was still climbing and reached 1449 MiB
+    // — 654 above the carve's 795 MiB ctx — half an hour later. So
+    // `budget_ - granted` reported a 4 MiB deficit against a 654 MiB one. It
+    // is a blind instrument for that question. Keep it for logs; do not
+    // re-promote it into an admission or floor computation.
+    //
     // GRANT — cuMemCreate returned CUDA_SUCCESS while this space held
     // physical_bytes_, so the driver has DEMONSTRATED it will serve that much.
     // That is a statement about the DEVICE and it does not expire, so
@@ -278,7 +218,13 @@ public:
     // deficit > budget_ - P - gran_ — a LOWER bound. It fed the lower bound
     // into the upper-bound cap.
     //
-    // Why that could only climb, algebraically. At the failing MemCreate the
+    // Why that could only climb, algebraically. NOTE FOR THE READER: this
+    // paragraph is a HISTORICAL derivation. squeeze_floor() and floor_cap()
+    // named below no longer exist — the learned floor they belonged to is
+    // deleted, and set_budget_squeeze() now clamps only at a flat
+    // kDriverRescueBytes reserve. It is kept because it is the proof that a
+    // refusal-fed cap can have no fixed point, and that argument must not be
+    // rediscovered the hard way a fourth time. At the failing MemCreate the
     // ask has ALREADY been admitted by the ledger in Phase A:
     //     committed + in_flight + pool + stash + need_new <= budget_ - squeeze_
     // and set_budget_squeeze clamps squeeze_ >= squeeze_floor(). physical_bytes_
@@ -396,8 +342,6 @@ public:
         std::size_t va_live_peak      = 0;   // high-water of va_live
         std::size_t committed_peak    = 0;   // high-water of committed
         std::size_t budget_squeeze    = 0;   // live fence-reconciliation term
-        std::size_t squeeze_floor     = 0;   // learned permanent-shortfall floor
-        std::size_t floor_cap         = 0;   // budget - granted-physical high water
         std::size_t phys_granted_hw   = 0;   // most physical the driver has served
         std::int64_t last_shortfall_ms = 0;  // steady-clock ms of last driver attack
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
@@ -559,8 +503,8 @@ private:
     std::atomic<std::size_t>  stash_outstanding_{0};
     // See Stats::physical. Adjusted ONLY beside the driver calls themselves.
     std::atomic<std::size_t>  physical_bytes_{0};
-    // High water of physical_bytes_ across cuMemCreate GRANTS, reset to the
-    // instantaneous holding by every cuMemCreate REFUSAL. See floor_cap().
+    // High water of physical_bytes_ across cuMemCreate GRANTS. Monotone; see
+    // note_mem_create_grant(). TELEMETRY ONLY — never a policy input.
     // One word per device; nothing accumulates and nothing is timed.
     std::atomic<std::size_t>  phys_granted_hw_{0};
 
@@ -591,8 +535,6 @@ private:
     std::size_t   va_live_peak_    = 0;
     std::size_t   committed_peak_  = 0;
     std::atomic<std::size_t> squeeze_{0};   // fence reconciliation (2.2.e)
-    std::atomic<std::size_t> squeeze_floor_{0};        // learned permanent shortfall
-    std::atomic<std::int64_t> squeeze_floor_stamp_ms_{0};  // last raise (steady ms)
     std::atomic<std::int64_t> last_attack_ms_{0};      // AIMD attack rate limit (per device)
     static std::int64_t steady_ms_() noexcept {
         return std::chrono::duration_cast<std::chrono::milliseconds>(

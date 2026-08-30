@@ -1422,7 +1422,6 @@ void Gpu::start_nvml_probe() {
         // form subtracted ~620 MiB of non-attributed driver carve from an
         // attributed-only quantity and printed 0 while we grew ~600 MiB.
         int         drift_streak        = 0;
-        int         floor_streak        = 0;   // consecutive quiescent shortfall ticks
         std::size_t ctx_ratchet_ceiling = 0;
         std::size_t nvml_self_baseline  = 0;
 
@@ -1679,48 +1678,80 @@ void Gpu::start_nvml_probe() {
                         // decay (attacks are rate-limited to 128 MiB/250 ms;
                         // one failure per ~5 s sustains the level). Driver
                         // free/NVML readings below remain telemetry only.
-                        // The setter clamps this decay at the space's
-                        // LEARNED FLOOR. The floor is raised HERE, not by
-                        // the attacks: a wall measured at the failing
-                        // instant cannot tell self-pressure from a
-                        // permanent one (attack-path stamping pinned
-                        // sucrose at the cap via peer collisions, then
-                        // glucose at 3.7 GiB and maltose at 1.1-3.7 GiB per
-                        // card via a load's own attacks). Quiescence can:
-                        // raise the floor only when a shortfall fired
-                        // within the last tick AND nothing is mid-commit —
-                        // a self-inflicted burst is gone before an idle
-                        // tick, while the ctx-growth wall persists at idle
-                        // and is learned. The floor still halves per 10 min
-                        // since its last raise, so a transient that
-                        // happened to straddle an idle tick releases too.
+                        //
+                        // AND THE DECAY NOW REACHES ZERO. A LEARNED FLOOR was
+                        // raised here on quiescent ticks and clamped that
+                        // decay; it is deleted. Six iterations, six production
+                        // failure modes, and it never measured what it claimed
+                        // to — see the derivation on
+                        // VmmSpace::set_budget_squeeze. The short version: its
+                        // input (the AIMD squeeze) counts how LONG an episode
+                        // lasted, not how many bytes are missing; its arming
+                        // gate ANTI-correlated with genuine refusals (dev=5
+                        // armed 2305 times with zero refusals and carried the
+                        // highest floor); and its cap had degenerated to a
+                        // hardcoded 512 MiB on every card that fills.
+                        //
+                        // What this buys: a card that has one bad hour now
+                        // recovers to the flat reserve in ~30 s instead of
+                        // carrying a fraction of that hour for the rest of the
+                        // boot.
+                        //
+                        // BE PRECISE ABOUT WHAT THIS DOES NOT BUY. The maltose
+                        // catastrophe (floors at budget/4 = 2840 MiB, tiled VAE
+                        // decode median 22,420 ms, cured by a restart) was
+                        // caused by the RATCHET, and ca1c8ba had ALREADY capped
+                        // that at max(budget - granted, 512 MiB); the largest
+                        // floor anywhere in the log after it is 542 MiB. So
+                        // this deletion buys correctness and ~200 lines, not
+                        // that 8.8x. Do not credit it with that number, and do
+                        // not expect a latency change from it.
+                        // ...BUT NOT BELOW THE OUT-OF-ARENA RESERVE.
+                        //
+                        // The LEARNER was junk and is gone. The ~512 MiB
+                        // STANDING RESERVE it incidentally held is NOT, and
+                        // the distinction is the whole result of this redesign:
+                        // there is no wall to learn, there is a flat reserve.
+                        //
+                        // committed rides budget - squeeze (53 of 53 samples
+                        // this boot, MINIMUM slack 24 MiB, median 264), so
+                        // letting the squeeze decay to zero lifts the ledger
+                        // ceiling ~450 MiB into physical the card does not
+                        // have, and admissible_bytes() spends the same term so
+                        // the scheduler offers work to fill it. The AIMD cannot
+                        // cover that: it only fires when the ARENA's
+                        // cuMemCreate fails, while this consumer class fails
+                        // INSIDE cuBLAS/cuDNN/NVENC, and cublasGemmEx has no
+                        // unfused fallback — the stage dies.
+                        //
+                        // Single-variable evidence, 9 boots / ~48 h on glucose:
+                        // b6 (15:51-16:15) is the ONLY boot whose squeeze
+                        // median fell below ~416 (it was 326) and the ONLY one
+                        // with cublasGemmEx kills (6). The obvious confounder
+                        // is refuted: b6 also had the LOWEST out-of-arena video
+                        // demand of all nine (6 nvenc lines against 374 in b7),
+                        // so the kills were not extra NVENC pressure.
+                        //
+                        // Same constant the three other out-of-arena rescue
+                        // sites already use (video_encoder.cpp:446,
+                        // gpu_runner.cpp:1176/1273) and the same one the yield
+                        // below uses — not a new guess. No stamp, no streak, no
+                        // CAS, no quiescence gate, no ratchet, and bounded by
+                        // construction, so nothing can grow over a multi-week
+                        // run. A transient co-tenant's squeeze ABOVE 512 MiB
+                        // still decays away in ~30 s exactly as before.
+                        //
+                        // Deliberately NOT folded into the carve/budget
+                        // instead: cuda_allocator.cpp:938 refuses hires on
+                        // <=13 GiB cards when budget < kHiresFloor (10276 MiB)
+                        // and maltose carries only 63-166 MiB of margin, so
+                        // taking ~400 MiB off the budget would silently stop
+                        // max-dims hires being placed on every 12 GiB card.
+                        // This touches neither span() nor budget.
                         const std::size_t cur = st.budget_squeeze;
-                        {
-                            // TWO consecutive quiescent ticks, not one: a
-                            // single observation can catch a transient
-                            // foreign blip that merely coincided with an
-                            // idle instant (audit MEDIUM on 5ee0fe5). With
-                            // the squeeze halving every tick, the condition
-                            // holding across two ticks means attacks are
-                            // RECURRING at idle — that is a persistent
-                            // wall, not a coincidence. The 8s recency
-                            // window covers a tick period stretched by
-                            // slow-pass driver calls under pressure.
-                            const auto now_ms =
-                                std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch())
-                                    .count();
-                            const bool wall_now =
-                                cur > st.squeeze_floor &&
-                                st.in_flight == 0 &&
-                                st.last_shortfall_ms > 0 &&
-                                now_ms - st.last_shortfall_ms < 8000;
-                            if (wall_now && floor_streak >= 1)
-                                fence_ar->raise_squeeze_floor(cur);
-                            floor_streak = wall_now ? floor_streak + 1 : 0;
-                        }
-                        if (cur > 0)
-                            fence_ar->set_budget_squeeze(cur / 2);
+                        if (cur > fb::kDriverRescueBytes)
+                            fence_ar->set_budget_squeeze(
+                                std::max(cur / 2, fb::kDriverRescueBytes));
                     }
                 }
                 // The drift check further down must see the POST-trim free,
@@ -1785,8 +1816,52 @@ void Gpu::start_nvml_probe() {
                         // breach the fence floor. Guard like trim_space
                         // above does (verify audit F1/C2).
                         if (fence_ar != nullptr) {
+                            // FUND THE RESCUE FROM THE SHORTFALL THIS TICK
+                            // JUST MEASURED, NOT FROM A LEDGER COUNTER.
+                            //
+                            // This used to read space_stats().budget_squeeze,
+                            // and in practice that meant the LEARNED FLOOR:
+                            // measured on glucose 2026-08-29, `squeeze` equalled
+                            // `floor` on 34 of 36 samples, and every yield taken
+                            // on this branch asked 398-484 MiB while the live
+                            // AIMD had already decayed away. Deleting the floor
+                            // without touching this line would therefore have
+                            // silently set owed to 0 — yield_to_driver returns
+                            // immediately at bytes == 0 — and turned the ONLY
+                            // proactive driver-side give-back in the process
+                            // into a no-op. cuBLAS and cuDNN have no yield call
+                            // site of their own; their internal cudaMalloc fails
+                            // inside the library, and cublasGemmEx has no
+                            // unfused fallback, so it kills the stage. That is
+                            // ca1c8ba's incident exactly (2x
+                            // CUBLAS_STATUS_INTERNAL_ERROR + 2x "CUDA error:
+                            // unknown error" within 20 minutes of deploy).
+                            //
+                            // The honest amount is the distance from measured
+                            // driver-free up to kDriverRescueBytes — the SAME
+                            // form and the SAME constant the other three
+                            // rescue sites in this process already use
+                            // (video_encoder.cpp:446 is literally
+                            // `yield_to_driver(kDriverRescueBytes - free_b)`;
+                            // gpu_runner.cpp:1176/1273 pass the constant
+                            // whole). No new constant is introduced, and all
+                            // four out-of-arena rescues now agree on the
+                            // target.
+                            //
+                            // Deliberately NOT trim_space's target
+                            // (kDriverFenceFloor + 256 MiB = 384): that is the
+                            // ROUTINE give-back's goal, and we only reach this
+                            // branch BECAUSE that trim already ran and failed
+                            // to get there. This is the emergency path for the
+                            // out-of-arena class, so it targets the constant
+                            // measured for that class. 512 MiB also sits ABOVE
+                            // what the deleted floor was actually delivering
+                            // here (398-484 MiB on glucose), so this is not a
+                            // reduction in headroom on any measured event.
                             const std::size_t owed =
-                                fence_ar->space_stats().budget_squeeze;
+                                fb::kDriverRescueBytes > free_now
+                                    ? fb::kDriverRescueBytes - free_now
+                                    : 0;
                             if (owed > 0)
                                 (void)fence_ar->yield_to_driver(owed);
                         }

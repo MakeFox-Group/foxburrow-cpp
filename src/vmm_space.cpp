@@ -1008,19 +1008,24 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 set_budget_squeeze(
                     squeeze_.load(std::memory_order_relaxed) +
                     (std::size_t(128) << 20));
-                // NO floor stamp here. The attack path stamped the floor
-                // twice and was wrong both times: first from peer collisions
-                // during video loads (sucrose pinned floor=cap for hours),
-                // then — with a peers-in-flight gate — from a video load's
-                // OWN ladder attacks, which have no peers by definition
-                // (glucose pinned floor=3690 MiB and refused 30 MiB asks
-                // with 3.2 GiB driver-free). The failing instant cannot
-                // distinguish self-pressure from a permanent wall. The
-                // watchdog can: it raises the floor only when a shortfall
-                // happened recently AND the space is quiescent (nothing in
-                // flight) — self-inflicted bursts decay before an idle tick,
-                // genuine idle-time walls (ctx growth) persist and are
-                // learned. See the decay branch in gpu.cpp.
+                // NO floor stamp here — AND THERE IS NO LONGER A FLOOR TO
+                // STAMP. This is now the ONLY writer that raises the squeeze;
+                // the watchdog in gpu.cpp only decays it, down to a flat
+                // kDriverRescueBytes reserve.
+                //
+                // The attack path stamped a learned floor twice and was wrong
+                // both times: first from peer collisions during video loads
+                // (sucrose pinned floor=cap for hours), then — with a
+                // peers-in-flight gate — from a video load's OWN ladder
+                // attacks, which have no peers by definition (glucose pinned
+                // floor=3690 MiB and refused 30 MiB asks with 3.2 GiB
+                // driver-free). The watchdog's quiescent-tick raiser that
+                // replaced it was wrong a third way and is also deleted: its
+                // input counted how LONG an episode lasted rather than how
+                // many bytes were missing, and its cap had degenerated to a
+                // constant. Nothing learns a wall here any more, because there
+                // is no wall to learn — only a flat out-of-arena reserve.
+                // See the decay branch in gpu.cpp.
             }
         }
         static std::atomic<std::uint64_t> dtrims{0};
@@ -1028,11 +1033,11 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (dk < 16 || (dk & 0xFFu) == 0)
             spdlog::info("[vmm] dev={} driver-shortfall self-trim: {} idle "
                          "granule(s) harvested ({} stashed, {} released), "
-                         "squeeze raised to {} MiB (floor {} MiB), retrying "
+                         "squeeze raised to {} MiB, retrying "
                          "{} MiB (occurrence {})",
                          device_, victims.size(), d_stashed, d_released,
                          squeeze_.load(std::memory_order_relaxed) >> 20,
-                         squeeze_floor() >> 20, bytes >> 20, dk + 1);
+                         bytes >> 20, dk + 1);
         ++trim_attempts;
         continue;
     }
@@ -1355,8 +1360,6 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.va_live_peak    = va_live_peak_;
     st.committed_peak  = committed_peak_;
     st.budget_squeeze  = squeeze_.load(std::memory_order_relaxed);
-    st.squeeze_floor   = squeeze_floor();
-    st.floor_cap       = floor_cap();
     st.phys_granted_hw = phys_granted_hw_.load(std::memory_order_relaxed);
     st.last_shortfall_ms = last_attack_ms_.load(std::memory_order_relaxed);
     st.driver_va_calls = va_calls_.load(std::memory_order_relaxed);

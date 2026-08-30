@@ -841,12 +841,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (!from_pool && !from_stash) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             if (a.MemCreate(&h, gran_, &prop, 0) != CUDA_SUCCESS) {
-                // The driver's ceiling, stated by the driver, at the instant
-                // it states it. RESETS the granted-physical high water: every
-                // grant older than a refusal is stale evidence. Only
-                // cuMemCreate counts here — MemMap and MemSetAccess failing
-                // say nothing about capacity. See VmmSpace::floor_cap().
-                note_mem_create_refused();
+                // NOTHING IS LEARNED HERE, deliberately. This site fires on the
+                // ladder's ordinary driver rung — 4,097 times in 5.9 h on
+                // maltose against 16 refusals the ladder could not ultimately
+                // serve, a 256:1 ratio — and the holding it would report is one
+                // the ledger, and therefore the floor itself, has already
+                // fenced. Feeding that back was d4b73ac's ratchet; see the note
+                // on note_mem_create_grant in vmm_space.hpp.
                 failed = true; break;
             }
             physical_bytes_.fetch_add(gran_, std::memory_order_relaxed);

@@ -250,19 +250,61 @@ public:
     // physical_bytes_. A benign race between two committing threads can only
     // store the LOWER of two readings, i.e. leave the cap looser than ideal;
     // it can never fabricate a tighter one.
+    // GRANT — cuMemCreate returned CUDA_SUCCESS while this space held
+    // physical_bytes_, so the driver has DEMONSTRATED it will serve that much.
+    // That is a statement about the DEVICE and it does not expire, so
+    // phys_granted_hw_ is MONOTONE NON-DECREASING for the process lifetime and
+    // this is its ONLY writer.
+    //
+    // CAS, not the old load/store pair, which could lose a higher concurrent
+    // reading (T1 reads hw, T2 reads hw, T2 stores 102, T1 stores 100) and so
+    // was monotone in intent but not in fact. That was harmless while a refusal
+    // reset it anyway; it is not harmless now, because monotonicity of
+    // `granted` is this change's whole acceptance test. Lock-free, bounded by
+    // the committing threads on ONE device, and it exits on the first load in
+    // the steady state where p <= hw.
     void note_mem_create_grant() noexcept {
         const std::size_t p = physical_bytes_.load(std::memory_order_relaxed);
-        if (p > phys_granted_hw_.load(std::memory_order_relaxed))
-            phys_granted_hw_.store(p, std::memory_order_relaxed);
+        std::size_t hw = phys_granted_hw_.load(std::memory_order_relaxed);
+        while (p > hw &&
+               !phys_granted_hw_.compare_exchange_weak(
+                   hw, p, std::memory_order_relaxed, std::memory_order_relaxed))
+            ;   // a failed CAS reloads hw; the loop exits as soon as p <= hw
     }
-    // REFUSE — cuMemCreate ITSELF failed. Never MemMap, never MemSetAccess:
-    // neither is a statement about driver capacity. Freshest reading wins
-    // outright, because every grant older than a refusal is stale evidence.
-    // This is what makes the cap self-timing off the driver: no window, no clock.
-    void note_mem_create_refused() noexcept {
-        phys_granted_hw_.store(physical_bytes_.load(std::memory_order_relaxed),
-                               std::memory_order_relaxed);
-    }
+    // THERE IS NO REFUSE HOOK. d4b73ac had one and it was a strict ratchet
+    // with no return path. The category error: a GRANT at holding P proves
+    // capacity >= P, hence deficit <= budget_ - P — an UPPER bound, which is
+    // what a cap is. A REFUSAL at holding P proves capacity < P + gran_, hence
+    // deficit > budget_ - P - gran_ — a LOWER bound. It fed the lower bound
+    // into the upper-bound cap.
+    //
+    // Why that could only climb, algebraically. At the failing MemCreate the
+    // ask has ALREADY been admitted by the ledger in Phase A:
+    //     committed + in_flight + pool + stash + need_new <= budget_ - squeeze_
+    // and set_budget_squeeze clamps squeeze_ >= squeeze_floor(). physical_bytes_
+    // counts only what was actually created, so at the refusal
+    //     budget_ - physical  >=  floor + U,   U = need_new - created_so_far
+    // with U >= gran_ always (the granule that just failed). Storing physical as
+    // the high water therefore RAISED floor_cap() = budget_ - hw by U on every
+    // refusal; the watchdog copied the cap into the floor; the higher floor
+    // lowered the ledger ceiling; the next refusal recorded a deeper deficit.
+    // A running maximum with a strictly positive increment has no fixed point
+    // below the budget_/4 clamp — and once floor F is enforced,
+    // physical <= budget_ - F <= hw, so a GRANT can never re-raise hw either.
+    // The floor's own action destroyed the only evidence that could tighten it.
+    //
+    // MEASURED, maltose 5.9 h: `granted` fell monotonically on every card —
+    // dev=7 11222 -> 10436, dev=0 11360 -> 10686 — in steps of 2, 4, 18, 20,
+    // 42 MiB, i.e. the distribution of U, not the ladder's 256 MiB release and
+    // not the AIMD's 128 MiB step. The cap climbed 51-64 MiB/h, reaching the
+    // budget_/4 clamp (the original 25%-confiscation catastrophe) in 32-54 h.
+    // Against that, what the driver actually granted at its deepest fill:
+    // dev=0 11360 of 11360, dev=1 11360 of 11360, dev=7 11222 of 11222,
+    // glucose dev=0 31054 of 31058. TRUE PERMANENT DEFICIT 0-112 MiB. Every
+    // one of those descents was the floor measuring its own shadow.
+    //
+    // A refusal is now recorded by the ladder's own log lines and nothing else.
+    // It has no control authority anywhere.
 
     // ---- allocation -------------------------------------------------------
 

@@ -4164,6 +4164,136 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
                           (*this).device().str(), (*this).label(),
                           int(ok[0]), int(ok[1]), int(ok[2]), int(ok[3]),
                           pos.num_chunks, neg.num_chunks);
+
+            // ---- DIAGNOSTIC PASS. FAILURE PATH ONLY -----------------------
+            // Everything below runs exactly once, on an encode that has
+            // already failed, and never on a healthy one. It exists because
+            // the first occurrence (lactose job 31823940) left a log that
+            // three independent investigations could not resolve: warm/cold
+            // and prompt-content were perfectly confounded, and nothing
+            // recorded WHERE in the stack the NaN appeared. These four
+            // readings break that confound in a single event.
+
+            // (1) WHICH ENCODER, WHICH CHUNK. The 2048 channels are a
+            // concatenation: [0,768) is CLIP-L, [768,2048) is CLIP-G. Chunk
+            // c occupies tokens [c*77,(c+1)*77). Naming the first bad
+            // (chunk, channel-range) pair identifies the producer DIRECTLY,
+            // instead of inferring it from pooled. If only chunk 0 is bad,
+            // that matches pooled's chunk-0-only provenance and prompt
+            // length is exonerated outright.
+            const auto localise = [](const char* side, const torch::Tensor& seq,
+                                     int chunks) {
+                if (!seq.defined() || seq.dim() != 3 || chunks <= 0) return;
+                const int64_t C   = seq.size(2);
+                const int64_t per = seq.size(1) / chunks;
+                const int64_t cut = std::min<int64_t>(768, C);
+                int reported = 0;
+                for (int c = 0; c < chunks && reported < 4; ++c) {
+                    const auto sl = seq.slice(1, c * per, (c + 1) * per);
+                    const bool lbad =
+                        !at::isfinite(sl.slice(2, 0, cut)).all().item<bool>();
+                    const bool gbad =
+                        cut < C &&
+                        !at::isfinite(sl.slice(2, cut, C)).all().item<bool>();
+                    if (lbad || gbad) {
+                        ++reported;
+                        spdlog::error("[encode-tripwire]   {} chunk {}/{}: "
+                                      "CLIP-L[0,{})={}  CLIP-G[{},{})={}",
+                                      side, c, chunks, cut,
+                                      lbad ? "NaN" : "ok", cut, C,
+                                      gbad ? "NaN" : "ok");
+                    }
+                }
+                if (reported == 0)
+                    spdlog::error("[encode-tripwire]   {}: sequence itself is "
+                                  "finite — only pooled is bad", side);
+            };
+            localise("pos", pos.sequence, pos.num_chunks);
+            localise("neg", neg.sequence, neg.num_chunks);
+
+            // (2) ARE THE RESIDENT WEIGHTS THEMSELVES CORRUPT? The UNet gets
+            // a FULL MODULE SCAN on every nan-retry and the text encoders got
+            // nothing, which is why "the warm device copy was torn" could
+            // never be tested. Clean weights + NaN output = arithmetic;
+            // dirty weights = a residency/allocator fault, and that verdict
+            // arrives without waiting for the cold-reload retry.
+            const auto scan = [](const char* name, torch::nn::Module& m) {
+                std::size_t n = 0, bad = 0;
+                std::string first;
+                for (const auto& kv : m.named_parameters(true)) {
+                    const auto& t = kv.value();
+                    if (!t.defined() || !t.is_floating_point()) continue;
+                    ++n;
+                    if (!at::isfinite(t).all().item<bool>()) {
+                        ++bad;
+                        if (first.empty()) first = kv.key();
+                    }
+                }
+                for (const auto& kv : m.named_buffers(true)) {
+                    const auto& t = kv.value();
+                    if (!t.defined() || !t.is_floating_point()) continue;
+                    ++n;
+                    if (!at::isfinite(t).all().item<bool>()) {
+                        ++bad;
+                        if (first.empty()) first = kv.key() + " (buffer)";
+                    }
+                }
+                spdlog::error("[encode-tripwire]   {} WEIGHT SCAN: {} float "
+                              "tensors, {} non-finite{}. {}",
+                              name, n, bad,
+                              first.empty() ? std::string()
+                                            : (" first='" + first + "'"),
+                              bad ? "RESIDENT WEIGHTS ARE CORRUPT — this is a "
+                                    "residency/allocator fault, not arithmetic."
+                                  : "weights are clean — the NaN is produced by "
+                                    "ARITHMETIC, not a torn weight.");
+            };
+            scan("CLIP-L", *clip_l);
+            scan("CLIP-G", *clip_g);
+
+            // (3) REPRODUCIBILITY ON THE SAME WARM WEIGHTS. If a second
+            // encode of the same prompt against the same resident copy comes
+            // back clean, the first one was corrupted transiently and the
+            // fault is in the allocator/stream domain. If it NaNs again, the
+            // state is deterministic and the cold reload forced by the stage
+            // becomes the discriminator between corrupt-weights and
+            // content-dependent arithmetic.
+            {
+                const auto again = encode_prompt(clip_l, clip_g, bpe_,
+                                                 req.positive_prompt,
+                                                 (*this).device());
+                const bool rep =
+                    !at::isfinite(again.sequence).all().item<bool>() ||
+                    !at::isfinite(again.pooled).all().item<bool>();
+                spdlog::error("[encode-tripwire]   IN-PLACE RE-ENCODE, same warm "
+                              "weights, same prompt: {}. {}",
+                              rep ? "NaN AGAIN" : "CLEAN",
+                              rep ? "Deterministic in the current state — the "
+                                    "cold reload on the re-run now separates "
+                                    "corrupt-weights from content-dependent "
+                                    "arithmetic."
+                                  : "TRANSIENT — the same weights encode this "
+                                    "prompt correctly one call later, so the "
+                                    "first encode was corrupted in flight. "
+                                    "Look at the allocator/stream domain, NOT "
+                                    "at CLIP numerics.");
+            }
+
+            // (4) MAKE IT REPRODUCIBLE OFFLINE. The prompt lives in the prod
+            // DB, which is off limits for investigation, so without this the
+            // failing input cannot be replayed at all. Hash + length + a
+            // bounded preview identify it without dumping user text wholesale.
+            spdlog::error("[encode-tripwire]   PROMPT FINGERPRINT: pos hash={:016x} "
+                          "len={} chunks={} | neg hash={:016x} len={} chunks={} | "
+                          "pos[0,160)='{}'",
+                          std::hash<std::string>{}(req.positive_prompt),
+                          req.positive_prompt.size(), pos.num_chunks,
+                          std::hash<std::string>{}(req.negative_prompt),
+                          req.negative_prompt.size(), neg.num_chunks,
+                          req.positive_prompt.substr(
+                              0, std::min<std::size_t>(160,
+                                                       req.positive_prompt.size())));
+
             throw NonFiniteConditioning(
                 "text encoder produced a non-finite conditioning tensor — "
                 "failing the stage at the point of production");

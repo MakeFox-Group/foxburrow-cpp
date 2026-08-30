@@ -13,6 +13,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cassert>
 #include <thread>
 
 namespace fb {
@@ -204,6 +205,49 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, End end) noexce
         }
     }
     return std::nullopt;
+}
+
+void VmmSpace::set_gstate_(Granule& gr, GState to, const char* site) noexcept {
+    const GState from = gr.state;
+    const auto idx = [](GState s) -> int {
+        switch (s) {
+            case GState::unmapped:   return 0;
+            case GState::committing: return 1;
+            case GState::mapped:     return 2;
+        }
+        return 0;
+    };
+    const bool legal =
+        (from == GState::unmapped   && to == GState::committing) ||
+        (from == GState::committing && to == GState::mapped)     ||
+        (from == GState::committing && to == GState::unmapped)   ||
+        (from == GState::mapped     && to == GState::unmapped);
+    if (!legal) {
+        const char* names[3] = {"unmapped", "committing", "mapped"};
+        const int   pair     = idx(from) * 3 + idx(to);
+        const std::uint32_t bit = 1u << pair;
+        if ((gstate_violations_seen_ & bit) == 0) {
+            gstate_violations_seen_ |= bit;
+            spdlog::error(
+                "[vmm] dev={} ILLEGAL GRANULE TRANSITION {} -> {} at {}. "
+                "{} The write is performed anyway (behaviour unchanged); this "
+                "line is the tripwire WORKING_PLAN 2.4 asked for and section 5 "
+                "recorded as never written.",
+                device_, names[idx(from)], names[idx(to)], site,
+                (from == GState::unmapped && to == GState::mapped)
+                    ? "unmapped->mapped is THE CLASSIFY RACE (5896258): a span "
+                      "was published over granules a concurrent harvest had "
+                      "already unmapped."
+                : (from == GState::mapped && to == GState::committing)
+                    ? "mapped->committing is a DOUBLE COMMIT."
+                : (from == GState::unmapped && to == GState::unmapped)
+                    ? "unmapped->unmapped is a DOUBLE RELEASE and corrupts "
+                      "committed_bytes_."
+                    : "no known cause — treat as an accounting corruption.");
+        }
+        assert(legal && "illegal granule state transition (see log)");
+    }
+    gr.state = to;
 }
 
 void VmmSpace::va_give_locked_(Span s) noexcept {
@@ -418,7 +462,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     const auto unwind_locked = [&](bool keep_va = false) {
         for (const auto& n : need_commit) {
             Granule& gr = granules_[n.gi];
-            if (gr.state == GState::committing) gr.state = GState::unmapped;
+            if (gr.state == GState::committing)
+                set_gstate_(gr, GState::unmapped, "unwind_locked");
         }
         for (const std::size_t gi : reffed) {
             Granule& gr = granules_[gi];
@@ -489,7 +534,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                     wait_fail = true;
                     break;
                 case GState::unmapped:
-                    gr.state = GState::committing;
+                    set_gstate_(gr, GState::committing, "classify");
                     ++gr.refs;
                     reffed.push_back(static_cast<std::size_t>(gi));
                     need_commit.push_back({static_cast<std::size_t>(gi), g});
@@ -890,7 +935,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (!failed) {
             for (const auto& d : done) {
                 Granule& gr = granules_[d.gi];
-                gr.state  = GState::mapped;
+                set_gstate_(gr, GState::mapped, "commit-publish");
                 gr.handle = d.h;
             }
             committed_bytes_ += done.size() * gran_;
@@ -905,7 +950,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 (void)a.MemUnmap(d.va, gran_);
                 if (d.from_stash) stash_put(d.h);
                 else              pool_.push_back(d.h);
-                granules_[d.gi].state  = GState::unmapped;
+                set_gstate_(granules_[d.gi], GState::unmapped, "commit-rollback");
                 granules_[d.gi].handle = {};
             }
             unwind_locked(/*keep_va=*/true);   // driver rung may retry here
@@ -1085,7 +1130,7 @@ std::size_t VmmSpace::harvest_idle_locked_(
     for (std::size_t i = 0; i < take; ++i) {
         Granule& gr = granules_[cands[i].gi];
         out.emplace_back(cands[i].va, gr.handle);
-        gr.state  = GState::unmapped;
+        set_gstate_(gr, GState::unmapped, "harvest_idle");
         gr.handle = {};
         committed_bytes_ -= gran_;
     }
@@ -1279,7 +1324,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
             if (best_gi < 0) break;
             Granule& gr = granules_[static_cast<std::size_t>(best_gi)];
             h = gr.handle;
-            gr.state  = GState::unmapped;
+            set_gstate_(gr, GState::unmapped, "trim");
             gr.handle = {};
             committed_bytes_ -= gran_;
         }

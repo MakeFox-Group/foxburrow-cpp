@@ -519,6 +519,32 @@ private:
     // One word per device; nothing accumulates and nothing is timed.
     std::atomic<std::size_t>  phys_granted_hw_{0};
 
+    // THE GRANULE STATE MACHINE, ENFORCED. WORKING_PLAN 2.4 promised
+    // transition asserts and section 5's log records that they "remain
+    // unwritten — they would have caught the classify race in CI". This is
+    // them. Legal transitions, and there are only four:
+    //
+    //     unmapped   -> committing   classify picked it for this ask
+    //     committing -> mapped       cuMemMap + SetAccess succeeded
+    //     committing -> unmapped     commit failed, or RAII unwind
+    //     mapped     -> unmapped     release / harvest / trim gave it back
+    //
+    // Anything else is a bug with a name. unmapped -> mapped is the classify
+    // race itself (5896258): the classify loop's condvar wait released mu_
+    // with the span half classified, a concurrent harvest unmapped granules
+    // underneath it, and the call then published over them. mapped ->
+    // committing is a double-commit. unmapped -> unmapped is a double-release,
+    // which silently corrupts committed_bytes_.
+    //
+    // NOT an abort(). This is a production daemon serving users; killing it on
+    // an invariant violation turns a bounded accounting bug into a fleet
+    // outage. Debug builds assert so CI catches it; release logs loudly, once
+    // per (from,to) pair per space, and PERFORMS the write anyway so behaviour
+    // is unchanged from today — the point is to make the violation impossible
+    // to miss, not to add a new failure mode. Called only under mu_.
+    void set_gstate_(Granule& gr, GState to, const char* site) noexcept;
+    std::uint32_t gstate_violations_seen_ = 0;   // bitmask of (from*3+to)
+
     std::vector<Chunk>        chunks_;
     std::size_t               va_reserved_ = 0;
     // Flat granule table across chunks (chunk-major). granule_base_[i] is the

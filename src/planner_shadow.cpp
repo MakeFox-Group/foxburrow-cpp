@@ -455,8 +455,31 @@ std::size_t planner_family_working_set(int device, const char* family) {
     // discount = 0.75×ceiling, so clamping the required footprint to
     // 0.7×ceiling guarantees the family is always advertisable once its card
     // is empty. The gate still enforces the true per-job footprint.
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device)) {
-        const std::size_t cap = (a->span().bytes / 10) * 7;
+    //
+    // CLAMP AGAINST THE CEILING, WHICH IS WHAT THIS COMMENT HAS ALWAYS SAID.
+    // The code clamped against the raw arena SPAN, while every gate compares
+    // the result against planner_discounted_ceiling() — span less the fence
+    // squeeze less the settle discount. When those bite, 0.7*span can EXCEED
+    // the ceiling, and then a SINGLE committed model's charge alone fails the
+    // gate. Measured on glucose: `used 7347 MiB + need 2048 MiB > ceiling
+    // 7872 MiB` (7347 = 0.7 * 10496), i.e. a 2 GiB background remover refused
+    // beside one SDXL, 37 times; 743 upscale + 401 bgremove rejects
+    // fleet-wide. That is exactly the "structurally unadvertisable" state this
+    // clamp exists to make impossible, manufactured by the clamp itself.
+    //
+    // ceiling <= span always, so this can only ever LOWER the charge: no
+    // admission that succeeds today can begin to fail. And it does not open
+    // the door the gate guards — two distinct big models still cost
+    // 2 * 0.7 * ceiling = 1.4 * ceiling > ceiling, so the second-checkpoint
+    // refusal and the 3+-distinct-UNet pileup refusal are untouched BY
+    // CONSTRUCTION. Only the one-model-alone-over-ceiling case changes.
+    //
+    // NOT a second-checkpoint fix, and must not be sold as one: on a 12 GiB
+    // maltose card ONE sdxl_denoise_base measures ws=9660 MiB (plan-shadow
+    // p95, 469 obs) against an 11222 MiB span, so a second checkpoint cannot
+    // be seated there at all and refusing it is correct.
+    if (const std::size_t ceil = planner_discounted_ceiling(device); ceil > 0) {
+        const std::size_t cap = (ceil / 10) * 7;
         if (cap > 0 && ws > cap) ws = cap;
     }
     return ws;

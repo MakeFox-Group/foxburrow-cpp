@@ -467,10 +467,25 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                 distinct.count(mkey) ? 0
                 : foxburrow::planner_family_working_set(dev, fam.c_str());
             if (used + need > ceil) {
-                spdlog::info("[admit-reject] dev={} {} model={} used {} MiB + need "
-                             "{} MiB > ceiling {} MiB ({} distinct pins) — reassign",
-                             dev, fam, model, used >> 20, need >> 20, ceil >> 20,
-                             distinct.size());
+                // JOB ID + DECOMPOSITION. Without the id this line cannot be
+                // joined to a job, so "is the SAME job being refused over and
+                // over" — the difference between a load spreader and a
+                // bouncing job — was unanswerable from the log, and cost a
+                // full investigation to disambiguate on 2026-08-29. The
+                // w/ws split says whether `need` is a MEASUREMENT or the
+                // 0.7x clamp: all 1476 lines of a 72-minute maltose boot
+                // carried the clamp value and nothing in the line said so.
+                const auto m =
+                    foxburrow::planner_measured_working_set(dev, fam.c_str());
+                const bool clamped =
+                    need > 0 && (m.weights_bytes + m.workspace_bytes) > need;
+                spdlog::info("[admit-reject] job={} dev={} {} model={} used {} MiB "
+                             "+ need {} MiB > ceiling {} MiB ({} distinct pins; "
+                             "need = w{} + ws{} over {} samples{}) — reassign",
+                             pj->id(), dev, fam, model, used >> 20, need >> 20,
+                             ceil >> 20, distinct.size(),
+                             m.weights_bytes >> 20, m.workspace_bytes >> 20,
+                             m.samples, clamped ? ", CLAMPED" : "");
                 return false;
             }
         }

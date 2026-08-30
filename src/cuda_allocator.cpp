@@ -676,8 +676,14 @@ FbCudaAllocator::getDeviceStats(c10::DeviceIndex device) {
                 static_cast<int64_t>(st.va_live_peak);
             ds.reserved_bytes[agg].current =
                 static_cast<int64_t>(st.committed + st.pool_held);
+            // reserved_peak, NOT committed_peak: `current` two lines up is
+            // committed + pool_held, and committed_peak_ is the high-water of
+            // committed ALONE, so this printed peak < current whenever the pool
+            // was stocked — the steady state under the budget rung's 256 MiB
+            // margin. A DeviceStats whose peak is below its own current is a
+            // broken invariant for anything reading torch's stats.
             ds.reserved_bytes[agg].peak =
-                static_cast<int64_t>(st.committed_peak);
+                static_cast<int64_t>(st.reserved_peak);
             ds.active_bytes[agg].current = static_cast<int64_t>(st.va_live);
             ds.active_bytes[agg].peak    = static_cast<int64_t>(st.va_live_peak);
             return ds;

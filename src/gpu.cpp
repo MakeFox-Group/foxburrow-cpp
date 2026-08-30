@@ -1422,6 +1422,26 @@ void Gpu::start_nvml_probe() {
         // form subtracted ~620 MiB of non-attributed driver carve from an
         // attributed-only quantity and printed 0 while we grew ~600 MiB.
         int         drift_streak        = 0;
+        // TRIM ENGINE min_retain state (WORKING_PLAN 2.6.b), PER CARD.
+        //
+        // These were a pair of process-wide `static std::array<...,32>` indexed
+        // by cuda_index_, with the WRITE guarded on `cuda_index_ < 32` and the
+        // READ clamped with `min(cuda_index_, 31)`. Those two disagree: a card at
+        // index >= 32 would never write, but would READ index 31 — trimming
+        // against ANOTHER card's committed-demand high-water, which either
+        // starves the fence or trims a job's own warm set mid-job, the exact
+        // failure min_retain exists to prevent.
+        //
+        // Unreachable today only because kMaxDevices is 16 in a DIFFERENT header
+        // (cuda_arena.hpp) and arena() returns nullptr above it — i.e. the safety
+        // was a proof about someone else's one-line edit. Raising that constant
+        // would have armed this silently, exactly as the multi-chunk trim
+        // underflow was armed. This probe thread is per-Gpu and lives for the
+        // Gpu's lifetime, so the state belongs here: no array, no index, nothing
+        // to mismatch. Losing the process-wide persistence costs nothing — it is
+        // written earlier in the same probe cycle than it is read.
+        std::size_t live_hw            = 0;
+        int         hw_age             = 0;
         std::chrono::steady_clock::time_point last_hires_warn{};
         std::size_t ctx_ratchet_ceiling = 0;
         std::size_t nvml_self_baseline  = 0;
@@ -1625,31 +1645,57 @@ void Gpu::start_nvml_probe() {
                     cudaSetDevice(cuda_index_) == cudaSuccess &&
                     cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
                 if (meminfo_ok) {
+                    // ASK THE STOCK ALLOCATOR BY NAME.
+                    //
+                    // This read cca::getDeviceStats(), which resolves through
+                    // c10's INSTALLED allocator — and that is US. In Own mode on
+                    // a carved card FbCudaAllocator::getDeviceStats answers from
+                    // the ARENA ledger (allocated = va_live, reserved =
+                    // committed + pool_held), so the "[fence-floor] stock cache
+                    // flushed" line below has been printing ARENA bytes under the
+                    // word "stock" for its entire life.
+                    //
+                    // The log proves it: 411 of 1058 samples report live >
+                    // reserved, which no caching allocator can do and the arena
+                    // does routinely under lazy decommit, and the largest printed
+                    // "stock" reserved is 30994 MiB on a 32 GiB card. stock() is
+                    // the fallback handle itself and cannot be re-routed through
+                    // us.
                     try {
-                        namespace cca = c10::cuda::CUDACachingAllocator;
-                        const auto st = cca::getDeviceStats(cuda_index_);
-                        stock_resv = static_cast<std::size_t>(
-                            st.reserved_bytes[0].current);
-                        stock_live = static_cast<std::size_t>(
-                            st.allocated_bytes[0].current);
-                        stock_ok = true;
+                        if (auto* fa = fb::FbCudaAllocator::instance().stock()) {
+                            const auto st = fa->getDeviceStats(
+                                static_cast<c10::DeviceIndex>(cuda_index_));
+                            stock_resv = static_cast<std::size_t>(
+                                st.reserved_bytes[0].current);
+                            stock_live = static_cast<std::size_t>(
+                                st.allocated_bytes[0].current);
+                            stock_ok = true;
+                        } else {
+                            // install() bailed ("no stock allocator to forward
+                            // to; NOT installing"), so c10's installed allocator
+                            // IS the stock one and cca is correct here. Without
+                            // this branch the daemon would print UNAVAILABLE in
+                            // the one configuration where the old code was right.
+                            namespace cca = c10::cuda::CUDACachingAllocator;
+                            const auto st = cca::getDeviceStats(cuda_index_);
+                            stock_resv = static_cast<std::size_t>(
+                                st.reserved_bytes[0].current);
+                            stock_live = static_cast<std::size_t>(
+                                st.allocated_bytes[0].current);
+                            stock_ok = true;
+                        }
                     } catch (...) {}
                 }
                 // TRIM ENGINE (WORKING_PLAN 2.6): this probe cycle IS the
                 // trim cadence — never per-allocation. The committed-demand
                 // high-water over a ~60 s sliding window is the min-retain,
                 // so a job's own warm set never trims mid-job.
-                static std::array<std::size_t, 32> live_hw{};
-                static std::array<int, 32>         hw_age{};
                 fb::Arena* fence_ar =
                     fb::FbCudaAllocator::instance().arena(cuda_index_);
-                if (fence_ar != nullptr && cuda_index_ >= 0 &&
-                    cuda_index_ < 32) {
+                if (fence_ar != nullptr) {
                     const auto st = fence_ar->space_stats();
-                    auto& hw = live_hw[static_cast<std::size_t>(cuda_index_)];
-                    auto& age = hw_age[static_cast<std::size_t>(cuda_index_)];
-                    if (st.va_live >= hw) { hw = st.va_live; age = 0; }
-                    else if (++age >= 12) { hw = st.va_live; age = 0; }  // ~60 s window
+                    if (st.va_live >= live_hw) { live_hw = st.va_live; hw_age = 0; }
+                    else if (++hw_age >= 12) { live_hw = st.va_live; hw_age = 0; }  // ~60 s window
                     // FENCE RECONCILIATION (2.2.e): measure what the foreign
                     // set holds beyond the boot model and post it as a
                     // budget squeeze, fresh each cycle (relaxes when the
@@ -1845,8 +1891,7 @@ void Gpu::start_nvml_probe() {
                         const auto tr = fence_ar->trim_space(
                             free_b,
                             fb::kDriverFenceFloor + (256ull << 20),
-                            live_hw[static_cast<std::size_t>(
-                                std::max(0, std::min(cuda_index_, 31)))]);
+                            live_hw);
                         if (tr.pooled_released + tr.bytes_unmapped > 0)
                             spdlog::info(
                                 "[cuda:{}] [fence-trim] released {} MiB of "
@@ -1963,12 +2008,37 @@ void Gpu::start_nvml_probe() {
                         std::size_t free_after = 0, tot_after = 0;
                         if (cudaMemGetInfo(&free_after, &tot_after) ==
                             cudaSuccess) {
+                            // THE stock_ok FLAG IS THE WHOLE POINT, and it had no
+                            // reader. A failed stats query leaves both counters
+                            // at zero, and zero here reads as "the stock cache
+                            // held nothing, so this fence pressure is entirely
+                            // foreign" — the exact wrong conclusion to hand an
+                            // operator, in the one branch that fires only when
+                            // the card is ALREADY out of driver memory. Unknown
+                            // now prints as unknown.
+                            //
+                            // BOTH allocators are named, because the old line
+                            // printed arena bytes labelled "stock". In Own mode
+                            // the stock figures are usually ~0 and the
+                            // informative half is the arena's.
+                            std::size_t arena_resv = 0, arena_live = 0;
+                            if (fence_ar != nullptr) {
+                                const auto ast = fence_ar->space_stats();
+                                arena_resv = ast.committed + ast.pool_held;
+                                arena_live = ast.va_live;
+                            }
+                            const std::string held =
+                                stock_ok
+                                    ? ("stock held " + std::to_string(stock_resv >> 20) +
+                                       " MiB reserved (" + std::to_string(stock_live >> 20) +
+                                       " MiB live) before the flush")
+                                    : std::string("stock stats UNAVAILABLE");
                             spdlog::info(
-                                "[cuda:{}] [fence-floor] stock cache flushed: "
-                                "reserved {} MiB (live {} MiB) — driver-free "
-                                "{} -> {} MiB",
-                                cuda_index_, stock_resv >> 20,
-                                stock_live >> 20, free_now >> 20,
+                                "[cuda:{}] [fence-floor] stock cache flushed: {}; "
+                                "arena {} MiB committed+pooled ({} MiB live) — "
+                                "driver-free {} -> {} MiB",
+                                cuda_index_, held, arena_resv >> 20,
+                                arena_live >> 20, free_now >> 20,
                                 free_after >> 20);
                         }
                         // No hint writer here any more: the ctx-overhead

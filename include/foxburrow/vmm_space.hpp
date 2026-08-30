@@ -346,6 +346,7 @@ public:
         std::size_t committed_idle    = 0;   // MAPPED, ref==0 (lazy-decommit LRU)
         std::size_t va_live_peak      = 0;   // high-water of va_live
         std::size_t committed_peak    = 0;   // high-water of committed
+        std::size_t reserved_peak     = 0;   // high-water of committed + pool_held
         std::size_t budget_squeeze    = 0;   // live fence-reconciliation term
         std::size_t phys_granted_hw   = 0;   // most physical the driver has served
         std::int64_t last_shortfall_ms = 0;  // steady-clock ms of last driver attack
@@ -571,6 +572,15 @@ private:
     std::size_t   va_live_bytes_   = 0;
     std::size_t   va_live_peak_    = 0;
     std::size_t   committed_peak_  = 0;
+    // High-water of (committed_bytes_ + pool_.size()*gran_) — what torch calls
+    // reserved_bytes: physical this space holds from the driver, mapped OR pooled.
+    // committed_peak_ alone is NOT that, and reporting it as the peak of a
+    // `current` that includes pool_held printed peak < current whenever the pool
+    // was stocked — which the 256 MiB budget-rung margin makes the steady state.
+    // A DeviceStats whose peak sits below its own current is a broken invariant.
+    // Updated at exactly ONE site (Phase C, under mu_) because that is the only
+    // transition that can RAISE the sum; the proof is written at that site.
+    std::size_t   reserved_peak_   = 0;
     std::atomic<std::size_t> squeeze_{0};   // fence reconciliation (2.2.e)
     std::atomic<std::int64_t> last_attack_ms_{0};      // AIMD attack rate limit (per device)
     static std::int64_t steady_ms_() noexcept {

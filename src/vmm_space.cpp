@@ -955,6 +955,20 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             }
             unwind_locked(/*keep_va=*/true);   // driver rung may retry here
         }
+        // THE ONLY SITE THAT CAN RAISE committed + pool. The publish branch grows
+        // committed by the freshly created granules; the rollback branch grows the
+        // pool by those same handles without a publish. Every other transition in
+        // this file is NON-INCREASING in the sum: harvest dips then refills at or
+        // below its pre-value, StashDrain moves bytes a harvest already debited,
+        // the raid restore undoes its own swap, the from_pool push-back restores
+        // its own pop, and trim only decreases. So one update here covers both
+        // branches and nothing else needs one — do NOT scatter copies into the
+        // pool push sites, they cannot raise it.
+        {
+            const std::size_t reserved_now =
+                committed_bytes_ + pool_.size() * gran_;
+            if (reserved_now > reserved_peak_) reserved_peak_ = reserved_now;
+        }
     }
     commit_cv_.notify_all();
 
@@ -1171,6 +1185,7 @@ void VmmSpace::reset_peaks() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     va_live_peak_   = va_live_bytes_;
     committed_peak_ = committed_bytes_;
+    reserved_peak_  = committed_bytes_ + pool_.size() * gran_;
 }
 
 bool VmmSpace::release_span(Span s) noexcept {
@@ -1406,6 +1421,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.quarantined     = quarantined_bytes_;
     st.va_live_peak    = va_live_peak_;
     st.committed_peak  = committed_peak_;
+    st.reserved_peak   = reserved_peak_;
     st.budget_squeeze  = squeeze_.load(std::memory_order_relaxed);
     st.phys_granted_hw = phys_granted_hw_.load(std::memory_order_relaxed);
     st.last_shortfall_ms = last_attack_ms_.load(std::memory_order_relaxed);

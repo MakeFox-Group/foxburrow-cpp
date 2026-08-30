@@ -935,7 +935,8 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         // Boot check (2.2.d): a 12 GB card MUST clear the max-dims hires
         // single-stage cost with margin, or it refuses structurally and
         // VISIBLY here rather than as a 41-minute queue later.
-        constexpr std::size_t kHiresFloor = std::size_t(10276) << 20;
+        // kHiresFloor now lives in cuda_arena.hpp so the runtime check in the
+        // watchdog uses the same number as this boot check.
         if (tot <= (std::size_t(13) << 30) && budget < kHiresFloor) {
             spdlog::error("[fb-carve] dev={} BUDGET UNDER THE HIRES FLOOR: "
                           "B={} MiB < {} MiB needed for max-dims hires. "

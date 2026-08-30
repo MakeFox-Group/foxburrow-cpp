@@ -248,6 +248,20 @@ inline constexpr std::size_t kDriverFenceFloor = 128ull << 20;
 // room. Same policy-constant class as kDriverFenceFloor above.
 inline constexpr std::size_t kDriverRescueBytes = 512ull << 20;
 
+// Max-dims SDXL hires single-stage cost. OWNER RULE: a 12 GiB card MUST be able
+// to place max-dimension hires jobs. Hoisted here from a function-local in
+// cuda_allocator.cpp so the BOOT check and the RUNTIME check use one number
+// instead of two copies that can drift.
+//
+// The boot check tests the carved budget. That is necessary and not sufficient:
+// the dispatch-side reject gate compares against planner_discounted_ceiling(),
+// which is span less the fence squeeze less the settle discount, so a card can
+// clear this at carve and fall under it later. Measured maltose 2026-08-30:
+// carve clears with 63-166 MiB of margin, and the live discounted ceilings sat
+// at 10710-11360 against this floor -- real margin, but thin enough that a
+// permanent reserve must not be allowed to eat it silently.
+inline constexpr std::size_t kHiresFloor = 10276ull << 20;
+
 // 512 B matches what the caching allocator guaranteed, so nothing that was
 // happy before can become unhappy. Under-aligning is not free: at::_scaled_mm
 // TORCH_CHECKs outright and SageAttention's cp.async.cg.shared.global faults.
@@ -1011,6 +1025,16 @@ public:
     // pressure each cycle; the space's ledger yields that much budget.
     void set_budget_squeeze(std::size_t b) noexcept {
         space_.set_budget_squeeze(b);
+    }
+    // CHEAP READ — one relaxed atomic load, NO LOCK, no scan. Use this rather
+    // than space_stats().budget_squeeze anywhere the squeeze is the only field
+    // wanted: VmmSpace::stats() takes mu_ (the hot allocation lock) and walks
+    // both granules_ (~12-16k entries on a 24-32 GiB card) and the VA free
+    // list. planner_discounted_ceiling() was paying that on every placement
+    // decision for this one number, and this codebase has already taken a
+    // production outage from O(N) work under a dispatch-path lock.
+    [[nodiscard]] std::size_t budget_squeeze() const noexcept {
+        return space_.budget_squeeze();
     }
     // Bounded idle->driver rescue (see VmmSpace::yield_to_driver).
     std::size_t yield_to_driver(std::size_t bytes) noexcept {

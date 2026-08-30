@@ -311,11 +311,19 @@ std::size_t planner_discounted_ceiling(int device) {
     // The headroom gate compares this against the sum of DISTINCT committed
     // models (race-free at admit time), where planner_headroom subtracts the
     // book (only what has reached a granting stage).
+    // budget_squeeze(), NOT space_stats().budget_squeeze: the latter takes
+    // VmmSpace's mu_ -- the hot allocation lock -- and walks granules_ (~12-16k
+    // entries on a 24-32 GiB card) plus the VA free list, to hand back one
+    // atomic. This function runs per candidate per placement decision, and
+    // since f2100fb also once per DISTINCT COMMITTED MODEL inside the admission
+    // gate's loop, so that scan was landing several times per decision. The
+    // 2026-08-26 profile-parse outage was O(N) work under a dispatch-path lock;
+    // do not reintroduce a stats() call here.
     std::size_t ceiling = 0;
     std::size_t squeeze = 0;
     if (auto* a = fb::FbCudaAllocator::instance().arena(device)) {
         ceiling = a->span().bytes;
-        squeeze = a->space_stats().budget_squeeze;
+        squeeze = a->budget_squeeze();
     }
     if (ceiling == 0) return 0;
     // The live fence-reconciliation squeeze comes off the ADMISSION ceiling

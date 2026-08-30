@@ -183,12 +183,20 @@ std::size_t total_node_memory_bytes() {
 // keep selecting a large node that is proportionally fuller than a small one.
 int roomiest_node() {
     int best = -1;
-    double most = -1.0;
+    double most = 0.0;   // NOT -1.0: a node with ZERO free bytes must not beat
+                         // the "nothing to tell" sentinel. Seeded at -1.0, a
+                         // frac of 0.0 won, so on a host where every node is
+                         // completely full this returned a valid index while
+                         // the header promised -1 — a contract the old
+                         // absolute-bytes version did honour. Harmless today
+                         // (AllocSteer re-checks absolute free bytes before
+                         // acting) but a future caller reading -1 as "nowhere
+                         // has room" would have been handed a full node.
     for (int n : active_nodes()) {
-        const std::size_t cap = node_memory_bytes(n);
-        if (cap == 0) continue;
-        const double frac = static_cast<double>(node_free_bytes(n)) /
-                            static_cast<double>(cap);
+        const std::size_t cap  = node_memory_bytes(n);
+        const std::size_t free = node_free_bytes(n);
+        if (cap == 0 || free == 0) continue;
+        const double frac = static_cast<double>(free) / static_cast<double>(cap);
         if (frac > most) { most = frac; best = n; }
     }
     return best;

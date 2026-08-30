@@ -1422,6 +1422,7 @@ void Gpu::start_nvml_probe() {
         // form subtracted ~620 MiB of non-attributed driver carve from an
         // attributed-only quantity and printed 0 while we grew ~600 MiB.
         int         drift_streak        = 0;
+        std::chrono::steady_clock::time_point last_hires_warn{};
         std::size_t ctx_ratchet_ceiling = 0;
         std::size_t nvml_self_baseline  = 0;
 
@@ -1779,6 +1780,45 @@ void Gpu::start_nvml_probe() {
                             if (next != cur)
                                 fence_ar->set_budget_squeeze(next);
                         }
+
+                        // THE RESERVE MUST NOT SILENTLY EAT HIRES CAPABILITY.
+                        // The boot check in cuda_allocator.cpp tests the carved
+                        // budget, but the dispatch-side reject gate compares
+                        // against planner_discounted_ceiling() = span - squeeze
+                        // - settle discount. A flat 512 MiB reserve is more
+                        // than 3x the 63-166 MiB of margin a 12 GiB card clears
+                        // carve with, so the card could stop being offered
+                        // max-dims hires jobs mid-boot with nothing in the log
+                        // saying so -- a silent violation of the owner rule
+                        // that 12 GiB cards MUST place max dims.
+                        //
+                        // span - squeeze is an UPPER BOUND on that ceiling (the
+                        // settle discount only subtracts further), so if even
+                        // this is under the floor the card definitely cannot
+                        // advertise hires. Cheap: two atomics, no stats() scan.
+                        // Measured maltose 2026-08-30: live ceilings 10710-11360
+                        // against a 10276 floor, so this is a tripwire for a
+                        // margin that exists today, not a live alarm.
+                        {
+                            const std::size_t span_b = fence_ar->span().bytes;
+                            const std::size_t upper  =
+                                span_b > cur ? span_b - cur : 0;
+                            if (span_b > 0 && span_b <= (std::size_t(13) << 30) &&
+                                upper < fb::kHiresFloor &&
+                                (last_hires_warn.time_since_epoch().count() == 0 ||
+                                 std::chrono::steady_clock::now() - last_hires_warn >=
+                                     std::chrono::seconds(300))) {
+                                last_hires_warn = std::chrono::steady_clock::now();
+                                spdlog::warn(
+                                    "[cuda:{}] HIRES CAPABILITY AT RISK: span {} MiB "
+                                    "- squeeze {} MiB = {} MiB is under the {} MiB "
+                                    "max-dims hires floor, before the settle "
+                                    "discount. This card will be REJECTED for "
+                                    "max-dims hires at admission while this holds.",
+                                    cuda_index_, span_b >> 20, cur >> 20,
+                                    upper >> 20, fb::kHiresFloor >> 20);
+                            }
+                        }
                     }
                 }
                 // The drift check further down must see the POST-trim free,
@@ -1885,9 +1925,27 @@ void Gpu::start_nvml_probe() {
                             // what the deleted floor was actually delivering
                             // here (398-484 MiB on glucose), so this is not a
                             // reduction in headroom on any measured event.
+                            // RE-MEASURE AFTER THE STOCK FLUSH. free_now was
+                            // taken before emptyStockCache() a few lines up,
+                            // and that flush can hand a lot of reserved-but-
+                            // unallocated memory straight back to the driver.
+                            // Sizing the yield off the pre-flush reading meant
+                            // decommitting arena idle granules to fix pressure
+                            // the flush had already fixed — the error is in the
+                            // safe direction (we give back too much, and pay to
+                            // re-commit later) but it is still wasted driver
+                            // work at the worst possible moment.
+                            std::size_t free_post = free_now;
+                            {
+                                std::size_t t3 = 0;
+                                if (cudaMemGetInfo(&free_post, &t3) != cudaSuccess) {
+                                    free_post = free_now;
+                                    cudaGetLastError();
+                                }
+                            }
                             const std::size_t owed =
-                                fb::kDriverRescueBytes > free_now
-                                    ? fb::kDriverRescueBytes - free_now
+                                fb::kDriverRescueBytes > free_post
+                                    ? fb::kDriverRescueBytes - free_post
                                     : 0;
                             if (owed > 0)
                                 (void)fence_ar->yield_to_driver(owed);

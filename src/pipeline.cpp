@@ -4166,6 +4166,26 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
                           pos.num_chunks, neg.num_chunks);
 
             // ---- DIAGNOSTIC PASS. FAILURE PATH ONLY -----------------------
+            //
+            // WRAPPED, AND THE WRAPPER IS LOAD-BEARING. Everything below runs
+            // on a card that has ALREADY produced a non-finite tensor, i.e.
+            // possibly torn weights or a poisoned context, and every reading
+            // launches kernels and blocks on .item()/.to(kCPU). If any of them
+            // threw, it would leave this function as its OWN type -- a
+            // c10::Error, a CUDA OOM, an illegal-memory-access -- and NOT as
+            // NonFiniteConditioning. The stage's catch in stage_decomposers.cpp
+            // is type-specific, so the cold CLIP reacquire would never run.
+            //
+            // Worse, if that escaping exception were OOM-shaped, the runner's
+            // OOM path keeps this stage's own CLIP-L/CLIP-G alive via
+            // keep_set()/sdxl_keep_keys and retries the stage IN PLACE up to
+            // twice on the very copies under suspicion -- silently reproducing
+            // the warm-weights case this whole mitigation exists to break.
+            //
+            // So: a broken diagnostic must never suppress or replace the
+            // primary signal. Swallow anything it throws and fall through to
+            // the NonFiniteConditioning throw regardless.
+            try {
             // Everything below runs exactly once, on an encode that has
             // already failed, and never on a healthy one. It exists because
             // the first occurrence (lactose job 31823940) left a log that
@@ -4217,25 +4237,37 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
             // never be tested. Clean weights + NaN output = arithmetic;
             // dirty weights = a residency/allocator fault, and that verdict
             // arrives without waiting for the cold-reload retry.
+            // ONE SYNC FOR THE WHOLE MODULE, not one per tensor. The obvious
+            // form calls .item<bool>() inside the loop, which blocks on the
+            // device hundreds of times per encoder — and this runs while the
+            // CLIP LoraScope is held EXCLUSIVELY, so every sibling lane on the
+            // card wanting a different LoRA stack on these shared copies waits
+            // out all of it, on a card that is already unhealthy. Build the
+            // per-tensor predicates on device, stack once, read back once.
             const auto scan = [](const char* name, torch::nn::Module& m) {
-                std::size_t n = 0, bad = 0;
+                std::vector<torch::Tensor> flags;
+                std::vector<std::string>   names;
+                const auto add = [&](const std::string& key,
+                                     const torch::Tensor& t, bool is_buf) {
+                    if (!t.defined() || !t.is_floating_point()) return;
+                    flags.push_back(at::isfinite(t).all());
+                    names.push_back(is_buf ? key + " (buffer)" : key);
+                };
+                for (const auto& kv : m.named_parameters(true))
+                    add(kv.key(), kv.value(), false);
+                for (const auto& kv : m.named_buffers(true))
+                    add(kv.key(), kv.value(), true);
+                const std::size_t n = flags.size();
+                std::size_t bad = 0;
                 std::string first;
-                for (const auto& kv : m.named_parameters(true)) {
-                    const auto& t = kv.value();
-                    if (!t.defined() || !t.is_floating_point()) continue;
-                    ++n;
-                    if (!at::isfinite(t).all().item<bool>()) {
-                        ++bad;
-                        if (first.empty()) first = kv.key();
-                    }
-                }
-                for (const auto& kv : m.named_buffers(true)) {
-                    const auto& t = kv.value();
-                    if (!t.defined() || !t.is_floating_point()) continue;
-                    ++n;
-                    if (!at::isfinite(t).all().item<bool>()) {
-                        ++bad;
-                        if (first.empty()) first = kv.key() + " (buffer)";
+                if (n > 0) {
+                    const torch::Tensor all = torch::stack(flags).to(torch::kCPU);
+                    const bool* ok = all.data_ptr<bool>();
+                    for (std::size_t i = 0; i < n; ++i) {
+                        if (!ok[i]) {
+                            ++bad;
+                            if (first.empty()) first = names[i];
+                        }
                     }
                 }
                 spdlog::error("[encode-tripwire]   {} WEIGHT SCAN: {} float "
@@ -4283,16 +4315,35 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
             // DB, which is off limits for investigation, so without this the
             // failing input cannot be replayed at all. Hash + length + a
             // bounded preview identify it without dumping user text wholesale.
+            // NO PROMPT TEXT. An earlier revision logged a 160-char "preview",
+            // which for most real prompts is the WHOLE prompt, in cleartext at
+            // ERROR level, for an adult-content workload. The prod DB is
+            // already treated as off limits for investigation for exactly that
+            // reason; writing the same text into a log everyone greps is not a
+            // smaller version of that decision. Hash + length + chunk count is
+            // enough to recognise a recurrence and to match the job by id.
+            //
+            // std::hash is NOT stable across builds or libstdc++ versions, so
+            // it correlates occurrences WITHIN one binary only. That is the
+            // intended use (is this the same prompt failing again this boot?);
+            // for cross-rebuild identity, join on the job id instead.
             spdlog::error("[encode-tripwire]   PROMPT FINGERPRINT: pos hash={:016x} "
-                          "len={} chunks={} | neg hash={:016x} len={} chunks={} | "
-                          "pos[0,160)='{}'",
+                          "len={} chunks={} | neg hash={:016x} len={} chunks={} "
+                          "(text deliberately not logged; join on the job id)",
                           std::hash<std::string>{}(req.positive_prompt),
                           req.positive_prompt.size(), pos.num_chunks,
                           std::hash<std::string>{}(req.negative_prompt),
-                          req.negative_prompt.size(), neg.num_chunks,
-                          req.positive_prompt.substr(
-                              0, std::min<std::size_t>(160,
-                                                       req.positive_prompt.size())));
+                          req.negative_prompt.size(), neg.num_chunks);
+            } catch (const std::exception& de) {
+                spdlog::error("[encode-tripwire]   DIAGNOSTIC PASS ITSELF FAILED: "
+                              "{} — the readings above are incomplete, but the "
+                              "conditioning was still non-finite and the stage "
+                              "still fails cold.", de.what());
+            } catch (...) {
+                spdlog::error("[encode-tripwire]   DIAGNOSTIC PASS ITSELF FAILED "
+                              "(non-std exception) — readings incomplete; the "
+                              "stage still fails cold.");
+            }
 
             throw NonFiniteConditioning(
                 "text encoder produced a non-finite conditioning tensor — "

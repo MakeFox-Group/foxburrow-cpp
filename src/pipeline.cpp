@@ -258,21 +258,93 @@ encode_clip_g_chunk(CLIPGEncoder& clip, const PromptChunk& chunk, torch::Device 
 // means in fp32 and skip the rescale when it would be degenerate — that was
 // the instability the old code sidestepped by dropping renorm entirely.
 torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& weights) {
+    // A1111 PARITY, and the fix for job 31862023. Upstream keeps the multipliers
+    // in fp32 (`torch.asarray(batch_multipliers).to(devices.device)` — device
+    // only, never a dtype cast) and lets `z(fp16) * w(fp32)` promote to fp32.
+    // This code used to cast them to z.dtype(), which is kHalf everywhere
+    // (main.cpp's inference_dtype). parse_attention multiplies by 1.1 per
+    // nesting level with no bound, so ~117 levels exceed 65504 and the WEIGHT
+    // TENSOR became inf before the renorm below — which exists precisely to
+    // divide that magnitude back out — ever got to run. Every path out of an
+    // inf weight is NaN: inf*0 at the zero elements, or a NaN/inf mean that
+    // skips the rescale, or ratio == 0 (finite!) turning the whole chunk into
+    // inf*0. Measured in prod 2026-08-31: the SAME USER's depth-80 jobs
+    // (1.1^80 = 2048.4) FINISHED while depth 152/180/200 all died on the
+    // encode tripwire — the fp16 cliff is at depth 117 (1.1^117 = 69654),
+    // and they bisected it for us. In fp32, 1.1^200 = 1.9e8 is an ordinary
+    // number and the renorm just works.
+    std::vector<float> wv = weights;
+
+    // The renorm makes EmphasisOriginal invariant to a GLOBAL scale of the
+    // weight vector (it divides any common factor straight back out), so when
+    // the vector is large enough that z*w could leave the fp32 range we can
+    // scale it down first with no change of meaning. Both bounds are hardware
+    // facts, not tuning constants: |z| <= 65504 because z is half, and the
+    // product must stay under FLT_MAX. The branch is unreachable below weight
+    // ~5e33 (nesting depth ~800), so it changes nothing for real prompts —
+    // it exists so that no WEIGHT VECTOR can make this function produce a
+    // non-finite tensor when z is kHalf (a non-finite z is a different fault
+    // and must pass through — see the clamp at the bottom), which is the
+    // property the encode tripwire kills jobs for.
+    float wmax = 0.0f;
+    float wmin = std::numeric_limits<float>::infinity();
+    for (float v : wv) {
+        const float a = std::fabs(v);
+        if (!(a <= wmax)) wmax = a;   // NaN-propagating: !(NaN<=x) is true,
+        if (!(a >= wmin)) wmin = a;   // so a NaN weight lands in wmax and is
+    }                                 // saturated by the isfinite branch below.
+    constexpr float kHalfMax  = 65504.0f;                            // max finite fp16
+    const float     kSafeWMax = std::numeric_limits<float>::max() / kHalfMax;
+    if (!std::isfinite(wmax)) {                 // saturated weights (see tokenization.cpp)
+        for (float& v : wv) if (!std::isfinite(v))
+            v = std::copysign(std::numeric_limits<float>::max(), v);
+        wmax = std::numeric_limits<float>::max();
+    }
+    // >= because FLT_MAX/65504 rounds UP: 65504 * (FLT_MAX/65504) == inf.
+    if (wmax >= kSafeWMax) for (float& v : wv) v /= wmax;
+
     auto w = torch::from_blob(
-        const_cast<float*>(weights.data()),
-        {static_cast<int64_t>(weights.size())},
+        wv.data(),
+        {static_cast<int64_t>(wv.size())},
         torch::TensorOptions().dtype(torch::kFloat32))
         .clone()
-        .to(z.device())
-        .to(z.dtype());
-    const float orig_mean = z.to(torch::kFloat32).mean().item<float>();
-    auto zw = z * w.unsqueeze(0).unsqueeze(-1);
-    const float new_mean = zw.to(torch::kFloat32).mean().item<float>();
-    if (std::abs(new_mean) > 1e-4f) {
-        const float ratio = orig_mean / new_mean;
-        if (std::isfinite(ratio)) zw = zw * ratio;
+        .to(z.device());                        // NO .to(z.dtype()) — that was the bug.
+
+    const auto  zf        = z.to(torch::kFloat32);
+    const float orig_mean = zf.mean().item<float>();
+    auto        zw        = zf * w.unsqueeze(0).unsqueeze(-1);   // fp32 throughout
+    const float new_mean  = zw.mean().item<float>();
+
+    // The mean can still land near zero (SDXL penultimate outputs are roughly
+    // zero-centered), which is what the 1e-4 skip is for. Make every rejection
+    // EXPLICIT: the old form relied on NaN comparing false at the 1e-4 test and
+    // never reached the isfinite() check below it, and it admitted ratio == 0
+    // (from an infinite mean), which then manufactured NaN via inf*0.
+    const float ratio = orig_mean / new_mean;
+    if (std::isfinite(new_mean) && std::abs(new_mean) > 1e-4f &&
+        std::isfinite(ratio)    && ratio != 0.0f) {
+        zw = zw * ratio;
+    } else if (wmax > 1.0e4f || wmin < 1.0e-4f) {
+        // Host-side wmin/wmax only — no device sync. Two distinct silent
+        // faults land here: a huge vector whose renorm skipped (output gets
+        // clamped below), and a [[[...]]] de-emphasis bomb whose kSquareMult
+        // product underflowed toward zero — that one produces near-null
+        // conditioning that trips NOTHING downstream, so this log line is
+        // the only witness. Both thresholds are log gates, not numerics.
+        spdlog::warn("[emphasis] renorm skipped (mean={:.3e}) with |w| in "
+                     "[{:.3e}, {:.3e}]", new_mean, wmin, wmax);
     }
-    return zw;
+
+    // Last net: the WEIGHTS must never manufacture an inf on the cast back —
+    // 65504 is the largest finite half, the same class of hardware bound as
+    // the 448 e4m3 clamp. But an inf that was already IN z is an upstream
+    // encoder fault (torn weights, the clip_l layer-11 class) and MUST reach
+    // the encode tripwire, so it is passed through, not laundered into a
+    // finite 65504. at::where keeps this sync-free.
+    // (Deliberately AFTER the renorm, so it is a no-op on every normal path.)
+    if (z.scalar_type() == torch::kHalf)
+        zw = at::where(at::isinf(zf), zf, zw.clamp(-kHalfMax, kHalfMax));
+    return zw.to(z.dtype());
 }
 
 // Encode one side (positive OR negative) of a prompt: produces the full
@@ -4314,27 +4386,67 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
                 const int64_t C   = seq.size(2);
                 const int64_t per = seq.size(1) / chunks;
                 const int64_t cut = std::min<int64_t>(768, C);
+                // NaN and inf are DIFFERENT routes to a non-finite tensor (an
+                // overflowed weight arrives as inf; poisoned arithmetic as NaN)
+                // and the old log printed the literal "NaN" for both, which
+                // cost the paren-bomb investigation a cold-reload round trip.
                 int reported = 0;
                 for (int c = 0; c < chunks && reported < 4; ++c) {
                     const auto sl = seq.slice(1, c * per, (c + 1) * per);
-                    const bool lbad =
-                        !at::isfinite(sl.slice(2, 0, cut)).all().item<bool>();
-                    const bool gbad =
-                        cut < C &&
-                        !at::isfinite(sl.slice(2, cut, C)).all().item<bool>();
-                    if (lbad || gbad) {
+                    // ONE readback per chunk, not four: this runs while the
+                    // CLIP LoraScope is held EXCLUSIVELY (see the sync note
+                    // on the weight scan below) on an already-unhealthy card.
+                    const auto l = sl.slice(2, 0, cut);
+                    const auto g = cut < C ? sl.slice(2, cut, C) : l.slice(2, 0, 0);
+                    const auto probe = torch::stack({
+                        at::isnan(l).sum(), at::isinf(l).sum(),
+                        at::isnan(g).sum(), at::isinf(g).sum(),
+                    }).to(torch::kCPU);
+                    const int64_t* n = probe.data_ptr<int64_t>();
+                    const int64_t lnan = n[0], linf = n[1];
+                    const int64_t gnan = n[2], ginf = n[3];
+                    if (lnan || linf || gnan || ginf) {
                         ++reported;
                         spdlog::error("[encode-tripwire]   {} chunk {}/{}: "
-                                      "CLIP-L[0,{})={}  CLIP-G[{},{})={}",
-                                      side, c, chunks, cut,
-                                      lbad ? "NaN" : "ok", cut, C,
-                                      gbad ? "NaN" : "ok");
+                                      "CLIP-L[0,{}): nan={} inf={}  "
+                                      "CLIP-G[{},{}): nan={} inf={}",
+                                      side, c, chunks, cut, lnan, linf,
+                                      cut, C, gnan, ginf);
                     }
                 }
                 if (reported == 0)
                     spdlog::error("[encode-tripwire]   {}: sequence itself is "
                                   "finite — only pooled is bad", side);
             };
+            // (1b) THE EMPHASIS WEIGHTS THEMSELVES. Host-only re-parse on the
+            // failure path (parse_attention is pure string work). max|w| is
+            // 1.1^depth, so this single number indicts or exonerates a
+            // nesting bomb instantly — the paren-bomb investigation had to
+            // pull the prompt from the prod DB to learn it. Numbers only,
+            // NEVER prompt text.
+            const auto wstats = [](const char* side, const std::string& p) {
+                float wmin = std::numeric_limits<float>::infinity();
+                float wmax = -std::numeric_limits<float>::infinity();
+                for (const auto& f : parse_attention(p)) {
+                    // The sentinel is text=="BREAK" AND weight<0 — a bare
+                    // weight<0 test would exclude real (x:-0.5) fragments,
+                    // and apply_emphasis reasons in fabs(), so match it.
+                    if (f.text == "BREAK" && f.weight < 0.0f) continue;
+                    const float a = std::fabs(f.weight);
+                    wmin = std::min(wmin, a);
+                    wmax = std::max(wmax, a);
+                }
+                if (!std::isfinite(wmin)) {
+                    spdlog::error("[encode-tripwire]   {} emphasis weights: "
+                                  "none (empty prompt)", side);
+                    return;
+                }
+                spdlog::error("[encode-tripwire]   {} emphasis |weights|: "
+                              "min={:.4e} max={:.4e}", side, wmin, wmax);
+            };
+            wstats("pos", req.positive_prompt);
+            wstats("neg", req.negative_prompt);
+
             localise("pos", pos.sequence, pos.num_chunks);
             localise("neg", neg.sequence, neg.num_chunks);
 

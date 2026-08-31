@@ -311,7 +311,23 @@ std::vector<PromptFragment> parse_attention(std::string_view prompt) {
     constexpr float kSquareMult = 1.0f / 1.1f;
 
     auto multiply_range = [&](std::size_t start, float factor) {
-        for (std::size_t i = start; i < out.size(); ++i) out[i].weight *= factor;
+        for (std::size_t i = start; i < out.size(); ++i) {
+            out[i].weight *= factor;
+            // Saturate rather than overflow to inf. Accumulating 1.1 per nesting
+            // level reaches FLT_MAX at 931 levels (~1862 typed characters), and
+            // an inf weight poisons every consumer of PromptFragment. NOTE this
+            // does NOT protect anima: cosmos_dit.cpp:392 still casts the weight
+            // to fp16 (.to(x.dtype())) with no renorm, so anima keeps the
+            // depth-~117 cliff regardless of this saturation — removing that
+            // cast is a separate change with its own audit, because there the
+            // absolute scale is load-bearing. FLT_MAX is a dtype bound, not a
+            // cap on emphasis — the weight's MEANING is unchanged for any
+            // prompt a human writes, and A1111 deliberately has no cap, so
+            // this is finiteness hygiene rather than a policy divergence.
+            if (!std::isfinite(out[i].weight))
+                out[i].weight = std::copysign(std::numeric_limits<float>::max(),
+                                              out[i].weight);
+        }
     };
 
     auto emit_text = [&](std::string s, float w) {

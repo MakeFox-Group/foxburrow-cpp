@@ -2026,9 +2026,19 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // (make room first, then pin -- gpu.cpp:reserve_stage_run) so idle SDXL
     // residents (family-blind lister: unpinned, idle_s>=5s) are still
     // displaceable and the choice can buy a bigger tile. The TAE itself needs
-    // no pin yet to survive this call: it is idle_s<5 (main.cpp evictable
-    // lister) immediately after load_tae() returns. Cheap when room already
-    // exists (make_room's own admissible_bytes() short-circuit).
+    // no pin yet to survive this call — but NOT for the reason you would
+    // guess. On the WARM path load_tae takes resident_copy() ->
+    // Model::try_copy_on, which does NOT touch_model (only the cold get()
+    // path does), so r.used dates from the PREVIOUS job and the lister's
+    // idle_s<5 exclusion does NOT cover it — the TAE IS offered to the
+    // eviction market here, and on an unsatisfiable ask (a long clip whose
+    // full_cost exceeds the card) make_room's loop walks the whole evictable
+    // list and reaches it. What actually protects it is the unload hook's
+    // inner-refcount decline (holders_on > 0), satisfied by the local
+    // `auto vae = load_tae(...)` handle above. DO NOT drop that local, and do
+    // not "fix" this by touching the copy — the decline is the guarantee.
+    // Cheap when room already exists (make_room's admissible_bytes()
+    // short-circuit).
     if (vcard.has_residency())
         (void)fb::FbCudaAllocator::make_room(device_.index(), full_cost);
 
@@ -2124,8 +2134,13 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
                      avail_after / 1073741824.0, full_cost / 1073741824.0);
     }
 
-    torch::Tensor px;
-    if (vreg && full_cost > avail_after && (may_tile || must_tile)) {
+    // The whole tiled path, callable from BOTH arms below: as the chosen path
+    // when the untiled cost does not fit, and as the FALLBACK when the untiled
+    // bet loses. `room` is the free figure the tile size is chosen against —
+    // the caller passes a FRESH reading on the fallback path, because the
+    // pre-attempt figure is stale by exactly the failed pass's consumption.
+    const auto run_tiled = [&](std::size_t room) -> torch::Tensor {
+        torch::Tensor out_px;
         // Report VAE_DECODE_TILED (not VAE_DECODE) when the decode actually tiled —
         // VRAM-driven, matching how SDXL distinguishes the two in queue_stages.
         // (This comment used to name Anima as well; Anima did NOT do this until
@@ -2148,7 +2163,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
         // halves as a safe backstop if the cost model under-counts the tail.
         const int64_t max_tile = std::max<int64_t>(2, std::max(lh, lw));
         int64_t tile = std::min<int64_t>(32, max_tile);
-        while (tile > 2 && cost_for(tile, tile) > avail) tile -= 2;
+        while (tile > 2 && cost_for(tile, tile) > room) tile -= 2;
         if (tile < 2) tile = 2;
         while (true) {
             // Overlap tracks the tile (never >= it, or decode_tiled's guard trips):
@@ -2166,9 +2181,9 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
             const int64_t overlap = std::max<int64_t>(1, tile / 4);
             spdlog::info("[ltx] tiled VAE decode: {} latent tile, {} overlap "
                          "(untiled needs {:.1f} GiB, {:.1f} GiB free)",
-                         tile, overlap, full_cost / 1073741824.0, avail / 1073741824.0);
+                         tile, overlap, full_cost / 1073741824.0, room / 1073741824.0);
             try {
-                px = vae->decode_tiled(z, tile, overlap);
+                out_px = vae->decode_tiled(z, tile, overlap);
                 break;
             } catch (const std::exception& e) {
                 const std::string what = e.what();
@@ -2184,8 +2199,39 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
                 tile = smaller;
             }
         }
+        return out_px;
+    };
+
+    torch::Tensor px;
+    if (vreg && full_cost > avail_after && (may_tile || must_tile)) {
+        px = run_tiled(avail_after);
     } else {
-        px = vae->decode(z);                             // [1, 8T-7, 3, H, W] in [0,1]
+        // UNTILED IS A BET ON THE COST MODEL, and until now it was the only
+        // path in this function with no ladder. full_cost is a formula, not a
+        // measurement: the only measured decode peaks on this card are TILED
+        // ones and they run 1.15-1.89x the modeled tile cost (lactose
+        // 2026-08-30: tile-10 on 121f 768x640 modeled 2076 MiB, [shadow-peak]
+        // 3915 MiB). Nothing has ever measured an untiled large-clip peak. If
+        // the bet loses, the retry is DETERMINISTICALLY IDENTICAL — the
+        // requeue recomputes full_cost (geometry-fixed) and avail (only
+        // LARGER on an emptier card), so may_tile/must_tile stay false and
+        // the same untiled choice is re-made until the requeue budget is
+        // spent: a slow-but-successful clip becomes a bounced job. Fall
+        // through to tiling instead — the same trade the tile-halving loop
+        // already makes, one slow clip beating a dead one.
+        try {
+            px = vae->decode(z);                     // [1, 8T-7, 3, H, W] in [0,1]
+        } catch (const std::exception& e) {
+            if (std::string(e.what()).find("out of memory") == std::string::npos)
+                throw;
+            spdlog::warn("[ltx] untiled decode OOMed at a modeled {:.1f} GiB — "
+                         "the cost model under-counted; freeing and TILING",
+                         full_cost / 1073741824.0);
+            release_free_vram();
+            // RE-READ, not avail/avail_after: those predate the failed pass
+            // and would size the fallback tile against memory it consumed.
+            px = run_tiled(vreg ? vcard.available_bytes() : 0);
+        }
     }
     {   auto _fp = px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
         fingerprint("vae_decode/pixels", _fp, tae_token_);

@@ -238,10 +238,14 @@ std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
     // returned" followed immediately by an OOM, and the same job succeeding on
     // retry once the events retired by themselves.
     //
-    // Only when the eviction did not already produce enough: settling costs a
-    // cudaEventSynchronize, which is exactly what must never appear on the hot
-    // allocation path -- and this is not that path. It is the step before
-    // failing a user's job.
+    // Only when the eviction did not already produce enough. NOTE, corrected
+    // 2026-08-31: this comment used to claim settling "costs a
+    // cudaEventSynchronize". FALSE — Arena::settle_pending is
+    // drain_pending_locked_(block=false), a cudaEventQuery SWEEP that collects
+    // only frees whose events have already retired and never blocks (see its
+    // definition in cuda_arena.cpp). Three call sites had started re-deriving
+    // whether make_room "waits" from this line; it does not, which is also why
+    // the LTX decode's pre-tile make_room satisfies the no-waiting rule.
     if (retired > 0 && a->admissible_bytes() < bytes)
         reaped += a->settle_pending();
     if (retired > 0 || reaped > 0) {

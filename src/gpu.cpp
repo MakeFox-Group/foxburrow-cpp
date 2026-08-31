@@ -711,6 +711,47 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
         // Slots reaped; now the band-backed remainder (H3/LTX have no slots
         // at all — make_room alone frees nothing on their cards).
         (void)evict_unpinned_for(card, room_ask, keep);
+
+        // REFUSE, DO NOT PROCEED HOPEFULLY. `need` used to be read only to
+        // test against zero. Measured glucose 2026-08-31: 154 h3/text_encode
+        // reserves proceeded on need=25884 against a card structurally
+        // 428 MiB short (a leaked 4898 MiB slot pin), each spending 25.6 s
+        // building a 25884 MiB page-locked host master before dying on its
+        // last 40 MiB ask — a livelock, since h3 had nowhere else to go.
+        //
+        // The test is the STRUCTURAL one — ceiling minus pinned slot bytes —
+        // NOT admissible_bytes(): that subtracts va_live, which a concurrent
+        // lane's in-flight activations contaminate (bytes neither make_room
+        // nor evict_unpinned_for can reclaim, but which drain on their own
+        // in seconds — refusing on them would bounce jobs a two-lane card
+        // seats routinely; lactose's 5080 runs LTX+SDXL in parallel by
+        // policy). Pinned slots are the thing reclaim provably cannot touch,
+        // and they are exactly what starved the incident. Nothing here
+        // waits: make_room's settle is the non-blocking cudaEventQuery sweep.
+        if (const auto* ar = card.arena()) {
+            const auto fit = ar->can_fit(room_ask);
+            const std::size_t structural =
+                fit.ceiling > fit.immovable_bytes
+                    ? fit.ceiling - fit.immovable_bytes : 0;
+            if (structural < room_ask) {
+                spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} MiB, "
+                             "{} MiB structurally admissible (ceiling={} "
+                             "pinned={} free-now={}). {}",
+                             dev.str(), family ? family : "?",
+                             stage ? stage : "?", room_ask >> 20,
+                             structural >> 20, fit.ceiling >> 20,
+                             fit.immovable_bytes >> 20,
+                             card.available_bytes() >> 20, ar->occupancy());
+                // OOM-WORDED so the runner's is_oom substring classifier
+                // routes it to reassign, exactly as anima_pipeline does.
+                throw std::runtime_error(
+                    "CUDA out of memory: " + std::string(family ? family : "?") +
+                    "/" + std::string(stage ? stage : "?") + " needs " +
+                    std::to_string(room_ask >> 20) + " MiB, card has " +
+                    std::to_string(structural >> 20) +
+                    " MiB structurally after reclaim");
+            }
+        }
     }
 
     auto pins = card.pin(keep);

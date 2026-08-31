@@ -188,6 +188,8 @@ public:
 
     [[nodiscard]] bool        is_resident(TenantId t) const;
     [[nodiscard]] bool        is_resident_label(const std::string& label) const;
+    // Rows-only liveness (no arena short-circuit) — see the slot-pin audit.
+    [[nodiscard]] bool        has_live_row(const std::string& tenant) const;
     [[nodiscard]] std::size_t bytes_resident() const;
     [[nodiscard]] std::size_t resident_bytes_for(const std::string& family,
                                                  const std::string& subkind) const;
@@ -202,7 +204,13 @@ public:
     // normal occurrence, tokens outlive residency by design) or a retiring row
     // takes no pin at all, and the caller must not record one: releasing a pin
     // that never landed is how "unpin found no row" stopped meaning anything.
-    [[nodiscard]] bool pin(TenantId t);
+    // On success *slot_base (if given) receives the SPAN BASE of the arena
+    // slot the pin landed on, or 0 for a band-backed pin. The base — not the
+    // name — is what unpin must be handed back: the in-place LoRA bake renames
+    // the row mid-stage, and a name-keyed release can then resolve to a
+    // different slot of the same layout (the 4898 MiB orphan pin, glucose
+    // 2026-08-31).
+    [[nodiscard]] bool pin(TenantId t, std::uintptr_t* slot_base = nullptr);
     // True only while a row for t EXISTS and its unload hook is in flight.
     //
     // The distinction a missed pin cannot make on its own: pin() returns false
@@ -228,7 +236,9 @@ public:
     // charge the stage someone else's bytes -- the exact class of error the
     // per-tenant attribution exists to remove.
     [[nodiscard]] std::size_t tenant_bytes(TenantId t) const;
-    void unpin(TenantId t);
+    // slot_base: the base pin() reported, releasing that exact slot; 0 falls
+    // back to name-keyed release (band pins are name-keyed and correctly so).
+    void unpin(TenantId t, std::uintptr_t slot_base = 0);
     [[nodiscard]] bool is_pinned(TenantId t) const;
     [[nodiscard]] std::vector<TenantId> pinned_tokens() const;
 
@@ -328,9 +338,10 @@ public:
         // 'PINNED TENANT WAS REFILLED' detector was dead in every stage.
         // The shadow reservation travels for the same reason.
         device_ = o.device_; held_ = std::move(o.held_); gens_ = std::move(o.gens_);
-        names_ = std::move(o.names_);
+        names_ = std::move(o.names_); bases_ = std::move(o.bases_);
         shadow_res_ = o.shadow_res_; shadow_res_dev_ = o.shadow_res_dev_;
         o.device_ = -1; o.held_.clear(); o.gens_.clear(); o.names_.clear();
+        o.bases_.clear();
         o.shadow_res_ = 0; o.shadow_res_dev_ = -1;
         return *this;
     }
@@ -375,6 +386,10 @@ private:
     // a change proves the slot was refilled under a live stage. Parallel to
     // held_ by index -- both are appended together and cleared together.
     std::vector<std::uint64_t> gens_;
+    // Span base of the arena slot each pin landed on (0 = band pin). Parallel
+    // to held_. Release unpins BY BASE — the identity a mid-stage rename
+    // cannot move — never by the name the row happens to carry at stage end.
+    std::vector<std::uintptr_t> bases_;
     // The tenant NAME each held token resolved to at pin time, parallel to
     // held_ and gens_. Generation is per-name, and a token's row can be
     // recycled; without this the check compared one tenant's generation

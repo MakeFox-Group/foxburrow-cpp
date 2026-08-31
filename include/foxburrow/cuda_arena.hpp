@@ -26,6 +26,7 @@
 #include "foxburrow/ring_model.hpp"  // [ring-ab] parity twins
 #include "foxburrow/vmm_space.hpp"   // the VMM core the arena rides on
 
+#include <functional>
 #include <memory>
 
 // cudaStream_t / cudaEvent_t only — this header stays free of libtorch types so
@@ -1071,8 +1072,28 @@ public:
     // timestamps could not settle it; this can.
     [[nodiscard]] std::uint64_t tenant_generation(const std::string& tenant) const noexcept;
 
-    void pin_tenant(const std::string& tenant, bool policy = false) noexcept;
+    // Returns the SPAN BASE of the slot that took the pin; 0 for a band pin.
+    // NAME IS NOT AN IDENTITY. A slot can be RENAMED under a live pin (the
+    // in-place LoRA bake), and two slots of one layout can then answer to the
+    // same name — after which a name-keyed unpin decrements a DIFFERENT slot
+    // than the one the pin landed on and the real one stays pinned until
+    // restart. Measured glucose 2026-08-31 02:00:47: 4898 MiB gone, h3 off
+    // the card for 46 minutes, no warning emitted anywhere.
+    std::uintptr_t pin_tenant(const std::string& tenant,
+                              bool policy = false) noexcept;
+    // Band pins only (no slot answered at pin time), and legacy name-keyed
+    // release for callers that pinned before the base was threaded through.
     void unpin_tenant(const std::string& tenant, bool policy = false) noexcept;
+    // Release the pin taken on the slot at `base` — the identity a rename
+    // cannot move.
+    void unpin_slot_at(std::uintptr_t base, bool policy = false) noexcept;
+    // DETECTOR ONLY (never clears — clearing would let a later carve reuse a
+    // base a live TenancyPins still holds). Reports, at error level: two
+    // occupied slots sharing a tenant name (the 2026-08-31 rename-collision
+    // state), and a stage-pinned slot with no live residency row (an orphan
+    // no unpin path can reach). Returns the violation count.
+    std::size_t audit_slot_invariants(
+        const std::function<bool(const std::string&)>& row_alive);
 
     // The slot's occupant is now something else, in place. Same bytes, same
     // slot, new identity.

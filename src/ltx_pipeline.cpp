@@ -470,8 +470,11 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
     // the reclaim ladder rather than a statement about capacity. LTX only
     // escaped this because it happened to run first on an empty card.
     if (!card.can_ever_fit(need))
+        // "CUDA out of memory" leads so the runner's is_oom classifier routes
+        // this to reassign instead of terminalising the job — the squeeze-
+        // honest ceiling makes this fire on cards a sibling can still serve.
         throw std::runtime_error(
-            std::string("ALLOCATOR FAILED — ltx ") + stage + " working set ("
+            std::string("CUDA out of memory: ltx ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
             + ": ceiling is " + std::to_string(card.max_available_bytes() >> 20)
             + " MiB available. Making room is the arena's entire job, so reaching "

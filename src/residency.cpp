@@ -335,6 +335,21 @@ bool CardResidency::is_resident_label(const std::string& tenant) const {
     return false;
 }
 
+bool CardResidency::has_live_row(const std::string& tenant) const {
+    // ROWS ONLY, deliberately — no arena short-circuit. The slot-pin audit
+    // asks this about a slot's own tenant name, and an arena-backed answer
+    // is a tautology there (the slot IS occupied under that name; that is
+    // how it became a candidate). Only the row table can say whether any
+    // unpin path can still reach the slot.
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (const auto& [t, r] : s.rows) {
+        (void)t;
+        if (r.live && r.e.tenant == tenant) return true;
+    }
+    return false;
+}
+
 std::size_t CardResidency::bytes_resident() const {
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);
@@ -401,7 +416,7 @@ std::vector<TenantId> CardResidency::tokens_for(const std::vector<std::string>& 
 // The arena call is made OUTSIDE the row lock. It takes the arena mutex, which
 // the free path also takes; holding two locks in one order here and the reverse
 // order there is how this deadlocks.
-bool CardResidency::pin(TenantId t) {
+bool CardResidency::pin(TenantId t, std::uintptr_t* slot_base) {
     std::string tenant;
     {
         DeviceState& s = state(device_);
@@ -424,7 +439,10 @@ bool CardResidency::pin(TenantId t) {
         it->second.used = Clock::now();
         tenant = it->second.e.tenant;
     }
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->pin_tenant(tenant);
+    std::uintptr_t base = 0;
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_))
+        base = a->pin_tenant(tenant);
+    if (slot_base) *slot_base = base;
     return true;
 }
 
@@ -446,7 +464,7 @@ bool CardResidency::is_retiring(TenantId t) const {
     return it != s.rows.end() && it->second.retiring;
 }
 
-void CardResidency::unpin(TenantId t) {
+void CardResidency::unpin(TenantId t, std::uintptr_t slot_base) {
     std::string tenant;
     {
         DeviceState& s = state(device_);
@@ -469,7 +487,15 @@ void CardResidency::unpin(TenantId t) {
         --it->second.pins;
         tenant = it->second.e.tenant;
     }
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) a->unpin_tenant(tenant);
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
+        // SLOT IDENTITY, captured when the pin landed. The row's name at
+        // release time is NOT the name the pin resolved: the bake renames it
+        // mid-stage, and on a card holding a stale same-layout copy the two
+        // names address different slots. base == 0 means no slot answered at
+        // pin time (band pin), which is name-keyed and correctly so.
+        if (slot_base != 0) a->unpin_slot_at(slot_base);
+        else                a->unpin_tenant(tenant);
+    }
 }
 
 std::string CardResidency::tenant_name(TenantId t) const {
@@ -593,7 +619,8 @@ TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
         // no-opped (stale token whose row was already evicted, a normal thing
         // for ensure_vram_for_stage to hand in) made release() "unpin" a pin
         // that was never taken.
-        if (!r.pin(t)) continue;
+        std::uintptr_t base = 0;
+        if (!r.pin(t, &base)) continue;
         held_.push_back(t);
         // SNAPSHOT THE OCCUPANCY GENERATION. Compared at release; a change
         // proves the slot's bytes were replaced while this guard held a pin on
@@ -601,6 +628,7 @@ TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
         // output. See the check in release().
         gens_.push_back(r.tenant_generation(t));
         names_.push_back(r.tenant_name(t));
+        bases_.push_back(base);
         // Read the size HERE, under the pin that just landed. At stage end the
         // pin is gone and the row may name a different model.
         stage_attrib_note(t, r.tenant_bytes(t));
@@ -615,7 +643,8 @@ void TenancyPins::adopt(int device, TenantId t) {
             " handed to a guard holding device " + std::to_string(device_));
     }
     auto& r = residency_of(device);
-    if (!r.pin(t)) return;   // stale or retiring: no pin landed, record nothing
+    std::uintptr_t base = 0;
+    if (!r.pin(t, &base)) return;  // stale or retiring: no pin landed, record nothing
     device_ = device;
     held_.push_back(t);
     // Keep gens_ index-aligned with held_, exactly as the constructor does.
@@ -624,6 +653,7 @@ void TenancyPins::adopt(int device, TenantId t) {
     // bytes get rewritten mid-stage.
     gens_.push_back(r.tenant_generation(t));
     names_.push_back(r.tenant_name(t));
+    bases_.push_back(base);
     stage_attrib_note(t, r.tenant_bytes(t));
 }
 
@@ -669,7 +699,10 @@ void TenancyPins::release() noexcept {
         shadow_res_     = 0;
         shadow_res_dev_ = -1;
     }
-    if (device_ < 0 || held_.empty()) { held_.clear(); gens_.clear(); names_.clear(); return; }
+    if (device_ < 0 || held_.empty()) {
+        held_.clear(); gens_.clear(); names_.clear(); bases_.clear();
+        return;
+    }
     auto& r = residency_of(device_);
     for (std::size_t i = 0; i < held_.size(); ++i) {
         const TenantId t = held_[i];
@@ -745,11 +778,15 @@ void TenancyPins::release() noexcept {
                               was.empty() ? r.tenant_name(t) : was, before);
             }
         }
-        r.unpin(t);
+        // Release BY SLOT BASE — the identity captured when the pin landed.
+        // The rename this very function just classified as benign is exactly
+        // what makes the name unreliable here.
+        r.unpin(t, i < bases_.size() ? bases_[i] : 0);
     }
     held_.clear();
     gens_.clear();
     names_.clear();
+    bases_.clear();
 }
 
 }  // namespace foxburrow

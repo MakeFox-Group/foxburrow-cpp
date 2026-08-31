@@ -218,8 +218,11 @@ void h3_ensure_vram(torch::Device dev, std::size_t need,
     // the arena evict on demand; if it cannot, the throw below is a real
     // capacity statement rather than a race with the reclaim ladder.
     if (!card.can_ever_fit(need))
+        // "CUDA out of memory" leads so the runner's is_oom classifier routes
+        // this to reassign instead of terminalising the job — the squeeze-
+        // honest ceiling makes this fire on cards a sibling can still serve.
         throw std::runtime_error(
-            std::string("ALLOCATOR FAILED — h3 ") + stage + " working set ("
+            std::string("CUDA out of memory: h3 ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
             + ": ceiling is " + std::to_string(card.max_available_bytes() >> 20)
             + " MiB available. This message is an INDICTMENT of the allocator, "

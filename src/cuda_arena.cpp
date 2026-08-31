@@ -1577,8 +1577,8 @@ std::uint64_t Arena::tenant_generation(const std::string& tenant) const noexcept
     return 0;
 }
 
-void Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
-    if (!carved() || tenant.empty()) return;
+std::uintptr_t Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
+    if (!carved() || tenant.empty()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& sl : slots_)
         if (sl.occupied() && sl.tenant() == tenant) {
@@ -1588,12 +1588,83 @@ void Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
             // happening, so filling alone would order slots by LOAD time and
             // call a hot, constantly-pinned model "least recently used".
             sl.touch(++slot_clock_);
-            spdlog::debug("[fb-pin] dev={} PIN {} -> {}", device_, tenant, sl.pins());
-            return;
+            spdlog::debug("[fb-pin] dev={} PIN {} @0x{:x} -> {}",
+                          device_, tenant, sl.span().base, sl.pins());
+            return sl.span().base;
         }
     ++band_pins_[tenant];
     spdlog::debug("[fb-pin] dev={} PIN {} (band-backed) -> {}",
                   device_, tenant, band_pins_[tenant]);
+    return 0;
+}
+
+void Arena::unpin_slot_at(std::uintptr_t base, bool policy) noexcept {
+    if (!carved() || base == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& sl : slots_)
+        if (sl.span().base == base) {
+            if (sl.pins() == 0) {
+                spdlog::warn("[fb-slot] dev={} unpin @0x{:x} ('{}') found the "
+                             "slot at ZERO pins -- a double release",
+                             device_, base, sl.tenant());
+                return;
+            }
+            sl.unpin(policy);
+            spdlog::debug("[fb-pin] dev={} UNPIN @0x{:x} -> {}",
+                          device_, base, sl.pins());
+            return;
+        }
+    spdlog::warn("[fb-slot] dev={} unpin @0x{:x} names no slot -- the slot was "
+                 "released or recarved while pinned", device_, base);
+}
+
+std::size_t Arena::audit_slot_invariants(
+        const std::function<bool(const std::string&)>& row_alive) {
+    if (!carved()) return 0;
+    // DETECTOR, NOT A CLEARER. An earlier draft zeroed orphaned pins here,
+    // which breaks base-as-identity: a cleared slot becomes releasable, a
+    // later carve can reuse its base, and the stage's eventual
+    // unpin_slot_at(base) then decrements an innocent occupant. F1 (pin by
+    // span base) and F2 (rename refuses duplicate names) close the leak at
+    // the source; this reports if they ever fail, which is a bug report,
+    // never routine maintenance.
+    std::vector<std::pair<std::uintptr_t, std::string>> pinned;
+    std::size_t violations = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        // Invariant 1: no two occupied slots share a tenant name — the exact
+        // state the 2026-08-31 rename collision created, and the one a
+        // rows-only liveness check CANNOT see (the orphan's name has a live
+        // row: the healthy slot's).
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            if (!slots_[i].occupied()) continue;
+            for (std::size_t j = i + 1; j < slots_.size(); ++j)
+                if (slots_[j].occupied() &&
+                    slots_[j].tenant() == slots_[i].tenant()) {
+                    ++violations;
+                    spdlog::error("[fb-slot] dev={} DUPLICATE TENANT: slots "
+                                  "@0x{:x} and @0x{:x} both hold '{}' — every "
+                                  "name-keyed resolve is now ambiguous",
+                                  device_, slots_[i].span().base,
+                                  slots_[j].span().base, slots_[i].tenant());
+                }
+            if (slots_[i].pins() > 0 && slots_[i].policy_pins() == 0)
+                pinned.emplace_back(slots_[i].span().base, slots_[i].tenant());
+        }
+    }
+    // Invariant 2: a stage-pinned slot has a live residency row. ASK
+    // RESIDENCY WITH NO ARENA LOCK HELD — residency -> arena is the only
+    // permitted direction (the ABBA this file documents).
+    for (const auto& c : pinned)
+        if (!row_alive(c.second)) {
+            ++violations;
+            spdlog::error("[fb-slot] dev={} ORPHANED PIN: slot @0x{:x} '{}' "
+                          "is pinned with NO residency row — pin and unpin "
+                          "lost each other; the bytes are unreachable until "
+                          "restart",
+                          device_, c.first, c.second);
+        }
+    return violations;
 }
 
 void Arena::unpin_tenant(const std::string& tenant, bool policy) noexcept {
@@ -1625,12 +1696,37 @@ bool Arena::rename_tenant(const std::string& from, const std::string& to) noexce
     // Band pins are keyed by NAME, not by slot, so they do not travel on their
     // own the way a slot's pin count does. Merge rather than overwrite: the
     // target name may legitimately hold pins of its own already.
+    // Find the slot to rename FIRST. On the healthy bake path the slot was
+    // FILLED under the bake name already (sdxl_components passes the bake
+    // tenant as the fill override), so no slot answers to `from` and this is
+    // the documented quiet no-op — the duplicate check below must not run
+    // there, or every slot-backed bake logs a false error.
+    WeightSlot* target = nullptr;
+    for (auto& sl : slots_)
+        if (sl.occupied() && sl.tenant() == from) { target = &sl; break; }
+    if (target != nullptr) {
+        // EVERY name-keyed resolve -- pin, unpin, generation, plan_fill,
+        // evict -- takes the FIRST match, so a duplicate name makes those
+        // five calls silently address different slots. That is the exact
+        // state (glucose 2026-08-31) that orphaned a 4898 MiB pin: the
+        // rename targeted a STALE same-layout slot answering to the clean
+        // name while the bake's own slot already held `to`.
+        for (const auto& sl : slots_)
+            if (&sl != target && sl.occupied() && sl.tenant() == to) {
+                spdlog::error("[fb-slot] dev={} REFUSING rename '{}' -> '{}': "
+                              "slot @0x{:x} already holds that tenant. "
+                              "Renaming @0x{:x} would make two slots answer "
+                              "to one name.",
+                              device_, from, to, sl.span().base,
+                              target->span().base);
+                return false;
+            }
+    }
     if (auto it = band_pins_.find(from); it != band_pins_.end()) {
         band_pins_[to] += it->second;
         band_pins_.erase(it);
     }
-    for (auto& sl : slots_)
-        if (sl.occupied() && sl.tenant() == from) { sl.rename(to); return true; }
+    if (target != nullptr) { target->rename(to); return true; }
     return false;
 }
 
@@ -2393,6 +2489,11 @@ std::size_t Arena::max_contiguous_bytes() const noexcept {
 
 std::size_t Arena::max_admissible_bytes() const noexcept {
     if (!carved()) return 0;
+    // NOT space_.stats() — that takes the space's hot lock and walks the
+    // granule map, and this sits on the placement path (can_ever_fit is
+    // called per candidate per decision; the 2026-08-26 outage note above
+    // forbids stats() here by name). budget_squeeze() is one relaxed atomic.
+    const std::size_t sq = space_.budget_squeeze();
     std::lock_guard<std::mutex> lk(mu_);
     // The CEILING — "could this card ever run the job, once idle" — so it
     // subtracts POLICY pins only. Stage pins are transient waits, not
@@ -2401,7 +2502,12 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
     std::size_t immovable = 0;
     for (const auto& sl : slots_)
         if (sl.policy_pins() > 0) immovable += sl.capacity();
-    return span_.bytes > immovable ? span_.bytes - immovable : 0;
+    // MINUS THE SQUEEZE, so the ceiling agrees with what alloc() actually
+    // spends against (budget − squeeze, the AIMD record of memory the driver
+    // has demonstrably refused). span_.bytes == budget by construction
+    // (carve hands the same value to Span and space_.init).
+    const std::size_t cap = span_.bytes > sq ? span_.bytes - sq : 0;
+    return cap > immovable ? cap - immovable : 0;
 }
 
 Arena::Feasibility Arena::can_fit(std::size_t bytes) const {

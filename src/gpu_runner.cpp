@@ -1467,9 +1467,15 @@ void GpuRunner::loop() {
                 // stage ends, so by the time this handler is reached nothing is
                 // protecting it any more and the ordinary path can displace it.
                 if (is_oom(e)) {
-                    spdlog::warn("[gpu-{}] OOM after the arena reported room — this is an "
-                                 "ALLOCATOR failure, not a capacity one; the re-queued run "
-                                 "will displace whatever is left unpinned", lane_.index());
+                    // No "ALLOCATOR failure" verdict here any more: this
+                    // handler cannot see whether reserve actually observed
+                    // room (reserve_stage_run now refuses when it does not),
+                    // and the old wording sent the 2026-08-31 pin-leak
+                    // investigation chasing the event-retirement machinery
+                    // when the bytes were simply pinned. State the facts.
+                    spdlog::warn("[gpu-{}] OOM mid-stage; the re-queued run "
+                                 "will displace whatever is left unpinned",
+                                 lane_.index());
                 }
                 // #66 + B3: take THIS card offline when the fault means the card itself is bad. Two cases:
                 //   • a genuine HARDWARE fault (device-lost / ECC / Xid / driver / PCIe → classify_error

@@ -251,6 +251,26 @@ int main(int argc, char** argv) {
                 if (auto* a = fb::FbCudaAllocator::instance().arena(d);
                     a != nullptr && a->carved()) {
                     (void)a->settle_pending();
+                    // SLOT-INVARIANT DETECTOR, on the minute tick (an error
+                    // line per 250 ms would be spam; a violation is a
+                    // permanent state, not a transient). Duplicate tenant
+                    // names and orphaned stage pins are both bug reports —
+                    // the pin-by-base + rename-refusal fixes close them at
+                    // the source, and this says so if they ever leak. The
+                    // reaper thread has no exception handler, so nothing
+                    // may escape here.
+                    if (ab_tick) {
+                        try {
+                            (void)a->audit_slot_invariants(
+                                [d](const std::string& n) {
+                                    return foxburrow::residency_of(d)
+                                        .has_live_row(n);
+                                });
+                        } catch (const std::exception& e) {
+                            spdlog::error("[fb-slot] dev={} invariant audit "
+                                          "threw: {}", d, e.what());
+                        } catch (...) {}
+                    }
                     if (ab_tick && !a->abandoned()) {
                         // Outcome metrics, one line per device per minute.
                         // On a carved device ANY stock_falls delta is now a

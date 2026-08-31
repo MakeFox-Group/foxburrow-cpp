@@ -1972,8 +1972,10 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     //
     // Resolve first, pin second: the pin now lives immediately after
     // load_tae(full_cost) below, where the token is authoritative. It also must
-    // not be held ACROSS load_tae, whose reserve deliberately evicts the
-    // finished DiT/connectors to fund an untiled decode.
+    // not be held ACROSS load_tae -- load_tae's own reserve is retired
+    // ((void)activation_bytes; see load_tae()); the eviction that funds an
+    // untiled decode now runs explicitly below, after the token resolves and
+    // before it is pinned.
 
     // Decode peak scales with (pixel frames x frame area) and is the largest
     // single allocation in the whole job -- 73 frames at 960x544 measured
@@ -2013,6 +2015,23 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // 15+ GiB frees moments later.
     auto vae = load_tae(full_cost);
 
+    // OWNER DESIGN (2026-08-31): video YIELDS NOTHING to SDXL on a co-tenant
+    // card -- SDXL is fully evictable for video work. reserve_stage_run()
+    // already ran a family-blind make_room() before this stage started, but
+    // it sized that ask off expected_vram_cost()'s crude
+    // kLtxTaeBytes+ltx_clip_bytes*3 estimate (or a shadow p95 that can itself
+    // be depressed by past tiled runs), not the pipeline's own accurate
+    // cost_formulas::ltx_vae_decode_activation_bytes figure computed above as
+    // full_cost. Ask again with the accurate number, BEFORE pinning the TAE
+    // (make room first, then pin -- gpu.cpp:reserve_stage_run) so idle SDXL
+    // residents (family-blind lister: unpinned, idle_s>=5s) are still
+    // displaceable and the choice can buy a bigger tile. The TAE itself needs
+    // no pin yet to survive this call: it is idle_s<5 (main.cpp evictable
+    // lister) immediately after load_tae() returns. Cheap when room already
+    // exists (make_room's own admissible_bytes() short-circuit).
+    if (vcard.has_residency())
+        (void)fb::FbCudaAllocator::make_room(device_.index(), full_cost);
+
     // NOW pin, with the token load_tae() just made authoritative, and hold the
     // shared-copy guard for the whole decode (tiled or not, including the
     // OOM-retry loop below, which re-runs the forward at a smaller tile).
@@ -2034,10 +2053,11 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     //
     // The decode is the LAST stage of the job — DiT, connectors and text encoder
     // are all finished — so there is 15+ GiB of dead weight on the card that can
-    // simply be evicted. load_tae(full_cost) above already asked for the untiled
-    // working set; when tiling is off we ask AGAIN and harder, taking anything
-    // not pinned, because one reload on the NEXT job is a better trade than a
-    // permanently softer clip on this one.
+    // simply be evicted. The explicit make_room(full_cost) above (right after
+    // load_tae, before the TAE pin) already asked for the untiled working set
+    // with the accurate figure; when tiling is off we ask AGAIN and harder,
+    // taking anything not pinned, because one reload on the NEXT job is a
+    // better trade than a permanently softer clip on this one.
     // TILING IS THE FALLBACK WHEN UNTILED IS PHYSICALLY IMPOSSIBLE.
     //
     // ltx_tiled_decode=false means "prefer eviction over tiling", NOT "never

@@ -2246,6 +2246,39 @@ void Gpu::start_nvml_probe() {
                                 self_grow < 0 ? std::string("unknown")
                                               : std::to_string(self_grow)
                                                     + " MiB");
+                            // ACT ON THE DRIFT, not only on the 128 MiB fence
+                            // floor. maltose dev=8, 2026-08-31 01:24-01:35:
+                            // this line WARNED four times over eleven minutes
+                            // (driver-free 384 -> 304 -> 140 -> 222) while
+                            // 3,590 MiB of idle arena granules sat mapped —
+                            // and then cublasGemmEx, which has no unfused
+                            // fallback, lost the burst race FIVE times in
+                            // seven minutes, each one a killed user job. The
+                            // fence branch never engaged because free never
+                            // crossed 128 at a tick; the kills lived in the
+                            // gap between this warning and that floor.
+                            //
+                            // Same rescue the fence branch runs, same target
+                            // constant the other three out-of-arena sites use
+                            // (kDriverRescueBytes), same meminfo-driven-action
+                            // precedent as the fence branch itself. Fires only
+                            // while a MEASURED identity violation is on the
+                            // books AND free is under the rescue line — on a
+                            // healthy card this is dead code, and its natural
+                            // rate limit is the drift check's own cadence.
+                            if (free_cur < fb::kDriverRescueBytes &&
+                                fence_ar != nullptr) {
+                                fb::FbCudaAllocator::instance().emptyStockCache();
+                                const std::size_t got = fence_ar->yield_to_driver(
+                                    fb::kDriverRescueBytes - free_cur);
+                                if (got > 0)
+                                    spdlog::info(
+                                        "[cuda:{}] drift rescue: yielded {} MiB "
+                                        "of idle arena to the driver (free was "
+                                        "{} MiB, target {} MiB)",
+                                        cuda_index_, got >> 20, free_cur >> 20,
+                                        fb::kDriverRescueBytes >> 20);
+                            }
                         }
                     }
                 }

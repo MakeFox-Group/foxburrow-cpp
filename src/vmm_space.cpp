@@ -918,7 +918,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             //      killing a stage whose inputs are consumed (not
             //      retriable in place).
             if (!capture_gate_up()) {
-                if (raid_pool(need_commit.size())) { ++trim_attempts; continue; }
+                // Sized by the NET shortfall (need_new_bytes: need minus what
+                // the stash and pool already cover — audit HIGH on 62f41b1:
+                // need_commit.size() is the ask's TOTAL span, and with a
+                // partially-filled stash from an earlier round that over-
+                // released up to 2.5x again), same derivation as need_g above.
+                if (raid_pool((need_new_bytes + gran_ - 1) / gran_)) { ++trim_attempts; continue; }
                 if (reclaim_now()) { trim_attempts = 0; continue; }   // waits do not consume trims
             }
             static std::atomic<std::uint64_t> n{0};
@@ -1175,10 +1180,11 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 // from_pool handles go back to the pool, restoring the pop;
                 // StashDrain returns the stash to the pool on exit, so
                 // nothing leaks either way.
-                if (d.from_stash || (!d.from_pool && !d.from_stash))
-                    stash_put(d.h);
-                else
-                    pool_.push_back(d.h);
+                if (!d.from_pool) stash_put(d.h);   // from_stash restores its
+                                                    // take; fresh handles are
+                                                    // this ask's reserved
+                                                    // physical (raid-proof)
+                else              pool_.push_back(d.h);   // restores the pop
                 set_gstate_(granules_[d.gi], GState::unmapped, "commit-rollback");
                 granules_[d.gi].handle = {};
             }
@@ -1279,7 +1285,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // idle is a mid-stage window that a bounded wait outlives.
             // Nothing of ours is held here — Phase C unwound on failure.
             if (!capture_gate_up()) {
-                if (raid_pool(need_commit.size())) { ++trim_attempts; continue; }
+                // Sized by the NET shortfall (need_new_bytes: need minus what
+                // the stash and pool already cover — audit HIGH on 62f41b1:
+                // need_commit.size() is the ask's TOTAL span, and with a
+                // partially-filled stash from an earlier round that over-
+                // released up to 2.5x again), same derivation as need_g above.
+                if (raid_pool((need_new_bytes + gran_ - 1) / gran_)) { ++trim_attempts; continue; }
                 if (reclaim_now()) { trim_attempts = 0; continue; }
             }
             static std::atomic<std::uint64_t> n2{0};

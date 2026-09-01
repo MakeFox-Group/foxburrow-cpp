@@ -660,11 +660,24 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
     // available_bytes() >= need, so the ask is expressed beyond what is
     // already free. Empty keep set: accepted work outranks every warm
     // tenant (owner ruling R3); pins still refuse on their own.
+    // Honor the executing stage's about-to-pin keep set (audit C10): the
+    // reserve path publishes it for exactly its make_room window, closing
+    // the load->pin gap where an empty-keep reclaim could evict the very
+    // components the stage is about to pin (self-eviction = pointless
+    // reload). Outside that window the set is null and R3 applies in full.
+    const StageCtx* sc = current_stage_ctx();
+    const std::unordered_set<TenantId> empty_keep;
+    const auto& keep = (sc && sc->keep) ? *sc->keep : empty_keep;
     const std::size_t freed =
-        evict_unpinned_for(card, card.available_bytes() + need, {});
-    // Stock segments are idle bytes the ladder cannot see; hand them back
-    // so the retry's self-trim can monetise them. Bounded, this card only.
-    try { fb::FbCudaAllocator::instance().emptyStockCache(); } catch (...) {}
+        evict_unpinned_for(card, card.available_bytes() + need, keep);
+    // Stock flush ONLY when eviction produced nothing (audit C10): torch's
+    // stock emptyCache is process-wide across all cards, and calling it per
+    // starved rung on a nine-card host is the 2c78656 stall shape. On a
+    // carved device the stock is near-empty by design (any stock_falls
+    // delta is a bug report), so this is a last-resort scrape, not a rung.
+    if (freed == 0) {
+        try { fb::FbCudaAllocator::instance().emptyStockCache(); } catch (...) {}
+    }
     return freed;
 }
 
@@ -736,6 +749,14 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
     } grant_unwind{dev.index(), verdict.id};
 
     if (dev.is_cuda()) {
+        // Publish the keep set for the R1 reclaim hook's benefit across this
+        // window (audit C10) — restored on every exit below.
+        struct KeepScope {
+            ~KeepScope() { if (sc) const_cast<StageCtx*>(sc)->keep = nullptr; }
+            const StageCtx* sc;
+        } keep_scope{current_stage_ctx()};
+        if (keep_scope.sc)
+            const_cast<StageCtx*>(keep_scope.sc)->keep = &keep;
         (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
         // Slots reaped; now the band-backed remainder (H3/LTX have no slots
         // at all — make_room alone frees nothing on their cards).
@@ -759,9 +780,11 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
         // waits: make_room's settle is the non-blocking cudaEventQuery sweep.
         if (const auto* ar = card.arena()) {
             const auto fit = ar->can_fit(room_ask);
+            // ceiling already subtracts POLICY pins; subtracting immovable
+            // (stage + policy) here counted policy pins twice (audit C6).
             std::size_t structural =
-                fit.ceiling > fit.immovable_bytes
-                    ? fit.ceiling - fit.immovable_bytes : 0;
+                fit.ceiling > fit.stage_pinned_bytes
+                    ? fit.ceiling - fit.stage_pinned_bytes : 0;
             bool torched = false;
             if (structural < room_ask) {
                 // R2 (owner ruling): a structural shortfall here is pinned
@@ -771,10 +794,11 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                 // Torch once, progress-guarded by the ledger, re-measure;
                 // only then is refusal honest physics.
                 if (const auto* sc = current_stage_ctx();
-                    sc != nullptr
+                    sc != nullptr && sc->live != nullptr
                     && TorchLedger::instance().request(
                            dev.index(), sc->job, sc->stage,
-                           {sc->oom_attempts, sc->requeues})) {
+                           {sc->live->oom_attempts(),
+                            sc->live->requeue_count()})) {
                     spdlog::warn("[{}] stage reserve ({}/{}) {} MiB "
                                  "structurally short — TORCHING the card "
                                  "(owner ruling R2)",
@@ -787,8 +811,9 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                     (void)evict_unpinned_for(card, room_ask, keep);
                     torched = true;
                     const auto fit2 = ar->can_fit(room_ask);
-                    structural = fit2.ceiling > fit2.immovable_bytes
-                                     ? fit2.ceiling - fit2.immovable_bytes : 0;
+                    structural = fit2.ceiling > fit2.stage_pinned_bytes
+                                     ? fit2.ceiling - fit2.stage_pinned_bytes
+                                     : 0;
                 }
             }
             if (structural < room_ask) {
@@ -1220,16 +1245,18 @@ void Gpu::touch_model(TenantId t) {
     residency_of(device().index()).touch(t);
 }
 
-void Gpu::pin_model(TenantId t, bool pinned) {
+void Gpu::pin_model(TenantId t, bool pinned, bool policy) {
     auto& r = residency_of(device().index());
     if (pinned) {
+        (void)policy;   // policy pins are taken at registration (pin_tenant
+                        // policy=true); this path only ever ADDS stage pins.
         if (!r.pin(t)) {
             spdlog::warn("[gpu] dev={} pin_model: pin did not land on token={} "
                          "(stale or retiring); caller believes it is pinned",
                          device().index(), static_cast<unsigned long long>(t));
         }
     } else {
-        r.unpin(t);
+        r.unpin(t, 0, policy);
     }
 }
 

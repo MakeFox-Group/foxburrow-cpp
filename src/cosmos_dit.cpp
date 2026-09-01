@@ -388,8 +388,28 @@ torch::Tensor LLMAdapterImpl::forward(const torch::Tensor& qwen_hidden,
         x = blk->forward(x, context, tc, ts, sc, ss);
     }
     x = norm->forward(out_proj->forward(x));             // [B, Nt, target_dim]
-    if (t5_weights.defined())
-        x = x * t5_weights.unsqueeze(-1).to(x.dtype());
+    if (t5_weights.defined()) {
+        // OWNER RULE (2026-08-31): extreme emphasis weights must be INVISIBLE
+        // to the user — cap below the failure threshold, never a non-finite
+        // tensor. The old `.to(x.dtype())` cast quantised the fp32 weights to
+        // fp16 BEFORE the multiply, so ~117 nesting levels (1.1^117 > 65504)
+        // turned the weight itself inf and poisoned the adapter context —
+        // the same foxburrow-only deviation apply_emphasis carried (fixed
+        // cca21e3), but with NO renorm here the absolute scale is
+        // load-bearing, so the cure is different: multiply in fp32 (exact,
+        // scale preserved for every sane weight) and SATURATE the cast back
+        // at the fp16 physical maximum. Depth >117 now clamps instead of
+        // producing inf/NaN — a garbage-free image from absurd input, which
+        // is what the ruling asks for. 65504 is a hardware bound, not a
+        // tuning constant.
+        auto xw = x.to(torch::kFloat32)
+                * t5_weights.unsqueeze(-1).to(torch::kFloat32);
+        if (x.scalar_type() == torch::kHalf)
+            xw = xw.clamp(-65504.0f, 65504.0f);
+        else if (x.scalar_type() == torch::kBFloat16)
+            xw = xw.clamp(-3.3895314e38f, 3.3895314e38f);   // bf16 finite max
+        x = xw.to(x.scalar_type());
+    }
     if (Nt < pad_to_) {
         auto pad = torch::zeros({x.size(0), pad_to_ - Nt, x.size(2)}, x.options());
         x = torch::cat({x, pad}, 1);                     // pad tokens up to 512

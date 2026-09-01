@@ -60,6 +60,20 @@ public:
         std::lock_guard lk(mu_);
         return torches_;
     }
+    // Belt-and-braces reconcile (driver tick): clear owners whose job the
+    // predicate reports terminal/absent, and prune their stamp history —
+    // without this a beneficiary that died OUTSIDE the runner's teardown
+    // (bot cancel mid-queue) would hold its card's torch grant forever, and
+    // last_ would grow unboundedly.
+    template <typename Pred>
+    void sweep(Pred job_terminal) {
+        std::lock_guard lk(mu_);
+        for (auto& o : owner_)
+            if (o && job_terminal(o->job)) o.reset();
+        for (auto it = last_.begin(); it != last_.end(); )
+            it = job_terminal(it->first.first) ? last_.erase(it)
+                                               : std::next(it);
+    }
 
 private:
     TorchLedger() = default;

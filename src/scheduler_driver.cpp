@@ -1194,6 +1194,15 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 if (dead) card.release_job(jid);
             }
         }
+        // Torch-ledger reconcile (audit C8): a dead beneficiary must not
+        // hold a card's torch grant, and stamp history for terminal jobs
+        // is garbage.
+        foxburrow::TorchLedger::instance().sweep([&](const JobId& jid) {
+            auto pj2 = wq.get_job(jid);
+            return !pj2 || pj2->state() == JobState::Done
+                || pj2->state() == JobState::Failed
+                || pj2->state() == JobState::Cancelled;
+        });
     }
 
     // Terminal jobs must also leave host limbo, or a job that died while parked
@@ -1274,6 +1283,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // back yet: exclude that whole card and ask the gate for another
             // home first. Bounce only when no card will take it.
             std::map<int, AdmitRefusal> refusal_kind;   // per physical card
+            bool torch_ran = false;   // truthful post-torch labeling (C10)
             {
                 std::set<int> refused;
                 AdmitRefusal kind = AdmitRefusal::none;
@@ -1311,15 +1321,24 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         const auto ost = oj->state();
                         if (ost == JobState::Done || ost == JobState::Failed
                             || ost == JobState::Cancelled) continue;
-                        if (oj->home_gpu() == best_dev) ++nb;
-                        if (oj->home_gpu() == dev)      ++nc;
+                        // home_gpu() is a LANE index — map to the ordinal
+                        // (audit F3: raw compares count/kill the wrong card).
+                        const int oh = oj->home_gpu();
+                        if (oh < 0 || oh >= static_cast<int>(
+                                foxburrow::Gpus::instance().lane_count()))
+                            continue;
+                        const int ord = foxburrow::Gpus::instance()
+                                            .lane(oh).card().cuda_index();
+                        if (ord == best_dev) ++nb;
+                        if (ord == dev)      ++nc;
                     }
                     if (nc < nb) best_dev = dev;
                 }
                 if (best_dev >= 0
                     && foxburrow::TorchLedger::instance().request(
                            best_dev, pj->id(), s->id(),
-                           {0, s->requeue_count()})) {
+                           {s->oom_attempts(), s->requeue_count()})) {
+                    torch_ran = true;
                     spdlog::warn("[accept] job {} refused by every card — "
                                  "TORCHING cuda:{} so accepted work runs "
                                  "(owner ruling R2)",
@@ -1327,9 +1346,34 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     (void)foxburrow::torch_card(best_dev, pj->id(),
                                                 std::string(s->op_tag()));
                     foxburrow::VideoPreemption::instance().disarm(best_dev);
+                    // Release the KILLED jobs' accept-book commitments on the
+                    // torched card SYNCHRONOUSLY (audit C8: without this the
+                    // re-accept below still sees the dead jobs' bytes and
+                    // every accept-path torch is a guaranteed
+                    // peer-kill-for-nothing until the next tick's reconcile).
+                    for (std::size_t l2 = 0;
+                         l2 < foxburrow::Gpus::instance().lane_count(); ++l2) {
+                        auto& c2 = foxburrow::Gpus::instance()
+                                       .lane(static_cast<int>(l2)).card();
+                        if (c2.cuda_index() != best_dev) continue;
+                        for (const auto& jid2 : c2.committed_jobs()) {
+                            auto pj2 = wq.get_job(jid2);
+                            if (!pj2 || pj2->state() == JobState::Done
+                                || pj2->state() == JobState::Failed
+                                || pj2->state() == JobState::Cancelled)
+                                c2.release_job(jid2);
+                        }
+                    }
                     dec = accept_gate_->try_accept(pj->id(), /*demotion_D=*/0);
-                    // A successful accept proceeds below; a failed one reaches
-                    // the reassign, now provably post-torch.
+                    // A successful accept proceeds below; a failed or
+                    // elsewhere-homed one releases the grant (audit C8 —
+                    // otherwise the card is torch-locked to a beneficiary
+                    // that never arrived).
+                    if (!dec.accepted
+                        || foxburrow::Gpus::instance().lane(dec.home_gpu)
+                               .card().cuda_index() != best_dev)
+                        foxburrow::TorchLedger::instance().release(best_dev,
+                                                                   pj->id());
                 }
             }
             if (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved)) {
@@ -1362,18 +1406,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // classify_error keys on the "co-residency" token (kept), not
                 // on the prefix, so the wording is free to tell the truth: this
                 // is a slot-occupancy busy signal, and the job re-routes.
-                const bool any_cap = [&] {
-                    for (const auto& [d, k] : refusal_kind)
-                        if (k == AdmitRefusal::capacity) return true;
-                    return false;
-                }();
                 wq.on_stage_failed(
                     s->id(),
                     "busy on cuda:" + std::to_string(dec.home_gpu)
-                        + std::string(any_cap
+                        + std::string(torch_ran
                             ? " — refused everywhere (capacity — post-torch)"
-                            : " — all lanes of this type in use (operator "
-                              "policy: per-type lane cap)")
+                            : " — refused everywhere (operator policy / "
+                              "torch grant denied)")
                         + " (co-residency: a slot refusal, not a VRAM one) "
                           "— reassign");
                 continue;

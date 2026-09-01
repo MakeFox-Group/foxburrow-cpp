@@ -590,7 +590,7 @@ public:
                                           std::size_t fallback,
                                           bool assume_idle = false) const;
     void        touch_model(TenantId t);
-    void        pin_model(TenantId t, bool pinned);
+    void        pin_model(TenantId t, bool pinned, bool policy = false);
     std::size_t unload_model(TenantId t);
 
     // ------- admission (step 4) -------
@@ -835,12 +835,20 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need);
 // structural-refusal terminal can request a progress-stamped torch grant.
 // Thread-local, installed by the runner around stage execution; nullptr on
 // threads not running a stage (the terminal then falls straight to refusal).
+class Stage;   // fwd — gpu.cpp reads the live counters through it
 struct StageCtx {
-    std::string job;      // JobId (string alias; job.hpp not pulled in here)
-    std::string stage;    // StageId
-    std::string op_tag;
-    int         oom_attempts = 0;
-    int         requeues     = 0;
+    std::string  job;      // JobId (string alias; job.hpp not pulled in here)
+    std::string  stage;    // StageId
+    std::string  op_tag;
+    // LIVE stage, for reading oom_attempts()/requeue_count() AT REQUEST TIME
+    // (audit C8: stamps snapshotted at stage start were stale after the OOM
+    // ladder bumped the counters, wrongly denying/granting torches). Owned
+    // by the runner's work item; valid for the ctx's install window.
+    const Stage* live = nullptr;
+    // The reserve path's about-to-pin keep set, published for the make_room
+    // window only (audit C10): the R1 reclaim hook honors it so a stage
+    // cannot self-evict components it is one instruction from pinning.
+    const std::unordered_set<TenantId>* keep = nullptr;
 };
 const StageCtx* current_stage_ctx() noexcept;
 void set_current_stage_ctx(const StageCtx* c) noexcept;   // RAII at the caller

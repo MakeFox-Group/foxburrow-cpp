@@ -832,7 +832,14 @@ public:
         bool        fits_ever        = false;  // after evicting all we may
         std::size_t available_now    = 0;
         std::size_t ceiling          = 0;      // free + everything reclaimable
-        std::size_t immovable_bytes  = 0;      // pinned: in use by a live stage
+        std::size_t immovable_bytes  = 0;      // ALL pinned slot bytes (stage + policy)
+        std::size_t stage_pinned_bytes = 0;    // pinned by a live stage ONLY —
+                                               // the structural-refusal term
+                                               // (policy pins are already
+                                               // subtracted inside ceiling;
+                                               // using immovable there
+                                               // double-subtracted them,
+                                               // audit C6)
         std::size_t capacity         = 0;
     };
     [[nodiscard]] Feasibility can_fit(std::size_t bytes) const;

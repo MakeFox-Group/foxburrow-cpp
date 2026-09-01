@@ -464,7 +464,7 @@ bool CardResidency::is_retiring(TenantId t) const {
     return it != s.rows.end() && it->second.retiring;
 }
 
-void CardResidency::unpin(TenantId t, std::uintptr_t slot_base) {
+void CardResidency::unpin(TenantId t, std::uintptr_t slot_base, bool policy) {
     std::string tenant;
     {
         DeviceState& s = state(device_);
@@ -493,8 +493,8 @@ void CardResidency::unpin(TenantId t, std::uintptr_t slot_base) {
         // mid-stage, and on a card holding a stale same-layout copy the two
         // names address different slots. base == 0 means no slot answered at
         // pin time (band pin), which is name-keyed and correctly so.
-        if (slot_base != 0) a->unpin_slot_at(slot_base);
-        else                a->unpin_tenant(tenant);
+        if (slot_base != 0) a->unpin_slot_at(slot_base, policy);
+        else                a->unpin_tenant(tenant, policy);
     }
 }
 

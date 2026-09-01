@@ -49,6 +49,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <optional>
 #include <string>
@@ -720,6 +721,12 @@ private:
 
     // Live spans, by base — release_span/owns resolve exact extents here.
     std::map<std::uintptr_t, std::size_t>        live_spans_;
+    // Spans idled by idle_span (vacancy) and not yet reclaimed. release_span
+    // MUST NOT re-decrement an idled span's granule refs: a granule shared
+    // with a live neighbour at a mid-granule split would go to zero twice —
+    // once at idle, once at release — and the harvest would cuMemUnmap under
+    // the neighbour's live weights (audit F1, memory-corruption class).
+    std::set<std::uintptr_t>                     vacant_spans_;
 
     // Physical handle pool: POOLED (created, unmapped) per-granule handles.
     std::deque<CUmemGenericAllocationHandle>     pool_;

@@ -10,6 +10,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <limits>
 #include <set>
 
@@ -30,14 +31,21 @@ std::size_t capable_online_cards(const std::string& op_tag) {
     return n;
 }
 
-// The Running stage's op tag for a job, "" if none — the measurement input
-// for the scarcity comparison below. Derived, never stored on the job.
-static std::string running_op_tag_of(WorkQueue& wq, const JobId& job) {
+// The job's scarcity = the MIN capable-card count over ALL its non-terminal
+// stages' ops (audit C9: the instantaneous Running stage alone made a video
+// job between stages read as infinitely-capable and killable — its scarcest
+// PENDING stage is what actually cannot re-route). SIZE_MAX only when the
+// job genuinely has no tagged non-terminal stages.
+static std::size_t job_scarcity_of(WorkQueue& wq, const JobId& job) {
+    std::size_t scarcest = std::numeric_limits<std::size_t>::max();
     for (const auto& s : wq.stages_of(job)) {
         if (!s) continue;
-        if (s->state() == StageState::Running) return s->op_tag();
+        const auto st = s->state();
+        if (st == StageState::Done || st == StageState::Failed
+            || st == StageState::Cancelled) continue;
+        scarcest = std::min(scarcest, capable_online_cards(s->op_tag()));
     }
-    return {};
+    return scarcest;
 }
 
 std::size_t torch_card(int dev, const JobId& own_job,
@@ -47,7 +55,14 @@ std::size_t torch_card(int dev, const JobId& own_job,
     const std::size_t own_cards = capable_online_cards(own_op);
     std::size_t killed = 0;
     for (const auto& j : wq.list_jobs()) {
-        if (!j || j->id() == own_job || j->home_gpu() != dev) continue;
+        if (!j || j->id() == own_job) continue;
+        // home_gpu() is a LANE index; dev is a CUDA ORDINAL. Comparing them
+        // raw killed jobs on the WRONG CARD on any split/multi-card host
+        // (audit F3, critical). Map through the lane table, always.
+        const int h = j->home_gpu();
+        if (h < 0
+            || h >= static_cast<int>(Gpus::instance().lane_count())
+            || Gpus::instance().lane(h).card().cuda_index() != dev) continue;
         const auto st = j->state();
         if (st == JobState::Done || st == JobState::Failed
             || st == JobState::Cancelled) continue;
@@ -55,7 +70,7 @@ std::size_t torch_card(int dev, const JobId& own_job,
         // (fewer online cards can run its op) survives — killing it does
         // not re-queue, it destroys. Ties and everything else are killable:
         // they re-route in seconds (the R2 accepted cost).
-        if (capable_online_cards(running_op_tag_of(wq, j->id())) < own_cards)
+        if (job_scarcity_of(wq, j->id()) < own_cards)
             continue;
         spdlog::warn("[torch] dev={} DESTROYING peer job {} — accepted work "
                      "outranks it here; it re-queues as capacity",
@@ -82,7 +97,13 @@ std::size_t torch_card(int dev, const JobId& own_job,
     std::size_t freed = 0;
     if (card.has_residency()) {
         for (const auto& s : card.residency_snapshot()) {
-            if (s.pinned) card.pin_model(s.token, false);
+            // Strip POLICY pins with the policy flag so the slot's
+            // policy_pins_ count round-trips (audit C4: the non-policy unpin
+            // left policy_pins_ > 0 forever, poisoning the ceiling). Stage
+            // pins of SURVIVING jobs are left alone — unload_model declines
+            // them, killed peers' pins lift at their P1 boundary, and the
+            // caller's retry sweep reclaims those bytes the moment they free.
+            if (s.policy_pinned) card.pin_model(s.token, false, /*policy=*/true);
             freed += card.unload_model(s.token);
         }
     }

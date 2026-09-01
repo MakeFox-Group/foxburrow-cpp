@@ -9,6 +9,7 @@
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
+#include "foxburrow/gpus.hpp"              // lane->ordinal mapping (audit F3)
 #include "foxburrow/torch.hpp"             // R2 terminal: torch_card
 #include "foxburrow/torch_ledger.hpp"      // R2 terminal: progress-stamped grants
 #include "foxburrow/video_preemption.hpp"  // a video stage that OOM'd takes the card
@@ -77,7 +78,13 @@ std::size_t clear_card_for_video(int dev, const JobId& own_job) {
         std::vector<std::shared_ptr<Job>> out;
         for (const auto& j : wq.list_jobs()) {
             if (!j || j->id() == own_job) continue;
-            if (j->home_gpu() != dev) continue;
+            // home_gpu() is a LANE index; dev is a CUDA ORDINAL (audit F3 —
+            // the raw compare selects wrong-card victims on split hosts).
+            const int h = j->home_gpu();
+            if (h < 0
+                || h >= static_cast<int>(foxburrow::Gpus::instance().lane_count())
+                || foxburrow::Gpus::instance().lane(h).card().cuda_index() != dev)
+                continue;
             const auto st = j->state();
             if (st == JobState::Done || st == JobState::Failed
                 || st == JobState::Cancelled) continue;
@@ -399,8 +406,7 @@ void GpuRunner::loop() {
                 scp && *scp) {
                 stage_ctx_storage = foxburrow::StageCtx{
                     (*scp)->job_id(), (*scp)->id(),
-                    std::string((*scp)->op_tag()),
-                    (*scp)->oom_attempts(), (*scp)->requeue_count()};
+                    std::string((*scp)->op_tag()), scp->get()};
                 foxburrow::set_current_stage_ctx(&stage_ctx_storage);
             }
             // Default the LOAD_* rows' model field to this stage's gen model (checkpoint / z-image /
@@ -1396,6 +1402,12 @@ void GpuRunner::loop() {
                     (void)foxburrow::torch_card(lane_.card().cuda_index(),
                                                 (*sp)->job_id(),
                                                 std::string((*sp)->op_tag()));
+                    // Disarm BEFORE the retry (audit C10): while the fence is
+                    // armed the dispatcher zeroes BurrowFreeSlots burrow-wide,
+                    // and the retry below can run for minutes on a video
+                    // stage. The guard remains as the exception backstop.
+                    foxburrow::VideoPreemption::instance().disarm(
+                        lane_.card().cuda_index());
                     try {
                         run_and_finish();
                         recovered = true;

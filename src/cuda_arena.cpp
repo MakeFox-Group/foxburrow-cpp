@@ -739,6 +739,10 @@ bool WeightSlot::release() noexcept {
     tenant_.clear();
     bump_ = 0;
     ++gen_;
+    // pins_ == 0 with policy_pins_ > 0 is a bookkeeping leak (a policy pin
+    // released through the non-policy path) — carrying it forward poisons
+    // max_admissible_bytes' immovable sum forever. Zero it with the tenant.
+    policy_pins_ = 0;
     return true;
 }
 
@@ -966,6 +970,28 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // never that the free bytes are in the wrong places.
             idx = slot_index_at_(key, lru_base);
             if (idx < 0) return std::nullopt;
+            // The lock was DOWN across the carve attempt — a concurrent soft
+            // reap may have VACATED this very slot in the window (audit F2:
+            // filling a still-vacant slot H2D-copies into granules a harvest
+            // can steal mid-fill — memory corruption). Re-run the reclaim.
+            if (slots_[static_cast<std::size_t>(idx)].vacant()) {
+                WeightSlot& vsl = slots_[static_cast<std::size_t>(idx)];
+                const Span vsp = vsl.span();
+                if (space_.reclaim_span(vsp)) {
+                    space_.pin(vsp, VmmSpace::kPinSpan);
+                    vsl.set_vacant(false);
+                    if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
+                    spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot "
+                                 "re-reclaimed post-carve ({} MiB, 0 driver "
+                                 "calls)", device_, key, vsp.bytes >> 20);
+                } else {
+                    (void)space_.release_span(vsp);
+                    if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
+                    slots_.erase(slots_.begin() + idx);
+                    recompute_slot_bounds_locked_();
+                    return std::nullopt;
+                }
+            }
         }
     }
 
@@ -1920,9 +1946,13 @@ std::size_t Arena::would_need(std::size_t bytes) const noexcept {
     // Same denominator admissible_bytes() reports: what a new allocation can
     // get right now without eviction, from the space's ledger.
     const VmmSpace::Stats st = space_.stats();
-    const std::size_t have = (st.budget > st.va_live + pending_bytes_
-                                 ? st.budget - st.va_live - pending_bytes_ : 0)
+    const std::size_t effwn =
+        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
+    const std::size_t have = (effwn > st.va_live + pending_bytes_
+                                 ? effwn - st.va_live - pending_bytes_ : 0)
                            + vacant_bytes_;   // lockstep with admissible_bytes
+                                              // (squeeze subtraction included,
+                                              // audit C10)
     if (bytes <= have) return 0;
     const std::size_t deficit = bytes - have;
 
@@ -2591,16 +2621,19 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
     // to carry in full; the reasoning is unchanged under VMM).
     std::size_t immovable = 0;
     for (const auto& sl : slots_)
-        if (sl.policy_pins() > 0) immovable += sl.capacity();
+        if (sl.occupied() && sl.policy_pins() > 0) immovable += sl.capacity();
     // MINUS THE SQUEEZE, so the ceiling agrees with what alloc() actually
     // spends against (budget − squeeze, the AIMD record of memory the driver
     // has demonstrably refused). span_.bytes == budget by construction
     // (carve hands the same value to Span and space_.init).
     const std::size_t cap = span_.bytes > sq ? span_.bytes - sq : 0;
-    // + vacant: vacant slots carry no tenant, so the evictable-tenant view
-    // above misses their (immediately harvestable) bytes.
-    const std::size_t out = cap > immovable ? cap - immovable : 0;
-    return out + vacant_bytes_;
+    // NO vacant credit here (audit C5): this ceiling is SPAN-based — vacant
+    // slots' bytes are already inside span_.bytes, so adding vacant_bytes_
+    // double-counted them and advertised a ceiling above span − squeeze,
+    // admitting structurally impossible work. The three va_live-based
+    // denominators keep the credit (there the bytes ARE excluded by va_live
+    // and genuinely harvestable).
+    return cap > immovable ? cap - immovable : 0;
 }
 
 Arena::Feasibility Arena::can_fit(std::size_t bytes) const {
@@ -2609,8 +2642,11 @@ Arena::Feasibility Arena::can_fit(std::size_t bytes) const {
     {
         std::lock_guard<std::mutex> lk(mu_);
         f.capacity = span_.bytes;
-        for (const auto& sl : slots_)
+        for (const auto& sl : slots_) {
             if (sl.pins() > 0) f.immovable_bytes += sl.capacity();
+            if (sl.pins() > sl.policy_pins())
+                f.stage_pinned_bytes += sl.capacity();
+        }
     }
     f.available_now = admissible_bytes();
     f.ceiling       = max_admissible_bytes();

@@ -238,7 +238,7 @@ public:
     [[nodiscard]] std::size_t tenant_bytes(TenantId t) const;
     // slot_base: the base pin() reported, releasing that exact slot; 0 falls
     // back to name-keyed release (band pins are name-keyed and correctly so).
-    void unpin(TenantId t, std::uintptr_t slot_base = 0);
+    void unpin(TenantId t, std::uintptr_t slot_base = 0, bool policy = false);
     [[nodiscard]] bool is_pinned(TenantId t) const;
     [[nodiscard]] std::vector<TenantId> pinned_tokens() const;
 

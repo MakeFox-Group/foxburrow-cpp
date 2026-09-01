@@ -1435,7 +1435,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     const foxburrow::ValuePick vpick = foxburrow::argmax_value(
         vcands, /*forced=*/urg.phase == foxburrow::UrgencyPhase::Forcing);
     if (vpick.found) best.gpu_index = vpick.gpu_id;
-    if (spdlog::should_log(spdlog::level::debug)) {
+    {
         std::vector<foxburrow::ValueCandidate> free_vcands;
         for (const auto& fvc : vcands)
             if (fvc.fits_free) free_vcands.push_back(fvc);
@@ -1444,7 +1444,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 free_vcands,
                 /*forced=*/urg.phase == foxburrow::UrgencyPhase::Forcing);
             if (fpick.found && vpick.found && fpick.gpu_id != vpick.gpu_id)
-                spdlog::debug("[sched] {} full-rank winner {} differs from "
+                spdlog::info("[sched] {} full-rank winner {} differs from "
                               "free-only winner {} (evicting placement judged "
                               "cheaper by value())", sch.op_tag,
                               lane_tag(gpus, vpick.gpu_id),

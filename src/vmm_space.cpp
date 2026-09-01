@@ -995,7 +995,21 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // lose a race to a capture that rises in the gap; retry the ladder rather
     // than downgrade a rare race to commit_oom.
     DriverClaim claim(*this);
-    if (!claim) { ++wait_retries; continue; }
+    if (!claim) {
+        // UNWIND FIRST (audit C7): the retry re-runs Phase A, which re-adds
+        // need_commit's in_flight charge and re-marks granules committing —
+        // continuing with the old charge still up leaked in_flight_bytes_
+        // and committing states on every claim-refusal, permanently
+        // shrinking the budget every peer sees. Mirror the capture-refusal
+        // arm above, keeping the VA (we retry with it).
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            in_flight_bytes_ -= need_commit.size() * gran_;
+            unwind_locked(/*keep_va=*/true);
+        }
+        ++wait_retries;
+        continue;
+    }
 
     // Phase B (unlocked): drive the commits. Exact unwind on failure.
     // PROVENANCE per handle: a stash-origin handle must go BACK to the
@@ -1451,15 +1465,21 @@ bool VmmSpace::release_span(Span s) noexcept {
     const std::uintptr_t lo = s.base & ~(gran_ - 1);
     const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
     bool freed_idle = false;
-    for (std::uintptr_t g = lo; g < hi; g += gran_) {
-        const long gi = gindex_(g);
-        if (gi < 0) continue;
-        Granule& gr = granules_[static_cast<std::size_t>(gi)];
-        if (gr.refs > 0 && --gr.refs == 0) {
-            gr.lru = ++lru_clock_;
-            freed_idle = true;
+    // A VACANT span already dropped its refs at idle_span — decrementing
+    // again would zero a shared edge granule TWICE and let the harvest
+    // cuMemUnmap under a live neighbour's weights (audit F1).
+    const bool was_vacant = vacant_spans_.erase(s.base) > 0;
+    if (!was_vacant) {
+        for (std::uintptr_t g = lo; g < hi; g += gran_) {
+            const long gi = gindex_(g);
+            if (gi < 0) continue;
+            Granule& gr = granules_[static_cast<std::size_t>(gi)];
+            if (gr.refs > 0 && --gr.refs == 0) {
+                gr.lru = ++lru_clock_;
+                freed_idle = true;
+            }
+            // Lazy decommit: the granule STAYS mapped (2.4.c).
         }
-        // Lazy decommit: the granule STAYS mapped (2.4.c).
     }
     va_give_locked_({s.base, bytes});
     // Newly idle granules are harvest material for the ladder's trims.
@@ -1480,6 +1500,8 @@ bool VmmSpace::idle_span(Span s) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = live_spans_.find(s.base);
     if (it == live_spans_.end()) return false;
+    if (vacant_spans_.count(s.base)) return true;   // already idled: no-op,
+                                                    // never double-decrement
     const std::size_t bytes = it->second;   // STORED extent, never the ask
     const std::uintptr_t lo = s.base & ~(gran_ - 1);
     const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
@@ -1495,6 +1517,7 @@ bool VmmSpace::idle_span(Span s) noexcept {
         // Lazy decommit: the granule STAYS mapped (2.4.c) — and here the VA
         // stays held too, which is the whole point.
     }
+    vacant_spans_.insert(s.base);
     // NO live_spans_.erase, NO va_give_locked_: the VA is genuinely still
     // held, so va_live_bytes_ stays charged and no other span can overlay
     // this range. Only PHYSICAL steal (harvest/trim of the now-idle
@@ -1520,8 +1543,8 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
     for (std::uintptr_t g = lo; g < hi; g += gran_) {
         const long gi = gindex_(g);
         if (gi < 0) return false;
-        if (granules_[static_cast<std::size_t>(gi)].state != GState::mapped)
-            return false;
+        const Granule& gr = granules_[static_cast<std::size_t>(gi)];
+        if (gr.state != GState::mapped || gr.quarantined) return false;
     }
     // Pass 2 — re-ref, mirroring idle_span's decrement one-for-one. Edge
     // granules shared with a live neighbour go N -> N+1, symmetric with
@@ -1530,6 +1553,7 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
         const long gi = gindex_(g);
         ++granules_[static_cast<std::size_t>(gi)].refs;
     }
+    vacant_spans_.erase(s.base);
     return true;
 }
 
@@ -1762,6 +1786,7 @@ void VmmSpace::abandon() noexcept {
     free_by_addr_.clear();
     for (auto& b : buckets_) b.clear();
     live_spans_.clear();
+    vacant_spans_.clear();
     spdlog::warn("[vmm] dev={} ABANDONED: {} MiB committed + {} MiB pool leak "
                  "until process exit (device offline)",
                  device_, committed_bytes_ >> 20, pool_leak >> 20);

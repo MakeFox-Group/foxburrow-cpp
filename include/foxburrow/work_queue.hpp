@@ -84,6 +84,11 @@ public:
     // ------- Lookups -------
     std::shared_ptr<Job>   get_job(const JobId& id) const;
     int                    stage_exec_gpu(const StageId& id) const;  // GPU a stage ran on; -1 if unknown
+    // The lane a job's currently-RUNNING stage executes on; -1 when none is
+    // running (between stages, pooled, not started). The torch victim filter
+    // uses it to spare a peer whose progress is physically on ANOTHER card —
+    // its book entry here is a charge, not occupancy.
+    int                    job_running_exec_gpu(const JobId& job) const;
 
     // All known jobs (admin / status endpoints). Optional filters: any
     // unset filter matches everything.

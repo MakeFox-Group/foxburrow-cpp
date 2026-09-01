@@ -1058,6 +1058,36 @@ std::set<int> SchedulerDriver::video_aware_blocked(const JobId& job) const {
     return blocked;
 }
 
+void SchedulerDriver::recommit_on_take_(int lane, const JobId& job) {
+    if (!foxburrow::Gpus::initialised()) return;
+    if (lane < 0
+        || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count()))
+        return;
+    auto pj = WorkQueue::instance().get_job(job);
+    if (!pj) return;
+    // Same identity derivation as the accept path (co_resident_admit), so
+    // the byte gate's distinct-model math sees one consistent key.
+    std::string fam;
+    switch (pj->kind()) {
+        case foxburrow::JobKind::Upscale:  fam = "upscale";  break;
+        case foxburrow::JobKind::Bgremove: fam = "bgremove"; break;
+        case foxburrow::JobKind::Caption:  fam = "vlm";      break;
+        default: break;
+    }
+    std::string model = pj->primary_model().label;
+    if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
+        fam = std::string(foxburrow::family_to_string(gj->family()));
+        if (const auto sig = foxburrow::canonical_stack_sig(gj->params().loras);
+            !sig.empty())
+            model += "#bake=" + sig;
+    }
+    if (fam.empty()) return;   // no family identity — nothing to charge
+    if (model.empty()) model = fam;
+    auto& card = foxburrow::Gpus::instance().lane(lane).card();
+    if (!card.job_committed(job))
+        card.commit_job(job, 0, fam, model);
+}
+
 void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
     if (!foxburrow::Gpus::initialised()) return;
     auto& gpus = foxburrow::Gpus::instance();
@@ -1737,20 +1767,37 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     // CARD VIDEO-STATE GATE for the staple (SM-3-ATOMIC-STAPLE):
                     // this path bypasses accept AND place(), so a migrated image
                     // job's late esrgan/enhance stage could staple onto its
-                    // now-VIDEO home. Same one state test; DRAINING-committed
-                    // exemption matches the other two gates. Refused → the
-                    // stage stays Ready and the 20ms re-check retries; it runs
-                    // the moment the card exits VIDEO or (better) the job is
-                    // re-routed by the byte-gate/capacity machinery.
+                    // now-VIDEO home. Keyed on the OWNING JOB's family, not the
+                    // stage's model_ref — SDXL's GPU esrgan stage carries
+                    // Unknown while Anima's carries Anima, so the stage field
+                    // is not truthful here (gate #3 STAPLE-ESRGAN-NOT-GATED).
+                    // DRAINING-committed exemption matches the other two gates.
                     {
                         auto& hc = foxburrow::Gpus::instance().lane(home).card();
-                        const auto sfam = s->model_ref().family;
+                        auto sfam = s->model_ref().family;
+                        if (auto gpj = wq.get_job(s->job_id()))
+                            if (const auto* gj =
+                                    dynamic_cast<const foxburrow::GenerateJob*>(gpj.get()))
+                                sfam = gj->family();
                         if (sfam != ModelFamily::Unknown
                             && !hc.card_accepts_family(sfam)
                             && !(hc.video_state() == Gpu::CardVideoState::Draining
                                  && hc.job_committed(s->job_id()))) {
-                            prep_pending_.store(true, std::memory_order_release);
-                            break;   // leave Ready; card is VIDEO/DRAINING for another class
+                            // FAIL FAST (gate #3 STAPLE-300S-PARK): an atomic
+                            // stage is home-stapled — no pool, no place(), no
+                            // re-route while parked — so deferring here waits
+                            // out the whole video, and the 300s reap's wording
+                            // classifies Retryable (a full-job redo). Hand it
+                            // back NOW as capacity; the bot re-routes to a
+                            // burrow that can run it immediately.
+                            wq.on_stage_failed(
+                                s->id(),
+                                "busy on cuda:" + std::to_string(home)
+                                    + " — home card is in video state and an "
+                                      "atomic stage cannot re-home "
+                                      "(co-residency: a slot refusal, not a "
+                                      "VRAM one) — reassign");
+                            break;
                         }
                     }
                     take_card(home, s->job_id());       // first GPU stage → this job holds its card for the whole pipeline

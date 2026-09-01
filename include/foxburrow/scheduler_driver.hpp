@@ -158,7 +158,18 @@ private:
             if (static_cast<int>(o) != g && active_job_[o] == job)
                 active_job_[o].clear();
         active_job_[g] = job;
+        recommit_on_take_(g, job);
     }
+    // CL-1 CHARGE-EVAPORATION (gate #3): keep the accept-book charge on the
+    // card the job is ACTUALLY on. promote() releases a migrated live image
+    // job's commitment from the video card; without a re-commit here the job
+    // then runs invisible to the byte gate, the family caps, and the adverts
+    // for the rest of its life. commit_job assigns (never accumulates), so
+    // this is idempotent on the same card and moves the charge with a
+    // migration; the card being left keeps its entry only until the next
+    // promote()/terminal sweep — a conservative double-charge, never an
+    // undercount. Driver-thread-only, like take_card itself.
+    void recommit_on_take_(int lane, const JobId& job);
     // NOTE: there is deliberately no op-name overlap exemption. Every GPU-touching
     // stage serializes under the one-active-job hold (one task per GPU). The only
     // legitimate overlap — the pinned tagger — runs on a separate direct dispatch

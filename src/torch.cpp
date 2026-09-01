@@ -66,6 +66,19 @@ std::size_t torch_card(int dev, const JobId& own_job,
         const auto st = j->state();
         if (st == JobState::Done || st == JobState::Failed
             || st == JobState::Cancelled) continue;
+        // STALE-CHARGE PROTECTION (gate #3): a peer whose RUNNING stage
+        // executes on a DIFFERENT card is only a book entry here — killing
+        // it destroys progress elsewhere and frees nothing physical the
+        // residency strip below does not already take.
+        if (const int el = wq.job_running_exec_gpu(j->id());
+            el >= 0 && el < static_cast<int>(Gpus::instance().lane_count())
+            && Gpus::instance().lane(el).card().cuda_index() != dev) {
+            spdlog::info("[torch] dev={} sparing peer job {} — its running "
+                         "stage executes on cuda:{} (book charge only here)",
+                         dev, j->id(),
+                         Gpus::instance().lane(el).card().cuda_index());
+            continue;
+        }
         // Scarcity protection, MEASURED: a peer strictly SCARCER than us
         // (fewer online cards can run its op) survives — killing it does
         // not re-queue, it destroys. Ties and everything else are killable:

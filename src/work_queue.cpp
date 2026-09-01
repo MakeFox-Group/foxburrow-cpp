@@ -379,6 +379,17 @@ int WorkQueue::stage_exec_gpu(const StageId& id) const {
     return it == stages_.end() ? -1 : it->second.exec_gpu;
 }
 
+int WorkQueue::job_running_exec_gpu(const JobId& job) const {
+    std::lock_guard lk(mu_);
+    for (const auto& [sid, bk] : stages_) {
+        (void)sid;
+        if (!bk.stage || bk.stage->job_id() != job) continue;
+        if (bk.stage->state() == StageState::Running && bk.exec_gpu >= 0)
+            return bk.exec_gpu;
+    }
+    return -1;
+}
+
 void WorkQueue::on_job_started(const JobId& id, int gpu_index) {
     {
         std::lock_guard lk(mu_);

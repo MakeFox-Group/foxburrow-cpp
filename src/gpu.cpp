@@ -1053,10 +1053,13 @@ bool Gpu::commit_job(const std::string& job, std::size_t bytes,
                      const std::string& family, const std::string& model) {
     if (job.empty()) return false;
     std::lock_guard lk(commit_mu_);
-    // ASSIGN, never accumulate. A job that is re-admitted (requeue after an OOM,
-    // or a mobile stage bringing it back to this card) would otherwise stack a
-    // second full commitment on top of its first and permanently shrink the
-    // card's admissible budget for the life of the process.
+    // ASSIGN, never accumulate. A job that is re-admitted (requeue after an
+    // OOM, a mobile stage bringing it back, or take_card's re-commit moving
+    // its charge to the card it actually runs on — see recommit_on_take_)
+    // would otherwise stack a second full commitment on top of its first and
+    // permanently shrink the card's admissible budget for process life.
+    // Callers: accept (co_resident_admit) and take_card; promote() and the
+    // terminal sweeps release.
     commits_[job] = JobCommit{bytes, family, model};
     return true;
 }

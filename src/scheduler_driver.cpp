@@ -188,7 +188,16 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
 // operator policy (max_parallel caps: the owner's own INI concurrency
 // choice, kept as reassign pending his carve-out ruling) vs capacity
 // (exclusions: occupancy a torch can free).
-enum class AdmitRefusal { none, policy_cap, capacity, card_state };
+// `headroom` vs `capacity` is LOAD-BEARING (canary 2026-09-01): the byte
+// gate briefly classified capacity, which armed the accept-path torch on
+// EVERY "N distinct checkpoints don't fit" refusal — on a one-card burrow
+// that is "refused everywhere", so routine load-shedding torched the card
+// every ~10s, killing the running jobs to seat the next (testset 32/278,
+// ending in a dead CUDA context). A headroom refusal is a HEALTHY reassign
+// (the job re-routes or waits for the book to release); only occupancy a
+// torch can actually free — and that work would otherwise be LOST — may be
+// classified capacity.
+enum class AdmitRefusal { none, policy_cap, capacity, headroom, card_state };
 static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lane,
                               AdmitRefusal* why = nullptr) {
     if (why) *why = AdmitRefusal::none;
@@ -455,11 +464,12 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                              ceil >> 20, distinct.size(),
                              m.weights_bytes >> 20, m.workspace_bytes >> 20,
                              m.samples, clamped ? ", CLAMPED" : "");
-                // CAPACITY, not none: this refusal is occupancy a torch can
-                // free. It was the ONLY capacity-shaped refusal left after
-                // the card-state rewrite, and leaving *why unset made the
-                // accept-path R2 torch terminal unreachable dead code.
-                if (why) *why = AdmitRefusal::capacity;
+                // HEADROOM, never capacity — see the enum comment: capacity
+                // here armed the accept torch on routine byte-gate shedding
+                // and fratricided the canary. The reassign is the fix; the
+                // accept torch stays reserved for refusals whose victim work
+                // would otherwise be lost.
+                if (why) *why = AdmitRefusal::headroom;
                 return false;
             }
         }

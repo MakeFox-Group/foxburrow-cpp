@@ -13,6 +13,9 @@
 #include <algorithm>
 #include <limits>
 #include <set>
+#include <mutex>
+#include <unordered_map>
+#include <chrono>
 
 namespace foxburrow {
 
@@ -50,6 +53,34 @@ static std::size_t job_scarcity_of(WorkQueue& wq, const JobId& job) {
 
 std::size_t torch_card(int dev, const JobId& own_job,
                        const std::string& own_op) {
+    // STORM BRAKE (canary 2026-09-01): 20 torches in 3 minutes fratricided
+    // every job on the split 5090 and ended in a dead CUDA context. The
+    // TorchLedger's futility proof cannot see ACROSS jobs — each newly
+    // arriving refused job carries a fresh (job,stage) stamp, so a cascade
+    // is one fresh grant per victim wave. A torch is a card-wide reset; two
+    // inside one minute means the first one's premise was wrong, and the
+    // honest move is the reassign the callers already fall back to. R2 is
+    // delayed by at most the window, never denied.
+    {
+        static std::mutex mu;
+        static std::unordered_map<int, std::chrono::steady_clock::time_point> last;
+        constexpr auto kTorchCooldown = std::chrono::seconds(60);
+        std::lock_guard lk(mu);
+        const auto now = std::chrono::steady_clock::now();
+        auto it = last.find(dev);
+        if (it != last.end() && now - it->second < kTorchCooldown) {
+            spdlog::warn("[torch] dev={} torch DENIED — last torch {}s ago "
+                         "(cooldown {}s): a second torch this soon is a "
+                         "cascade, not a rescue; caller reassigns instead",
+                         dev,
+                         std::chrono::duration_cast<std::chrono::seconds>(
+                             now - it->second).count(),
+                         std::chrono::duration_cast<std::chrono::seconds>(
+                             kTorchCooldown).count());
+            return 0;
+        }
+        last[dev] = now;
+    }
     auto& wq = WorkQueue::instance();
     VideoPreemption::instance().arm(dev, /*grace_ms=*/0);   // fence the bot out
     const std::size_t own_cards = capable_online_cards(own_op);

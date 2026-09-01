@@ -831,6 +831,20 @@ struct StageComponent {
 // available, market-priced, never sleeping. Returns bytes freed.
 std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need);
 
+// R2: the executing stage's identity, visible to reserve_stage_run so its
+// structural-refusal terminal can request a progress-stamped torch grant.
+// Thread-local, installed by the runner around stage execution; nullptr on
+// threads not running a stage (the terminal then falls straight to refusal).
+struct StageCtx {
+    std::string job;      // JobId (string alias; job.hpp not pulled in here)
+    std::string stage;    // StageId
+    std::string op_tag;
+    int         oom_attempts = 0;
+    int         requeues     = 0;
+};
+const StageCtx* current_stage_ctx() noexcept;
+void set_current_stage_ctx(const StageCtx* c) noexcept;   // RAII at the caller
+
 [[nodiscard]] TenancyPins reserve_stage_run(
     torch::Device dev, const char* family, const char* stage, std::size_t need,
     const std::unordered_set<TenantId>& keep, std::size_t churn_floor);

@@ -9,6 +9,8 @@
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
+#include "foxburrow/torch.hpp"             // R2 terminal: torch_card
+#include "foxburrow/torch_ledger.hpp"      // R2 terminal: progress-stamped grants
 #include "foxburrow/video_preemption.hpp"  // a video stage that OOM'd takes the card
 #include "foxburrow/model_family.hpp"      // family_is_video
 #include "foxburrow/planner_shadow.hpp"    // planner_note_stage_watermark
@@ -369,6 +371,7 @@ void GpuRunner::loop() {
             lane_.bump_pending(-1);
         }
         lane_.set_busy();
+        foxburrow::StageCtx stage_ctx_storage;   // R2: outlives the block below
         // Record the checkpoint this unit of work is on so the status frame can
         // expose "GPU is loading model M" (active_model + not-yet-resident) to
         // the bot's cold-load scheduler. Cleared in finally below.
@@ -389,6 +392,17 @@ void GpuRunner::loop() {
             // Tag any model loads this stage triggers (checkpoint disk read / component H2D) with the
             // active job, so they surface as "loading <component>" job_events. Cleared in the finally.
             set_stage_load_context(load_job_id, load_stage_id, lane_.index());
+            // R2: publish this stage's identity + attempt stamps so
+            // reserve_stage_run's structural-refusal terminal can request a
+            // progress-guarded torch. Cleared with the load context below.
+            if (auto* scp = std::get_if<std::shared_ptr<Stage>>(&w);
+                scp && *scp) {
+                stage_ctx_storage = foxburrow::StageCtx{
+                    (*scp)->job_id(), (*scp)->id(),
+                    std::string((*scp)->op_tag()),
+                    (*scp)->oom_attempts(), (*scp)->requeue_count()};
+                foxburrow::set_current_stage_ctx(&stage_ctx_storage);
+            }
             // Default the LOAD_* rows' model field to this stage's gen model (checkpoint / z-image /
             // flux2 model); get_vae overrides it to the forced VAE for the SDXL VAE stages.
             set_stage_model(m);
@@ -439,6 +453,7 @@ void GpuRunner::loop() {
                 // would leave this card Busy forever and strand it.
                 lane_.clear_active_model();
                 clear_stage_load_context();
+        foxburrow::set_current_stage_ctx(nullptr);
                 lane_.set_ready();
                 continue;
             }
@@ -1358,6 +1373,42 @@ void GpuRunner::loop() {
                                  sp && (*sp)->retriable(), sp ? (*sp)->oom_attempts() : -1);
                 }
             }
+            // R2 TERMINAL (owner ruling 2026-08-31): the evict+retry above met
+            // a card it could not clear — pinned peers or policy pins hold it.
+            // Torch once (progress-guarded by the ledger: same job/stage stamp
+            // twice = the last torch bought nothing, provably futile), retry
+            // once more on the cleared card. Only a denied grant or a failed
+            // post-torch retry reaches the requeue/reassign below, which is
+            // now the honest "physics" exit, not the first resort.
+            if (!recovered && !cancelled_in_retry && is_oom(e)) {
+                auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
+                if (sp && *sp && (*sp)->retriable()
+                    && foxburrow::TorchLedger::instance().request(
+                           lane_.card().cuda_index(), (*sp)->job_id(),
+                           (*sp)->id(),
+                           {(*sp)->oom_attempts(), (*sp)->requeue_count()})) {
+                    struct TorchGuard {   // disarm the fence on every exit
+                        int dev;
+                        ~TorchGuard() {
+                            foxburrow::VideoPreemption::instance().disarm(dev);
+                        }
+                    } _tg{lane_.card().cuda_index()};
+                    (void)foxburrow::torch_card(lane_.card().cuda_index(),
+                                                (*sp)->job_id(),
+                                                std::string((*sp)->op_tag()));
+                    try {
+                        run_and_finish();
+                        recovered = true;
+                    } catch (const foxburrow::CancelledSignal&) {
+                        cancelled_in_retry = true;
+                    } catch (const std::exception& e3) {
+                        spdlog::error("[gpu-{}] stage {} failed even on a "
+                                      "TORCHED card: {} — genuine capacity, "
+                                      "reassigning",
+                                      lane_.index(), (*sp)->op_tag(), e3.what());
+                    }
+                }
+            }
             // A cancel is not a failure: WorkQueue::cancel already marked the
             // work Cancelled, so terminalising it here would overwrite that with
             // an error the user did not cause.
@@ -1567,6 +1618,11 @@ void GpuRunner::loop() {
         // Work is done (or failed) — this GPU is no longer executing it, so stop
         // the crash handlers attributing a later death to a finished stage.
         foxburrow::crash::clear(lane_.index());
+        // Torch ownership ends with the work, success and failure alike — the
+        // ledger's mutual-torch protection only guards a LIVE beneficiary.
+        if (auto* spt = std::get_if<std::shared_ptr<Stage>>(&w); spt && *spt)
+            foxburrow::TorchLedger::instance().release(
+                lane_.card().cuda_index(), (*spt)->job_id());
 
         // FRAGMENTATION CONTROL REMOVED (allocator rewrite, G10).
         //
@@ -1592,6 +1648,7 @@ void GpuRunner::loop() {
         // empty at every stage boundary so nothing accumulates across stages.
         lane_.clear_active_model();
         clear_stage_load_context();
+        foxburrow::set_current_stage_ctx(nullptr);
         lane_.set_ready();
     }
 }

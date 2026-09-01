@@ -1052,6 +1052,11 @@ public:
     std::size_t yield_to_driver(std::size_t bytes) noexcept {
         return space_.yield_to_driver(bytes);
     }
+    // MAPPED-but-idle bytes (lazy-decommit LRU) — the measured input for a
+    // full flush (torch's "yield everything idle"), never a guessed size.
+    [[nodiscard]] std::size_t idle_bytes() const noexcept {
+        return space_.stats().committed_idle;
+    }
 
     // Step 2: name the OCCUPIED slots whose eviction would cover `bytes`,
     // largest first (fewest tenants displaced for the room). Pinned slots are

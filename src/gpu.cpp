@@ -1,6 +1,9 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/torch.hpp"
+#include "foxburrow/torch_ledger.hpp"
+#include "foxburrow/video_preemption.hpp"
 #include "foxburrow/video_encoder.hpp"   // nvenc_sessions_in_use (ctx ratchet quiescence)
 
 #include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
@@ -639,6 +642,12 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     return freed;
 }
 
+namespace {
+thread_local const StageCtx* t_stage_ctx = nullptr;
+}
+const StageCtx* current_stage_ctx() noexcept { return t_stage_ctx; }
+void set_current_stage_ctx(const StageCtx* c) noexcept { t_stage_ctx = c; }
+
 // R1: the vmm ladder's immediate-reclamation hook. Runs on the allocating
 // lane thread with no vmm/arena lock held (VmmSpace contract). Reuses the
 // reserve path's market-priced eviction — daemon and hook cannot disagree
@@ -750,18 +759,48 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
         // waits: make_room's settle is the non-blocking cudaEventQuery sweep.
         if (const auto* ar = card.arena()) {
             const auto fit = ar->can_fit(room_ask);
-            const std::size_t structural =
+            std::size_t structural =
                 fit.ceiling > fit.immovable_bytes
                     ? fit.ceiling - fit.immovable_bytes : 0;
+            bool torched = false;
+            if (structural < room_ask) {
+                // R2 (owner ruling): a structural shortfall here is pinned
+                // slot bytes — the one thing reclaim provably cannot touch
+                // and EXACTLY what a torch removes (the measured incident was
+                // a leaked 4898 MiB slot pin livelocking 154 h3 reserves).
+                // Torch once, progress-guarded by the ledger, re-measure;
+                // only then is refusal honest physics.
+                if (const auto* sc = current_stage_ctx();
+                    sc != nullptr
+                    && TorchLedger::instance().request(
+                           dev.index(), sc->job, sc->stage,
+                           {sc->oom_attempts, sc->requeues})) {
+                    spdlog::warn("[{}] stage reserve ({}/{}) {} MiB "
+                                 "structurally short — TORCHING the card "
+                                 "(owner ruling R2)",
+                                 dev.str(), family ? family : "?",
+                                 stage ? stage : "?",
+                                 (room_ask - structural) >> 20);
+                    (void)torch_card(dev.index(), sc->job, sc->op_tag);
+                    VideoPreemption::instance().disarm(dev.index());
+                    (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
+                    (void)evict_unpinned_for(card, room_ask, keep);
+                    torched = true;
+                    const auto fit2 = ar->can_fit(room_ask);
+                    structural = fit2.ceiling > fit2.immovable_bytes
+                                     ? fit2.ceiling - fit2.immovable_bytes : 0;
+                }
+            }
             if (structural < room_ask) {
                 spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} MiB, "
                              "{} MiB structurally admissible (ceiling={} "
-                             "pinned={} free-now={}). {}",
+                             "pinned={} free-now={} torched={}). {}",
                              dev.str(), family ? family : "?",
                              stage ? stage : "?", room_ask >> 20,
                              structural >> 20, fit.ceiling >> 20,
                              fit.immovable_bytes >> 20,
-                             card.available_bytes() >> 20, ar->occupancy());
+                             card.available_bytes() >> 20, torched,
+                             ar->occupancy());
                 // OOM-WORDED so the runner's is_oom substring classifier
                 // routes it to reassign, exactly as anima_pipeline does.
                 throw std::runtime_error(
@@ -769,7 +808,8 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                     "/" + std::string(stage ? stage : "?") + " needs " +
                     std::to_string(room_ask >> 20) + " MiB, card has " +
                     std::to_string(structural >> 20) +
-                    " MiB structurally after reclaim");
+                    " MiB structurally after reclaim" +
+                    (torched ? " and a full torch" : ""));
             }
         }
     }

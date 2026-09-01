@@ -1007,7 +1007,19 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             in_flight_bytes_ -= need_commit.size() * gran_;
             unwind_locked(/*keep_va=*/true);
         }
-        ++wait_retries;
+        // BOUNDED on a dead device (audit follow-up): DriverClaim refuses
+        // FOREVER once the space is abandoned, so an unbounded retry here
+        // spins the lane thread for the process's life. Exit typed — the
+        // shim routes poisoned to the non-OOM device-failure path, never a
+        // retry onto the dead card. A capture-window refusal stays a retry
+        // (captures close), bounded by the same wait_retries cap the
+        // peer-nap rung uses.
+        if (abandoned() || ++wait_retries > 32) {
+            drop_kept();
+            res.fail = abandoned() ? Fail::poisoned : Fail::commit_oom;
+            commit_cv_.notify_all();
+            return res;
+        }
         continue;
     }
 

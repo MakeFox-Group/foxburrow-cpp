@@ -670,6 +670,17 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
     const auto& keep = (sc && sc->keep) ? *sc->keep : empty_keep;
     const std::size_t freed =
         evict_unpinned_for(card, card.available_bytes() + need, keep);
+    // SOFT-REAP the slots the eviction just emptied (audit follow-up): an
+    // evicted weight slot's granules only become harvest fodder once the
+    // slot VACATES — without this the freed bytes sat occupied-by-nothing
+    // until some later refusal reaped them, and the very retry this hook
+    // exists to fund could still miss.
+    if (freed > 0) {
+        try {
+            if (auto* ar = fb::FbCudaAllocator::instance().arena(cuda_dev))
+                (void)ar->reap_free_slots();   // soft: vacate, keep VA
+        } catch (...) {}
+    }
     // Stock flush ONLY when eviction produced nothing (audit C10): torch's
     // stock emptyCache is process-wide across all cards, and calling it per
     // starved rung on a nine-card host is the 2c78656 stall shape. On a
@@ -895,6 +906,15 @@ TenancyPins reserve_for_stage(Gpu& card, const char* family,
     // nothing and the allocation falls through to stock. Charged for the
     // activation plus the keep-set components that are not resident yet.
     {
+        // Publish the keep set for the R1 reclaim hook across this window
+        // (audit follow-up: reserve_stage_run got this scope, its twin here
+        // did not — same load->pin self-eviction gap, same fix).
+        struct KeepScope {
+            ~KeepScope() { if (sc) const_cast<StageCtx*>(sc)->keep = nullptr; }
+            const StageCtx* sc;
+        } keep_scope{current_stage_ctx()};
+        if (keep_scope.sc)
+            const_cast<StageCtx*>(keep_scope.sc)->keep = &keep;
         std::size_t need = activation_bytes;
         for (const auto& c : comps)
             if (c.in_keep && !c.resident) need += c.expected_bytes;
@@ -1248,9 +1268,12 @@ void Gpu::touch_model(TenantId t) {
 void Gpu::pin_model(TenantId t, bool pinned, bool policy) {
     auto& r = residency_of(device().index());
     if (pinned) {
-        (void)policy;   // policy pins are taken at registration (pin_tenant
-                        // policy=true); this path only ever ADDS stage pins.
-        if (!r.pin(t)) {
+        // policy=true lands a POLICY pin on the slot (audit C7): the
+        // tagger/upscaler/bgremover caches pin their masters permanently,
+        // and taking those as stage pins left policy_pins_ = 0 — so
+        // max_admissible_bytes advertised their bytes as obtainable and
+        // admission overcommitted the utility cards.
+        if (!r.pin(t, nullptr, policy)) {
             spdlog::warn("[gpu] dev={} pin_model: pin did not land on token={} "
                          "(stale or retiring); caller believes it is pinned",
                          device().index(), static_cast<unsigned long long>(t));

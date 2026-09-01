@@ -416,7 +416,7 @@ std::vector<TenantId> CardResidency::tokens_for(const std::vector<std::string>& 
 // The arena call is made OUTSIDE the row lock. It takes the arena mutex, which
 // the free path also takes; holding two locks in one order here and the reverse
 // order there is how this deadlocks.
-bool CardResidency::pin(TenantId t, std::uintptr_t* slot_base) {
+bool CardResidency::pin(TenantId t, std::uintptr_t* slot_base, bool policy) {
     std::string tenant;
     {
         DeviceState& s = state(device_);
@@ -441,7 +441,7 @@ bool CardResidency::pin(TenantId t, std::uintptr_t* slot_base) {
     }
     std::uintptr_t base = 0;
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_))
-        base = a->pin_tenant(tenant);
+        base = a->pin_tenant(tenant, policy);
     if (slot_base) *slot_base = base;
     return true;
 }

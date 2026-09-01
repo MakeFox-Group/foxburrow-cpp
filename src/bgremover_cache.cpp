@@ -283,7 +283,7 @@ void BgremoverCache::pin_model(const std::string& name, torch::Device device) {
     // to carry was frozen at first construction and did none of those.
     Gpu& card = Gpus::instance().card(device.index());
     for (const auto& e : card.residency_snapshot())
-        if (e.family == "bgremover" && e.label == name) card.pin_model(e.token, true);
+        if (e.family == "bgremover" && e.label == name) card.pin_model(e.token, true, /*policy=*/true);
 }
 
 bool BgremoverCache::is_pinned(const std::string& name, torch::Device device) const {

@@ -210,7 +210,8 @@ public:
     // the row mid-stage, and a name-keyed release can then resolve to a
     // different slot of the same layout (the 4898 MiB orphan pin, glucose
     // 2026-08-31).
-    [[nodiscard]] bool pin(TenantId t, std::uintptr_t* slot_base = nullptr);
+    [[nodiscard]] bool pin(TenantId t, std::uintptr_t* slot_base = nullptr,
+                           bool policy = false);
     // True only while a row for t EXISTS and its unload hook is in flight.
     //
     // The distinction a missed pin cannot make on its own: pin() returns false

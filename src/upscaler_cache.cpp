@@ -339,7 +339,7 @@ void UpscalerCache::pin_model(const std::string& name, torch::Device device) {
     // reload following an eviction, and a pin that applies to only one card.
     Gpu& card = Gpus::instance().card(device.index());
     for (const auto& e : card.residency_snapshot()) {
-        if (e.family == "upscaler" && e.label == name) card.pin_model(e.token, true);
+        if (e.family == "upscaler" && e.label == name) card.pin_model(e.token, true, /*policy=*/true);
     }
 }
 

@@ -2644,7 +2644,14 @@ Arena::Feasibility Arena::can_fit(std::size_t bytes) const {
         f.capacity = span_.bytes;
         for (const auto& sl : slots_) {
             if (sl.pins() > 0) f.immovable_bytes += sl.capacity();
-            if (sl.pins() > sl.policy_pins())
+            // Skip slots the CEILING already excluded (occupied + policy-
+            // pinned): a slot holding BOTH pin kinds (bgremover/upscaler
+            // mid-run: pins=2, policy_pins=1) was subtracted twice from
+            // structural = ceiling − stage_pinned, and under R2 that
+            // under-report torches a card that actually had room
+            // (verification chief's C6-residual spot-check).
+            if (sl.pins() > sl.policy_pins()
+                && !(sl.occupied() && sl.policy_pins() > 0))
                 f.stage_pinned_bytes += sl.capacity();
         }
     }

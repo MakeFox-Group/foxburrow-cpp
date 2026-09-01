@@ -203,6 +203,12 @@ inline ErrorClass classify_error(const std::string& s) {
      || s.find("Xid") != std::string::npos
      || s.find("driver") != std::string::npos
      || s.find("PCIe") != std::string::npos)              return ErrorClass::GpuFault;
+    // A lane refusing an op it does not run is a ROUTING miss, not a bad
+    // request: the advert/claim disagreed for a moment (F5 — "place: lane N
+    // (cuda:M) denies op X" used to fall into the cuda catch-all below and
+    // terminalise with a user-visible cancel while the emitting comment
+    // promised a re-route). Capacity → the bot re-routes.
+    if (s.find("denies op") != std::string::npos)         return ErrorClass::Capacity;
     if (s.find("CUDA") != std::string::npos
      || s.find("cuda") != std::string::npos)              return ErrorClass::ParamInvalid;
     // Deterministic bad request — terminal. Re-running won't change the

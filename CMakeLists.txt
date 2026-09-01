@@ -492,6 +492,15 @@ target_compile_options(foxburrow_core PRIVATE
 # init_global_pinned_pools arity) and broke `cmake --build build` for everyone.
 add_executable(foxburrowd src/main.cpp src/jemalloc_conf.cpp)
 
+# Universal-retry tripwire (RT-3): retriable() defaults TRUE on the promise
+# that every stage consumes bus inputs through take_or_cached only. That
+# promise is enforced at build time — a direct bus.take() in a run body
+# fails the foxburrowd build, matching what stage.hpp's comment claims.
+add_custom_command(TARGET foxburrowd POST_BUILD
+    COMMAND bash ${CMAKE_SOURCE_DIR}/tools/testset/check_no_bus_take.sh
+    COMMENT "tripwire: no direct bus.take in stage run bodies"
+    VERBATIM)
+
 # Export the dynamic symbol table so the std::set_terminate handler's
 # backtrace_symbols_fd() prints FUNCTION NAMES rather than bare addresses.
 # Without this the handler still fires and still says whether an exception was

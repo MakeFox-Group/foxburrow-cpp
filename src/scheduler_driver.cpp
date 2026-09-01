@@ -299,14 +299,18 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     //
     // Replaces the VIDEO/BIG-IMAGE exclusion + SDXL-sneak apparatus (9acc52c
     // lineage): video and image never co-reside BY STATE, not by per-tick
-    // mediation. A stage of a job ALREADY committed here is exempt — a
-    // re-accept of committed work on a DRAINING card must not self-refuse
-    // (finishing in-flight image IS the drain).
+    // mediation. A job ALREADY committed here is exempt on a DRAINING card
+    // ONLY — finishing in-flight image IS the drain. The exemption must NOT
+    // extend to VIDEO (SM-3): once promoted, a committed image job's
+    // remaining stages place elsewhere (inputs are cached and migrate);
+    // letting them back in would re-create the co-residency the machine
+    // exists to forbid.
     {
         const auto inc_fam = family_from_string(fam);
         if (inc_fam != ModelFamily::Unknown
             && !card.card_accepts_family(inc_fam)
-            && !card.job_committed(pj->id())) {
+            && !(card.video_state() == Gpu::CardVideoState::Draining
+                 && card.job_committed(pj->id()))) {
             spdlog::info("[card-state] refuse job {} ({}) on cuda:{} — card is {} "
                          "(re-home / reassign)",
                          pj->id(), fam, card.cuda_index(),
@@ -1060,6 +1064,22 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
         if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(j.get());
             gj && family_is_video(gj->family()))
             demanded.insert(gj->family());
+    // SM-1 (rollout audit, CRITICAL): a queued video job spends nearly its
+    // whole pre-accept life in NONE of the other probes — decomposition runs
+    // before this tick, pool admit is post-accept, commitment is post-accept.
+    // Without this scan the IMAGE->DRAINING edge never fires for a single
+    // arriving video job (the accept-defer spins forever) and the VIDEO exit
+    // collapses the state the same call promotion created. Any non-terminal,
+    // un-homed video GenerateJob IS demand.
+    for (const auto& j : wq.list_jobs()) {
+        if (!j || j->home_gpu() >= 0) continue;
+        const auto st = j->state();
+        if (st == JobState::Done || st == JobState::Failed
+            || st == JobState::Cancelled) continue;
+        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(j.get());
+            gj && family_is_video(gj->family()))
+            demanded.insert(gj->family());
+    }
     for (const auto& ps : ready_pool_.all_claimable())
         if (ps.stage && family_is_video(ps.stage->model_ref().family))
             demanded.insert(ps.stage->model_ref().family);
@@ -1077,9 +1097,15 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
             if (family_is_video(f)) {
                 committed_video[c.cuda_index()].insert(f);
                 demanded.insert(f);
-            } else {
-                image_live[c.cuda_index()] = true;
             }
+            // SM-3: image commitments do NOT gate the drain. A commitment is
+            // an accept-time book entry that survives cross-card requeues, so
+            // testing it held a physically idle card DRAINING for the whole
+            // stall window and then torched a job progressing elsewhere.
+            // OCCUPANCY (active_job_ below) is the drain condition; a
+            // committed image job between stages places its next stage on
+            // another card — the state gate's committed-job exemption applies
+            // in DRAINING only, never VIDEO (see co_resident_admit).
         }
         if (!active_job_[l].empty())
             if (auto pj = wq.get_job(active_job_[l]))
@@ -1114,6 +1140,7 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
     //    the daemon's own stall bound while a video job waits gets torched —
     //    progress-guarded by the ledger, kills are OOM-worded retryable,
     //    NEVER cancel.
+    std::set<int> promoted_this_call;   // one-tick exit grace (SM-1 belt)
     for (int dev : devs) {
         auto& c = gpus.card(dev);
         if (c.video_state() != Gpu::CardVideoState::Draining) continue;
@@ -1121,25 +1148,43 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
             && c.draining_ms() >
                    std::chrono::duration_cast<std::chrono::milliseconds>(
                        stall_deadline_).count()) {
-            // C3: advance the futility stamp once per stall window so exactly
-            // one torch is granted per window, not one per process lifetime.
+            // C3 windowing lives HERE, not in the ledger: the driver's own
+            // per-tick sweep erases a stamp keyed to the synthetic
+            // "card-drain" id (its job is never live in the queue), so the
+            // ledger's futility proof cannot bound this path — SM-2. One
+            // torch per stall window, tracked driver-locally.
             const int epoch = static_cast<int>(
                 c.draining_ms() /
                 std::max<std::int64_t>(
                     1, std::chrono::duration_cast<std::chrono::milliseconds>(
                            stall_deadline_).count()));
-            if (!foxburrow::TorchLedger::instance().owner_live(dev)
+            auto it_e = last_drain_torch_epoch_.find(dev);
+            const bool fresh_window =
+                it_e == last_drain_torch_epoch_.end() || epoch > it_e->second;
+            if (fresh_window
+                && !foxburrow::TorchLedger::instance().owner_live(dev)
                 && foxburrow::TorchLedger::instance().request(
                        dev, JobId{"card-drain"},
                        "drain:" + std::to_string(dev), {epoch, 0})) {
+                last_drain_torch_epoch_[dev] = epoch;
                 spdlog::warn("[card-state] dev={} DRAINING past stall_deadline "
                              "with image still live — TORCHING (owner ladder R2)",
                              dev);
                 // C2: torch with the demanded family's defining stage so
                 // job-scarcity math protects video peers and kills image.
+                // SM-4: an unknown drain family falls back to any video
+                // family THIS card runs (drain semantics = single-capable
+                // work waits here), never to a literal that may not be
+                // capability-known and would invert the scarcity math.
                 const auto* tr = foxburrow::FamilyRegistry::instance().find(
                     drain_for_.count(dev) ? drain_for_[dev]
                                           : ModelFamily::Unknown);
+                if (!(tr && tr->defining_stage))
+                    for (const ModelFamily vf : kVideoFamilies)
+                        if (dev_runs(dev, vf)) {
+                            tr = foxburrow::FamilyRegistry::instance().find(vf);
+                            break;
+                        }
                 (void)foxburrow::torch_card(
                     dev, JobId{"card-drain"},
                     tr && tr->defining_stage ? std::string(tr->defining_stage)
@@ -1148,9 +1193,11 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
                 foxburrow::TorchLedger::instance().release(dev, JobId{"card-drain"});
             }
         }
-        if (!image_live[dev] && c.enter_video())
+        if (!image_live[dev] && c.enter_video()) {
+            promoted_this_call.insert(dev);
             spdlog::info("[card-state] dev={} DRAINING -> VIDEO (image drained)",
                          dev);
+        }
     }
     // 3) IMAGE -> DRAINING edge, per unserved demanded family, b902dda order
     //    (toward the most video-specialized card, fewest committed jobs).
@@ -1183,15 +1230,22 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
                          "(0 image slots advertised; in-flight image will finish)",
                          best, family_to_string(f));
             // Idle card: promote in the same tick — no latency added.
-            if (!image_live[best] && gpus.card(best).enter_video())
+            if (!image_live[best] && gpus.card(best).enter_video()) {
+                promoted_this_call.insert(best);
                 spdlog::info("[card-state] dev={} DRAINING -> VIDEO (card was idle)",
                              best);
+            }
         }
     }
     // 4) VIDEO -> IMAGE exit: no demand this card serves + no sticky batch.
     for (int dev : devs) {
         auto& c = gpus.card(dev);
         if (c.video_state() != Gpu::CardVideoState::Video) continue;
+        // One-tick grace: never exit a state this same invocation created —
+        // the accept loop has not run yet, so the deferred video job that
+        // triggered the drain has had zero chance to claim the card (SM-1's
+        // promote-then-exit collapse).
+        if (promoted_this_call.count(dev)) continue;
         if (!committed_video[dev].empty()) continue;   // a video job still owns it
         bool wanted = false;
         for (const ModelFamily f : demanded)

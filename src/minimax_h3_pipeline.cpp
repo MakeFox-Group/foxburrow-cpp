@@ -1303,8 +1303,13 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // desynced whenever another pipeline sharing the copy changed the stack,
     // and it could not survive a handle release at all.
     {
-        std::unique_lock<std::shared_mutex> ex;
-        if (dit_mu_) ex = std::unique_lock<std::shared_mutex>(*dit_mu_);
+        // SharedModuleGuard, not a raw unique_lock (F7): apply_lora/
+        // clear_loras enqueue async writes on THIS stream, and a raw lock
+        // releases with no fence_release — a peer lane's fence_acquire then
+        // waits on a stale writer_ev and can GPU-race the in-flight deltas
+        // (the nan-fp8-multilane shape). The guard records the completion
+        // event on release, exactly as anima/ltx already do.
+        SharedModuleGuard ex(dit_mu_, device_, SharedModuleGuard::Mode::Exclusive);
         if (!dit_sig_ || *dit_sig_ != lkey) {
             dit_->clear_loras();
             torch::Tensor curve_grid;

@@ -976,15 +976,17 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // CARD VIDEO-STATE GATE (mirror of co_resident_admit — mobile stages
         // bypass accept, so the state is re-checked at placement; one test,
         // both sites call the same Gpu::card_accepts_family). A stage of a job
-        // ALREADY committed here is exempt: finishing in-flight image work is
-        // what DRAINING is for — refusing it would wedge the drain it serves.
-        // Applies to ALL generate stages, not just heavy ones: a light image
-        // tail hopping onto a VIDEO card is deliberately gone (owner: do not
-        // spend effort saving SDXL on a video card).
+        // ALREADY committed here is exempt on a DRAINING card only: finishing
+        // in-flight image work is what DRAINING is for — but once the card is
+        // VIDEO the committed image job's remaining stages place elsewhere
+        // (inputs cached, they migrate). Applies to ALL generate stages, not
+        // just heavy ones: a light image tail hopping onto a VIDEO card is
+        // deliberately gone (owner: do not spend effort saving SDXL there).
         {
             const auto sfam = sch.model_ref.family;
             if (sfam != ModelFamily::Unknown && !g.card_accepts_family(sfam)
-                && !(!sch.job_id.empty() && g.job_committed(sch.job_id))) {
+                && !(g.video_state() == Gpu::CardVideoState::Draining
+                     && !sch.job_id.empty() && g.job_committed(sch.job_id))) {
                 deferred_busy = true;
                 last_reason = lane_tag(gpus, static_cast<int>(i))
                             + " card video-state refuses this family (transient)";

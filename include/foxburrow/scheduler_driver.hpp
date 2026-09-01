@@ -121,6 +121,10 @@ private:
     // with that family's defining stage so scarcity math protects video peers
     // (C2). Driver-thread-only, like active_job_.
     std::unordered_map<int, ModelFamily> drain_for_;
+    // Last stall-window epoch the drain backstop torched each card in (SM-2:
+    // the ledger sweep erases the synthetic card-drain stamp every tick, so
+    // the one-torch-per-window bound must live here). Driver-thread-only.
+    std::unordered_map<int, int> last_drain_torch_epoch_;
     // Host-limbo bookkeeping (see limbo_count()). Guarded by its own mutex
     // because capacity is read from the status/WS threads, not the driver loop.
     mutable std::mutex       limbo_mu_;

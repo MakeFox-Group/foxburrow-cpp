@@ -204,6 +204,12 @@ public:
     virtual bool retriable() const { return true; }
     int  oom_attempts() const { return oom_attempts_; }
     void note_oom_attempt() { ++oom_attempts_; }
+    // Fresh in-place budget on each cross-card requeue (RT-1): without this,
+    // a stage whose budget was spent on card A reached the torch as the FIRST
+    // action on card B — evict->retry->torch inverted into evict->torch. The
+    // futility stamp still progresses via requeue_count_, so the torch
+    // loop-guard is unaffected.
+    void reset_oom_attempts() { oom_attempts_ = 0; }
 
     // ── Cross-card re-queue budget (unrecoverable OOM) ────────────────────────
     // When in-place retry is exhausted the runner returns the stage to the READY

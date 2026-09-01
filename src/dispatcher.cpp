@@ -2824,6 +2824,10 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
                 if (ci == dev_caps.end() || !ci->second.count(fam)) continue;  // not F-capable
                 auto& card = Gpus::instance().card(dev);
                 if (!family_cap_ok(card, fam)) continue;   // F can't run here anyway
+                // SM-6: make the commit claim TRUE by code, not by accident —
+                // B4 is image-vs-image only; a non-IMAGE card is never drained
+                // for anything here (its state advert already governs it).
+                if (card.video_state() != Gpu::CardVideoState::Image) continue;
                 // The reserve-for-video clause is GONE: a card DRAINING or
                 // VIDEO for demanded video already advertises no image caps
                 // at all (the state advert above), so B4 cannot drain it for
@@ -2902,6 +2906,10 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
             const auto& g = Gpus::instance().lane(w->index);
             if (g.busy_status() == Gpu::Busy::Busy) continue;
             if (g.pending_work() > 0) continue;
+            // A DRAINING card's idle worker is not capacity (SM-5): the state
+            // advert already offers it nothing, and counting it here made
+            // BurrowFreeSlots overstate during every drain.
+            if (g.card().video_state() == Gpu::CardVideoState::Draining) continue;
         }
         const auto& caps = w->gpu.capabilities_derived;
         if (has_main_lane_capability(caps)) {

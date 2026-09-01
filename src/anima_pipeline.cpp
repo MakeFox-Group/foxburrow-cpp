@@ -524,6 +524,9 @@ Qwen3Model& AnimaPipeline::load_qwen() {
         impl_->qwen_token  = loaded.token;
         impl_->qwen_mu     = loaded.mu;    // shared-copy mutation guard (GPU-split)
         impl_->qwen_sig    = loaded.sig;
+        // F6 follow-up: this get() never published a writer fence, so a peer
+        // lane's shared acquire found an empty slot and walked into the H2D.
+        if (loaded.fresh) publish_writer_fence(impl_->qwen_mu, impl_->device);
         impl_->qwen_loaded = true;
     }
     return impl_->qwen;

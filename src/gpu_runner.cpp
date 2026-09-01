@@ -697,7 +697,10 @@ void GpuRunner::loop() {
                             if (r.residual_bytes > kResidualWarnBytes) {
                                 spdlog::warn("[fb-band] dev={} lane={} left {} MiB in "
                                              "{} blocks at the stage boundary (peak {} MiB) "
-                                             "— something is Transient that should not be",
+                                             "— something is Transient that should not be, "
+                                             "OR a requeued/parked stage retains its "
+                                             "take_or_cached inputs (expected under "
+                                             "universal retry — not a leak)",
                                              dev, lane, r.residual_bytes >> 20,
                                              r.residual_blocks, r.peak_bytes >> 20);
                             }
@@ -1334,7 +1337,8 @@ void GpuRunner::loop() {
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                         // Every stage caches its consumed inputs (take_or_cached), so a
                         // re-queue to ANOTHER card is always safe — the cache migrates
-                        // via pinned host staging (no P2P on the fleet). Remember the
+                        // via a host round-trip (pageable; no P2P on the fleet, and
+                        // take_or_cached's migration path is not the pinned ring). Remember the
                         // card that starved us so the retry does not come straight back
                         // here: this card is the warmest one for the stage (it just
                         // loaded the model), so the placer would re-pick it, OOM again,
@@ -1449,9 +1453,14 @@ void GpuRunner::loop() {
         foxburrow::crash::clear(lane_.index());
         // Torch ownership ends with the work, success and failure alike — the
         // ledger's mutual-torch protection only guards a LIVE beneficiary.
+        // Both variants: atomic Jobs hold grants too (RT-2 — the Job-side
+        // grant previously leaked until the ≤5s sweep).
         if (auto* spt = std::get_if<std::shared_ptr<Stage>>(&w); spt && *spt)
             foxburrow::TorchLedger::instance().release(
                 lane_.card().cuda_index(), (*spt)->job_id());
+        else if (auto* jpt = std::get_if<std::shared_ptr<Job>>(&w); jpt && *jpt)
+            foxburrow::TorchLedger::instance().release(
+                lane_.card().cuda_index(), (*jpt)->id());
 
         // FRAGMENTATION CONTROL REMOVED (allocator rewrite, G10).
         //

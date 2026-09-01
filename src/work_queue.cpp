@@ -462,6 +462,7 @@ bool WorkQueue::requeue_stage(const StageId& id) {
             return false;
 
         st.note_requeue();
+        st.reset_oom_attempts();   // fresh in-place budget on the new card (RT-1)
         attempt = st.requeue_count();
         // Back to Ready: the driver's next tick picks it up in ready_stages() and
         // re-admits it (admit is idempotent), then place() picks a feasible card.

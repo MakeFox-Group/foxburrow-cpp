@@ -43,8 +43,10 @@ public:
         ++torches_;
         return true;
     }
-    // Ownership ends when the owner's stage goes terminal — success and
-    // failure alike (wired from the runner's per-work teardown).
+    // Ownership ends when the owner's WORK goes terminal — success and
+    // failure alike, Stage and atomic Job variants both (wired from the
+    // runner's per-work teardown; the driver's drain backstop releases its
+    // synthetic card-drain grant inline).
     void release(int dev, const JobId& job) {
         std::lock_guard lk(mu_);
         if (dev >= 0 && dev < static_cast<int>(owner_.size())

@@ -152,7 +152,5 @@ public:
 // §S.3.1 toggle predicted_free_ms busy-pricing (default off). Set at startup from
 // [scheduler] use_predicted_free_ms; its benefit is measured on the 8-10 GPU fleet.
 void set_use_predicted_free_ms(bool on);
-// §S.3.1 look-ahead deferral window in ms (0 = off). Set from [scheduler] imminent_free_wait_ms.
-void set_imminent_free_wait_ms(double ms);
 
 }  // namespace foxburrow

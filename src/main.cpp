@@ -233,6 +233,10 @@ int main(int argc, char** argv) {
     // sleeps in one maltose boot billed as compute). The hook keeps
     // vmm_space torch-free for the standalone tools.
     fb::set_idle_wait_notify(&foxburrow::add_stage_vram_wait_ms);
+    // R1: the ladder's starvation rung evicts residency IMMEDIATELY instead
+    // of sleeping for a peer's step boundary. Guarded inside the hook by
+    // Gpus::initialised(), so wiring it this early is safe.
+    fb::set_reclaim_hook(&foxburrow::vmm_immediate_reclaim);
 
     // EVENT REAPER (P4, bridge form): a dedicated thread sweeps every carved
     // device's pending-free queue on a short cadence, so bytes freed behind
@@ -2336,7 +2340,6 @@ int main(int argc, char** argv) {
     spdlog::info("lora-bake backend: config='{}' → {}", ini.scheduler.bake_backend,
                  foxburrow::bake_on_gpu() ? "GPU (inline on worker card)" : "CPU (off-GPU bake lane)");
     foxburrow::set_use_predicted_free_ms(ini.scheduler.use_predicted_free_ms);   // §S.3.1 (default off)
-    foxburrow::set_imminent_free_wait_ms(ini.scheduler.imminent_free_wait_ms);   // §S.3.1 look-ahead (0=off)
     // §U.7 SLA force budgets → urgency broker (no premium > 2 min, no free > 5 min by default).
     foxburrow::broker_instance().set_urgency_budgets(ini.scheduler.urgency_premium_budget_ms,
                                                      ini.scheduler.urgency_free_budget_ms);

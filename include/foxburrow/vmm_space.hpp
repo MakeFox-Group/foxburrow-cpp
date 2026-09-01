@@ -61,6 +61,13 @@ namespace fb {
 // accrue to the calling lane's active stage. Standalone tools leave it null.
 void set_idle_wait_notify(void (*fn)(std::int64_t ms)) noexcept;
 
+// R1 (owner ruling 2026-08-31): the alloc ladder must never sleep waiting
+// for another lane to free memory. When starved it calls this hook to make
+// memory free NOW: evict unpinned residency above the arena (market-priced,
+// cheapest heat first). Returns bytes freed. Called with NO vmm lock held,
+// never under capture, never re-entrantly (thread-local guard at the caller).
+void set_reclaim_hook(std::size_t (*fn)(int device, std::size_t need)) noexcept;
+
 // Span is defined in cuda_arena.hpp today; during the re-base both headers
 // need it, so it lives here under a guard the arena header mirrors.
 #ifndef FB_SPAN_DEFINED

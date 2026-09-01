@@ -930,7 +930,6 @@ struct SchedulerConfig {
     // §S.3.1 imminent_free look-ahead window (ms, 0 = OFF). When >0, a stage whose best FREE card would
     // evict-to-load its model defers if a BUSY card holds that model and predicted_free_ms < this window
     // — waiting for the warm card instead of evicting. Needs use_predicted_free_ms data; tuned on the fleet.
-    double imminent_free_wait_ms = 0.0;
 
     // SLA force budgets: the accrued queue-wait (ms) at which a premium/free job forces placement,
     // overriding the burrow's GPU-load optimisation. This is the starvation-freedom ceiling — "no premium

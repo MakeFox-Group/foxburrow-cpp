@@ -826,6 +826,11 @@ struct StageComponent {
 // eviction ladder actually freed where Anima only asserted a won't-fit. The fold
 // keeps Wan's honest diagnostic for both; the floor stays a PARAMETER so each
 // family retains its measured value.
+// R1 immediate-reclaim hook body (wired into VmmSpace at startup): evict
+// unpinned residency on `cuda_dev` until `need` beyond current free is
+// available, market-priced, never sleeping. Returns bytes freed.
+std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need);
+
 [[nodiscard]] TenancyPins reserve_stage_run(
     torch::Device dev, const char* family, const char* stage, std::size_t need,
     const std::unordered_set<TenantId>& keep, std::size_t churn_floor);

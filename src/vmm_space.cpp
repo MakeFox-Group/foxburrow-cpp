@@ -27,6 +27,15 @@ void set_idle_wait_notify(void (*fn)(std::int64_t)) noexcept {
     g_idle_wait_notify = fn;
 }
 
+// R1 immediate-reclamation hook (see the header): daemon wires this to
+// gpu.cpp's market-priced eviction; standalone tools leave it null and the
+// ladder then exits typed instead of reclaiming.
+static std::size_t (*g_reclaim_hook)(int, std::size_t) = nullptr;
+void set_reclaim_hook(std::size_t (*fn)(int, std::size_t)) noexcept {
+    g_reclaim_hook = fn;
+}
+static thread_local bool t_in_reclaim = false;
+
 std::atomic<int>        VmmSpace::g_capture_gate{0};
 std::atomic<int>        VmmSpace::g_cumem_active{0};
 std::mutex              VmmSpace::g_capture_mu;
@@ -352,68 +361,43 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // returns driver memory) -> retry. Two self-trims bound the ladder;
     // peer-publish waits retry without consuming a self-trim (they spend
     // time, not memory) and are bounded by their own counter.
-    int trim_attempts = 0;
-    int wait_retries  = 0;
-    int idle_waits    = 0;
+    int trim_attempts  = 0;
+    int wait_retries   = 0;
+    int reclaim_rounds = 0;   // diagnostics; the real bound is PROGRESS below
 
-    // Bounded wait for a granule to go ref-free. Epoch-predicated on
-    // idle_epoch_ (bumped by release_span under mu_), so ONLY a real idle
-    // transition wakes it early — commit/unwind traffic on commit_cv_
-    // cannot burn the 3-wait budget (audit MEDIUM on e1d6a9f). Returns
-    // false once the budget is spent or capture forbids waiting. Callers
-    // hold NOTHING when they call this: every path to it has unwound.
-    // 6 x 500 ms: a video DiT frees its transients at ~2 s STEP boundaries
-    // (lazy decommit means those frees raise idle but never lower committed,
-    // so only a TRIM can monetize them into budget headroom). The old
-    // 3 x 100 ms budget could not span a step — the ladder burned its trims
-    // on mid-step scraps (harvests of ~300 granules beside "idle 15 GiB"
-    // stats taken a step-boundary later) and the burst arrived after the
-    // cap. Callers REFUND trim_attempts when this returns true: new idle is
-    // new material, and the cap's job is bounding futile re-trims of the
-    // same starved state, not forbidding progress.
-    const auto wait_for_idle = [&]() noexcept -> bool {
-        if (capture_gate_up() || idle_waits >= 6) return false;
-        ++idle_waits;
-        bool woke = false;
-        const auto t_wait0 = std::chrono::steady_clock::now();
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            const std::uint64_t e0 = idle_epoch_;
-            woke = idle_cv_.wait_for(lk, std::chrono::milliseconds(500),
-                                     [&] { return idle_epoch_ != e0; });
-        }
-        // FEED THE METER (via the hook — see set_idle_wait_notify above).
-        // stage_vram_wait_ms was built for exactly this wait (stage.cpp: "a
-        // TEXT_ENCODE billed 13.0s of which ~12.5s was this wait") but had
-        // ZERO feeders since the 2026-08-26 audit — so 54,017 silent sleeps
-        // in one 15.4 h maltose boot billed as pure compute, and a 43 s warm
-        // text_encode left no log line at all (this lambda's own line is
-        // 1-in-256 rate-limited). Thread-local at the receiver, accrues to
-        // the lane's active stage; the billed line SURFACES it, never
-        // subtracts.
+    // R1 (owner ruling 2026-08-31) replacement for the 6 x 500 ms idle-waits:
+    // once a burrow accepts work it CANNOT wait — a card MUST have space
+    // evicted IMMEDIATELY. The wait's job — peer transients freeing at ~2 s
+    // step boundaries — is served by IMMEDIATE reclamation instead: the hook
+    // evicts unpinned residency above the arena (market order), whose spans
+    // land committed-IDLE, which is exactly what the next self-trim harvests.
+    // Bounded by PROGRESS, not a timer: true only if >= 1 granule was freed,
+    // and every productive call permanently removes a resident from a finite
+    // set — terminates with no tuned constant. Callers hold NOTHING (the
+    // wait's contract, inherited). The vram-wait meter now bills the reclaim
+    // wall time — same overlay, honest cause. Callers still REFUND
+    // trim_attempts on true: newly-evicted idle is new material.
+    const auto reclaim_now = [&]() noexcept -> bool {
+        if (capture_gate_up() || g_reclaim_hook == nullptr || t_in_reclaim)
+            return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        t_in_reclaim = true;
+        std::size_t freed = 0;
+        try { freed = g_reclaim_hook(device_, bytes); } catch (...) { freed = 0; }
+        t_in_reclaim = false;
         if (g_idle_wait_notify != nullptr)
             g_idle_wait_notify(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - t_wait0).count());
-        // INSTRUMENTATION ONLY — no behaviour change (2026-08-28). Today only
-        // the TERMINAL rungs log, so the population that matters most is
-        // invisible: asks that sleep here one to six times and then SUCCEED.
-        // Those are the only mechanism in this ladder with the right
-        // magnitude for maltose's +1700 ms VAE-decode gap (each turn is a
-        // 500 ms quantum; the gap is ~3.4 quanta), and no counter in the
-        // process can currently confirm or refute it — the 16 "no idle
-        // granule" lines per boot are only the asks that spent all six.
-        // Rate-limited with this file's usual 1-in-256 idiom, emitted with
-        // mu_ already released.
+                    std::chrono::steady_clock::now() - t0).count());
+        ++reclaim_rounds;
         static std::atomic<std::uint64_t> n{0};
         const auto k = n.fetch_add(1, std::memory_order_relaxed);
         if (k < 16 || (k & 0xFFu) == 0)
-            spdlog::info("[vmm] dev={} idle-wait #{} of 6 for a {} MiB ask — "
-                         "{} (occurrence {})",
-                         device_, idle_waits, bytes >> 20,
-                         woke ? "woke on a real free" : "timed out at 500 ms",
+            spdlog::info("[vmm] dev={} immediate-reclaim round {} for a {} MiB "
+                         "ask freed {} MiB (occurrence {})",
+                         device_, reclaim_rounds, bytes >> 20, freed >> 20,
                          k + 1);
-        return true;
+        return freed >= gran_;
     };
 
     // Release every pooled handle back to the driver — the budget rung's
@@ -659,6 +643,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // held: no refs, no VA, no COMMITTING claims. The predicate is
             // coarse (any publish wakes us) and that is fine; the retry
             // re-classifies from scratch.
+            // R1 NOTE: this wait is on an IN-FLIGHT DRIVER CALL landing (a
+            // peer's MemCreate/MemMap publish), not on another lane freeing
+            // memory — the ruling outlaws waiting for frees, and this is not
+            // one.
             commit_cv_.wait_for(lk, std::chrono::milliseconds(100),
                                 [] { return false; });
             retry_attempt = true;
@@ -727,20 +715,20 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // rung the space refused a 1739 MiB ask while holding 24 GiB idle —
         // incident class 1 reborn one layer down.
         if (trim_attempts >= 2 || capture_gate_up()) {
-            // Trims exhausted is not the end: the idle-wait has ITS OWN
+            // Trims exhausted is not the end: immediate reclaim has ITS OWN
             // budget (audit HIGH on e1d6a9f — two partial harvests used to
-            // starve the wait entirely and refuse with idle_waits still 0).
-            if (wait_for_idle()) { trim_attempts = 0; continue; }
+            // starve the wait entirely and refuse with reclaim_rounds still 0).
+            if (reclaim_now()) { trim_attempts = 0; continue; }
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0) {
                 std::lock_guard<std::mutex> lk(mu_);
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET after {} "
-                             "self-trims and {} idle-wait(s) — committed={} "
+                             "self-trims and {} reclaim round(s) — committed={} "
                              "MiB inflight={} MiB pool={} MiB stash={} MiB "
                              "(all {} MiB) need_new={} MiB squeeze={} MiB "
                              "budget={} MiB{} (occurrence {})",
-                             device_, bytes >> 20, trim_attempts, idle_waits,
+                             device_, bytes >> 20, trim_attempts, reclaim_rounds,
                              committed_bytes_ >> 20, in_flight_bytes_ >> 20,
                              (pool_.size() * gran_) >> 20,
                              (stash.size() * gran_) >> 20,
@@ -755,8 +743,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // Fail::poisoned exit added after Phase C only covers asks that
             // reach Phase B; these four rung-terminal refusals sit EARLIER in
             // the ladder and can be reached without ever getting there — and a
-            // rung can spin for up to 2 trim_attempts x 6 x 500 ms of
-            // wait_for_idle, which is ample room for main.cpp's 120 s lane
+            // rung can spin for 2 trim_attempts of driver-call-bounded
+            // immediate reclaim — no sleep component remains (R1) — yet a
+            // slow eviction chain is still room for main.cpp's 120 s lane
             // deadline to abandon the device mid-loop. Returning commit_oom
             // there hands the shim a c10::OutOfMemoryError carrying the exact
             // text "CUDA out of memory", which is what the runner's is_oom
@@ -884,8 +873,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (victims.empty()) {
             // RELEASE THE CLAIM BEFORE THE ESCAPES. Everything below this line
             // is either a nested claim of its own (raid_pool takes one) or a
-            // pure condvar wait with NO driver call at all — and wait_for_idle
-            // sleeps up to 500 ms. Holding our claim across that is exactly the
+            // the immediate-reclaim hook, which makes driver calls of its
+            // OWN. Holding our claim across that is exactly the
             // pattern the Phase-B site fixes with its "MUST be released HERE"
             // note, and it was never applied to the two rung-local claims:
             // g_cumem_active would read non-zero for half a second with nothing
@@ -912,16 +901,16 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             //      retriable in place).
             if (!capture_gate_up()) {
                 if (raid_pool()) { ++trim_attempts; continue; }
-                if (wait_for_idle()) { trim_attempts = 0; continue; }   // waits do not consume trims
+                if (reclaim_now()) { trim_attempts = 0; continue; }   // waits do not consume trims
             }
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0)
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET and no idle "
                              "granule to self-trim (all committed is live/"
-                             "pinned) after {} idle-wait(s) — need_new={} MiB "
+                             "pinned) after {} reclaim round(s) — need_new={} MiB "
                              "squeeze={} MiB (occurrence {})",
-                             device_, bytes >> 20, idle_waits,
+                             device_, bytes >> 20, reclaim_rounds,
                              need_new_bytes >> 20,
                              squeeze_.load(std::memory_order_relaxed) >> 20,
                              k + 1);
@@ -985,6 +974,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             g_capture_owner.load(std::memory_order_acquire) == std::this_thread::get_id();
         bool cleared = false;
         if (!i_am_capturer) {
+            // R1 NOTE: this waits for a CUDA-graph capture window to CLOSE
+            // (an in-flight driver operation), not for another lane to free
+            // memory — outside the ruling's scope.
             std::unique_lock<std::mutex> glk(g_capture_mu);
             cleared = g_capture_cv.wait_for(glk, std::chrono::milliseconds(kCaptureWaitMs),
                                             [] { return g_capture_gate.load(std::memory_order_acquire) == 0; });
@@ -1148,9 +1140,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         }
     }
     commit_cv_.notify_all();
-    // MUST be released HERE: the driver rung below sleeps up to 500 ms in
-    // wait_for_idle, and holding the claim across that would keep
-    // g_cumem_active non-zero — and a capture warning firing — for the same time.
+    // MUST be released HERE: the driver rung below runs the immediate-
+    // reclaim hook, which makes driver calls of its own; holding the claim
+    // across that would keep g_cumem_active non-zero — and a capture warning
+    // firing — for that whole time.
     claim.release();
 
     // A DEVICE THAT DIED MID-ALLOC EXITS TYPED, NOT AS OOM. commit_oom is
@@ -1176,15 +1169,15 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // would return zero bytes to the driver that just said no.
         if (trim_attempts >= 2 || capture_gate_up()) {
             // Same as the budget rung's gate: exhausted trims still leave
-            // the idle-wait its own budget (audit HIGH on e1d6a9f).
-            if (wait_for_idle()) { trim_attempts = 0; continue; }
+            // immediate reclaim its own progress bound (audit HIGH on e1d6a9f).
+            if (reclaim_now()) { trim_attempts = 0; continue; }
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0)
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER refused the "
-                             "commit after {} self-trims and {} idle-wait(s) "
+                             "commit after {} self-trims and {} reclaim round(s) "
                              "(occurrence {})",
-                             device_, bytes >> 20, trim_attempts, idle_waits,
+                             device_, bytes >> 20, trim_attempts, reclaim_rounds,
                              k + 1);
             drop_kept();
             res.fail = abandoned() ? Fail::poisoned : Fail::commit_oom;
@@ -1219,15 +1212,15 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // Nothing of ours is held here — Phase C unwound on failure.
             if (!capture_gate_up()) {
                 if (raid_pool()) { ++trim_attempts; continue; }
-                if (wait_for_idle()) { trim_attempts = 0; continue; }
+                if (reclaim_now()) { trim_attempts = 0; continue; }
             }
             static std::atomic<std::uint64_t> n2{0};
             const auto k2 = n2.fetch_add(1, std::memory_order_relaxed);
             if (k2 < 16 || (k2 & 0x3Fu) == 0)
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER refused and "
-                             "no idle granule to release after {} idle-wait(s) "
+                             "no idle granule to release after {} reclaim round(s) "
                              "(occurrence {})",
-                             device_, bytes >> 20, idle_waits, k2 + 1);
+                             device_, bytes >> 20, reclaim_rounds, k2 + 1);
             drop_kept();
             res.fail = abandoned() ? Fail::poisoned : Fail::commit_oom;
             return res;
@@ -1469,8 +1462,8 @@ bool VmmSpace::release_span(Span s) noexcept {
         // Lazy decommit: the granule STAYS mapped (2.4.c).
     }
     va_give_locked_({s.base, bytes});
-    // Newly idle granules are what the ladder's bounded idle-wait sleeps
-    // for. Bump the epoch and notify idle_cv_ ONLY — commit_cv_'s
+    // Newly idle granules are harvest material for the ladder's trims.
+    // Bump the epoch and notify idle_cv_ ONLY — commit_cv_'s
     // peer-nappers are waiting on publishes, not frees, and herd-waking
     // them on every span free is pure mu_ churn (audit MEDIUM x2 on
     // e1d6a9f).

@@ -639,6 +639,26 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     return freed;
 }
 
+// R1: the vmm ladder's immediate-reclamation hook. Runs on the allocating
+// lane thread with no vmm/arena lock held (VmmSpace contract). Reuses the
+// reserve path's market-priced eviction — daemon and hook cannot disagree
+// about whom to displace. Never sleeps, never polls the driver.
+std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
+    if (!Gpus::initialised()) return 0;
+    Gpu& card = Gpus::instance().card(cuda_dev);
+    if (!card.has_residency()) return 0;
+    // Target = current free + the ask: evict_unpinned_for early-exits on
+    // available_bytes() >= need, so the ask is expressed beyond what is
+    // already free. Empty keep set: accepted work outranks every warm
+    // tenant (owner ruling R3); pins still refuse on their own.
+    const std::size_t freed =
+        evict_unpinned_for(card, card.available_bytes() + need, {});
+    // Stock segments are idle bytes the ladder cannot see; hand them back
+    // so the retry's self-trim can monetise them. Bounded, this card only.
+    try { fb::FbCudaAllocator::instance().emptyStockCache(); } catch (...) {}
+    return freed;
+}
+
 TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                               const char* stage, std::size_t need,
                               const std::unordered_set<TenantId>& keep,

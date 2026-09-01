@@ -271,7 +271,6 @@ void note_layout_commit(int gpu_index, ModelFamily fam, double dwell_ms) {
 }
 
 std::atomic<bool> g_use_pfm{false};   // §S.3.1 predicted_free_ms busy-pricing toggle (default OFF)
-std::atomic<double> g_imminent_free_wait_ms{0.0};   // §S.3.1 look-ahead deferral window (0 = OFF)
 
 double load_penalty(const Lane& g) {
     // Estimated wait time for a new stage submitted to this card now.
@@ -358,7 +357,6 @@ bool placement_warn_due(int gpu_index, const std::string& op_tag) {
 
 // §S.3.1 toggle the predicted_free_ms busy-pricing (default off; set from [scheduler] use_predicted_free_ms).
 void set_use_predicted_free_ms(bool on) { g_use_pfm.store(on, std::memory_order_relaxed); }
-void set_imminent_free_wait_ms(double ms) { g_imminent_free_wait_ms.store(ms, std::memory_order_relaxed); }
 
 Scheduler::Scheduler() = default;
 
@@ -1659,40 +1657,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                          ? "  <<< COLD WINNER, WARM IDLE CARD PASSED OVER" : "");
     }
 
-    // §S.3.1 imminent_free look-ahead (DEFAULT OFF; gated by imminent_free_wait_ms). Unforced path ONLY
-    // (zero on the forced path). If the winning card would have to LOAD M (M not resident there) while a
-    // BUSY card already holds M and is predicted to FREE it within the wait window, DEFER so the stage
-    // waits for the warm card instead of forcing an eviction now. Bounded by the knob; benefit measured
-    // on the 8-10 GPU fleet (this is why it's off by default until tuned there).
-    const double imm_wait = g_imminent_free_wait_ms.load(std::memory_order_relaxed);
-    if (imm_wait > 0.0 && best.gpu_index >= 0 && !fdec.active
-        && urg.phase != foxburrow::UrgencyPhase::Forcing
-        && !sch.model_ref.label.empty()) {
-        auto m_resident_on = [&](int gi) -> bool {
-            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi)))
-                if (e.label == sch.model_ref.label) return true;
-            return false;
-        };
-        if (!m_resident_on(best.gpu_index)) {        // winner would have to evict-to-load M
-            for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
-                if (static_cast<int>(i) == best.gpu_index) continue;
-                const Lane& g = gpus.lane(static_cast<int>(i));
-                if (g.busy_status() != Gpu::Busy::Busy || !m_resident_on(static_cast<int>(i))) continue;
-                const std::string op = g.current_op();
-                const double pf = op.empty() ? 1e9
-                    : std::max(0.0, global_traffic_stats().predicted_op_runtime_ms(op)
-                                    - g.current_op_running_ms());
-                if (pf < imm_wait) {
-                    spdlog::debug("[imminent_free] {} deferring: {} frees {} in ~{:.0f}ms (<{:.0f})",
-                                  sch.op_tag, lane_tag(gpus, static_cast<int>(i)),
-                                  sch.model_ref.label, pf, imm_wait);
-                    return RejectReason{"imminent_free: defer for "
-                                            + lane_tag(gpus, static_cast<int>(i)),
-                                        /*transient=*/true};
-                }
-            }
-        }
-    }
+    // §S.3.1 imminent_free look-ahead DELETED (R1, owner ruling 2026-08-31):
+    // a knob whose whole effect is "make accepted work WAIT for another
+    // lane's predicted free" violates the accepted-work-never-waits ruling
+    // even armed-off, and a dead tunable contradicts the no-dead-tunables
+    // spirit of the INI rule. The warm-card economics it approximated now
+    // live in value()'s full-rank placement (the cold-winner fix).
 
     return best;
 }

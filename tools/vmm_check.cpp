@@ -526,6 +526,67 @@ bool case3v(int dev) {
     return g_failures.load() == 0;
 }
 
+// case R1: the immediate-reclaim hook contract. With a hook that frees real
+// spans the starved ladder must RETRY and succeed; with no hook it must exit
+// TYPED (commit_oom), never sleep. Ships with the R1 wait_for_idle removal.
+fb::VmmSpace* g_r1_space = nullptr;
+std::vector<fb::Span>* g_r1_pool = nullptr;
+std::size_t r1_mock_reclaim(int, std::size_t) {
+    if (g_r1_pool == nullptr || g_r1_pool->empty() || g_r1_space == nullptr)
+        return 0;
+    const fb::Span s = g_r1_pool->back();
+    g_r1_pool->pop_back();
+    return g_r1_space->release_span(s) ? s.bytes : 0;
+}
+
+bool caseR1(int dev) {
+    std::printf("case R1: immediate-reclaim hook — retry on progress, typed exit on none\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+    std::vector<fb::Span> held;
+    for (;;) {
+        auto r = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::End::low,
+                          fb::VmmSpace::Backing::per_granule);
+        if (r.fail != fb::VmmSpace::Fail::ok) break;
+        held.push_back(*r.span);
+    }
+    check(held.size() >= 4, "filled the budget (" + std::to_string(held.size()) + " x 128 MiB)");
+
+    // Leg 1: hook frees a span -> the starved ask must SUCCEED.
+    g_r1_space = &sp; g_r1_pool = &held;
+    fb::set_reclaim_hook(&r1_mock_reclaim);
+    auto r1 = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::End::low,
+                       fb::VmmSpace::Backing::per_granule);
+    check(r1.fail == fb::VmmSpace::Fail::ok,
+          "starved ask succeeded via the reclaim hook");
+    if (r1.fail == fb::VmmSpace::Fail::ok) held.push_back(*r1.span);
+
+    // Leg 2: no hook -> the starved ask exits TYPED, and FAST (no sleeps).
+    fb::set_reclaim_hook(nullptr);
+    const auto t0 = clk::now();
+    // Refill any slack leg 1 left, then push one past the wall.
+    for (;;) {
+        auto r = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::End::low,
+                          fb::VmmSpace::Backing::per_granule);
+        if (r.fail != fb::VmmSpace::Fail::ok) {
+            check(r.fail == fb::VmmSpace::Fail::commit_oom,
+                  "hookless starvation exits typed commit_oom");
+            break;
+        }
+        held.push_back(*r.span);
+    }
+    const double el = ms_between(t0, clk::now());
+    check(el < 3000.0, "no sleep component remains (refusal path took " +
+                           std::to_string(static_cast<int>(el)) + " ms)");
+    for (auto& h : held) sp.release_span(h);
+    sp.empty_cache();
+    g_r1_space = nullptr; g_r1_pool = nullptr;
+    return g_failures.load() == 0;
+}
+
 // case 6: fence-pressure trim — pool-first ordering, hysteresis shape, and
 // pins excluded.
 bool case6(int dev) {
@@ -627,6 +688,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!gate_only) {
+        ok &= caseR1(dev);
         ok &= case1(dev);
         ok &= case2(dev);
         ok &= case6(dev);

@@ -31,6 +31,7 @@ struct SharedModuleEvents {
     std::shared_ptr<c10::cuda::CUDAEvent> writer_ev;
     std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> reader_evs;
     int active = 0;   // holders right now — reported via concurrent()
+    std::uint64_t write_epoch = 0;   // exclusive acquires — see writer_epoch()
 };
 std::unordered_map<void*, SharedModuleEvents>& shared_ev_map() {
     static std::unordered_map<void*, SharedModuleEvents> m;
@@ -81,6 +82,10 @@ void fence_acquire(const std::shared_ptr<std::shared_mutex>& mu,
         if (exclusive) {
             for (auto& e : slot.reader_evs) wait_on.push_back(e);
             slot.reader_evs.clear();   // consumed by this fence
+            // Mutation intent: invalidate any weight-hash stamp taken before
+            // this writer's changes. Bumped at ACQUIRE so no verify that races
+            // the write window can pass against a pre-write stamp.
+            ++slot.write_epoch;
         }
     }
     if (wait_on.empty()) return;
@@ -134,6 +139,12 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
     evs.push_back(std::move(ev));
 }
 
+std::uint64_t writer_epoch(const std::shared_ptr<std::shared_mutex>& mu) {
+    if (!mu) return 0;
+    std::lock_guard lk(shared_ev_mu());
+    return slot_for(mu).write_epoch;
+}
+
 torch::Device current_stage_device() {
     if (!torch::cuda::is_available()) return torch::Device(torch::kCPU);
     return torch::Device(torch::kCUDA, c10::cuda::current_device());
@@ -166,18 +177,31 @@ SharedModuleGuard::~SharedModuleGuard() {
 void publish_writer_fence(const std::shared_ptr<std::shared_mutex>& mu,
                           torch::Device dev) {
     if (!mu || !dev.is_cuda()) return;
-    auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
-    {
-        c10::cuda::CUDAGuard g(dev);
-        ev->record(c10::cuda::getCurrentCUDAStream(dev.index()));
-    }
     std::lock_guard lk(shared_ev_mu());
-    // Only the writer event is replaced. Reader events are deliberately LEFT
-    // alone: get() also returns warm, where nothing was copied and a reader may
-    // still be in flight, and this cannot tell the two apart. Keeping a stale
-    // reader event costs a future writer one block() on an already-complete
-    // event; dropping a live one costs correctness.
-    slot_for(mu).writer_ev = std::move(ev);
+    auto& slot = slot_for(mu);
+    c10::cuda::CUDAGuard g(dev);
+    auto s = c10::cuda::getCurrentCUDAStream(dev.index());
+    // CHAIN, never clobber. Unlike fence_release, callers here did NOT pass
+    // through fence_acquire, so an existing writer event may cover a PEER
+    // lane's writes still in flight (bake/quantise on its stream). Replacing
+    // it with an event recorded on this lane's idle stream completes
+    // immediately and unfences those writes — the step-0 whole-row-NaN class
+    // (nan-fp8-multilane). Blocking our recording stream on the old event
+    // first makes the new event's completion imply the old one's, so the
+    // single-writer_ev invariant survives with correctness intact. Held
+    // under shared_ev_mu deliberately: block/record are async enqueues, and
+    // an unlocked read-then-replace lets two concurrent publishers each
+    // chain on the SAME old event and drop the other's.
+    if (slot.writer_ev && !slot.writer_ev->query())
+        slot.writer_ev->block(s);
+    auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
+    ev->record(s);
+    // Reader events are deliberately LEFT alone: get() also returns warm,
+    // where nothing was copied and a reader may still be in flight, and this
+    // cannot tell the two apart. Keeping a stale reader event costs a future
+    // writer one block() on an already-complete event; dropping a live one
+    // costs correctness.
+    slot.writer_ev = std::move(ev);
 }
 
 void record_module_stream(const torch::nn::Module& m, torch::Device dev) {

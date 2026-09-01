@@ -423,6 +423,90 @@ void await_retire(int dev, TenantId t) {
                  "retrying anyway", dev, static_cast<unsigned long long>(t),
                  kBudget.count());
 }
+
+// ---- WEIGHT-TEAR CHECKSUM (job 31823940) --------------------------------
+// A strided bit-pattern sample of the resident device weights. Bit-pattern,
+// not value: the tear class delivers foreign bytes that often decode as
+// perfectly finite floats, and NaN payloads must compare unequal to
+// themselves' float form. One host sync per call (the final item()), a few
+// ms on the UNet — paid once per manager-cold acquire, which is the exact
+// window the 31823940 tear survived twice.
+std::uint64_t sample_hash_of(const torch::nn::Module& m, torch::Device dev) {
+    torch::NoGradGuard ng;
+    c10::cuda::CUDAGuard g(dev);
+    std::vector<torch::Tensor> sums;
+    sums.reserve(512);
+    std::int64_t i = 0;
+    for (const auto& p : m.parameters(/*recurse=*/true)) {
+        if (!p.defined() || !p.is_cuda()) continue;
+        const std::int64_t n = p.numel();
+        if (n == 0) continue;
+        auto sample = p.detach().reshape({-1})
+                       .index({torch::indexing::Slice(0, n, 64)});
+        torch::Tensor bits;
+        switch (sample.element_size()) {
+            case 1: bits = sample.view(torch::kInt8);  break;
+            case 2: bits = sample.view(torch::kInt16); break;
+            case 4: bits = sample.view(torch::kInt32); break;
+            case 8: bits = sample.view(torch::kInt64); break;
+            default: continue;
+        }
+        // Position-weighted so two tensors exchanging bytes cannot cancel.
+        sums.push_back(bits.sum() * (2 * i + 1));
+        ++i;
+    }
+    if (sums.empty()) return 0x9e3779b97f4a7c15ull;
+    const auto total = torch::stack(sums).sum().item<std::int64_t>();
+    return 0x9e3779b97f4a7c15ull ^ static_cast<std::uint64_t>(total);
+}
+
+// Verify-or-stamp for one shared component copy. Returns false ONLY on a
+// CONFIRMED tear: the resident bytes changed while writer_epoch — bumped by
+// every exclusive fence_acquire, i.e. every legitimate mutation intent
+// (LoRA apply/clear, bake, restore) — did not. A changed epoch or a fresh
+// materialisation re-stamps instead of verifying, so legitimate writes can
+// never read as tears. The shared lock held across the hash keeps a writer
+// from starting mid-sample; the read fence orders the sample after a peer
+// lane's still-in-flight load writes.
+bool verify_or_stamp_weights(const char* what, torch::Device dev,
+                             const torch::nn::Module& m,
+                             const DeviceCopy& copy,
+                             const std::shared_ptr<std::shared_mutex>& mu,
+                             bool fresh) {
+    const auto& st = copy.weight_stamp();
+    if (!st) return true;
+    std::shared_lock<std::shared_mutex> lk;
+    if (mu) lk = std::shared_lock<std::shared_mutex>(*mu);
+    fence_acquire(mu, dev, /*exclusive=*/false);
+    const std::uint64_t ep = writer_epoch(mu);
+    std::uint64_t h = 0;
+    try {
+        h = sample_hash_of(m, dev);
+    } catch (const std::exception& e) {
+        // A dying context must degrade to "unverified", never to a spurious
+        // tear or a thrown getter.
+        spdlog::warn("[{}] weight-stamp hash failed on {} — skipping: {}",
+                     dev.str(), what, e.what());
+        return true;
+    }
+    if (!fresh && st->stamped.load(std::memory_order_acquire) &&
+        st->epoch.load(std::memory_order_acquire) == ep) {
+        const std::uint64_t want = st->hash.load(std::memory_order_acquire);
+        if (want != h) {
+            spdlog::error("[{}] WEIGHT TEAR CONFIRMED on {}: resident bytes "
+                          "changed with no writer (stamp {:016x} != now "
+                          "{:016x}, epoch {}) — dropping copy for cold "
+                          "re-materialise",
+                          dev.str(), what, want, h, ep);
+            return false;
+        }
+        return true;
+    }
+    st->hash.store(h, std::memory_order_release);
+    st->epoch.store(ep, std::memory_order_release);
+    st->stamped.store(true, std::memory_order_release);
+    return true;
+}
 }  // namespace
 
 CLIPLEncoder& SDXLPipeline::get_clip_l() {
@@ -436,8 +520,12 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
   // once the raced eviction completes, and the new row's pin lands); after 3
   // misses fail honestly-retriable, same as the displaced-guard's fatal path.
   for (int attempt = 0; ; ++attempt) {
-    // See get_unet: the fence must fire only on a real load.
-    const bool clip_l_was_warm = clip_l_loaded_;
+    // See get_unet: the fence must fire only on a real WRITE. Gating on
+    // clip_l_loaded_ was the fence-clobber bug: release_clip_handles resets
+    // that flag every job while the shared copy stays warm, so every job
+    // start republished a fence on its own idle stream over a peer lane's
+    // live one. copy_on's fresh bit is the truth.
+    bool clip_l_fresh = false;
     if (!clip_l_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_l: no SDXLCheckpoint bound");
@@ -457,6 +545,22 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         // ONE owning snapshot — see get_unet for why four separate lookups was a
         // race rather than four reads of the same thing.
         const DeviceCopy copy = model->copy_on(card);
+        clip_l_fresh   = copy.freshly_materialised();
+        // WEIGHT-TEAR CHECKSUM: stamp a fresh materialisation, verify a warm
+        // reattach. The 31823940 tear survived two warm encodes because
+        // nothing compared the resident bytes against anything; this does,
+        // and converts the next incident from failed jobs into one cold
+        // reload. See verify_or_stamp_weights.
+        if (!verify_or_stamp_weights("CLIP-L", device_,
+                                     *copy.as<CLIPLEncoder>(), copy,
+                                     copy.mutation_mu_ptr(), clip_l_fresh)) {
+            if (attempt >= 2)
+                throw std::runtime_error(
+                    "CLIP_L resident weights torn (checksum mismatch with no "
+                    "writer) — retriable, cold reload on retry");
+            model->drop_from(card);
+            continue;
+        }
         // Publish under life_->m — the LoRA unload hook reads these exact
         // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
         // across the load above, so an evictor is not blocked for seconds.
@@ -471,8 +575,8 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         clip_l_loaded_ = true;
     }
     // PUBLISH THE WRITER FENCE — see the block comment over the UNet's,
-    // including why this is conditional on an actual load.
-    if (!clip_l_was_warm) publish_writer_fence(clip_l_mu_, device_);
+    // including why this is conditional on an actual materialisation.
+    if (clip_l_fresh) publish_writer_fence(clip_l_mu_, device_);
     if (!tok_clip_l_) return clip_l_;
     card().touch_model(tok_clip_l_);
     // Pin handoff (see load_pin_unet_): outside life_->m, released when
@@ -495,8 +599,9 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
   // PIN-OR-RETRY — see get_clip_l. A displaced CLIP-G is the WORST of the
   // four: wrong conditioning at a valid-looking output, no tripwire.
   for (int attempt = 0; ; ++attempt) {
-    // See get_unet: the fence must fire only on a real load.
-    const bool clip_g_was_warm = clip_g_loaded_;
+    // See get_clip_l: the fence gates on copy_on's fresh bit, never on the
+    // per-pipeline loaded flag that resets every job.
+    bool clip_g_fresh = false;
     if (!clip_g_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_clip_g: no SDXLCheckpoint bound");
@@ -513,6 +618,18 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         Gpu& card      = Gpus::instance().card(device_.index());
         // ONE owning snapshot — see get_unet.
         const DeviceCopy copy = model->copy_on(card);
+        clip_g_fresh   = copy.freshly_materialised();
+        // WEIGHT-TEAR CHECKSUM — see get_clip_l.
+        if (!verify_or_stamp_weights("CLIP-G", device_,
+                                     *copy.as<CLIPGEncoder>(), copy,
+                                     copy.mutation_mu_ptr(), clip_g_fresh)) {
+            if (attempt >= 2)
+                throw std::runtime_error(
+                    "CLIP_G resident weights torn (checksum mismatch with no "
+                    "writer) — retriable, cold reload on retry");
+            model->drop_from(card);
+            continue;
+        }
         // Publish under life_->m — the LoRA unload hook reads these exact
         // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
         // across the load above, so an evictor is not blocked for seconds.
@@ -524,8 +641,8 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         clip_g_loaded_ = true;
     }
     // PUBLISH THE WRITER FENCE — see the block comment over the UNet's,
-    // including why this is conditional on an actual load.
-    if (!clip_g_was_warm) publish_writer_fence(clip_g_mu_, device_);
+    // including why this is conditional on an actual materialisation.
+    if (clip_g_fresh) publish_writer_fence(clip_g_mu_, device_);
     if (!tok_clip_g_) return clip_g_;
     card().touch_model(tok_clip_g_);
     load_pin_clip_g_ = Gpus::instance().card(device_.index()).pin(
@@ -568,10 +685,14 @@ SDXLUNet& SDXLPipeline::get_unet() {
                      device_.str(), unet_baked_sig_, pending_bake_sig_);
         release_unet_handle();
     }
-    // Did THIS call actually load? Captured after the variant-switch release
-    // above, which is what turns a stack change into a fresh load. The writer
-    // fence below must fire only when weights were really written -- see there.
-    const bool unet_was_warm = unet_loaded_;
+    // Did THIS call actually WRITE? The old test — the per-pipeline
+    // unet_loaded_ flag — answered a different question: "was THIS MANAGER's
+    // handle cold", which release_unet_handle makes true every variant switch
+    // and release_clip_handles' siblings make true every job, while the
+    // SHARED copy stays warm. A manager-cold/copy-warm reacquire then
+    // published a fence for writes that never happened. copy_on's fresh bit
+    // is the truth; see the writer-fence block comment below.
+    bool unet_fresh = false;
     if (!unet_loaded_) {
         std::string lbl = label_;
         double evp = 1.0;
@@ -597,6 +718,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // copy and a token or guard from another -- or from none. copy_on() takes
         // the handle once, under that lock, and keeps the weights alive.
         const DeviceCopy copy = model->copy_on(card);
+        unet_fresh = copy.freshly_materialised();
         // PIN BEFORE PUBLISH (the handoff's real window, measured): the tail
         // pin sat after this life_->m scope, and that lock can stall tens of
         // ms behind a foreign evictor's hook — long enough for a concurrent
@@ -621,6 +743,19 @@ SDXLUNet& SDXLPipeline::get_unet() {
             // Without the wait, copy_on() hands back this very row again and
             // the loop spins out its whole budget inside one millisecond.
             await_retire(device_.index(), copy.token());
+            continue;
+        }
+        // WEIGHT-TEAR CHECKSUM — see get_clip_l. Runs with the load pin
+        // already held, so the bytes cannot be refilled mid-sample.
+        if (!verify_or_stamp_weights("UNet", device_,
+                                     *copy.as<SDXLUNet>(), copy,
+                                     copy.mutation_mu_ptr(), unet_fresh)) {
+            load_pin_unet_ = TenancyPins{};   // release before the drop
+            if (attempt >= 2)
+                throw std::runtime_error(
+                    "UNet resident weights torn (checksum mismatch with no "
+                    "writer) — retriable, cold reload on retry");
+            model->drop_from(card);
             continue;
         }
         // Publish under life_->m — the LoRA unload hook reads these exact
@@ -674,14 +809,15 @@ SDXLUNet& SDXLPipeline::get_unet() {
     // Recorded on the CURRENT stream, which is the loading lane's, so it
     // captures exactly the work that must complete before any reader runs.
     //
-    // ONLY WHEN THIS CALL ACTUALLY LOADED. publish_writer_fence REPLACES
-    // slot.writer_ev, so calling it on a warm hit records an event on a stream
-    // that wrote nothing and DESTROYS the real one from whichever lane did the
-    // load. get_unet is called on every stage, and the mid-sampling handle
-    // re-acquire is a warm hit, so an unconditional publish would wipe the
-    // fence precisely where it is needed. I shipped that version first; it
-    // moved nothing, which is how it was found.
-    if (!unet_was_warm) publish_writer_fence(unet_mu_, device_);
+    // ONLY WHEN THIS CALL ACTUALLY MATERIALISED. publish_writer_fence now
+    // CHAINS on a live prior event instead of replacing it, so a spurious
+    // publish is no longer destructive — but it is still a lie about a write
+    // that never happened, and the manager-cold/copy-warm reacquire (the
+    // *_loaded_ flags reset every job/variant-switch while the shared copy
+    // stays warm) made that lie fire on nearly every job. Gate on the fresh
+    // bit copy_on hands out: true exactly when materialise() wrote device
+    // memory on THIS lane's stream.
+    if (unet_fresh) publish_writer_fence(unet_mu_, device_);
     if (tok_unet_) {
         card().touch_model(tok_unet_);
         // Pin handoff: hold the freshly-loaded UNet until a stage's own pin
@@ -719,7 +855,25 @@ SDXLUNet& SDXLPipeline::get_unet() {
 // is no shared copy to protect yet, and the load itself is already single-
 // flighted by Model::on()'s per-card latch.
 LoraScope SDXLPipeline::access_unet(const std::string& want_sig) {
-    return LoraScope(unet_mu_, unet_sig_, want_sig);
+    // CALIBRATION EXCLUSIVITY (nan-fp8-multilane B2). While any promoted fp8
+    // layer is still calibrating, EVERY forward mutates shared module state
+    // (per-lane running activation max, freeze counters, the frozen scale
+    // itself), so the sig-match "read-only" shared path is a lie for this
+    // window: two lanes calibrating one shared copy are concurrent writers.
+    // Hold Exclusive until every layer froze; after that (one calib
+    // generation, or a cache hit restoring frozen scales at load) the walk
+    // finds nothing and full sharing resumes.
+    bool calibrating = false;
+    if (unet_loaded_ && !unet_.is_empty()) {
+        for (const auto& m : unet_->modules(/*include_self=*/false)) {
+            const auto* lin = dynamic_cast<const foxburrow::nn::LinearImpl*>(m.get());
+            if (lin && lin->fp8_ready() && lin->fp8_calibrating()) {
+                calibrating = true;
+                break;
+            }
+        }
+    }
+    return LoraScope(unet_mu_, unet_sig_, want_sig, calibrating);
 }
 
 LoraScope SDXLPipeline::access_clip_l(const std::string& want_sig) {

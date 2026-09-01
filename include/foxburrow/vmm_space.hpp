@@ -703,6 +703,18 @@ private:
     // is unchanged from today — the point is to make the violation impossible
     // to miss, not to add a new failure mode. Called only under mu_.
     void set_gstate_(Granule& gr, GState to, const char* site) noexcept;
+
+    // The ONE way a harvested/rolled-back granule's cuMemUnmap is issued. On
+    // success returns true and the caller disposes of the handle as before.
+    // On FAILURE the mapping is still live: the handle goes back on the
+    // granule, the ledger re-commits it, and the granule is quarantined so
+    // nothing (classify, harvest, trim, reclaim_span) ever reuses the VA or
+    // the physical page — the torn-resident-bytes primitive (job 31823940)
+    // was every caller discarding this rc and stashing/releasing a handle
+    // whose page was still mapped under a warm tenant's VA. Takes mu_ itself;
+    // call UNLOCKED.
+    bool unmap_or_restore_(std::uintptr_t va, CUmemGenericAllocationHandle h,
+                           const char* site) noexcept;
     std::uint32_t gstate_violations_seen_ = 0;   // bitmask of (from*3+to)
 
     std::vector<Chunk>        chunks_;

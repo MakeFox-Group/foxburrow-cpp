@@ -192,6 +192,32 @@ public:
         return std::static_pointer_cast<M>(module_);
     }
 
+    // WEIGHT-TEAR STAMP — a strided sample hash of the resident device bytes,
+    // taken beside the writer_epoch it was measured under. Shared across every
+    // handout of this copy (a tear is a property of the bytes, not of one
+    // lane's handle). stamped/hash/epoch are read and written from multiple
+    // runner threads without the copies lock, hence atomics. The verify/stamp
+    // policy lives with the SDXL getters (sdxl_component_owner.cpp).
+    struct WeightStamp {
+        std::atomic<bool>          stamped{false};
+        std::atomic<std::uint64_t> hash{0};
+        std::atomic<std::uint64_t> epoch{0};
+    };
+    [[nodiscard]] const std::shared_ptr<WeightStamp>& weight_stamp() const {
+        return stamp_;
+    }
+
+    // Whether THIS handout of the copy came from a materialise() that actually
+    // wrote device memory, as opposed to a warm map hit. Per-CALL, not
+    // per-copy: ensure_locked_ sets it on the materialising caller's handout
+    // and clears it on every warm hit, and the by-value return of copy_on()
+    // is what carries it out. This is what a writer-fence publish must gate
+    // on — the per-pipeline *_loaded_ flags reset every job while the shared
+    // copy stays warm, so gating on them published fences for writes that
+    // never happened (nan-fp8-multilane).
+    [[nodiscard]] bool freshly_materialised() const noexcept { return fresh_; }
+    void set_fresh(bool f) noexcept { fresh_ = f; }
+
     // Strong references to the module, INCLUDING this copy's own. Model's
     // holders_on() subtracts that one. Exposed raw because the families do not
     // agree on what "held" means: ComponentModel's DECLINE is on the INNER torch
@@ -207,11 +233,14 @@ private:
     // Model::copies_, and the guard + the state it protects must travel
     // together and stay addressable by every lane holding this copy.
     std::shared_ptr<std::string> applied_sig_ = std::make_shared<std::string>();
+    // Never null, same rationale as the mutex/sig above.
+    std::shared_ptr<WeightStamp> stamp_ = std::make_shared<WeightStamp>();
     std::shared_ptr<void> module_;
     std::size_t   bytes_ = 0;
     std::size_t   total_ = 0;
     std::uint64_t token_ = 0;
     Form          form_  = Form::Full;
+    bool          fresh_ = false;
 };
 
 // enable_shared_from_this is LOAD-BEARING, not a convenience. Every ledger
@@ -460,9 +489,17 @@ public:
     // a DeviceCopy&: an eviction can replace the copy in Model::copies_ while a
     // lane still holds this scope, and a reference into the map would dangle.
     // Both handles travel with the copy and outlive it.
+    // force_exclusive: take the writer lock even when the applied stack
+    // matches. The case that needs it: a shared fp8 copy whose promoted
+    // layers are still CALIBRATING — every forward then MUTATES calibration
+    // state (running activation max, counters, freeze), so two lanes on the
+    // "read-only" shared path are concurrent writers to the same module
+    // (nan-fp8-multilane B2). The caller decides, because only it can see
+    // the module's calibration state.
     LoraScope(std::shared_ptr<std::shared_mutex> mu,
               std::shared_ptr<std::string> applied,
-              std::string want_sig)
+              std::string want_sig,
+              bool force_exclusive = false)
         : mu_(std::move(mu)), applied_(std::move(applied)), want_(std::move(want_sig))
     {
         if (!mu_ || !applied_) return;   // component not loaded — nothing shared
@@ -470,7 +507,7 @@ public:
         // FAST PATH: the copy already carries exactly this stack, so nothing is
         // mutated. Take SHARED and run in parallel with every other lane on the
         // same stack -- and skip the re-apply work entirely.
-        {
+        if (!force_exclusive) {
             std::shared_lock<std::shared_mutex> sh(*mu_);
             if (*applied_ == want_) {
                 sh_ = std::move(sh);
@@ -914,7 +951,9 @@ private:
             // to check and is trusted as before.
             const bool stale = it->second.token() != 0
                             && !residency_row_alive(g.cuda_index(), it->second.token());
-            if (!stale) return it->second;
+            // Warm hit: nothing was written, so the handout must not read as
+            // fresh even if the stored slot was stamped by its materialiser.
+            if (!stale) { it->second.set_fresh(false); return it->second; }
             spdlog::warn("[model] {} on cuda:{}: dropping STALE device copy (token {} has no "
                          "live residency row) — re-materialising",
                          key().describe(), g.cuda_index(), it->second.token());
@@ -938,6 +977,9 @@ private:
         loading_.erase(idx);
         DeviceCopy& slot = copies_[idx];
         slot = std::move(made);
+        // Only the materialising caller's handout carries fresh=true; latch
+        // waiters resume above and take the warm-hit path, which clears it.
+        slot.set_fresh(true);
         loading_cv_.notify_all();
         return slot;
     }

@@ -34,6 +34,7 @@
 // to block on -- without it a Shared acquire finds an empty slot and walks
 // straight into a live copy.
 
+#include <cstdint>
 #include <memory>
 #include <shared_mutex>
 
@@ -104,6 +105,15 @@ void fence_acquire(const std::shared_ptr<std::shared_mutex>& mu,
                    torch::Device dev, bool exclusive);
 void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
                    torch::Device dev, bool exclusive);
+
+// Monotonic count of EXCLUSIVE acquisitions of this module's guard — i.e. of
+// mutation intents (LoRA apply/clear, bake, restore). The weight-tear
+// checksum (sdxl_component_owner) stamps a sample hash of the resident bytes
+// together with this epoch: a later verify runs only when the epoch is
+// unchanged, so a legitimate mutation invalidates the stamp instead of
+// reading as a tear. Keyed on the same mutex pointer as the fences.
+[[nodiscard]] std::uint64_t writer_epoch(
+    const std::shared_ptr<std::shared_mutex>& mu);
 
 // The device the calling stage is running on, or CPU when there is no CUDA
 // context. Stages run under CUDAStreamGuard(lane.stream()), which also sets the

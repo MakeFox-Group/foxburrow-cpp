@@ -242,7 +242,11 @@ void VmmSpace::set_gstate_(Granule& gr, GState to, const char* site) noexcept {
         (from == GState::committing && to == GState::mapped)     ||
         (from == GState::committing && to == GState::unmapped)   ||
         (from == GState::mapped     && to == GState::draining)   ||
-        (from == GState::draining   && to == GState::unmapped);
+        (from == GState::draining   && to == GState::unmapped)   ||
+        // draining -> mapped is the unmap-FAILURE restore (unmap_or_restore_):
+        // the claimant's cuMemUnmap returned an error, so the mapping is still
+        // live and the only honest record is mapped (plus quarantine).
+        (from == GState::draining   && to == GState::mapped);
     if (!legal) {
         const char* names[4] = {"unmapped", "committing", "mapped", "draining"};
         const int   pair     = idx(from) * 4 + idx(to);
@@ -926,13 +930,18 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // steady-state 0 the release branch is dead and every victim flows
         // to the stash and then the pool, so `released` in the log line
         // below is now the deploy's own verification signal.
-        std::size_t released = 0, stashed = 0, n_done = 0;
+        std::size_t released = 0, stashed = 0;
         const std::size_t stash_want = need_commit.size();
+        std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>>
+            unmapped_ok;
+        unmapped_ok.reserve(victims.size());
         for (const auto& [va, h] : victims) {
             if (abandoned()) break;   // 2.4.e
             va_calls_.fetch_add(1, std::memory_order_relaxed);
-            (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
-            ++n_done;   // this victim's mapping is gone; drain-final below
+            // Failure restores + quarantines the granule and RETAINS the
+            // handle — no disposition, no drain-final for this victim.
+            if (!unmap_or_restore_(va, h, "budget-self-trim")) continue;
+            unmapped_ok.emplace_back(va, h);   // mapping gone; drain-final below
             // PER-VICTIM decrement in each of the three dispositions, never one
             // batch after the loop: stash_put and pool_.push_back bump counters
             // that are ALREADY terms in the admission sum, so a batch decrement
@@ -953,7 +962,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
             }
         }
-        finalize_drained_(victims, n_done);   // unmaps landed; VAs reusable
+        finalize_drained_(unmapped_ok, unmapped_ok.size());   // unmaps landed
         static std::atomic<std::uint64_t> trims{0};
         const auto k = trims.fetch_add(1, std::memory_order_relaxed);
         if (k < 16 || (k & 0xFFu) == 0)
@@ -962,7 +971,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                          "stashed of {} wanted, {} pooled (occurrence {})",
                          device_, victims.size(), bytes >> 20, released,
                          stashed, stash_want,
-                         victims.size() - released - stashed, k + 1);
+                         unmapped_ok.size() - released - stashed, k + 1);
         ++trim_attempts;
         continue;   // retry the whole attempt
     }
@@ -1109,10 +1118,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // and there is no window to race. The rest of the rollback (stash_put /
     // pool_ push, set_gstate_, handle clear) is pure table work and stays under
     // mu_ below.
+    std::vector<char> unmap_failed(done.size(), 0);
     if (failed && !abandoned()) {
-        for (const auto& d : done) {
+        for (std::size_t i = 0; i < done.size(); ++i) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
-            (void)a.MemUnmap(d.va, gran_);
+            // Failure parks the granule mapped+quarantined with the handle
+            // restored; the rollback below must then leave it alone.
+            if (!unmap_or_restore_(done[i].va, done[i].h, "commit-rollback"))
+                unmap_failed[i] = 1;
         }
     }
 
@@ -1133,8 +1146,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // Unmap what we mapped; handles go back WHERE THEY CAME FROM —
             // stash-origin to the stash (still ours for the retry), the
             // rest to the shared pool. Then the exact ref/VA unwind.
-            for (const auto& d : done) {
-                // The MemUnmap for these ran in Phase C.0, unlocked.
+            for (std::size_t i = 0; i < done.size(); ++i) {
+                const auto& d = done[i];
+                // The MemUnmap for these ran in Phase C.0, unlocked. A victim
+                // whose unmap FAILED is already parked mapped+quarantined with
+                // its handle restored — recycling its handle here is the
+                // one-page-two-VAs primitive.
+                if (unmap_failed[i]) continue;
                 if (d.from_stash) stash_put(d.h);
                 else              pool_.push_back(d.h);
                 set_gstate_(granules_[d.gi], GState::unmapped, "commit-rollback");
@@ -1261,13 +1279,18 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // need no MemCreate at all, so the ask stops depending on the
         // driver's free list entirely; only the 256 MiB margin beyond the
         // ask is genuinely handed back.
-        std::size_t d_stashed = 0, d_released = 0, d_done = 0;
+        std::size_t d_stashed = 0, d_released = 0;
         const std::size_t d_want = need_commit.size();
+        std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>>
+            d_ok;
+        d_ok.reserve(victims.size());
         for (const auto& [va, h] : victims) {
             if (abandoned()) break;   // 2.4.e
             va_calls_.fetch_add(1, std::memory_order_relaxed);
-            (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
-            ++d_done;
+            // Failure restores + quarantines; the handle must NOT fund the
+            // stash (remap = one page, two VAs) or go back to the driver.
+            if (!unmap_or_restore_(va, h, "driver-self-trim")) continue;
+            d_ok.emplace_back(va, h);
             if (stash.size() < d_want) {
                 stash_put(h);                    // bumps stash_outstanding_
                 harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
@@ -1280,7 +1303,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 ++d_released;
             }
         }
-        finalize_drained_(victims, d_done);   // unmaps landed; VAs reusable
+        finalize_drained_(d_ok, d_ok.size());   // unmaps landed; VAs reusable
         // FAST ATTACK on the squeeze (AIMD): a MemCreate failure IS the
         // measurement that the card cannot hold the current ledger beside
         // the foreign set. RATE-LIMITED to one attack per 250 ms: failures
@@ -1419,6 +1442,50 @@ void VmmSpace::finalize_drained_(
     }
 }
 
+bool VmmSpace::unmap_or_restore_(std::uintptr_t va,
+                                 CUmemGenericAllocationHandle h,
+                                 const char* site) noexcept {
+    const auto& a = vmm::api();
+    const CUresult rc = a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
+    if (rc == CUDA_SUCCESS) return true;
+    // A failed unmap means the mapping is STILL LIVE. Every caller previously
+    // discarded this rc and disposed of the handle anyway — stash (remap: the
+    // same physical page writable through a second VA), pool, or MemRelease
+    // (the driver re-issues the page to a foreign allocation) — while
+    // finalize marked the granule unmapped. That is the torn-resident-bytes
+    // primitive (job 31823940): a warm tenant's weights silently overwritten
+    // under a VA the ledger says is clean. On failure the handle goes BACK on
+    // the granule, the ledger re-commits it, and the granule is QUARANTINED:
+    // quarantine fails reclaim_span (the covering span cold-reloads), poisons
+    // classify, and is excluded from every harvest/trim pass — the mapping is
+    // parked until restart, never reused, never torn.
+    std::lock_guard<std::mutex> lk(mu_);
+    const long gi = gindex_(va);
+    spdlog::error("[vmm] dev={} MemUnmap FAILED rc={} va={:#x} at {} — handle "
+                  "retained, granule quarantined (gi={})",
+                  device_, static_cast<int>(rc), va, site, gi);
+    if (gi < 0) return false;
+    Granule& gr = granules_[static_cast<std::size_t>(gi)];
+    gr.handle = h;
+    if (gr.state == GState::draining) {
+        // Harvest/trim debited committed_bytes_ and charged harvest_inflight_
+        // when it claimed the granule; the claim is hereby cancelled.
+        harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
+        set_gstate_(gr, GState::mapped, site);
+        committed_bytes_ += gran_;
+    } else if (gr.state == GState::committing) {
+        // Commit-rollback path: a mapping we created refuses to die. It was
+        // never in committed_bytes_; it is now, because it stays mapped.
+        set_gstate_(gr, GState::mapped, site);
+        committed_bytes_ += gran_;
+    }
+    if (!gr.quarantined) {
+        gr.quarantined = true;
+        quarantined_bytes_ += gran_;
+    }
+    return false;
+}
+
 std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     // Same non-harvest guards as trim(): no cuMem traffic while ANY device
     // captures (a MemUnmap under a live graph capture is an invalidated
@@ -1440,18 +1507,22 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     if (victims.empty()) return 0;
     // Unmap + release OUTSIDE mu_ (the MemRelease-under-lock audit rule).
     const auto& a = vmm::api();
-    std::size_t y_done = 0;
+    std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> y_ok;
+    y_ok.reserve(victims.size());
     for (const auto& [va, h] : victims) {
         if (abandoned()) break;   // 2.4.e
-        va_calls_.fetch_add(2, std::memory_order_relaxed);
-        (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
+        va_calls_.fetch_add(1, std::memory_order_relaxed);
+        // Failure restores + quarantines; releasing a still-mapped page hands
+        // it to a foreign allocation while our VA still reads it.
+        if (!unmap_or_restore_(va, h, "yield-to-driver")) continue;
+        va_calls_.fetch_add(1, std::memory_order_relaxed);
         (void)a.MemRelease(h);
-        ++y_done;
         physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
         harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
+        y_ok.emplace_back(va, h);
     }
-    finalize_drained_(victims, y_done);   // unmaps landed; VAs reusable
-    const std::size_t yielded = victims.size() * gran_;
+    finalize_drained_(y_ok, y_ok.size());   // unmaps landed; VAs reusable
+    const std::size_t yielded = y_ok.size() * gran_;
     spdlog::info("[vmm] dev={} yield-to-driver: {} MiB decommitted "
                  "({} MiB asked) — bounded rescue for an out-of-arena "
                  "consumer", device_, yielded >> 20, bytes >> 20);
@@ -1714,8 +1785,11 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
             harvest_inflight_.fetch_add(gran_, std::memory_order_relaxed);
         }
         if (abandoned()) break;   // 2.4.e
-        va_calls_.fetch_add(2, std::memory_order_relaxed);
-        (void)a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
+        va_calls_.fetch_add(1, std::memory_order_relaxed);
+        // Failure restores + quarantines the granule; quarantine excludes it
+        // from the next pick, so the loop advances without touching deficit.
+        if (!unmap_or_restore_(va, h, "trim")) continue;
+        va_calls_.fetch_add(1, std::memory_order_relaxed);
         (void)a.MemRelease(h);
             physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
         harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);

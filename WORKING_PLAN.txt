@@ -790,3 +790,23 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
     fragmentation rationale is partly obsolete under VMM; it may cost some
     resident-eligible clips until the H3 10 s case is re-measured.
     Accepted; measurement before relaxation.
+
+=== 2026-08-31 session record (appended by Claude) ===
+SHIPPED, fleet-wide on fe13bc4 (all 5 burrows, staggered, boot-after-binary
+verified, canonical testset 278/278 with 0 nan-retries afterward):
+- cca21e3 pipeline: A1111 emphasis parity — the paren-bomb NaN (fp16 weight
+  cast, cliff depth 117). Emphasized prompts drift ~1e-3 toward A1111;
+  unemphasized bit-identical. Tripwire now logs nan=/inf= counts + weight
+  min/max.
+- fe13bc4 arena: pin slots by span base, not tenant name — the LoRA-bake
+  rename collision that orphan-pinned 4898 MiB and livelocked h3 46 min.
+  rename refuses duplicate names; minute-tick invariant detector (ORPHANED
+  PIN / DUPLICATE TENANT = bug report); max_admissible_bytes honors squeeze
+  (cheap atomic, NOT stats()); reserve_stage_run refuses structurally
+  impossible asks (OOM-worded -> reassign, ~150ms bounce vs 25.6s livelock).
+- e6a1496 gpu: FOREIGN DRIFT rescue (maltose dev=8 cuBLAS kill storm; 0
+  kills since).
+Evidence bundle for the wedge: ~/dev/tmp/wedge-2026-08-31/.
+OPEN (tracked in memory): anima cosmos_dit.cpp:392 fp16 weight cast (needs
+own audit + seed-replay); original transient decode-NaN class (31823940);
+C7: thread pin base through Gpu::pin_model + policy=true for policy rows.

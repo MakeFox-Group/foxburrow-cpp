@@ -300,10 +300,24 @@ torch::Tensor sdxl_vae_decode_to_image(
         do_local_decode();
     } else {
         const auto t_xfer_start = std::chrono::steady_clock::now();
-        // BLOCKING copy -- see pipeline.cpp hires transfer-back: ATen issues
-        // the D2D on the SOURCE's current stream, so syncing the destination
-        // stream ordered nothing against the copy.
-        auto x_latent_aux = x_latent.to(decode_device, /*non_blocking=*/false);
+        // GPU->GPU GOES THROUGH PINNED HOST — the 29bb366 shape (StageBus::
+        // take). ATen's direct cross-device copy needs peer access; the VMM
+        // arena maps granules for the OWNING device only and the fleet has
+        // zero P2P between every pair, so a direct D2D of arena-backed
+        // memory fails (the 257-failure maltose class). Both hops BLOCKING
+        // for the same reason the old direct copy was: the D2D rode the
+        // SOURCE's stream, so a destination-side sync ordered nothing.
+        auto hop_via_pinned_host = [](const torch::Tensor& src,
+                                      torch::Device dst) {
+            if (!src.device().is_cuda() || !dst.is_cuda())
+                return src.to(dst, /*non_blocking=*/false);
+            auto host = at::empty_strided(
+                src.sizes(), src.strides(),
+                src.options().device(torch::kCPU).pinned_memory(true));
+            host.copy_(src, /*non_blocking=*/false);
+            return host.to(dst, /*non_blocking=*/false);
+        };
+        auto x_latent_aux = hop_via_pinned_host(x_latent, decode_device);
         const auto ms_xfer = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_xfer_start).count();
         spdlog::info("vae-aux: latent {:.1f} KiB transferred {} → {} in {:.1f} ms",
@@ -383,8 +397,8 @@ torch::Tensor sdxl_vae_decode_to_image(
             // the calling thread's current device which may not be the
             // intended one in a multi-GPU process.
             const auto t_back_start = std::chrono::steady_clock::now();
-            // BLOCKING copy -- same reasoning as the latent transfer above.
-            img = img.to(mgr.device(), /*non_blocking=*/false);
+            // Same pinned-host hop as the latent transfer above.
+            img = hop_via_pinned_host(img, mgr.device());
             const auto ms_back = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_back_start).count();
             spdlog::info("vae-aux: image {:.1f} MiB transferred {} → {} in {:.1f} ms",

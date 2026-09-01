@@ -8,6 +8,9 @@
 #include "foxburrow/planner_shadow.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage_decomposer.hpp"
+#include "foxburrow/torch.hpp"             // R2 accept-path terminal
+#include "foxburrow/torch_ledger.hpp"
+#include "foxburrow/video_preemption.hpp"
 #include "foxburrow/pipeline.hpp"        // §7.10.7 generate_params_can_batch (fusion predicate)
 #include "foxburrow/dispatcher.hpp"      // per-GPU batch_max (INI fuse-width cap)
 #include "foxburrow/cost_model.hpp"      // §7.8.6 kSdxlUnetSeedBpp (per-sample activation)
@@ -180,8 +183,14 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
 // ("TenancyPins handles are filled by the sibling GpuLedger soft-mode
 // integration") while ProvisionalPin carried no such member and reserved
 // nothing.
+// R2: the caller's all-reject terminal needs to know WHY a card refused —
+// operator policy (max_parallel caps: the owner's own INI concurrency
+// choice, kept as reassign pending his carve-out ruling) vs capacity
+// (exclusions: occupancy a torch can free).
+enum class AdmitRefusal { none, policy_cap, capacity };
 static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lane,
-                              bool video_demand) {
+                              bool video_demand, AdmitRefusal* why = nullptr) {
+    if (why) *why = AdmitRefusal::none;
     // WHAT THIS GATE IS FOR — and what it deliberately does NOT do.
     //
     // It enforces OPERATOR POLICY: the per-job-type lane caps from
@@ -235,6 +244,7 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
             spdlog::info("[co-residency] defer job {} on cuda:{} — {} at its "
                          "per-type limit ({} running, max_parallel {})",
                          pj->id(), card.cuda_index(), fam, running, lim);
+            if (why) *why = AdmitRefusal::policy_cap;
             return false;
         }
     }
@@ -277,6 +287,7 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                              "max_parallel {})",
                              pj->id(), card.cuda_index(), fam, gkey, running,
                              breakdown, glim);
+                if (why) *why = AdmitRefusal::policy_cap;
                 return false;
             }
         }
@@ -348,12 +359,14 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                              "holds big-image work; a video DiT needs a dedicated "
                              "card (reassign, drain will clear it)",
                              pj->id(), card.cuda_index());
+                if (why) *why = AdmitRefusal::capacity;
                 return false;
             }
             if (!inc_video && !inc_sdxl && has_video) {
                 spdlog::info("[co-residency] reject image job {} on cuda:{} — card "
                              "is running video (reassign)",
                              pj->id(), card.cuda_index());
+                if (why) *why = AdmitRefusal::capacity;
                 return false;
             }
         }
@@ -1260,10 +1273,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // big-image exclusion, per-type cap) is not a reason to hand the job
             // back yet: exclude that whole card and ask the gate for another
             // home first. Bounce only when no card will take it.
+            std::map<int, AdmitRefusal> refusal_kind;   // per physical card
             {
                 std::set<int> refused;
-                while (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved)) {
+                AdmitRefusal kind = AdmitRefusal::none;
+                while (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved, &kind)) {
                     const int dev = foxburrow::Gpus::instance().lane(dec.home_gpu).card().cuda_index();
+                    refusal_kind[dev] = kind;
                     for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
                         if (foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card().cuda_index() == dev)
                             refused.insert(static_cast<int>(bg));
@@ -1273,6 +1289,48 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 if (dec.accepted && !refused.empty() && !refused.count(dec.home_gpu))
                     spdlog::debug("[accept] job {} re-homed to lane {} after {} lane(s) refused on policy",
                                   pj->id(), dec.home_gpu, refused.size());
+            }
+            // R2 TERMINAL for the accept path: every card refused. If ANY
+            // refusal was CAPACITY-shaped (an exclusion — occupancy a torch
+            // can free), torch the cheapest such card and re-accept. Pure
+            // max_parallel refusals are the operator's own INI concurrency
+            // policy and keep the reassign (carve-out pending the owner's
+            // ruling; extending the terminal to caps is a three-line change).
+            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved)) {
+                int best_dev = -1;
+                for (const auto& [dev, k] : refusal_kind) {
+                    if (k != AdmitRefusal::capacity) continue;
+                    if (foxburrow::TorchLedger::instance().owner_live(dev)) continue;
+                    // Cheapest = fewest RUNNING jobs homed there (each kill is
+                    // a measured re-run of work already spent). Counted, not
+                    // guessed; ties resolve to the lowest ordinal.
+                    if (best_dev < 0) { best_dev = dev; continue; }
+                    std::size_t nb = 0, nc = 0;
+                    for (const auto& oj : wq.list_jobs()) {
+                        if (!oj) continue;
+                        const auto ost = oj->state();
+                        if (ost == JobState::Done || ost == JobState::Failed
+                            || ost == JobState::Cancelled) continue;
+                        if (oj->home_gpu() == best_dev) ++nb;
+                        if (oj->home_gpu() == dev)      ++nc;
+                    }
+                    if (nc < nb) best_dev = dev;
+                }
+                if (best_dev >= 0
+                    && foxburrow::TorchLedger::instance().request(
+                           best_dev, pj->id(), s->id(),
+                           {0, s->requeue_count()})) {
+                    spdlog::warn("[accept] job {} refused by every card — "
+                                 "TORCHING cuda:{} so accepted work runs "
+                                 "(owner ruling R2)",
+                                 pj->id(), best_dev);
+                    (void)foxburrow::torch_card(best_dev, pj->id(),
+                                                std::string(s->op_tag()));
+                    foxburrow::VideoPreemption::instance().disarm(best_dev);
+                    dec = accept_gate_->try_accept(pj->id(), /*demotion_D=*/0);
+                    // A successful accept proceeds below; a failed one reaches
+                    // the reassign, now provably post-torch.
+                }
             }
             if (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved)) {
                 // SITTING ON WORK IS NOT AN OPTION -- HAND IT BACK.
@@ -1304,12 +1362,20 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // classify_error keys on the "co-residency" token (kept), not
                 // on the prefix, so the wording is free to tell the truth: this
                 // is a slot-occupancy busy signal, and the job re-routes.
+                const bool any_cap = [&] {
+                    for (const auto& [d, k] : refusal_kind)
+                        if (k == AdmitRefusal::capacity) return true;
+                    return false;
+                }();
                 wq.on_stage_failed(
                     s->id(),
                     "busy on cuda:" + std::to_string(dec.home_gpu)
-                        + " — all lanes of this type in use (co-residency: "
-                          "per-type lane cap reached on this burrow; a slot "
-                          "refusal, not a VRAM one) — reassign");
+                        + std::string(any_cap
+                            ? " — refused everywhere (capacity — post-torch)"
+                            : " — all lanes of this type in use (operator "
+                              "policy: per-type lane cap)")
+                        + " (co-residency: a slot refusal, not a VRAM one) "
+                          "— reassign");
                 continue;
             }
             if (dec.accepted) {

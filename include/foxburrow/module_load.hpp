@@ -17,6 +17,7 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/stage_bus.hpp"        // add_stage_alloc_ms — alloc-bracket overlay
 #include "foxburrow/gpus.hpp"             // note_video_streamed — the dwell needs the stream decision
 #include "foxburrow/pcie_topology.hpp"    // leaf_achievable_bpms — the link rate to judge against
 #include "foxburrow/residency.hpp"        // residency_of — evict for real before commit_fill
@@ -357,6 +358,12 @@ void load_module_from_weights(Module& m,
     auto ms = [](auto a, auto b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
+    // Bill the allocator bracket to the stage as its own OVERLAY: a fill whose
+    // alloc went 10 ms -> 100,866 ms while its PCIe copy stayed ~450 ms was
+    // invisible in the stage bill (folded into "load"). Overlay only — this
+    // time is already inside t_load_total_ms via ComponentLoadScope; a second
+    // subtraction would corrupt pure-compute.
+    foxburrow::add_stage_alloc_ms(static_cast<std::int64_t>(ms(t0, t1)));
     // RATE AND TRANSFER SHAPE, not just a duration. This is the load path for
     // every non-streaming component, and "load=392ms" alone cannot say whether
     // that is the link's fault. `packed` is the tell: a page-locked master

@@ -1406,6 +1406,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             foxburrow::ForceCandidate fc;
             fc.gpu_id           = static_cast<int>(i);
             fc.externality      = evict;
+            fc.spill_self_ms    = lp;                  // F1: the job's own queue wait
+            fc.make_resident_ms = pcie + input_xfer;   // F1: the job's own reload cost
             fc.horizon_feasible = true;   // reached scoring ⇒ passed the feasibility gates
             fcands.push_back(fc);
         }
@@ -1447,7 +1449,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         for (const auto& fc : fcands) {
             foxburrow::ForcedCandidateD fd;
             fd.gpu_index           = fc.gpu_id;
-            fd.time_to_progress_ms = fc.externality;                                // F1
+            // F1 = D + E_contended + spill_self (forced_ladder.hpp:49's own
+            // contract): eviction this placement triggers + bytes it must move
+            // + queue it must wait. externality alone picked max-reload cards.
+            fd.time_to_progress_ms = fc.externality + fc.make_resident_ms
+                                   + fc.spill_self_ms;                              // F1
+            fd.switch_externality_ms = fc.externality;   // reporting (field exists)
             fd.gpu_uuid_lo         = static_cast<unsigned long long>(fc.gpu_id);    // F4
             fd.stage_id            = fc.gpu_id;
             fdcands.push_back(fd);
@@ -1460,10 +1467,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             if (fcands[k].gpu_id == fdec.target.gpu_id) {
                 if (fdec.target.gpu_id != best.gpu_index && !sch.quiet)
                     spdlog::info("[force] {} urgent (waited {:.0f}ms) → forced onto "
-                                 "argmin-externality {} (was {})",
+                                 "{} (was {}) — ext={:.0f}ms self={:.0f}ms "
+                                 "resident={:.0f}ms",
                                  sch.op_tag, sch.wait_ms,
                                  lane_tag(gpus, fdec.target.gpu_id),
-                                 lane_tag(gpus, best.gpu_index));
+                                 lane_tag(gpus, best.gpu_index),
+                                 fcands[k].externality, fcands[k].spill_self_ms,
+                                 fcands[k].make_resident_ms);
                 best.gpu_index = fdec.target.gpu_id;
                 break;
             }

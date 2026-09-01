@@ -56,6 +56,8 @@ std::int64_t stage_load_total_ms();
 // 12.9s and 27.4s.
 std::int64_t stage_vram_wait_ms();
 void add_stage_vram_wait_ms(std::int64_t ms);
+std::int64_t stage_alloc_ms();
+void add_stage_alloc_ms(std::int64_t ms);
 
 // Publish a finished compute stage's timing (the gpu_runner calls this; loads publish via the scope).
 void publish_stage_timing(const std::string& stage_id, const std::string& job_id, int gpu_index,

@@ -81,6 +81,13 @@ inline FeasLevel feasibility_lattice(const FeasInputs& in) {
 struct ForceCandidate {
     int gpu_id = -1;
     double externality = 0.0;     // lower = better (argmin-externality)
+    // F1 companions (§7.12.1: time_to_progress = D + E_contended + spill_self).
+    // Feeding F1 externality ALONE dropped the forced job's OWN cost: forcing
+    // went affinity-blind and steered late stages onto max-reload cards — the
+    // hour-18 maltose feedback leg. Both are the ms quantities the unforced
+    // value() already computed for this candidate; nothing is re-derived.
+    double spill_self_ms    = 0.0;  // queue wait on this card (load_penalty)
+    double make_resident_ms = 0.0;  // pcie weight load + cross-GPU input xfer
     bool horizon_feasible = false;
 };
 

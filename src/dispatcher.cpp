@@ -1160,6 +1160,19 @@ Pipeline* ensure_pipeline(WorkerT* w,
         // A pinned pipeline (a concurrent stage holds it) is never shed; it sheds
         // on a later prepare once unpinned. Safe here: runner thread, between stages.
         w->sdxl_pipeline_last_used[checkpoint_label] = std::chrono::steady_clock::now();
+        // A prepare for a pipeline ALREADY in this worker's map makes NOTHING
+        // new resident — the map's unique_ptr holds its UNet/CLIPs/VAE strong
+        // refs and prepare only spends activation bytes. Charging the full
+        // declared set here shed a warm 4.9 GiB sibling on EVERY prepare on
+        // any card whose available_bytes can never reach kSetBytes (maltose
+        // 12 GiB: 560 sheds / 388 jobs in one hour), to free room a resident
+        // set never spends. Race-safe by construction: sdxl_pipelines is only
+        // mutated on this worker's runner thread (this function), and the
+        // pending_sdxl_drops drain above — the sole cross-thread shed input —
+        // runs on THIS thread and explicitly never drops checkpoint_label.
+        const auto res_it = w->sdxl_pipelines.find(checkpoint_label);
+        const bool incoming_resident =
+            res_it != w->sdxl_pipelines.end() && res_it->second != nullptr;
         {
             // What the incoming set will make resident. Deliberately the DECLARED
             // size, not a measured one — this runs before the load, and
@@ -1196,6 +1209,15 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
             for (const auto& [when, stem] : cold) {
                 (void)when;
+                if (incoming_resident) {
+                    // Deficit is ZERO — nothing to shed. The cold-scan above
+                    // still ran, so release_load_pins() kept draining stale
+                    // load pins (the 21-stacked-pins class) on every prepare.
+                    spdlog::debug("worker[{}]: keeping {} idle SDXL pipeline(s) — "
+                                  "incoming '{}' is already resident (0 MiB needed)",
+                                  w->index, cold.size(), checkpoint_label);
+                    break;
+                }
                 const std::size_t avail = card_for_device(w->device).available_bytes();
                 if (card_for_device(w->device).has_residency() && avail >= kSetBytes) {
                     spdlog::debug("worker[{}]: keeping idle SDXL pipeline '{}' — "

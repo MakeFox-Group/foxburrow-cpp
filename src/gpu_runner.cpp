@@ -504,6 +504,7 @@ void GpuRunner::loop() {
                 // this attempt's load and nothing else's.
                 const std::int64_t load_ms0 = foxburrow::stage_load_total_ms();
                 const std::int64_t vram_wait_ms0 = foxburrow::stage_vram_wait_ms();
+                const std::int64_t alloc_ms0 = foxburrow::stage_alloc_ms();
 
                 // ---- one-task-per-GPU audit ----------------------------------
                 // Placement rejects a card that is Busy or has pending_work, but
@@ -890,14 +891,24 @@ void GpuRunner::loop() {
                     std::max<std::int64_t>(
                         0, foxburrow::stage_vram_wait_ms() - vram_wait_ms0),
                     wall_ms);
-                if (load_ms > 0 || overlap_ms > 0 || vram_wait_ms > 0) {
+                // Allocator-time overlay, same contract as vram-wait: per-
+                // attempt delta, clamped, NEVER subtracted (it already lives
+                // inside load_ms). This is the number that went 10 ms ->
+                // 100,866 ms in the maltose churn collapse while the PCIe
+                // copy stayed ~450 ms — previously invisible.
+                const std::int64_t alloc_ms = std::min<std::int64_t>(
+                    std::max<std::int64_t>(
+                        0, foxburrow::stage_alloc_ms() - alloc_ms0),
+                    wall_ms);
+                if (load_ms > 0 || overlap_ms > 0 || vram_wait_ms > 0 ||
+                    alloc_ms > 0) {
                     spdlog::info("[gpu-{}] stage {} billed {:.0f}ms wall = "
                                  "{}ms compute + {}ms load ({}ms co-resident, "
-                                 "{}ms vram-wait)",
+                                 "{}ms vram-wait, {}ms alloc)",
                                  lane_.index(), stage.op_tag(), dur_ms,
                                  comp_ms, load_ms,
                                  std::min<std::int64_t>(overlap_ms, wall_ms),
-                                 vram_wait_ms);
+                                 vram_wait_ms, alloc_ms);
                 }
                 foxburrow::publish_stage_timing(
                     stage.id(), stage.job_id(), lane_.index(),

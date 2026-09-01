@@ -826,7 +826,20 @@ void SchedulerDriver::loop() {
         // StageDecomposer::decompose() and admits the resulting DAG to the
         // queue, then individual Stages become Ready and place() as
         // their inputs satisfy.
-        for (auto& j : wq.jobs_needing_decomposition()) {
+        // OWNER DOCTRINE (2026-09-01): video-capable hosts prefer taking
+        // video jobs FIRST. Video GenerateJobs (LTX / MinimaxH3) live HERE —
+        // they decompose, so they never appear in atomic_pending — and this
+        // is the head of their pipeline: decomposed earlier means their
+        // stages hit the ready pool (already video-first partitioned) and
+        // the accept gate's video reservation earlier. Stable, so FIFO holds
+        // within each class.
+        auto decomp = wq.jobs_needing_decomposition();
+        std::stable_partition(decomp.begin(), decomp.end(),
+            [](const std::shared_ptr<Job>& j) {
+                const auto* g = dynamic_cast<const GenerateJob*>(j.get());
+                return g && family_is_video(g->family());
+            });
+        for (auto& j : decomp) {
             std::shared_ptr<StageDecomposer> pipe;
             auto* gj = dynamic_cast<GenerateJob*>(j.get());
             // §7.10.7 batch window: hold a generate job for batch_window_ms before
@@ -901,17 +914,12 @@ void SchedulerDriver::loop() {
                 // leap a free job that had been starving far longer. Break the tie by real
                 // wait: the most over-budget job goes next. Without this the burrow does not
                 // take a long-starved job any more seriously than a freshly-forced one.
-                if (wa != wb) return wa > wb;
-                // OWNER DOCTRINE (2026-09-01): video-capable hosts "prefer
-                // taking video Jobs first". The accept gate already makes
-                // SDXL yield the video card under demand; this makes the
-                // preference hold at the ORDERING level too, so an exact
-                // urgency tie never lets an image job jump a video job.
-                const auto* ga = dynamic_cast<const foxburrow::GenerateJob*>(a.get());
-                const auto* gb = dynamic_cast<const foxburrow::GenerateJob*>(b.get());
-                const bool va = ga && family_is_video(ga->family());
-                const bool vb = gb && family_is_video(gb->family());
-                return va && !vb;
+                // (No video tiebreak here — video GenerateJobs DECOMPOSE and
+                // never enter atomic_pending; the audited first attempt at a
+                // video-first ordering on this path was unreachable. The real
+                // ordering lives at the decomposition loop, where video jobs
+                // actually queue.)
+                return wa > wb;
             });
         for (auto& j : atomic_pending) {
             auto decision = scheduler_.place(*j);
@@ -1266,7 +1274,11 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             video_ready_families.insert(ps.stage->model_ref().family);
     bool video_demand = !video_ready_families.empty();
     if (!video_demand)
-        for (const auto& j : wq.jobs_needing_placement())
+        // Queued-but-undecomposed video lives in jobs_needing_decomposition
+        // — video GenerateJobs decompose, so the old probe over
+        // jobs_needing_placement() could never see one (audit: the
+        // run266/267 "video stuck in Queued" window was uncovered).
+        for (const auto& j : wq.jobs_needing_decomposition())
             if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(j.get());
                 gj && family_is_video(gj->family())) { video_demand = true; break; }
     // Hysteresis latch (see header): hold the video-card reservation for a window

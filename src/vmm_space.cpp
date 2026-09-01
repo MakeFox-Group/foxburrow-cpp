@@ -410,7 +410,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
     // mu_ is the driver-call-under-lock shape this file exists to kill).
     // Capture re-checked after the swap: if a capture started in the gap,
     // the handles go back untouched and the raid reports failure.
-    const auto raid_pool = [&]() noexcept -> bool {
+    const auto raid_pool = [&](std::size_t need_granules) noexcept -> bool {
         // Claim FIRST, before the pool is emptied. This used to swap the pool
         // out, re-test the gate, and put every handle back on a loss — a
         // needless round trip that also left the pool momentarily empty for
@@ -421,7 +421,21 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (pool_.empty()) return false;
-            grab.swap(pool_);
+            // BOUNDED TO THE SHORTFALL (maltose storm 2026-09-01): swapping
+            // out the WHOLE pool released ~6.8 GiB against a ~1.85 GiB
+            // foreign deficit, and the rebuild re-created every granule with
+            // one MemCreate+MemMap each, serialized on the driver lock
+            // against 8 peers running the same storm — the ~19x driver-call
+            // amplification behind 92s allocs. Release only what the ask
+            // still needs plus the driver rung's own 256 MiB margin; the
+            // remainder stays pooled as zero-driver-call remap fuel.
+            const std::size_t want =
+                need_granules + (std::size_t(256) << 20) / gran_;
+            const std::size_t take = std::min(want, pool_.size());
+            for (std::size_t i = 0; i < take; ++i) {
+                grab.push_back(pool_.front());
+                pool_.pop_front();
+            }
             // Out of pool_ and not yet given back: charge it until released.
             harvest_inflight_.fetch_add(grab.size() * gran_,
                                         std::memory_order_relaxed);
@@ -904,7 +918,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             //      killing a stage whose inputs are consumed (not
             //      retriable in place).
             if (!capture_gate_up()) {
-                if (raid_pool()) { ++trim_attempts; continue; }
+                if (raid_pool(need_commit.size())) { ++trim_attempts; continue; }
                 if (reclaim_now()) { trim_attempts = 0; continue; }   // waits do not consume trims
             }
             static std::atomic<std::uint64_t> n{0};
@@ -1153,8 +1167,18 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 // its handle restored — recycling its handle here is the
                 // one-page-two-VAs primitive.
                 if (unmap_failed[i]) continue;
-                if (d.from_stash) stash_put(d.h);
-                else              pool_.push_back(d.h);
+                // PROVENANCE (maltose storm 2026-09-01): freshly-created
+                // handles are THIS ask's reserved physical — pooling them
+                // handed them to peers' raids, so the retry re-created every
+                // granule from the driver's empty free list (the same
+                // rationale the stash comment above states for from_stash).
+                // from_pool handles go back to the pool, restoring the pop;
+                // StashDrain returns the stash to the pool on exit, so
+                // nothing leaks either way.
+                if (d.from_stash || (!d.from_pool && !d.from_stash))
+                    stash_put(d.h);
+                else
+                    pool_.push_back(d.h);
                 set_gstate_(granules_[d.gi], GState::unmapped, "commit-rollback");
                 granules_[d.gi].handle = {};
             }
@@ -1255,7 +1279,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
             // idle is a mid-stage window that a bounded wait outlives.
             // Nothing of ours is held here — Phase C unwound on failure.
             if (!capture_gate_up()) {
-                if (raid_pool()) { ++trim_attempts; continue; }
+                if (raid_pool(need_commit.size())) { ++trim_attempts; continue; }
                 if (reclaim_now()) { trim_attempts = 0; continue; }
             }
             static std::atomic<std::uint64_t> n2{0};

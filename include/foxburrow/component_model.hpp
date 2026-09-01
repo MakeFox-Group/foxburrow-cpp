@@ -810,6 +810,12 @@ public:
         // not take one even in principle. Build a LoraScope from these.
         std::shared_ptr<std::shared_mutex> mu;
         std::shared_ptr<std::string>       sig;
+        // True iff THIS call's copy_on actually materialised (wrote device
+        // memory on the calling stream). What a publish_writer_fence call
+        // must gate on — a warm hit publishing on its own idle stream is a
+        // fence for writes that never happened (the SDXL *_loaded_ bug
+        // class, generalised).
+        bool fresh = false;
     };
 
     Loaded get(const ComponentPayloadHash& payload,
@@ -926,7 +932,8 @@ public:
         const auto token = copy.token();
         if (token) card.touch_model(token);
         return {copy.template as<HolderT>(), token,
-                copy.mutation_mu_ptr(), copy.applied_lora_sig_ptr()};
+                copy.mutation_mu_ptr(), copy.applied_lora_sig_ptr(),
+                copy.freshly_materialised()};
     }
 
     // The device copy already resident for `payload` on `device`, or an INVALID

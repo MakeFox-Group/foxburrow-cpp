@@ -826,7 +826,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
         text_ = loaded.model;
         text_payload_ = payload;
         text_mu_ = loaded.mu;
-        publish_writer_fence(text_mu_, device_);
+        if (loaded.fresh) publish_writer_fence(text_mu_, device_);
         text_token_ = loaded.token;
     }
     text_->set_tokenizer(std::shared_ptr<const Qwen3Tokenizer>(
@@ -1292,7 +1292,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         dit_payload_ = payload;
         dit_mu_ = loaded.mu;
         dit_sig_ = loaded.sig;
-        publish_writer_fence(dit_mu_, device_);
+        if (loaded.fresh) publish_writer_fence(dit_mu_, device_);
         dit_token_ = loaded.token;
     }
     // Apply the stack to the LOADED module, the way ComfyUI patches a live
@@ -1394,7 +1394,7 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
         vvae_ = loaded.model;
         vvae_payload_ = payload;
         vvae_mu_ = loaded.mu;
-        publish_writer_fence(vvae_mu_, device_);
+        if (loaded.fresh) publish_writer_fence(vvae_mu_, device_);
         vvae_token_ = loaded.token;
     }
     // The eager "make room for the decode's activations, keeping the VAE alive"
@@ -1473,7 +1473,7 @@ MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
         avae_ = loaded.model;
         avae_payload_ = payload;
         avae_mu_ = loaded.mu;
-        publish_writer_fence(avae_mu_, device_);
+        if (loaded.fresh) publish_writer_fence(avae_mu_, device_);
         avae_token_ = loaded.token;
     }
     return avae_;

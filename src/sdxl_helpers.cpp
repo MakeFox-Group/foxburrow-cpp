@@ -311,11 +311,21 @@ torch::Tensor sdxl_vae_decode_to_image(
                                       torch::Device dst) {
             if (!src.device().is_cuda() || !dst.is_cuda())
                 return src.to(dst, /*non_blocking=*/false);
-            auto host = at::empty_strided(
-                src.sizes(), src.strides(),
-                src.options().device(torch::kCPU).pinned_memory(true));
-            host.copy_(src, /*non_blocking=*/false);
-            return host.to(dst, /*non_blocking=*/false);
+            // Pinned host memory can be transiently exhausted (the staging
+            // ring + big clip handoffs share it). That must degrade to the
+            // slower pageable hop, not fail the decode.
+            try {
+                auto host = at::empty_strided(
+                    src.sizes(), src.strides(),
+                    src.options().device(torch::kCPU).pinned_memory(true));
+                host.copy_(src, /*non_blocking=*/false);
+                return host.to(dst, /*non_blocking=*/false);
+            } catch (const std::exception& e) {
+                spdlog::warn("vae-aux: pinned staging alloc failed ({}) — "
+                             "pageable host hop", e.what());
+                auto host = src.to(torch::kCPU);
+                return host.to(dst, /*non_blocking=*/false);
+            }
         };
         auto x_latent_aux = hop_via_pinned_host(x_latent, decode_device);
         const auto ms_xfer = std::chrono::duration<double, std::milli>(

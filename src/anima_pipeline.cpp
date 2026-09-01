@@ -674,7 +674,7 @@ AnimaDiT& AnimaPipeline::load_dit(
         impl_->dit_token = loaded.token;
         impl_->dit_mu    = loaded.mu;
     }
-    publish_writer_fence(impl_->dit_mu, impl_->device);
+    if (loaded.fresh) publish_writer_fence(impl_->dit_mu, impl_->device);
     impl_->dit_lora_sig = lora_sig;
     impl_->dit_loaded   = true;
     return impl_->dit;
@@ -742,7 +742,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
         impl_->vae        = loaded.model;
         impl_->vae_token  = loaded.token;
         impl_->vae_mu     = loaded.mu;
-        publish_writer_fence(impl_->vae_mu, impl_->device);
+        if (loaded.fresh) publish_writer_fence(impl_->vae_mu, impl_->device);
         impl_->vae_loaded = true;
     }
     return impl_->vae;

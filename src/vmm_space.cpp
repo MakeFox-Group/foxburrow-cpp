@@ -1464,7 +1464,14 @@ bool VmmSpace::unmap_or_restore_(std::uintptr_t va,
     spdlog::error("[vmm] dev={} MemUnmap FAILED rc={} va={:#x} at {} — handle "
                   "retained, granule quarantined (gi={})",
                   device_, static_cast<int>(rc), va, site, gi);
-    if (gi < 0) return false;
+    if (gi < 0) {
+        // Structurally unreachable (va always came from our own granule
+        // table). If it ever fires the handle is deliberately LEAKED — a
+        // MemRelease here would hand a still-mapped page back to the driver,
+        // which is the exact primitive this function exists to prevent. The
+        // error line above is the record.
+        return false;
+    }
     Granule& gr = granules_[static_cast<std::size_t>(gi)];
     gr.handle = h;
     if (gr.state == GState::draining) {

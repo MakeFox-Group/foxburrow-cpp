@@ -905,7 +905,12 @@ public:
         // copy_on() erases and re-materialises it.
         if (it->second.token() != 0 && !residency_row_alive(g.cuda_index(), it->second.token()))
             return {};
-        return it->second;
+        // Never a materialising path, so never a fresh handout — clear the
+        // by-value copy's flag (the stored slot may still carry its
+        // materialiser's stamp until the next copy_on warm hit clears it).
+        DeviceCopy out = it->second;
+        out.set_fresh(false);
+        return out;
     }
 
 private:

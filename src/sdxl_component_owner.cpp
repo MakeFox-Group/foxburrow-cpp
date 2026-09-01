@@ -460,6 +460,12 @@ std::uint64_t sample_hash_of(const torch::nn::Module& m, torch::Device dev) {
     return 0x9e3779b97f4a7c15ull ^ static_cast<std::uint64_t>(total);
 }
 
+// On a confirmed tear the caller drops the WHOLE card slot (drop_from), not
+// one lane's handle — deliberate: the copy is shared, so torn bytes are torn
+// for every lane, and letting peers keep reading them is strictly worse than
+// the cold-reload storm the drop costs. False positives are bounded by the
+// writer-epoch gate. Audit M-5 disposed.
+//
 // Verify-or-stamp for one shared component copy. Returns false ONLY on a
 // CONFIRMED tear: the resident bytes changed while writer_epoch — bumped by
 // every exclusive fence_acquire, i.e. every legitimate mutation intent
@@ -863,6 +869,14 @@ LoraScope SDXLPipeline::access_unet(const std::string& want_sig) {
     // Hold Exclusive until every layer froze; after that (one calib
     // generation, or a cache hit restoring frozen scales at load) the walk
     // finds nothing and full sharing resumes.
+    //
+    // The unlocked walk is sound against calibration ONSET: calibrating flips
+    // false->true only inside install_fp8_calibration / quantize promotion,
+    // which run inside materialise() — before any lane's copy_on returns a
+    // handle to walk. The only transition a concurrent forward can cause is
+    // calibrating->frozen, and reading the stale `true` merely takes
+    // Exclusive once more than needed (safe direction). Audit M-3 disposed:
+    // no lock needed here.
     bool calibrating = false;
     if (unet_loaded_ && !unet_.is_empty()) {
         for (const auto& m : unet_->modules(/*include_self=*/false)) {

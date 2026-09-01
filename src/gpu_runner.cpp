@@ -1240,13 +1240,13 @@ void GpuRunner::loop() {
                                   lane_.index(), te.what());
                 }
                 // In-place retry after the hard-evict. Safe for atomic Jobs (their
-                // run() is self-contained/idempotent) AND for RETRIABLE stages: those
-                // take their inputs via take_or_cached(), which stashed the tensors on
+                // run() is self-contained/idempotent) AND for stages: every stage
+                // takes its inputs via take_or_cached(), which stashed the tensors on
                 // the first attempt, so the re-run reuses the cache instead of re-taking
                 // a now-consumed bus slot. This retries JUST this stage on the cleared
                 // card rather than failing the whole job + re-running every producer.
-                // A NON-retriable stage still can't retry (its run() would re-take an
-                // undefined tensor), so we fail it and the bot re-queues a fresh job.
+                // Retriability is universal (owner ruling: no job can be
+                // non-retryable); only the attempt budget bounds it.
                 constexpr int kStageOomRetryCap = 2;
                 std::shared_ptr<Stage>* sp = std::get_if<std::shared_ptr<Stage>>(&w);
                 if (std::get_if<std::shared_ptr<Job>>(&w) != nullptr) {
@@ -1264,94 +1264,15 @@ void GpuRunner::loop() {
                         spdlog::error("[gpu-{}] runner: work failed even after hard "
                                       "evict + retry: {}", lane_.index(), e2.what());
                     }
-                } else if (sp && (*sp)->retriable()
+                } else if (sp && *sp
                            && (*sp)->oom_attempts() < kStageOomRetryCap) {
+                    // The VIDEO OOM timer-drain ladder that lived here is GONE
+                    // (card-state machine): image and video never co-reside, so
+                    // a video OOM has no image to wait out — it takes the same
+                    // plain evict + in-place retry as every other stage, then
+                    // the torch terminal below.
                     (*sp)->note_oom_attempt();
-                    const bool is_video = family_is_video((*sp)->model_ref().family);
-                    const int reclaim_ms = foxburrow::runtime_tuning().video_oom_reclaim_ms;
-                    if (is_video && reclaim_ms > 0) {
-                        // VIDEO OOM REPAIR (owner req). The ~11 GiB activation
-                        // could not get a contiguous run because in-flight SDXL/
-                        // anima is still PINNED on the card — which is why the
-                        // hard-evict above freed 0 MiB. The card is ARMED (above),
-                        // so no NEW work lands; now HOLD and loop: let the running
-                        // image DRAIN out, re-evict every now-unpinned tenant to
-                        // defragment, and retry. Bounce to the bot only if the
-                        // whole window expires still-OOM. mark_video_active keeps
-                        // the card in video mode for the post-success dwell too.
-                        using namespace std::chrono;
-                        // Keep THIS video stage's own components (DiT etc.) — same
-                        // content-keyed keep set the hard-evict above builds, rebuilt
-                        // here because that one is scoped to the has_residency block.
-                        std::unordered_set<TenantId> vkeep;
-                        for (auto t : lane_.card().tokens_for((*sp)->keep_set(lane_.card())))
-                            if (t != kNoTenant) vkeep.insert(t);
-                        const auto soft_deadline = steady_clock::now() + milliseconds(reclaim_ms);
-                        // DON'T WASTE DRAINING WORK (owner req). If image work is
-                        // still PINNED (an SDXL that sneaked onto this video card is
-                        // mid-forward), it WILL free its bytes the moment it finishes
-                        // — bouncing the video now throws away both that image job's
-                        // compute AND this video's progress. So keep waiting PAST the
-                        // soft window as long as non-keep work is actively draining;
-                        // only give up when nothing drainable remains (a genuine
-                        // capacity miss) or the hard ceiling trips (a stuck pin).
-                        // The extension is bounded — 10 s, never unlimited — and
-                        // applies ONLY here, while non-keep work is actively
-                        // draining; the general OOM path keeps the plain reclaim_ms.
-                        const auto hard_deadline =
-                            steady_clock::now() + milliseconds(std::max(reclaim_ms, 10000));
-                        auto image_draining = [&]() {
-                            for (const auto& s : lane_.card().residency_snapshot())
-                                if (s.pinned && vkeep.count(s.token) == 0) return true;
-                            return false;
-                        };
-                        int pass = 0;
-                        while (!recovered) {
-                            const auto now = steady_clock::now();
-                            if (now >= hard_deadline) break;
-                            if (now >= soft_deadline && !image_draining()) break;
-                            ++pass;
-                            lane_.card().mark_video_active();
-                            std::this_thread::sleep_for(milliseconds(200));  // let a running image finish + release
-                            std::size_t rf = 0;
-                            for (const auto& s : lane_.card().residency_snapshot()) {
-                                if (s.pinned || vkeep.count(s.token) != 0) continue;
-                                rf += lane_.card().unload_model(s.token);     // drained image now unpinned → freed
-                            }
-                            // Stock + bounded yield. The unloads returned the
-                            // models' granules to arena-idle — fine for the
-                            // stage's ARENA allocs, but the encode stage's
-                            // need is DRIVER-side (NVENC session/DPB/NV12
-                            // surface — audit finding C0): idle-committed
-                            // granules are invisible to nvEncOpenEncodeSession.
-                            // Yield a bounded slice of them to the driver so
-                            // the retry is funded directly instead of leaning
-                            // on the encoder valve's sweep.
-                            try {
-                                fb::FbCudaAllocator::instance().emptyStockCache();
-                                if (auto* ar = fb::FbCudaAllocator::instance().arena(
-                                        lane_.card().cuda_index()))
-                                    (void)ar->yield_to_driver(fb::kDriverRescueBytes);
-                            } catch (...) {}
-                            spdlog::warn("[gpu-{}] VIDEO OOM reclaim {} pass {}: freed {:.0f} MiB — retrying",
-                                         lane_.index(), (*sp)->op_tag(), pass, rf / (1024.0 * 1024.0));
-                            try {
-                                run_and_finish();
-                                recovered = true;
-                            } catch (const foxburrow::CancelledSignal&) {
-                                cancelled_in_retry = true;
-                                break;
-                            } catch (const std::exception&) {
-                                // still OOM — more image needs to drain; keep looping
-                            }
-                        }
-                        if (!recovered && !cancelled_in_retry)
-                            spdlog::warn("[gpu-{}] VIDEO OOM reclaim exhausted on {} "
-                                         "(waited out the drain, still OOM) — bouncing "
-                                         "to bot as capacity",
-                                         lane_.index(), (*sp)->op_tag());
-                    } else {
-                    spdlog::warn("[gpu-{}] OOM on retriable stage {} — hard-evicted "
+                    spdlog::warn("[gpu-{}] OOM on stage {} — hard-evicted "
                                  "({:.0f} MiB freed), retrying IN PLACE with cached "
                                  "inputs (attempt {}/{}); the job is NOT re-run",
                                  lane_.index(), (*sp)->op_tag(), freed / (1024.0 * 1024.0),
@@ -1365,18 +1286,21 @@ void GpuRunner::loop() {
                                      "unwinding", lane_.index(), (*sp)->op_tag());
                     } catch (const std::exception& e2) {
                         spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
-                                     "failing so the job re-runs fresh",
+                                     "escalating (torch → re-queue → bounce)",
                                      lane_.index(), (*sp)->op_tag(),
                                      (*sp)->oom_attempts(), e2.what());
                     }
-                    }
                 } else {
-                    spdlog::warn("[gpu-{}] OOM on stage {} — hard-evicted ({:.0f} MiB "
-                                 "freed); NOT retrying in place (retriable={}, attempts={}) "
-                                 "— failing so the job re-runs fresh",
+                    // In-place budget exhausted (attempts == cap) — fall through
+                    // to the torch ladder, then cross-card requeue, then the
+                    // capacity bounce. Retriability is universal; only the
+                    // BUDGET ends here.
+                    spdlog::warn("[gpu-{}] OOM on stage {} — in-place retry budget "
+                                 "spent (attempts={}/{}) after hard-evict ({:.0f} MiB "
+                                 "freed); escalating (torch → re-queue → bounce)",
                                  lane_.index(), sp ? (*sp)->op_tag() : std::string("<job>"),
-                                 freed / (1024.0 * 1024.0),
-                                 sp && (*sp)->retriable(), sp ? (*sp)->oom_attempts() : -1);
+                                 sp ? (*sp)->oom_attempts() : -1, kStageOomRetryCap,
+                                 freed / (1024.0 * 1024.0));
                 }
             }
             // R2 TERMINAL (owner ruling 2026-08-31): the evict+retry above met
@@ -1388,11 +1312,24 @@ void GpuRunner::loop() {
             // now the honest "physics" exit, not the first resort.
             if (!recovered && !cancelled_in_retry && is_oom(e)) {
                 auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
-                if (sp && *sp && (*sp)->retriable()
-                    && foxburrow::TorchLedger::instance().request(
-                           lane_.card().cuda_index(), (*sp)->job_id(),
-                           (*sp)->id(),
-                           {(*sp)->oom_attempts(), (*sp)->requeue_count()})) {
+                auto* jp = std::get_if<std::shared_ptr<Job>>(&w);
+                // Universal R2: a Stage torches with its own progress stamp; an
+                // atomic Job torches with a synthetic stage id + its single
+                // evict-retry as the stamp (the ledger's same-stamp-twice
+                // futility proof works identically — a second identical request
+                // proves the last torch bought nothing).
+                const bool torch_granted =
+                    (sp && *sp
+                     && foxburrow::TorchLedger::instance().request(
+                            lane_.card().cuda_index(), (*sp)->job_id(),
+                            (*sp)->id(),
+                            {(*sp)->oom_attempts(), (*sp)->requeue_count()}))
+                 || (jp && *jp
+                     && foxburrow::TorchLedger::instance().request(
+                            lane_.card().cuda_index(), (*jp)->id(),
+                            (*jp)->id() + "#atomic",
+                            {1, 0}));
+                if (torch_granted) {
                     struct TorchGuard {   // disarm the fence on every exit
                         int dev;
                         ~TorchGuard() {
@@ -1400,8 +1337,9 @@ void GpuRunner::loop() {
                         }
                     } _tg{lane_.card().cuda_index()};
                     (void)foxburrow::torch_card(lane_.card().cuda_index(),
-                                                (*sp)->job_id(),
-                                                std::string((*sp)->op_tag()));
+                                                sp ? (*sp)->job_id() : (*jp)->id(),
+                                                sp ? std::string((*sp)->op_tag())
+                                                   : std::string("atomic_job"));
                     // Disarm BEFORE the retry (audit C10): while the fence is
                     // armed the dispatcher zeroes BurrowFreeSlots burrow-wide,
                     // and the retry below can run for minutes on a video
@@ -1417,7 +1355,10 @@ void GpuRunner::loop() {
                         spdlog::error("[gpu-{}] stage {} failed even on a "
                                       "TORCHED card: {} — genuine capacity, "
                                       "reassigning",
-                                      lane_.index(), (*sp)->op_tag(), e3.what());
+                                      lane_.index(),
+                                      sp ? std::string((*sp)->op_tag())
+                                         : std::string("<atomic job>"),
+                                      e3.what());
                     }
                 }
             }
@@ -1506,28 +1447,19 @@ void GpuRunner::loop() {
                 std::string fail_msg = e.what();
                 if (is_oom(e)) {
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
-                        // Only re-queue a RETRIABLE stage. A non-retriable stage has already
-                        // consumed its bus inputs (the latent was taken), so re-running it on
-                        // another card throws "Expected a proper Tensor but got None" — which
-                        // masks the OOM as a tensor error. It can't re-run locally.
-                        if ((*sp)->retriable()) {
-                            // Remember the card that starved us so the retry does not
-                            // come straight back here. Without this the re-queue was
-                            // decorative: this card is the warmest one for the stage
-                            // (it just loaded the model), so the placer re-picked it,
-                            // OOM'd again, and burned the whole retry budget on one
-                            // card in seconds.
-                            (*sp)->note_oom_device(lane_.card().cuda_index());
-                            requeued = WorkQueue::instance().requeue_stage((*sp)->id());
-                            if (!requeued)
-                                spdlog::error("[gpu-{}] OOM: stage {} exhausted its re-queue budget "
-                                              "({} attempts) — reassigning the job (capacity)",
-                                              lane_.index(), (*sp)->id(), Stage::kMaxRequeues);
-                        } else {
-                            spdlog::warn("[gpu-{}] OOM: stage {} not retriable (inputs consumed) — "
-                                         "reassigning the JOB to another burrow (capacity), not dying",
-                                         lane_.index(), (*sp)->id());
-                        }
+                        // Every stage caches its consumed inputs (take_or_cached), so a
+                        // re-queue to ANOTHER card is always safe — the cache migrates
+                        // via pinned host staging (no P2P on the fleet). Remember the
+                        // card that starved us so the retry does not come straight back
+                        // here: this card is the warmest one for the stage (it just
+                        // loaded the model), so the placer would re-pick it, OOM again,
+                        // and burn the whole budget on one card in seconds.
+                        (*sp)->note_oom_device(lane_.card().cuda_index());
+                        requeued = WorkQueue::instance().requeue_stage((*sp)->id());
+                        if (!requeued)
+                            spdlog::error("[gpu-{}] OOM: stage {} exhausted its re-queue budget "
+                                          "({} attempts) — reassigning the job (capacity)",
+                                          lane_.index(), (*sp)->id(), Stage::kMaxRequeues);
                     }
                     // RUNTIME OOM the local ladder could not seat. The admission gate
                     // admitted this job, so it is NOT structurally over-size (that is

@@ -522,10 +522,9 @@ public:
     // re-encoding the same prompt from the same request is idempotent, so a
     // second attempt rewrites an identical value.
     //
-    // The OTHER three stages in that census (vae_decode_final, denoise_base,
-    // denoise_hires — 99 of the 101) call bus.take() directly and are NOT
-    // safe to flag this way; they need take_or_cached first. Do not copy this
-    // line onto them.
+    // All bus-taking stages now cache via take_or_cached (universal-retry
+    // series, 2026-09); the census caveat above is resolved — no run() body
+    // in this file may call bus.take() directly (build tripwire enforces it).
     bool retriable() const override { return true; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kSdxlClipBothWeightsBytes;
@@ -630,7 +629,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         if (!inputs().empty())   // consume the supplied-latent marker (vae_encode_hires), hires only
-            (void)bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, torch::kCPU);
+            (void)take_or_cached(bus, 0, torch::kCPU);
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
@@ -718,8 +717,7 @@ public:
                                     kSdxlActivationBytesPerPixel / 4.0);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        (void)bus.take(inputs()[0].producer_stage_id,
-                       inputs()[0].slot, torch::kCPU);
+        (void)take_or_cached(bus, 0, torch::kCPU);
         auto ctx = SdxlBaseContextRegistry::instance().get(job_id());
         if (!ctx || !ctx->produced) {
             throw std::runtime_error(
@@ -836,8 +834,7 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto base_t = bus.take(inputs()[0].producer_stage_id,
-                               inputs()[0].slot, torch::kCPU);
+        auto base_t = take_or_cached(bus, 0, torch::kCPU);
         auto base   = image_from_tensor(base_t);
         auto up     = pipe->generate_hires_pre(base, req);
         // Stash the upscaled image in shared context so downstream
@@ -883,8 +880,7 @@ public:
                                     kSdxlActivationBytesPerPixel / 4.0);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        (void)bus.take(inputs()[0].producer_stage_id,
-                       inputs()[0].slot, torch::kCPU);
+        (void)take_or_cached(bus, 0, torch::kCPU);
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
@@ -950,7 +946,7 @@ public:
         return 2 * lat;
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
-        (void)bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, torch::kCPU);
+        (void)take_or_cached(bus, 0, torch::kCPU);
         auto ctx = SdxlBaseContextRegistry::instance().get_or_create(job_id());
         if (!ctx->x_final.defined()) {
             throw std::runtime_error(
@@ -1003,8 +999,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
-        auto img_t = bus.take(inputs()[0].producer_stage_id,
-                              inputs()[0].slot, torch::kCPU);
+        auto img_t = take_or_cached(bus, 0, torch::kCPU);
         (void)g;
         auto img = image_from_tensor(img_t);
 
@@ -1338,10 +1333,8 @@ private:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto text_hidden = bus.take(inputs()[0].producer_stage_id,
-                                    inputs()[0].slot, g.device());
-        auto x_init      = bus.take(inputs()[1].producer_stage_id,
-                                    inputs()[1].slot, g.device());
+        auto text_hidden = take_or_cached(bus, 0, g.device());
+        auto x_init      = take_or_cached(bus, 1, g.device());
         auto x_final = pipe->stage_dit_sample(req, text_hidden, x_init);
         bus.publish(id(), kSlotXFinal, std::move(x_final), g.device());
         set_state(StageState::Done);
@@ -1377,8 +1370,7 @@ private:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto x_final = bus.take(inputs()[0].producer_stage_id,
-                                inputs()[0].slot, g.device());
+        auto x_final = take_or_cached(bus, 0, g.device());
         auto img = pipe->stage_vae_decode(req, x_final);
         bus.publish(id(), kSlotImageFp32, std::move(img), g.device());
         set_state(StageState::Done);
@@ -1406,8 +1398,7 @@ public:
         // defaults are folded in, matching what stage_pack_image expects).
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto img_t = bus.take(inputs()[0].producer_stage_id,
-                              inputs()[0].slot, g.device());
+        auto img_t = take_or_cached(bus, 0, g.device());
         auto img = pipe->stage_pack_image(req, img_t);
 
         JobResult r;
@@ -1581,10 +1572,8 @@ private:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto text_ctx = bus.take(inputs()[0].producer_stage_id,
-                                 inputs()[0].slot, g.device());
-        auto noise    = bus.take(inputs()[1].producer_stage_id,
-                                 inputs()[1].slot, g.device());
+        auto text_ctx = take_or_cached(bus, 0, g.device());
+        auto noise    = take_or_cached(bus, 1, g.device());
         auto img_lat = pipe->stage_dit_sample(req, text_ctx, noise);
         bus.publish(id(), kSlotF2ImgLat, std::move(img_lat), g.device());
         set_state(StageState::Done);
@@ -1620,8 +1609,7 @@ private:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto img_lat = bus.take(inputs()[0].producer_stage_id,
-                                inputs()[0].slot, g.device());
+        auto img_lat = take_or_cached(bus, 0, g.device());
         auto img_out = pipe->stage_vae_decode(req, img_lat);
         bus.publish(id(), kSlotF2ImageFp32, std::move(img_out), g.device());
         set_state(StageState::Done);
@@ -1647,8 +1635,7 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto img_t = bus.take(inputs()[0].producer_stage_id,
-                              inputs()[0].slot, g.device());
+        auto img_t = take_or_cached(bus, 0, g.device());
         auto img = pipe->stage_pack_image(req, img_t);
 
         JobResult r;
@@ -1905,7 +1892,7 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto img_t = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        auto img_t = take_or_cached(bus, 0, g.device());
         auto img = pipe->stage_pack_image(req, img_t);
         JobResult r;
         r.content_type = "image/png";
@@ -2132,7 +2119,7 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        auto x_base = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        auto x_base = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_init(req, x_base), g.device());
         set_state(StageState::Done);
     }

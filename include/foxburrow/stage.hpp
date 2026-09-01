@@ -195,8 +195,13 @@ public:
     // stage in place — take_or_cached then returns the cached inputs instead of
     // re-taking a now-consumed bus slot, so we retry just this stage on a cleared
     // card rather than failing the whole job and re-running every producer stage.
-    // Default false: a non-retriable stage fails the job on OOM exactly as before.
-    virtual bool retriable() const { return false; }
+    // DEFAULT TRUE (owner ruling: no job can be non-retryable). Every stage in
+    // the tree consumes bus inputs exclusively through take_or_cached() — a
+    // stage may only override to false if it has a consume-once side effect it
+    // provably cannot cache, and the build tripwire (no direct bus.take in run
+    // bodies, tools/testset/check_no_bus_take.sh) exists to keep that set
+    // empty.
+    virtual bool retriable() const { return true; }
     int  oom_attempts() const { return oom_attempts_; }
     void note_oom_attempt() { ++oom_attempts_; }
 

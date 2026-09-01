@@ -588,9 +588,22 @@ void FusedGenerateJob::run(Lane& lane)
         // is a no-op and the members would sit Running until reap_stalled's 300s wall-clock (a 5-min
         // user hang). Fail every member here (an already-terminal member is an idempotent no-op) so
         // each gets a prompt terminal instead of stalling.
-        for (auto& m : members_)
-            WorkQueue::instance().on_job_failed(m->id(),
-                std::string("fused generate failed: ") + e.what());
+        // NO JOB CAN BE NON-RETRYABLE (owner ruling): an OOM-shaped fused
+        // failure must bounce as CAPACITY (cooldown-armed re-route on the
+        // bot), not ride e.what() into oom_hard's cap-exempt hammer or an
+        // anonymous terminal the user sees.
+        const std::string m = e.what();
+        const bool oomish = m.find("out of memory") != std::string::npos
+                         || m.find("ALLOC_FAILED") != std::string::npos
+                         || m.find("alloc failed") != std::string::npos
+                         || m.find("cublasCreate") != std::string::npos;
+        const std::string msg = oomish
+            ? std::string("capacity: card could not seat this stage now "
+                          "(transient co-residency/fragmentation) — reassign "
+                          "to another burrow")
+            : std::string("fused generate failed: ") + e.what();
+        for (auto& mem : members_)
+            WorkQueue::instance().on_job_failed(mem->id(), msg);
     }
     set_state(JobState::Done);
 }

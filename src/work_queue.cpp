@@ -828,7 +828,20 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
                 job_stages.reserve(sit->second.size());
                 for (const auto& sid : sit->second) {
                     auto s = stages_.find(sid);
-                    if (s != stages_.end()) job_stages.push_back(s->second.stage);
+                    if (s == stages_.end()) continue;
+                    job_stages.push_back(s->second.stage);
+                    // A failed JOB's running stages must STOP. The runner's
+                    // cancel hook polls stage state, but nothing here ever set
+                    // it — so a preempt/torch "destroyed" a peer on paper while
+                    // its stage computed to completion HOLDING ITS PINS (the
+                    // memory the kill was supposed to free). Done stays Done;
+                    // everything else goes Failed so the next step/tile
+                    // boundary unwinds it. Still under mu_.
+                    auto& st = *s->second.stage;
+                    const StageState ss = st.state();
+                    if (ss != StageState::Done && ss != StageState::Failed
+                        && ss != StageState::Cancelled)
+                        st.set_state(StageState::Failed);
                 }
                 // B2: drop the decomposition INDEX (mirroring cancel()/on_stage_failed) so a re-submit of
                 // the SAME job_id re-decomposes instead of being skipped by jobs_needing_decomposition()

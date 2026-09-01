@@ -451,6 +451,12 @@ public:
     // produced NaN latents/contexts under concurrent same-layout loads
     // (parallel-4). plan_fill treats a fresh_unpinned occupant as non-evictable.
     [[nodiscard]] bool fresh_unpinned() const noexcept { return fresh_unpinned_; }
+    // Reap survival: a VACANT slot keeps its VA span and mapped granules but
+    // holds no tenant and no granule refs — a same-layout refill reclaims it
+    // with ZERO driver calls (the churn multiplier's cure); real cross-layout
+    // pressure can still harvest its idle granules, detected at reclaim.
+    [[nodiscard]] bool vacant() const noexcept { return vacant_; }
+    void set_vacant(bool v) noexcept { vacant_ = v; }
 
     // LRU ORDER. A monotonic stamp from the arena's own counter, bumped every
     // time this slot is filled or pinned. Needed because there can now be
@@ -476,6 +482,7 @@ private:
     std::uint32_t policy_pins_ = 0;
     std::uint64_t gen_  = 0;
     bool          fresh_unpinned_ = false;
+    bool          vacant_ = false;
     std::uint64_t last_use_ = 0;
     Home          home_ = Home::Weights;
 };
@@ -950,7 +957,11 @@ public:
     // all been released still has no room for scratch until someone hands those
     // spans back. No unload hooks are involved, so this runs inline.
     // Returns bytes returned to the bands.
-    std::size_t reap_free_slots() noexcept;
+    std::size_t reap_free_slots(bool hard = false) noexcept;
+    // Acceptance-suite passthrough (vmm_check case 3v's snapshot method).
+    [[nodiscard]] std::uint64_t driver_va_calls() const noexcept {
+        return space_.driver_va_calls();
+    }
 
     // WAIT for deferred frees to retire, and return the bytes recovered.
     //
@@ -1238,7 +1249,8 @@ private:
             if (slots_[i].key() == k) return static_cast<int>(i);
         return -1;
     }
-    std::size_t reap_free_slots_locked_() noexcept;
+    std::size_t reap_free_slots_locked_(bool hard = false) noexcept;
+    std::size_t vacant_bytes_ = 0;  // sum of vacant slot spans, guarded by mu_
     // Precondition for recarve(): the weights/middle pair holds nothing.
     [[nodiscard]] bool weight_split_movable_locked_() const noexcept;
     void        recompute_slot_bounds_locked_() noexcept;

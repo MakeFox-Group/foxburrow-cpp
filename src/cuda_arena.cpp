@@ -637,8 +637,9 @@ Arena::LayoutView Arena::layout_view() const {
     {
         const std::size_t eff =
             st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-        v.admissible = eff > st.va_live + pending_bytes_
-                          ? eff - st.va_live - pending_bytes_ : 0;
+        v.admissible = (eff > st.va_live + pending_bytes_
+                          ? eff - st.va_live - pending_bytes_ : 0)
+                     + vacant_bytes_;   // vacant spans: harvestable, no ladder
     }
     v.pending_free = pending_bytes_;
     v.poisoned     = poisoned_bytes_ + st.quarantined;
@@ -856,6 +857,31 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         // the band has nothing left to give.
     }
 
+    // A VACANT slot (reap survival) must be re-claimed before use. Success
+    // is the zero-driver-call fast path: same VA, same mapping, begin_fill
+    // resets the cursor, the H2D copy was owed anyway. Failure means a
+    // harvester took part of the backing while it sat vacant — genuine
+    // cross-layout pressure — so give the VA back and re-carve, paying the
+    // cost only when memory truly moved.
+    if (idx >= 0 && slots_[static_cast<std::size_t>(idx)].vacant()) {
+        WeightSlot& vsl = slots_[static_cast<std::size_t>(idx)];
+        const Span vsp = vsl.span();
+        if (space_.reclaim_span(vsp)) {
+            space_.pin(vsp, VmmSpace::kPinSpan);
+            vsl.set_vacant(false);
+            if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
+            spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot reclaimed "
+                         "({} MiB, 0 driver calls)", device_, key,
+                         vsp.bytes >> 20);
+        } else {
+            (void)space_.release_span(vsp);
+            if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
+            slots_.erase(slots_.begin() + idx);
+            recompute_slot_bounds_locked_();
+            idx = -1;   // fall through to the ordinary carve, by span-base rules
+        }
+    }
+
     // The small-layout contiguity guard (18 clip_l orphans vs the UNet run)
     // is DELETED: under VMM an ask that fits the physical budget gets
     // contiguous VA by construction, so a small slot cannot eat a large
@@ -905,8 +931,20 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         lk.lock();
         if (got.fail != VmmSpace::Fail::ok) {
             // Budget pressure: return empty slots' spans to the space and
-            // retry once. reap under mu_, commit outside it.
+            // retry once. reap under mu_, commit outside it. Soft reap:
+            // vacates (survival) — the granules go idle-harvestable, the VA
+            // stays for zero-call reclaim.
             if (reap_free_slots_locked_() > 0) {
+                lk.unlock();
+                got = space_.alloc(want, VmmSpace::End::low,
+                                   VmmSpace::Backing::large);
+                lk.lock();
+            }
+        }
+        if (got.fail == VmmSpace::Fail::va_exhausted) {
+            // Vacant spans hold VA; only VA pressure justifies destroying
+            // them (hard reap = the pre-vacancy release).
+            if (reap_free_slots_locked_(/*hard=*/true) > 0) {
                 lk.unlock();
                 got = space_.alloc(want, VmmSpace::End::low,
                                    VmmSpace::Backing::large);
@@ -1145,6 +1183,15 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
             lk.lock();
         }
     }
+    if (got.fail == VmmSpace::Fail::va_exhausted) {
+        // Vacant spans hold VA; only VA pressure justifies destroying them.
+        if (reap_free_slots_locked_(/*hard=*/true) > 0) {
+            lk.unlock();
+            got = space_.alloc(want, VmmSpace::End::low,
+                               VmmSpace::Backing::large);
+            lk.lock();
+        }
+    }
     if (got.fail != VmmSpace::Fail::ok) return false;
     for (auto& r : rings_) {
         if (r.key() != key) continue;
@@ -1374,7 +1421,7 @@ void Arena::recompute_slot_bounds_locked_() noexcept {
     }
 }
 
-std::size_t Arena::reap_free_slots_locked_() noexcept {
+std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
     std::size_t freed = 0;
     std::size_t w = 0;
     for (std::size_t i = 0; i < slots_.size(); ++i) {
@@ -1394,14 +1441,49 @@ std::size_t Arena::reap_free_slots_locked_() noexcept {
             continue;
         }
         const Span sp = sl.span();
-        if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
-        // The span dies wholesale — tell the tracer, or its live map keeps a
-        // ghost UNet per evicted slot and the OOM inventory reports phantom
-        // unnamed weights.
-        Tracer::instance().on_free_range(device_, sp.base, sp.end());
-        // Back to the space. The span was pinned kPinSpan at carve; the pin
-        // comes off first or trim could never touch these granules again.
-        space_.unpin(sp, VmmSpace::kPinSpan);
+        if (!hard) {
+            // VACATE, don't destroy (reap survival). The old release_span
+            // here was the churn MULTIPLIER: it gave the VA back, so the
+            // same layout's next fill carved fresh VA and funded its commit
+            // by harvesting these very granules — cuMemUnmap+cuMemMap per
+            // granule, 43,814 cuMem calls in one maltose device-minute, a
+            // 4.9 GiB fill's alloc at 100,866 ms against a 450 ms copy.
+            // Vacancy keeps VA + mapping + slot; the granule refs drop to
+            // idle so REAL cross-layout pressure can still harvest them.
+            if (!sl.vacant()) {
+                if (g_settle_span != nullptr)
+                    g_settle_span(device_, sp.base, sp.bytes);
+                Tracer::instance().on_free_range(device_, sp.base, sp.end());
+                // Pin off FIRST or trim could never touch these granules —
+                // an unreclaimable reservation, which the no-reserve rule
+                // forbids. reclaim re-pins on reuse.
+                space_.unpin(sp, VmmSpace::kPinSpan);
+                if (space_.idle_span(sp)) {
+                    sl.set_vacant(true);
+                    vacant_bytes_ += sp.bytes;
+                    freed += sp.bytes;   // honest: obtainable via harvest NOW
+                } else {
+                    // Space no longer recognises the span — keep the slot,
+                    // same as the old release-failure arm, and re-pin.
+                    space_.pin(sp, VmmSpace::kPinSpan);
+                }
+            }
+            if (w != i) slots_[w] = std::move(slots_[i]);
+            ++w;
+            continue;
+        }
+        // HARD reap (VA pressure / empty_cache): the pre-vacancy behaviour.
+        if (!sl.vacant()) {
+            if (g_settle_span != nullptr)
+                g_settle_span(device_, sp.base, sp.bytes);
+            // The span dies wholesale — tell the tracer, or its live map
+            // keeps a ghost UNet per evicted slot and the OOM inventory
+            // reports phantom unnamed weights.
+            Tracer::instance().on_free_range(device_, sp.base, sp.end());
+            // Back to the space. The span was pinned kPinSpan at carve; the
+            // pin comes off first or trim could never touch these granules.
+            space_.unpin(sp, VmmSpace::kPinSpan);
+        }
         const bool ok = space_.release_span(sp);
         if (!ok) {
             // The band no longer recognises this block. Dropping the slot anyway
@@ -1411,6 +1493,7 @@ std::size_t Arena::reap_free_slots_locked_() noexcept {
             ++w;
             continue;
         }
+        if (sl.vacant() && vacant_bytes_ >= sp.bytes) vacant_bytes_ -= sp.bytes;
         freed += sp.bytes;
     }
     slots_.resize(w);
@@ -1418,10 +1501,10 @@ std::size_t Arena::reap_free_slots_locked_() noexcept {
     return freed;
 }
 
-std::size_t Arena::reap_free_slots() noexcept {
+std::size_t Arena::reap_free_slots(bool hard) noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
-    return reap_free_slots_locked_();
+    return reap_free_slots_locked_(hard);
 }
 
 // big_region_begin/end are DELETED with the elastic region (2.11.a).
@@ -1490,7 +1573,8 @@ VmmSpace::TrimReport Arena::empty_cache() noexcept {
     // Settle what the events allow and return tenantless slot spans first,
     // so the space's sweep below sees the true idle set.
     (void)settle_pending();
-    (void)reap_free_slots();
+    (void)reap_free_slots(/*hard=*/true);   // empty_cache's contract: return
+                                            // everything to the driver
     return space_.empty_cache();
 }
 
@@ -1836,8 +1920,9 @@ std::size_t Arena::would_need(std::size_t bytes) const noexcept {
     // Same denominator admissible_bytes() reports: what a new allocation can
     // get right now without eviction, from the space's ledger.
     const VmmSpace::Stats st = space_.stats();
-    const std::size_t have = st.budget > st.va_live + pending_bytes_
-                                 ? st.budget - st.va_live - pending_bytes_ : 0;
+    const std::size_t have = (st.budget > st.va_live + pending_bytes_
+                                 ? st.budget - st.va_live - pending_bytes_ : 0)
+                           + vacant_bytes_;   // lockstep with admissible_bytes
     if (bytes <= have) return 0;
     const std::size_t deficit = bytes - have;
 
@@ -2475,8 +2560,13 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // reload storm behind it) into an ordinary "not right now" deferral.
     const std::size_t eff =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    return eff > st.va_live + pending_bytes_
+    const std::size_t base = eff > st.va_live + pending_bytes_
                ? eff - st.va_live - pending_bytes_ : 0;
+    // Vacant slot spans sit inside va_live (VA held) but their granules are
+    // idle-committed harvest fodder: a new allocation CAN get them without
+    // any eviction-ladder action. Not crediting them would re-freeze the
+    // `admissible >= bytes` break the 5090 eight-evictions bug was about.
+    return base + vacant_bytes_;
 }
 
 std::size_t Arena::max_contiguous_bytes() const noexcept {
@@ -2507,7 +2597,10 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
     // has demonstrably refused). span_.bytes == budget by construction
     // (carve hands the same value to Span and space_.init).
     const std::size_t cap = span_.bytes > sq ? span_.bytes - sq : 0;
-    return cap > immovable ? cap - immovable : 0;
+    // + vacant: vacant slots carry no tenant, so the evictable-tenant view
+    // above misses their (immediately harvestable) bytes.
+    const std::size_t out = cap > immovable ? cap - immovable : 0;
+    return out + vacant_bytes_;
 }
 
 Arena::Feasibility Arena::can_fit(std::size_t bytes) const {

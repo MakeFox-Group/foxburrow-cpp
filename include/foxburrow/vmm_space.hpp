@@ -289,6 +289,16 @@ public:
     // trim/empty_cache/span eviction unmap.
     // Returns false for an address this space does not own.
     bool release_span(Span s) noexcept;
+    // Vacancy (reap survival): drop a span's granule refs to IDLE without
+    // giving back its VA. Granules stay mapped (lazy decommit) and become
+    // harvest/trim fodder; the span stays in live_spans_ so nothing can
+    // overlay the VA and a later release_span still reconciles (its refs>0
+    // guard makes the refs loop a no-op on an idled span).
+    bool idle_span(Span s) noexcept;
+    // Re-take an idled span with ZERO driver calls. false ⇒ some granule is
+    // no longer GState::mapped (harvest/trim took it, or mid-drain); the
+    // caller must release_span and re-carve. Two-pass: verify, then re-ref.
+    bool reclaim_span(Span s) noexcept;
 
     // ---- pins / exclusion set --------------------------------------------
 

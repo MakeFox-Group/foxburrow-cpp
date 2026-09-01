@@ -1481,6 +1481,65 @@ bool VmmSpace::release_span(Span s) noexcept {
     return true;
 }
 
+bool VmmSpace::idle_span(Span s) noexcept {
+    if (!initialised()) return false;
+    if (abandoned()) return true;   // handled-dead, same as release_span
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = live_spans_.find(s.base);
+    if (it == live_spans_.end()) return false;
+    const std::size_t bytes = it->second;   // STORED extent, never the ask
+    const std::uintptr_t lo = s.base & ~(gran_ - 1);
+    const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
+    bool freed_idle = false;
+    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        const long gi = gindex_(g);
+        if (gi < 0) continue;
+        Granule& gr = granules_[static_cast<std::size_t>(gi)];
+        if (gr.refs > 0 && --gr.refs == 0) {
+            gr.lru = ++lru_clock_;
+            freed_idle = true;
+        }
+        // Lazy decommit: the granule STAYS mapped (2.4.c) — and here the VA
+        // stays held too, which is the whole point.
+    }
+    // NO live_spans_.erase, NO va_give_locked_: the VA is genuinely still
+    // held, so va_live_bytes_ stays charged and no other span can overlay
+    // this range. Only PHYSICAL steal (harvest/trim of the now-idle
+    // granules) is possible, and reclaim_span detects exactly that.
+    if (freed_idle) {
+        ++idle_epoch_;
+        idle_cv_.notify_all();
+    }
+    return true;
+}
+
+bool VmmSpace::reclaim_span(Span s) noexcept {
+    if (!initialised() || abandoned()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = live_spans_.find(s.base);
+    if (it == live_spans_.end()) return false;
+    const std::size_t bytes = it->second;
+    const std::uintptr_t lo = s.base & ~(gran_ - 1);
+    const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
+    // Pass 1 — VERIFY before touching anything: every granule still mapped.
+    // committing/draining/unmapped all mean "not ours any more" (a harvester
+    // claimed or took it) and the whole reclaim fails atomically.
+    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        const long gi = gindex_(g);
+        if (gi < 0) return false;
+        if (granules_[static_cast<std::size_t>(gi)].state != GState::mapped)
+            return false;
+    }
+    // Pass 2 — re-ref, mirroring idle_span's decrement one-for-one. Edge
+    // granules shared with a live neighbour go N -> N+1, symmetric with
+    // their N -> N-1 at idle_span.
+    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        const long gi = gindex_(g);
+        ++granules_[static_cast<std::size_t>(gi)].refs;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // pins / capture gate
 // ---------------------------------------------------------------------------

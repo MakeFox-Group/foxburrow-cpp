@@ -1425,13 +1425,34 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // fall back to the evicting set only when EVERY feasible card needs eviction.
     // The forced ladder below is unaffected — it still spans all feasible
     // candidates, so an urgent job always runs even if every card must evict.
-    std::vector<foxburrow::ValueCandidate> free_vcands;
-    for (const auto& fvc : vcands) if (fvc.fits_free) free_vcands.push_back(fvc);
-    const std::vector<foxburrow::ValueCandidate>& rank_cands =
-        free_vcands.empty() ? vcands : free_vcands;
+    // Rank ALL feasible candidates by value(). The old hard filter — "if any
+    // card fits free, rank ONLY those" — vetoed every warm card whose small
+    // activation deficit needed a trivial eviction, in favour of a cold empty
+    // card: 4163 "COLD WINNER, WARM IDLE CARD PASSED OVER" in 15.4 h, each one
+    // a UNet reload feeding the shed/reap churn. value() already prices the
+    // trade (setup_ms = eviction it triggers, transfer_ms = 0 when resident),
+    // so a free card still wins UNLESS the warmth saving exceeds the eviction
+    // cost — which is the decision the filter was guessing at. The free-only
+    // pick survives as a shadow log so the break-audit can quantify divergence.
     const foxburrow::ValuePick vpick = foxburrow::argmax_value(
-        rank_cands, /*forced=*/urg.phase == foxburrow::UrgencyPhase::Forcing);
+        vcands, /*forced=*/urg.phase == foxburrow::UrgencyPhase::Forcing);
     if (vpick.found) best.gpu_index = vpick.gpu_id;
+    if (spdlog::should_log(spdlog::level::debug)) {
+        std::vector<foxburrow::ValueCandidate> free_vcands;
+        for (const auto& fvc : vcands)
+            if (fvc.fits_free) free_vcands.push_back(fvc);
+        if (!free_vcands.empty()) {
+            const foxburrow::ValuePick fpick = foxburrow::argmax_value(
+                free_vcands,
+                /*forced=*/urg.phase == foxburrow::UrgencyPhase::Forcing);
+            if (fpick.found && vpick.found && fpick.gpu_id != vpick.gpu_id)
+                spdlog::debug("[sched] {} full-rank winner {} differs from "
+                              "free-only winner {} (evicting placement judged "
+                              "cheaper by value())", sch.op_tag,
+                              lane_tag(gpus, vpick.gpu_id),
+                              lane_tag(gpus, fpick.gpu_id));
+        }
+    }
 
     // § FORCING CONSTRAINT: a job that has waited into the forcing phase MUST run
     // — re-select the argmin-EXTERNALITY feasible GPU (friendliest victim set) via

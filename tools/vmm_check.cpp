@@ -460,6 +460,72 @@ bool case2(int dev) {
     return calls_after == calls_before;
 }
 
+// case 3v: REAP SURVIVAL (space-level contract). A vacated span keeps its VA
+// and mapped granules (idle_span), and reclaim_span re-takes it with ZERO
+// driver calls at the same base; a harvest that stole the backing makes
+// reclaim_span answer false. Joins case 0 in the go/no-go set — this is the
+// churn multiplier's acceptance contract (maltose 2026-08-31: 43,814 cuMem
+// calls in one device-minute re-committing spans the reap had just released;
+// a 4.9 GiB fill's alloc at 100,866 ms against a 450 ms copy). The arena's
+// slot-vacancy layer over these primitives is proved by the daemon-side
+// "[fb-slot] ... vacant slot reclaimed ... 0 driver calls" line + testset.
+bool case3v(int dev) {
+    std::printf("case 3v: reap survival — idle_span/reclaim_span driver-call-free\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(2) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    // Take the "slot" span.
+    auto r1 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::low,
+                       fb::VmmSpace::Backing::large);
+    if (r1.fail != fb::VmmSpace::Fail::ok) { check(false, "alloc #1"); return false; }
+    const fb::Span span = *r1.span;
+    sp.pin(span, fb::VmmSpace::kPinSpan);
+
+    // Vacate: refs drop, VA + mapping stay.
+    sp.unpin(span, fb::VmmSpace::kPinSpan);
+    check(sp.idle_span(span), "idle_span accepted the live span");
+    const auto st_v = sp.stats();
+    check(st_v.va_live >= span.bytes,
+          "VA still charged while vacant (va_live holds the span)");
+
+    // Reclaim: zero driver calls, same base (trivially — same span object,
+    // the assertion is that reclaim SUCCEEDS without touching the driver).
+    const std::uint64_t calls_before = sp.driver_va_calls();
+    check(sp.reclaim_span(span), "reclaim_span re-took the vacant span");
+    check(sp.driver_va_calls() == calls_before,
+          "driver-call delta ZERO across reclaim (" +
+              std::to_string(calls_before) + ")");
+    sp.pin(span, fb::VmmSpace::kPinSpan);
+
+    // Idempotence/symmetry: vacate again for the pressure leg.
+    sp.unpin(span, fb::VmmSpace::kPinSpan);
+    check(sp.idle_span(span), "idle_span #2");
+
+    // Pressure leg: consume the whole remaining budget so the vacant span's
+    // granules are the only source — the alloc must SUCCEED by harvesting
+    // them, and reclaim_span must then answer FALSE (backing stolen).
+    std::vector<fb::Span> hogs;
+    for (;;) {
+        auto r = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::high,
+                          fb::VmmSpace::Backing::per_granule);
+        if (r.fail != fb::VmmSpace::Fail::ok) break;
+        hogs.push_back(*r.span);
+    }
+    check(!hogs.empty(), "pressure allocs harvested the vacancy (got " +
+                             std::to_string(hogs.size()) + " x 256 MiB)");
+    check(!sp.reclaim_span(span),
+          "reclaim_span FALSE after harvest stole the backing");
+    // The stolen-vacancy span must release cleanly (refs already zero; the
+    // refs loop is a no-op, the VA gives back).
+    check(sp.release_span(span), "release_span reconciled the stolen vacancy");
+    for (auto& h : hogs) sp.release_span(h);
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
 // case 6: fence-pressure trim — pool-first ordering, hysteresis shape, and
 // pins excluded.
 bool case6(int dev) {
@@ -554,6 +620,12 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("\nGATE RESULT: PASS — pinned-copy vs VMM cleared on this stack.\n\n");
+    // case 3v joins case 0 in the go/no-go set (reap-survival contract).
+    ok &= case3v(dev);
+    if (!ok || g_failures.load() != 0) {
+        std::printf("\nGATE RESULT: FAIL — case 3v (reap survival) did not hold.\n");
+        return 1;
+    }
     if (!gate_only) {
         ok &= case1(dev);
         ok &= case2(dev);

@@ -585,7 +585,16 @@ void GpuRunner::loop() {
                                                      / static_cast<double>(total));
                     },
                     [](c10::Device, foxburrow::PipelineStage) { },
-                    [&stage] { return stage.state() == StageState::Cancelled; });
+                    [&stage] {
+                        const auto s = stage.state();
+                        // Failed too: a torch/preempt fails the JOB, which marks
+                        // its stages Failed (work_queue.cpp on_job_failed) — the
+                        // pins this stage holds are exactly the memory the kill
+                        // promised, so it stops at the next boundary like a
+                        // user cancel.
+                        return s == StageState::Cancelled
+                            || s == StageState::Failed;
+                    });
 
                 // Refuse to start work already cancelled between claim and here.
                 foxburrow::throw_if_cancelled();

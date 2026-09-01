@@ -165,10 +165,11 @@ private:
     // job's commitment from the video card; without a re-commit here the job
     // then runs invisible to the byte gate, the family caps, and the adverts
     // for the rest of its life. commit_job assigns (never accumulates), so
-    // this is idempotent on the same card and moves the charge with a
-    // migration; the card being left keeps its entry only until the next
-    // promote()/terminal sweep — a conservative double-charge, never an
-    // undercount. Driver-thread-only, like take_card itself.
+    // this is idempotent on the same card and ADDS a truthful slot marker on
+    // the card actually taken (the card being left keeps its entry until a
+    // promote() or the terminal sweep — pre-series behavior, a conservative
+    // double-charge, never an undercount). Driver-thread-only, like
+    // take_card itself.
     void recommit_on_take_(int lane, const JobId& job);
     // NOTE: there is deliberately no op-name overlap exemption. Every GPU-touching
     // stage serializes under the one-active-job hold (one task per GPU). The only

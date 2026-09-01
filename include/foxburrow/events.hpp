@@ -203,11 +203,18 @@ inline ErrorClass classify_error(const std::string& s) {
      || s.find("Xid") != std::string::npos
      || s.find("driver") != std::string::npos
      || s.find("PCIe") != std::string::npos)              return ErrorClass::GpuFault;
-    // A between-stages stall reap is the burrow failing to SCHEDULE, never a
-    // defect in the job (gate #3 STAPLE-300S-PARK: a parked stage of a
-    // healthy job used to fall through to Retryable — a full-job redo billed
-    // to the user). Capacity → the bot re-routes it whole.
-    if (s.find("stall watchdog") != std::string::npos)    return ErrorClass::Capacity;
+    // A between-stages (or never-started) stall reap is the burrow failing
+    // to SCHEDULE, never a defect in the job (gate #3 STAPLE-300S-PARK: a
+    // parked stage of a healthy job used to fall through to Retryable — a
+    // full-job redo billed to the user). Capacity → the bot re-routes it
+    // whole. DELIBERATELY NOT the reap's third wording ("has been running >")
+    // — a hung RUNNING stage is a wedged kernel / poisoned input (paren-bomb
+    // class), and bouncing THAT as capacity would silently burn a card per
+    // retry round with a duplicate possible (gate #4 STALL-TOKEN-OVERMATCH);
+    // it falls through to the bounded Retryable path.
+    if (s.find("job stuck between stages") != std::string::npos
+     || s.find("no stage ever started") != std::string::npos)
+                                                          return ErrorClass::Capacity;
     // A lane refusing an op it does not run is a ROUTING miss, not a bad
     // request: the advert/claim disagreed for a moment (F5 — "place: lane N
     // (cuda:M) denies op X" used to fall into the cuda catch-all below and

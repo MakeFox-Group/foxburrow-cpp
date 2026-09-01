@@ -1063,6 +1063,11 @@ void SchedulerDriver::recommit_on_take_(int lane, const JobId& job) {
     if (lane < 0
         || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count()))
         return;
+    // Guard FIRST (gate #4 nit): the common case is same-card re-take with
+    // the commitment already present — skip the job lookup and the string
+    // build entirely for it.
+    if (foxburrow::Gpus::instance().lane(lane).card().job_committed(job))
+        return;
     auto pj = WorkQueue::instance().get_job(job);
     if (!pj) return;
     // Same identity derivation as the accept path (co_resident_admit), so
@@ -1083,9 +1088,7 @@ void SchedulerDriver::recommit_on_take_(int lane, const JobId& job) {
     }
     if (fam.empty()) return;   // no family identity — nothing to charge
     if (model.empty()) model = fam;
-    auto& card = foxburrow::Gpus::instance().lane(lane).card();
-    if (!card.job_committed(job))
-        card.commit_job(job, 0, fam, model);
+    foxburrow::Gpus::instance().lane(lane).card().commit_job(job, 0, fam, model);
 }
 
 void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {

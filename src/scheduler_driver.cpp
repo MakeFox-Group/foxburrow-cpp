@@ -901,7 +901,17 @@ void SchedulerDriver::loop() {
                 // leap a free job that had been starving far longer. Break the tie by real
                 // wait: the most over-budget job goes next. Without this the burrow does not
                 // take a long-starved job any more seriously than a freshly-forced one.
-                return wa > wb;
+                if (wa != wb) return wa > wb;
+                // OWNER DOCTRINE (2026-09-01): video-capable hosts "prefer
+                // taking video Jobs first". The accept gate already makes
+                // SDXL yield the video card under demand; this makes the
+                // preference hold at the ORDERING level too, so an exact
+                // urgency tie never lets an image job jump a video job.
+                const auto* ga = dynamic_cast<const foxburrow::GenerateJob*>(a.get());
+                const auto* gb = dynamic_cast<const foxburrow::GenerateJob*>(b.get());
+                const bool va = ga && family_is_video(ga->family());
+                const bool vb = gb && family_is_video(gb->family());
+                return va && !vb;
             });
         for (auto& j : atomic_pending) {
             auto decision = scheduler_.place(*j);

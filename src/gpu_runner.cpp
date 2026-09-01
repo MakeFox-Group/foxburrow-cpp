@@ -503,6 +503,7 @@ void GpuRunner::loop() {
                 // exceeded the attempt's own wall. The delta from here is
                 // this attempt's load and nothing else's.
                 const std::int64_t load_ms0 = foxburrow::stage_load_total_ms();
+                const std::int64_t vram_wait_ms0 = foxburrow::stage_vram_wait_ms();
 
                 // ---- one-task-per-GPU audit ----------------------------------
                 // Placement rejects a card that is Busy or has pending_work, but
@@ -880,12 +881,23 @@ void GpuRunner::loop() {
                 // below, never subtracted.
                 const std::int64_t comp_ms =
                     std::max<std::int64_t>(0, wall_ms - load_ms);
-                if (load_ms > 0 || overlap_ms > 0) {
+                // vram-wait is an OVERLAY like co-resident, never subtracted:
+                // the meter is fed again as of 2026-08-31 (vmm_space.cpp
+                // wait_for_idle — 54,017 silent 500 ms sleeps in one maltose
+                // boot billed as compute; a 43 s warm text_encode left no
+                // trace). This field is the number that was unmeasurable.
+                const std::int64_t vram_wait_ms = std::min<std::int64_t>(
+                    std::max<std::int64_t>(
+                        0, foxburrow::stage_vram_wait_ms() - vram_wait_ms0),
+                    wall_ms);
+                if (load_ms > 0 || overlap_ms > 0 || vram_wait_ms > 0) {
                     spdlog::info("[gpu-{}] stage {} billed {:.0f}ms wall = "
-                                 "{}ms compute + {}ms load ({}ms co-resident)",
+                                 "{}ms compute + {}ms load ({}ms co-resident, "
+                                 "{}ms vram-wait)",
                                  lane_.index(), stage.op_tag(), dur_ms,
                                  comp_ms, load_ms,
-                                 std::min<std::int64_t>(overlap_ms, wall_ms));
+                                 std::min<std::int64_t>(overlap_ms, wall_ms),
+                                 vram_wait_ms);
                 }
                 foxburrow::publish_stage_timing(
                     stage.id(), stage.job_id(), lane_.index(),

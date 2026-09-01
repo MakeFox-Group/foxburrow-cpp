@@ -18,6 +18,15 @@
 
 namespace fb {
 
+// IDLE-WAIT METER HOOK, same idiom as the arena's g_settle_notify: vmm_space
+// must stay torch-free (vmm_check links it without stage.cpp), so the daemon
+// wires foxburrow::add_stage_vram_wait_ms in at startup and standalone tools
+// leave it null. Called with mu_ RELEASED.
+static void (*g_idle_wait_notify)(std::int64_t) = nullptr;
+void set_idle_wait_notify(void (*fn)(std::int64_t)) noexcept {
+    g_idle_wait_notify = fn;
+}
+
 std::atomic<int>        VmmSpace::g_capture_gate{0};
 std::atomic<int>        VmmSpace::g_cumem_active{0};
 std::mutex              VmmSpace::g_capture_mu;
@@ -366,12 +375,26 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (capture_gate_up() || idle_waits >= 6) return false;
         ++idle_waits;
         bool woke = false;
+        const auto t_wait0 = std::chrono::steady_clock::now();
         {
             std::unique_lock<std::mutex> lk(mu_);
             const std::uint64_t e0 = idle_epoch_;
             woke = idle_cv_.wait_for(lk, std::chrono::milliseconds(500),
                                      [&] { return idle_epoch_ != e0; });
         }
+        // FEED THE METER (via the hook — see set_idle_wait_notify above).
+        // stage_vram_wait_ms was built for exactly this wait (stage.cpp: "a
+        // TEXT_ENCODE billed 13.0s of which ~12.5s was this wait") but had
+        // ZERO feeders since the 2026-08-26 audit — so 54,017 silent sleeps
+        // in one 15.4 h maltose boot billed as pure compute, and a 43 s warm
+        // text_encode left no log line at all (this lambda's own line is
+        // 1-in-256 rate-limited). Thread-local at the receiver, accrues to
+        // the lane's active stage; the billed line SURFACES it, never
+        // subtracts.
+        if (g_idle_wait_notify != nullptr)
+            g_idle_wait_notify(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_wait0).count());
         // INSTRUMENTATION ONLY — no behaviour change (2026-08-28). Today only
         // the TERMINAL rungs log, so the population that matters most is
         // invisible: asks that sleep here one to six times and then SUCCEED.

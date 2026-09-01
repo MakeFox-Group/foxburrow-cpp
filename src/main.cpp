@@ -228,6 +228,12 @@ int main(int argc, char** argv) {
     // refault and swap pressure as measured inputs, not surprises.
     foxburrow::start_host_monitor();
 
+    // Wire the vmm commit-ladder's idle-wait sleeps into the per-stage
+    // vram-wait meter (dead 2026-08-26 → 2026-08-31: 54,017 silent 500 ms
+    // sleeps in one maltose boot billed as compute). The hook keeps
+    // vmm_space torch-free for the standalone tools.
+    fb::set_idle_wait_notify(&foxburrow::add_stage_vram_wait_ms);
+
     // EVENT REAPER (P4, bridge form): a dedicated thread sweeps every carved
     // device's pending-free queue on a short cadence, so bytes freed behind
     // stream events return to the bands CONTINUOUSLY instead of only when an

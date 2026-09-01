@@ -56,6 +56,11 @@
 
 namespace fb {
 
+// Idle-wait meter hook (see vmm_space.cpp): the daemon wires this to
+// foxburrow::add_stage_vram_wait_ms at startup so commit-ladder sleeps
+// accrue to the calling lane's active stage. Standalone tools leave it null.
+void set_idle_wait_notify(void (*fn)(std::int64_t ms)) noexcept;
+
 // Span is defined in cuda_arena.hpp today; during the re-base both headers
 // need it, so it lives here under a guard the arena header mirrors.
 #ifndef FB_SPAN_DEFINED

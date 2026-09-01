@@ -594,9 +594,16 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         if (s.pinned || keep.count(s.token) != 0) continue;
         const double demand  = s.label.empty() ? 0.0 : dt.demand(s.label);
         const double recency = std::exp2(-s.idle_s / 60.0);
+        double heat = std::max(1e-3, (0.1 + demand) * recency);
+        // VIDEO-state card: every non-video generate tenant is FREE to evict
+        // (owner: do not spend effort saving SDXL on a video card). Reuses
+        // the market's existing 1e-3 floor — no new constant.
+        if (card.video_state() == Gpu::CardVideoState::Video) {
+            const auto tf = family_from_string(s.family);
+            if (tf != ModelFamily::Unknown && !family_is_video(tf)) heat = 1e-3;
+        }
         elig.push_back(&s);
-        cands.push_back({s.bytes,
-                         std::max(1e-3, (0.1 + demand) * recency)});
+        cands.push_back({s.bytes, heat});
     }
     const std::size_t deficit =
         need - std::min(need, card.available_bytes());
@@ -1094,19 +1101,51 @@ void Gpu::mark_video_active() {
 void Gpu::note_video_streamed(bool streamed) {
     last_video_streamed_.store(streamed, std::memory_order_relaxed);
 }
-bool Gpu::in_video_dwell(int dwell_ms) const {
-    if (dwell_ms <= 0) return false;
-    // NOTHING WARM TO HOLD THE CARD FOR. The dwell buys the next video job a
-    // card whose weights are still resident; a streamed DiT leaves only its
-    // residue, and its blocks come over the bus every step regardless. Holding
-    // the gap open then denies an image job a slot it could have used and
-    // hands the next video job exactly what it would have had anyway.
-    if (last_video_streamed_.load(std::memory_order_relaxed)) return false;
-    const std::int64_t last = last_video_ms_.load(std::memory_order_relaxed);
-    if (last == 0) return false;
-    return (steady_now_ms() - last) < static_cast<std::int64_t>(dwell_ms);
-}
 
+namespace {
+bool cas_video_state(std::atomic<int>& st, std::atomic<std::int64_t>& since,
+                     int from, int to) {
+    int expect = from;
+    if (!st.compare_exchange_strong(expect, to, std::memory_order_acq_rel))
+        return false;
+    since.store(steady_now_ms(), std::memory_order_release);
+    return true;
+}
+}  // namespace
+
+bool Gpu::begin_draining() noexcept {
+    return cas_video_state(video_state_, video_state_since_ms_,
+                           static_cast<int>(CardVideoState::Image),
+                           static_cast<int>(CardVideoState::Draining));
+}
+bool Gpu::enter_video() noexcept {
+    return cas_video_state(video_state_, video_state_since_ms_,
+                           static_cast<int>(CardVideoState::Draining),
+                           static_cast<int>(CardVideoState::Video));
+}
+bool Gpu::exit_video() noexcept {
+    return cas_video_state(video_state_, video_state_since_ms_,
+                           static_cast<int>(CardVideoState::Video),
+                           static_cast<int>(CardVideoState::Image));
+}
+std::int64_t Gpu::draining_ms() const noexcept {
+    if (video_state() != CardVideoState::Draining) return 0;
+    return steady_now_ms() - video_state_since_ms_.load(std::memory_order_acquire);
+}
+bool Gpu::card_accepts_family(ModelFamily f) const noexcept {
+    if (f == ModelFamily::Unknown) return true;   // small ops: exempt, as today
+    switch (video_state()) {
+        // Video defers on an IMAGE card — its enqueue IS the drain trigger.
+        case CardVideoState::Image:    return !family_is_video(f);
+        case CardVideoState::Draining: return false;
+        case CardVideoState::Video:    return family_is_video(f);
+    }
+    return false;
+}
+bool Gpu::job_committed(const std::string& job) const {
+    std::lock_guard lk(commit_mu_);
+    return commits_.count(job) != 0;
+}
 void Gpu::set_max_parallel(std::map<std::string, int> caps) {
     std::lock_guard lk(commit_mu_);
     max_parallel_ = std::move(caps);

@@ -362,6 +362,7 @@ Scheduler::Scheduler() = default;
 
 PlacementDecision Scheduler::place(const Job& job, bool quiet) const {
     Schedulable s;
+    s.job_id             = job.id();
     s.op_tag             = std::string(to_string(job.kind()));
     s.model_ref          = job.primary_model();
     s.sched_class        = job.sched_class();
@@ -398,6 +399,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     Schedulable s;
     s.quiet        = quiet;
     s.blocked_gpus = blocked_gpus;
+    s.job_id      = stage.job_id();
     s.op_tag      = stage.op_tag();
     s.model_ref   = stage.model_ref();
     // The stage's declared content keep-set, re-queried per candidate card.
@@ -971,6 +973,25 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             }
         }
 
+        // CARD VIDEO-STATE GATE (mirror of co_resident_admit — mobile stages
+        // bypass accept, so the state is re-checked at placement; one test,
+        // both sites call the same Gpu::card_accepts_family). A stage of a job
+        // ALREADY committed here is exempt: finishing in-flight image work is
+        // what DRAINING is for — refusing it would wedge the drain it serves.
+        // Applies to ALL generate stages, not just heavy ones: a light image
+        // tail hopping onto a VIDEO card is deliberately gone (owner: do not
+        // spend effort saving SDXL on a video card).
+        {
+            const auto sfam = sch.model_ref.family;
+            if (sfam != ModelFamily::Unknown && !g.card_accepts_family(sfam)
+                && !(!sch.job_id.empty() && g.job_committed(sch.job_id))) {
+                deferred_busy = true;
+                last_reason = lane_tag(gpus, static_cast<int>(i))
+                            + " card video-state refuses this family (transient)";
+                continue;
+            }
+        }
+
         // LANE OVER-SUBSCRIPTION GATE (owner req 2026-08-11: the burrow must
         // reject/hold work past what it can actually seat). The one-task-per-
         // LANE rule above still lets `parallel_stages` heavy stages run at once
@@ -991,45 +1012,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                             || ot.find("sample")  != std::string_view::npos;
             if (heavy) {
                 const int dev = g.cuda_index();
-                // CROSS-CLASS EXCLUSION (mirror of co_resident_admit / slot_groups):
-                // never place a heavy VIDEO stage on a card holding big-image
-                // work, nor a heavy IMAGE stage on a card running video. A video
-                // DiT needs a contiguous ~14 GiB slot that co-resident image work
-                // fragments away (run236). A mobile stage bypasses co_resident_admit,
-                // so it is re-checked here. Defer → the stage re-pools and lands on
-                // a same-class (or empty) card; the video job's own stages stay on
-                // its dedicated home card and are never deferred by this.
-                {
-                    const auto sfam = sch.model_ref.family;
-                    if (sfam != ModelFamily::Unknown) {
-                        const bool s_video = family_is_video(sfam);
-                        // SDXL sneaks onto a video card to fill its gaps and is
-                        // exempt both ways (see family_shares_video_card); anima/
-                        // Flux2 stay mutually exclusive with video.
-                        const bool s_sdxl = family_shares_video_card(sfam);
-                        bool card_video = false, card_big_image = false;
-                        for (const auto& [cf, cm] : g.committed_slots()) {
-                            (void)cm;
-                            const auto cfam = family_from_string(cf);
-                            if (cfam == ModelFamily::Unknown) continue;
-                            if (family_is_video(cfam))            card_video = true;
-                            else if (family_shares_video_card(cfam)) { /* SDXL: exempt */ }
-                            else                                  card_big_image = true;
-                        }
-                        // Video-mode stickiness: hold image off a card still in
-                        // its post-video dwell so it can't re-fragment the card
-                        // before the next queued video stage places here.
-                        if (!card_video
-                            && g.in_video_dwell(foxburrow::runtime_tuning().video_mode_dwell_ms))
-                            card_video = true;
-                        if ((s_video && card_big_image) || (!s_video && !s_sdxl && card_video)) {
-                            deferred_busy = true;
-                            last_reason = lane_tag(gpus, static_cast<int>(i))
-                                        + " video/image class exclusion (transient)";
-                            continue;
-                        }
-                    }
-                }
+                // The cross-class exclusion + in_video_dwell block that lived
+                // here is GONE: the card-state gate above is the one test.
                 const std::size_t ceil = foxburrow::planner_discounted_ceiling(dev);
                 if (ceil > 0) {
                     // Headroom = discounted ceiling less one working set per

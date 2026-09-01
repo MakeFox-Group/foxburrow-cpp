@@ -1107,8 +1107,14 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.arena_verify            = get_or<bool>(*s, "arena_verify", c.defaults.arena_verify);
         c.defaults.fp8_nan_trace           = get_or<bool>(*s, "fp8_nan_trace", c.defaults.fp8_nan_trace);
         c.defaults.fp8_nan_trace_amax      = get_or<bool>(*s, "fp8_nan_trace_amax", c.defaults.fp8_nan_trace_amax);
-        c.defaults.video_mode_dwell_ms     = get_or<int>(*s, "video_mode_dwell_ms", c.defaults.video_mode_dwell_ms);
-        c.defaults.video_oom_reclaim_ms    = get_or<int>(*s, "video_oom_reclaim_ms", c.defaults.video_oom_reclaim_ms);
+        // RETIRED by the card-state machine — parsed so old INIs don't error,
+        // warned so nobody expects them to act, read by nothing.
+        if (s->count("video_mode_dwell_ms"))
+            spdlog::warn("[config] video_mode_dwell_ms is retired "
+                         "(card-state machine); ignored");
+        if (s->count("video_oom_reclaim_ms"))
+            spdlog::warn("[config] video_oom_reclaim_ms is retired "
+                         "(card-state machine); ignored");
         c.defaults.video_model_sticky_jobs = get_or<int>(*s, "video_model_sticky_jobs", c.defaults.video_model_sticky_jobs);
         c.defaults.video_model_sticky_ms   = get_or<int>(*s, "video_model_sticky_ms",   c.defaults.video_model_sticky_ms);
         c.defaults.test_fault_inject     = get_or<int>(*s, "test_fault_inject",     c.defaults.test_fault_inject);

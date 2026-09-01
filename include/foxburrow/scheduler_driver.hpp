@@ -112,14 +112,15 @@ private:
     // active_job_. See runtime_tuning().video_model_sticky_{jobs,ms}.
     struct VideoBatch { int family = -1; std::int64_t start_ms = 0; int count = 0; };
     std::unordered_map<int, VideoBatch> video_batch_;
-    // VIDEO RESERVATION HYSTERESIS. The SDXL sneak yields the video card to video,
-    // but video jobs under an SDXL flood bounce fast, so an INSTANTANEOUS video-
-    // demand signal flickers off between bounces and SDXL refills the card before
-    // the next video job can claim it (run269: video won't-fit x1811, 1 text_encode
-    // started). Latch it: once video demand is seen, keep the video card reserved
-    // for ~kVideoReserveMs so SDXL fully drains AND stays off long enough for video
-    // to accept+claim+start its (card-holding) pipeline. Driver-loop-only.
-    std::int64_t video_demand_until_ms_ = 0;
+    // Card video-state machine driver (IMAGE->DRAINING->VIDEO->IMAGE, owner
+    // design). Runs at the top of every stage-pool tick, driver-thread only.
+    // Replaces the demand/hysteresis apparatus: the state is a latch by
+    // construction, so no per-tick demand boolean can flicker (run269 class).
+    void reconcile_video_states(WorkQueue& wq);
+    // Which video family a card is DRAINING for — the wedge backstop torches
+    // with that family's defining stage so scarcity math protects video peers
+    // (C2). Driver-thread-only, like active_job_.
+    std::unordered_map<int, ModelFamily> drain_for_;
     // Host-limbo bookkeeping (see limbo_count()). Guarded by its own mutex
     // because capacity is read from the status/WS threads, not the driver loop.
     mutable std::mutex       limbo_mu_;

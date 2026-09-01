@@ -53,6 +53,10 @@ struct Schedulable {
     // said a placement happened that never did, and anything counting those
     // lines (including a human reading them) double-counted.
     bool            quiet = false;
+    // Owning job (empty = none known). Lets the card-state gate finish
+    // in-flight work on a DRAINING card: a stage of a job already committed
+    // there is exempt from the family refusal.
+    std::string     job_id{};
     OpTag           op_tag;
     ModelRef        model_ref;
     SchedulingClass sched_class = SchedulingClass::Generate;

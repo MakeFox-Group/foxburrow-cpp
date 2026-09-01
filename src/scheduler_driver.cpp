@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <set>
 #include <chrono>
 #include <thread>
@@ -187,9 +188,9 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
 // operator policy (max_parallel caps: the owner's own INI concurrency
 // choice, kept as reassign pending his carve-out ruling) vs capacity
 // (exclusions: occupancy a torch can free).
-enum class AdmitRefusal { none, policy_cap, capacity };
+enum class AdmitRefusal { none, policy_cap, capacity, card_state };
 static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lane,
-                              bool video_demand, AdmitRefusal* why = nullptr) {
+                              AdmitRefusal* why = nullptr) {
     if (why) *why = AdmitRefusal::none;
     // WHAT THIS GATE IS FOR — and what it deliberately does NOT do.
     //
@@ -293,83 +294,34 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         }
     }
 
-    // ---- VIDEO / BIG-IMAGE CARD EXCLUSION --------------------------------
+    // ---- CARD VIDEO-STATE GATE (the one state test; run268: EVERY accept
+    // path passes through here, home_gpu included) -------------------------
     //
-    // A video DiT loads ~12-15 GiB as ONE contiguous slot (begin_weight_fill).
-    // Co-resident big-image work (an SDXL/anima UNet, ~10 GiB) fragments the
-    // card so plan_fill can't reserve that span — the DiT then scatters into
-    // hundreds of pinned chunks and OOMs on its own activation (run236). Video
-    // and big generate work therefore MAY NOT share a card: a video job needs
-    // the card free of big-image work, and big-image is kept off a card running
-    // video. The drain rule stops feeding big-image to a card a queued video
-    // needs, so it clears and the video admits; existing work finishes on its
-    // own. Small ops (upscale/bgremove/vlm/tag — Unknown family, <1 GiB) don't
-    // fragment and are exempt. Reject-not-defer: the job returns to the bot.
+    // Replaces the VIDEO/BIG-IMAGE exclusion + SDXL-sneak apparatus (9acc52c
+    // lineage): video and image never co-reside BY STATE, not by per-tick
+    // mediation. A stage of a job ALREADY committed here is exempt — a
+    // re-accept of committed work on a DRAINING card must not self-refuse
+    // (finishing in-flight image IS the drain).
     {
         const auto inc_fam = family_from_string(fam);
-        if (inc_fam != ModelFamily::Unknown) {   // a real generate family, not a small op
-            const bool inc_video = family_is_video(inc_fam);
-            // SDXL sneaks onto a video card to fill its gaps (see
-            // family_shares_video_card): a video job reclaims the card by evicting
-            // the SDXL, and one-active-job-per-GPU already stops SDXL co-running
-            // during an ACTIVE video pipeline. So SDXL is exempt from BOTH
-            // directions of the exclusion; anima/Flux2 stay mutually exclusive.
-            // SDXL's exemption is REVOKED while any video work is pending on the
-            // burrow: video is the priority, SDXL fills only wasted time. Without
-            // this, SDXL accepts onto the only video card (home_gpu) faster than
-            // video can and starves it at the accept level (run268 flood: h3=5,
-            // ltx=0). With it, SDXL is treated as ordinary big-image and kept off
-            // the video card until the video queue drains.
-            const bool inc_sdxl = family_shares_video_card(inc_fam) && !video_demand;
-            bool has_video = false, has_big_image = false;
-            for (const auto& [cf, cm] : card.committed_slots()) {
-                (void)cm;
-                const auto cfam = family_from_string(cf);
-                if (cfam == ModelFamily::Unknown) continue;   // small op — ignore
-                if (family_is_video(cfam))            has_video = true;
-                else if (family_shares_video_card(cfam)) { /* SDXL: evictable, exempt */ }
-                else                                  has_big_image = true;
-            }
-            // VIDEO-MODE STICKINESS: a card that just ran video stays in video
-            // mode for the dwell so an image job can't grab it in the gap and
-            // re-fragment it before the next queued video lands. Refresh the
-            // stamp while video is committed; honour it while it decays.
-            // THE DWELL NO LONGER HOLDS A NON-VIDEO JOB OUT.
-            //
-            // Its only effect was to keep `has_video` true for a while after
-            // the video left, which rejects image work -- buying the next video
-            // job a card whose models are still warm and whose arena the image
-            // job has not fragmented.
-            //
-            // Two reasons that is the wrong trade. The card is only warm if the
-            // DiT was RESIDENT; a streamed one leaves ~1.6 GiB of residue and
-            // pulls every block over the bus per step regardless, so there is
-            // nothing to keep. And the scarcity runs the other way from the
-            // intuition: video-capable burrows are rare, SDXL burrows are not,
-            // so an SDXL job that reaches this card has already failed to find
-            // one of the many places it would rather be -- refusing it here
-            // idles a card for 1.5 s to protect a warmth that may not exist
-            // (owner, 2026-08-23).
-            //
-            // The stamp still happens: mark_video_active feeds the wedged-video
-            // drain path, which is a different question from this one.
-            if (has_video) card.mark_video_active();
-            if (inc_video && has_big_image) {
-                spdlog::info("[co-residency] reject VIDEO job {} on cuda:{} — card "
-                             "holds big-image work; a video DiT needs a dedicated "
-                             "card (reassign, drain will clear it)",
-                             pj->id(), card.cuda_index());
-                if (why) *why = AdmitRefusal::capacity;
-                return false;
-            }
-            if (!inc_video && !inc_sdxl && has_video) {
-                spdlog::info("[co-residency] reject image job {} on cuda:{} — card "
-                             "is running video (reassign)",
-                             pj->id(), card.cuda_index());
-                if (why) *why = AdmitRefusal::capacity;
-                return false;
-            }
+        if (inc_fam != ModelFamily::Unknown
+            && !card.card_accepts_family(inc_fam)
+            && !card.job_committed(pj->id())) {
+            spdlog::info("[card-state] refuse job {} ({}) on cuda:{} — card is {} "
+                         "(re-home / reassign)",
+                         pj->id(), fam, card.cuda_index(),
+                         card.video_state() == Gpu::CardVideoState::Video ? "VIDEO"
+                         : card.video_state() == Gpu::CardVideoState::Draining
+                               ? "DRAINING"
+                               : "IMAGE (video waits for its drained card)");
+            if (why) *why = AdmitRefusal::card_state;
+            return false;
         }
+        // mark_video_active stamp preserved (input to warm/streamed logic) —
+        // both when the incoming job is video and when the card holds video.
+        if (family_is_video(inc_fam)
+            || card.video_state() == Gpu::CardVideoState::Video)
+            card.mark_video_active();
     }
 
     // ---- THE BYTE GATE (plan step 6, item 6) -----------------------------
@@ -1097,7 +1049,178 @@ std::set<int> SchedulerDriver::video_aware_blocked(const JobId& job) const {
     return blocked;
 }
 
+void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
+    if (!foxburrow::Gpus::initialised()) return;
+    auto& gpus = foxburrow::Gpus::instance();
+    // 1) DEMANDED video families — probe where video ACTUALLY queues
+    //    (jobs_needing_decomposition, the e55b16b lesson: the other probe
+    //    locations were dead code) + the pool + live commitments.
+    std::set<ModelFamily> demanded;
+    for (const auto& j : wq.jobs_needing_decomposition())
+        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(j.get());
+            gj && family_is_video(gj->family()))
+            demanded.insert(gj->family());
+    for (const auto& ps : ready_pool_.all_claimable())
+        if (ps.stage && family_is_video(ps.stage->model_ref().family))
+            demanded.insert(ps.stage->model_ref().family);
+    // A committed video job is demand for ITS card until it finishes.
+    std::map<int, std::set<ModelFamily>> committed_video;   // dev -> families
+    std::map<int, bool> image_live;                          // dev -> image gen live
+    std::set<int> devs;
+    for (std::size_t l = 0; l < gpus.lane_count(); ++l) {
+        auto& c = gpus.lane(static_cast<int>(l)).card();
+        devs.insert(c.cuda_index());
+        for (const auto& [cf, cm] : c.committed_slots()) {
+            (void)cm;
+            const auto f = family_from_string(cf);
+            if (f == ModelFamily::Unknown) continue;
+            if (family_is_video(f)) {
+                committed_video[c.cuda_index()].insert(f);
+                demanded.insert(f);
+            } else {
+                image_live[c.cuda_index()] = true;
+            }
+        }
+        if (!active_job_[l].empty())
+            if (auto pj = wq.get_job(active_job_[l]))
+                if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get());
+                    gj && !family_is_video(gj->family()))
+                    image_live[c.cuda_index()] = true;
+    }
+    // Capability: can this card run family F's defining stage? The op-deny
+    // map is the authority — no hardcoded per-host lists; h3-glucose-only
+    // and the utility-card exclusions fall out of the INI.
+    auto lane_for_dev = [&](int dev) -> int {
+        for (std::size_t l = 0; l < gpus.lane_count(); ++l)
+            if (gpus.lane(static_cast<int>(l)).card().cuda_index() == dev)
+                return static_cast<int>(l);
+        return -1;
+    };
+    auto dev_runs = [&](int dev, ModelFamily f) -> bool {
+        const int l = lane_for_dev(dev);
+        if (l < 0) return false;
+        const auto* tr = foxburrow::FamilyRegistry::instance().find(f);
+        return tr && tr->defining_stage
+            && foxburrow::gpu_op_allowed(l, tr->defining_stage);
+    };
+    auto video_cap_count = [&](int dev) {
+        int n = 0;
+        for (const ModelFamily vf : kVideoFamilies)
+            if (dev_runs(dev, vf)) ++n;
+        return n;
+    };
+    // 2) DRAINING -> VIDEO promotion (in-flight image finished; bytes freed)
+    //    + the wedge backstop (owner ladder R2): an image job that outlives
+    //    the daemon's own stall bound while a video job waits gets torched —
+    //    progress-guarded by the ledger, kills are OOM-worded retryable,
+    //    NEVER cancel.
+    for (int dev : devs) {
+        auto& c = gpus.card(dev);
+        if (c.video_state() != Gpu::CardVideoState::Draining) continue;
+        if (image_live[dev] && stall_deadline_.count() > 0
+            && c.draining_ms() >
+                   std::chrono::duration_cast<std::chrono::milliseconds>(
+                       stall_deadline_).count()) {
+            // C3: advance the futility stamp once per stall window so exactly
+            // one torch is granted per window, not one per process lifetime.
+            const int epoch = static_cast<int>(
+                c.draining_ms() /
+                std::max<std::int64_t>(
+                    1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                           stall_deadline_).count()));
+            if (!foxburrow::TorchLedger::instance().owner_live(dev)
+                && foxburrow::TorchLedger::instance().request(
+                       dev, JobId{"card-drain"},
+                       "drain:" + std::to_string(dev), {epoch, 0})) {
+                spdlog::warn("[card-state] dev={} DRAINING past stall_deadline "
+                             "with image still live — TORCHING (owner ladder R2)",
+                             dev);
+                // C2: torch with the demanded family's defining stage so
+                // job-scarcity math protects video peers and kills image.
+                const auto* tr = foxburrow::FamilyRegistry::instance().find(
+                    drain_for_.count(dev) ? drain_for_[dev]
+                                          : ModelFamily::Unknown);
+                (void)foxburrow::torch_card(
+                    dev, JobId{"card-drain"},
+                    tr && tr->defining_stage ? std::string(tr->defining_stage)
+                                             : std::string("dit_sample"));
+                foxburrow::VideoPreemption::instance().disarm(dev);
+                foxburrow::TorchLedger::instance().release(dev, JobId{"card-drain"});
+            }
+        }
+        if (!image_live[dev] && c.enter_video())
+            spdlog::info("[card-state] dev={} DRAINING -> VIDEO (image drained)",
+                         dev);
+    }
+    // 3) IMAGE -> DRAINING edge, per unserved demanded family, b902dda order
+    //    (toward the most video-specialized card, fewest committed jobs).
+    for (const ModelFamily f : demanded) {
+        bool served = false;
+        for (int dev : devs) {
+            const auto st = gpus.card(dev).video_state();
+            if ((st == Gpu::CardVideoState::Draining
+                 || st == Gpu::CardVideoState::Video)
+                && dev_runs(dev, f)) { served = true; break; }
+        }
+        if (served) continue;
+        int best = -1;
+        int best_caps = std::numeric_limits<int>::max();
+        std::size_t best_jobs = std::numeric_limits<std::size_t>::max();
+        for (int dev : devs) {
+            auto& c = gpus.card(dev);
+            if (c.power_status() != Gpu::Power::Online) continue;
+            if (c.video_state() != Gpu::CardVideoState::Image) continue;
+            if (!dev_runs(dev, f)) continue;
+            const int vc = video_cap_count(dev);   // fewest = most specialized
+            const std::size_t nj = c.committed_jobs().size();
+            if (vc < best_caps || (vc == best_caps && nj < best_jobs)) {
+                best = dev; best_caps = vc; best_jobs = nj;
+            }
+        }
+        if (best >= 0 && gpus.card(best).begin_draining()) {
+            drain_for_[best] = f;
+            spdlog::warn("[card-state] dev={} IMAGE -> DRAINING for {} "
+                         "(0 image slots advertised; in-flight image will finish)",
+                         best, family_to_string(f));
+            // Idle card: promote in the same tick — no latency added.
+            if (!image_live[best] && gpus.card(best).enter_video())
+                spdlog::info("[card-state] dev={} DRAINING -> VIDEO (card was idle)",
+                             best);
+        }
+    }
+    // 4) VIDEO -> IMAGE exit: no demand this card serves + no sticky batch.
+    for (int dev : devs) {
+        auto& c = gpus.card(dev);
+        if (c.video_state() != Gpu::CardVideoState::Video) continue;
+        if (!committed_video[dev].empty()) continue;   // a video job still owns it
+        bool wanted = false;
+        for (const ModelFamily f : demanded)
+            if (dev_runs(dev, f)) { wanted = true; break; }
+        if (wanted) continue;
+        bool sticky = false;   // the 94880a9 predicate, reused as-is
+        if (auto it = video_batch_.find(dev);
+            it != video_batch_.end() && it->second.family >= 0
+            && runtime_tuning().video_model_sticky_jobs > 0) {
+            const auto warm = static_cast<ModelFamily>(it->second.family);
+            for (const auto& ps : ready_pool_.all_claimable())
+                if (ps.stage && ps.stage->model_ref().family == warm) {
+                    sticky = true; break;
+                }
+            sticky = sticky
+                  && it->second.count < runtime_tuning().video_model_sticky_jobs
+                  && (sched_steady_ms() - it->second.start_ms)
+                         < runtime_tuning().video_model_sticky_ms;
+        }
+        if (!sticky && c.exit_video()) {
+            drain_for_.erase(dev);
+            spdlog::info("[card-state] dev={} VIDEO -> IMAGE "
+                         "(video queue empty, no sticky batch)", dev);
+        }
+    }
+}
+
 void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
+    reconcile_video_states(wq);
     prep_pending_.store(false, std::memory_order_release);  // recomputed below: true iff a prep defers
     // §S.2 withdraw-on-terminal: a job that went Done/Failed/Cancelled (or was reaped) must not
     // leave orphaned pooled denoise stages / tail buckets / a stale home pin behind (pool leak).
@@ -1261,34 +1384,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                    f == ModelFamily::MinimaxH3;
         });
 
-    // VIDEO DEMAND this tick — used by the accept gate (SDXL yields the video card),
-    // the SDXL-sneak claim reservation, and the model-stickiness hold. Computed ONCE
-    // here, before the accept loop. video_ready_families = pooled video work (warm-
-    // batch signal); video_demand additionally covers video stuck in Queued/
-    // jobs_needing_placement (pre-accept) — the SDXL flood starves video THERE, and a
-    // pool-only signal misses it (run266/267: video ACCEPTED: 0 while SDXL saturated
-    // the 5090).
-    std::set<ModelFamily> video_ready_families;
-    for (const auto& ps : ready_pool_.all_claimable())
-        if (ps.stage && family_is_video(ps.stage->model_ref().family))
-            video_ready_families.insert(ps.stage->model_ref().family);
-    bool video_demand = !video_ready_families.empty();
-    if (!video_demand)
-        // Queued-but-undecomposed video lives in jobs_needing_decomposition
-        // — video GenerateJobs decompose, so the old probe over
-        // jobs_needing_placement() could never see one (audit: the
-        // run266/267 "video stuck in Queued" window was uncovered).
-        for (const auto& j : wq.jobs_needing_decomposition())
-            if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(j.get());
-                gj && family_is_video(gj->family())) { video_demand = true; break; }
-    // Hysteresis latch (see header): hold the video-card reservation for a window
-    // after ANY video demand so a flood of fast-bouncing SDXL can't refill the card
-    // in the gaps between video jobs. video_reserved — not the instantaneous
-    // video_demand — is what gates the SDXL sneak at accept and claim.
-    constexpr std::int64_t kVideoReserveMs = 8000;
-    const std::int64_t tick_ms = sched_steady_ms();
-    if (video_demand) video_demand_until_ms_ = tick_ms + kVideoReserveMs;
-    const bool video_reserved = tick_ms < video_demand_until_ms_;
+    // The per-tick video_demand/video_reserved/kVideoReserveMs hysteresis is
+    // GONE: the card-state machine (reconcile_video_states) is a latch by
+    // construction — DRAINING/VIDEO holds until served, so nothing here can
+    // flicker (run269 class) and the SDXL-sneak has no gate to sneak past.
 
     for (auto& s : ready_snapshot) {
         // §S.2 Finding-4: ready_stages() is a snapshot taken this tick; an ACCEPT failure below cascade-
@@ -1309,7 +1408,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             {
                 std::set<int> refused;
                 AdmitRefusal kind = AdmitRefusal::none;
-                while (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved, &kind)) {
+                while (dec.accepted && !co_resident_admit(pj, dec.home_gpu, &kind)) {
                     const int dev = foxburrow::Gpus::instance().lane(dec.home_gpu).card().cuda_index();
                     refusal_kind[dev] = kind;
                     for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
@@ -1328,7 +1427,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // max_parallel refusals are the operator's own INI concurrency
             // policy and keep the reassign (carve-out pending the owner's
             // ruling; extending the terminal to caps is a three-line change).
-            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved)) {
+            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu)) {
                 int best_dev = -1;
                 for (const auto& [dev, k] : refusal_kind) {
                     if (k != AdmitRefusal::capacity) continue;
@@ -1398,7 +1497,19 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                                                                    pj->id());
                 }
             }
-            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu, video_reserved)) {
+            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu)) {
+                // VIDEO WAITS FOR ITS DRAIN, never bounces off the only capable
+                // burrow (a video job that leaves here may be LOST — h3 runs on
+                // one card in the fleet). The DRAINING it triggered is bounded
+                // (stall_deadline backstop in reconcile_video_states), so this
+                // cannot wedge; the 20ms re-check picks it up the moment the
+                // card flips to VIDEO.
+                if (const auto* gj =
+                        dynamic_cast<const foxburrow::GenerateJob*>(pj.get());
+                    gj && family_is_video(gj->family())) {
+                    prep_pending_.store(true, std::memory_order_release);
+                    continue;   // stage stays Ready; re-offered next tick
+                }
                 // SITTING ON WORK IS NOT AN OPTION -- HAND IT BACK.
                 //
                 // This used to leave the stage Ready and re-offer it on the
@@ -1553,7 +1664,12 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // GPU (scheduler_.place prices warm-model affinity, transfer, and eviction), then the burrow-local
     // epoch CAS commits it. A transient reject (best GPU busy) leaves the stage Pooled; place()
     // re-evaluates next tick so it tracks the current best free card.
-    // (video_ready_families / video_demand were computed once before the accept loop.)
+    // Recomputed locally for the stickiness hold below (the accept-loop
+    // demand apparatus is gone — the card-state machine owns demand now).
+    std::set<ModelFamily> video_ready_families;
+    for (const auto& vps : ready_pool_.all_claimable())
+        if (vps.stage && family_is_video(vps.stage->model_ref().family))
+            video_ready_families.insert(vps.stage->model_ref().family);
     for (auto& ps : ready_pool_.all_claimable()) {
         if (!ps.stage) continue;
         // Skip + evict a pooled stage whose DAG already went terminal (a sibling structural-reject below
@@ -1597,27 +1713,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 if (under_cap) blocked.insert(static_cast<int>(bg));
             }
         }
-        // VIDEO PRIORITY over the SDXL sneak (owner: video is the burrow's top
-        // priority; SDXL fills only WASTED time). SDXL may sneak onto a video card
-        // to fill gaps, but the moment any video family has READY work this tick,
-        // reserve the video-capable cards for it — block SDXL from them so an SDXL
-        // flood can't starve video (run265: h3=2/ltx=0 while sdxl=352 saturated the
-        // 5090). SDXL still runs on non-video cards; it reclaims a video card only
-        // when no video is waiting. Transient defer — SDXL re-pools onto an image
-        // card, never bounced.
-        // Only the DENOISE is held off: it is the long, transient-heavy stage
-        // that must not grab a video card ahead of a video accept. A VAE decode
-        // or finalize is sub-second and small, and letting it hop to an idle
-        // 5090 that already holds the VAE is exactly what keeps the 5070 from
-        // evicting its UNet to load one (owner: 'it should jump to the 5090
-        // and NOT evict the model on the 5070').
-        if (family_shares_video_card(ps.stage->model_ref().family) && video_reserved
-            && ps.stage->op_tag().find("denoise") != std::string_view::npos) {
-            for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
-                if (foxburrow::Gpus::instance().lane(static_cast<int>(bg)).card()
-                        .total_vram_bytes() >= (std::size_t(24) << 30))
-                    blocked.insert(static_cast<int>(bg));
-        }
+        // The SDXL-sneak claim hold (24 GiB heuristic) is GONE: place() now
+        // asks Gpu::card_accepts_family, so a DRAINING/VIDEO card refuses
+        // image stages structurally — no size guess, no sneak to gate.
         // OOM RETRY GOES SOMEWHERE ELSE. requeue_stage's whole premise is that
         // "the stage's working set very likely fits a card that isn't in this
         // state" — but nothing made the retry land on a different card, and the

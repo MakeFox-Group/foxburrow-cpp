@@ -21,6 +21,7 @@
 
 #include "foxburrow/residency.hpp"
 #include "foxburrow/cpu_meter.hpp"
+#include "foxburrow/model_family.hpp"   // card_accepts_family
 #include <shared_mutex>
 #include <atomic>
 #include <chrono>
@@ -270,16 +271,11 @@ public:
     [[nodiscard]] std::size_t family_job_count(const std::string& family,
                                                std::string_view except_job = {}) const;
 
-    // VIDEO-MODE STICKINESS. mark_video_active() stamps the card the moment a
-    // video (h3/ltx) stage touches it; in_video_dwell(ms) reports whether that
-    // was within the last `ms`. The class exclusion treats a card in its dwell
-    // as still video-occupied, so image cannot pile into the gap between two
-    // video jobs and re-fragment the card; the OOM-reclaim path also stamps it
-    // to hold image off while a wedged video stage waits for in-flight image to
-    // drain. Lock-free (one relaxed timestamp) — read on the scheduler thread,
-    // written on the scheduler + runner threads.
+    // mark_video_active() stamps the card the moment a video (h3/ltx) stage
+    // touches it — an input to the warm/streamed bookkeeping. The dwell test
+    // (in_video_dwell) is DELETED with the class-exclusion apparatus: the
+    // card-state machine holds a VIDEO card by state, not by timestamp.
     void        mark_video_active();
-    [[nodiscard]] bool in_video_dwell(int dwell_ms) const;
     // WHETHER THE LAST VIDEO DiT ON THIS CARD WAS STREAMED.
     //
     // The dwell exists to protect HOT WEIGHTS: it holds the gap between two
@@ -293,6 +289,32 @@ public:
     // Set by the family's stream/resident decision, which is the only place
     // that knows; read by the dwell.
     void        note_video_streamed(bool streamed);
+
+    // ---- CARD VIDEO STATE (owner design 2026-09: IMAGE -> DRAINING -> VIDEO -> IMAGE) ----
+    // One state per PHYSICAL card; split lanes share it via lane().card().
+    // Transitions are CAS so the IMAGE->DRAINING trigger is a true EDGE:
+    // whoever wins the CAS owns the transition, and nothing recomputes a
+    // per-tick demand boolean (the run269 flicker class is unrepresentable).
+    // Driven exclusively by SchedulerDriver::reconcile_video_states.
+    enum class CardVideoState : int { Image = 0, Draining = 1, Video = 2 };
+    [[nodiscard]] CardVideoState video_state() const noexcept {
+        return static_cast<CardVideoState>(
+            video_state_.load(std::memory_order_acquire));
+    }
+    bool begin_draining() noexcept;   // Image -> Draining (edge)
+    bool enter_video()    noexcept;   // Draining -> Video
+    bool exit_video()     noexcept;   // Video -> Image
+    // How long the card has been DRAINING (0 otherwise) — the backstop's clock.
+    [[nodiscard]] std::int64_t draining_ms() const noexcept;
+    // THE ONE STATE TEST (run268 lesson: every accept/advert/placement path
+    // asks THIS question and no other). Unknown family = small ops, always
+    // admitted.
+    [[nodiscard]] bool card_accepts_family(ModelFamily f) const noexcept;
+    // Whether this job already holds an accept-time commitment here — the
+    // card-state gate exempts stages of committed jobs so a DRAINING card can
+    // finish the in-flight work whose completion IS the drain.
+    [[nodiscard]] bool job_committed(const std::string& job) const;
+
     // Is this exact MODEL already held by another job? Model identity includes
     // the LoRA-stack signature, so a baked stack is a DIFFERENT model from the
     // clean checkpoint (a fused UNet is its own ~5 GiB) while two clean jobs on
@@ -674,6 +696,8 @@ private:
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<std::int64_t> last_video_ms_{0};    // steady-clock ms of last video stage on this card (video-mode dwell)
     std::atomic<bool> last_video_streamed_{false};  // see note_video_streamed — a streamed DiT leaves nothing to hold the card for
+    std::atomic<int>          video_state_{0};           // CardVideoState, CAS-transitioned
+    std::atomic<std::int64_t> video_state_since_ms_{0};  // draining_ms() clock
     // Accept-time whole-job commitments (see commit_job). Its own mutex: the
     // admission path reads it while holding nothing else, and it must not
     // serialise against the residency lock.

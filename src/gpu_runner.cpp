@@ -52,99 +52,11 @@ namespace foxburrow {
 
 namespace {
 
-// Is this job one of the ones we are willing to destroy to save a video job?
-//
-// Everything EXCEPT other video work. SDXL/Anima/upscale/bgremove run on any
-// card in the fleet, so destroying one costs a re-queue that another burrow
-// satisfies in seconds. Video work does not have that property -- one card runs
-// H3, two run LTX -- so we never solve a video OOM by killing video.
-bool is_expendable_peer(const std::shared_ptr<Job>& j) {
-    if (!j) return false;
-    if (const auto* gj = dynamic_cast<const GenerateJob*>(j.get()))
-        return !family_is_video(gj->family());
-    return true;   // upscale / bgremove / caption: always re-routable
-}
-
-// VIDEO PREEMPTION, steps 2-4: drain, then destroy, so the retry meets an empty
-// card. Step 1 (stop advertising) is already in force via VideoPreemption::arm.
-//
-// Returns the number of peers destroyed -- 0 is the good outcome and means the
-// grace period was enough for them to land on their own.
-std::size_t clear_card_for_video(int dev, const JobId& own_job) {
-    auto& wq = WorkQueue::instance();
-    auto& vp = VideoPreemption::instance();
-
-    auto live_peers = [&] {
-        std::vector<std::shared_ptr<Job>> out;
-        for (const auto& j : wq.list_jobs()) {
-            if (!j || j->id() == own_job) continue;
-            // home_gpu() is a LANE index; dev is a CUDA ORDINAL (audit F3 —
-            // the raw compare selects wrong-card victims on split hosts).
-            const int h = j->home_gpu();
-            if (h < 0
-                || h >= static_cast<int>(foxburrow::Gpus::instance().lane_count())
-                || foxburrow::Gpus::instance().lane(h).card().cuda_index() != dev)
-                continue;
-            const auto st = j->state();
-            if (st == JobState::Done || st == JobState::Failed
-                || st == JobState::Cancelled) continue;
-            if (!is_expendable_peer(j)) continue;
-            out.push_back(j);
-        }
-        return out;
-    };
-
-    // STEP 2 — bounded grace. Poll rather than sleep the whole window: most
-    // stages finish in well under it, and a peer that lands normally frees its
-    // VRAM with nobody losing work. Exit the instant the card is clear.
-    const auto n0 = live_peers().size();
-    if (n0 == 0) return 0;
-    spdlog::warn("[preempt] dev={} video stage OOM'd with {} peer job(s) holding "
-                 "the card — advertising 0 lanes, waiting up to {} ms for them "
-                 "to finish",
-                 dev, n0, vp.grace_remaining_ms(dev));
-
-    while (vp.grace_remaining_ms(dev) > 0) {
-        if (live_peers().empty()) {
-            spdlog::info("[preempt] dev={} peers drained on their own — nothing "
-                         "destroyed", dev);
-            return 0;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-
-    // STEP 3 — the grace expired. Destroy what is left.
-    //
-    // NOT via WorkQueue::cancel(). Cancel sets JobState::Cancelled, which the
-    // bot classifies ErrorClass::Cancelled, and ShouldRetry(Cancelled) is FALSE
-    // -- so cancelling these would PERMANENTLY kill innocent users' jobs to save
-    // one video job. That is not a trade anyone agreed to, and it is the exact
-    // opposite of "they re-queue and run elsewhere".
-    //
-    // Fail them with capacity text instead. "won't fit on cuda:N" classifies
-    // OutOfMemoryHard, which is the cap-exempt re-queue: the bot re-routes the
-    // job to another burrow, and every other burrow in the fleet can run this
-    // work (that is exactly why it was chosen as expendable). The user sees a
-    // reassignment, not a cancellation.
-    const auto doomed = live_peers();
-    for (const auto& j : doomed) {
-        spdlog::warn("[preempt] dev={} DESTROYING peer job {} to free the card "
-                     "for video work — re-queued as capacity, runs on any burrow",
-                     dev, j->id());
-        try {
-            wq.on_job_failed(
-                j->id(),
-                "won't fit on cuda:" + std::to_string(dev)
-                    + " (preempted so a video job could finish; this work runs "
-                      "on any burrow, video does not) — reassign");
-        } catch (const std::exception& x) {
-            spdlog::error("[preempt] dev={} preempt-fail of {} threw: {}",
-                          dev, j->id(), x.what());
-        }
-    }
-    vp.note_preemption(doomed.size());
-    return doomed.size();
-}
+// is_expendable_peer / clear_card_for_video (VIDEO PREEMPTION steps 2-4) are
+// DELETED: the card-state machine means a video stage never OOMs against
+// image peers — there are none on its card. The genuinely wedged case is the
+// R2 torch terminal (TorchLedger-guarded), and DRAINING's stall backstop
+// lives in SchedulerDriver::reconcile_video_states.
 
 }  // namespace
 
@@ -1092,38 +1004,11 @@ void GpuRunner::loop() {
                 // afterwards. Rate-limited inside.
                 foxburrow::log_vram_inventory(lane_.card().device().index(),
                                               "stage OOM");
-                // VIDEO PREEMPTION. A video stage that OOM'd does not get to
-                // lose: only one card in the fleet runs H3 and only two run LTX,
-                // so this job is not re-routed if we fail it -- it is lost, and
-                // the user is told their image was too large when nothing was.
-                //
-                // Arm (stops the burrow advertising ANY lane), let the peers
-                // already running have a bounded moment to land, then destroy
-                // whatever still holds the card, then fall through to the
-                // existing hard-evict + retry -- which now meets an empty card
-                // instead of the one that just refused it.
-                //
-                // Non-video OOMs are untouched: they keep the ordinary evict +
-                // retry, because a re-queued SDXL job runs anywhere.
-                struct PreemptGuard {
-                    int dev; bool on = false;
-                    ~PreemptGuard() { if (on) VideoPreemption::instance().disarm(dev); }
-                } _pg{lane_.card().cuda_index()};
-
-                if (auto* vsp = std::get_if<std::shared_ptr<Stage>>(&w);
-                    vsp != nullptr && *vsp != nullptr
-                    && family_is_video((*vsp)->model_ref().family)) {
-                    const int dev = lane_.card().cuda_index();
-                    VideoPreemption::instance().arm(dev);
-                    _pg.on = true;
-                    const std::size_t killed =
-                        clear_card_for_video(dev, (*vsp)->job_id());
-                    if (killed > 0)
-                        spdlog::warn("[preempt] dev={} destroyed {} peer job(s); "
-                                     "retrying {} on the cleared card",
-                                     dev, killed, (*vsp)->op_tag());
-                }
-
+                // VIDEO PREEMPTION (arm/grace/destroy) is DELETED: under the
+                // card-state machine a video stage has no image peers to
+                // preempt — its card drained before it was accepted. A video
+                // OOM takes the ordinary evict + in-place retry below, then
+                // the R2 torch terminal.
                 std::size_t freed = 0;
                 if (lane_.card().has_residency()) {
                     // Active-set fix (all four design verdicts flagged the old

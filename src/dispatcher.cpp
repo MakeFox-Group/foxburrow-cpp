@@ -2665,32 +2665,13 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
             headroom = ceil > used ? ceil - used : 0;
         }
 
-        // VIDEO / BIG-IMAGE EXCLUSION (mirror of co_resident_admit): a card
-        // committed to a video job advertises NO big-image caps and vice versa,
-        // so the bot never offers work admission will bounce — video and big
-        // generate work must not share a card (a video DiT needs a contiguous
-        // ~14 GiB slot that co-resident image work fragments away, run236).
-        // Small ops (Unknown family, <1 GiB) don't fragment and are exempt.
-        bool card_has_video = false, card_has_big_image = false;
-        for (const auto& [cf, cm] : card.committed_slots()) {
-            (void)cm;
-            const auto cfam = family_from_string(cf);
-            if (cfam == ModelFamily::Unknown) continue;
-            if (family_is_video(cfam)) card_has_video = true;
-            else                       card_has_big_image = true;
-        }
-        // Video-mode stickiness (see co_resident_admit): keep advertising this
-        // card as video-occupied through the dwell so we don't offer image slots
-        // into the gap between two video jobs. Don't refresh the stamp here — the
-        // advertisement path runs far more often than a stage does; refreshing is
-        // the admission/placement path's job.
-        // The dwell no longer advertises the card as video-occupied after the
-        // job has left -- see co_resident_admit for why. Withholding an image
-        // slot for 1.5 s protects a warm model that a streamed DiT never left
-        // behind, and it withholds it from the family that has the FEWEST
-        // alternatives on this fleet: video burrows are rare, SDXL burrows are
-        // not, so an SDXL job arriving here has already exhausted the places it
-        // would rather be.
+        // CARD VIDEO-STATE ADVERT (a037fc6 fence): the advert IS the state.
+        // DRAINING advertises NOTHING (admission would grant nothing until the
+        // card empties, so the bot must not offer); VIDEO advertises only
+        // video caps; IMAGE is unchanged — image cards keep advertising video
+        // caps, because accepting video and THEN draining is the design.
+        const auto vstate = card.video_state();
+        if (vstate == Gpu::CardVideoState::Draining) continue;   // 0 slots, instantly
 
         std::vector<std::string> caps;
         for (const auto& cap : foxburrow::slot_capabilities()) {
@@ -2723,13 +2704,11 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
                 continue;
             // Video GROUP cap: one video job per card across engines.
             const auto famv = family_from_string(fam_key);
-            // Cross-class exclusion: no big-image on a video card, no video on a
-            // big-image card (small ops — Unknown — are exempt).
-            if (famv != ModelFamily::Unknown) {
-                const bool cap_video = family_is_video(famv);
-                if (cap_video && card_has_big_image) continue;
-                if (!cap_video && card_has_video)    continue;
-            }
+            // VIDEO card: image caps not advertised. (IMAGE cards keep
+            // advertising video caps — the enqueue is the drain trigger.)
+            if (famv != ModelFamily::Unknown
+                && vstate == Gpu::CardVideoState::Video && !family_is_video(famv))
+                continue;
             if (family_is_video(famv)) {
                 const int glim = card.max_parallel_for("video");
                 if (glim >= 0) {
@@ -2845,23 +2824,10 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
                 if (ci == dev_caps.end() || !ci->second.count(fam)) continue;  // not F-capable
                 auto& card = Gpus::instance().card(dev);
                 if (!family_cap_ok(card, fam)) continue;   // F can't run here anyway
-                // SINGLE-CAPABLE PRIORITY. Video (h3/ltx) can run ONLY on a video
-                // card; image (sdxl/anima/...) can run on ANY big card. So a video
-                // card must trend toward VIDEO whenever both are demanded — draining
-                // it for image, which has another home, strands single-capable video
-                // (run251: the 5090 drained for 'anima' while H3 bounced ~1600×). If
-                // THIS card can serve a video family that is itself demanded-but-not-
-                // yet-advertised, reserve its drain for that video and skip the image
-                // drain here; the image family drains a non-video card instead.
-                if (!family_is_video(family_from_string(fam))) {
-                    bool reserve_for_video = false;
-                    for (const ModelFamily vf : kVideoFamilies) {
-                        const std::string vn(family_to_string(vf));
-                        if (ci->second.count(vn) && !advertised.count(vn)
-                            && demand_for(vn) > 0) { reserve_for_video = true; break; }
-                    }
-                    if (reserve_for_video) continue;
-                }
+                // The reserve-for-video clause is GONE: a card DRAINING or
+                // VIDEO for demanded video already advertises no image caps
+                // at all (the state advert above), so B4 cannot drain it for
+                // image. B4 remains for image-vs-image only.
                 const std::size_t need =
                     foxburrow::planner_family_working_set(dev, fam.c_str());
                 const std::size_t head = dev_headroom.count(dev) ? dev_headroom[dev] : 0;

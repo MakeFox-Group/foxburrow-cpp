@@ -2906,10 +2906,11 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
             const auto& g = Gpus::instance().lane(w->index);
             if (g.busy_status() == Gpu::Busy::Busy) continue;
             if (g.pending_work() > 0) continue;
-            // A DRAINING card's idle worker is not capacity (SM-5): the state
-            // advert already offers it nothing, and counting it here made
-            // BurrowFreeSlots overstate during every drain.
-            if (g.card().video_state() == Gpu::CardVideoState::Draining) continue;
+            // A non-IMAGE card's idle worker is not main-lane capacity (SM-5):
+            // DRAINING advertises nothing, and an idle VIDEO card between two
+            // video jobs advertises only video caps — counting either made
+            // BurrowFreeSlots overstate for the (mostly image) main lane.
+            if (g.card().video_state() != Gpu::CardVideoState::Image) continue;
         }
         const auto& caps = w->gpu.capabilities_derived;
         if (has_main_lane_capability(caps)) {

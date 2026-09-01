@@ -558,7 +558,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // A pin must NOT override the card's deny_ops (defense-in-depth alongside
         // the HTTP gate): tag pinned to a deny_ops=tag card is rejected, never run.
         if (!gpu_op_allowed(idx, sch.op_tag)) {
-            return RejectReason{"pinned_gpu denies op " + sch.op_tag};
+            // Wording matters (F5): "denies op" classifies Capacity (routing
+            // miss → re-route). A USER PIN to a card that cannot run the op
+            // is a deterministic config error, so it must not carry that
+            // token — the bot should terminalise, not bounce it forever.
+            return RejectReason{"pinned_gpu cannot run op " + sch.op_tag
+                                + " (user pin; invalid for this op)"};
         }
         // ONE TASK PER GPU (operator rule): a pinned stage runs only when its card
         // is fully idle. The TAGGER ("tag") is the SOLE exception — it has a

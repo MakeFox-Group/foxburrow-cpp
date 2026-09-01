@@ -455,6 +455,11 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                              ceil >> 20, distinct.size(),
                              m.weights_bytes >> 20, m.workspace_bytes >> 20,
                              m.samples, clamped ? ", CLAMPED" : "");
+                // CAPACITY, not none: this refusal is occupancy a torch can
+                // free. It was the ONLY capacity-shaped refusal left after
+                // the card-state rewrite, and leaving *why unset made the
+                // accept-path R2 torch terminal unreachable dead code.
+                if (why) *why = AdmitRefusal::capacity;
                 return false;
             }
         }
@@ -1141,6 +1146,39 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
     //    progress-guarded by the ledger, kills are OOM-worded retryable,
     //    NEVER cancel.
     std::set<int> promoted_this_call;   // one-tick exit grace (SM-1 belt)
+    // Promotion bookkeeping, shared by both enter_video sites:
+    //  - SM-2-EPOCH-RATCHET: draining_ms restarts per drain instance (the CAS
+    //    restamps video_state_since_ms_), so the torch-window epoch restarts
+    //    at 1 while the stored max only grew — without the erase, a card that
+    //    once torched at epoch K could not torch again until a later drain
+    //    stalled K windows deep. The window bound is per drain INSTANCE.
+    //  - SM-3-STALE-COMMIT-WAIT: promotion happens only with no image job
+    //    ACTIVE here, but a migrated live image job's accept-book commitment
+    //    survives on this card and its working set poisons the byte gate —
+    //    an arriving h3 was refused on its own freshly-drained idle card for
+    //    the image job's whole remaining runtime. The commitment is released
+    //    at promotion: the job is real, its bytes are not on THIS card any
+    //    more, and its remaining stages place elsewhere (VIDEO gate).
+    auto promote = [&](int dev, const char* why) {
+        promoted_this_call.insert(dev);
+        last_drain_torch_epoch_.erase(dev);
+        auto& pc = gpus.card(dev);
+        for (const auto& jid : pc.committed_jobs()) {
+            auto pj = wq.get_job(jid);
+            if (!pj) continue;
+            const auto st = pj->state();
+            if (st == JobState::Done || st == JobState::Failed
+                || st == JobState::Cancelled) continue;   // sweep handles these
+            const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get());
+            if (!gj || family_is_video(gj->family())) continue;
+            pc.release_job(jid);
+            spdlog::info("[card-state] dev={} released stale image commitment "
+                         "of live job {} at promotion (its stages run "
+                         "elsewhere; byte gate must not charge this card)",
+                         dev, jid);
+        }
+        spdlog::info("[card-state] dev={} DRAINING -> VIDEO ({})", dev, why);
+    };
     for (int dev : devs) {
         auto& c = gpus.card(dev);
         if (c.video_state() != Gpu::CardVideoState::Draining) continue;
@@ -1193,11 +1231,8 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
                 foxburrow::TorchLedger::instance().release(dev, JobId{"card-drain"});
             }
         }
-        if (!image_live[dev] && c.enter_video()) {
-            promoted_this_call.insert(dev);
-            spdlog::info("[card-state] dev={} DRAINING -> VIDEO (image drained)",
-                         dev);
-        }
+        if (!image_live[dev] && c.enter_video())
+            promote(dev, "image drained");
     }
     // 3) IMAGE -> DRAINING edge, per unserved demanded family, b902dda order
     //    (toward the most video-specialized card, fewest committed jobs).
@@ -1230,11 +1265,8 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
                          "(0 image slots advertised; in-flight image will finish)",
                          best, family_to_string(f));
             // Idle card: promote in the same tick — no latency added.
-            if (!image_live[best] && gpus.card(best).enter_video()) {
-                promoted_this_call.insert(best);
-                spdlog::info("[card-state] dev={} DRAINING -> VIDEO (card was idle)",
-                             best);
-            }
+            if (!image_live[best] && gpus.card(best).enter_video())
+                promote(best, "card was idle");
         }
     }
     // 4) VIDEO -> IMAGE exit: no demand this card serves + no sticky batch.
@@ -1701,6 +1733,25 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     if (!card_free_for(home, s->job_id())) {
                         prep_pending_.store(true, std::memory_order_release);   // arm a 20ms re-check
                         break;   // leave Ready; do NOT set Assigned/push
+                    }
+                    // CARD VIDEO-STATE GATE for the staple (SM-3-ATOMIC-STAPLE):
+                    // this path bypasses accept AND place(), so a migrated image
+                    // job's late esrgan/enhance stage could staple onto its
+                    // now-VIDEO home. Same one state test; DRAINING-committed
+                    // exemption matches the other two gates. Refused → the
+                    // stage stays Ready and the 20ms re-check retries; it runs
+                    // the moment the card exits VIDEO or (better) the job is
+                    // re-routed by the byte-gate/capacity machinery.
+                    {
+                        auto& hc = foxburrow::Gpus::instance().lane(home).card();
+                        const auto sfam = s->model_ref().family;
+                        if (sfam != ModelFamily::Unknown
+                            && !hc.card_accepts_family(sfam)
+                            && !(hc.video_state() == Gpu::CardVideoState::Draining
+                                 && hc.job_committed(s->job_id()))) {
+                            prep_pending_.store(true, std::memory_order_release);
+                            break;   // leave Ready; card is VIDEO/DRAINING for another class
+                        }
                     }
                     take_card(home, s->job_id());       // first GPU stage → this job holds its card for the whole pipeline
                     s->set_state(StageState::Assigned);

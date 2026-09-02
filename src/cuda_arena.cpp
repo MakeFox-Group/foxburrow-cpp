@@ -2676,6 +2676,24 @@ std::size_t Arena::headroom_bytes() const noexcept {
     return st.budget > st.va_live ? st.budget - st.va_live : 0;
 }
 
+std::vector<Arena::SlotInfo> Arena::slot_inventory() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<SlotInfo> out;
+    out.reserve(slots_.size());
+    for (const auto& sl : slots_) {
+        SlotInfo si;
+        si.tenant      = sl.tenant();
+        si.base        = sl.span().base;
+        si.capacity    = sl.capacity();
+        si.used        = sl.used();
+        si.pins        = sl.pins();
+        si.generation  = sl.generation();
+        si.middle_band = sl.home() == WeightSlot::Home::Middle;
+        out.push_back(std::move(si));
+    }
+    return out;
+}
+
 std::string Arena::occupancy() const {
     const VmmSpace::Stats st = space_.stats();
     std::lock_guard<std::mutex> lk(mu_);

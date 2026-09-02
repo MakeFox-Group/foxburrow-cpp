@@ -1205,6 +1205,22 @@ public:
     // fallthrough to stock always raises: the arena had how much, where?
     [[nodiscard]] std::string occupancy() const;
 
+    // FULL per-slot inventory for the forensic dump (owner requirement
+    // 2026-09-01: every log line's GPU must show EVERY allocated slot). The
+    // canary cascade left "slots=13 (47298MiB)" with no way to say WHOSE
+    // slots or whether their residency rows were still alive — the exact
+    // orphan question the postmortem needed. Snapshot under mu_.
+    struct SlotInfo {
+        std::string   tenant;      // "" = vacant
+        std::uintptr_t base = 0;
+        std::size_t   capacity = 0;
+        std::size_t   used = 0;
+        std::uint32_t pins = 0;
+        std::uint64_t generation = 0;
+        bool          middle_band = false;
+    };
+    [[nodiscard]] std::vector<SlotInfo> slot_inventory() const;
+
 private:
     std::atomic<bool>  carved_{false};
     int                device_ = -1;

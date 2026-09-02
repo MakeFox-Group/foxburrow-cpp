@@ -522,6 +522,34 @@ void log_vram_inventory(int device, const char* why) {
                  stock_resv >> 20, free_b >> 20, total_b >> 20);
     spdlog::warn("[vram-inventory]   arena: {}", occ);
 
+    // EVERY SLOT, EVERY TIME (owner requirement 2026-09-01): the summary
+    // "slots=N (X MiB)" is useless in a postmortem — the canary cascade
+    // needed to know WHOSE 13 slots held 47 GiB and whether their residency
+    // rows were alive, and the log could not say. ORPHAN? marks an occupied
+    // slot whose tenant has no row in the residency snapshot: such a slot is
+    // invisible to every evictor and is the prime unevictable-bytes suspect.
+    if (auto* ar = card.arena()) {
+        std::set<std::string> row_names;
+        for (const auto& s : snap) row_names.insert(s.tenant);
+        const auto slots = ar->slot_inventory();
+        spdlog::warn("[vram-slots] dev={} — {} slot(s):", device, slots.size());
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto& sl = slots[i];
+            spdlog::warn("[vram-slots]   #{:<2} base={:#x} cap={:>6.0f} MiB "
+                         "used={:>6.0f} MiB pins={} gen={} band={} {}{}",
+                         i, sl.base,
+                         sl.capacity / (1024.0 * 1024.0),
+                         sl.used / (1024.0 * 1024.0),
+                         sl.pins, sl.generation,
+                         sl.middle_band ? "middle" : "weights",
+                         sl.tenant.empty() ? std::string("<VACANT>")
+                                           : sl.tenant,
+                         (!sl.tenant.empty() && !row_names.count(sl.tenant))
+                             ? "  ** ORPHAN? (no residency row) **"
+                             : "");
+        }
+    }
+
     // THE MAP — VRAM left to right, every extent NAMED. Owners are the real
     // objects (model.name read live; a Stage prints its progress), free holes
     // and event-parked frees are labeled as themselves, and "unknown" is an

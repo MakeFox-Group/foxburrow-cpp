@@ -321,8 +321,10 @@ void GpuRunner::loop() {
                     std::string((*scp)->op_tag()), scp->get()};
                 foxburrow::set_current_stage_ctx(&stage_ctx_storage);
             }
-            // Default the LOAD_* rows' model field to this stage's gen model (checkpoint / z-image /
-            // flux2 model); get_vae overrides it to the forced VAE for the SDXL VAE stages.
+            // Default this stage's model label to its gen model (checkpoint / z-image / flux2
+            // model). get_vae sets the separate VAE-KIND-scoped override (set_stage_vae_model),
+            // applied by stage_compute_model_or only to VAE-kind compute rows — never to this
+            // general slot, which get_vae's old set_stage_model call contaminated (job 31956731).
             set_stage_model(m);
         }
         // Inference-only — every Job/Stage runs without autograd. Z-Image

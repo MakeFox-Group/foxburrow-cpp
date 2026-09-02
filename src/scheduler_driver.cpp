@@ -1073,41 +1073,56 @@ void SchedulerDriver::recommit_on_take_(int lane, const JobId& job) {
     if (lane < 0
         || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count()))
         return;
-    // Guard FIRST (gate #4 nit): the common case is same-card re-take with
-    // the commitment already present — skip the job lookup and the string
-    // build entirely for it.
-    if (foxburrow::Gpus::instance().lane(lane).card().job_committed(job))
-        return;
-    auto pj = WorkQueue::instance().get_job(job);
-    if (!pj) return;
-    // Same identity derivation as the accept path (co_resident_admit), so
-    // the byte gate's distinct-model math sees one consistent key.
-    std::string fam;
-    switch (pj->kind()) {
-        case foxburrow::JobKind::Upscale:  fam = "upscale";  break;
-        case foxburrow::JobKind::Bgremove: fam = "bgremove"; break;
-        case foxburrow::JobKind::Caption:  fam = "vlm";      break;
-        default: break;
-    }
-    std::string model = pj->primary_model().label;
-    if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
-        fam = std::string(foxburrow::family_to_string(gj->family()));
-        if (const auto sig = foxburrow::canonical_stack_sig(gj->params().loras);
-            !sig.empty())
-            model += "#bake=" + sig;
-    }
-    if (fam.empty()) return;   // no family identity — nothing to charge
-    if (model.empty()) model = fam;
+    // MOVE, never accumulate (owner-visible bounce storm 2026-09-01):
+    // leaving the old card's entry in place double-charged the model on two
+    // cards for the job's whole life, inflating every card's distinct-model
+    // sum until the byte gate read "full" fleet-wide and the accept
+    // terminal bounced 4-5%% of peak jobs "refused everywhere".
+    //
+    // Ordering is LOAD-BEARING, both halves (gate #5):
+    //  - COMMIT-FIRST: dst holds the charge before any release, so a moving
+    //    job is never zero-charged mid-move — a concurrent advert/byte-gate
+    //    read errs conservative, never over-admits (CL-A blessing).
+    //  - RELEASE-ELSEWHERE UNCONDITIONALLY (CL-A1 blocker): the old
+    //    "committed on dst => done" early return let the post-terminal
+    //    same-id resubmit path regenerate the double-charge — a bounced
+    //    job's fresh life commits on card B at accept while card A's stale
+    //    entry survives the sweeps (the id reads ALIVE), and the guard then
+    //    skipped the release for the job's entire second life. Only the
+    //    identity build is skippable; the move never is.
     auto& gpus = foxburrow::Gpus::instance();
     auto& dst  = gpus.lane(lane).card();
-    dst.commit_job(job, 0, fam, model);
-    // MOVE, never accumulate (owner-visible bounce storm 2026-09-01
-    // evening): leaving the old card's entry in place double-charged the
-    // model on two cards for the job's whole life, inflating every card's
-    // distinct-model sum until the byte gate read "full" fleet-wide and the
-    // accept terminal bounced 4-5%% of peak jobs "refused everywhere". A job
-    // runs on ONE card at a time (the one-active-job hold this function is
-    // called under); its charge lives there and only there.
+    if (!dst.job_committed(job)) {
+        auto pj = WorkQueue::instance().get_job(job);
+        if (pj) {
+            // Same identity derivation as the accept path
+            // (co_resident_admit), so the byte gate's distinct-model math
+            // sees one consistent key.
+            std::string fam;
+            switch (pj->kind()) {
+                case foxburrow::JobKind::Upscale:  fam = "upscale";  break;
+                case foxburrow::JobKind::Bgremove: fam = "bgremove"; break;
+                case foxburrow::JobKind::Caption:  fam = "vlm";      break;
+                default: break;
+            }
+            std::string model = pj->primary_model().label;
+            if (const auto* gj =
+                    dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
+                fam = std::string(foxburrow::family_to_string(gj->family()));
+                if (const auto sig =
+                        foxburrow::canonical_stack_sig(gj->params().loras);
+                    !sig.empty())
+                    model += "#bake=" + sig;
+            }
+            if (!fam.empty()) {
+                if (model.empty()) model = fam;
+                dst.commit_job(job, 0, fam, model);
+            }
+        }
+    }
+    // Release elsewhere only once dst actually holds the charge (a job we
+    // could not identify keeps its old entry — conservative, never zero).
+    if (!dst.job_committed(job)) return;
     for (std::size_t l = 0; l < gpus.lane_count(); ++l) {
         auto& c = gpus.lane(static_cast<int>(l)).card();
         if (c.cuda_index() == dst.cuda_index()) continue;
@@ -1261,10 +1276,6 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
                 && foxburrow::TorchLedger::instance().request(
                        dev, JobId{"card-drain"},
                        "drain:" + std::to_string(dev), {epoch, 0})) {
-                last_drain_torch_epoch_[dev] = epoch;
-                spdlog::warn("[card-state] dev={} DRAINING past stall_deadline "
-                             "with image still live — TORCHING (owner ladder R2)",
-                             dev);
                 // C2: torch with the demanded family's defining stage so
                 // job-scarcity math protects video peers and kills image.
                 // SM-4: an unknown drain family falls back to any video
@@ -1280,10 +1291,23 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
                             tr = foxburrow::FamilyRegistry::instance().find(vf);
                             break;
                         }
+                bool torch_denied = false;
                 (void)foxburrow::torch_card(
                     dev, JobId{"card-drain"},
                     tr && tr->defining_stage ? std::string(tr->defining_stage)
-                                             : std::string("dit_sample"));
+                                             : std::string("dit_sample"),
+                    &torch_denied);
+                // Stamp AFTER, and only on a real torch (gate #5 B2): burning
+                // the epoch on a cooldown denial cost a waiting video job the
+                // WHOLE next stall window — up to +300s — for a torch that
+                // never happened. A denial retries next tick until the
+                // cooldown passes, then torches and stamps.
+                if (!torch_denied) {
+                    last_drain_torch_epoch_[dev] = epoch;
+                    spdlog::warn("[card-state] dev={} DRAINING past "
+                                 "stall_deadline with image still live — "
+                                 "TORCHED (owner ladder R2)", dev);
+                }
                 foxburrow::VideoPreemption::instance().disarm(dev);
                 foxburrow::TorchLedger::instance().release(dev, JobId{"card-drain"});
             }

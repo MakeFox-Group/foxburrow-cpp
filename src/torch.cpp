@@ -52,7 +52,8 @@ static std::size_t job_scarcity_of(WorkQueue& wq, const JobId& job) {
 }
 
 std::size_t torch_card(int dev, const JobId& own_job,
-                       const std::string& own_op) {
+                       const std::string& own_op, bool* denied) {
+    if (denied) *denied = false;
     // STORM BRAKE (canary 2026-09-01): 20 torches in 3 minutes fratricided
     // every job on the split 5090 and ended in a dead CUDA context. The
     // TorchLedger's futility proof cannot see ACROSS jobs — each newly
@@ -77,6 +78,7 @@ std::size_t torch_card(int dev, const JobId& own_job,
                              now - it->second).count(),
                          std::chrono::duration_cast<std::chrono::seconds>(
                              kTorchCooldown).count());
+            if (denied) *denied = true;
             return 0;
         }
         last[dev] = now;

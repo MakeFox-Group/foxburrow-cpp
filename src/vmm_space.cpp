@@ -1290,7 +1290,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 // need_commit.size() is the ask's TOTAL span, and with a
                 // partially-filled stash from an earlier round that over-
                 // released up to 2.5x again), same derivation as need_g above.
-                if (raid_pool((need_new_bytes + gran_ - 1) / gran_)) { ++trim_attempts; continue; }
+                // Sized from LIVE terms, not Phase A's need_new_bytes (gate
+                // #5 C1): at this rung the Phase C rollback may have grown
+                // the stash since Phase A ran, so the stale value over-sized
+                // the raid. need_commit is re-classified per pass and stash
+                // is local — their difference IS the current net shortfall.
+                if (raid_pool(need_commit.size() > stash.size()
+                                  ? need_commit.size() - stash.size()
+                                  : 0)) { ++trim_attempts; continue; }
                 if (reclaim_now()) { trim_attempts = 0; continue; }
             }
             static std::atomic<std::uint64_t> n2{0};

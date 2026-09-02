@@ -1224,10 +1224,12 @@ void GpuRunner::loop() {
                             foxburrow::VideoPreemption::instance().disarm(dev);
                         }
                     } _tg{lane_.card().cuda_index()};
+                    bool torch_denied = false;
                     (void)foxburrow::torch_card(lane_.card().cuda_index(),
                                                 sp ? (*sp)->job_id() : (*jp)->id(),
                                                 sp ? std::string((*sp)->op_tag())
-                                                   : std::string("atomic_job"));
+                                                   : std::string("atomic_job"),
+                                                &torch_denied);
                     // Disarm BEFORE the retry (audit C10): while the fence is
                     // armed the dispatcher zeroes BurrowFreeSlots burrow-wide,
                     // and the retry below can run for minutes on a video
@@ -1240,12 +1242,20 @@ void GpuRunner::loop() {
                     } catch (const foxburrow::CancelledSignal&) {
                         cancelled_in_retry = true;
                     } catch (const std::exception& e3) {
-                        spdlog::error("[gpu-{}] stage {} failed even on a "
-                                      "TORCHED card: {} — genuine capacity, "
-                                      "reassigning",
+                        // Truthful on denial (gate #5 B3): a cooldown-denied
+                        // torch left the card exactly as the ladder found it,
+                        // and logging it as TORCHED sent the last two
+                        // investigations chasing a reset that never ran.
+                        spdlog::error("[gpu-{}] stage {} failed after the "
+                                      "torch terminal ({}): {} — genuine "
+                                      "capacity, reassigning",
                                       lane_.index(),
                                       sp ? std::string((*sp)->op_tag())
                                          : std::string("<atomic job>"),
+                                      torch_denied
+                                          ? "torch DENIED by cooldown; card "
+                                            "NOT reset"
+                                          : "card was torched",
                                       e3.what());
                     }
                 }

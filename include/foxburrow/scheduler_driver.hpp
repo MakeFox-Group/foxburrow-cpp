@@ -160,16 +160,16 @@ private:
         active_job_[g] = job;
         recommit_on_take_(g, job);
     }
-    // CL-1 CHARGE-EVAPORATION (gate #3): keep the accept-book charge on the
-    // card the job is ACTUALLY on. promote() releases a migrated live image
-    // job's commitment from the video card; without a re-commit here the job
-    // then runs invisible to the byte gate, the family caps, and the adverts
-    // for the rest of its life. commit_job assigns (never accumulates), so
-    // this is idempotent on the same card and ADDS a truthful slot marker on
-    // the card actually taken (the card being left keeps its entry until a
-    // promote() or the terminal sweep — pre-series behavior, a conservative
-    // double-charge, never an undercount). Driver-thread-only, like
-    // take_card itself.
+    // THE CHARGE MOVES WITH THE JOB (gate #3 CL-1 + the 2026-09-01 bounce
+    // storm + gate #5 CL-A1). Exactly ONE card holds a live job's
+    // accept-book commitment: commit on the taken card FIRST (a moving job
+    // is never zero-charged — concurrent readers err conservative), then
+    // release the entry on every other card UNCONDITIONALLY (the
+    // dst-already-committed early return regenerated the double-charge via
+    // the post-terminal same-id resubmit path). Accumulating instead
+    // inflated every card's distinct-model byte-gate sum until the accept
+    // path bounced 4-5%% of peak jobs "refused everywhere".
+    // Driver-thread-only, like take_card itself.
     void recommit_on_take_(int lane, const JobId& job);
     // NOTE: there is deliberately no op-name overlap exemption. Every GPU-touching
     // stage serializes under the one-active-job hold (one task per GPU). The only

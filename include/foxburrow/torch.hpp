@@ -22,7 +22,13 @@ std::size_t capable_online_cards(const std::string& op_tag);
 // bytes dropped. Grace is ZERO by design — every rung below the terminal
 // (evict-unpinned, stock flush, pool raid, immediate reclaim) already ran
 // and failed before anyone reaches here; those rungs ARE the grace.
+// `denied` (optional): set true when the per-dev cooldown refused the torch
+// (nothing was killed or stripped). Callers that window their OWN retries on
+// a successful torch — the drain backstop's per-epoch stamp — must not burn
+// the window on a denial (gate #5 B2), and the runner must not log a card as
+// TORCHED when it was not (B3). A denial is indistinguishable from a real
+// torch that freed 0 bytes by return value alone, hence the out-param.
 std::size_t torch_card(int dev, const JobId& own_job,
-                       const std::string& own_op);
+                       const std::string& own_op, bool* denied = nullptr);
 
 }  // namespace foxburrow

@@ -186,6 +186,13 @@ inline ErrorClass classify_error(const std::string& s) {
     // healthy burrow (a genuinely-recurring hardware fault is caught by the bot's planned
     // per-job distinct-burrow tracking — a separate hardening). Hardware faults usually
     // carry an explicit device signature (device-lost / ECC / Xid / driver / no device).
+    // "CUDA error: unknown error" is the DYING-CONTEXT symptom (glucose
+    // 2026-09-02 05:58: a torch killed a peer mid-kernel and every op on
+    // the card failed with it until restart). The job's input is innocent
+    // and THIS burrow cannot run it right now — Capacity routes it to a
+    // sibling silently instead of erroring at the user and terminalizing.
+    if (s.find("CUDA error: unknown error") != std::string::npos)
+        return ErrorClass::Capacity;
     if (s.find("device-side assert") != std::string::npos
      || s.find("illegal memory access") != std::string::npos
      || s.find("misaligned address") != std::string::npos

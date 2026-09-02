@@ -700,7 +700,10 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
     // RTT instrumentation, captured under mu_ and emitted after it is released.
     bool        rtt_log      = false;
     std::string rtt_fam;
-    double      rtt_total_ms = 0.0, rtt_queue_ms = 0.0, rtt_exec_ms = 0.0;
+    // queue/exec start at the -1 "not measured" sentinel: their guards can decline (zero
+    // timestamps, a backward clock step), and now that JobDone carries them onto the wire a
+    // defaulted 0.0 would publish as a plausible measured value instead of being omitted.
+    double      rtt_total_ms = 0.0, rtt_queue_ms = -1.0, rtt_exec_ms = -1.0;
     double      rtt_budget   = 0.0;
     std::size_t rtt_stages   = 0;
     int         rtt_gpu      = -1;
@@ -800,7 +803,8 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
         spdlog::log(slow ? spdlog::level::warn : spdlog::level::info,
                     "[rtt] job {} {} gpu={} rtt={:.0f}ms (queue={:.0f} exec={:.0f}) "
                     "stages={}{}",
-                    id, rtt_fam, rtt_gpu, rtt_total_ms, rtt_queue_ms, rtt_exec_ms,
+                    id, rtt_fam, rtt_gpu, rtt_total_ms,
+                    std::max(0.0, rtt_queue_ms), std::max(0.0, rtt_exec_ms),
                     rtt_stages,
                     slow ? fmt::format("  <<< SLOW (budget {:.0f}ms)", rtt_budget)
                          : std::string{});

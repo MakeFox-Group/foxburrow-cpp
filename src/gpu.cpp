@@ -2180,9 +2180,9 @@ void Gpu::start_nvml_probe() {
                         // demand of all nine (6 nvenc lines against 374 in b7),
                         // so the kills were not extra NVENC pressure.
                         //
-                        // Same constant the three other out-of-arena rescue
-                        // sites already use (video_encoder.cpp:446,
-                        // gpu_runner.cpp:1176/1273) and the same one the yield
+                        // Same constant the other out-of-arena rescue sites
+                        // already use (video_encoder.cpp, gpu_runner.cpp's
+                        // single OOM-path site) and the same one the yield
                         // below uses — not a new guess. No stamp, no streak, no
                         // CAS, no quiescence gate, no ratchet, and bounded by
                         // construction, so nothing can grow over a multi-week
@@ -2211,15 +2211,14 @@ void Gpu::start_nvml_probe() {
                         // That is the regression the audit blocked on, shipped
                         // by the fix meant to prevent it.
                         //
-                        // The `cur > 0` gate keeps this honest: a card that has
-                        // never had a cuMemCreate failure has demonstrated no
-                        // out-of-arena pressure and is charged NOTHING, exactly
-                        // as under the old learned floor (which also started at
-                        // zero and only appeared after attacks). One attack is
-                        // enough to arm the reserve, and from then on the card
-                        // holds a flat 512 MiB for the boot: spikes above it
-                        // still halve away every ~5 s tick, and it never
-                        // ratchets past it. Bounded, unlearned, symmetric.
+                        // Honesty gate, two levels (superseding the old
+                        // bare cur>0 rationale): a card that never had a
+                        // cuMemCreate failure is charged NOTHING — the
+                        // `attacked` test below distinguishes a real
+                        // shortfall (arms the flat 512 MiB reserve for the
+                        // boot; spikes above it halve away per ~5 s tick)
+                        // from a yield-only squeeze, which decays to zero.
+                        // Bounded, unlearned, symmetric.
                         const std::size_t cur = st.budget_squeeze;
                         if (cur > 0) {
                             // The flat standing reserve is armed ONLY by a

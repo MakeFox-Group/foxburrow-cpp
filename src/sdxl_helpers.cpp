@@ -459,15 +459,28 @@ torch::Tensor sdxl_vae_decode_to_image(
             // fatal cancel.
             spdlog::warn("vae img: device stats probe failed ({}) — "
                          "probing on host", pe.what());
-            const auto host = img.to(at::kCPU, /*non_blocking=*/false)
-                                  .to(at::kFloat);
-            const auto mm2 = host.aminmax();
-            const auto sm  = at::std_mean(host);
-            i_min  = std::get<0>(mm2).item<float>();
-            i_max  = std::get<1>(mm2).item<float>();
-            i_std  = std::get<0>(sm).item<float>();
-            i_mean = std::get<1>(sm).item<float>();
-            probed = true;
+            // The HOST probe must not be able to kill the job either
+            // (r-w1b B2): the double-failure population is selected for
+            // PERSISTENT faults — illegal access / launch failure — which
+            // classify ParamInvalid + sticky, terminalizing the job and
+            // offlining the card: the exact failure mode this block exists
+            // to prevent. A double failure delivers the image with the
+            // tripwire skipped, loudly.
+            try {
+                const auto host = img.to(at::kCPU, /*non_blocking=*/false)
+                                      .to(at::kFloat);
+                const auto mm2 = host.aminmax();
+                const auto sm  = at::std_mean(host);
+                i_min  = std::get<0>(mm2).item<float>();
+                i_max  = std::get<1>(mm2).item<float>();
+                i_std  = std::get<0>(sm).item<float>();
+                i_mean = std::get<1>(sm).item<float>();
+                probed = true;
+            } catch (const std::exception& he) {
+                spdlog::error("vae img: HOST stats probe ALSO failed ({}) — "
+                              "image delivered unverified; corruption "
+                              "tripwire skipped this frame", he.what());
+            }
         }
         if (probed)
         spdlog::info("vae img: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",

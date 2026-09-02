@@ -1134,6 +1134,13 @@ void GpuRunner::loop() {
                     // for driver pressure that may not exist. Re-measure
                     // after the flush; a roomy driver means the wall is
                     // arena-side and the retry ladder owns it.
+                    // ON THIS LANE'S DEVICE (r-w1b B1): the runner thread's
+                    // ambient device is cuda:0 — reading it decided cuda:N's
+                    // yield with the wrong card's free count on every
+                    // multi-GPU host. And the ask is the DEFICIT, like the
+                    // other three rescue sites, not the full quantum.
+                    c10::cuda::CUDAGuard yg(static_cast<c10::DeviceIndex>(
+                        lane_.card().cuda_index()));
                     std::size_t free_post = 0, tot_post = 0;
                     if (cudaMemGetInfo(&free_post, &tot_post) != cudaSuccess) {
                         free_post = 0;
@@ -1142,7 +1149,8 @@ void GpuRunner::loop() {
                     if (free_post < fb::kDriverRescueBytes)
                         if (auto* ar = fb::FbCudaAllocator::instance().arena(
                                 lane_.card().cuda_index()))
-                            (void)ar->yield_to_driver(fb::kDriverRescueBytes);
+                            (void)ar->yield_to_driver(
+                                fb::kDriverRescueBytes - free_post);
                 } catch (const std::exception& te) {
                     spdlog::error("[gpu-{}] OOM stock+yield drain failed: {}",
                                   lane_.index(), te.what());

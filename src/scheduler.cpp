@@ -1035,12 +1035,34 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     // sees the whole LTX commit and defers the SDXL denoise off
                     // the card.
                     std::set<std::string> distinct;
+                    std::set<std::string> fam_credited;
                     std::size_t used = 0;
                     for (const auto& [f, m] : g.committed_slots()) {
                         const std::string key = m.empty() ? f : m;
                         if (distinct.insert(key).second) {
-                            used += foxburrow::planner_family_working_set(
-                                dev, f.c_str());
+                            std::size_t charge =
+                                foxburrow::planner_family_working_set(
+                                    dev, f.c_str());
+                            // Ceiling already subtracted this family's
+                            // policy-pinned weights — credit them back
+                            // once per family, floored at measured ws.
+                            if (fam_credited.insert(f).second) {
+                                const std::size_t pf =
+                                    g.policy_pinned_bytes(f);
+                                if (pf > 0) {
+                                    const auto fm = foxburrow::
+                                        planner_measured_working_set(
+                                            dev, f.c_str());
+                                    const std::size_t fl =
+                                        fm.samples >=
+                                                foxburrow::kWsMinSamples
+                                            ? std::min(charge,
+                                                       fm.workspace_bytes)
+                                            : 0;
+                                    charge -= std::min(pf, charge - fl);
+                                }
+                            }
+                            used += charge;
                         } else {
                             // Repeat commits of one model share weights,
                             // not workspace — the same gated term the
@@ -1109,6 +1131,18 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                         const std::size_t floor_ws =
                             std::min(need, mm.workspace_bytes);
                         need -= std::min(warm, need - floor_ws);
+                    }
+                    // Pinned-family credit, same rule as the accept gate:
+                    // the ceiling already lost this family's policy-pinned
+                    // weights; its own stage must not pay them again.
+                    if (!self_committed && need > 0 && ws_measured
+                        && !fam_credited.count(fam)) {
+                        const std::size_t pf = g.policy_pinned_bytes(fam);
+                        if (pf > 0) {
+                            const std::size_t fl =
+                                std::min(need, mm.workspace_bytes);
+                            need -= std::min(pf, need - fl);
+                        }
                     }
                     if (head < need) {
                         deferred_busy = true;

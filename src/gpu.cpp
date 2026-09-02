@@ -1356,6 +1356,10 @@ std::size_t Gpu::warm_model_bytes(const std::string& family,
     return residency_of(device().index()).warm_model_bytes(family, label);
 }
 
+std::size_t Gpu::policy_pinned_bytes(const std::string& family) const {
+    return residency_of(device().index()).policy_pinned_bytes(family);
+}
+
 // Was ledger_free_vram, to distinguish "what the ledger believes" from "what
 // the driver reports", back when those could differ. They cannot now: the arena
 // is the only thing handing out VRAM on this card, so its own accounting IS the

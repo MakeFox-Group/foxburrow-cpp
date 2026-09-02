@@ -553,6 +553,8 @@ public:
     // (bare for clean, baked_label(...) for LoRA'd) would pin here.
     std::size_t warm_model_bytes(const std::string& family,
                                  const std::string& label) const;
+    // Configuration-pinned resident bytes (family empty = all).
+    std::size_t policy_pinned_bytes(const std::string& family) const;
     // Were ledger_free_vram / ledger_total_vram. The names distinguished "what
     // the ledger believes" from "what the driver reports", back when the two
     // could differ and the ledger's figure could be 0 on a failed query. They

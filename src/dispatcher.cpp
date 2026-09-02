@@ -2638,10 +2638,29 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
             const std::size_t ceil = foxburrow::planner_discounted_ceiling(dev);
             std::set<std::string> distinct;
             std::size_t used = 0;
+            std::set<std::string> fam_credited;
             for (const auto& [f, m] : card.committed_slots()) {
                 const std::string key = m.empty() ? f : m;
                 if (distinct.insert(key).second) {
-                    used += foxburrow::planner_family_working_set(dev, f.c_str());
+                    std::size_t charge =
+                        foxburrow::planner_family_working_set(dev, f.c_str());
+                    // Ceiling already subtracted this family's policy-pinned
+                    // weights — credit them back once per family, floored at
+                    // the measured workspace (same rule as both gates).
+                    if (fam_credited.insert(f).second) {
+                        const std::size_t pf = card.policy_pinned_bytes(f);
+                        if (pf > 0) {
+                            const auto fm =
+                                foxburrow::planner_measured_working_set(
+                                    dev, f.c_str());
+                            const std::size_t fl =
+                                fm.samples >= foxburrow::kWsMinSamples
+                                    ? std::min(charge, fm.workspace_bytes)
+                                    : 0;
+                            charge -= std::min(pf, charge - fl);
+                        }
+                    }
+                    used += charge;
                 } else {
                     // Mirror of the gate's per-job workspace charge
                     // (r-pw B3): a repeat commit of one model shares
@@ -2714,8 +2733,23 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
             if (foxburrow::gate_family_held_down(dev, fam_key.c_str())) continue;
             // BOOK HEADROOM must fit the family — this is the honest-slot
             // promise: only advertise what admission will actually grant.
-            if (headroom < foxburrow::planner_family_working_set(dev, fam_key.c_str()))
-                continue;
+            // Same pinned-family credit as the gates: a family whose
+            // weights are policy-pinned here needs only its workspace.
+            {
+                std::size_t fneed =
+                    foxburrow::planner_family_working_set(dev, fam_key.c_str());
+                const std::size_t pf = card.policy_pinned_bytes(fam_key);
+                if (pf > 0) {
+                    const auto fm = foxburrow::planner_measured_working_set(
+                        dev, fam_key.c_str());
+                    const std::size_t fl =
+                        fm.samples >= foxburrow::kWsMinSamples
+                            ? std::min(fneed, fm.workspace_bytes)
+                            : 0;
+                    fneed -= std::min(pf, fneed - fl);
+                }
+                if (headroom < fneed) continue;
+            }
             caps.push_back(cap);
         }
         std::sort(caps.begin(), caps.end());

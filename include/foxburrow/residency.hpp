@@ -197,6 +197,9 @@ public:
     // baked_label for EVERY component. Unknown stack => don't call.
     [[nodiscard]] std::size_t warm_model_bytes(const std::string& family,
                                                const std::string& label) const;
+    // Configuration-pinned (policy) resident bytes; family empty = all.
+    // Immovable to admission — subtracted from the planner ceiling.
+    [[nodiscard]] std::size_t policy_pinned_bytes(const std::string& family) const;
     [[nodiscard]] std::size_t resident_bytes_for(const std::string& family,
                                                  const std::string& subkind) const;
     [[nodiscard]] std::vector<ResidentComponent> snapshot() const;

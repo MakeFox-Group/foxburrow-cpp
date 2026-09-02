@@ -339,6 +339,18 @@ std::size_t planner_discounted_ceiling(int device) {
     if (auto* a = fb::FbCudaAllocator::instance().arena(device))
         unsettled = a->pending_free_bytes();
     ceiling -= std::min<std::size_t>({ceiling, unsettled, ceiling / 4});
+    // POLICY-PINNED WEIGHTS ARE NOT ROOM (sucrose 2026-09-02 thrash): the
+    // owner-ordered pinned video set held ~2/3 of the card while this
+    // ceiling promised the whole span, so the gates admitted three SDXL
+    // lanes onto <1 GiB of real headroom — every stage evicted what the
+    // next one reloaded (14-27 GiB/min of H2D, 19 s decodes). Pins by
+    // CONFIGURATION are immovable to admission and come off the top; a
+    // committed job of a pinned family is credited back in the gates'
+    // used-loop so its weights are not counted twice. (The row walk is
+    // per-card row count — tens — under the residency mutex, not the
+    // allocation lock the outage comment above forbids.)
+    ceiling -= std::min(ceiling,
+                        residency_of(device).policy_pinned_bytes(std::string{}));
     return ceiling;
 }
 

@@ -381,6 +381,22 @@ std::size_t CardResidency::warm_model_bytes(const std::string& family,
     return n;
 }
 
+std::size_t CardResidency::policy_pinned_bytes(const std::string& family) const {
+    // Weights held by CONFIGURATION (policy pins — the owner-ordered video
+    // set, pinned taggers), not by any job's stage. They are immovable to
+    // admission: room the ceiling must not promise. family empty = all.
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::size_t n = 0;
+    for (const auto& [t, r] : s.rows) {
+        (void)t;
+        if (!r.live || !r.e.pinned_by_policy) continue;
+        if (!family.empty() && r.e.family != family) continue;
+        n += r.e.bytes;
+    }
+    return n;
+}
+
 std::size_t CardResidency::resident_bytes_for(const std::string& family,
                                           const std::string& subkind) const {
     DeviceState& s = state(device_);

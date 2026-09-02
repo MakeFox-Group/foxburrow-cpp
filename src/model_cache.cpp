@@ -260,7 +260,8 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
 std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
     std::size_t freed = 0;
     // r4 BLOCK-1: a declined victim must not END the rescue — it is skipped
-    // and the scan moves to the next-coldest. Only an exhausted LRU exits.
+    // and the scan moves on toward WARMER entries (the walk starts at the
+    // coldest, rbegin). Only an exhausted LRU exits.
     std::unordered_set<ContentKey, ContentKeyHash> declined_er;
     while (freed < want_bytes) {
         ContentKey victim_key;
@@ -303,8 +304,9 @@ std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
             // (r4 BLOCK-1): skip it and keep scanning colder entries.
             if (any_declined) {
                 declined_er.insert(victim_key);
-                spdlog::warn("[host-oom] pool '{}': victim declined a device "
-                             "release — skipping it, scanning on", id_);
+                spdlog::warn("[host-oom] pool '{}': victim {} declined a device "
+                             "release — skipping it, scanning on",
+                             id_, victim_key.describe());
                 continue;
             }
             map_.erase(m);
@@ -330,13 +332,20 @@ std::size_t ModelCache::emergency_release(std::size_t want_bytes) {
     // Round-robin one victim per pool per pass so no single pool is emptied
     // while another still holds a colder, larger entry. Ends when a full pass
     // frees nothing -- every pool is empty or holds only weightless masters.
+    std::unordered_set<const ModelPool*> exhausted;
     while (freed < want_bytes) {
         std::size_t this_pass = 0;
         for (auto& p : pools_) {
             if (freed >= want_bytes) break;
+            if (exhausted.count(&*p)) continue;
             // Ask each pool for ONE step: pass the remaining want, but a pool
             // that has a bigger coldest entry frees more than asked -- fine.
+            // A pool that freed NOTHING is done — empty, or every survivor
+            // declined — and re-driving its unload hooks each pass just
+            // multiplies hook traffic during a host-OOM event (r5
+            // BLOCK1-RETRY-AMPLIFICATION). Drop it from later passes.
             const std::size_t got = p->emergency_release(1);
+            if (got == 0) exhausted.insert(&*p);
             this_pass += got;
             freed     += got;
         }

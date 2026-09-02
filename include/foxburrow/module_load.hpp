@@ -133,6 +133,8 @@ inline void allocate_storage_on(torch::nn::Module& m,
                 //    the tensors referencing this slot. Only after that is the
                 //    memory genuinely ours to overwrite.
                 bool may_fill = true;
+                bool refill_pending = false;
+                std::uint64_t refill_gen_before = 0;
                 if (!plan->must_evict.empty()) {
                     // The hook DECLINES when someone is still forwarding through
                     // the displaced module. Honour it: committing anyway resets
@@ -146,21 +148,14 @@ inline void allocate_storage_on(torch::nn::Module& m,
                     may_fill = !res.has_tenancy(plan->must_evict)
                             || res.forget_label(plan->must_evict);
                     if (may_fill) {
-                        // SAY WHO WAS DISPLACED, FROM WHERE, AND AT WHAT
-                        // GENERATION. A refill is the moment a slot's bytes stop
-                        // meaning what they meant, so this line is the one that
-                        // has to be correlatable against a forward that came out
-                        // nan. Lane and generation are what make that possible:
-                        // "REFILL X -> Y" alone cannot tell you whether anything
-                        // was mid-read, and correlating bare timestamps against
-                        // stage windows is what failed to settle it tonight.
-                        spdlog::info("[fb-slot] dev={} lane={} key=0x{:x} REFILL "
-                                     "{} -> {} ({} MiB, no allocation, gen {} -> {})",
-                                     dev.index(), fb::current_lane(), plan->key,
-                                     plan->must_evict, tenant,
-                                     plan->slot_bytes >> 20,
-                                     arena->tenant_generation(plan->must_evict),
-                                     arena->tenant_generation(plan->must_evict) + 1);
+                        // The REFILL line moves BELOW the commit (r5
+                        // P3-REFILL-LOG-PLUS-ONE): generations are globally
+                        // monotonic now, so "gen+1" was a fabricated
+                        // prediction. Capture the before value here; the
+                        // line prints the REAL after value post-commit.
+                        refill_pending = true;
+                        refill_gen_before =
+                            arena->tenant_generation(plan->must_evict);
                     } else {
                         // Fall back to a normal band allocation for this load.
                         // Slower and it costs real memory, but it is memory
@@ -177,6 +172,24 @@ inline void allocate_storage_on(torch::nn::Module& m,
                 // the log must not claim the slot (r4 F3-CALLER-BLIND).
                 if (may_fill && arena->commit_fill(*plan, tenant)) {
                     _fb_fill.a = arena;
+                    // SAY WHO WAS DISPLACED, FROM WHERE, AND AT WHAT
+                    // GENERATION. A refill is the moment a slot's bytes stop
+                    // meaning what they meant, so this line is the one that
+                    // has to be correlatable against a forward that came out
+                    // nan. Lane and generation are what make that possible:
+                    // "REFILL X -> Y" alone cannot tell you whether anything
+                    // was mid-read, and correlating bare timestamps against
+                    // stage windows is what failed to settle it tonight.
+                    // Both figures are REAL: before captured pre-forget,
+                    // after read back off the slot the commit just stamped.
+                    if (refill_pending)
+                        spdlog::info("[fb-slot] dev={} lane={} key=0x{:x} REFILL "
+                                     "{} -> {} ({} MiB, no allocation, gen {} -> {})",
+                                     dev.index(), fb::current_lane(), plan->key,
+                                     plan->must_evict, tenant,
+                                     plan->slot_bytes >> 20,
+                                     refill_gen_before,
+                                     arena->tenant_generation(tenant));
                     spdlog::debug("[fb-slot] dev={} key=0x{:x} base=+0x{:x} cap={}MiB "
                                   "n={} tenant={}{}",
                                   dev.index(), plan->key, plan->base,

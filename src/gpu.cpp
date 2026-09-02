@@ -272,13 +272,20 @@ std::size_t Gpu::evict_foreign_video_dits(const std::string& keep_subkind) {
         // Token, not label: forget() runs the unload hook, which drops the
         // owner's module and frees the bytes -- and DECLINES (returns 0) if a
         // lane still forwards through it, so this can never free live memory.
-        const std::size_t got = unload_model(e.token);
+        bool fg = false;
+        const std::size_t got = unload_model(e.token, &fg);
         freed += got;
         if (got > 0)
             spdlog::info("[video-evict] dev={} retired foreign video DiT "
                          "'{}.{}' ({} MiB) so '{}' lands in the weights band",
                          device().index(), e.label, e.subkind, got >> 20,
                          keep_subkind);
+        else if (fg)
+            // A zero-byte GRANT is not a decline (r4 BLOCK-3, applied here
+            // r5 ID-8): the row went, there was just nothing left to free.
+            spdlog::info("[video-evict] dev={} foreign video DiT '{}.{}' "
+                         "retired with 0 bytes to free", device().index(),
+                         e.label, e.subkind);
         else
             spdlog::info("[video-evict] dev={} foreign video DiT '{}.{}' still "
                          "held — declined; '{}' may spill to the middle",
@@ -635,6 +642,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     auto& dt = DemandTracker::instance();
     std::vector<const ResidentComponent*> elig;
     std::vector<market::Cand>             cands;
+    std::vector<market::Cand>             quote_cands;   // r5 B2: hot = bytes 0
     for (const auto& s : snap) {
         if (s.pinned || keep.count(s.token) != 0) continue;
         const double demand  = s.label.empty() ? 0.0 : dt.demand(s.label);
@@ -647,19 +655,26 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
             const auto tf = family_from_string(s.family);
             if (tf != ModelFamily::Unknown && !family_is_video(tf)) heat = 1e-3;
         }
-        // Idle floor as PRICE, not veto (r3 OR-4 → r4 C-1): a tenant touched
-        // within the last beat is likely mid load-handoff, so the market
-        // must not QUOTE it — but the backstop's contract ("evicts
-        // best-effort, exactly like the pre-market code") is the last rung
-        // before a torch and must still reach it. Priced to the ceiling, it
-        // sorts last in the backstop and is quoted never.
-        if (s.idle_s < 5.0) heat = std::numeric_limits<double>::max() / 4;
+        // Idle floor as PRICE, not veto (r3 OR-4 → r4 C-1, corrected r5 B2):
+        // a tenant touched within the last beat is likely mid load-handoff,
+        // so the market must not QUOTE it — but the backstop's contract
+        // ("evicts best-effort, exactly like the pre-market code") is the
+        // last rung before a torch and must still reach it. A high heat
+        // alone does NOT keep it out of the quote: price_cover's single-
+        // cover branch compares only candidates that cover the ask alone,
+        // so a hot tenant big enough to cover would be quoted FIRST. It is
+        // therefore hidden from the market entirely (bytes=0 twin, which
+        // both price_cover branches skip) and priced merely high — and
+        // finite, so Σ bytes×heat stays out of inf — for the backstop sort.
+        const bool hot = s.idle_s < 5.0;
+        if (hot) heat = 1e9;
         elig.push_back(&s);
         cands.push_back({s.bytes, heat});
+        quote_cands.push_back({hot ? std::uint64_t{0} : s.bytes, heat});
     }
     const std::size_t deficit =
         need - std::min(need, card.available_bytes());
-    const market::Quote quote = market::price_cover(deficit, cands);
+    const market::Quote quote = market::price_cover(deficit, quote_cands);
     if (!quote.picks.empty()) {
         spdlog::info("[{}] eviction market: ask={:.0f} MiB quoted {} tenant(s) "
                      "covers={:.0f} MiB price={:.1f}",
@@ -929,27 +944,28 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                                  stage ? stage : "?", room_ask >> 20,
                                  structural_now >> 20, torched);
                 } else {
-                spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} MiB, "
-                             "{} MiB structurally admissible (ceiling={} "
-                             "stage-pinned={} immovable={} free-now={} "
-                             "torched={}). {}",
-                             dev.str(), family ? family : "?",
-                             stage ? stage : "?", room_ask >> 20,
-                             structural_now >> 20,
-                             fitn.ceiling >> 20,
-                             fitn.stage_pinned_bytes >> 20,
-                             fitn.immovable_bytes >> 20,
-                             card.available_bytes() >> 20, torched,
-                             ar->occupancy());
-                // OOM-WORDED so the runner's is_oom substring classifier
-                // routes it to reassign, exactly as anima_pipeline does.
-                throw std::runtime_error(
-                    "CUDA out of memory: " + std::string(family ? family : "?") +
-                    "/" + std::string(stage ? stage : "?") + " needs " +
-                    std::to_string(room_ask >> 20) + " MiB, card has " +
-                    std::to_string(structural_now >> 20) +
-                    " MiB structurally after reclaim" +
-                    (torched ? " and a full torch" : ""));
+                    spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} "
+                                 "MiB, {} MiB structurally admissible "
+                                 "(ceiling={} stage-pinned={} immovable={} "
+                                 "free-now={} torched={}). {}",
+                                 dev.str(), family ? family : "?",
+                                 stage ? stage : "?", room_ask >> 20,
+                                 structural_now >> 20,
+                                 fitn.ceiling >> 20,
+                                 fitn.stage_pinned_bytes >> 20,
+                                 fitn.immovable_bytes >> 20,
+                                 card.available_bytes() >> 20, torched,
+                                 ar->occupancy());
+                    // OOM-WORDED so the runner's is_oom substring classifier
+                    // routes it to reassign, exactly as anima_pipeline does.
+                    throw std::runtime_error(
+                        "CUDA out of memory: " +
+                        std::string(family ? family : "?") + "/" +
+                        std::string(stage ? stage : "?") + " needs " +
+                        std::to_string(room_ask >> 20) + " MiB, card has " +
+                        std::to_string(structural_now >> 20) +
+                        " MiB structurally after reclaim" +
+                        (torched ? " and a full torch" : ""));
                 }
             }
         }
@@ -1455,8 +1471,8 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
     // decline honouring, the evict hook) to treat vanished rows as wedged.
     // It is a grant with nothing to do, and it says so.
     if (!row_found) {
-        spdlog::info("[residency] dev={} token {} has no live row — already "
-                     "retired elsewhere; treating as granted",
+        spdlog::info("[residency] dev={} token {} has no live row (already "
+                     "retired, or abandoned wholesale) — treating as granted",
                      device().index(), t);
         if (forgot) *forgot = true;
         return 0;

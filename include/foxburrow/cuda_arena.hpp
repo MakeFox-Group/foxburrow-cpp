@@ -409,7 +409,8 @@ public:
     // came up empty while the output was still nan -- which is exactly the case
     // where a guess is worth nothing and a counter is worth everything.
     [[nodiscard]] std::uint64_t generation() const noexcept { return gen_; }
-    void bump_generation() noexcept { ++gen_; }
+    // (bump_generation() is deleted, r5 ID-4: it had no callers and its bare
+    // ++gen_ would re-open the ABA the global next_gen() closes.)
 
     // Hand out the next region. Same call order => same offsets, every time.
     [[nodiscard]] std::optional<Span> bump(std::size_t bytes) noexcept;

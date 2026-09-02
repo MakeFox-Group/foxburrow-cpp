@@ -1899,12 +1899,18 @@ bool Arena::evict_tenant_exact(const std::string& tenant,
             if (!sl.occupied() || sl.tenant() != tenant
                 || sl.generation() != ident.gen)
                 return false;
-            // No mid-fill or fresh-unpinned veto here (r4 BLOCK-2): the
-            // {base, gen, tenant} identity IS the guard — begin_fill,
-            // release and rename all bump gen_, so a slot that still
-            // matches the captured ident cannot have entered a fill or
-            // been refilled since the capture. The belts vetoed exactly
-            // the owner releases this path exists to perform.
+            // The gen check guards idents captured BEFORE a fill; it does
+            // NOT guard an ident captured DURING one (r5 B1): begin_fill
+            // stamps tenant_ on its first line, so a mid-fill slot answers
+            // tenant_slot_identity by name for the whole H2D walk with
+            // gen_ frozen at the fill's own stamp. The base-scoped veto
+            // stays, unconditionally — a legitimate owner release follows
+            // a granted forget() of a REGISTERED row, and rows exist only
+            // after end_fill, so this clause can never veto one. The
+            // key-scoped belt is deliberately absent on this owner-only
+            // path (it could orphan a never-pinned slot while a sibling
+            // of the same layout fills — the D3 class).
+            if (filling_bases_.count(sl.span().base) > 0) return false;
             return sl.release();
         }
     return false;
@@ -1926,11 +1932,13 @@ bool Arena::evict_tenant(const std::string& tenant,
             // Scoped by SPAN BASE, not layout key: multiple slots share a
             // layout by design, and the key-scoped veto refused idle
             // tenants in sibling slots.
-            // Belt (r3 chief, scoped r4 BLOCK-2): the key clause backs the
-            // base clause for the window where a racing plan selected this
-            // base but has not yet committed — a fresh slot of a key
-            // someone is filling is suspect even before the base is
-            // marked. It applies only to callers that cannot prove the
+            // Belt (r3 chief, scoped r4 BLOCK-2, described honestly r5
+            // ID-6): plan_fill marks NEITHER map — both are written only at
+            // commit_fill — so the plan→commit window is covered by neither
+            // clause; commit_fill's own double-commit refusal is what
+            // guards it. What the key clause adds is a wider heuristic: a
+            // fresh, never-pinned slot whose LAYOUT someone is mid-filling
+            // is suspect. It applies only to callers that cannot prove the
             // module is gone: an OWNER release follows a granted forget()
             // and must not be vetoed by a sibling's fill of the same key.
             if (filling_bases_.count(sl.span().base) > 0)

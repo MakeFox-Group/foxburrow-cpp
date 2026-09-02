@@ -730,8 +730,8 @@ void TenancyPins::release() noexcept {
             // A RENAME IS NOT A REFILL, and separating them is what keeps this
             // guard worth reading.
             //
-            // WeightSlot::rename() bumps the slot counter (bump_generation()
-            // has no callers, so a rename is the ONLY thing that moves it),
+            // WeightSlot::rename() stamps a fresh generation (outside a
+            // fill/release, a rename is the ONLY thing that moves it),
             // while the Ledger deliberately keeps the generation across a
             // rename because the BYTES kept their tenant. Now that the read
             // takes the higher of the two, the in-place LoRA bake — which

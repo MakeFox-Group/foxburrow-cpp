@@ -1038,9 +1038,22 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     std::size_t used = 0;
                     for (const auto& [f, m] : g.committed_slots()) {
                         const std::string key = m.empty() ? f : m;
-                        if (distinct.insert(key).second)
+                        if (distinct.insert(key).second) {
                             used += foxburrow::planner_family_working_set(
                                 dev, f.c_str());
+                        } else {
+                            // Repeat commits of one model share weights,
+                            // not workspace — the same gated term the
+                            // accept gate and the advert carry (r-gf B1):
+                            // without it this mirror saw (N-1)·ws more
+                            // headroom than the gate that authorised the
+                            // commits.
+                            const auto fm =
+                                foxburrow::planner_measured_working_set(
+                                    dev, f.c_str());
+                            if (fm.samples >= foxburrow::kWsMinSamples)
+                                used += fm.workspace_bytes;
+                        }
                     }
                     const std::size_t head = ceil > used ? ceil - used : 0;
                     const std::string fam =

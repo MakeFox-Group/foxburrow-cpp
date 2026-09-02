@@ -515,8 +515,11 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                 // clamped is judged against the PRE-credit figure (r-wc B5):
                 // judging post-credit made every credited reject print
                 // CLAMPED, burying the one diagnostic the flag exists for.
+                // Same-model rejects are ws-only by design — w > ws there
+                // always, so without the guard every one printed CLAMPED
+                // and buried the diagnostic (r-gf m2).
                 const bool clamped =
-                    need_raw > 0 &&
+                    !same_model && need_raw > 0 &&
                     (mm.weights_bytes + mm.workspace_bytes) > need_raw;
                 spdlog::info("[admit-reject] job={} dev={} {} model={} used {} MiB "
                              "+ need {} MiB > ceiling {} MiB ({} distinct pins; "

@@ -805,7 +805,14 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
                     slow ? fmt::format("  <<< SLOW (budget {:.0f}ms)", rtt_budget)
                          : std::string{});
     }
-    if (bus && became_done) bus->publish(JobDone{id, result_bytes});
+    if (bus && became_done) {
+        JobDone done{id, result_bytes};
+        if (rtt_log) {   // measured above — carry the queue/exec split onto the terminal job_event
+            done.queue_ms = rtt_queue_ms;
+            done.exec_ms  = rtt_exec_ms;
+        }
+        bus->publish(done);
+    }
 }
 
 void WorkQueue::on_job_failed(const JobId& id, std::string error) {

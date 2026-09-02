@@ -913,8 +913,11 @@ AutoencoderKL SDXLPipeline::get_vae() {
     LoadedVAE handle;
     if (vae_override_) {
         // Name the VAE timing rows by the forced VAE itself (not the checkpoint) — the gpu_runner
-        // reads this via stage_model_or() for the VAE_DECODE/ENCODE compute rows.
-        set_stage_model(vae_override_->path().stem().string());
+        // reads this via stage_compute_model_or() for VAE-kind compute rows ONLY. This used to be
+        // the GENERAL set_stage_model override, and get_vae also runs inside non-VAE stages
+        // (img2img init encode during a denoise), which relabeled every later row of that stage —
+        // job 31956731 (lactose) logged LOAD_UNET and DENOISE_BASE rows as "sdxl-vae-fp16-fix".
+        set_stage_vae_model(vae_override_->path().stem().string());
         handle = global_vae_cache().get(
             vae_override_, "", device_, label_, vae_dtype_override_);
     } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {

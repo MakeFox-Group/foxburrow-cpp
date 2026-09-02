@@ -5899,7 +5899,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                         const std::string& old_state = "",
                         int gpu_index = -1,
                         const std::string& stage = "",
-                        int progress_pct = -1) {
+                        int progress_pct = -1,
+                        double queue_ms = -1.0,
+                        double exec_ms = -1.0) {
         if (progress_pct >= 0) {
             std::lock_guard<std::mutex> lk(progress_floor->mu);
             auto& hi = progress_floor->high[id];
@@ -5912,6 +5914,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         nlohmann::json f;
         f["type"]      = "job_event";
         f["job_id"]    = id;
+        // Emission timestamp (UTC epoch ms): job_event frames carried no time at all, so the bot
+        // could only stamp them with its own receive time — wrong by the whole WS delivery delay.
+        f["ts_ms"]     = foxburrow::now_utc_ms();
         f["kind"]      = kind;
         f["new_state"] = new_state;
         if (!old_state.empty()) f["old_state"] = old_state;
@@ -5941,6 +5946,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         if (!stage.empty())     f["stage"]     = stage;
         if (progress_pct >= 0)  f["progress_pct"] = progress_pct;
+        // Terminal frames only: the [rtt] queue=/exec= split (waiting-for-a-card vs computing),
+        // previously log-only in work_queue's per-job [rtt] line. Absent when not measured.
+        if (queue_ms >= 0.0)    f["queue_ms"] = queue_ms;
+        if (exec_ms  >= 0.0)    f["exec_ms"]  = exec_ms;
         return f.dump();
     };
     bus.subscribe<JobSubmitted>([frame_for](const JobSubmitted& ev) {
@@ -6015,8 +6024,20 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         nlohmann::json f;
         f["type"]      = "stage_timing";
         f["job_id"]    = ev.job_id;
+        // The stage's own id was in the event but dropped from the frame — without it two same-kind
+        // rows of one job (base + hires denoise, parallel loads) can't be joined back to a stage.
+        f["stage_id"]  = ev.stage_id;
         f["stage"]     = foxburrow::to_string(ev.kind);
         f["gpu_index"] = ev.gpu_index;
+        // Overlays + provenance, previously visible only in the [gpu-N] "billed" log line.
+        // Absent (never zero-filled) when not measured, so old readers see the same frame.
+        if (ev.wall_started_at_ms > 0 && ev.wall_started_at_ms != ev.started_at_ms)
+            f["wall_started_at_ms"] = ev.wall_started_at_ms;
+        if (ev.load_ms      >= 0) f["load_ms"]      = ev.load_ms;
+        if (ev.overlap_ms   >= 0) f["overlap_ms"]   = ev.overlap_ms;
+        if (ev.vram_wait_ms >= 0) f["vram_wait_ms"] = ev.vram_wait_ms;
+        if (ev.alloc_ms     >= 0) f["alloc_ms"]     = ev.alloc_ms;
+        if (ev.h2d_bytes    >  0) f["h2d_bytes"]    = ev.h2d_bytes;
         // ENERGY, in microjoules -- the unit the hardware counts in, so
         // nothing is rounded on the way to the row (divide by 3.6e9 for Wh).
         //
@@ -6065,10 +6086,16 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                 f["gpu_power_limit_w"] = cap;
         }
         if (!ev.model.empty()) {
-            // Strip the "#bake=<sig>" baked-LoRA suffix so checkpoint rows show the plain checkpoint
-            // name (LoRA/VAE rows carry no '#').
+            // SPLIT the "#bake=<sig>" baked-LoRA suffix, don't just erase it: model stays the plain
+            // checkpoint name (LoRA/VAE rows carry no '#'), and the stack signature — which is the
+            // baked variant's identity — rides along as bake_sig instead of being discarded.
             std::string model = ev.model;
-            if (auto h = model.find('#'); h != std::string::npos) model.erase(h);
+            if (auto h = model.find('#'); h != std::string::npos) {
+                std::string suffix = model.substr(h + 1);
+                model.erase(h);
+                if (suffix.rfind("bake=", 0) == 0) suffix.erase(0, 5);
+                if (!suffix.empty()) f["bake_sig"] = suffix;
+            }
             f["model"] = model;
         }
         f["started_at_ms"] = ev.started_at_ms;
@@ -6099,7 +6126,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
-            frame_for(ev.job_id, kind, "done"));
+            frame_for(ev.job_id, kind, "done", /*old_state=*/"", /*gpu_index=*/-1,
+                      /*stage=*/"", /*progress_pct=*/-1, ev.queue_ms, ev.exec_ms));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
                 // The submitter record is POPPED before delivery and there is no

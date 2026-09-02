@@ -861,10 +861,26 @@ void GpuRunner::loop() {
                                  std::min<std::int64_t>(overlap_ms, wall_ms),
                                  vram_wait_ms, alloc_ms);
                 }
-                foxburrow::publish_stage_timing(
-                    stage.id(), stage.job_id(), lane_.index(),
-                    foxburrow::stage_kind_or(foxburrow::stage_kind_from_op_tag(stage.op_tag())),
-                    foxburrow::stage_model_or(stage.model_ref().label), t1_wall - comp_ms, t1_wall);
+                {
+                    const foxburrow::StageKind row_kind = foxburrow::stage_kind_or(
+                        foxburrow::stage_kind_from_op_tag(stage.op_tag()));
+                    // stage_compute_model_or: the VAE-name override applies ONLY to VAE-kind rows
+                    // (get_vae also runs inside non-VAE stages — img2img init encode during a
+                    // denoise — and the old general override mislabeled DENOISE_BASE/LOAD_UNET
+                    // rows with the VAE name; job 31956731).
+                    foxburrow::StageTimingRecord rec{
+                        stage.id(), stage.job_id(), lane_.index(), row_kind,
+                        foxburrow::stage_compute_model_or(row_kind, stage.model_ref().label),
+                        t1_wall - comp_ms, t1_wall};
+                    // The overlays that previously lived only in the [gpu-N] "billed" log line,
+                    // plus the TRUE wall start (started_at_ms above is the synthetic end−compute).
+                    rec.wall_started_at_ms = t0_wall;
+                    rec.load_ms            = load_ms;
+                    rec.overlap_ms         = std::min<std::int64_t>(overlap_ms, wall_ms);
+                    rec.vram_wait_ms       = vram_wait_ms;
+                    rec.alloc_ms           = alloc_ms;
+                    foxburrow::publish_stage_timing(rec);
+                }
                 // Mark THIS card free BEFORE signalling the next stage ready. on_stage_complete() below
                 // publishes StageReady, which the driver places SYNCHRONOUSLY — if this card is still
                 // Busy then, the consumer (e.g. VAE after denoise, or the next denoise after text_encode)

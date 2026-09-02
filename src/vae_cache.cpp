@@ -161,7 +161,11 @@ protected:
         else
             spdlog::info("VAE: loading on {} subkind={} label='{}'",
                          dev.str(), subkind_, label_);
-        ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or(label_));
+        // label_ DIRECTLY: a LOAD row names the component being loaded, never the stage's model
+        // override (which the gpu_runner sets to the job's gen model at stage start — so
+        // stage_model_or(label_) here labeled LOAD_VAE rows with the checkpoint, or with whatever
+        // a previous override left behind).
+        ComponentLoadScope load_scope(StageKind::LOAD_VAE, label_);
 
         auto model = std::make_shared<AutoencoderKL>(/*include_encoder=*/true);
         const auto t0_load = std::chrono::steady_clock::now();

@@ -71,7 +71,8 @@ thread_local std::int64_t t_nested_billed_ms = 0;
 // Per-thread H2D byte counter, fed by PinnedStagingRing::copy_h2d. Monotonic per thread;
 // ComponentLoadScope diffs it across its window for the per-component H2D log line.
 thread_local std::uint64_t t_h2d_bytes = 0;
-thread_local std::string  t_stage_model_override;  // per-stage model override (e.g. the forced VAE name)
+thread_local std::string  t_stage_model_override;  // per-stage model override (the stage's gen model)
+thread_local std::string  t_stage_vae_model;       // VAE-kind-scoped override (set by get_vae; see header)
 thread_local StageKind    t_stage_kind_override = StageKind::UNKNOWN;  // per-stage kind override (VAE_DECODE_TILED when the decode tiled)
 
 EventBus* current_event_bus() {
@@ -93,6 +94,7 @@ void set_stage_load_context(const std::string& job_id, const std::string& stage_
     t_lora_read_us   = 0;
     t_lora_read_gate = false;
     t_stage_model_override.clear();
+    t_stage_vae_model.clear();
     t_stage_kind_override = StageKind::UNKNOWN;
 }
 
@@ -108,6 +110,7 @@ void clear_stage_load_context() {
     t_lora_read_us   = 0;
     t_lora_read_gate = false;
     t_stage_model_override.clear();
+    t_stage_vae_model.clear();
     t_stage_kind_override = StageKind::UNKNOWN;
 }
 
@@ -117,6 +120,17 @@ void set_stage_model(const std::string& model) { t_stage_model_override = model;
 
 std::string stage_model_or(const std::string& fallback) {
     return t_stage_model_override.empty() ? fallback : t_stage_model_override;
+}
+
+// VAE-kind-scoped override — see the header for why this is NOT the general override (get_vae runs
+// inside non-VAE stages too, and the general slot contaminated their rows: job 31956731).
+void set_stage_vae_model(const std::string& model) { t_stage_vae_model = model; }
+
+std::string stage_compute_model_or(StageKind kind, const std::string& fallback) {
+    const bool vae_kind = kind == StageKind::VAE_ENCODE || kind == StageKind::VAE_DECODE
+                       || kind == StageKind::VAE_DECODE_TILED;
+    if (vae_kind && !t_stage_vae_model.empty()) return t_stage_vae_model;
+    return stage_model_or(fallback);
 }
 
 // Per-stage kind override: a stage that resolves its own kind at runtime (the VAE decode reports
@@ -145,6 +159,10 @@ void publish_stage_timing(const std::string& stage_id, const std::string& job_id
         bus->publish(StageTimingRecord{stage_id, job_id, gpu_index, kind, model,
                                        started_at_ms, ended_at_ms});
     }
+}
+
+void publish_stage_timing(const StageTimingRecord& rec) {
+    if (EventBus* bus = current_event_bus()) bus->publish(rec);
 }
 
 void add_lora_apply_us(std::int64_t us) {
@@ -338,8 +356,12 @@ ComponentLoadScope::~ComponentLoadScope() {
             // approximate for a load row with a nested bake — the window can overlap the bake
             // rows by up to the post-bake tail and misses the same amount at its real end.
             // Durations, the billed figures, stay exact.
-            bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
-                                           kind_, model_, start_ms_, start_ms_ + net});
+            StageTimingRecord rec{t_load_stage_id, t_load_job_id, t_load_gpu_index,
+                                  kind_, model_, start_ms_, start_ms_ + net};
+            rec.wall_started_at_ms = start_ms_;   // load rows: real start (== started_at_ms unless nested)
+            rec.alloc_ms  = alloc_ms;             // this load's slice of the allocator overlay
+            rec.h2d_bytes = h2d_b;                // bytes this load moved host->device
+            bus->publish(rec);
         }
     } catch (...) {
         // Telemetry only — losing one timing row is strictly better than aborting

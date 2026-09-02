@@ -339,6 +339,11 @@ struct JobAssigned {
 struct JobDone {
     std::string job_id;
     std::size_t result_bytes;
+    // The [rtt] queue/exec split, previously log-only (work_queue's one-line-per-job [rtt]
+    // summary): time waiting for a card vs time computing. -1 = not measured (e.g. the
+    // reconnect-replay publish, which has no timings in hand) — omitted from the wire then.
+    double queue_ms = -1.0;
+    double exec_ms  = -1.0;
 };
 
 struct JobFailed {
@@ -411,6 +416,16 @@ struct StageTimingRecord {
     std::string  model;          // model/component this stage used (checkpoint stem, VAE label, ...)
     std::int64_t started_at_ms;  // UTC epoch milliseconds
     std::int64_t ended_at_ms;    // UTC epoch milliseconds
+    // ── Overlays / provenance, previously visible only in the [gpu-N] "billed" log line. ──
+    // All default to "not measured" and are OMITTED from the wire frame then, so every
+    // existing brace-init publish site keeps its meaning unchanged.
+    std::int64_t wall_started_at_ms = 0;   // TRUE wall start of the stage attempt (compute rows:
+                                           // started_at_ms is end−compute, a synthetic start; 0 = same)
+    std::int64_t load_ms      = -1;  // component-load ms billed out of this compute row
+    std::int64_t overlap_ms   = -1;  // co-resident overlay: ms sharing the card with another job
+    std::int64_t vram_wait_ms = -1;  // overlay: ms blocked waiting for VRAM (never subtracted)
+    std::int64_t alloc_ms     = -1;  // overlay: allocator time inside the loads (never subtracted)
+    std::uint64_t h2d_bytes   = 0;   // LOAD rows: bytes this load moved host->device (0 = none/unknown)
 };
 
 struct StageDone {

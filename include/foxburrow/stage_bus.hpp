@@ -63,6 +63,10 @@ void add_stage_alloc_ms(std::int64_t ms);
 void publish_stage_timing(const std::string& stage_id, const std::string& job_id, int gpu_index,
                           StageKind kind, const std::string& model,
                           std::int64_t started_at_ms, std::int64_t ended_at_ms);
+// Full-record overload: the gpu_runner uses it to carry the overlays (load/overlap/vram-wait/alloc
+// ms + the true wall start) that previously existed only in the [gpu-N] "billed" log line.
+struct StageTimingRecord;
+void publish_stage_timing(const StageTimingRecord& rec);
 
 // At-output LoRA apply timing (z-image DiT). apply_one_zimage_lora_to_block calls add_lora_apply_us with
 // its measured µs (interleaved per-block per-step); the stage calls emit_lora_apply_timing once after the
@@ -89,11 +93,22 @@ void add_lora_read_us(std::int64_t us);
 // component, at fill end — not just the per-minute [h2d] census.
 void add_component_h2d_bytes(std::size_t bytes);
 
-// Per-stage model override for the timing row (e.g. the forced VAE name on VAE stages); set by
-// get_vae. The gpu_runner uses stage_model_or(model_ref().label) so VAE rows name the VAE, not the
-// checkpoint. Reset by set_stage_load_context.
+// Per-stage model override for the timing row; the gpu_runner sets it to the stage's gen model at
+// stage start, and single-purpose family stages (LTX/H3 text/VAE/DiT) re-set it inside their own
+// stage bodies. Reset by set_stage_load_context.
 void set_stage_model(const std::string& model);
 std::string stage_model_or(const std::string& fallback);
+
+// VAE-KIND-SCOPED model override. get_vae used to call set_stage_model(vae) so VAE compute rows
+// name the VAE — but get_vae also runs inside NON-VAE stages (img2img init encode during a denoise
+// stage), and the general override then contaminated everything after it: job 31956731 (lactose)
+// logged LOAD_UNET and DENOISE_BASE rows labeled "sdxl-vae-fp16-fix". The VAE name now lives in
+// its own slot, applied by stage_compute_model_or ONLY when the row's resolved kind is a VAE kind.
+// Reset by set_stage_load_context.
+void set_stage_vae_model(const std::string& model);
+// Model for a COMPUTE timing row of resolved kind `kind`: the VAE override when kind is
+// VAE_ENCODE/VAE_DECODE/VAE_DECODE_TILED and one is set; else the general override; else fallback.
+std::string stage_compute_model_or(StageKind kind, const std::string& fallback);
 
 // Per-stage kind override for the timing row: a stage that decides its kind at runtime (the VAE decode
 // → VAE_DECODE_TILED only when it actually tiled — VRAM-driven, not base-vs-hires) calls set_stage_kind;

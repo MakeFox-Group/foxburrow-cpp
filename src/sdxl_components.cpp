@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <type_traits>
 
 namespace foxburrow {
@@ -57,7 +58,8 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     const torch::Device dev = g.device();
     const auto t0 = std::chrono::steady_clock::now();
     spdlog::info("[{}] loading {} ({})", dev.str(), kName, label_);
-    ComponentLoadScope load_scope(kStage, stage_model_or(label_));
+    // label_ directly — a LOAD row names the component itself (see the LOAD_UNET note).
+    ComponentLoadScope load_scope(kStage, label_);
 
     if (!this->master()) {
         throw std::runtime_error(std::string("ClipModel::materialise: no host weights bound for ")
@@ -417,7 +419,11 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     const torch::Device dev = g.device();
     const auto t0 = std::chrono::steady_clock::now();
     spdlog::info("[{}] loading UNet ({})", dev.str(), label_);
-    ComponentLoadScope load_scope(StageKind::LOAD_UNET, stage_model_or(label_));
+    // label_ DIRECTLY, not stage_model_or(label_): a LOAD_UNET row names the UNet being loaded.
+    // The stage override is the job's gen model (or was, before the fix, whatever get_vae left in
+    // it — job 31956731's LOAD_UNET row read "sdxl-vae-fp16-fix"). label_ carries "#bake=<sig>"
+    // for a baked variant; the frame splits that into model + bake_sig.
+    ComponentLoadScope load_scope(StageKind::LOAD_UNET, label_);
 
     if (!this->master()) throw std::runtime_error("UnetModel::materialise: no host weights bound");
 
@@ -1012,7 +1018,17 @@ std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
     // evict_to_fit_ at insert as it always did. get() does not bump LRU, so
     // probing cannot distort recency either.
     ModelPool::HostReservation hold;
+    // MISS PATH → meter it. Both the producer's multi-second disk read/bake AND a peer's
+    // single-flight WAIT on that produce used to bill as the calling stage's pure compute —
+    // three concurrent sdxl_text_encode rows billed 38.9-41.4 s of "compute" with every overlay 0,
+    // all parked behind one cold checkpoint produce. A scope here bills that time as
+    // LOAD_CHECKPOINT (real duration, model = the checkpoint stem) and out of stage compute; a
+    // nested LoraBakeScope in the bake producer still splits its own rows via nested-exclusion.
+    // Warm hits skip this entirely (get() below returns), so no per-job row spam. The probe races
+    // a peer's insert benignly: worst case is a short LOAD_CHECKPOINT row for a near-zero wait.
+    std::optional<ComponentLoadScope> miss_scope;
     if (!pool.get(key)) {
+        miss_scope.emplace(StageKind::LOAD_CHECKPOINT, base_path.stem().string());
         std::error_code ec;
         const auto file_bytes = std::filesystem::file_size(base_path, ec);
         hold = pool.reserve_host(ec ? 0 : static_cast<std::size_t>(file_bytes));

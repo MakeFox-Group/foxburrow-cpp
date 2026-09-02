@@ -1638,8 +1638,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                                  "TORCHING cuda:{} so accepted work runs "
                                  "(owner ruling R2)",
                                  pj->id(), best_dev);
+                    bool torch_denied = false;
                     (void)foxburrow::torch_card(best_dev, pj->id(),
-                                                std::string(s->op_tag()));
+                                                std::string(s->op_tag()),
+                                                &torch_denied);
+                    // A cooldown denial must not burn the futility stamp —
+                    // the accept counters may not advance between ticks, and
+                    // the stale stamp made this job's next request falsely
+                    // futile (gate #5 re-check, third site).
+                    if (torch_denied)
+                        foxburrow::TorchLedger::instance().cancel(
+                            best_dev, pj->id(), s->id(),
+                            {s->oom_attempts(), s->requeue_count()});
                     foxburrow::VideoPreemption::instance().disarm(best_dev);
                     // Release the KILLED jobs' accept-book commitments on the
                     // torched card SYNCHRONOUSLY (audit C8: without this the

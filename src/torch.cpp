@@ -70,9 +70,16 @@ std::size_t torch_card(int dev, const JobId& own_job,
         const auto now = std::chrono::steady_clock::now();
         auto it = last.find(dev);
         if (it != last.end() && now - it->second < kTorchCooldown) {
-            spdlog::warn("[torch] dev={} torch DENIED — last torch {}s ago "
-                         "(cooldown {}s): a second torch this soon is a "
-                         "cascade, not a rescue; caller reassigns instead",
+            // ERROR, not warn (owner ruling 2026-09-01): this brake exists as
+            // a dead-man's backstop and must NEVER fire in real life — a hit
+            // means eviction failed to make room twice inside one minute,
+            // which is itself the defect to root-cause. Loud so every watch
+            // catches it.
+            spdlog::error("[torch] dev={} TORCH COOLDOWN HIT — last torch {}s "
+                         "ago (cooldown {}s): a second torch this soon is a "
+                         "cascade, not a rescue; caller reassigns instead. "
+                         "THIS LINE FIRING IS A BUG — find why eviction could "
+                         "not make room",
                          dev,
                          std::chrono::duration_cast<std::chrono::seconds>(
                              now - it->second).count(),

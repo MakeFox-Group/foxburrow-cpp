@@ -823,7 +823,18 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                                  dev.str(), family ? family : "?",
                                  stage ? stage : "?",
                                  (room_ask - structural) >> 20);
-                    (void)torch_card(dev.index(), sc->job, sc->op_tag);
+                    bool torch_denied = false;
+                    (void)torch_card(dev.index(), sc->job, sc->op_tag,
+                                     &torch_denied);
+                    // A cooldown denial must not burn the futility stamp —
+                    // no torch ran, and the stale stamp made this stage's
+                    // next same-progress request falsely futile for as long
+                    // as its counters stood still (gate #5 re-check).
+                    if (torch_denied)
+                        TorchLedger::instance().cancel(
+                            dev.index(), sc->job, sc->stage,
+                            {sc->live->oom_attempts(),
+                             sc->live->requeue_count()});
                     VideoPreemption::instance().disarm(dev.index());
                     (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
                     (void)evict_unpinned_for(card, room_ask, keep);

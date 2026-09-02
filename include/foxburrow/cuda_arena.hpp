@@ -1105,6 +1105,10 @@ public:
     // precisely the shape this burrow keeps returning to users. Correlating log
     // timestamps could not settle it; this can.
     [[nodiscard]] std::uint64_t tenant_generation(const std::string& tenant) const noexcept;
+    // By SPAN BASE, not name (r6 ARF-3): names are not identities — two
+    // slots can carry one name mid-race, and a first-match name scan can
+    // answer for the wrong slot. The base names exactly one slot.
+    [[nodiscard]] std::uint64_t generation_at(std::uintptr_t base) const noexcept;
 
     // Returns the SPAN BASE of the slot that took the pin; 0 for a band pin.
     // NAME IS NOT AN IDENTITY. A slot can be RENAMED under a live pin (the

@@ -180,8 +180,12 @@ inline void allocate_storage_on(torch::nn::Module& m,
                     // "REFILL X -> Y" alone cannot tell you whether anything
                     // was mid-read, and correlating bare timestamps against
                     // stage windows is what failed to settle it tonight.
-                    // Both figures are REAL: before captured pre-forget,
-                    // after read back off the slot the commit just stamped.
+                    // Both figures are REAL (r6 ARF-3/ARF-4): before is
+                    // captured after forget_label granted but before the
+                    // commit (no unload hook touches the slot table, so the
+                    // gen cannot move in between); after is read by SPAN
+                    // BASE off the very slot the commit stamped — a name
+                    // scan could answer for a same-named sibling.
                     if (refill_pending)
                         spdlog::info("[fb-slot] dev={} lane={} key=0x{:x} REFILL "
                                      "{} -> {} ({} MiB, no allocation, gen {} -> {})",
@@ -189,16 +193,23 @@ inline void allocate_storage_on(torch::nn::Module& m,
                                      plan->must_evict, tenant,
                                      plan->slot_bytes >> 20,
                                      refill_gen_before,
-                                     arena->tenant_generation(tenant));
+                                     arena->generation_at(plan->base));
                     spdlog::debug("[fb-slot] dev={} key=0x{:x} base=+0x{:x} cap={}MiB "
                                   "n={} tenant={}{}",
                                   dev.index(), plan->key, plan->base,
                                   plan->slot_bytes >> 20, lay.tensor_count, tenant,
                                   plan->resident ? " (already resident)" : "");
                 } else if (may_fill) {
+                    // NAME THE DISPLACED TENANT (r6 ARF-1): forget_label
+                    // already GRANTED above — its row is gone and its slot
+                    // orphaned until the absent-row reclaim finds it. This
+                    // line is the only place in the process that can say so.
                     spdlog::info("[fb-slot] dev={} key=0x{:x} '{}' commit "
-                                 "refused — loading via the band path",
-                                 dev.index(), plan->key, tenant);
+                                 "refused — loading via the band path"
+                                 " (displaced '{}' already forgotten)",
+                                 dev.index(), plan->key, tenant,
+                                 plan->must_evict.empty() ? "-"
+                                                          : plan->must_evict);
                 }
             }
         }
@@ -314,10 +325,13 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
                          "(evicted '{}')", dev.index(), tenant, total_bytes >> 20,
                          plan->must_evict.empty() ? "-" : plan->must_evict);
         } else {
-            // Truthful on refusal (r4 F3-CALLER-BLIND): no guard, no slot
-            // claim — the load proceeds per-tensor in the band.
+            // Truthful on refusal (r4 F3-CALLER-BLIND, r6 ARF-1): no guard,
+            // no slot claim — the load proceeds per-tensor in the band, and
+            // the tenant this plan already displaced is named.
             spdlog::info("[weight-fill] dev={} '{}' commit refused — "
-                         "per-tensor band fallback", dev.index(), tenant);
+                         "per-tensor band fallback (displaced '{}')",
+                         dev.index(), tenant,
+                         plan->must_evict.empty() ? "-" : plan->must_evict);
         }
     }
     return g;

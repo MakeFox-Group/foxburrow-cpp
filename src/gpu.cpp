@@ -29,7 +29,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <limits>
 #include <exception>
 #include <cstdlib>
 #include <fstream>
@@ -1520,7 +1519,16 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
             if (e.tenant == tenant) { survivor = true; break; }
         if (!survivor)
             if (auto* a = arena(); a != nullptr)
-                (void)a->evict_tenant_exact(tenant, *ident);
+                if (!a->evict_tenant_exact(tenant, *ident))
+                    // Veto or identity mismatch — bytes stay credited (the
+                    // row's unload hook DID free them; the surviving slot
+                    // belongs to whoever re-stamped it — r6 ARF-2: do NOT
+                    // zero the credit here), but say the slot outlived its
+                    // row so a wedge is visible the moment it forms.
+                    spdlog::warn("[residency] dev={} tenant '{}' exact slot "
+                                 "release skipped (mid-fill veto or the slot "
+                                 "was re-stamped) — slot outlives the row",
+                                 device().index(), tenant);
     }
     return bytes;
 }

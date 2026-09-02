@@ -1724,6 +1724,14 @@ std::uint64_t Arena::tenant_generation(const std::string& tenant) const noexcept
     return 0;
 }
 
+std::uint64_t Arena::generation_at(std::uintptr_t base) const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& sl : slots_)
+        if (sl.span().base == base) return sl.generation();
+    return 0;
+}
+
 std::uintptr_t Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
     if (!carved() || tenant.empty()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
@@ -1933,8 +1941,9 @@ bool Arena::evict_tenant(const std::string& tenant,
             // layout by design, and the key-scoped veto refused idle
             // tenants in sibling slots.
             // Belt (r3 chief, scoped r4 BLOCK-2, described honestly r5
-            // ID-6): plan_fill marks NEITHER map — both are written only at
-            // commit_fill — so the plan→commit window is covered by neither
+            // ID-6): plan_fill marks NEITHER map — both are marked only at
+            // commit_fill and cleared only at end_fill — so the
+            // plan→commit window is covered by neither
             // clause; commit_fill's own double-commit refusal is what
             // guards it. What the key clause adds is a wider heuristic: a
             // fresh, never-pinned slot whose LAYOUT someone is mid-filling

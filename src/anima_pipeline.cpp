@@ -1775,6 +1775,14 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
 torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
                                               const torch::Tensor& x_final) {
     torch::NoGradGuard ng;
+    // Same D2 shape as SDXL's HandleScope: the release at the tail was a
+    // bare statement on the success path, so a throw mid-decode left this
+    // manager strong-holding the VAE and its tenant declining eviction.
+    // Idempotent — the tail release stays for its early-free semantics.
+    struct VaeHandleGuard {
+        AnimaPipeline* p;
+        ~VaeHandleGuard() { try { p->release_vae_handle(); } catch (...) {} }
+    } _vg{this};
     auto vae = load_vae();
     SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device,
                              SharedModuleGuard::Mode::Shared);

@@ -148,6 +148,7 @@ std::size_t torch_card(int dev, const JobId& own_job,
     // nothing here sleeps waiting for them (R1).
     auto& card = Gpus::instance().card(dev);
     std::size_t freed = 0;
+    std::size_t rows_gone = 0, rows_declined = 0;
     if (card.has_residency()) {
         for (const auto& s : card.residency_snapshot()) {
             // Strip POLICY pins with the policy flag so the slot's
@@ -157,21 +158,43 @@ std::size_t torch_card(int dev, const JobId& own_job,
             // them, killed peers' pins lift at their P1 boundary, and the
             // caller's retry sweep reclaims those bytes the moment they free.
             if (s.policy_pinned) card.pin_model(s.token, false, /*policy=*/true);
-            freed += card.unload_model(s.token);
+            const std::size_t got = card.unload_model(s.token);
+            freed += got;
+            if (got > 0) ++rows_gone; else ++rows_declined;
         }
     }
-    // Pools/stock/caches to the driver — the flush half of "reset". Full
-    // software teardown, NEVER cudaDeviceReset (daemon-fatal under libtorch).
+    // REAP THE SLOTS THE STRIP JUST EMPTIED (root-cause D6). unload_model /
+    // evict_tenant release a slot's TENANT; the span stays until a reap
+    // vacates it, so without this the bytes the torch just freed were
+    // invisible to admissible_bytes() and to idle_bytes() below — the flush
+    // that follows then reported nothing to yield. make_room reaps after
+    // every eviction for exactly this reason; the torch was the one reclaim
+    // site that did not.
+    if (auto* ar = fb::FbCudaAllocator::instance().arena(dev))
+        (void)ar->reap_free_slots();
+    // Stock/caches to the driver — the flush half of "reset". Full software
+    // teardown, NEVER cudaDeviceReset (daemon-fatal under libtorch).
+    //
+    // NO BLANKET YIELD (D6): yield_to_driver stays the demand-driven rescue
+    // for out-of-arena consumers (NVENC, cuBLAS/cuDNN, cubin loads) on the
+    // path that measures a foreign shortfall. Firing it here decommitted the
+    // granules this torch just recovered and handed them to the driver, so
+    // the accepted work the torch exists to seat had to RE-COMMIT them —
+    // 81,388 MiB donated across 18 torch-timestamped yields on a 32 GiB
+    // card during the 2026-09-01 canary, while 3-25 MiB asks were refused.
     try {
         fb::FbCudaAllocator::instance().emptyStockCache();
-        if (auto* ar = fb::FbCudaAllocator::instance().arena(dev))
-            (void)ar->yield_to_driver(ar->idle_bytes());   // ALL idle, computed
     } catch (const std::exception& e) {
         spdlog::error("[torch] dev={} flush failed: {}", dev, e.what());
     }
+    // Self-reporting (fix 8c): "0 MiB residency dropped" was the single most
+    // misleading line of the canary incident — it reads as "the table was
+    // empty" when it meant "every row refused". Name the split.
     spdlog::warn("[torch] dev={} TORCHED: {} peer(s) killed, {:.0f} MiB "
-                 "residency dropped — the accepted work runs next",
-                 dev, killed, freed / (1024.0 * 1024.0));
+                 "residency dropped ({} row(s) gone, {} DECLINED) — the "
+                 "accepted work runs next",
+                 dev, killed, freed / (1024.0 * 1024.0),
+                 rows_gone, rows_declined);
     return freed;
 }
 

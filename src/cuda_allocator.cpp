@@ -299,15 +299,24 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     std::size_t fr = 0, tot = 0;
     if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { fr = 0; cudaGetLastError(); }
     const auto st = a->space_stats();
+    // admissible/vacant_backed named on every refusal (fix 8a): four of the
+    // six gate terms were invisible during the canary storm, and the phantom
+    // credit could not be seen from any single line. idle=0 with
+    // admissible>0 on the same line is the D1 signature — it must never
+    // appear again, and if it does this line proves it in one grep.
     spdlog::warn("[fb-oom] dev={} lane={} lifetime={} ask={} MiB REFUSED — "
                  "budget={} MiB live={} MiB committed={} MiB (idle {} MiB) "
                  "pool={} MiB pending={} MiB servable_now={} MiB "
-                 "driver_free={} MiB. {}",
+                 "admissible={} MiB vacant_backed={} MiB stash={} MiB "
+                 "squeeze={} MiB driver_free={} MiB. {}",
                  dev, current_lane(), lifetime_name(lt), n >> 20,
                  st.budget >> 20, st.va_live >> 20, st.committed >> 20,
                  st.committed_idle >> 20, st.pool_held >> 20,
                  a->pending_free_bytes() >> 20,
-                 a->max_contiguous_bytes() >> 20, fr >> 20, a->occupancy());
+                 a->max_contiguous_bytes() >> 20,
+                 a->admissible_bytes() >> 20, st.vacant_backed >> 20,
+                 st.stash >> 20, st.budget_squeeze >> 20,
+                 fr >> 20, a->occupancy());
     (void)fb_alloc;
     // Fire every attached observer BEFORE the throw (2.5.e): the reactive
     // OOM strategy hangs off this callback. attachOutOfMemoryObserver keeps

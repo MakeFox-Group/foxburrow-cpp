@@ -639,7 +639,9 @@ Arena::LayoutView Arena::layout_view() const {
             st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
         v.admissible = (eff > st.va_live + pending_bytes_
                           ? eff - st.va_live - pending_bytes_ : 0)
-                     + vacant_bytes_;   // vacant spans: harvestable, no ladder
+                     + std::min(vacant_bytes_, st.vacant_backed);
+                       // vacant spans: only what is STILL BACKED (lockstep
+                       // with admissible_bytes — the phantom-credit fix)
     }
     v.pending_free = pending_bytes_;
     v.poisoned     = poisoned_bytes_ + st.quarantined;
@@ -1950,9 +1952,10 @@ std::size_t Arena::would_need(std::size_t bytes) const noexcept {
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
     const std::size_t have = (effwn > st.va_live + pending_bytes_
                                  ? effwn - st.va_live - pending_bytes_ : 0)
-                           + vacant_bytes_;   // lockstep with admissible_bytes
-                                              // (squeeze subtraction included,
-                                              // audit C10)
+                           + std::min(vacant_bytes_, st.vacant_backed);
+                                              // lockstep with admissible_bytes
+                                              // (squeeze + phantom-credit
+                                              // derivation both included)
     if (bytes <= have) return 0;
     const std::size_t deficit = bytes - have;
 
@@ -2596,7 +2599,19 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // idle-committed harvest fodder: a new allocation CAN get them without
     // any eviction-ladder action. Not crediting them would re-freeze the
     // `admissible >= bytes` break the 5090 eight-evictions bug was about.
-    return base + vacant_bytes_;
+    //
+    // DERIVED, NOT TRACKED (root-cause D1, the phantom credit that disarmed
+    // every ladder rung on the 2026-09-01 canary): vacant_bytes_ is the
+    // arena's own count of vacated slot span — incremented at vacate,
+    // decremented only at slot reuse/destroy, NEVER when
+    // VmmSpace::harvest_idle_locked_ takes the backing out from under a
+    // vacant span, which it is entitled to do and does not report. With
+    // va_live > budget, base was 0 and this function returned pure
+    // vacant_bytes_: 24582 MiB of nothing while committed_idle read 0,
+    // a 46x over-report gating make_room, the eviction market, and the
+    // dispatcher shed all at once. Credit only what the space says is
+    // STILL RECLAIMABLE; min() keeps the arena's own bound.
+    return base + std::min(vacant_bytes_, st.vacant_backed);
 }
 
 std::size_t Arena::max_contiguous_bytes() const noexcept {

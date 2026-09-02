@@ -344,6 +344,13 @@ public:
 
     // Retire the residency entry naming `tenant`. Returns how many were retired.
     std::size_t retire_tenant(const std::string& tenant);
+    // ABSENT is NOT a decline (root-cause D3, the orphan veto). "No live row
+    // names this tenant" means nothing in the process has a record of those
+    // bytes: no tenancy, therefore no unload hook, therefore nothing
+    // forwarding through the slot. Reporting it as a decline is what made an
+    // orphaned slot unreclaimable by every rung for the life of the process.
+    enum class RowRelease { gone, declined, absent };
+    RowRelease release_tenant_row(const std::string& tenant);
 
     // Evict any OTHER video engine's warm-resident DiT from this card before a
     // video DiT loads. The video:1 per-card group cap guarantees no other video
@@ -692,6 +699,12 @@ public:
     void                record_error();
 
 private:
+    // THE RETIREMENT INVARIANT (D3): row retirement implies span vacation.
+    // Every path that ends a residency row funnels through here. Returns the
+    // row's bytes (0 on decline or absent); *forgot distinguishes a granted
+    // retirement from a decline for callers that need the tri-state.
+    std::size_t retire_row_and_vacate_(TenantId t, bool* forgot = nullptr);
+
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<std::int64_t> last_video_ms_{0};    // steady-clock ms of last video stage on this card (video-mode dwell)

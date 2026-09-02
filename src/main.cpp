@@ -2098,16 +2098,34 @@ int main(int argc, char** argv) {
             for (std::size_t i = 0; i < gpus.card_count(); ++i) {
                 auto& card = gpus.card(static_cast<int>(i));
                 if (card.cuda_index() != device) continue;
-                // Zero means the owner declined (still being forwarded through)
-                // or there was no such tenancy. Either way the bytes are not
-                // ours, and the caller must not reuse the slot.
-                const std::size_t n = card.retire_tenant(tenant);
-                if (n > 0) {
-                    spdlog::debug("[fb-slot] dev={} retired {} residency entr{} for "
-                                  "displaced tenant {}",
-                                  device, n, n == 1 ? "y" : "ies", tenant);
+                // DECLINED and ABSENT are NOT the same thing (root-cause D3).
+                // Declined = a live module still points into the bytes; the
+                // caller must not touch them. Absent = nothing in the process
+                // has any record of them — no tenancy, no unload hook,
+                // nothing forwarding — and vetoing that case made an orphaned
+                // slot unreclaimable by EVERY rung (plan_reclaim exists
+                // precisely to find these; this hook was killing its answer)
+                // for the life of the process.
+                switch (card.release_tenant_row(tenant)) {
+                case foxburrow::Gpu::RowRelease::gone:
+                    spdlog::debug("[fb-slot] dev={} retired residency row for "
+                                  "displaced tenant {}", device, tenant);
+                    return true;
+                case foxburrow::Gpu::RowRelease::absent:
+                    // ORPHANED SLOT. Nothing holds these bytes; let the caller
+                    // reclaim. The slot's own pin count and fresh_unpinned()
+                    // guards still apply inside plan_reclaim and evict_tenant
+                    // — this does not bypass them. Fix 3 should make this
+                    // line NEVER fire; if it does, Fix 3 has a hole and this
+                    // names it.
+                    spdlog::warn("[fb-slot] dev={} ORPHAN slot tenant '{}' has "
+                                 "no residency row — reclaiming",
+                                 device, tenant);
+                    return true;
+                case foxburrow::Gpu::RowRelease::declined:
+                    return false;
                 }
-                return n > 0;
+                return false;
             }
             return false;
         });

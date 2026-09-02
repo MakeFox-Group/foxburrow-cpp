@@ -437,6 +437,14 @@ public:
         std::size_t va_largest_free   = 0;
         std::size_t committed         = 0;   // MAPPED granule bytes
         std::size_t committed_idle    = 0;   // MAPPED, ref==0 (lazy-decommit LRU)
+        // Bytes under VACATED spans that reclaim_span would still accept:
+        // every granule mapped and un-quarantined, whole-span, matching
+        // reclaim_span's all-or-nothing Pass 1 exactly. A vacant span whose
+        // backing a harvester already took contributes ZERO — the whole
+        // point: the arena's vacant_bytes_ counter cannot see a harvest and
+        // advertised 24582 MiB of nothing on the 2026-09-01 canary while
+        // committed_idle read 0 (the phantom credit, root-cause D1).
+        std::size_t vacant_backed     = 0;
         std::size_t va_live_peak      = 0;   // high-water of va_live
         std::size_t committed_peak    = 0;   // high-water of committed
         std::size_t reserved_peak     = 0;   // high-water of committed + pool_held

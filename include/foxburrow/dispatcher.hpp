@@ -435,7 +435,8 @@ private:
         // the peer can't reach). Set by the drop_all_pipelines hook, consumed by THIS
         // lane's own runner thread at its next ensure_pipeline — the only thread allowed
         // to touch these pipeline maps.
-        std::atomic<bool> pending_drop_all{false};
+        // pending_drop_all deleted: declared + read, never written — dead
+        // rescue code (see the dispatcher.cpp note at its former read site).
 
         // ---- Worker health ----
         // The foxburrow scheduler reads `Quarantined` to mask a card from

@@ -579,6 +579,10 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     auto aux_finder_ = aux_finder;
     auto vae_aux_finder_ = vae_aux_finder;
     auto upscaler_aux_finder_ = upscaler_aux_finder;
+    // Handles released on EVERY exit, throws included (D2). The staged
+    // mid-function releases stay — they free bytes earlier on success; this
+    // guarantees the floor.
+    SDXLPipeline::HandleScope _handles{&mgr};
     GenerateParams req = req_in;  // local copy we may patch with auto-detected defaults
     const bool resume_mode = (resume_base_image != nullptr);
 
@@ -3717,6 +3721,9 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // across the forward, released on return (incl. exception unwind). See the
     // matching declaration in sdxl_generate_impl.
     TenancyPins vram_hold;
+    // Handles released on EVERY exit, throws included (D2) — see
+    // SDXLPipeline::HandleScope.
+    SDXLPipeline::HandleScope _handles{&mgr};
 
     // Patch all reqs with auto-detected prediction/zsnr (identical across the
     // batch by can_batch contract; do it once on a representative).
@@ -4247,6 +4254,10 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     if (detect_regional_keywords(req.positive_prompt)) {
         return out;   // fall back
     }
+    // Handles released on EVERY exit (D2): the old release at the tail sat
+    // AFTER the NonFiniteConditioning throw, so every tripwire hit leaked
+    // the CLIP handles and wedged the tenant against eviction.
+    SDXLPipeline::HandleScope _handles{this};
     auto vram_hold = (*this).ensure_vram_for_stage(
         sdxl_clip_activation_reservation((*this), /*batch=*/1),
         {ComponentKind::CLIP_L, ComponentKind::CLIP_G});

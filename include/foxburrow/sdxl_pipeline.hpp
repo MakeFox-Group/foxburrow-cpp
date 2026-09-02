@@ -182,6 +182,36 @@ public:
     // component during a forward, and that is the correct guard.
     void release_clip_handles();
 
+    // STAGE-LIFETIME HANDLE SCOPE (root-cause D2). The releases below are
+    // correct and stay where they are: releasing CLIP before the denoise
+    // reservation and the UNet before the decode reservation is what makes
+    // those bytes evictable at the moment the deficit exists. What was
+    // missing is that they were BARE STATEMENTS on success paths only, so
+    // any unwind out of the stage (CancelledSignal from a torch's peer-kill,
+    // c10::OutOfMemoryError, the empty-ModuleHolder throw) left this manager
+    // strong-holding the module. holders_on() then read > 0, the tenancy's
+    // unload hook DECLINED — and a decline is authoritative — so the
+    // eviction market, make_room, the OOM hard-evict, and torch itself all
+    // freed 0 MiB on that tenant until the next SUCCESSFUL generate through
+    // this cached pipeline (observed wedges of 11-72s; one tenant declined
+    // 18x across 13 incoming loads; 20 GiB unevictable at the canary
+    // terminal). Both releases are idempotent; this only guarantees they
+    // run on every exit.
+    struct HandleScope {
+        SDXLPipeline* p;
+        explicit HandleScope(SDXLPipeline* pp) noexcept : p(pp) {}
+        HandleScope(const HandleScope&) = delete;
+        HandleScope& operator=(const HandleScope&) = delete;
+        ~HandleScope() noexcept {
+            if (p == nullptr) return;
+            try {
+                p->release_unet_handle();
+                p->release_clip_handles();
+                p->release_load_pins();
+            } catch (...) {}
+        }
+    };
+
     // Drop THIS manager's strong handle on the UNet without asking the store to
     // drop the module: it stays resident (next use is a hit) but becomes
     // genuinely evictable. Mandatory now that the UNet is a content-addressed

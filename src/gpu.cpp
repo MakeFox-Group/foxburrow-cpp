@@ -237,7 +237,27 @@ std::vector<ResidentComponent> Gpu::residency_snapshot() const {
 // cascade to escalate through.
 
 std::size_t Gpu::retire_tenant(const std::string& tenant) {
-    return residency_of(device().index()).forget_label(tenant) ? 1 : 0;
+    return release_tenant_row(tenant) == RowRelease::gone ? 1 : 0;
+}
+
+Gpu::RowRelease Gpu::release_tenant_row(const std::string& tenant) {
+    auto& r = residency_of(device().index());
+    TenantId t = kNoTenant;
+    for (const auto& e : r.snapshot()) {
+        // Exact tenant match first (forget_label's rule); rows that never
+        // populated e.tenant (audit A7: some CLIP paths) fall back to the
+        // derived key so they are reachable rather than misread as absent.
+        if (e.tenant == tenant
+            || (e.tenant.empty()
+                && component_tenant(e.label, e.subkind) == tenant)) {
+            t = e.token;
+            break;
+        }
+    }
+    if (t == kNoTenant) return RowRelease::absent;
+    bool forgot = false;
+    (void)retire_row_and_vacate_(t, &forgot);
+    return forgot ? RowRelease::gone : RowRelease::declined;
 }
 
 std::size_t Gpu::evict_foreign_video_dits(const std::string& keep_subkind) {
@@ -445,7 +465,8 @@ TenantId Gpu::register_model(ComponentTenancy e) {
 }
 
 void Gpu::forget_model(TenantId t) {
-    (void)residency_of(device().index()).forget(t);
+    // Retirement invariant (D3): row retirement implies span vacation.
+    (void)retire_row_and_vacate_(t);
 }
 
 // Both stage-entry helpers used to do the same three things: compute a byte
@@ -832,13 +853,25 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                 fit.ceiling > fit.stage_pinned_bytes
                     ? fit.ceiling - fit.stage_pinned_bytes : 0;
             bool torched = false;
-            if (structural < room_ask) {
-                // R2 (owner ruling): a structural shortfall here is pinned
-                // slot bytes — the one thing reclaim provably cannot touch
-                // and EXACTLY what a torch removes (the measured incident was
-                // a leaked 4898 MiB slot pin livelocking 154 h3 reserves).
-                // Torch once, progress-guarded by the ledger, re-measure;
-                // only then is refusal honest physics.
+            // TORCH ONLY WHAT A TORCH CAN MOVE (root-cause D4). torch_card
+            // strips POLICY pins and kills peer JOBS; stage pins of
+            // surviving jobs are declined by forget()'s pins>0 test, and our
+            // own stage's pins it cannot touch at all. When the ceiling
+            // ALONE covers the ask — i.e. the only thing short is
+            // stage_pinned_bytes — a torch provably cannot change either
+            // term of this trigger, and firing it is guaranteed futile
+            // before the call (glucose 2026-08-31 21:05: TEN byte-identical
+            // refusals, pinned=5058 invariant across all ten, 21 GiB
+            // driver-free, ten futile torches). The old comment claiming
+            // "pinned slot bytes are EXACTLY what a torch removes" was false
+            // against torch.cpp's strip. Reassign instead: stage pins lift
+            // at their owners' P1 boundaries. The leaked-pin incident the
+            // old comment cited is now prevented at the source (HandleScope,
+            // D2) rather than burned off with a card reset.
+            const bool torch_can_help = fit.ceiling < room_ask;
+            if (structural < room_ask && torch_can_help) {
+                // R2 (owner ruling): torch once, progress-guarded by the
+                // ledger, re-measure; only then is refusal honest physics.
                 if (const auto* sc = current_stage_ctx();
                     sc != nullptr && sc->live != nullptr
                     && TorchLedger::instance().request(
@@ -876,13 +909,14 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
             if (structural < room_ask) {
                 spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} MiB, "
                              "{} MiB structurally admissible (ceiling={} "
-                             "pinned={} free-now={} torched={}). {}",
+                             "pinned={} free-now={} torched={} "
+                             "torch_can_help={}). {}",
                              dev.str(), family ? family : "?",
                              stage ? stage : "?", room_ask >> 20,
                              structural >> 20, fit.ceiling >> 20,
                              fit.immovable_bytes >> 20,
                              card.available_bytes() >> 20, torched,
-                             ar->occupancy());
+                             torch_can_help, ar->occupancy());
                 // OOM-WORDED so the runner's is_oom substring classifier
                 // routes it to reassign, exactly as anima_pipeline does.
                 throw std::runtime_error(
@@ -1364,32 +1398,58 @@ void Gpu::pin_model(TenantId t, bool pinned, bool policy) {
     }
 }
 
-std::size_t Gpu::unload_model(TenantId t) {
-    // forget() runs the tenancy's unload hook, which is what actually drops the
-    // owner's module and releases the tensors. That ordering is load-bearing:
-    // the bytes must not be reused until the module referencing them is gone.
+// THE RETIREMENT INVARIANT (root-cause D3). A residency row and an arena
+// slot are two records of ONE tenancy; retiring the row without vacating the
+// span leaves an orphan that no evictor can reach (plan_reclaim names it,
+// main.cpp's evict hook used to veto it, reap keeps it because
+// sl.occupied()). Every path that ends a row goes through here so no caller
+// can forget — the old spelling had three divergent implementations, two of
+// which (forget_model, retire_tenant) never vacated at all, and this one
+// recomputed component_tenant(label, subkind) instead of using e.tenant, the
+// field residency.hpp declares to be THE matching key and which the fp8 UNet
+// sets explicitly ("unet-fp8:<ckpt>") — recomputing evicted a name no slot
+// carries and orphaned a 4.9 GiB span per fp8 unload.
+std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
+    if (forgot) *forgot = false;
     auto& r = residency_of(device().index());
-    const auto snap = r.snapshot();
     std::size_t bytes = 0;
     std::string tenant;
-    for (const auto& e : snap)
-        if (e.token == t) { bytes = e.bytes; tenant = component_tenant(e.label, e.subkind); break; }
-    if (!r.forget(t)) return 0;
-    // RELEASE THE ARENA SLOT the dropped module was filling. forget() drops the
-    // module but leaves the WeightSlot occupied (tenant_ still set), so reap_free_slots
-    // keeps it and its span never returns to the band -- a slot-backed model (H3/LTX
-    // DiT, SDXL components) evicted through ANY path other than the allocator's own
-    // reclaim (LRU cache, drain/reclaim, foreign-DiT eviction, the SDXL/VAE owners)
-    // orphans its slot, which then clogs the weights band and spills the next DiT
-    // into the middle (run261 cold-start: slots=3 (17008MiB) with only 12031 named,
-    // "0 MiB of slot span returned"). Only the two cuda_allocator reclaim sites paired
-    // forget() with evict_tenant(); doing it here fixes every caller at once. Safe:
-    // forget() only GRANTED (returned true) because the unload hook saw holders_on()==0,
-    // so no lane is forwarding through the slot -- and evict_tenant is a no-op for a
-    // band-backed tenant with no slot. The freed span returns on the next reap.
+    for (const auto& e : r.snapshot())
+        if (e.token == t) {
+            bytes = e.bytes;
+            tenant = !e.tenant.empty()
+                         ? e.tenant
+                         : component_tenant(e.label, e.subkind);
+            break;
+        }
+    if (!r.forget(t)) {
+        // Self-reporting (fix 8b): an unevictable tenant was previously
+        // indistinguishable from "nothing there". Rate-limited per call
+        // site by the 2s inventory limiter downstream; this line names the
+        // decline every time so the wedge is visible the moment it forms.
+        if (!tenant.empty())
+            spdlog::warn("[residency] dev={} tenant '{}' DECLINED retirement "
+                         "(live holders still reference the module) — bytes "
+                         "unevictable until the holder releases",
+                         device().index(), tenant);
+        return 0;
+    }
+    // forget() only granted because the unload hook saw holders_on()==0, so
+    // no lane is forwarding through the slot; evict_tenant is a no-op for a
+    // band-backed tenant with no slot. The freed span returns on the next
+    // reap.
+    if (forgot) *forgot = true;
     if (!tenant.empty())
         if (auto* a = arena(); a != nullptr) (void)a->evict_tenant(tenant);
     return bytes;
+}
+
+std::size_t Gpu::unload_model(TenantId t) {
+    // forget() (inside the helper) runs the tenancy's unload hook, which is
+    // what actually drops the owner's module and releases the tensors. That
+    // ordering is load-bearing: the bytes must not be reused until the
+    // module referencing them is gone.
+    return retire_row_and_vacate_(t);
 }
 
 

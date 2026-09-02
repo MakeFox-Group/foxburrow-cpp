@@ -1970,6 +1970,28 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     }
     st.committed_idle = idle;
     st.pinned         = pinned;
+    // vacant_backed: reclaim_span Pass 1, verbatim, per vacant span. Any
+    // divergence from that predicate re-opens the phantom credit in a new
+    // spelling. Cost: |vacant_spans_| is one entry per vacant slot; the
+    // granule sweep above already walks every granule, so this is strictly
+    // cheaper than what the function does today, under the same mu_ hold.
+    std::size_t vbacked = 0;
+    for (const std::uintptr_t base : vacant_spans_) {
+        const auto lit = live_spans_.find(base);
+        if (lit == live_spans_.end()) continue;
+        const std::uintptr_t lo = base & ~(gran_ - 1);
+        const std::uintptr_t hi = align_up_(base + lit->second, gran_);
+        bool all_backed = true;
+        for (std::uintptr_t g = lo; g < hi && all_backed; g += gran_) {
+            const long gi = gindex_(g);
+            if (gi < 0) { all_backed = false; break; }
+            const Granule& gr = granules_[static_cast<std::size_t>(gi)];
+            if (gr.state != GState::mapped || gr.quarantined)
+                all_backed = false;
+        }
+        if (all_backed) vbacked += lit->second;
+    }
+    st.vacant_backed = vbacked;
     std::size_t largest = 0;
     for (const auto& [addr, fb] : free_by_addr_) largest = std::max(largest, fb.bytes);
     st.va_largest_free = largest;
@@ -1979,11 +2001,25 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
 
 std::size_t VmmSpace::servable_now() const noexcept {
     const Stats st = stats();
+    // The SAME six terms alloc() spends against: effective budget (budget
+    // minus squeeze), committed, in_flight, pool, stash_outstanding,
+    // harvest_inflight. This function predates the squeeze retrofit that
+    // landed on admissible_bytes/would_need/max_admissible/layout_view and
+    // was the only sibling missed, so it over-reported by exactly the
+    // squeeze — 528 MiB advertised against 16 MiB obtainable on the
+    // 2026-09-01 canary, next to a 25 MiB ask being refused. Not cosmetic:
+    // max_contiguous_bytes() returns this verbatim to every tile and batch
+    // sizer, and the squeeze is largest precisely when the card is tightest
+    // (root-cause D5). harvest_inflight_ is an atomic read AFTER stats()
+    // released mu_ — no lock added (audit A4).
+    const std::size_t eff =
+        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
+    const std::size_t spoken_for =
+        st.committed + st.pool_held + st.in_flight + st.stash
+      + harvest_inflight_.load(std::memory_order_relaxed);
     const std::size_t physical =
         st.committed_idle + st.pool_held +
-        (st.budget > st.committed + st.pool_held + st.in_flight
-             ? st.budget - st.committed - st.pool_held - st.in_flight
-             : 0);
+        (eff > spoken_for ? eff - spoken_for : 0);
     return std::min(st.va_largest_free, physical);
 }
 

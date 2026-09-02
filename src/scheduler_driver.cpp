@@ -438,30 +438,10 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
             // charge moved here with a previous stage) is excluded: charging
             // it in `used` while `need` charges the job again would bill one
             // job w+2ws.
-            std::set<std::string> fam_credited;
             for (const auto& [f, m] : card.committed_slots(pj->id())) {
                 const std::string key = m.empty() ? f : m;
                 if (distinct.insert(key).second) {
-                    std::size_t charge =
-                        foxburrow::planner_family_working_set(dev, f.c_str());
-                    // The ceiling already lost this family's policy-pinned
-                    // weights (planner_discounted_ceiling); its committed
-                    // job must not pay for them again. Credited once per
-                    // family, never below the measured workspace.
-                    if (fam_credited.insert(f).second) {
-                        const std::size_t pf = card.policy_pinned_bytes(f);
-                        if (pf > 0) {
-                            const auto fm =
-                                foxburrow::planner_measured_working_set(
-                                    dev, f.c_str());
-                            const std::size_t fl =
-                                fm.samples >= foxburrow::kWsMinSamples
-                                    ? std::min(charge, fm.workspace_bytes)
-                                    : 0;
-                            charge -= std::min(pf, charge - fl);
-                        }
-                    }
-                    used += charge;
+                    used += foxburrow::planner_family_working_set(dev, f.c_str());
                 } else {
                     // SECOND JOB OF A MODEL SHARES WEIGHTS, NOT WORKSPACE
                     // (2026-09-02, sucrose grind): same-model jobs used to
@@ -522,21 +502,6 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                 floor_ws = std::min(need, mm.workspace_bytes);
                 credit = std::min(warm, need - floor_ws);
                 need -= credit;
-            }
-            // PINNED-FAMILY CREDIT mirrors the ceiling subtraction: a job of
-            // a family whose weights are policy-pinned here (the video set)
-            // must not be charged those weights against a ceiling that
-            // already lost them — without this, video could never admit
-            // onto its own pinned card. Floored at the measured workspace;
-            // disjoint from the warm credit (pinned DiTs carry constant
-            // labels a job's model label never equals).
-            if (need > 0 && !fam_credited.count(fam)
-                && mm.samples >= foxburrow::kWsMinSamples) {
-                const std::size_t pf = card.policy_pinned_bytes(fam);
-                if (pf > 0) {
-                    const std::size_t fl = std::min(need, mm.workspace_bytes);
-                    need -= std::min(pf, need - fl);
-                }
             }
             if (used + need > ceil) {
                 // JOB ID + DECOMPOSITION. Without the id this line cannot be

@@ -506,8 +506,14 @@ void log_vram_inventory(int device, const char* why) {
               });
 
     std::size_t named = 0;
-    spdlog::warn("[vram-inventory] dev={} ({}) — {} named resident component(s):",
-                 device, why, snap.size());
+    // Diagnostic first (r-pc audit): the measured policy-pinned total, so
+    // any future admission term that wants to subtract "pinned weights" is
+    // sized from a number the log has already shown to be what it is —
+    // only the tagger/upscaler/bgremover caches can mint the flag today.
+    spdlog::warn("[vram-inventory] dev={} ({}) — {} named resident "
+                 "component(s), policy-pinned total {} MiB:",
+                 device, why, snap.size(),
+                 card.policy_pinned_bytes(std::string{}) >> 20);
     for (const auto& s : snap) {
         named += s.bytes;
         spdlog::warn("[vram-inventory]   {:>8.0f} MiB  {}{}{} idle={:.0f}s",

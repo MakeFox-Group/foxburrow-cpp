@@ -695,17 +695,23 @@ std::vector<std::string> Arena::transient_map_lines() const {
     std::lock_guard<std::mutex> lk(mu_);
     // Per-lane live transients (the activation intermediates), aggregated so
     // a stage that mints thousands does not flood the log.
-    struct LaneAgg { std::uint64_t count = 0, total = 0, largest = 0; };
+    // HELD vs PENDING-FREE, split (r-ws B3/ACC-3): "live" used to lump a
+    // stage's working tensors with frees waiting on stream events, which is
+    // exactly the conflation the logical/physical split removed from the
+    // watermark — the inventory says which is which now.
+    struct LaneAgg { std::uint64_t count = 0, held = 0, pending = 0, largest = 0; };
     std::map<std::uint32_t, LaneAgg> per_lane;
     for (const auto& [base, info] : lane_live_) {
         (void)base;
         auto& la = per_lane[info.lane];
-        la.count += 1; la.total += info.bytes;
+        la.count += 1;
+        (info.logical_freed ? la.pending : la.held) += info.bytes;
         la.largest = std::max<std::uint64_t>(la.largest, info.bytes);
     }
     for (const auto& [lane, la] : per_lane)
-        out.push_back("  lane" + std::to_string(lane) + " transient live="
-                      + fmt(la.total) + " (" + std::to_string(la.count) + " blk, largest "
+        out.push_back("  lane" + std::to_string(lane) + " transient held="
+                      + fmt(la.held) + " pending-free=" + fmt(la.pending)
+                      + " (" + std::to_string(la.count) + " blk, largest "
                       + fmt(la.largest) + ")");
     return out;
 }
@@ -2356,7 +2362,6 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     const Span s = *got.span;
     if (lt == Lifetime::Transient && lane < kMaxLanes) {
         lane_live_[s.base] = LaneLive{lane, s.bytes};
-        lane_live_bytes_[lane]    += s.bytes;
         lane_logical_bytes_[lane] += s.bytes;
         // Peak of the LOGICAL series: true concurrent demand, not
         // allocation turnover under settle latency (see lane_watermark).
@@ -2419,6 +2424,11 @@ cudaEvent_t Arena::take_event_locked_() noexcept {
 // on it. release_span is pure bookkeeping under lazy decommit (granule refs
 // drop, granules STAY mapped), so calling it under mu_ is safe and issues
 // zero driver calls.
+void Arena::lane_forget_locked_(std::uintptr_t base) noexcept {
+    logical_release_locked_(base);
+    lane_live_.erase(base);
+}
+
 void Arena::logical_release_locked_(std::uintptr_t base) noexcept {
     auto it = lane_live_.find(base);
     if (it == lane_live_.end() || it->second.logical_freed) return;
@@ -2431,17 +2441,10 @@ void Arena::logical_release_locked_(std::uintptr_t base) noexcept {
 
 void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
     if (g_settle_notify != nullptr) g_settle_notify(device_, base);
-    // Callers that never went through deallocate (rollbacks) reach the
+    // A block that skipped the defer path (no stream uses) reaches the
     // logical decrement here; the flag makes the deallocate-then-settle
     // sequence decrement exactly once.
-    logical_release_locked_(base);
-    if (auto it = lane_live_.find(base); it != lane_live_.end()) {
-        const auto lane = it->second.lane;
-        if (lane < kMaxLanes)
-            lane_live_bytes_[lane] -=
-                std::min(lane_live_bytes_[lane], it->second.bytes);
-        lane_live_.erase(it);
-    }
+    lane_forget_locked_(base);
     (void)space_.release_span(Span{base, 0});
 }
 
@@ -2498,6 +2501,14 @@ std::size_t Arena::drain_pending_locked_(bool block) noexcept {
                         pending_bytes_  -=
                             std::min(pending_bytes_, pit->second.bytes);
                         pending_blocks_.erase(pit);
+                        // The block leaves the pending flow for good, so it
+                        // must leave the lane index too (r-ws B2): its entry
+                        // is already logical_freed, and keeping it would
+                        // inflate the transient-live inventory for process
+                        // life and hide REAL residuals behind the drain
+                        // scan's freed-block skip. Bookkeeping only — the
+                        // span itself stays quarantined (no release_span).
+                        lane_forget_locked_(base);
                     }
                     spdlog::error(
                         "[fb-alloc] dev={} deferred-free event errored ({}): "
@@ -2614,6 +2625,13 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     // a ring entry has nothing to do -- and routing it to a band would hand the
     // band a block it never issued.
     for (const auto& r : rings_) if (r.owns(base)) return true;
+
+    // ALREADY ON ITS WAY OUT (r-ws ACC-5): a second deallocate of a base
+    // parked behind stream events used to fall through to the immediate
+    // path and release a span whose DMA had not retired — and once the VA
+    // was re-served, a late logical_release would debit the NEW occupant.
+    // Handled means handled.
+    if (pending_blocks_.count(base) > 0) return true;
 
     // DEFER if another stream has touched these bytes. The CPU being done with
     // a block says nothing about the copy stream that is still reading it.

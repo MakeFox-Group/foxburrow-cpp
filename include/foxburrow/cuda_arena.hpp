@@ -765,8 +765,8 @@ public:
     // enter the lane index, so peak - live is a real workspace number.
     //
     // LOGICAL, not settle-time (ws contamination, second head): a freed
-    // transient stays in lane_live_bytes_ until its stream events retire,
-    // so the physical peak measures allocation TURNOVER under settle
+    // transient used to stay in the settle-time counter until its stream
+    // events retired, so the peak measured allocation TURNOVER under settle
     // latency — an SDXL denoise loop read as an 18 GiB "workspace" on a
     // card whose true concurrent demand was ~2 GiB, the admission gate
     // charged that p95 per distinct model, every card looked full, and
@@ -1442,11 +1442,17 @@ private:
         bool          logical_freed = false;
     };
     std::unordered_map<std::uintptr_t, LaneLive> lane_live_;
-    std::size_t        lane_live_bytes_[kMaxLanes]{};     // settle-time (physical)
+    // There is deliberately NO settle-time byte counter beside these: the
+    // map (with its per-block logical_freed flag) already answers every
+    // physical question, and the r-ws audit found the old lane_live_bytes_
+    // written twice and read nowhere.
     std::size_t        lane_logical_bytes_[kMaxLanes]{};  // free-issued (watermark feed)
     std::size_t        lane_peak_[kMaxLanes]{};           // peak of LOGICAL
     // Issue-time logical release for the watermark; idempotent per block.
     void logical_release_locked_(std::uintptr_t base) noexcept;
+    // Logical release + drop the lane index entry (bookkeeping only — never
+    // touches the span). The settle path and the quarantine path share it.
+    void lane_forget_locked_(std::uintptr_t base) noexcept;
     // What carve() was last handed. See last_request().
     CarveRequest        last_req_{};
     mutable std::mutex mu_;

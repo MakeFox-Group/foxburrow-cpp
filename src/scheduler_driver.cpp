@@ -437,12 +437,26 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
             std::size_t used = 0;
             for (const auto& [f, m] : card.committed_slots()) {
                 const std::string key = m.empty() ? f : m;
-                if (distinct.insert(key).second)
+                if (distinct.insert(key).second) {
                     used += foxburrow::planner_family_working_set(dev, f.c_str());
+                } else {
+                    // SECOND JOB OF A MODEL SHARES WEIGHTS, NOT WORKSPACE
+                    // (2026-09-02, sucrose grind): same-model jobs used to
+                    // admit FREE, so N sneaks stacked N workspaces onto a
+                    // card charged for one — the card sat at its budget
+                    // wall and every transient ask walked the reclaim
+                    // ladder (18 s decodes on a 5090). Each concurrent job
+                    // is charged its family's measured workspace; the
+                    // weights stay charged once, on the first.
+                    used += foxburrow::planner_measured_working_set(
+                                dev, f.c_str()).workspace_bytes;
+                }
             }
             const std::string mkey = model.empty() ? fam : model;
             std::size_t need =
-                distinct.count(mkey) ? 0
+                distinct.count(mkey)
+                ? foxburrow::planner_measured_working_set(dev, fam.c_str())
+                      .workspace_bytes
                 : foxburrow::planner_family_working_set(dev, fam.c_str());
             // WARM CREDIT (2026-09-02, the duplicated-LOAD storm): a job's
             // commitment MOVES with its stages (recommit_on_take_), so a

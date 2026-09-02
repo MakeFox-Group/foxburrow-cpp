@@ -453,10 +453,9 @@ torch::Tensor sdxl_vae_decode_to_image(
         } catch (const std::exception& pe) {
             // THE TRIPWIRE STAYS ARMED (r-w1 GP-1): a device-side probe
             // failure falls back to a CPU-side probe on a host copy — the
-            // black-render class must never ship unverified. Only if the
-            // host probe ALSO fails does the exception propagate: e11f9a1
-            // classifies it Capacity, a silent re-route, never a user-
-            // fatal cancel.
+            // black-render class must never ship unverified. Two-level
+            // fallback: if the HOST probe also fails, nothing propagates —
+            // the frame ships with the tripwire loudly skipped (r-w1b B2).
             spdlog::warn("vae img: device stats probe failed ({}) — "
                          "probing on host", pe.what());
             // The HOST probe must not be able to kill the job either

@@ -2181,9 +2181,9 @@ void Gpu::start_nvml_probe() {
                         // so the kills were not extra NVENC pressure.
                         //
                         // Same constant the other out-of-arena rescue sites
-                        // already use (video_encoder.cpp, gpu_runner.cpp's
-                        // single OOM-path site) and the same one the yield
-                        // below uses — not a new guess. No stamp, no streak, no
+                        // already use (video_encoder.cpp and gpu_runner.cpp's
+                        // single OOM-path site — both deficit-sized) and the
+                        // same one the yield below uses — not a new guess. No stamp, no streak, no
                         // CAS, no quiescence gate, no ratchet, and bounded by
                         // construction, so nothing can grow over a multi-week
                         // run. A transient co-tenant's squeeze ABOVE 512 MiB
@@ -2374,13 +2374,13 @@ void Gpu::start_nvml_probe() {
                             //
                             // The honest amount is the distance from measured
                             // driver-free up to kDriverRescueBytes — the SAME
-                            // form and the SAME constant the other three
-                            // rescue sites in this process already use
-                            // (video_encoder.cpp:446 is literally
-                            // `yield_to_driver(kDriverRescueBytes - free_b)`;
-                            // gpu_runner.cpp:1176/1273 pass the constant
-                            // whole). No new constant is introduced, and all
-                            // four out-of-arena rescues now agree on the
+                            // form and the SAME constant the other rescue
+                            // sites in this process already use
+                            // (video_encoder.cpp's
+                            // `yield_to_driver(kDriverRescueBytes - free_b)`
+                            // and gpu_runner.cpp's single OOM-path site,
+                            // deficit-sized since r-w1b B1). No new constant,
+                            // and every out-of-arena rescue agrees on the
                             // target.
                             //
                             // Deliberately NOT trim_space's target

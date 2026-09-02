@@ -1098,7 +1098,21 @@ void SchedulerDriver::recommit_on_take_(int lane, const JobId& job) {
     }
     if (fam.empty()) return;   // no family identity — nothing to charge
     if (model.empty()) model = fam;
-    foxburrow::Gpus::instance().lane(lane).card().commit_job(job, 0, fam, model);
+    auto& gpus = foxburrow::Gpus::instance();
+    auto& dst  = gpus.lane(lane).card();
+    dst.commit_job(job, 0, fam, model);
+    // MOVE, never accumulate (owner-visible bounce storm 2026-09-01
+    // evening): leaving the old card's entry in place double-charged the
+    // model on two cards for the job's whole life, inflating every card's
+    // distinct-model sum until the byte gate read "full" fleet-wide and the
+    // accept terminal bounced 4-5%% of peak jobs "refused everywhere". A job
+    // runs on ONE card at a time (the one-active-job hold this function is
+    // called under); its charge lives there and only there.
+    for (std::size_t l = 0; l < gpus.lane_count(); ++l) {
+        auto& c = gpus.lane(static_cast<int>(l)).card();
+        if (c.cuda_index() == dst.cuda_index()) continue;
+        if (c.job_committed(job)) c.release_job(job);
+    }
 }
 
 void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {

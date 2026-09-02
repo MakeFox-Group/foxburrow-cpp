@@ -441,9 +441,38 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                     used += foxburrow::planner_family_working_set(dev, f.c_str());
             }
             const std::string mkey = model.empty() ? fam : model;
-            const std::size_t need =
+            std::size_t need =
                 distinct.count(mkey) ? 0
                 : foxburrow::planner_family_working_set(dev, fam.c_str());
+            // WARM CREDIT (2026-09-02, the duplicated-LOAD storm): a job's
+            // commitment MOVES with its stages (recommit_on_take_), so a
+            // hires stage returning to the card that just ran its base found
+            // its model un-committed there and was charged the full
+            // cold-start set — rejected off its own warm card, reloading
+            // unet/clips/vae on a cold one. Weights already resident by
+            // label cost nothing to admit: they are the bytes the stage will
+            // pin. Only the measured workspace stays charged. All figures
+            // are measurements (residency ledger + ws profile) — no
+            // constants.
+            std::size_t warm = 0;
+            if (need > 0) {
+                const std::string& plabel = pj->primary_model().label;
+                for (const auto& e : card.residency_snapshot())
+                    if (e.label == plabel || (!model.empty() && e.label == model))
+                        warm += e.bytes;
+            }
+            if (warm > 0 && need > 0) {
+                const auto mm =
+                    foxburrow::planner_measured_working_set(dev, fam.c_str());
+                // Credit at most the weights component: the clamp may have
+                // already discounted below w+ws, so never credit past the
+                // point where the charged workspace term would shrink.
+                const std::size_t floor_ws =
+                    std::min(need, mm.workspace_bytes);
+                const std::size_t credit =
+                    std::min(warm, need > floor_ws ? need - floor_ws : 0);
+                need -= credit;
+            }
             if (used + need > ceil) {
                 // JOB ID + DECOMPOSITION. Without the id this line cannot be
                 // joined to a job, so "is the SAME job being refused over and
@@ -459,11 +488,13 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                     need > 0 && (m.weights_bytes + m.workspace_bytes) > need;
                 spdlog::info("[admit-reject] job={} dev={} {} model={} used {} MiB "
                              "+ need {} MiB > ceiling {} MiB ({} distinct pins; "
-                             "need = w{} + ws{} over {} samples{}) — reassign",
+                             "need = w{} + ws{} over {} samples{}, warm-credit "
+                             "{} MiB) — reassign",
                              pj->id(), dev, fam, model, used >> 20, need >> 20,
                              ceil >> 20, distinct.size(),
                              m.weights_bytes >> 20, m.workspace_bytes >> 20,
-                             m.samples, clamped ? ", CLAMPED" : "");
+                             m.samples, clamped ? ", CLAMPED" : "",
+                             warm >> 20);
                 // HEADROOM, never capacity — see the enum comment: capacity
                 // here armed the accept torch on routine byte-gate shedding
                 // and fratricided the canary. The reassign is the fix; the

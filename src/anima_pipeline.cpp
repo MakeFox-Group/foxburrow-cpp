@@ -298,6 +298,7 @@ int load_resident(torch::nn::Module& m, SafetensorsFile& file,
                   const std::string& prefix, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     int n = 0, miss = 0;
+    std::size_t h2d_bytes = 0;   // device bytes this walk copied up (raw copy_ bypasses the ring tally)
     for (auto& kv : m.named_parameters(/*recurse=*/true)) {
         const std::string fkey = prefix + kv.key();
         auto entry = file.get(fkey);
@@ -307,6 +308,7 @@ int load_resident(torch::nn::Module& m, SafetensorsFile& file,
         std::vector<int64_t> sizes(entry->shape.begin(), entry->shape.end());
         kv.value().set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
         kv.value().data().copy_(cpu.to(tdt), /*non_blocking=*/true);
+        h2d_bytes += static_cast<std::size_t>(kv.value().nbytes());
         ++n;
     }
     for (auto& kv : m.named_buffers(/*recurse=*/true)) {
@@ -314,7 +316,12 @@ int load_resident(torch::nn::Module& m, SafetensorsFile& file,
         auto entry = file.get(fkey);
         if (!entry) continue;
         kv.value().set_data(file.materialize(fkey).to(device));
+        h2d_bytes += static_cast<std::size_t>(kv.value().nbytes());
     }
+    // This walk copies with bare Tensor::copy_/.to(), which bypasses PinnedStagingRing::copy_h2d
+    // and so the per-thread H2D tally the ring feeds. Accrue what actually moved so the enclosing
+    // ComponentLoadScope's fill-end line reports this component's H2D bytes like everyone else's.
+    if (device.is_cuda()) add_component_h2d_bytes(h2d_bytes);
     if (miss) spdlog::warn("[anima] {} missing params under '{}'", miss, prefix);
     return n;
 }

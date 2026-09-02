@@ -10,6 +10,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -62,6 +63,14 @@ thread_local std::int64_t t_alloc_ms       = 0;   // allocator time inside this 
 thread_local std::int64_t t_lora_apply_us  = 0;   // at-output LoRA apply µs accrued this stage (z-image DiT)
 thread_local std::int64_t t_lora_read_us   = 0;   // LoRA delta read (materialize) µs accrued during the host-bake
 thread_local bool         t_lora_read_gate = false; // gate: only accrue lora-read µs while a bake is in flight
+// Nested-exclusion accumulator: ms already billed to their OWN timing rows by scopes nested
+// inside a ComponentLoadScope (a LoraBakeScope's bake, or a nested ComponentLoadScope). The
+// enclosing scope subtracts the delta across its window from both its row and its
+// t_load_total_ms contribution, so nested work is billed exactly once.
+thread_local std::int64_t t_nested_billed_ms = 0;
+// Per-thread H2D byte counter, fed by PinnedStagingRing::copy_h2d. Monotonic per thread;
+// ComponentLoadScope diffs it across its window for the per-component H2D log line.
+thread_local std::uint64_t t_h2d_bytes = 0;
 thread_local std::string  t_stage_model_override;  // per-stage model override (e.g. the forced VAE name)
 thread_local StageKind    t_stage_kind_override = StageKind::UNKNOWN;  // per-stage kind override (VAE_DECODE_TILED when the decode tiled)
 
@@ -167,6 +176,10 @@ void emit_lora_apply_timing(const std::string& model) {
 bool lora_read_gate_active()     { return t_lora_read_gate; }
 void add_lora_read_us(std::int64_t us) { if (us > 0) t_lora_read_us += us; }
 
+// Unconditional (no t_load_active gate): the counter is a cheap per-thread monotonic tally and
+// the scopes diff it, so accruing outside a stage costs one add and reads as zero to everyone.
+void add_component_h2d_bytes(std::size_t bytes) { t_h2d_bytes += bytes; }
+
 LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> loras)
     : active_(t_load_active), loras_(std::move(loras)), start_ms_(0) {
     t_lora_read_us   = 0;
@@ -192,6 +205,10 @@ LoraBakeScope::~LoraBakeScope() {
     const std::int64_t end_ms = now_utc_ms();
     const std::int64_t total  = end_ms - start_ms_;        // whole bake (read + merge)
     t_load_total_ms += total;                              // charge it all out of the parent stage's compute
+    // Billed here, on the LOAD_LORA/BAKE_LORA rows below — tell any ENCLOSING ComponentLoadScope
+    // (the GPU-resident bake runs inside LOAD_UNET's scope) to bill its window MINUS this bake,
+    // so the bake is charged exactly once and LOAD_UNET reports only the actual load.
+    t_nested_billed_ms += total;
     const std::int64_t read_ms  = (read_us + 500) / 1000;
     const std::int64_t merge_ms = (total > read_ms) ? (total - read_ms) : 0;
     EventBus* bus = current_event_bus();
@@ -235,7 +252,10 @@ LoraBakeScope::~LoraBakeScope() {
 ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)
     : active_(t_load_active), kind_(kind), model_(std::move(model)), start_ms_(0) {
     if (!active_) return;
-    start_ms_ = now_utc_ms();
+    start_ms_   = now_utc_ms();
+    excl_snap_  = t_nested_billed_ms;
+    h2d_snap_   = t_h2d_bytes;
+    alloc_snap_ = t_alloc_ms;
     if (EventBus* bus = current_event_bus()) {
         bus->publish(ComponentLoadStarted{t_load_stage_id, t_load_job_id, t_load_gpu_index, kind_});
     }
@@ -257,7 +277,25 @@ ComponentLoadScope::~ComponentLoadScope() {
     try {
         if (!active_) return;
         const std::int64_t end_ms = now_utc_ms();
-        t_load_total_ms += (end_ms - start_ms_);
+        const std::int64_t dur    = end_ms - start_ms_;
+        // NESTED-WORK EXCLUSION. Anything a nested timing scope already billed on its own row
+        // inside this window (a LoraBakeScope's resident bake inside LOAD_UNET, or a nested
+        // ComponentLoadScope) is subtracted from BOTH this row and this scope's t_load_total_ms
+        // contribution: each ms is billed exactly once, and LOAD_UNET reports only the load.
+        const std::int64_t nested = std::clamp<std::int64_t>(
+            t_nested_billed_ms - excl_snap_, 0, dur);
+        const std::int64_t net = dur - nested;
+        t_load_total_ms += net;
+        // Tell any scope ENCLOSING this one to exclude this row's share too (nested's share was
+        // already accrued by the nested scopes themselves, so net + nested = this whole window).
+        t_nested_billed_ms += net;
+        // Per-component H2D: bytes this thread moved through PinnedStagingRing::copy_h2d during
+        // this scope, and the alloc-bracket overlay share, so every component's fill reports its
+        // own transfer volume at fill end. The rate is EFFECTIVE (bytes over the scope's net
+        // wall, which still includes the disk read / build) — a floor on the link rate, not a
+        // link measurement; the pure-copy GB/s lines at the fill sites measure the link itself.
+        const std::uint64_t h2d_b    = t_h2d_bytes - h2d_snap_;
+        const std::int64_t  alloc_ms = t_alloc_ms - alloc_snap_;
         // LOG IT. This scope published a StageTimingRecord to the EventBus and
         // nothing else, so component loads were invisible in the daemon log --
         // only the `stage X done in Nms` lines showed, and those cover COMPUTE.
@@ -265,11 +303,25 @@ ComponentLoadScope::~ComponentLoadScope() {
         // see where, which is exactly the load time these scopes measure (the
         // 15 GB text encoder alone reloads per job). Inside the existing try, so
         // a throwing logger is caught like everything else here.
-        spdlog::info("[load] {} '{}' in {}ms",
-                     to_string(kind_), model_, end_ms - start_ms_);
+        if (h2d_b > 0) {
+            const double mib  = static_cast<double>(h2d_b) / (1024.0 * 1024.0);
+            const double gbps = net > 0 ? (static_cast<double>(h2d_b) / 1e9) / (net / 1000.0) : 0.0;
+            spdlog::info("[load] {} '{}' in {}ms (h2d {:.1f} MiB = {:.2f} GB/s effective, "
+                         "alloc {}ms{})",
+                         to_string(kind_), model_, net, mib, gbps, alloc_ms,
+                         nested > 0 ? fmt::format("; {}ms nested work billed on its own rows",
+                                                  nested)
+                                    : std::string{});
+        } else {
+            spdlog::info("[load] {} '{}' in {}ms{}",
+                         to_string(kind_), model_, net,
+                         nested > 0 ? fmt::format(" ({}ms nested work billed on its own rows)",
+                                                  nested)
+                                    : std::string{});
+        }
         if (EventBus* bus = current_event_bus()) {
             bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
-                                           kind_, model_, start_ms_, end_ms});
+                                           kind_, model_, start_ms_, start_ms_ + net});
         }
     } catch (...) {
         // Telemetry only — losing one timing row is strictly better than aborting

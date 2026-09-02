@@ -3,8 +3,9 @@
 #include <chrono>
 
 #include "foxburrow/numa.hpp"
-#include "foxburrow/events.hpp"   // is_sticky_gpu_fault
-#include "foxburrow/gpus.hpp"     // local sticky-fault exclusion
+#include "foxburrow/events.hpp"    // is_sticky_gpu_fault
+#include "foxburrow/gpus.hpp"      // local sticky-fault exclusion
+#include "foxburrow/stage_bus.hpp" // add_component_h2d_bytes — per-component H2D tally
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -145,6 +146,11 @@ PinnedStagingRing::DeviceRing* PinnedStagingRing::ring_for(int device_index) {
 void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                                  cudaStream_t stream, int device_index) {
     if (bytes == 0) return;
+
+    // Per-component tally: every route out of this function (direct-pinned, ring-staged, and the
+    // no-ring pageable fallback) is host->device traffic, so the calling thread's open
+    // ComponentLoadScope diffs this counter to report ITS component's H2D bytes at fill end.
+    add_component_h2d_bytes(bytes);
 
     // ALREADY PAGE-LOCKED? THEN THE RING IS PURE OVERHEAD -- DMA STRAIGHT FROM IT.
     //

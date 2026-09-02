@@ -596,6 +596,23 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
             budget = std::clamp<std::size_t>(hdr, kFloor, kCap);
         }
+        // BAKE_LORA rows for the RESIDENT bake. The host-bake path has had per-LoRA
+        // LOAD_LORA/BAKE_LORA rows since 26bad0c, but this path had none: the whole merge ran
+        // inside the enclosing ComponentLoadScope(LOAD_UNET) and billed as LOAD_UNET (job
+        // 31955954: 17575 ms of "LOAD_UNET" that was mostly a 4-LoRA bake, no BAKE_LORA row).
+        // LoraBakeScope emits one row per LoRA (model = the single short name; delta-byte-share
+        // split) and feeds the nested-exclusion counter so LOAD_UNET bills only the actual load.
+        // Scoped to THIS block: a cached baked variant never reaches here, so a cache hit emits
+        // no BAKE_LORA row; fp8_carries_bake skips the block the same way.
+        std::vector<std::pair<std::string, std::size_t>> lora_rows;
+        lora_rows.reserve(bake_stack_.size());
+        for (const auto& [lw, lscale] : bake_stack_) {
+            (void)lscale;
+            std::string nm = lw ? lw->label() : std::string{"lora"};
+            if (nm.rfind("lora:", 0) == 0) nm.erase(0, 5);   // lora_master labels bags "lora:<name>"
+            lora_rows.emplace_back(std::move(nm), lw ? lw->bytes() : 0);
+        }
+        LoraBakeScope bake_scope(std::move(lora_rows));
         const auto b0 = std::chrono::steady_clock::now();
         const int n = foxburrow::bake_module_inplace(
             **model, "lora_unet_", bake_stack_, dev, budget);

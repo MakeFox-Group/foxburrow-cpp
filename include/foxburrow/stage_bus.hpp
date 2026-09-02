@@ -79,6 +79,13 @@ void emit_lora_apply_timing(const std::string& model);
 bool lora_read_gate_active();
 void add_lora_read_us(std::int64_t us);
 
+// Per-component H2D byte accumulator. PinnedStagingRing::copy_h2d — the one chokepoint every
+// engine's host->device weight traffic passes through — accrues each transfer's bytes here;
+// ComponentLoadScope snapshots the counter at ctor/dtor so its log line can say how many bytes
+// the component's fill actually moved (and the effective rate over the scope's wall), per
+// component, at fill end — not just the per-minute [h2d] census.
+void add_component_h2d_bytes(std::size_t bytes);
+
 // Per-stage model override for the timing row (e.g. the forced VAE name on VAE stages); set by
 // get_vae. The gpu_runner uses stage_model_or(model_ref().label) so VAE rows name the VAE, not the
 // checkpoint. Reset by set_stage_load_context.
@@ -94,6 +101,12 @@ StageKind stage_kind_or(StageKind fallback);
 // RAII scope around one component load (checkpoint disk read / component H2D). Ctor publishes the
 // live ComponentLoadStarted ("loading <component>"); dtor publishes a StageTimingRecord (the LOAD_*
 // row) and adds its duration to the active stage's load accumulator. No-op outside a stage run.
+//
+// NESTED-WORK EXCLUSION: a scope bills its wall MINUS any time a nested timing scope already
+// billed on its own row (a LoraBakeScope's bake inside LOAD_UNET, or a nested ComponentLoadScope).
+// Without it the GPU-resident SDXL bake was invisible: the whole bake billed as LOAD_UNET
+// (job 31955954: 17575 ms of LOAD_UNET that was mostly a 4-LoRA bake, no BAKE_LORA row), and
+// wrapping the bake without the exclusion would have DOUBLE-charged t_load_total_ms instead.
 class ComponentLoadScope {
 public:
     ComponentLoadScope(StageKind kind, std::string model);
@@ -105,12 +118,18 @@ private:
     StageKind    kind_;
     std::string  model_;
     std::int64_t start_ms_;
+    std::int64_t excl_snap_  = 0;   // nested-exclusion counter at ctor
+    std::uint64_t h2d_snap_  = 0;   // per-thread H2D byte counter at ctor
+    std::int64_t alloc_snap_ = 0;   // stage alloc-overlay ms at ctor
 };
 
-// RAII scope around the SDXL host-bake. Ctor gates the LoRA delta-read timer (materialize accrues into
-// it) + publishes ComponentLoadStarted(BAKE_LORA); dtor splits the bake into LOAD_LORA (the accrued
-// read) + BAKE_LORA (the remaining merge) rows and charges the whole bake out of the parent stage's
-// compute. Replaces a plain ComponentLoadScope(BAKE_LORA). No-op outside a stage run.
+// RAII scope around a LoRA bake (SDXL host-bake, and the GPU-resident bakes in
+// UnetModel::materialise / the Anima DiT loader). Ctor gates the LoRA delta-read timer (materialize
+// accrues into it) + publishes ComponentLoadStarted(BAKE_LORA); dtor splits the bake into LOAD_LORA
+// (the accrued read) + BAKE_LORA (the remaining merge) rows and charges the whole bake out of the
+// parent stage's compute. The dtor also feeds the nested-exclusion counter, so an ENCLOSING
+// ComponentLoadScope (LOAD_UNET around the resident bake) bills only its own load, never the bake.
+// Replaces a plain ComponentLoadScope(BAKE_LORA). No-op outside a stage run.
 class LoraBakeScope {
 public:
     // One (name, delta-byte) pair per LoRA in the stack. The dtor emits one short LOAD_LORA + BAKE_LORA

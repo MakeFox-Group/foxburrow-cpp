@@ -3,6 +3,8 @@
 
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_loader_gate.hpp"
+#include "foxburrow/stage_bus.hpp"    // ComponentLoadScope — per-LoRA LOAD_LORA row
+#include "foxburrow/stage_kind.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -26,6 +28,10 @@ std::shared_ptr<const Weights> lora_master(const std::filesystem::path& path,
         // local here and dies before this lambda returns -- the master owns
         // its bytes (capture_file_to_host clones every tensor).
         const auto t0 = std::chrono::steady_clock::now();
+        // A real LOAD_LORA queue_stages row per LoRA FILE READ (model = the single lora name),
+        // with its measured duration — the info line below was the only trace of this work, and
+        // during a bake it billed into whatever stage resolved the stack. No-op off-stage.
+        ComponentLoadScope load_scope(StageKind::LOAD_LORA, name);
         auto gate = model_loader_gate().acquire();
         auto f = SafetensorsFile::open(path);
         Weights bag = capture_file_to_host(*f, "", "lora:" + name, torch::kBFloat16);

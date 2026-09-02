@@ -436,9 +436,10 @@ torch::Tensor sdxl_vae_decode_to_image(
         // the 05:58 incident's nine user-fatal cancels all died HERE — the
         // decode itself succeeded (65 ms) and then four separate reductions
         // (four device syncs) hit a transient launch failure under driver
-        // pressure and terminated the stage. Fused to two kernels / one
-        // sync path, and a failure of the PROBE degrades to a log line —
-        // the delivered image decides the job, not its statistics.
+        // pressure and terminated the stage. Fused to two reduction
+        // kernels (still four D2H .item() syncs — r-w1 GP-5 correction),
+        // and a device probe failure retries on the host; the delivered
+        // image decides the job, not its statistics.
         float i_mean = 0.f, i_std = 0.f, i_min = 0.f, i_max = 0.f;
         bool probed = false;
         try {
@@ -450,9 +451,23 @@ torch::Tensor sdxl_vae_decode_to_image(
             i_mean = std::get<1>(sm).item<float>();
             probed = true;
         } catch (const std::exception& pe) {
-            spdlog::error("vae img: STATS PROBE FAILED ({}) — image "
-                          "delivered unverified; corruption tripwire "
-                          "skipped this frame", pe.what());
+            // THE TRIPWIRE STAYS ARMED (r-w1 GP-1): a device-side probe
+            // failure falls back to a CPU-side probe on a host copy — the
+            // black-render class must never ship unverified. Only if the
+            // host probe ALSO fails does the exception propagate: e11f9a1
+            // classifies it Capacity, a silent re-route, never a user-
+            // fatal cancel.
+            spdlog::warn("vae img: device stats probe failed ({}) — "
+                         "probing on host", pe.what());
+            const auto host = img.to(at::kCPU, /*non_blocking=*/false)
+                                  .to(at::kFloat);
+            const auto mm2 = host.aminmax();
+            const auto sm  = at::std_mean(host);
+            i_min  = std::get<0>(mm2).item<float>();
+            i_max  = std::get<1>(mm2).item<float>();
+            i_std  = std::get<0>(sm).item<float>();
+            i_mean = std::get<1>(sm).item<float>();
+            probed = true;
         }
         if (probed)
         spdlog::info("vae img: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",

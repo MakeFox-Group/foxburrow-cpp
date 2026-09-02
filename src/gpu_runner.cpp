@@ -1126,9 +1126,23 @@ void GpuRunner::loop() {
                 // every path; bounded, this card only.
                 try {
                     fb::FbCudaAllocator::instance().emptyStockCache();
-                    if (auto* ar = fb::FbCudaAllocator::instance().arena(
-                            lane_.card().cuda_index()))
-                        (void)ar->yield_to_driver(fb::kDriverRescueBytes);
+                    // Yield ONLY when the driver is actually starved (r-w1
+                    // SQ-2, matching the other three yield sites): this is
+                    // the one path that runs because the ARENA is tight —
+                    // an unconditional yield here donated arena bytes (and,
+                    // now that yields raise the squeeze, taxed the ceiling)
+                    // for driver pressure that may not exist. Re-measure
+                    // after the flush; a roomy driver means the wall is
+                    // arena-side and the retry ladder owns it.
+                    std::size_t free_post = 0, tot_post = 0;
+                    if (cudaMemGetInfo(&free_post, &tot_post) != cudaSuccess) {
+                        free_post = 0;
+                        cudaGetLastError();
+                    }
+                    if (free_post < fb::kDriverRescueBytes)
+                        if (auto* ar = fb::FbCudaAllocator::instance().arena(
+                                lane_.card().cuda_index()))
+                            (void)ar->yield_to_driver(fb::kDriverRescueBytes);
                 } catch (const std::exception& te) {
                     spdlog::error("[gpu-{}] OOM stock+yield drain failed: {}",
                                   lane_.index(), te.what());
@@ -1340,6 +1354,7 @@ void GpuRunner::loop() {
                         // sent a whole investigation at a 32 MiB allocator.
                         // Same fix log_vram_inventory already carries.
                         std::size_t s_resv = 0, s_live = 0;
+                        bool stock_ok = false;
                         if (auto* fa = fb::FbCudaAllocator::instance().stock()) {
                             const auto st = fa->getDeviceStats(
                                 static_cast<c10::DeviceIndex>(d));
@@ -1347,7 +1362,21 @@ void GpuRunner::loop() {
                                 st.reserved_bytes[0].current);
                             s_live = static_cast<std::size_t>(
                                 st.allocated_bytes[0].current);
+                            stock_ok = true;
+                        } else {
+                            // install() bailed — c10's installed allocator
+                            // IS the stock one (same branch gpu.cpp:2074
+                            // carries); never print stock=0 as fact
+                            // (r-w1 FOR-1).
+                            namespace cca = c10::cuda::CUDACachingAllocator;
+                            const auto st = cca::getDeviceStats(d);
+                            s_resv = static_cast<std::size_t>(
+                                st.reserved_bytes[0].current);
+                            s_live = static_cast<std::size_t>(
+                                st.allocated_bytes[0].current);
+                            stock_ok = true;
                         }
+                        (void)stock_ok;
                         std::size_t a_committed = 0;
                         if (auto* ar =
                                 fb::FbCudaAllocator::instance().arena(d))

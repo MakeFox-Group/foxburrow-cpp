@@ -1367,9 +1367,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                     squeeze_.load(std::memory_order_relaxed) +
                     (std::size_t(128) << 20));
                 // NO floor stamp here — AND THERE IS NO LONGER A FLOOR TO
-                // STAMP. This is now the ONLY writer that raises the squeeze;
-                // the watchdog in gpu.cpp only decays it, down to a flat
-                // kDriverRescueBytes reserve.
+                // STAMP. TWO writers raise the squeeze (r-w1 SQ-4): this
+                // attack path and yield_to_driver's reserve-what-you-gave
+                // raise below, both through the same 250 ms limiter; the
+                // watchdog in gpu.cpp only decays it.
                 //
                 // The attack path stamped a learned floor twice and was wrong
                 // both times: first from peer collisions during video loads
@@ -1576,11 +1577,23 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     // budget still permitted re-committing the yielded granules, so the
     // very next allocation took them straight back — measured 05:58:26,
     // 512 MiB yielded and the beneficiary's retry failing 71 ms later.
-    // Raising the squeeze makes the donation a real reserve; the existing
-    // watchdog decay walks it back as the foreign pressure recedes. The
-    // setter's budget/4 cap bounds it, same as every other squeeze source.
-    if (yielded > 0)
-        set_budget_squeeze(squeeze_.load(std::memory_order_relaxed) + yielded);
+    // RATE-LIMITED like the AIMD raiser above and capped at the same
+    // 128 MiB step (r-w1 SQ-1): an unlimited raiser beside a limited one
+    // is how 7.5 GiB was handed away in one burst last time; a yield
+    // storm now moves the squeeze at the same bounded pace as every other
+    // attack. The watchdog decay walks it back as pressure recedes; the
+    // setter's budget/4 cap bounds the total.
+    if (yielded > 0) {
+        const auto now_ms = steady_ms_();
+        auto prev = last_yield_ms_.load(std::memory_order_relaxed);
+        if (now_ms - prev >= 250 &&
+            last_yield_ms_.compare_exchange_strong(
+                prev, now_ms, std::memory_order_relaxed)) {
+            set_budget_squeeze(
+                squeeze_.load(std::memory_order_relaxed) +
+                std::min<std::size_t>(yielded, std::size_t(128) << 20));
+        }
+    }
     spdlog::info("[vmm] dev={} yield-to-driver: {} MiB decommitted "
                  "({} MiB asked), squeeze now {} MiB — bounded rescue for "
                  "an out-of-arena consumer", device_, yielded >> 20,

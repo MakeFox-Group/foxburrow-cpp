@@ -1074,20 +1074,19 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     // job against its own ~21 GiB commitment, leaving headroom
                     // 8985 < need 20966 and the stage pooled until the 300s
                     // watchdog killed it.
-                    const auto base_of = [](const std::string& s) {
-                        return s.substr(0, s.find('#'));
-                    };
                     const std::string self_key =
                         sch.model_ref.label.empty() ? fam : sch.model_ref.label;
-                    const std::string self_base = base_of(self_key);
-                    // distinct now excludes the job's OWN commitment, so
-                    // this flag means "a PEER of my model is committed
-                    // here" — the same-model semantics the accept gate
-                    // charges by. Whether THIS job itself is committed on
-                    // this card is asked directly (the stall-breaker).
-                    bool self_committed = false;
-                    for (const auto& k : distinct)
-                        if (base_of(k) == self_base) { self_committed = true; break; }
+                    // EXACT key, mirroring the accept gate (r-w1 GP-3):
+                    // with self excluded from distinct this flag means "a
+                    // PEER of exactly my decorated model is committed here"
+                    // — the base-prefix match it replaced could ride a
+                    // DIFFERENT bake of the same stem, under-charging by a
+                    // whole UNet (w+2ws granted against a real 2w+2ws).
+                    // Pre-self-exclusion that error was conservative; the
+                    // exclusion flipped its sign, so the loose match goes.
+                    // Whether THIS job itself is committed on this card is
+                    // asked directly (the stall-breaker).
+                    const bool self_committed = distinct.count(self_key) > 0;
                     const bool self_here =
                         !sch.job_id.empty() && g.job_committed(sch.job_id);
                     const auto mm = foxburrow::planner_measured_working_set(
@@ -1117,9 +1116,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     // stack label — a decorated one credits nothing rather
                     // than guessing (its components are baked-labelled).
                     if (!self_committed && need > 0 && ws_measured
-                        && self_key == self_base) {
+                        && self_key.find('#') == std::string::npos) {
                         const std::size_t warm =
-                            g.warm_model_bytes(fam, self_base);
+                            g.warm_model_bytes(fam, self_key);
                         const std::size_t floor_ws =
                             std::min(need, mm.workspace_bytes);
                         need -= std::min(warm, need - floor_ws);
@@ -1131,9 +1130,19 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                         // its own placement re-checks the same inequality
                         // against a ceiling that DRIFTS (squeeze/unsettled),
                         // and two of the four measured deadlock episodes
-                        // were pure drift (headroom 0). Place it; the stage
-                        // reserve remains the hard safety.
+                        // were pure drift (headroom 0). This only keeps the
+                        // card a CANDIDATE — the eviction-aware scorer still
+                        // picks, and the byte backstop is can_ever_fit plus
+                        // the allocator's retry ladder (nothing reserves
+                        // ahead — r-w1 GP-4 correction).
                         if (self_here) {
+                            // Log throttled like every other placement warn
+                            // (r-w1 GP-2, the 50-ticks/s rationale at
+                            // placement_warn_due); the BYPASS itself is
+                            // unconditional — only the line is paced.
+                            if (!sch.quiet
+                                && placement_warn_due(static_cast<int>(i),
+                                                      sch.op_tag))
                             spdlog::info("[placement] stall-breaker: job {} "
                                          "is committed on cuda:{} — placing "
                                          "despite headroom {} MiB < need {} "

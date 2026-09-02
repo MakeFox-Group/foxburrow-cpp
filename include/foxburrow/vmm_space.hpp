@@ -768,6 +768,12 @@ private:
     std::size_t   reserved_peak_   = 0;
     std::atomic<std::size_t> squeeze_{0};   // fence reconciliation (2.2.e)
     std::atomic<std::int64_t> last_attack_ms_{0};      // AIMD attack rate limit (per device)
+    // Yield-raise limiter, SEPARATE from last_attack_ms_ (r-w1 SQ-1/SQ-3):
+    // the watchdog's standing-reserve floor arms on last_attack_ms_ (a real
+    // MemCreate shortfall); a yield-driven squeeze raise must be paced but
+    // must NOT masquerade as an attack, or every yield arms the flat
+    // reserve on cards that never refused a MemCreate.
+    std::atomic<std::int64_t> last_yield_ms_{0};
     static std::int64_t steady_ms_() noexcept {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())

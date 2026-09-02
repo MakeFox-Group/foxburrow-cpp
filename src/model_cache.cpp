@@ -184,10 +184,12 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // 15.8 s of a 17.5 s job spent re-reading a file that never left
             // memory. The scoring loop had no way to see the job.
             //
-            // A pool under real pressure now evicts only genuinely idle masters,
-            // and if that is not enough the load fails loudly through
-            // would_overflow() -- which is the correct answer: refuse the job at
-            // admission rather than accept it and thrash the disk for it.
+            // A pool under real pressure now evicts only genuinely idle
+            // masters. NOTE (deep-audit HP-2): would_overflow() has ZERO
+            // callers — no admission term refuses on host-pool grounds
+            // today, and comments claiming otherwise steered a full
+            // investigation wrong. Wiring it in (with a deduped `live`
+            // term) is the filed structural fix.
             if (m->second.model.use_count() > 1) {
                 ++in_use_skipped;
                 continue;
@@ -371,9 +373,10 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes) {
     if (bytes == 0 || max_bytes_ == 0) return {};
     std::unique_lock lk(mu_);
     // Make room for the promise the same way an insert would. A forever pool
-    // never evicts, so there is nothing to make room WITH — the reservation is
-    // still recorded, because its job there is to let would_overflow see the
-    // in-flight bytes and fail the load by name rather than silently overshoot.
+    // never evicts, so there is nothing to make room WITH — the reservation
+    // is still recorded so a future host-pool admission term can see the
+    // in-flight bytes (would_overflow exists for that but has NO callers
+    // today — deep-audit HP-2).
     if (!forever_) evict_to_fit_(bytes, lk);
     pending_ += bytes;
     return HostReservation{this, bytes};

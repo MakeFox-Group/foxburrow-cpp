@@ -521,15 +521,18 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                 const bool clamped =
                     !same_model && need_raw > 0 &&
                     (mm.weights_bytes + mm.workspace_bytes) > need_raw;
-                // SAY WHERE need CAME FROM (deep-audit EF-4): below the
-                // sample threshold the charge is the cold-start table while
-                // this line printed the measured profile's zeros — "need
-                // 10240 ... = w0 + ws0 over 0 samples" — a contradiction in
-                // 43% of maltose's rejects. Same predicate as
-                // planner_family_working_set's measured branch.
-                const bool from_measured =
-                    mm.samples >= foxburrow::kWsMinSamples
-                    && mm.weights_bytes > 0;
+                // SAY WHERE need CAME FROM (deep-audit EF-4, keyed on the
+                // BRANCH that produced need_raw — r-w1 EF-1): the
+                // same-model path never consults the family table at all,
+                // so it gets its own labels; the family path mirrors
+                // planner_family_working_set's measured-branch predicate.
+                const char* need_src =
+                    same_model
+                        ? (mm.samples >= foxburrow::kWsMinSamples
+                               ? "measured-ws" : "unmeasured-ws0")
+                        : ((mm.samples >= foxburrow::kWsMinSamples
+                            && mm.weights_bytes > 0)
+                               ? "measured" : "FALLBACK");
                 spdlog::info("[admit-reject] job={} dev={} {} model={} used {} MiB "
                              "+ need {} MiB > ceiling {} MiB ({} distinct pins; "
                              "{}w{} + ws{} over {} samples, src={}{}, warm {} "
@@ -538,8 +541,7 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                              ceil >> 20, distinct.size(),
                              same_model ? "same-model, ws-only; " : "need = ",
                              mm.weights_bytes >> 20, mm.workspace_bytes >> 20,
-                             mm.samples,
-                             from_measured ? "measured" : "FALLBACK",
+                             mm.samples, need_src,
                              clamped ? ", CLAMPED" : "",
                              warm >> 20, credit >> 20, floor_ws >> 20);
                 // HEADROOM, never capacity — see the enum comment: capacity

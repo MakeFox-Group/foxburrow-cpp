@@ -2222,8 +2222,21 @@ void Gpu::start_nvml_probe() {
                         // ratchets past it. Bounded, unlearned, symmetric.
                         const std::size_t cur = st.budget_squeeze;
                         if (cur > 0) {
+                            // The flat standing reserve is armed ONLY by a
+                            // real cuMemCreate shortfall (r-w1 SQ-3): a
+                            // squeeze raised solely by yield_to_driver's
+                            // reserve-what-you-gave path — a card that has
+                            // never refused a MemCreate — decays all the
+                            // way to zero, keeping the documented "charged
+                            // NOTHING absent demonstrated pressure" policy
+                            // and keeping 12 GiB cards clear of kHiresFloor.
+                            const bool attacked =
+                                st.last_shortfall_ms != 0;
+                            const std::size_t floor_b =
+                                attacked ? fb::kDriverRescueBytes
+                                         : std::size_t{0};
                             const std::size_t next =
-                                std::max(cur / 2, fb::kDriverRescueBytes);
+                                cur / 2 > floor_b ? cur / 2 : floor_b;
                             if (next != cur)
                                 fence_ar->set_budget_squeeze(next);
                         }

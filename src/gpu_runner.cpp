@@ -1230,6 +1230,20 @@ void GpuRunner::loop() {
                                                 sp ? std::string((*sp)->op_tag())
                                                    : std::string("atomic_job"),
                                                 &torch_denied);
+                    // A cooldown denial must not burn this work's futility
+                    // stamp — no torch ran, so its NEXT request at the same
+                    // progress must still be grantable (gate #5 re-check).
+                    if (torch_denied) {
+                        if (sp && *sp)
+                            foxburrow::TorchLedger::instance().cancel(
+                                lane_.card().cuda_index(), (*sp)->job_id(),
+                                (*sp)->id(),
+                                {(*sp)->oom_attempts(), (*sp)->requeue_count()});
+                        else if (jp && *jp)
+                            foxburrow::TorchLedger::instance().cancel(
+                                lane_.card().cuda_index(), (*jp)->id(),
+                                (*jp)->id() + "#atomic", {1, 0});
+                    }
                     // Disarm BEFORE the retry (audit C10): while the fence is
                     // armed the dispatcher zeroes BurrowFreeSlots burrow-wide,
                     // and the retry below can run for minutes on a video

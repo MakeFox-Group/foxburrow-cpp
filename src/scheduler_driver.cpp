@@ -1307,6 +1307,13 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
                     spdlog::warn("[card-state] dev={} DRAINING past "
                                  "stall_deadline with image still live — "
                                  "TORCHED (owner ladder R2)", dev);
+                } else {
+                    // The ledger stamped {epoch,0} at grant; without this
+                    // cancel the same-stamp de-dup refused every retry until
+                    // the NEXT 300s epoch — the exact wait B2 exists to kill.
+                    foxburrow::TorchLedger::instance().cancel(
+                        dev, JobId{"card-drain"},
+                        "drain:" + std::to_string(dev), {epoch, 0});
                 }
                 foxburrow::VideoPreemption::instance().disarm(dev);
                 foxburrow::TorchLedger::instance().release(dev, JobId{"card-drain"});

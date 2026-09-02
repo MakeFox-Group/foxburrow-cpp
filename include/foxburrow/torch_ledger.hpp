@@ -43,6 +43,21 @@ public:
         ++torches_;
         return true;
     }
+    // A grant whose torch was DENIED downstream (torch_card's per-dev
+    // cooldown) must NOT burn the futility stamp: the torch never ran, so
+    // "same stamp twice" proves nothing about it — leaving the stamp made a
+    // cooldown-denied drain torch un-retryable for the rest of its 300s
+    // stall epoch (gate #5 re-check HIGH). Erases the stamp iff it is the
+    // one this grant wrote and decrements the torch count; the caller's
+    // release() clears ownership as usual.
+    void cancel(int /*dev*/, const JobId& job, const StageId& stage,
+                Stamp now) {
+        std::lock_guard lk(mu_);
+        const auto key = std::make_pair(job, stage);
+        if (auto it = last_.find(key); it != last_.end() && it->second == now)
+            last_.erase(it);
+        if (torches_ > 0) --torches_;
+    }
     // Ownership ends when the owner's WORK goes terminal — success and
     // failure alike, Stage and atomic Job variants both (wired from the
     // runner's per-work teardown; the driver's drain backstop releases its

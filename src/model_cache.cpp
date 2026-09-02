@@ -1,5 +1,7 @@
 #include "foxburrow/model_cache.hpp"
 
+#include <unordered_set>   // declined-victim skip set (r3 B3)
+
 #include "foxburrow/gpus.hpp"   // evict_to_fit_ debits device copies via the ledger
 
 #include "foxburrow/model_loader_gate.hpp"   // cold-load concurrency permit
@@ -128,11 +130,19 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     // what makes the pre-commit mean anything: without it every concurrent
     // producer measures a budget none of them has spent yet.
     std::size_t in_use_skipped = 0;
+    // Masters whose device-copy unload DECLINED this pass (r3 B3): a live
+    // module still points into a copy even though the master's outer
+    // use_count is 1 (DeviceCopy holds the INNER holder). Destroying the
+    // master anyway expired the unload hooks' weak self, so the surviving
+    // row's NEXT retirement granted with the module live — the owner-release
+    // UAF premise. Skip them like in_use_skipped.
+    std::unordered_set<ContentKey, ContentKeyHash> declined;
     while (resident_bytes_locked_() + pending_ + incoming > max_bytes_ && !lru_.empty()) {
         auto victim = lru_.end();
         double worst = 1e18;
         in_use_skipped = 0;
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+            if (declined.count(*it)) { ++in_use_skipped; continue; }
             auto m = map_.find(*it);
             if (m == map_.end()) continue;
             // SKIP host-weightless masters. Evicting one frees ZERO host bytes,
@@ -217,12 +227,23 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // drop_from, no unload hook — so the GpuLedger Entry would survive as
             // a phantom charging for VRAM nobody holds. Skipped when another
             // holder remains, since the master (and its copies) outlive us then.
+            bool any_declined = false;
             if (m->second.model.use_count() == 1 && Gpus::initialised()) {
                 for (Gpu* g : Gpus::instance().all()) {
                     if (!g) continue;
-                    if (const auto tok = m->second.model->device_token_on(*g))
-                        g->unload_model(tok);
+                    if (const auto tok = m->second.model->device_token_on(*g)) {
+                        bool fg = false;
+                        (void)g->unload_model(tok, &fg);
+                        if (!fg) any_declined = true;
+                    }
                 }
+            }
+            // HONOUR THE DECLINE (r3 B3): erase nothing — the master and its
+            // hooks must survive so the eventual real retirement is granted
+            // by a live hook, not defaulted-through by an expired weak self.
+            if (any_declined) {
+                declined.insert(k);
+                continue;
             }
             map_.erase(m);
         }
@@ -255,13 +276,21 @@ std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
             auto m = map_.find(victim_key);
             victim = m->second.model;
             const std::size_t before = resident_bytes_locked_();
+            bool any_declined = false;
             if (victim.use_count() <= 2 && Gpus::initialised()) {   // map + ours
                 for (Gpu* g : Gpus::instance().all()) {
                     if (!g) continue;
-                    if (const auto tok = victim->device_token_on(*g))
-                        g->unload_model(tok);
+                    if (const auto tok = victim->device_token_on(*g)) {
+                        bool fg = false;
+                        (void)g->unload_model(tok, &fg);
+                        if (!fg) any_declined = true;
+                    }
                 }
             }
+            // HONOUR THE DECLINE (r3 B3) even in the last resort: a declined
+            // copy has a live module in it — destroying the master here is
+            // how the owner-release UAF premise was manufactured.
+            if (any_declined) break;
             map_.erase(m);
             lru_.erase(victim_it);
             const std::size_t after = resident_bytes_locked_();

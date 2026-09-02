@@ -1424,13 +1424,25 @@ void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
             break;
         }
     if (idx < 0) return;
+    // REFUSE A DOUBLE COMMIT (r3 F3): plan_fill's one-filler test runs under
+    // mu_ but nothing is marked until here, so two lanes racing the gap can
+    // both select this base — two interleaved bump cursors is two torn
+    // models. The second committer gets no begin_fill: its walk finds a
+    // cursor it did not reset and degrades to the band path instead of
+    // corrupting the first lane's fill.
+    if (filling_bases_.count(plan.base) > 0) {
+        spdlog::warn("[fb-slot] commit_fill REFUSED: base {:#x} already "
+                     "mid-fill by a peer lane (plan raced the unlocked gap) "
+                     "— this fill takes the band path", plan.base);
+        return;
+    }
     auto& sl = slots_[static_cast<std::size_t>(idx)];
     (void)sl.begin_fill(tenant);
     sl.touch(++slot_clock_);        // a fill is a use — seeds the LRU order
     t_filling_key  = plan.key;
     t_filling_base = plan.base;
     ++filling_keys_[plan.key];
-    filling_bases_.insert(plan.base);   // slot-scoped mid-fill identity (r2 B1-1a)
+    ++filling_bases_[plan.base];    // slot-scoped mid-fill identity (r2/r3)
 }
 
 void Arena::end_fill() noexcept {
@@ -1439,7 +1451,11 @@ void Arena::end_fill() noexcept {
         auto it = filling_keys_.find(t_filling_key);
         if (it != filling_keys_.end() && --it->second == 0) filling_keys_.erase(it);
     }
-    if (t_filling_base != 0) filling_bases_.erase(t_filling_base);
+    if (t_filling_base != 0) {
+        auto bi = filling_bases_.find(t_filling_base);
+        if (bi != filling_bases_.end() && --bi->second == 0)
+            filling_bases_.erase(bi);
+    }
     t_filling_key  = 0;
     t_filling_base = 0;
 }
@@ -1848,6 +1864,37 @@ bool Arena::rename_tenant(const std::string& from, const std::string& to) noexce
     return false;
 }
 
+std::optional<Arena::SlotIdent>
+Arena::tenant_slot_identity(const std::string& tenant) const noexcept {
+    if (!carved()) return std::nullopt;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& sl : slots_)
+        if (sl.occupied() && sl.tenant() == tenant)
+            return SlotIdent{sl.span().base, sl.generation()};
+    return std::nullopt;
+}
+
+bool Arena::evict_tenant_exact(const std::string& tenant,
+                               SlotIdent ident) noexcept {
+    if (!carved()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& sl : slots_)
+        if (sl.span().base == ident.base) {
+            // Exact identity or nothing (r3 B2): a rename, refill, or
+            // release since the capture bumps gen_ — the slot is no longer
+            // the one the grant was about.
+            if (!sl.occupied() || sl.tenant() != tenant
+                || sl.generation() != ident.gen)
+                return false;
+            // Mid-fill veto applies to everyone, same belt as evict_tenant.
+            if (filling_bases_.count(sl.span().base) > 0
+                || (filling_keys_.count(sl.key()) > 0 && sl.fresh_unpinned()))
+                return false;
+            return sl.release();
+        }
+    return false;
+}
+
 bool Arena::evict_tenant(const std::string& tenant,
                          bool owner_release) noexcept {
     if (!carved()) return false;
@@ -1864,7 +1911,12 @@ bool Arena::evict_tenant(const std::string& tenant,
             // Scoped by SPAN BASE, not layout key: multiple slots share a
             // layout by design, and the key-scoped veto refused idle
             // tenants in sibling slots.
-            if (filling_bases_.count(sl.span().base) > 0)
+            // Belt (r3 chief): the key clause backs the base clause for the
+            // window where a racing plan selected this base but has not yet
+            // committed — a fresh slot of a key someone is filling is
+            // suspect even before the base is marked.
+            if (filling_bases_.count(sl.span().base) > 0
+                || (filling_keys_.count(sl.key()) > 0 && sl.fresh_unpinned()))
                 return false;
             // FRESH-UNPINNED VETO only for callers that cannot prove the
             // module is gone (r2 B1-1, critical): a filled-but-never-

@@ -822,7 +822,14 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             // slot from weights.label()), captured before set_master swapped it.
             model.reset();
             if (auto* arena = fb::FbCudaAllocator::instance().arena(dev.index())) {
-                if (!bf16_tenant.empty() && arena->evict_tenant(bf16_tenant))
+                // OWNER RELEASE (r3 F4): the module was reset() two lines up,
+                // so this caller PROVES the bytes are unreferenced — and the
+                // bf16 slot is fresh_unpinned on first load (its tenancy is
+                // adopted under the fp8 name, never this one), so the default
+                // veto refused exactly the release this block exists for and
+                // orphaned a ~4.9 GiB slot per fp8 cold load.
+                if (!bf16_tenant.empty()
+                    && arena->evict_tenant(bf16_tenant, /*owner_release=*/true))
                     spdlog::info("[{}] UNet fp8: released the bf16-sized slot '{}'",
                                  dev.str(), bf16_tenant);
                 (void)arena->reap_free_slots();

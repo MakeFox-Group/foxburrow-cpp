@@ -636,6 +636,11 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     std::vector<market::Cand>             cands;
     for (const auto& s : snap) {
         if (s.pinned || keep.count(s.token) != 0) continue;
+        // Idle floor (r3 OR-4, mirroring the lister's): a tenant touched
+        // within the last beat is between copy_on and its pin — the load-
+        // handoff window. Not independently exploitable (holders_on covers
+        // it) but no reason for the market to court the race.
+        if (s.idle_s < 5.0) continue;
         const double demand  = s.label.empty() ? 0.0 : dt.demand(s.label);
         const double recency = std::exp2(-s.idle_s / 60.0);
         double heat = std::max(1e-3, (0.1 + demand) * recency);
@@ -918,15 +923,26 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                              fitn.immovable_bytes >> 20,
                              card.available_bytes() >> 20, torched,
                              ar->occupancy());
+                // Decision variable = the SAME fresh sample the line prints
+                // (r3 F5): gating on the stale pre-torch `structural` while
+                // printing fitn was the last number mismatch left.
+                const std::size_t structural_now =
+                    fitn.ceiling > fitn.stage_pinned_bytes
+                        ? fitn.ceiling - fitn.stage_pinned_bytes : 0;
+                if (structural_now >= room_ask) {
+                    // The re-measure says it fits after all (a peer's pins
+                    // lifted between samples) — fall through and reserve.
+                } else {
                 // OOM-WORDED so the runner's is_oom substring classifier
                 // routes it to reassign, exactly as anima_pipeline does.
                 throw std::runtime_error(
                     "CUDA out of memory: " + std::string(family ? family : "?") +
                     "/" + std::string(stage ? stage : "?") + " needs " +
                     std::to_string(room_ask >> 20) + " MiB, card has " +
-                    std::to_string(structural >> 20) +
+                    std::to_string(structural_now >> 20) +
                     " MiB structurally after reclaim" +
                     (torched ? " and a full torch" : ""));
+                }
             }
         }
     }
@@ -1423,6 +1439,16 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
             tenant = e.tenant;
             break;
         }
+    // SLOT IDENTITY CAPTURED BEFORE THE HOOK (audit r3 B2): two live rows
+    // can name one tenant (a declined retirement + a band-backed reload),
+    // so a name-keyed release after forget() resolved to the WRONG slot —
+    // the old fresh-unpinned copy a live forward may still be reading. The
+    // grant below is about THIS row; the release must be about the exact
+    // slot this row's tenant occupied at capture time, or nothing.
+    std::optional<fb::Arena::SlotIdent> ident;
+    if (!tenant.empty())
+        if (auto* a = arena(); a != nullptr)
+            ident = a->tenant_slot_identity(tenant);
     if (!r.forget(t)) {
         // Self-reporting (fix 8b): an unevictable tenant was previously
         // indistinguishable from "nothing there". Rate-limited per call
@@ -1441,13 +1467,23 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
     // band-backed tenant with no slot. The freed span returns on the next
     // reap.
     if (forgot) *forgot = true;
-    // OWNER RELEASE (r2 B1-1): forget() GRANTED, so the unload hook already
-    // dropped the module — the fresh-unpinned veto must not apply, or every
-    // loaded-but-never-pinned model retired here leaves a permanently
-    // unnameable occupied slot.
-    if (!tenant.empty())
-        if (auto* a = arena(); a != nullptr)
-            (void)a->evict_tenant(tenant, /*owner_release=*/true);
+    // OWNER RELEASE by EXACT IDENTITY + LAST-ROW invariant (r2 B1-1 + r3
+    // B2): forget() GRANTED for THIS row — but two live rows can name one
+    // tenant (a declined retirement + a band-backed reload), and a capture
+    // by name cannot tell whose slot it found. The release is safe only
+    // when the retired row was the LAST live row naming the tenant: if any
+    // survivor still names it, the slot is that survivor's (its own
+    // retirement will release it) and touching it now is the UAF the r3
+    // audit proved reachable. The exact {base, gen} check then guards the
+    // remaining rename/refill races.
+    if (ident) {
+        bool survivor = false;
+        for (const auto& e : r.snapshot())
+            if (e.tenant == tenant) { survivor = true; break; }
+        if (!survivor)
+            if (auto* a = arena(); a != nullptr)
+                (void)a->evict_tenant_exact(tenant, *ident);
+    }
     return bytes;
 }
 

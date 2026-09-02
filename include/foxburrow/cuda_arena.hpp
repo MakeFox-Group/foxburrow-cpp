@@ -1141,6 +1141,20 @@ public:
     // pinned tenant. The slot-scoped mid-fill veto applies to everyone.
     [[nodiscard]] bool        evict_tenant(const std::string& tenant,
                                            bool owner_release = false) noexcept;
+
+    // Slot identity for an owner release that must survive forget() (audit
+    // r3 B2): two live rows can name ONE tenant (decline + reload), so a
+    // name-keyed owner release resolved to the WRONG slot — the old one, a
+    // fresh-unpinned copy a live forward may still be reading. Capture
+    // {base, generation} BEFORE the hook, release only that exact identity.
+    struct SlotIdent { std::uintptr_t base = 0; std::uint64_t gen = 0; };
+    [[nodiscard]] std::optional<SlotIdent>
+    tenant_slot_identity(const std::string& tenant) const noexcept;
+    // Release iff the slot at ident.base still holds `tenant` at ident.gen.
+    // Mid-fill veto applies; the fresh-unpinned veto does not (this IS the
+    // owner path — the grant proved the module gone for THIS identity).
+    [[nodiscard]] bool evict_tenant_exact(const std::string& tenant,
+                                          SlotIdent ident) noexcept;
     [[nodiscard]] bool        is_resident(const std::string& tenant) const noexcept;
     [[nodiscard]] std::size_t slot_bytes_for(LayoutKey key) const noexcept;
     // Capacity of the slot `tenant` occupies (0 if it holds none) -- what a
@@ -1279,8 +1293,12 @@ private:
     // layout-scoped, and multiple slots share a layout by design — a
     // key-scoped take-time veto refused idle tenants in sibling slots of a
     // key someone else was filling, which at take time (row already gone)
-    // manufactured orphans. The base identifies the exact slot.
-    std::set<std::uintptr_t> filling_bases_;
+    // manufactured orphans. The base identifies the exact slot. REFCOUNTED
+    // (r3 F1): two lanes racing plan_fill's unlocked gap can both select
+    // one base; a plain set let the first end_fill drop the veto while the
+    // second lane's walk was live. commit_fill also REFUSES the second
+    // commit outright (F3) — the refcount is the belt under that refusal.
+    std::unordered_map<std::uintptr_t, std::uint32_t> filling_bases_;
     // Resolve a slot by (layout, span base). The base is stable across
     // reap_free_slots_locked_'s compaction; an index is not. Everything that
     // holds a slot ACROSS a call that can reap must use this.

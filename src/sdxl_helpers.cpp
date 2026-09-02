@@ -432,12 +432,32 @@ torch::Tensor sdxl_vae_decode_to_image(
                  std::chrono::duration_cast<std::chrono::milliseconds>(vae_t1 - vae_t0).count(),
                  sdxl_tile_size, sdxl_tile_size * 8, tile_overlap, sdxl_tile_batch);
     {
-        const float i_mean = img.mean().item<float>();
-        const float i_std  = img.std().item<float>();
-        const float i_min  = img.min().item<float>();
-        const float i_max  = img.max().item<float>();
+        // A DIAGNOSTIC MUST NOT KILL THE JOB IT WATCHES (deep-audit H2):
+        // the 05:58 incident's nine user-fatal cancels all died HERE — the
+        // decode itself succeeded (65 ms) and then four separate reductions
+        // (four device syncs) hit a transient launch failure under driver
+        // pressure and terminated the stage. Fused to two kernels / one
+        // sync path, and a failure of the PROBE degrades to a log line —
+        // the delivered image decides the job, not its statistics.
+        float i_mean = 0.f, i_std = 0.f, i_min = 0.f, i_max = 0.f;
+        bool probed = false;
+        try {
+            const auto mm2 = img.aminmax();
+            const auto sm  = at::std_mean(img);
+            i_min  = std::get<0>(mm2).item<float>();
+            i_max  = std::get<1>(mm2).item<float>();
+            i_std  = std::get<0>(sm).item<float>();
+            i_mean = std::get<1>(sm).item<float>();
+            probed = true;
+        } catch (const std::exception& pe) {
+            spdlog::error("vae img: STATS PROBE FAILED ({}) — image "
+                          "delivered unverified; corruption tripwire "
+                          "skipped this frame", pe.what());
+        }
+        if (probed)
         spdlog::info("vae img: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
                      i_mean, i_std, i_min, i_max);
+        if (probed)
         // CORRUPTION TRIPWIRE (owner doctrine): a uniform or NaN output is the
         // black-render class shipping as HTTP 200. Every historical instance
         // was only found by inspecting delivered files after the fact; this

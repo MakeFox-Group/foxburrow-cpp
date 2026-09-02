@@ -92,13 +92,15 @@ inline const char* to_string(ErrorClass ec) {
 // The recovery probe re-onlines it if a later alloc test passes (a false-positive / transient assert);
 // a genuinely context-corrupted card keeps failing the probe and stays offline until a daemon recycle.
 inline bool is_sticky_gpu_fault(const std::string& s) {
-    // "CUDA error: unknown error" is DELIBERATELY NOT here (r-dc audit F1,
-    // 2026-09-02): on this fleet it is the daemon's own driver-starvation
-    // signature (stock reserved ~31 GiB, driver-free ~11 MiB, a GEMM's
-    // INTERNAL cudaMalloc failing — see the fail-forensics line), and the
-    // card keeps serving right through it. 14 of 14 measured occurrences
-    // were that, zero were a poisoned context. Treating it as sticky
-    // offlined a healthy card — on a one-card host, the whole burrow.
+    // "CUDA error: unknown error" is DELIBERATELY NOT here (r-dc F1 +
+    // deep-audit H2, 2026-09-02): on this fleet it is a transient KERNEL
+    // LAUNCH failure under driver starvation (arena committed ~31 GiB,
+    // driver-free in the low hundreds of MiB; the true stock allocator held
+    // 32 MiB in 1249/1249 samples — the old forensics line mislabelled the
+    // arena as "stock"), and the card keeps serving right through it. Every
+    // measured occurrence was that; zero were a poisoned context. Treating
+    // it as sticky offlined a healthy card — on a one-card host, the whole
+    // burrow.
     return s.find("illegal memory access")     != std::string::npos
         || s.find("device-side assert")        != std::string::npos
         || s.find("misaligned address")        != std::string::npos
@@ -213,12 +215,12 @@ inline ErrorClass classify_error(const std::string& s) {
     // "CUDA error: unknown error" — BELOW the GpuFault signatures (r-dc N2:
     // a card falling off the bus can also print it, and the explicit device
     // signature must win). What reaches here is the measured normal case
-    // (r-dc F1/N4): a GEMM's INTERNAL cudaMalloc failing under driver
-    // starvation (stock reserved ~31 GiB, driver-free ~11 MiB) while the
-    // card keeps serving. That is a CAPACITY condition — the input is
-    // innocent and re-routes silently. The old fall-through was the
-    // cuda catch-all's ParamInvalid: terminal, which is exactly how four
-    // jobs errored fatally at users on 2026-09-02.
+    // (deep-audit H2): a transient kernel-launch failure under driver
+    // starvation while the card keeps serving. That is a CAPACITY condition
+    // — the input is innocent and re-routes silently. The old fall-through
+    // was the cuda catch-all's terminal ParamInvalid (never Retryable — all
+    // failed rows carried retry_count=0), which is exactly how NINE jobs
+    // were cancelled at users on 2026-09-02 (ids 31937644..31937687).
     if (s.find("CUDA error: unknown error") != std::string::npos)
         return ErrorClass::Capacity;
     // A between-stages (or never-started) stall reap is the burrow failing

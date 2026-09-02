@@ -1333,20 +1333,42 @@ void GpuRunner::loop() {
                         c10::cuda::CUDAGuard g(static_cast<int8_t>(d));
                         std::size_t fb = 0, tb = 0;
                         const cudaError_t me = cudaMemGetInfo(&fb, &tb);
-                        namespace cca = c10::cuda::CUDACachingAllocator;
-                        const auto st = cca::getDeviceStats(d);
+                        // TRUE stock stats, not the installed allocator's
+                        // (deep-audit H2): cca::getDeviceStats routes to
+                        // FbCudaAllocator and printed the ARENA's committed
+                        // bytes labelled "stock reserved" — 31 GiB — which
+                        // sent a whole investigation at a 32 MiB allocator.
+                        // Same fix log_vram_inventory already carries.
+                        std::size_t s_resv = 0, s_live = 0;
+                        if (auto* fa = fb::FbCudaAllocator::instance().stock()) {
+                            const auto st = fa->getDeviceStats(
+                                static_cast<c10::DeviceIndex>(d));
+                            s_resv = static_cast<std::size_t>(
+                                st.reserved_bytes[0].current);
+                            s_live = static_cast<std::size_t>(
+                                st.allocated_bytes[0].current);
+                        }
+                        std::size_t a_committed = 0;
+                        if (auto* ar =
+                                fb::FbCudaAllocator::instance().arena(d))
+                            a_committed = ar->space_stats().committed;
+                        // The verdict clause is CONDITIONAL now — the old
+                        // line asserted "died on an INTERNAL cudaMalloc"
+                        // unconditionally, at driver-free values up to
+                        // 2.7 GiB.
                         spdlog::error(
                             "[gpu-{}] [fail-forensics] driver-free={} MiB / "
                             "{} MiB (query {}), stock reserved={} MiB "
-                            "live={} MiB — driver-free near 0 means the GEMM "
-                            "died on an INTERNAL cudaMalloc, not bad data",
+                            "live={} MiB, arena committed={} MiB{}",
                             lane_.index(), fb >> 20, tb >> 20,
                             me == cudaSuccess ? "ok"
                                               : cudaGetErrorName(me),
-                            static_cast<std::size_t>(
-                                st.reserved_bytes[0].current) >> 20,
-                            static_cast<std::size_t>(
-                                st.allocated_bytes[0].current) >> 20);
+                            s_resv >> 20, s_live >> 20, a_committed >> 20,
+                            (me == cudaSuccess && (fb >> 20) < 512)
+                                ? " — driver-free near 0: an out-of-arena "
+                                  "consumer (workspace/plan/launch pool) "
+                                  "likely starved"
+                                : "");
                     } catch (const std::exception& fe) {
                         spdlog::error("[gpu-{}] [fail-forensics] state query "
                                       "itself failed: {}",

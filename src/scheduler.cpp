@@ -1034,9 +1034,16 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     // co-resident SDXL (run228 dead=35). Committed-model headroom
                     // sees the whole LTX commit and defers the SDXL denoise off
                     // the card.
+                    // SELF-EXCLUDED, exactly like the accept gate (deep-audit
+                    // H3/GSS-1): with the per-job ws terms, including the
+                    // placing job's own commitment made this mirror demand
+                    // one workspace MORE than the gate that admitted it —
+                    // every job admitted inside that last ws was permanently
+                    // unplaceable (glucose: 300 s watchdog reaps + a user
+                    // cancel, starting 92 s after the ee5e88b boot).
                     std::set<std::string> distinct;
                     std::size_t used = 0;
-                    for (const auto& [f, m] : g.committed_slots()) {
+                    for (const auto& [f, m] : g.committed_slots(sch.job_id)) {
                         const std::string key = m.empty() ? f : m;
                         if (distinct.insert(key).second) {
                             used += foxburrow::planner_family_working_set(
@@ -1073,9 +1080,16 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     const std::string self_key =
                         sch.model_ref.label.empty() ? fam : sch.model_ref.label;
                     const std::string self_base = base_of(self_key);
+                    // distinct now excludes the job's OWN commitment, so
+                    // this flag means "a PEER of my model is committed
+                    // here" — the same-model semantics the accept gate
+                    // charges by. Whether THIS job itself is committed on
+                    // this card is asked directly (the stall-breaker).
                     bool self_committed = false;
                     for (const auto& k : distinct)
                         if (base_of(k) == self_base) { self_committed = true; break; }
+                    const bool self_here =
+                        !sch.job_id.empty() && g.job_committed(sch.job_id);
                     const auto mm = foxburrow::planner_measured_working_set(
                         dev, fam.c_str());
                     const bool ws_measured =
@@ -1111,12 +1125,29 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                         need -= std::min(warm, need - floor_ws);
                     }
                     if (head < need) {
-                        deferred_busy = true;
-                        last_reason = lane_tag(gpus, static_cast<int>(i))
-                            + " committed headroom " + std::to_string(head >> 20)
-                            + " MiB < " + fam + " " + std::to_string(need >> 20)
-                            + " MiB (over-subscription; transient)";
-                        continue;
+                        // STALL-BREAKER (deep-audit H3, owner rule "accepted
+                        // work never waits"): a job COMMITTED ON THIS CARD
+                        // already paid this charge at its accept — refusing
+                        // its own placement re-checks the same inequality
+                        // against a ceiling that DRIFTS (squeeze/unsettled),
+                        // and two of the four measured deadlock episodes
+                        // were pure drift (headroom 0). Place it; the stage
+                        // reserve remains the hard safety.
+                        if (self_here) {
+                            spdlog::info("[placement] stall-breaker: job {} "
+                                         "is committed on cuda:{} — placing "
+                                         "despite headroom {} MiB < need {} "
+                                         "MiB (ceiling drift)",
+                                         sch.job_id, dev, head >> 20,
+                                         need >> 20);
+                        } else {
+                            deferred_busy = true;
+                            last_reason = lane_tag(gpus, static_cast<int>(i))
+                                + " committed headroom " + std::to_string(head >> 20)
+                                + " MiB < " + fam + " " + std::to_string(need >> 20)
+                                + " MiB (over-subscription; transient)";
+                            continue;
+                        }
                     }
                 }
             }

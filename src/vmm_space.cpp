@@ -1572,9 +1572,20 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     }
     finalize_drained_(y_ok, y_ok.size());   // unmaps landed; VAs reusable
     const std::size_t yielded = y_ok.size() * gran_;
+    // RESERVE WHAT WAS GIVEN AWAY (deep-audit H2/SR-3): without this the
+    // budget still permitted re-committing the yielded granules, so the
+    // very next allocation took them straight back — measured 05:58:26,
+    // 512 MiB yielded and the beneficiary's retry failing 71 ms later.
+    // Raising the squeeze makes the donation a real reserve; the existing
+    // watchdog decay walks it back as the foreign pressure recedes. The
+    // setter's budget/4 cap bounds it, same as every other squeeze source.
+    if (yielded > 0)
+        set_budget_squeeze(squeeze_.load(std::memory_order_relaxed) + yielded);
     spdlog::info("[vmm] dev={} yield-to-driver: {} MiB decommitted "
-                 "({} MiB asked) — bounded rescue for an out-of-arena "
-                 "consumer", device_, yielded >> 20, bytes >> 20);
+                 "({} MiB asked), squeeze now {} MiB — bounded rescue for "
+                 "an out-of-arena consumer", device_, yielded >> 20,
+                 bytes >> 20,
+                 squeeze_.load(std::memory_order_relaxed) >> 20);
     return yielded;
 }
 

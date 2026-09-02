@@ -130,6 +130,7 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     // what makes the pre-commit mean anything: without it every concurrent
     // producer measures a budget none of them has spent yet.
     std::size_t in_use_skipped = 0;
+    std::size_t declined_skipped = 0;
     // Masters whose device-copy unload DECLINED this pass (r3 B3): a live
     // module still points into a copy even though the master's outer
     // use_count is 1 (DeviceCopy holds the INNER holder). Destroying the
@@ -141,8 +142,14 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
         auto victim = lru_.end();
         double worst = 1e18;
         in_use_skipped = 0;
+        declined_skipped = 0;
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
-            if (declined.count(*it)) { ++in_use_skipped; continue; }
+            // Two DIFFERENT skip reasons, counted apart (deep-audit ES-7):
+            // conflating them made the exhaustion warning below blame
+            // "running jobs still hold them" when 171 of 190 firings were
+            // actually device-release DECLINES — which steered a whole
+            // investigation at an admission narrative.
+            if (declined.count(*it)) { ++declined_skipped; continue; }
             auto m = map_.find(*it);
             if (m == map_.end()) continue;
             // SKIP host-weightless masters. Evicting one frees ZERO host bytes,
@@ -213,10 +220,16 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // hold", which is an admission problem and needs to look like one.
             if (in_use_skipped > 0)
                 spdlog::warn("[host-pool] cannot free host bytes: {} master(s) skipped "
-                             "because running jobs still hold them. The pool is not too "
-                             "small for one job, it is oversubscribed by concurrent ones "
-                             "— admission should refuse rather than let a job re-read its "
-                             "checkpoint mid-flight.", in_use_skipped);
+                             "because running jobs still hold them ({} more declined a "
+                             "device release). The pool is oversubscribed by concurrent "
+                             "jobs; note there is NO host-pool admission term today — "
+                             "nothing refuses on host grounds.",
+                             in_use_skipped, declined_skipped);
+            else if (declined_skipped > 0)
+                spdlog::warn("[host-pool] cannot free host bytes: all {} remaining "
+                             "candidate(s) DECLINED a device release (live modules "
+                             "still point into their copies) — an eviction blocker, "
+                             "not pool oversubscription.", declined_skipped);
             break;
         }
         const ContentKey k = *victim;

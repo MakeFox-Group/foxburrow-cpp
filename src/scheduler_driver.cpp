@@ -521,15 +521,26 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                 const bool clamped =
                     !same_model && need_raw > 0 &&
                     (mm.weights_bytes + mm.workspace_bytes) > need_raw;
+                // SAY WHERE need CAME FROM (deep-audit EF-4): below the
+                // sample threshold the charge is the cold-start table while
+                // this line printed the measured profile's zeros — "need
+                // 10240 ... = w0 + ws0 over 0 samples" — a contradiction in
+                // 43% of maltose's rejects. Same predicate as
+                // planner_family_working_set's measured branch.
+                const bool from_measured =
+                    mm.samples >= foxburrow::kWsMinSamples
+                    && mm.weights_bytes > 0;
                 spdlog::info("[admit-reject] job={} dev={} {} model={} used {} MiB "
                              "+ need {} MiB > ceiling {} MiB ({} distinct pins; "
-                             "{}w{} + ws{} over {} samples{}, warm {} MiB "
-                             "credited {} MiB floor {} MiB) — reassign",
+                             "{}w{} + ws{} over {} samples, src={}{}, warm {} "
+                             "MiB credited {} MiB floor {} MiB) — reassign",
                              pj->id(), dev, fam, model, used >> 20, need >> 20,
                              ceil >> 20, distinct.size(),
                              same_model ? "same-model, ws-only; " : "need = ",
                              mm.weights_bytes >> 20, mm.workspace_bytes >> 20,
-                             mm.samples, clamped ? ", CLAMPED" : "",
+                             mm.samples,
+                             from_measured ? "measured" : "FALLBACK",
+                             clamped ? ", CLAMPED" : "",
                              warm >> 20, credit >> 20, floor_ws >> 20);
                 // HEADROOM, never capacity — see the enum comment: capacity
                 // here armed the accept torch on routine byte-gate shedding

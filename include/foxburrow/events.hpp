@@ -92,14 +92,14 @@ inline const char* to_string(ErrorClass ec) {
 // The recovery probe re-onlines it if a later alloc test passes (a false-positive / transient assert);
 // a genuinely context-corrupted card keeps failing the probe and stays offline until a daemon recycle.
 inline bool is_sticky_gpu_fault(const std::string& s) {
-    // "CUDA error: unknown error" (glucose 2026-09-02 05:58): the classic
-    // sticky poisoned-context symptom — every subsequent op on the card
-    // returns it until the process restarts. Without it here the card
-    // stayed Online and ate jobs for 2.5 minutes. Wire class stays
-    // Capacity (the INPUT is innocent — it re-routes); this predicate only
-    // drives the local offline.
-    return s.find("CUDA error: unknown error") != std::string::npos
-        || s.find("illegal memory access")     != std::string::npos
+    // "CUDA error: unknown error" is DELIBERATELY NOT here (r-dc audit F1,
+    // 2026-09-02): on this fleet it is the daemon's own driver-starvation
+    // signature (stock reserved ~31 GiB, driver-free ~11 MiB, a GEMM's
+    // INTERNAL cudaMalloc failing — see the fail-forensics line), and the
+    // card keeps serving right through it. 14 of 14 measured occurrences
+    // were that, zero were a poisoned context. Treating it as sticky
+    // offlined a healthy card — on a one-card host, the whole burrow.
+    return s.find("illegal memory access")     != std::string::npos
         || s.find("device-side assert")        != std::string::npos
         || s.find("misaligned address")        != std::string::npos
         || s.find("unspecified launch failure") != std::string::npos
@@ -193,13 +193,6 @@ inline ErrorClass classify_error(const std::string& s) {
     // healthy burrow (a genuinely-recurring hardware fault is caught by the bot's planned
     // per-job distinct-burrow tracking — a separate hardening). Hardware faults usually
     // carry an explicit device signature (device-lost / ECC / Xid / driver / no device).
-    // "CUDA error: unknown error" is the DYING-CONTEXT symptom (glucose
-    // 2026-09-02 05:58: a torch killed a peer mid-kernel and every op on
-    // the card failed with it until restart). The job's input is innocent
-    // and THIS burrow cannot run it right now — Capacity routes it to a
-    // sibling silently instead of erroring at the user and terminalizing.
-    if (s.find("CUDA error: unknown error") != std::string::npos)
-        return ErrorClass::Capacity;
     if (s.find("device-side assert") != std::string::npos
      || s.find("illegal memory access") != std::string::npos
      || s.find("misaligned address") != std::string::npos
@@ -217,6 +210,17 @@ inline ErrorClass classify_error(const std::string& s) {
      || s.find("Xid") != std::string::npos
      || s.find("driver") != std::string::npos
      || s.find("PCIe") != std::string::npos)              return ErrorClass::GpuFault;
+    // "CUDA error: unknown error" — BELOW the GpuFault signatures (r-dc N2:
+    // a card falling off the bus can also print it, and the explicit device
+    // signature must win). What reaches here is the measured normal case
+    // (r-dc F1/N4): a GEMM's INTERNAL cudaMalloc failing under driver
+    // starvation (stock reserved ~31 GiB, driver-free ~11 MiB) while the
+    // card keeps serving. That is a CAPACITY condition — the input is
+    // innocent and re-routes silently. The old fall-through was the
+    // cuda catch-all's ParamInvalid: terminal, which is exactly how four
+    // jobs errored fatally at users on 2026-09-02.
+    if (s.find("CUDA error: unknown error") != std::string::npos)
+        return ErrorClass::Capacity;
     // A between-stages (or never-started) stall reap is the burrow failing
     // to SCHEDULE, never a defect in the job (gate #3 STAPLE-300S-PARK: a
     // parked stage of a healthy job used to fall through to Retryable — a

@@ -71,11 +71,14 @@ void publish_stage_timing(const std::string& stage_id, const std::string& job_id
 void add_lora_apply_us(std::int64_t us);
 void emit_lora_apply_timing(const std::string& model);
 
-// LoRA host-bake read/merge split. SafetensorsFile::materialize calls add_lora_read_us with the µs it
-// spent reading a tensor WHILE the gate is on (lora_read_gate_active); LoraBakeScope (below) gates the
-// bake and splits the accrued read out of BAKE_LORA as a LOAD_LORA row.
-// (set_lora_read_gate REMOVED — zero callers. The gate itself is LIVE: stage.cpp sets
-//  t_lora_read_gate directly and reads it via lora_read_gate_active().)
+// LoRA host-bake read/merge split. Designed for SafetensorsFile::materialize to call
+// add_lora_read_us with the µs it spent reading a tensor WHILE the gate is on
+// (lora_read_gate_active); LoraBakeScope (below) gates the bake and splits the accrued read out of
+// BAKE_LORA as a LOAD_LORA row. CURRENTLY UNFED: nothing in the tree calls add_lora_read_us any
+// more (the LoRA deltas are RAM-resident masters by bake time — lora_master read them once, and
+// that cold file read now has its own real LOAD_LORA row), so read_us is always 0 and every bake
+// bills wholly as BAKE_LORA rows. The gate stays for a future in-bake read path.
+// (set_lora_read_gate REMOVED — zero callers. The gate itself is set directly by stage.cpp.)
 bool lora_read_gate_active();
 void add_lora_read_us(std::int64_t us);
 
@@ -143,6 +146,7 @@ private:
     bool         active_;
     std::vector<std::pair<std::string, std::size_t>> loras_;
     std::int64_t start_ms_;
+    std::int64_t excl_snap_ = 0;   // nested-exclusion counter at ctor (symmetry with ComponentLoadScope)
 };
 
 class StageBus {

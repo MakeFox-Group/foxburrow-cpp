@@ -1555,9 +1555,10 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
             release_gate();    // nested clean load takes its own gate
             auto clean = std::static_pointer_cast<const SDXLCheckpoint>(
                 load_sdxl_checkpoint_pooled(base_path, "", clean_loader));
-            // Time the host-bake: LOAD_LORA rows (the delta READ — page-fault + H2D in mat()'s .to(dev),
-            // accrued via the read gate) and BAKE_LORA rows (the MERGE math), one per LoRA, billed out of
-            // the triggering stage's compute. On the bake thread.
+            // Time the host-bake: per-LoRA BAKE_LORA rows billed out of the triggering stage's
+            // compute. (The read gate that would split a LOAD_LORA slice out of the bake is
+            // currently unfed — the deltas are RAM-resident masters by now, and the cold file
+            // read got its own LOAD_LORA row inside lora_master.) On the bake thread.
             LoraBakeScope bake_scope(lora_rows);
             return std::make_shared<const SDXLCheckpoint>(
                 bake_loras_into_weights(*clean, stack, sig, bake_dev));
@@ -1798,9 +1799,11 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             // an owned Weights bag in the family's LoRA pool and returns the
             // shared bag; every later request for the same content is a pool
             // hit and no file is touched. prepare_pipeline runs per stage, so
-            // this is called per stage -- and it is a map lookup then. The
-            // read itself logs its own [lora] line; the LOAD_LORA row stays
-            // where the delta is consumed (the bake / at-output apply).
+            // this is called per stage -- and it is a map lookup then. A COLD
+            // read logs its own [lora] line AND emits its own LOAD_LORA row
+            // (lora_master's ComponentLoadScope, real duration, model = the
+            // single lora name); a pool hit emits nothing. The bake still
+            // emits its per-LoRA BAKE_LORA rows where the delta is consumed.
             loras_resolved.emplace_back(lora_master(le->path, want_arch, lreq.name), lreq.scale);
             loras_kept.push_back(lreq);
         }

@@ -183,9 +183,10 @@ void add_component_h2d_bytes(std::size_t bytes) { t_h2d_bytes += bytes; }
 LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> loras)
     : active_(t_load_active), loras_(std::move(loras)), start_ms_(0) {
     t_lora_read_us   = 0;
-    t_lora_read_gate = true;   // materialize() now accrues the delta-read µs
+    t_lora_read_gate = true;   // an in-bake delta read would accrue here (currently unfed — see header)
     if (!active_) return;
-    start_ms_ = now_utc_ms();
+    start_ms_  = now_utc_ms();
+    excl_snap_ = t_nested_billed_ms;
     if (EventBus* bus = current_event_bus()) {
         bus->publish(ComponentLoadStarted{t_load_stage_id, t_load_job_id, t_load_gpu_index,
                                           StageKind::BAKE_LORA});
@@ -203,13 +204,20 @@ LoraBakeScope::~LoraBakeScope() {
     t_lora_read_us = 0;
     if (!active_) return;
     const std::int64_t end_ms = now_utc_ms();
-    const std::int64_t total  = end_ms - start_ms_;        // whole bake (read + merge)
-    t_load_total_ms += total;                              // charge it all out of the parent stage's compute
+    // max(0,·): now_utc_ms is system_clock, and a backward wall-clock step between ctor and dtor
+    // must not produce a negative window (or feed std::clamp a lo > hi below — UB).
+    const std::int64_t wall = std::max<std::int64_t>(0, end_ms - start_ms_);   // whole bake window
+    // SELF-EXCLUSION, symmetric with ComponentLoadScope: anything nested inside this bake that
+    // already billed its own rows (none today, but the invariant must not depend on that) is
+    // subtracted, so each ms is billed exactly once no matter how scopes nest.
+    const std::int64_t inner = std::clamp<std::int64_t>(t_nested_billed_ms - excl_snap_, 0, wall);
+    const std::int64_t total = wall - inner;               // this bake's own billed share
+    t_load_total_ms += total;                              // charge it out of the parent stage's compute
     // Billed here, on the LOAD_LORA/BAKE_LORA rows below — tell any ENCLOSING ComponentLoadScope
     // (the GPU-resident bake runs inside LOAD_UNET's scope) to bill its window MINUS this bake,
     // so the bake is charged exactly once and LOAD_UNET reports only the actual load.
     t_nested_billed_ms += total;
-    const std::int64_t read_ms  = (read_us + 500) / 1000;
+    const std::int64_t read_ms  = std::min((read_us + 500) / 1000, total);
     const std::int64_t merge_ms = (total > read_ms) ? (total - read_ms) : 0;
     EventBus* bus = current_event_bus();
     if (!bus || loras_.empty()) return;
@@ -277,7 +285,9 @@ ComponentLoadScope::~ComponentLoadScope() {
     try {
         if (!active_) return;
         const std::int64_t end_ms = now_utc_ms();
-        const std::int64_t dur    = end_ms - start_ms_;
+        // max(0,·): now_utc_ms is system_clock — a backward wall-clock step between ctor and dtor
+        // must not feed std::clamp a lo > hi below (UB), nor bill a negative duration.
+        const std::int64_t dur = std::max<std::int64_t>(0, end_ms - start_ms_);
         // NESTED-WORK EXCLUSION. Anything a nested timing scope already billed on its own row
         // inside this window (a LoraBakeScope's resident bake inside LOAD_UNET, or a nested
         // ComponentLoadScope) is subtracted from BOTH this row and this scope's t_load_total_ms
@@ -320,6 +330,14 @@ ComponentLoadScope::~ComponentLoadScope() {
                                     : std::string{});
         }
         if (EventBus* bus = current_event_bus()) {
+            // With nested work excluded, the row's window is SYNTHESISED: real start, end at
+            // start+net, so the row's duration is the billed (load-only) figure — the same
+            // duration-over-placement trade emit_lora_apply_timing and the per-LoRA bake rows
+            // already make, because the wire has no separate duration field to carry net in.
+            // Known cost: the energy join (energy_uj_between over [started, ended]) is then
+            // approximate for a load row with a nested bake — the window can overlap the bake
+            // rows by up to the post-bake tail and misses the same amount at its real end.
+            // Durations, the billed figures, stay exact.
             bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
                                            kind_, model_, start_ms_, start_ms_ + net});
         }

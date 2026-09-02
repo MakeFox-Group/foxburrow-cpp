@@ -142,6 +142,30 @@ std::size_t torch_card(int dev, const JobId& own_job,
         }
         ++killed;
     }
+    // QUIESCE BEFORE THE STRIP (glucose 2026-09-02 05:58 context death):
+    // the kills above unwound the victims' C++ handles, so holders_on
+    // reads 0 — but their kernels are still QUEUED on the device, and
+    // stripping residency now vacates weight spans a mid-flight DiT is
+    // reading; the reap re-serves them under the live kernel and the
+    // context dies sticky (cudaErrorUnknown on every later op until
+    // restart — 4 user-fatal jobs). One bounded device sync makes the
+    // strip's CPU-side liveness verdict true on the GPU as well. This is a
+    // correctness wait on in-flight kernels, not a policy sleep (R1); it
+    // is bounded by one kernel queue. A sync error means the context is
+    // ALREADY dying — proceed, the runner's sticky-fault offline handles
+    // that card.
+    {
+        int prev = -1;
+        if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
+        if (prev != dev && cudaSetDevice(dev) != cudaSuccess) cudaGetLastError();
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            cudaGetLastError();
+            spdlog::error("[torch] dev={} post-kill device sync failed — "
+                          "context already unhealthy; stripping anyway", dev);
+        }
+        if (prev >= 0 && prev != dev && cudaSetDevice(prev) != cudaSuccess)
+            cudaGetLastError();
+    }
     // Strip residency, POLICY PINS INCLUDED (R2: "evict every resident incl.
     // policy pins"). Stage pins of just-killed peers lift as their stages
     // unwind; the caller's retry ladder sweeps those the moment they free —

@@ -92,7 +92,14 @@ inline const char* to_string(ErrorClass ec) {
 // The recovery probe re-onlines it if a later alloc test passes (a false-positive / transient assert);
 // a genuinely context-corrupted card keeps failing the probe and stays offline until a daemon recycle.
 inline bool is_sticky_gpu_fault(const std::string& s) {
-    return s.find("illegal memory access")     != std::string::npos
+    // "CUDA error: unknown error" (glucose 2026-09-02 05:58): the classic
+    // sticky poisoned-context symptom — every subsequent op on the card
+    // returns it until the process restarts. Without it here the card
+    // stayed Online and ate jobs for 2.5 minutes. Wire class stays
+    // Capacity (the INPUT is innocent — it re-routes); this predicate only
+    // drives the local offline.
+    return s.find("CUDA error: unknown error") != std::string::npos
+        || s.find("illegal memory access")     != std::string::npos
         || s.find("device-side assert")        != std::string::npos
         || s.find("misaligned address")        != std::string::npos
         || s.find("unspecified launch failure") != std::string::npos

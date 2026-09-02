@@ -1465,6 +1465,29 @@ void GpuRunner::loop() {
                         spdlog::error("[gpu-{}] OPERATOR ACTION: this GPU is offline until foxburrowd is "
                                       "restarted (a sticky CUDA context fault can't be cleared in-process).",
                                       lane_.index());
+                        // LAST-CARD SELF-HEAL (glucose 2026-09-02): when the sticky offline
+                        // leaves NO online card, the burrow serves nothing and a poisoned
+                        // context cannot recover in-process — limping is strictly worse than
+                        // restarting. Exit non-zero; systemd (Restart=on-failure) brings the
+                        // daemon back with a clean context in seconds and queued work
+                        // re-routes meanwhile.
+                        std::size_t online = 0;
+                        {
+                            auto& gg = foxburrow::Gpus::instance();
+                            std::set<int> seen;
+                            for (std::size_t li = 0; li < gg.lane_count(); ++li) {
+                                auto& c = gg.lane(static_cast<int>(li)).card();
+                                if (!seen.insert(c.cuda_index()).second) continue;
+                                if (c.power_status() == foxburrow::Gpu::Power::Online) ++online;
+                            }
+                        }
+                        if (online == 0) {
+                            spdlog::critical("[gpu-{}] LAST card offline with a sticky context "
+                                             "fault — exiting for a clean systemd restart; "
+                                             "queued work re-routes", lane_.index());
+                            spdlog::default_logger()->flush();
+                            std::_Exit(66);
+                        }
                     }
                 }
             }

@@ -6,6 +6,7 @@
 #include "foxburrow/tokenization.hpp"
 
 #include <torch/torch.h>
+#include <spdlog/spdlog.h>   // HandleScope's per-release failure reporting
 
 #include <functional>
 #include <optional>
@@ -204,10 +205,19 @@ public:
         HandleScope& operator=(const HandleScope&) = delete;
         ~HandleScope() noexcept {
             if (p == nullptr) return;
-            try {
-                p->release_unet_handle();
-                p->release_clip_handles();
-                p->release_load_pins();
+            // Three independent blocks (audit M1): one throw must not
+            // silently skip the other two releases.
+            try { p->release_unet_handle(); } catch (const std::exception& e) {
+                spdlog::error("[handle-scope] release_unet_handle threw: {}",
+                              e.what());
+            } catch (...) {}
+            try { p->release_clip_handles(); } catch (const std::exception& e) {
+                spdlog::error("[handle-scope] release_clip_handles threw: {}",
+                              e.what());
+            } catch (...) {}
+            try { p->release_load_pins(); } catch (const std::exception& e) {
+                spdlog::error("[handle-scope] release_load_pins threw: {}",
+                              e.what());
             } catch (...) {}
         }
     };

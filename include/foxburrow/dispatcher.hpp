@@ -430,13 +430,13 @@ private:
         std::mutex pending_sdxl_drop_mu;
         std::set<std::string> pending_sdxl_drops;
 
-        // GPU-split terminal-OOM marker: a PEER lane on this same physical card hit an
-        // unrecoverable OOM and needs this lane's pipelines dropped too (they pin VRAM
-        // the peer can't reach). Set by the drop_all_pipelines hook, consumed by THIS
-        // lane's own runner thread at its next ensure_pipeline — the only thread allowed
-        // to touch these pipeline maps.
-        // pending_drop_all deleted: declared + read, never written — dead
-        // rescue code (see the dispatcher.cpp note at its former read site).
+        // pending_drop_all (the GPU-split terminal-OOM "drop this lane's
+        // pipelines too" marker) is DELETED: it was declared and read but
+        // never written anywhere — dead rescue code that read as coverage
+        // for the peer-OOM wedge while providing none. The wedge's cause is
+        // closed at the source by SDXLPipeline::HandleScope (handles
+        // released on every unwind). See the dispatcher.cpp note at the
+        // former read site.
 
         // ---- Worker health ----
         // The foxburrow scheduler reads `Quarantined` to mask a card from

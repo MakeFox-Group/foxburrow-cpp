@@ -3719,11 +3719,12 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
 
     // Transient ledger reservation, reassigned at each stage boundary; held
     // across the forward, released on return (incl. exception unwind). See the
+    // Handles released on EVERY exit, throws included (D2) — declared BEFORE
+    // vram_hold so teardown order matches sdxl_generate_impl (audit L2:
+    // stage pins release first, then component handles).
+    SDXLPipeline::HandleScope _handles{&mgr};
     // matching declaration in sdxl_generate_impl.
     TenancyPins vram_hold;
-    // Handles released on EVERY exit, throws included (D2) — see
-    // SDXLPipeline::HandleScope.
-    SDXLPipeline::HandleScope _handles{&mgr};
 
     // Patch all reqs with auto-detected prediction/zsnr (identical across the
     // batch by can_batch contract; do it once on a representative).
@@ -4623,6 +4624,11 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                  int width, int height,
                                  const GenerateParams& req)
 {
+    // Handles released on EVERY exit (audit B2): this phase-split VAE path
+    // acquires get_vae's load pin, which nothing on this path released — a
+    // held load pin gives the slot pins>0, so forget() DECLINED retirement
+    // permanently: the exact D2 class, left open here.
+    SDXLPipeline::HandleScope _handles{this};
     apply_vae_dtype(req);
     // Don't unconditionally unload UNet+CLIPs. EXPECTATIONS §5(2)
     // requires "Maximise model residency. Models stay loaded until

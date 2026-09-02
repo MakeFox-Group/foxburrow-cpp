@@ -244,15 +244,10 @@ Gpu::RowRelease Gpu::release_tenant_row(const std::string& tenant) {
     auto& r = residency_of(device().index());
     TenantId t = kNoTenant;
     for (const auto& e : r.snapshot()) {
-        // Exact tenant match first (forget_label's rule); rows that never
-        // populated e.tenant (audit A7: some CLIP paths) fall back to the
-        // derived key so they are reachable rather than misread as absent.
-        if (e.tenant == tenant
-            || (e.tenant.empty()
-                && component_tenant(e.label, e.subkind) == tenant)) {
-            t = e.token;
-            break;
-        }
+        // Exact tenant match, forget_label's rule. No empty-tenant fallback:
+        // adopt() populates e.tenant before storing and refuses empty labels
+        // (audit A7 — the fallback branch was unreachable).
+        if (e.tenant == tenant) { t = e.token; break; }
     }
     if (t == kNoTenant) return RowRelease::absent;
     bool forgot = false;
@@ -853,23 +848,19 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                 fit.ceiling > fit.stage_pinned_bytes
                     ? fit.ceiling - fit.stage_pinned_bytes : 0;
             bool torched = false;
-            // TORCH ONLY WHAT A TORCH CAN MOVE (root-cause D4). torch_card
-            // strips POLICY pins and kills peer JOBS; stage pins of
-            // surviving jobs are declined by forget()'s pins>0 test, and our
-            // own stage's pins it cannot touch at all. When the ceiling
-            // ALONE covers the ask — i.e. the only thing short is
-            // stage_pinned_bytes — a torch provably cannot change either
-            // term of this trigger, and firing it is guaranteed futile
-            // before the call (glucose 2026-08-31 21:05: TEN byte-identical
-            // refusals, pinned=5058 invariant across all ten, 21 GiB
-            // driver-free, ten futile torches). The old comment claiming
-            // "pinned slot bytes are EXACTLY what a torch removes" was false
-            // against torch.cpp's strip. Reassign instead: stage pins lift
-            // at their owners' P1 boundaries. The leaked-pin incident the
-            // old comment cited is now prevented at the source (HandleScope,
-            // D2) rather than burned off with a card reset.
-            const bool torch_can_help = fit.ceiling < room_ask;
-            if (structural < room_ask && torch_can_help) {
+            // NO torch_can_help GATE (D4 reverted per its own audit): the
+            // gate assumed a torch cannot move stage_pinned_bytes, but
+            // torch_card KILLS peer jobs and their stage pins lift as their
+            // stages unwind — asynchronously, i.e. AFTER the fit2 re-measure
+            // below, which is why the "ten byte-identical refusals,
+            // pinned invariant" evidence was a measured-too-early artifact,
+            // not proof of futility. Gating on it foreclosed torches that
+            // would have helped one beat later. The leaked-pin incident this
+            // branch was built for is now prevented at the SOURCE
+            // (HandleScope, D2), and the phantom-credit fix (D1) means the
+            // ladder above actually works — so reaching here at all should
+            // be exceedingly rare.
+            if (structural < room_ask) {
                 // R2 (owner ruling): torch once, progress-guarded by the
                 // ledger, re-measure; only then is refusal honest physics.
                 if (const auto* sc = current_stage_ctx();
@@ -909,14 +900,13 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
             if (structural < room_ask) {
                 spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} MiB, "
                              "{} MiB structurally admissible (ceiling={} "
-                             "pinned={} free-now={} torched={} "
-                             "torch_can_help={}). {}",
+                             "pinned={} free-now={} torched={}). {}",
                              dev.str(), family ? family : "?",
                              stage ? stage : "?", room_ask >> 20,
                              structural >> 20, fit.ceiling >> 20,
                              fit.immovable_bytes >> 20,
                              card.available_bytes() >> 20, torched,
-                             torch_can_help, ar->occupancy());
+                             ar->occupancy());
                 // OOM-WORDED so the runner's is_oom substring classifier
                 // routes it to reassign, exactly as anima_pipeline does.
                 throw std::runtime_error(
@@ -1416,10 +1406,10 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
     std::string tenant;
     for (const auto& e : r.snapshot())
         if (e.token == t) {
-            bytes = e.bytes;
-            tenant = !e.tenant.empty()
-                         ? e.tenant
-                         : component_tenant(e.label, e.subkind);
+            bytes  = e.bytes;
+            // e.tenant is always populated (adopt() sets it before storing
+            // and refuses empty labels — audit A7); no derived-key fallback.
+            tenant = e.tenant;
             break;
         }
     if (!r.forget(t)) {
@@ -1444,12 +1434,13 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
     return bytes;
 }
 
-std::size_t Gpu::unload_model(TenantId t) {
+std::size_t Gpu::unload_model(TenantId t, bool* forgot) {
     // forget() (inside the helper) runs the tenancy's unload hook, which is
     // what actually drops the owner's module and releases the tensors. That
     // ordering is load-bearing: the bytes must not be reused until the
-    // module referencing them is gone.
-    return retire_row_and_vacate_(t);
+    // module referencing them is gone. *forgot carries the tri-state (audit
+    // M3): a zero-byte row that was GRANTED must not count as a decline.
+    return retire_row_and_vacate_(t, forgot);
 }
 
 

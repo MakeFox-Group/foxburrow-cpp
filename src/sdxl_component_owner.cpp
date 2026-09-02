@@ -942,11 +942,13 @@ AutoencoderKL SDXLPipeline::get_vae() {
   }
 }
 
-// LOCKING CONTRACT: this MUTATES the shared device copy (clear_loras below), so
-// the caller must already hold the UNet guard. Both live call sites are inside
-// sdxl_generate_impl, which takes SDXLPipeline::access_unet() for the whole
-// generate — so taking the guard here would self-deadlock (std::shared_mutex is
-// not recursive), not add safety.
+// LOCKING CONTRACT (rewritten, audit L3 — the old text was stale three
+// ways): the release_* family no longer mutates the shared device copy
+// (release_unet_handle explicitly does NOT clear_loras any more — see its
+// own comment), so none of them require the UNet guard. That is
+// load-bearing: SDXLPipeline::HandleScope calls all three during unwind
+// with no guard held, and the call-site census is "every scoped exit
+// path", not the two sites the old comment enumerated.
 //
 // Residual, stated rather than papered over: a request with NO at-output LoRAs
 // holds the guard in SHARED mode, and the terminal-OOM path can reach

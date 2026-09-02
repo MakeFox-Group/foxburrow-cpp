@@ -1718,6 +1718,13 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     // INIT_LATENT stage (there is no separate encode stage), so without this the encode would be
     // invisible; hires_encode / enhance_encode already map to VAE_ENCODE, so this just confirms it.
     foxburrow::set_stage_kind(foxburrow::StageKind::VAE_ENCODE);
+    // Same D2 guard its sibling stage_vae_decode carries (audit B3): every
+    // img2img / hires_encode / enhance_encode otherwise left the VAE
+    // strong-held until the next decode.
+    struct VaeHandleGuard {
+        AnimaPipeline* p;
+        ~VaeHandleGuard() { try { p->release_vae_handle(); } catch (...) {} }
+    } _vg{this};
     auto vae = load_vae();
     // SHARED: the encode only reads the weights, so lanes may still run it at
     // once — the guard is here for the stream ordering against a peer's load.

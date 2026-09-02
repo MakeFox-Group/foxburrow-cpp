@@ -1846,7 +1846,21 @@ bool Arena::evict_tenant(const std::string& tenant) noexcept {
     if (!carved()) return false;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& sl : slots_)
-        if (sl.tenant() == tenant) return sl.release();
+        if (sl.occupied() && sl.tenant() == tenant) {
+            // FILL GUARD (audit B1, critical): a slot mid-fill or filled but
+            // not yet first-pinned is NOT idle — begin_fill stamps the
+            // tenant before register_model creates the residency row, so
+            // the orphan-reclaim path (row ABSENT) could reach here during
+            // a peer's live fill and release() would reset bump_ under the
+            // filler's weight walk: every subsequent tensor aliases an
+            // already-allocated one, and the first reap after end_fill
+            // vacates the span under a live module. plan_reclaim applies
+            // exactly these two exclusions at plan time; this enforces them
+            // at take time.
+            if (filling_keys_.count(sl.key()) > 0 || sl.fresh_unpinned())
+                return false;
+            return sl.release();
+        }
     return false;
 }
 
@@ -2567,6 +2581,16 @@ std::size_t Arena::free_middle() const noexcept {
     // Debug-log use only (section 4): the budget minus committed-live.
     const VmmSpace::Stats st = space_.stats();
     return st.budget > st.va_live ? st.budget - st.va_live : 0;
+}
+
+std::size_t Arena::admissible_from(const VmmSpace::Stats& st) const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::size_t eff_af =
+        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
+    const std::size_t base_af = eff_af > st.va_live + pending_bytes_
+               ? eff_af - st.va_live - pending_bytes_ : 0;
+    return base_af + std::min(vacant_bytes_, st.vacant_backed);
 }
 
 std::size_t Arena::admissible_bytes() const noexcept {

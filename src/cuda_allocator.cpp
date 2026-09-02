@@ -314,7 +314,10 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  st.committed_idle >> 20, st.pool_held >> 20,
                  a->pending_free_bytes() >> 20,
                  a->max_contiguous_bytes() >> 20,
-                 a->admissible_bytes() >> 20, st.vacant_backed >> 20,
+                 // ONE snapshot for idle + admissible (audit 8-1): the
+                 // D1-signature grep is only sound when both terms are
+                 // sampled together.
+                 a->admissible_from(st) >> 20, st.vacant_backed >> 20,
                  st.stash >> 20, st.budget_squeeze >> 20,
                  fr >> 20, a->occupancy());
     (void)fb_alloc;

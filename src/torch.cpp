@@ -158,9 +158,12 @@ std::size_t torch_card(int dev, const JobId& own_job,
             // them, killed peers' pins lift at their P1 boundary, and the
             // caller's retry sweep reclaims those bytes the moment they free.
             if (s.policy_pinned) card.pin_model(s.token, false, /*policy=*/true);
-            const std::size_t got = card.unload_model(s.token);
-            freed += got;
-            if (got > 0) ++rows_gone; else ++rows_declined;
+            bool fg = false;
+            freed += card.unload_model(s.token, &fg);
+            // Tri-state, not bytes (audit M3): a zero-byte row that was
+            // GRANTED is gone, not declined — the whole point of this split
+            // is that the line be trustworthy.
+            if (fg) ++rows_gone; else ++rows_declined;
         }
     }
     // REAP THE SLOTS THE STRIP JUST EMPTIED (root-cause D6). unload_model /

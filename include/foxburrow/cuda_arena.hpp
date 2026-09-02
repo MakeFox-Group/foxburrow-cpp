@@ -1221,6 +1221,15 @@ public:
     };
     [[nodiscard]] std::vector<SlotInfo> slot_inventory() const;
 
+    // admissible_bytes computed FROM a caller-supplied stats snapshot
+    // (audit 8-1): the fb-oom line's D1-signature grep — idle=0 with
+    // admissible>0 must never co-occur — is only sound when both terms come
+    // from ONE snapshot; three independent samples let a peer's vacate land
+    // in the gap and manufacture the signature. Takes mu_ for the arena's
+    // own terms only.
+    [[nodiscard]] std::size_t admissible_from(
+        const VmmSpace::Stats& st) const noexcept;
+
 private:
     std::atomic<bool>  carved_{false};
     int                device_ = -1;

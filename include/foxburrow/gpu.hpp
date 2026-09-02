@@ -620,7 +620,7 @@ public:
                                           bool assume_idle = false) const;
     void        touch_model(TenantId t);
     void        pin_model(TenantId t, bool pinned, bool policy = false);
-    std::size_t unload_model(TenantId t);
+    std::size_t unload_model(TenantId t, bool* forgot = nullptr);
 
     // ------- admission (step 4) -------
     //

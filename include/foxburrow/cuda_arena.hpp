@@ -763,11 +763,23 @@ public:
     // whole-model weight mints to whichever lane's thread loaded them;
     // measured: sdxl "live" p95 24.8 GiB on a 32 GiB card). Weights never
     // enter the lane index, so peak - live is a real workspace number.
+    //
+    // LOGICAL, not settle-time (ws contamination, second head): a freed
+    // transient stays in lane_live_bytes_ until its stream events retire,
+    // so the physical peak measures allocation TURNOVER under settle
+    // latency — an SDXL denoise loop read as an 18 GiB "workspace" on a
+    // card whose true concurrent demand was ~2 GiB, the admission gate
+    // charged that p95 per distinct model, every card looked full, and
+    // mid-job stages hopped to cold cards reloading everything. The
+    // watermark reads the logical counters (decremented the moment the
+    // free is ISSUED); settle latency is already charged at admission by
+    // the ceiling's pending-free discount — charging it here too was a
+    // double count.
     [[nodiscard]] std::pair<std::size_t, std::size_t>
     lane_watermark(std::uint32_t lane) const noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         if (lane >= kMaxLanes) return {0, 0};
-        return {lane_live_bytes_[lane], lane_peak_[lane]};
+        return {lane_logical_bytes_[lane], lane_peak_[lane]};
     }
 
     [[nodiscard]] std::size_t free_middle() const noexcept;
@@ -1421,10 +1433,20 @@ private:
     // it per lane; the free path resolves a base's length from it. One flat
     // map, the shape lane_heap_live_ had, because the free path looks up by
     // ADDRESS and only drain_lane ever filters by lane.
-    std::unordered_map<std::uintptr_t,
-                       std::pair<std::uint32_t, std::size_t>> lane_live_;
-    std::size_t        lane_live_bytes_[kMaxLanes]{};
-    std::size_t        lane_peak_[kMaxLanes]{};
+    struct LaneLive {
+        std::uint32_t lane;
+        std::size_t   bytes;
+        // The logical decrement fired (free issued). Guards the settle path
+        // against double-decrementing, and covers release_immediate callers
+        // that never went through deallocate (rollbacks).
+        bool          logical_freed = false;
+    };
+    std::unordered_map<std::uintptr_t, LaneLive> lane_live_;
+    std::size_t        lane_live_bytes_[kMaxLanes]{};     // settle-time (physical)
+    std::size_t        lane_logical_bytes_[kMaxLanes]{};  // free-issued (watermark feed)
+    std::size_t        lane_peak_[kMaxLanes]{};           // peak of LOGICAL
+    // Issue-time logical release for the watermark; idempotent per block.
+    void logical_release_locked_(std::uintptr_t base) noexcept;
     // What carve() was last handed. See last_request().
     CarveRequest        last_req_{};
     mutable std::mutex mu_;

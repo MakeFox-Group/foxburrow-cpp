@@ -699,9 +699,9 @@ std::vector<std::string> Arena::transient_map_lines() const {
     std::map<std::uint32_t, LaneAgg> per_lane;
     for (const auto& [base, info] : lane_live_) {
         (void)base;
-        auto& la = per_lane[info.first];
-        la.count += 1; la.total += info.second;
-        la.largest = std::max<std::uint64_t>(la.largest, info.second);
+        auto& la = per_lane[info.lane];
+        la.count += 1; la.total += info.bytes;
+        la.largest = std::max<std::uint64_t>(la.largest, info.bytes);
     }
     for (const auto& [lane, la] : per_lane)
         out.push_back("  lane" + std::to_string(lane) + " transient live="
@@ -2355,9 +2355,12 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
 
     const Span s = *got.span;
     if (lt == Lifetime::Transient && lane < kMaxLanes) {
-        lane_live_[s.base] = {lane, s.bytes};
-        lane_live_bytes_[lane] += s.bytes;
-        lane_peak_[lane] = std::max(lane_peak_[lane], lane_live_bytes_[lane]);
+        lane_live_[s.base] = LaneLive{lane, s.bytes};
+        lane_live_bytes_[lane]    += s.bytes;
+        lane_logical_bytes_[lane] += s.bytes;
+        // Peak of the LOGICAL series: true concurrent demand, not
+        // allocation turnover under settle latency (see lane_watermark).
+        lane_peak_[lane] = std::max(lane_peak_[lane], lane_logical_bytes_[lane]);
     }
     out.fail = VmmSpace::Fail::ok;
     out.span = s;
@@ -2416,13 +2419,27 @@ cudaEvent_t Arena::take_event_locked_() noexcept {
 // on it. release_span is pure bookkeeping under lazy decommit (granule refs
 // drop, granules STAY mapped), so calling it under mu_ is safe and issues
 // zero driver calls.
+void Arena::logical_release_locked_(std::uintptr_t base) noexcept {
+    auto it = lane_live_.find(base);
+    if (it == lane_live_.end() || it->second.logical_freed) return;
+    it->second.logical_freed = true;
+    const auto lane = it->second.lane;
+    if (lane < kMaxLanes)
+        lane_logical_bytes_[lane] -=
+            std::min(lane_logical_bytes_[lane], it->second.bytes);
+}
+
 void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
     if (g_settle_notify != nullptr) g_settle_notify(device_, base);
+    // Callers that never went through deallocate (rollbacks) reach the
+    // logical decrement here; the flag makes the deallocate-then-settle
+    // sequence decrement exactly once.
+    logical_release_locked_(base);
     if (auto it = lane_live_.find(base); it != lane_live_.end()) {
-        const auto lane = it->second.first;
+        const auto lane = it->second.lane;
         if (lane < kMaxLanes)
             lane_live_bytes_[lane] -=
-                std::min(lane_live_bytes_[lane], it->second.second);
+                std::min(lane_live_bytes_[lane], it->second.bytes);
         lane_live_.erase(it);
     }
     (void)space_.release_span(Span{base, 0});
@@ -2639,6 +2656,11 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
             release_immediate_locked_(base);
             return true;
         }
+        // The free is ISSUED here even though the bytes settle later: the
+        // logical lane counter drops now, so the stage watermark measures
+        // concurrent demand rather than turnover (the physical counter
+        // drops at release_immediate, when the events retire).
+        logical_release_locked_(base);
         pending_bytes_ += bytes;
         pending_blocks_[base] = PendingBlock{base, bytes, outstanding};
         ++sstats_.deferred;
@@ -2664,13 +2686,16 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     DrainReport r;
     for (const auto& [base, info] : lane_live_) {
         (void)base;
-        if (info.first != lane) continue;
-        r.residual_bytes += info.second;
+        if (info.lane != lane) continue;
+        // Residual = blocks whose FREE was never issued — an upstream leak.
+        // A freed-but-unsettled block is on its way out and is not one.
+        if (info.logical_freed) continue;
+        r.residual_bytes += info.bytes;
         r.residual_blocks += 1;
     }
     r.peak_bytes = lane_peak_[lane];
     r.heap_reset = (r.residual_blocks == 0);
-    lane_peak_[lane] = lane_live_bytes_[lane];
+    lane_peak_[lane] = lane_logical_bytes_[lane];
     return r;
 }
 

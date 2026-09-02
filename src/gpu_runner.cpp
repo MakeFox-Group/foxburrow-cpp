@@ -595,9 +595,15 @@ void GpuRunner::loop() {
                         const auto speak = wm.second;
                         foxburrow::StageProfiler::instance().stash_carve_peak(
                             dev, lane, speak);
-                        // THE MEASURED WORKING SET. `slive` is the resident
-                        // set (weights) and `speak - slive` the workspace this
-                        // stage actually needed. Fed straight to the planner
+                        // THE MEASURED WORKING SET. Both figures are the
+                        // lane's LOGICAL transient counters (frees count the
+                        // moment they are issued, not when they settle), so
+                        // `speak - slive` is the concurrent workspace this
+                        // stage actually needed — not its allocation
+                        // turnover under settle latency, which is what the
+                        // physical counters measure and what inflated the
+                        // sdxl ws p95 to 16.5 GiB and refused every
+                        // second distinct model per card. Fed to the planner
                         // rather than through the journal: the journal is
                         // disabled when [dirs] profiles is unset, and a gate
                         // that silently reverts to a hardcoded constant when

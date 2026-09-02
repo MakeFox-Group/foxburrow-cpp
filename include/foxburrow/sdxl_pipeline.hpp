@@ -206,18 +206,20 @@ public:
         ~HandleScope() noexcept {
             if (p == nullptr) return;
             // Three independent blocks (audit M1): one throw must not
-            // silently skip the other two releases.
+            // silently skip the other two releases. The report calls are
+            // themselves guarded (r2 G2) — spdlog can throw, and this
+            // destructor is noexcept.
             try { p->release_unet_handle(); } catch (const std::exception& e) {
-                spdlog::error("[handle-scope] release_unet_handle threw: {}",
-                              e.what());
+                try { spdlog::error("[handle-scope] release_unet_handle "
+                                    "threw: {}", e.what()); } catch (...) {}
             } catch (...) {}
             try { p->release_clip_handles(); } catch (const std::exception& e) {
-                spdlog::error("[handle-scope] release_clip_handles threw: {}",
-                              e.what());
+                try { spdlog::error("[handle-scope] release_clip_handles "
+                                    "threw: {}", e.what()); } catch (...) {}
             } catch (...) {}
             try { p->release_load_pins(); } catch (const std::exception& e) {
-                spdlog::error("[handle-scope] release_load_pins threw: {}",
-                              e.what());
+                try { spdlog::error("[handle-scope] release_load_pins "
+                                    "threw: {}", e.what()); } catch (...) {}
             } catch (...) {}
         }
     };

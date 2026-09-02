@@ -898,13 +898,24 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                 }
             }
             if (structural < room_ask) {
+                // CURRENT numbers, one sample (audit r2 G1): the old line
+                // printed the PRE-torch fit while structural came from the
+                // post-torch fit2 — three figures that never reconciled,
+                // which is exactly the measured-too-early artifact that
+                // produced the D4 mistake. Re-measure once, print that.
+                const auto fitn = ar->can_fit(room_ask);
                 spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} MiB, "
                              "{} MiB structurally admissible (ceiling={} "
-                             "pinned={} free-now={} torched={}). {}",
+                             "stage-pinned={} immovable={} free-now={} "
+                             "torched={}). {}",
                              dev.str(), family ? family : "?",
                              stage ? stage : "?", room_ask >> 20,
-                             structural >> 20, fit.ceiling >> 20,
-                             fit.immovable_bytes >> 20,
+                             (fitn.ceiling > fitn.stage_pinned_bytes
+                                  ? fitn.ceiling - fitn.stage_pinned_bytes
+                                  : 0) >> 20,
+                             fitn.ceiling >> 20,
+                             fitn.stage_pinned_bytes >> 20,
+                             fitn.immovable_bytes >> 20,
                              card.available_bytes() >> 20, torched,
                              ar->occupancy());
                 // OOM-WORDED so the runner's is_oom substring classifier
@@ -1419,8 +1430,9 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
         // decline every time so the wedge is visible the moment it forms.
         if (!tenant.empty())
             spdlog::warn("[residency] dev={} tenant '{}' DECLINED retirement "
-                         "(live holders still reference the module) — bytes "
-                         "unevictable until the holder releases",
+                         "(holders still reference the module, pins held, or "
+                         "the row is mid-retire) — bytes unevictable until "
+                         "the blocker clears",
                          device().index(), tenant);
         return 0;
     }
@@ -1429,8 +1441,13 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
     // band-backed tenant with no slot. The freed span returns on the next
     // reap.
     if (forgot) *forgot = true;
+    // OWNER RELEASE (r2 B1-1): forget() GRANTED, so the unload hook already
+    // dropped the module — the fresh-unpinned veto must not apply, or every
+    // loaded-but-never-pinned model retired here leaves a permanently
+    // unnameable occupied slot.
     if (!tenant.empty())
-        if (auto* a = arena(); a != nullptr) (void)a->evict_tenant(tenant);
+        if (auto* a = arena(); a != nullptr)
+            (void)a->evict_tenant(tenant, /*owner_release=*/true);
     return bytes;
 }
 

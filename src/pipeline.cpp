@@ -3723,7 +3723,8 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // vram_hold so teardown order matches sdxl_generate_impl (audit L2:
     // stage pins release first, then component handles).
     SDXLPipeline::HandleScope _handles{&mgr};
-    // matching declaration in sdxl_generate_impl.
+    // Stage-pin hold for the whole batch — the matching declaration in
+    // sdxl_generate_impl (audit r2 G3: comment re-attached to its object).
     TenancyPins vram_hold;
 
     // Patch all reqs with auto-detected prediction/zsnr (identical across the

@@ -745,6 +745,10 @@ bool WeightSlot::release() noexcept {
     // released through the non-policy path) — carrying it forward poisons
     // max_admissible_bytes' immovable sum forever. Zero it with the tenant.
     policy_pins_ = 0;
+    // A released slot is nobody's fresh fill (r2 B1-1b): leaving the flag
+    // set was inert only because every reader short-circuits on occupied()
+    // first — half an escape hatch nobody should get to rediscover.
+    fresh_unpinned_ = false;
     return true;
 }
 
@@ -1426,6 +1430,7 @@ void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
     t_filling_key  = plan.key;
     t_filling_base = plan.base;
     ++filling_keys_[plan.key];
+    filling_bases_.insert(plan.base);   // slot-scoped mid-fill identity (r2 B1-1a)
 }
 
 void Arena::end_fill() noexcept {
@@ -1434,6 +1439,7 @@ void Arena::end_fill() noexcept {
         auto it = filling_keys_.find(t_filling_key);
         if (it != filling_keys_.end() && --it->second == 0) filling_keys_.erase(it);
     }
+    if (t_filling_base != 0) filling_bases_.erase(t_filling_base);
     t_filling_key  = 0;
     t_filling_base = 0;
 }
@@ -1842,22 +1848,34 @@ bool Arena::rename_tenant(const std::string& from, const std::string& to) noexce
     return false;
 }
 
-bool Arena::evict_tenant(const std::string& tenant) noexcept {
+bool Arena::evict_tenant(const std::string& tenant,
+                         bool owner_release) noexcept {
     if (!carved()) return false;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& sl : slots_)
         if (sl.occupied() && sl.tenant() == tenant) {
-            // FILL GUARD (audit B1, critical): a slot mid-fill or filled but
-            // not yet first-pinned is NOT idle — begin_fill stamps the
-            // tenant before register_model creates the residency row, so
-            // the orphan-reclaim path (row ABSENT) could reach here during
-            // a peer's live fill and release() would reset bump_ under the
-            // filler's weight walk: every subsequent tensor aliases an
-            // already-allocated one, and the first reap after end_fill
-            // vacates the span under a live module. plan_reclaim applies
-            // exactly these two exclusions at plan time; this enforces them
-            // at take time.
-            if (filling_keys_.count(sl.key()) > 0 || sl.fresh_unpinned())
+            // MID-FILL VETO, always, SLOT-scoped (audit B1 + r2 B1-1a):
+            // begin_fill stamps the tenant before register_model creates
+            // the residency row, so an ABSENT-row reclaim could reach a
+            // slot a peer is actively filling — release() would reset
+            // bump_ under the filler's weight walk (every subsequent
+            // tensor aliasing an already-allocated one) and the first reap
+            // after end_fill would vacate the span under a live module.
+            // Scoped by SPAN BASE, not layout key: multiple slots share a
+            // layout by design, and the key-scoped veto refused idle
+            // tenants in sibling slots.
+            if (filling_bases_.count(sl.span().base) > 0)
+                return false;
+            // FRESH-UNPINNED VETO only for callers that cannot prove the
+            // module is gone (r2 B1-1, critical): a filled-but-never-
+            // pinned slot may be pre-register mid-materialise. An OWNER
+            // RELEASE (retire_row_and_vacate_ after forget() GRANTED — the
+            // unload hook already dropped the module) must skip this veto,
+            // or every loaded-but-not-yet-pinned model retired through the
+            // choke point leaves a permanently unnameable occupied slot:
+            // the D3 orphan class this machinery exists to close, minted
+            // by its own guard.
+            if (!owner_release && sl.fresh_unpinned())
                 return false;
             return sl.release();
         }

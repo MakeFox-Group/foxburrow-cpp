@@ -167,7 +167,17 @@ std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
     std::size_t retired = 0;
     auto take = [&](const std::string& v) {
         if (!notify_slot_evicted(dev, v)) return;
-        (void)a->evict_tenant(v);
+        // Respect the refusal (audit r2 B1-4): the hook has already retired
+        // the row, so a vetoed evict here leaves a row-less occupied slot —
+        // crediting it as retired both miscounted and hid the orphan. A
+        // band-backed tenant (no slot at all) still counts: the row
+        // retirement freed its bytes; is_resident distinguishes the two.
+        if (!a->evict_tenant(v) && a->is_resident(v)) {
+            spdlog::warn("[fb-slot] dev={} evict_tenant('{}') REFUSED "
+                         "post-row-retire (mid-fill or fresh) — slot left "
+                         "for the owner path", dev, v);
+            return;
+        }
         ++retired;
         // REAP AFTER EVERY EVICTION, or the loop below cannot see its own work.
         //
@@ -402,7 +412,20 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 std::size_t retired = 0, freed_est = 0;
                 auto take = [&](const std::string& v, std::size_t bytes) {
                     if (!notify_slot_evicted(dev, v)) return;   // owner declined
-                    (void)a->evict_tenant(v);                   // no-op if unslotted
+                    // Respect the refusal (audit r2 B1-4): crediting a
+                    // vetoed evict into freed_est could stop this ladder
+                    // early while the card still had evictable tenants —
+                    // the refusal-as-progress lie. Band-backed tenants
+                    // (no slot) still count: evict_tenant finds no slot
+                    // and returns false, but the ROW retirement above
+                    // already freed their bytes — distinguish via
+                    // is_resident.
+                    if (!a->evict_tenant(v) && a->is_resident(v)) {
+                        spdlog::warn("[fb-slot] dev={} evict_tenant('{}') "
+                                     "REFUSED post-row-retire (mid-fill or "
+                                     "fresh) — not credited", dev, v);
+                        return;
+                    }
                     ++retired;
                     freed_est += bytes;
                 };

@@ -1135,7 +1135,12 @@ public:
     // another's request.
     bool rename_tenant(const std::string& from, const std::string& to) noexcept;
 
-    [[nodiscard]] bool        evict_tenant(const std::string& tenant) noexcept;
+    // owner_release: the caller proves the module is already gone (the
+    // residency unload hook GRANTED before this call) — skips the
+    // fresh-unpinned veto that would otherwise orphan a loaded-but-never-
+    // pinned tenant. The slot-scoped mid-fill veto applies to everyone.
+    [[nodiscard]] bool        evict_tenant(const std::string& tenant,
+                                           bool owner_release = false) noexcept;
     [[nodiscard]] bool        is_resident(const std::string& tenant) const noexcept;
     [[nodiscard]] std::size_t slot_bytes_for(LayoutKey key) const noexcept;
     // Capacity of the slot `tenant` occupies (0 if it holds none) -- what a
@@ -1270,6 +1275,12 @@ private:
     // that is what a RECLAIMING thread has to ask before taking one. Refcounted:
     // two lanes can legitimately fill the same layout at once.
     std::unordered_map<LayoutKey, std::uint32_t> filling_keys_;
+    // The SPAN BASES currently mid-fill (audit r2 B1-1a): filling_keys_ is
+    // layout-scoped, and multiple slots share a layout by design — a
+    // key-scoped take-time veto refused idle tenants in sibling slots of a
+    // key someone else was filling, which at take time (row already gone)
+    // manufactured orphans. The base identifies the exact slot.
+    std::set<std::uintptr_t> filling_bases_;
     // Resolve a slot by (layout, span base). The base is stable across
     // reap_free_slots_locked_'s compaction; an index is not. Everything that
     // holds a slot ACROSS a call that can reap must use this.

@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <exception>
 #include <cstdlib>
 #include <fstream>
@@ -636,11 +637,6 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     std::vector<market::Cand>             cands;
     for (const auto& s : snap) {
         if (s.pinned || keep.count(s.token) != 0) continue;
-        // Idle floor (r3 OR-4, mirroring the lister's): a tenant touched
-        // within the last beat is between copy_on and its pin — the load-
-        // handoff window. Not independently exploitable (holders_on covers
-        // it) but no reason for the market to court the race.
-        if (s.idle_s < 5.0) continue;
         const double demand  = s.label.empty() ? 0.0 : dt.demand(s.label);
         const double recency = std::exp2(-s.idle_s / 60.0);
         double heat = std::max(1e-3, (0.1 + demand) * recency);
@@ -651,6 +647,13 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
             const auto tf = family_from_string(s.family);
             if (tf != ModelFamily::Unknown && !family_is_video(tf)) heat = 1e-3;
         }
+        // Idle floor as PRICE, not veto (r3 OR-4 → r4 C-1): a tenant touched
+        // within the last beat is likely mid load-handoff, so the market
+        // must not QUOTE it — but the backstop's contract ("evicts
+        // best-effort, exactly like the pre-market code") is the last rung
+        // before a torch and must still reach it. Priced to the ceiling, it
+        // sorts last in the backstop and is quoted never.
+        if (s.idle_s < 5.0) heat = std::numeric_limits<double>::max() / 4;
         elig.push_back(&s);
         cands.push_back({s.bytes, heat});
     }
@@ -909,30 +912,35 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                 // which is exactly the measured-too-early artifact that
                 // produced the D4 mistake. Re-measure once, print that.
                 const auto fitn = ar->can_fit(room_ask);
-                spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} MiB, "
-                             "{} MiB structurally admissible (ceiling={} "
-                             "stage-pinned={} immovable={} free-now={} "
-                             "torched={}). {}",
-                             dev.str(), family ? family : "?",
-                             stage ? stage : "?", room_ask >> 20,
-                             (fitn.ceiling > fitn.stage_pinned_bytes
-                                  ? fitn.ceiling - fitn.stage_pinned_bytes
-                                  : 0) >> 20,
-                             fitn.ceiling >> 20,
-                             fitn.stage_pinned_bytes >> 20,
-                             fitn.immovable_bytes >> 20,
-                             card.available_bytes() >> 20, torched,
-                             ar->occupancy());
-                // Decision variable = the SAME fresh sample the line prints
-                // (r3 F5): gating on the stale pre-torch `structural` while
-                // printing fitn was the last number mismatch left.
+                // Decision variable = the SAME fresh sample any line below
+                // prints (r3 F5), and the DECISION comes before the WORDS
+                // (r4 F5): a "REFUSED" warn followed by a successful
+                // fall-through reserve was a lie in the log.
                 const std::size_t structural_now =
                     fitn.ceiling > fitn.stage_pinned_bytes
                         ? fitn.ceiling - fitn.stage_pinned_bytes : 0;
                 if (structural_now >= room_ask) {
                     // The re-measure says it fits after all (a peer's pins
                     // lifted between samples) — fall through and reserve.
+                    spdlog::info("[{}] stage reserve ({}/{}) recovered on "
+                                 "re-measure: need={} MiB, {} MiB structural "
+                                 "now (torched={})",
+                                 dev.str(), family ? family : "?",
+                                 stage ? stage : "?", room_ask >> 20,
+                                 structural_now >> 20, torched);
                 } else {
+                spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} MiB, "
+                             "{} MiB structurally admissible (ceiling={} "
+                             "stage-pinned={} immovable={} free-now={} "
+                             "torched={}). {}",
+                             dev.str(), family ? family : "?",
+                             stage ? stage : "?", room_ask >> 20,
+                             structural_now >> 20,
+                             fitn.ceiling >> 20,
+                             fitn.stage_pinned_bytes >> 20,
+                             fitn.immovable_bytes >> 20,
+                             card.available_bytes() >> 20, torched,
+                             ar->occupancy());
                 // OOM-WORDED so the runner's is_oom substring classifier
                 // routes it to reassign, exactly as anima_pipeline does.
                 throw std::runtime_error(
@@ -1431,14 +1439,28 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
     auto& r = residency_of(device().index());
     std::size_t bytes = 0;
     std::string tenant;
+    bool row_found = false;
     for (const auto& e : r.snapshot())
         if (e.token == t) {
             bytes  = e.bytes;
             // e.tenant is always populated (adopt() sets it before storing
             // and refuses empty labels — audit A7); no derived-key fallback.
             tenant = e.tenant;
+            row_found = true;
             break;
         }
+    // ABSENT != DECLINED (r4 BLOCK-3): a token whose row is already gone
+    // (a concurrent retirement won the race) is a fait accompli, not a
+    // refusal — reporting it as a decline taught callers (ModelPool's
+    // decline honouring, the evict hook) to treat vanished rows as wedged.
+    // It is a grant with nothing to do, and it says so.
+    if (!row_found) {
+        spdlog::info("[residency] dev={} token {} has no live row — already "
+                     "retired elsewhere; treating as granted",
+                     device().index(), t);
+        if (forgot) *forgot = true;
+        return 0;
+    }
     // SLOT IDENTITY CAPTURED BEFORE THE HOOK (audit r3 B2): two live rows
     // can name one tenant (a declined retirement + a band-backed reload),
     // so a name-keyed release after forget() resolved to the WRONG slot —

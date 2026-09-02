@@ -243,6 +243,11 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // by a live hook, not defaulted-through by an expired weak self.
             if (any_declined) {
                 declined.insert(k);
+                // Silent skips hid the wedge shape (r4 P-6): name the
+                // survivor so a pool that can free nothing says so.
+                spdlog::info("[pool '{}'] evict_to_fit: '{}' declined a "
+                             "device release — skipped this pass",
+                             id_, k.describe());
                 continue;
             }
             map_.erase(m);
@@ -254,6 +259,9 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
 
 std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
     std::size_t freed = 0;
+    // r4 BLOCK-1: a declined victim must not END the rescue — it is skipped
+    // and the scan moves to the next-coldest. Only an exhausted LRU exits.
+    std::unordered_set<ContentKey, ContentKeyHash> declined_er;
     while (freed < want_bytes) {
         ContentKey victim_key;
         std::shared_ptr<ModelBase> victim;
@@ -265,6 +273,7 @@ std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
             // resort and it wants bytes, not policy.
             auto victim_it = lru_.end();
             for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+                if (declined_er.count(*it)) continue;
                 auto m = map_.find(*it);
                 if (m == map_.end() || !m->second.model) continue;
                 if (m->second.model->host_bytes() == 0) continue;
@@ -289,8 +298,15 @@ std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
             }
             // HONOUR THE DECLINE (r3 B3) even in the last resort: a declined
             // copy has a live module in it — destroying the master here is
-            // how the owner-release UAF premise was manufactured.
-            if (any_declined) break;
+            // how the owner-release UAF premise was manufactured. But the
+            // decline ends only THIS victim's candidacy, not the rescue
+            // (r4 BLOCK-1): skip it and keep scanning colder entries.
+            if (any_declined) {
+                declined_er.insert(victim_key);
+                spdlog::warn("[host-oom] pool '{}': victim declined a device "
+                             "release — skipping it, scanning on", id_);
+                continue;
+            }
             map_.erase(m);
             lru_.erase(victim_it);
             const std::size_t after = resident_bytes_locked_();

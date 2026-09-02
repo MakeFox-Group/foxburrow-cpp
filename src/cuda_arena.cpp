@@ -718,6 +718,11 @@ std::optional<Span> WeightSlot::bump(std::size_t bytes) noexcept {
     return out;
 }
 
+std::uint64_t WeightSlot::next_gen() noexcept {
+    static std::atomic<std::uint64_t> g{0};
+    return g.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 bool WeightSlot::begin_fill(std::string tenant) noexcept {
     const bool refill = occupied() && tenant_ != tenant;
     // Reset the cursor. This is what makes the walk reproduce the previous
@@ -727,7 +732,7 @@ bool WeightSlot::begin_fill(std::string tenant) noexcept {
     tenant_ = std::move(tenant);
     // The bytes now mean something else. Anything holding a reference to what
     // was here is holding garbage, and generation() is how it finds out.
-    ++gen_;
+    gen_ = next_gen();
     // The just-loaded bytes are unprotected until the consumer takes its first
     // pin (up in the load caller, a few instructions after end_fill drops
     // filling_keys_). Guard that window: plan_fill will refuse to refill this
@@ -740,7 +745,7 @@ bool WeightSlot::release() noexcept {
     if (pins_ > 0) return false;
     tenant_.clear();
     bump_ = 0;
-    ++gen_;
+    gen_ = next_gen();
     // pins_ == 0 with policy_pins_ > 0 is a bookkeeping leak (a policy pin
     // released through the non-policy path) — carrying it forward poisons
     // max_admissible_bytes' immovable sum forever. Zero it with the tenant.
@@ -1408,7 +1413,7 @@ thread_local LayoutKey t_filling_key = 0;
 // the vector.
 thread_local std::uintptr_t t_filling_base = 0;
 
-void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
+bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     // RESOLVE BY SPAN BASE, NOT BY KEY. There are now several slots per layout,
     // so slot_index_(key) — first match — would begin_fill on a slot the plan
@@ -1423,7 +1428,7 @@ void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
             idx = static_cast<int>(i);
             break;
         }
-    if (idx < 0) return;
+    if (idx < 0) return false;
     // REFUSE A DOUBLE COMMIT (r3 F3): plan_fill's one-filler test runs under
     // mu_ but nothing is marked until here, so two lanes racing the gap can
     // both select this base — two interleaved bump cursors is two torn
@@ -1434,7 +1439,7 @@ void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
         spdlog::warn("[fb-slot] commit_fill REFUSED: base {:#x} already "
                      "mid-fill by a peer lane (plan raced the unlocked gap) "
                      "— this fill takes the band path", plan.base);
-        return;
+        return false;
     }
     auto& sl = slots_[static_cast<std::size_t>(idx)];
     (void)sl.begin_fill(tenant);
@@ -1442,7 +1447,15 @@ void Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
     t_filling_key  = plan.key;
     t_filling_base = plan.base;
     ++filling_keys_[plan.key];
-    ++filling_bases_[plan.base];    // slot-scoped mid-fill identity (r2/r3)
+    // Slot-scoped mid-fill identity (r2/r3). With the double-commit refusal
+    // above, a base's count can never exceed 1 — the map is a refcount only
+    // to pair mechanically with end_fill's decrement. Tripwire it (r4 F1):
+    // a 2 here means the refusal was bypassed and two walks share a cursor.
+    if (++filling_bases_[plan.base] > 1)
+        spdlog::error("[fb-slot] filling_bases_ count {} for base {:#x} — "
+                      "double-commit guard bypassed, THIS IS A BUG",
+                      filling_bases_[plan.base], plan.base);
+    return true;
 }
 
 void Arena::end_fill() noexcept {
@@ -1886,10 +1899,12 @@ bool Arena::evict_tenant_exact(const std::string& tenant,
             if (!sl.occupied() || sl.tenant() != tenant
                 || sl.generation() != ident.gen)
                 return false;
-            // Mid-fill veto applies to everyone, same belt as evict_tenant.
-            if (filling_bases_.count(sl.span().base) > 0
-                || (filling_keys_.count(sl.key()) > 0 && sl.fresh_unpinned()))
-                return false;
+            // No mid-fill or fresh-unpinned veto here (r4 BLOCK-2): the
+            // {base, gen, tenant} identity IS the guard — begin_fill,
+            // release and rename all bump gen_, so a slot that still
+            // matches the captured ident cannot have entered a fill or
+            // been refilled since the capture. The belts vetoed exactly
+            // the owner releases this path exists to perform.
             return sl.release();
         }
     return false;
@@ -1911,12 +1926,17 @@ bool Arena::evict_tenant(const std::string& tenant,
             // Scoped by SPAN BASE, not layout key: multiple slots share a
             // layout by design, and the key-scoped veto refused idle
             // tenants in sibling slots.
-            // Belt (r3 chief): the key clause backs the base clause for the
-            // window where a racing plan selected this base but has not yet
-            // committed — a fresh slot of a key someone is filling is
-            // suspect even before the base is marked.
-            if (filling_bases_.count(sl.span().base) > 0
-                || (filling_keys_.count(sl.key()) > 0 && sl.fresh_unpinned()))
+            // Belt (r3 chief, scoped r4 BLOCK-2): the key clause backs the
+            // base clause for the window where a racing plan selected this
+            // base but has not yet committed — a fresh slot of a key
+            // someone is filling is suspect even before the base is
+            // marked. It applies only to callers that cannot prove the
+            // module is gone: an OWNER release follows a granted forget()
+            // and must not be vetoed by a sibling's fill of the same key.
+            if (filling_bases_.count(sl.span().base) > 0)
+                return false;
+            if (!owner_release
+                && filling_keys_.count(sl.key()) > 0 && sl.fresh_unpinned())
                 return false;
             // FRESH-UNPINNED VETO only for callers that cannot prove the
             // module is gone (r2 B1-1, critical): a filled-but-never-

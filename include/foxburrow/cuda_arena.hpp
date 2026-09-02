@@ -469,7 +469,13 @@ public:
     void touch(std::uint64_t stamp) noexcept { last_use_ = stamp; }
     // Re-label the occupant WITHOUT touching the bytes or the cursor. Used when
     // a fill is mutated in place into something else -- see Arena::rename_tenant.
-    void  rename(std::string tenant) noexcept { tenant_ = std::move(tenant); ++gen_; }
+    void  rename(std::string tenant) noexcept { tenant_ = std::move(tenant); gen_ = next_gen(); }
+    // Generation stamps are GLOBALLY monotonic (r4 P-3): a per-slot ++
+    // restarts from that slot's own history, so a recarve that rebuilds the
+    // slot vector could mint a fresh slot at an old base whose counter
+    // walks back through a captured ident's value (ABA). One process-wide
+    // counter makes every stamp unique for the life of the process.
+    static std::uint64_t next_gen() noexcept;
     bool  release() noexcept;          // drop the tenant; refuses while pinned
     [[nodiscard]] bool owns(std::uintptr_t p) const noexcept { return span_.contains(p); }
 
@@ -886,7 +892,11 @@ public:
     [[nodiscard]] std::optional<FillPlan> plan_fill(LayoutKey key,
                                                     std::size_t bytes,
                                                     const std::string& tenant);
-    void commit_fill(const FillPlan& plan, const std::string& tenant) noexcept;
+    // Returns whether the commit actually armed a slot fill (r4
+    // F3-CALLER-BLIND): false when the plan's base vanished or a peer lane
+    // already holds the fill. A refused caller MUST NOT claim the slot in
+    // its logs or arm its end_fill guard — its walk takes the band path.
+    [[nodiscard]] bool commit_fill(const FillPlan& plan, const std::string& tenant) noexcept;
     void end_fill() noexcept;
 
     // ---- block streaming, for any component -------------------------------

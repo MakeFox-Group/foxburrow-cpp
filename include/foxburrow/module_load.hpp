@@ -172,15 +172,21 @@ inline void allocate_storage_on(torch::nn::Module& m,
                     }
                 }
                 // 2. COMMIT. Resets the cursor so the walk reproduces the layout.
-                if (may_fill) {
-                    arena->commit_fill(*plan, tenant);
+                // A refused commit (peer lane mid-fill, or the base vanished)
+                // means this walk takes the band path: no end_fill guard, and
+                // the log must not claim the slot (r4 F3-CALLER-BLIND).
+                if (may_fill && arena->commit_fill(*plan, tenant)) {
                     _fb_fill.a = arena;
+                    spdlog::debug("[fb-slot] dev={} key=0x{:x} base=+0x{:x} cap={}MiB "
+                                  "n={} tenant={}{}",
+                                  dev.index(), plan->key, plan->base,
+                                  plan->slot_bytes >> 20, lay.tensor_count, tenant,
+                                  plan->resident ? " (already resident)" : "");
+                } else if (may_fill) {
+                    spdlog::info("[fb-slot] dev={} key=0x{:x} '{}' commit "
+                                 "refused — loading via the band path",
+                                 dev.index(), plan->key, tenant);
                 }
-                spdlog::debug("[fb-slot] dev={} key=0x{:x} base=+0x{:x} cap={}MiB "
-                              "n={} tenant={}{}",
-                              dev.index(), plan->key, plan->base,
-                              plan->slot_bytes >> 20, lay.tensor_count, tenant,
-                              plan->resident ? " (already resident)" : "");
             }
         }
     }
@@ -289,11 +295,17 @@ inline WeightFillGuard begin_weight_fill(torch::Device dev, fb::LayoutKey key,
                 || res.forget_label(plan->must_evict);
     }
     if (may_fill) {
-        arena->commit_fill(*plan, tenant);
-        g.a = arena;
-        spdlog::info("[weight-fill] dev={} '{}' contiguous slot {} MiB "
-                     "(evicted '{}')", dev.index(), tenant, total_bytes >> 20,
-                     plan->must_evict.empty() ? "-" : plan->must_evict);
+        if (arena->commit_fill(*plan, tenant)) {
+            g.a = arena;
+            spdlog::info("[weight-fill] dev={} '{}' contiguous slot {} MiB "
+                         "(evicted '{}')", dev.index(), tenant, total_bytes >> 20,
+                         plan->must_evict.empty() ? "-" : plan->must_evict);
+        } else {
+            // Truthful on refusal (r4 F3-CALLER-BLIND): no guard, no slot
+            // claim — the load proceeds per-tensor in the band.
+            spdlog::info("[weight-fill] dev={} '{}' commit refused — "
+                         "per-tensor band fallback", dev.index(), tenant);
+        }
     }
     return g;
 }

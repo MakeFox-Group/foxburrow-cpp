@@ -358,6 +358,29 @@ std::size_t CardResidency::bytes_resident() const {
     return n;
 }
 
+std::size_t CardResidency::warm_model_bytes(const std::string& family,
+                                            const std::string& label) const {
+    // Bytes THIS job would actually pin, matched by the ONE label the
+    // loaders mint for its whole stack (r-pw audit B2): a clean job's
+    // components all register under the bare checkpoint label; a baked
+    // job's UNet AND clips AND VAE all register under
+    // baked_label(stem, sig) — the FNV hex spelling. There is no mixed
+    // case: exact-match on the caller's resolved label is the whole rule,
+    // and a caller that cannot resolve the label (bake stack unknown) must
+    // credit nothing rather than guess.
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::size_t n = 0;
+    for (const auto& [t, r] : s.rows) {
+        (void)t;
+        if (!r.live) continue;
+        if (r.e.family != family) continue;
+        if (r.e.label != label) continue;
+        n += r.e.bytes;
+    }
+    return n;
+}
+
 std::size_t CardResidency::resident_bytes_for(const std::string& family,
                                           const std::string& subkind) const {
     DeviceState& s = state(device_);

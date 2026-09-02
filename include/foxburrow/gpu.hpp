@@ -261,8 +261,12 @@ public:
     // accounting the book cannot give at admit time, because a just-committed
     // job has not reached its granting stage yet, so book.granted_bytes()
     // still reads zero for it and N jobs would otherwise race the gate.
+    // except_job: skip that job's own commitment — an admission gate
+    // re-evaluating a job already committed here must not charge the job
+    // against itself (its own row would land in `used` while `need`
+    // charges it again).
     [[nodiscard]] std::vector<std::pair<std::string, std::string>>
-        committed_slots() const;
+        committed_slots(std::string_view except_job = {}) const;
     // Is any OTHER job of this family already holding the card? If so its shared
     // working set is already paid for and must not be charged again.
     [[nodiscard]] bool family_committed(const std::string& family,
@@ -545,6 +549,10 @@ public:
     // SDXL checkpoint has four -- so treat it as a presence probe, not a total.
     std::size_t resident_bytes_for(const std::string& family,
                                    const std::string& label) const;
+    // Warm-credit probe: bytes a job whose stack registers under `label`
+    // (bare for clean, baked_label(...) for LoRA'd) would pin here.
+    std::size_t warm_model_bytes(const std::string& family,
+                                 const std::string& label) const;
     // Were ledger_free_vram / ledger_total_vram. The names distinguished "what
     // the ledger believes" from "what the driver reports", back when the two
     // could differ and the ledger's figure could be 0 on a failed query. They

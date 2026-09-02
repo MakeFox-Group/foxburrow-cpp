@@ -131,4 +131,11 @@ struct MeasuredWorkingSet {
 };
 MeasuredWorkingSet planner_measured_working_set(int device, const char* family);
 
+// The measured branch of planner_family_working_set engages at this many
+// samples (~4 SDXL jobs — enough for the p95 to have seen a decode and a
+// denoise). ONE constant, shared: the admission gates gate their warm
+// credit on the SAME threshold, so "measured enough to trust" means one
+// thing everywhere.
+inline constexpr std::size_t kWsMinSamples = 16;
+
 }  // namespace foxburrow

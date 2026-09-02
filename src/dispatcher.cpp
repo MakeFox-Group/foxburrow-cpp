@@ -2640,8 +2640,18 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
             std::size_t used = 0;
             for (const auto& [f, m] : card.committed_slots()) {
                 const std::string key = m.empty() ? f : m;
-                if (distinct.insert(key).second)
+                if (distinct.insert(key).second) {
                     used += foxburrow::planner_family_working_set(dev, f.c_str());
+                } else {
+                    // Mirror of the gate's per-job workspace charge
+                    // (r-pw B3): a repeat commit of one model shares
+                    // weights, not workspace — advertising without this
+                    // term over-promises by ws per extra same-model job.
+                    const auto fm = foxburrow::planner_measured_working_set(
+                        dev, f.c_str());
+                    if (fm.samples >= foxburrow::kWsMinSamples)
+                        used += fm.workspace_bytes;
+                }
             }
             headroom = ceil > used ? ceil - used : 0;
         }

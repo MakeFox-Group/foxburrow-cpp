@@ -1063,8 +1063,40 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     bool self_committed = false;
                     for (const auto& k : distinct)
                         if (base_of(k) == self_base) { self_committed = true; break; }
-                    const std::size_t need = self_committed ? 0 :
-                        foxburrow::planner_family_working_set(dev, fam.c_str());
+                    const auto mm = foxburrow::planner_measured_working_set(
+                        dev, fam.c_str());
+                    const bool ws_measured =
+                        mm.samples >= foxburrow::kWsMinSamples;
+                    // SELF-COMMITTED IS NOT FREE (r-pw B3): the weights are
+                    // paid for, the stage's workspace is not — need=0 here
+                    // is the door N concurrent same-model denoises came
+                    // through onto sucrose's budget wall (18 s decodes).
+                    // The stage rides its own job's charge only for the
+                    // weights; its transient demand is charged like any
+                    // concurrent peer's.
+                    std::size_t need = self_committed
+                        ? (ws_measured ? mm.workspace_bytes : 0)
+                        : foxburrow::planner_family_working_set(dev,
+                                                                fam.c_str());
+                    // WARM CREDIT (2026-09-02, r-wc B4 — THIS gate is the
+                    // one that bounced hires stages off their warm card):
+                    // the job's commitment moved with its previous stage
+                    // (recommit_on_take_), so self_committed reads false on
+                    // the card that just ran its base while every weight it
+                    // needs is still resident there. Credit the bytes the
+                    // stage would actually pin, floored at the measured
+                    // workspace. The ref's decoration hides the bake sig,
+                    // so only an UNDECORATED (clean) ref can resolve its
+                    // stack label — a decorated one credits nothing rather
+                    // than guessing (its components are baked-labelled).
+                    if (!self_committed && need > 0 && ws_measured
+                        && self_key == self_base) {
+                        const std::size_t warm =
+                            g.warm_model_bytes(fam, self_base);
+                        const std::size_t floor_ws =
+                            std::min(need, mm.workspace_bytes);
+                        need -= std::min(warm, need - floor_ws);
+                    }
                     if (head < need) {
                         deferred_busy = true;
                         last_reason = lane_tag(gpus, static_cast<int>(i))

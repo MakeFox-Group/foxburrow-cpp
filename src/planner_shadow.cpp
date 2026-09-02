@@ -388,9 +388,9 @@ std::size_t planner_family_working_set(int device, const char* family) {
     // answer for the same card is 4797 + 1441 = 6238 MiB, which fits, so the
     // drain terminates and the slot is advertised.
     const auto meas = planner_measured_working_set(device, family);
-    // 16 stages is ~4 SDXL jobs: enough for the p95 to have seen a decode and
-    // a denoise (the two that dominate) rather than a run of text encodes.
-    constexpr std::size_t kMinSamples = 16;
+    // Shared threshold (planner_shadow.hpp): ~4 SDXL jobs, enough for the
+    // p95 to have seen a decode and a denoise rather than a run of encodes.
+    constexpr std::size_t kMinSamples = kWsMinSamples;
     // `live` comes from the lane's carve watermark, which is every resident
     // weight on that lane — NOT the weights this stage used. For a family that
     // owns the card while it runs (sdxl, ltx, h3, anima) the two are close

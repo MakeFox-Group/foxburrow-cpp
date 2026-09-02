@@ -191,6 +191,12 @@ public:
     // Rows-only liveness (no arena short-circuit) — see the slot-pin audit.
     [[nodiscard]] bool        has_live_row(const std::string& tenant) const;
     [[nodiscard]] std::size_t bytes_resident() const;
+    // Bytes a job whose whole stack registers under `label` would actually
+    // pin here — the warm-credit source. Exact-label match: clean stacks
+    // mint the bare checkpoint label, baked stacks mint the FNV hex
+    // baked_label for EVERY component. Unknown stack => don't call.
+    [[nodiscard]] std::size_t warm_model_bytes(const std::string& family,
+                                               const std::string& label) const;
     [[nodiscard]] std::size_t resident_bytes_for(const std::string& family,
                                                  const std::string& subkind) const;
     [[nodiscard]] std::vector<ResidentComponent> snapshot() const;

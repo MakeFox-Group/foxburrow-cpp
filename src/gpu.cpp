@@ -1293,11 +1293,15 @@ std::vector<std::string> Gpu::committed_jobs() const {
     return out;
 }
 
-std::vector<std::pair<std::string, std::string>> Gpu::committed_slots() const {
+std::vector<std::pair<std::string, std::string>> Gpu::committed_slots(
+    std::string_view except_job) const {
     std::lock_guard lk(commit_mu_);
     std::vector<std::pair<std::string, std::string>> out;
     out.reserve(commits_.size());
-    for (const auto& [id, c] : commits_) { (void)id; out.emplace_back(c.family, c.model); }
+    for (const auto& [id, c] : commits_) {
+        if (!except_job.empty() && id == except_job) continue;
+        out.emplace_back(c.family, c.model);
+    }
     return out;
 }
 
@@ -1345,6 +1349,11 @@ std::size_t Gpu::resident_bytes() const {
 std::size_t Gpu::resident_bytes_for(const std::string& family,
                                     const std::string& label) const {
     return residency_of(device().index()).resident_bytes_for(family, label);
+}
+
+std::size_t Gpu::warm_model_bytes(const std::string& family,
+                                  const std::string& label) const {
+    return residency_of(device().index()).warm_model_bytes(family, label);
 }
 
 // Was ledger_free_vram, to distinguish "what the ledger believes" from "what

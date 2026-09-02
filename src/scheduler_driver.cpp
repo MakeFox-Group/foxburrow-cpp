@@ -397,11 +397,10 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // costs nothing, and the model identity keeps same-checkpoint jobs from
     // looking like separate residents.
     std::string model = pj->primary_model().label;
+    std::string stack_sig;
     if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
-        if (const auto sig = foxburrow::canonical_stack_sig(gj->params().loras);
-            !sig.empty()) {
-            model += "#bake=" + sig;
-        }
+        stack_sig = foxburrow::canonical_stack_sig(gj->params().loras);
+        if (!stack_sig.empty()) model += "#bake=" + stack_sig;
     }
     if (model.empty()) model = fam;
 
@@ -435,7 +434,11 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
             // otherwise all read the same empty book and pile onto one card.
             std::set<std::string> distinct;
             std::size_t used = 0;
-            for (const auto& [f, m] : card.committed_slots()) {
+            // The job's own commitment (present on a re-admission — its
+            // charge moved here with a previous stage) is excluded: charging
+            // it in `used` while `need` charges the job again would bill one
+            // job w+2ws.
+            for (const auto& [f, m] : card.committed_slots(pj->id())) {
                 const std::string key = m.empty() ? f : m;
                 if (distinct.insert(key).second) {
                     used += foxburrow::planner_family_working_set(dev, f.c_str());
@@ -447,44 +450,57 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                     // wall and every transient ask walked the reclaim
                     // ladder (18 s decodes on a 5090). Each concurrent job
                     // is charged its family's measured workspace; the
-                    // weights stay charged once, on the first.
-                    used += foxburrow::planner_measured_working_set(
-                                dev, f.c_str()).workspace_bytes;
+                    // weights stay charged once, on the first. Gated on the
+                    // shared measured-enough threshold: a 1-2 sample p95 is
+                    // the minimum of a noisy pair, not a workspace.
+                    const auto fm = foxburrow::planner_measured_working_set(
+                        dev, f.c_str());
+                    if (fm.samples >= foxburrow::kWsMinSamples)
+                        used += fm.workspace_bytes;
                 }
             }
             const std::string mkey = model.empty() ? fam : model;
-            std::size_t need =
-                distinct.count(mkey)
-                ? foxburrow::planner_measured_working_set(dev, fam.c_str())
-                      .workspace_bytes
+            // ONE profile read for the whole decision (r-wc N2): need,
+            // floor, samples gate and the log all see the same p95 — the
+            // multi-read version had a torn-read window where a concurrent
+            // watermark push could open a credit the floor was meant to bar.
+            const auto mm =
+                foxburrow::planner_measured_working_set(dev, fam.c_str());
+            const bool same_model = distinct.count(mkey) > 0;
+            const std::size_t need_raw =
+                same_model
+                ? (mm.samples >= foxburrow::kWsMinSamples
+                       ? mm.workspace_bytes : 0)
                 : foxburrow::planner_family_working_set(dev, fam.c_str());
-            // WARM CREDIT (2026-09-02, the duplicated-LOAD storm): a job's
-            // commitment MOVES with its stages (recommit_on_take_), so a
-            // hires stage returning to the card that just ran its base found
-            // its model un-committed there and was charged the full
-            // cold-start set — rejected off its own warm card, reloading
-            // unet/clips/vae on a cold one. Weights already resident by
-            // label cost nothing to admit: they are the bytes the stage will
-            // pin. Only the measured workspace stays charged. All figures
-            // are measurements (residency ledger + ws profile) — no
-            // constants.
-            std::size_t warm = 0;
-            if (need > 0) {
+            std::size_t need = need_raw;
+            // WARM CREDIT (2026-09-02, corrected per the r-wc audit): a
+            // job's commitment MOVES with its stages (recommit_on_take_),
+            // so a first-accept/reassign landing on a card that already
+            // holds its weights was charged the full cold-start set. Bytes
+            // this job would actually PIN are credited against need, down
+            // to the measured-workspace floor. The match uses the labels
+            // the loaders MINT (warm_model_bytes: baked UNets live under
+            // the FNV hex label, never the raw sig; a LoRA'd job is never
+            // credited a bare-label UNet). The credit requires a MEASURED
+            // workspace (kWsMinSamples): an absent measurement must never
+            // read as a zero floor — that would license the credit to erase
+            // exactly the cold-start conservatism the fallback table exists
+            // to provide.
+            std::size_t warm = 0, credit = 0, floor_ws = 0;
+            if (!same_model && need > 0
+                && mm.samples >= foxburrow::kWsMinSamples) {
                 const std::string& plabel = pj->primary_model().label;
-                for (const auto& e : card.residency_snapshot())
-                    if (e.label == plabel || (!model.empty() && e.label == model))
-                        warm += e.bytes;
-            }
-            if (warm > 0 && need > 0) {
-                const auto mm =
-                    foxburrow::planner_measured_working_set(dev, fam.c_str());
-                // Credit at most the weights component: the clamp may have
-                // already discounted below w+ws, so never credit past the
-                // point where the charged workspace term would shrink.
-                const std::size_t floor_ws =
-                    std::min(need, mm.workspace_bytes);
-                const std::size_t credit =
-                    std::min(warm, need > floor_ws ? need - floor_ws : 0);
+                // The ONE label this job's whole stack registers under:
+                // bare when clean, baked_label (FNV hex) when LoRA'd — a
+                // baked job's clips and VAE are baked-labelled too, so
+                // exact-match is the entire rule (r-pw B2).
+                const std::string stack_label =
+                    stack_sig.empty()
+                        ? plabel
+                        : foxburrow::baked_label(plabel, stack_sig);
+                warm = card.warm_model_bytes(fam, stack_label);
+                floor_ws = std::min(need, mm.workspace_bytes);
+                credit = std::min(warm, need - floor_ws);
                 need -= credit;
             }
             if (used + need > ceil) {
@@ -496,19 +512,22 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                 // w/ws split says whether `need` is a MEASUREMENT or the
                 // 0.7x clamp: all 1476 lines of a 72-minute maltose boot
                 // carried the clamp value and nothing in the line said so.
-                const auto m =
-                    foxburrow::planner_measured_working_set(dev, fam.c_str());
+                // clamped is judged against the PRE-credit figure (r-wc B5):
+                // judging post-credit made every credited reject print
+                // CLAMPED, burying the one diagnostic the flag exists for.
                 const bool clamped =
-                    need > 0 && (m.weights_bytes + m.workspace_bytes) > need;
+                    need_raw > 0 &&
+                    (mm.weights_bytes + mm.workspace_bytes) > need_raw;
                 spdlog::info("[admit-reject] job={} dev={} {} model={} used {} MiB "
                              "+ need {} MiB > ceiling {} MiB ({} distinct pins; "
-                             "need = w{} + ws{} over {} samples{}, warm-credit "
-                             "{} MiB) — reassign",
+                             "{}w{} + ws{} over {} samples{}, warm {} MiB "
+                             "credited {} MiB floor {} MiB) — reassign",
                              pj->id(), dev, fam, model, used >> 20, need >> 20,
                              ceil >> 20, distinct.size(),
-                             m.weights_bytes >> 20, m.workspace_bytes >> 20,
-                             m.samples, clamped ? ", CLAMPED" : "",
-                             warm >> 20);
+                             same_model ? "same-model, ws-only; " : "need = ",
+                             mm.weights_bytes >> 20, mm.workspace_bytes >> 20,
+                             mm.samples, clamped ? ", CLAMPED" : "",
+                             warm >> 20, credit >> 20, floor_ws >> 20);
                 // HEADROOM, never capacity — see the enum comment: capacity
                 // here armed the accept torch on routine byte-gate shedding
                 // and fratricided the canary. The reassign is the fix; the

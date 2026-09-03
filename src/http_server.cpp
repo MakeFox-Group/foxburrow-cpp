@@ -6178,6 +6178,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // `error_class` string so bot dispatch can switch on it.
         nlohmann::json f;
         f["type"]        = "job_event";
+        f["ts_ms"]       = foxburrow::now_utc_ms();   // hand-built frame: mirror frame_for's stamp
         f["job_id"]      = ev.job_id;
         f["kind"]        = kind;
         f["new_state"]   = "failed";

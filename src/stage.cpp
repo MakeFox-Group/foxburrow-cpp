@@ -358,7 +358,9 @@ ComponentLoadScope::~ComponentLoadScope() {
             // Durations, the billed figures, stay exact.
             StageTimingRecord rec{t_load_stage_id, t_load_job_id, t_load_gpu_index,
                                   kind_, model_, start_ms_, start_ms_ + net};
-            rec.wall_started_at_ms = start_ms_;   // load rows: real start (== started_at_ms unless nested)
+            // wall_started_at_ms deliberately left unset: a load row's started_at_ms IS
+            // its real wall start (nesting only shortens the synthesised end), and the
+            // wire gate omits the field whenever it equals started_at_ms anyway.
             rec.alloc_ms  = alloc_ms;             // this load's slice of the allocator overlay
             rec.h2d_bytes = h2d_b;                // bytes this load moved host->device
             bus->publish(rec);

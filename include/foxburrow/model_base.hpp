@@ -818,6 +818,25 @@ public:
         bool erased = false;
         {
             std::lock_guard<std::mutex> lk(copies_mu_);
+            // HANDOUT IN FLIGHT => DECLINE (the publish->adopt window). The
+            // refcount test the hooks run sees the INNER holder, which a
+            // caller only takes once copy_on() has RETURNED — so between
+            // ensure_locked_ publishing (or handing back) the copy and the
+            // caller's as<HolderT>() there is a window where the copy is
+            // published, nobody is counted as holding it, and an eviction
+            // erases the node under a caller that is about to forward on
+            // it (the CLIP-L class: evicted 20-38 ms after a peer lane's
+            // load, cuMemUnmap under the in-flight read, context death).
+            // copy_on_held() counts the handout under THIS lock and the
+            // caller releases it after adoption, so the window is closed
+            // by structure: either the handout was counted before this
+            // check (decline; the ledger retries) or this erase ran first
+            // and the caller's ensure_locked_ finds no copy and
+            // materialises fresh. Declining is the conservative direction:
+            // the row stays, the bytes stay counted, the caller retries.
+            if (const auto h = handouts_.find(cuda_index);
+                h != handouts_.end() && h->second > 0)
+                return false;
             // EVERY slot on the card. With per-lane streamed copies a card-level
             // eviction that erased one slot would leave the siblings resident
             // while the ledger believed the whole model gone.
@@ -870,6 +889,29 @@ public:
     DeviceCopy copy_on(Gpu& g, int lane_slot = 0) override {
         std::unique_lock lk(copies_mu_);
         return ensure_locked_(g, lane_slot, lk);   // copied out before lk released
+    }
+
+    // copy_on() whose handout is COUNTED until the caller has adopted the
+    // inner holder (see drop_copy's decline). The count is taken under the
+    // same lock that publishes the copy, so no eviction can slip between the
+    // handout and the adoption. Pair with release_handout() once the caller
+    // holds the module by its own reference — the HandoutScope in
+    // ComponentStore::get is the one user. Counted UNCONDITIONALLY once
+    // ensure_locked_ returns (a throwing materialise returns nothing and
+    // counts nothing — the caller's scope is only constructed on return),
+    // so every copy_on_held pairs with exactly one release_handout.
+    DeviceCopy copy_on_held(Gpu& g, int lane_slot = 0) {
+        std::unique_lock lk(copies_mu_);
+        DeviceCopy c = ensure_locked_(g, lane_slot, lk);
+        ++handouts_[model_card_index(g)];
+        return c;
+    }
+    void release_handout(const Gpu& g) noexcept {
+        std::lock_guard<std::mutex> lk(copies_mu_);
+        auto it = handouts_.find(model_card_index(g));
+        if (it == handouts_.end()) return;
+        if (it->second > 0) --it->second;
+        if (it->second == 0) handouts_.erase(it);
     }
 
     // The copy already on `g`, or an INVALID DeviceCopy if there is none.
@@ -1027,6 +1069,9 @@ private:
     // change exists to remove.
     std::unordered_set<ResidencySlot, ResidencySlotHash> loading_;
     std::condition_variable             loading_cv_;
+    // Per-card count of copy_on_held handouts not yet adopted (see
+    // drop_copy). Guarded by copies_mu_; an absent key means zero.
+    std::unordered_map<int, unsigned>   handouts_;
 };
 
 }  // namespace foxburrow

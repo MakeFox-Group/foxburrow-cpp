@@ -913,7 +913,24 @@ public:
         // lock, so the module stays alive for the rest of this function and the
         // unload hook's use_count() test sees a real holder instead of deciding
         // nobody has adopted it yet.
-        const DeviceCopy copy = master->copy_on(card, lane_slot);
+        // HELD handout: counted under the master's copies_mu_ from the moment
+        // the copy is published/handed back until the Loaded below has adopted
+        // the inner holder (the return value is constructed before `_handout`
+        // unwinds). Across that span the unload hook's holders_on() reads 0 —
+        // the refcount only counts adopters — and this count is what makes
+        // drop_copy DECLINE instead of erasing a copy this call is about to
+        // forward on. touch_model() and trim_to_budget() both run inside the
+        // span, so neither the pre-touch nor the post-touch instant is exposed.
+        // Without it the reserve path's self-sacrifice rung had to bound this
+        // window with a 1 s idle floor, which spared exactly the components
+        // the rung exists to spend (lactose 05:57:37: connectors idle 0.0 s,
+        // torch cooldown hit).
+        struct HandoutScope {
+            ComponentModel<HolderT>* m; const Gpu& g;
+            ~HandoutScope() { m->release_handout(g); }
+        };
+        const DeviceCopy copy = master->copy_on_held(card, lane_slot);
+        const HandoutScope _handout{master.get(), card};
 
         // TRIM NOW -- this is the only moment the pool can learn this entry's
         // real size. get_or_produce inserted and charged it while its master did

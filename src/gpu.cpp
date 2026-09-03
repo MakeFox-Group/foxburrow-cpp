@@ -1069,17 +1069,25 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
             //      DECLINES: the bytes stay, the shortfall stands, and the
             //      ladder escalates exactly as before. Pinned rows likewise
             //      decline. Nothing is ripped from a reader.
-            //   3. The residue guard 2 cannot prove: a peer MID-MATERIALISE
-            //      — row adopted (residency-visible) but the constructing
-            //      thread not yet counted as a holder (the audit's one
-            //      MEDIUM). That window is milliseconds (the CLIP-L class
-            //      measured 20-38 ms), and adopt/touch stamp idle_s ≈ 0
-            //      for its whole duration — so the loop below refuses any
-            //      tenant idle under kSacrificeIdleFloor (1 s: ~25x the
-            //      measured window, and far under the 5 s hot veto, so the
-            //      rung stays effective — every measured episode had gemma
-            //      alone, idle 1.0-4.2 s, covering the ~1 GiB shortfall).
-            //      This is a race-window bound, NOT a warmth preference.
+            //   3. The residue guard 2 could not prove on its own: a peer
+            //      between the store PUBLISHING a copy and ADOPTING it —
+            //      copy_on() has returned, the caller has not yet taken the
+            //      inner holder, holders_on reads 0 (the CLIP-L class,
+            //      measured 20-38 ms). CLOSED AT THE SOURCE: ComponentStore::
+            //      get holds a handout count on the master from copy_on_held
+            //      (taken under the same lock that publishes the copy) until
+            //      the Loaded has adopted the module, and Model::drop_copy
+            //      DECLINES while that count is non-zero — so the unload
+            //      below either lands before the peer's copy_on (the peer
+            //      then materialises fresh) or declines. This rung used to
+            //      bound that window with a 1 s idle floor instead, and the
+            //      floor spared EXACTLY the rows the rung exists to spend:
+            //      a stage's own just-finished components are idle ~0 s at
+            //      the next stage's reserve by construction (lactose
+            //      05:57:37.740: connectors idle 0.0 s, 3845 MiB hot-vetoed,
+            //      the rung ran, freed nothing, and the second torch hit
+            //      the cooldown). No time bound remains here; the guard is
+            //      structural.
             //   4. Even past all that, the frees behind a granted unload
             //      stay stream-ordered (pending-free events) and vacates
             //      stay behind the arena's vacate fence — the durable
@@ -1097,25 +1105,31 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                 && drain_lane_streams(dev.index(),
                                       std::chrono::milliseconds(2000),
                                       "self-sacrifice")) {
-                constexpr double kSacrificeIdleFloor = 1.0;   // guard 3
-                std::size_t sac_freed = 0;
-                std::size_t sac_rows  = 0;
-                const auto sac_snap = card.residency_snapshot();
+                std::size_t sac_freed    = 0;
+                std::size_t sac_rows     = 0;
+                std::size_t sac_declined = 0;   // held/pinned/handout — stays
+                std::size_t sac_gone     = 0;   // row already retired
                 for (const TenantId t : sacrificial) {
                     if (t == kNoTenant || keep.count(t) != 0) continue;
-                    bool inside_floor = false;
-                    for (const auto& s : sac_snap)
-                        if (s.token == t && s.idle_s < kSacrificeIdleFloor) {
-                            inside_floor = true;
-                            break;
-                        }
-                    if (inside_floor) continue;   // possibly mid-materialise
                     bool fg = false;
                     const std::size_t got = card.unload_model(t, &fg);
                     sac_freed += got;
                     if (got > 0) ++sac_rows;   // rows that FREED, not
                                                // already-gone grants
+                    else if (fg) ++sac_gone;
+                    else ++sac_declined;
                 }
+                // The rung's outcome is ALWAYS said (audit of the lactose
+                // incident: a silent rung — nothing freed, no line — left
+                // the torch that followed unexplained in the log).
+                if (sac_freed == 0)
+                    spdlog::warn(
+                        "[{}] stage reserve ({}/{}) self-sacrifice freed "
+                        "NOTHING: {} named, {} declined (pinned/held), {} "
+                        "already gone — need={} MiB, torch-reachable {} MiB",
+                        dev.str(), family ? family : "?",
+                        stage ? stage : "?", sacrificial.size(), sac_declined,
+                        sac_gone, room_ask >> 20, torch_reachable >> 20);
                 if (sac_freed > 0) {
                     if (fb::Arena* arw = card.arena(); arw != nullptr) {
                         // Streams just drained, so the fences/pendings the

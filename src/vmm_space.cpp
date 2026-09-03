@@ -2151,9 +2151,17 @@ std::size_t VmmSpace::harvest_idle_locked_(
             // are compares on values already in registers, so evaluating them
             // before the state test costs nothing measurable and buys a single
             // place where `partial` is set.
+            // VACATE FENCE: a granule under a span vacated ahead of its lane
+            // streams' events is NOT harvestable yet — a still-enqueued
+            // kernel may be reading it, and unmapping it is the context-death
+            // class. Skipped the way pending frees are skipped (host-async;
+            // the arena lifts the fence when its events fire). The count
+            // short-circuit keeps the common no-fence scan at zero cost.
+            const bool fence_blocked =
+                fenced_guard_count_ != 0 && vacate_fence_blocks_locked_(va);
             const bool usable =
                 gr.state == GState::mapped && gr.refs == 0 &&
-                gr.pins == 0 && !gr.quarantined &&
+                gr.pins == 0 && !gr.quarantined && !fence_blocked &&
                 (in_band || in_gap) &&
                 !(ex_hi > ex_lo && va >= ex_lo && va < ex_hi);
             if (!usable) {
@@ -2387,7 +2395,16 @@ bool VmmSpace::unmap_or_restore_(std::uintptr_t va,
                                  const char* site) noexcept {
     const auto& a = vmm::api();
     const CUresult rc = a.MemUnmap(static_cast<CUdeviceptr>(va), gran_);
-    if (rc == CUDA_SUCCESS) return true;
+    if (rc == CUDA_SUCCESS) {
+        // [unmap-audit] tripwire: an unmap inside a span vacated <30 s ago is
+        // exactly the geometry of the vacate→unmap context-death class — with
+        // the fence in place it can only mean the fence LIFTED first (events
+        // fired), so the line is a cheap always-on record, not an alarm. The
+        // atomic gate keeps the no-guard steady state at one relaxed load.
+        if (vacate_guard_count_.load(std::memory_order_relaxed) != 0)
+            unmap_audit_(va);
+        return true;
+    }
     // A failed unmap means the mapping is STILL LIVE. Every caller previously
     // discarded this rc and disposed of the handle anyway — stash (remap: the
     // same physical page writable through a second VA), pool, or MemRelease
@@ -2538,6 +2555,15 @@ void VmmSpace::reset_peaks() noexcept {
 }
 
 bool VmmSpace::release_span(Span s) noexcept {
+    return release_span_(s, /*vacate_fence=*/false, {});
+}
+
+bool VmmSpace::release_span_fenced(Span s, std::string fence_label) noexcept {
+    return release_span_(s, /*vacate_fence=*/true, std::move(fence_label));
+}
+
+bool VmmSpace::release_span_(Span s, bool vacate_fence,
+                             std::string label) noexcept {
     if (!initialised()) return false;
     if (abandoned()) return true;   // handled-dead
     std::lock_guard<std::mutex> lk(mu_);
@@ -2566,6 +2592,15 @@ bool VmmSpace::release_span(Span s) noexcept {
         }
     }
     va_give_locked_({s.base, bytes});
+    // The fenced variant (hard reap of a not-yet-vacant slot): the guard is
+    // registered under the SAME mu_ hold that dropped the refs, so no
+    // harvest can see these granules unfenced. A hard reap of an
+    // already-VACANT slot arrives through plain release_span — its guard
+    // from the original vacate is still standing (range-keyed) and covers
+    // the now-band-idle granules identically.
+    if (vacate_fence)
+        register_vacate_guard_locked_(s.base, bytes, /*fenced=*/true,
+                                      std::move(label));
     // Newly idle granules are harvest material for the ladder's trims.
     // Bump the epoch and notify idle_cv_ ONLY — commit_cv_'s
     // peer-nappers are waiting on publishes, not frees, and herd-waking
@@ -2578,7 +2613,8 @@ bool VmmSpace::release_span(Span s) noexcept {
     return true;
 }
 
-bool VmmSpace::idle_span(Span s) noexcept {
+bool VmmSpace::idle_span(Span s, bool vacate_fence,
+                         std::string fence_label) noexcept {
     if (!initialised()) return false;
     if (abandoned()) return true;   // handled-dead, same as release_span
     std::lock_guard<std::mutex> lk(mu_);
@@ -2619,6 +2655,15 @@ bool VmmSpace::idle_span(Span s) noexcept {
         // stays held too, which is the whole point.
     }
     vacant_spans_.insert(s.base);
+    // ATOMIC WITH THE REF DROP, by design: the loop above just made these
+    // granules idle-harvestable, and this guard is what keeps a harvest off
+    // them until the arena's lane-stream events fire. Registering it in a
+    // separate call would leave a window in which a concurrent harvest
+    // cuMemUnmaps a granule a still-enqueued kernel is reading — the exact
+    // context-death class the fence exists to close.
+    if (vacate_fence)
+        register_vacate_guard_locked_(s.base, bytes, /*fenced=*/true,
+                                      std::move(fence_label));
     // NO live_spans_.erase, NO va_give_locked_: the VA is genuinely still
     // held, so va_live_bytes_ stays charged and no other span can overlay
     // this range. Only PHYSICAL steal (harvest/trim of the now-idle
@@ -2655,7 +2700,90 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
         ++granules_[static_cast<std::size_t>(gi)].refs;
     }
     vacant_spans_.erase(s.base);
+    // The span is LIVE again: refs > 0 protect every granule from harvest,
+    // so the vacate guard has nothing left to guard, and leaving it would
+    // make a later legitimate trim of the RE-vacated span audit-log against
+    // this reclaim's stale timestamp.
+    if (auto git = vacate_guards_.find(s.base); git != vacate_guards_.end()) {
+        if (git->second.fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
+        vacate_guards_.erase(git);
+        vacate_guard_count_.store(vacate_guards_.size(),
+                                  std::memory_order_relaxed);
+    }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// vacate fence / unmap audit
+// ---------------------------------------------------------------------------
+
+void VmmSpace::register_vacate_guard_locked_(std::uintptr_t base,
+                                             std::size_t bytes, bool fenced,
+                                             std::string label) noexcept {
+    const std::int64_t now = steady_ms_();
+    prune_vacate_guards_locked_(now);
+    auto& g = vacate_guards_[base];
+    // A re-vacate of a base whose old record lingers: fold, keeping the
+    // fenced count honest (a still-fenced old record stays one fenced unit).
+    if (!g.fenced && fenced) ++fenced_guard_count_;
+    g.lo = base & ~(gran_ - 1);
+    g.hi = align_up_(base + bytes, gran_);
+    g.fenced = g.fenced || fenced;
+    g.vacated_ms = now;
+    g.label = std::move(label);
+    g.audit_hits = 0;
+    vacate_guard_count_.store(vacate_guards_.size(), std::memory_order_relaxed);
+}
+
+void VmmSpace::prune_vacate_guards_locked_(std::int64_t now_ms) noexcept {
+    for (auto it = vacate_guards_.begin(); it != vacate_guards_.end(); ) {
+        // NEVER prune a FENCED guard on age: readiness is the arena's events'
+        // to decide, and an aged-out fence is exactly the unmap-under-kernels
+        // window reopened. Un-fenced records exist only for the audit window.
+        if (!it->second.fenced &&
+            now_ms - it->second.vacated_ms > kVacateAuditWindowMs)
+            it = vacate_guards_.erase(it);
+        else
+            ++it;
+    }
+    vacate_guard_count_.store(vacate_guards_.size(), std::memory_order_relaxed);
+}
+
+void VmmSpace::lift_vacate_fence(std::uintptr_t base) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = vacate_guards_.find(base);
+    if (it == vacate_guards_.end()) return;
+    if (it->second.fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
+    it->second.fenced = false;   // record stays for the audit window
+    prune_vacate_guards_locked_(steady_ms_());
+}
+
+bool VmmSpace::vacate_fence_blocks_locked_(std::uintptr_t va) const noexcept {
+    auto it = vacate_guards_.upper_bound(va);
+    if (it == vacate_guards_.begin()) return false;
+    --it;
+    const VacateGuard& g = it->second;
+    return g.fenced && va >= g.lo && va < g.hi;
+}
+
+void VmmSpace::unmap_audit_(std::uintptr_t va) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = vacate_guards_.upper_bound(va);
+    if (it == vacate_guards_.begin()) return;
+    --it;
+    VacateGuard& g = it->second;
+    if (va < g.lo || va >= g.hi) return;
+    const std::int64_t ago = steady_ms_() - g.vacated_ms;
+    if (ago > kVacateAuditWindowMs) return;
+    // A whole-span disposition is thousands of granules; first hit and every
+    // 256th carry the line, the count carries the rest.
+    const auto n = ++g.audit_hits;
+    if (n == 1 || (n & 0xFFu) == 0)
+        spdlog::warn("[unmap-audit] dev={} base={:#x} tenant={} "
+                     "vacated_ms_ago={} (granule va={:#x}, hit {} of this "
+                     "span)",
+                     device_, it->first,
+                     g.label.empty() ? "<unknown>" : g.label, ago, va, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -2917,6 +3045,13 @@ void VmmSpace::abandon() noexcept {
     for (auto& c : chunks_) { c.dur_hw = c.base; c.ws_lw = c.base + c.bytes; }
     live_spans_.clear();
     vacant_spans_.clear();
+    // Vacate guards die with the tables: nothing can unmap on an abandoned
+    // space (the gate guarantees zero further cuMem calls), so a standing
+    // fence protects nothing and a lingering audit record describes VAs the
+    // space no longer owns.
+    vacate_guards_.clear();
+    fenced_guard_count_ = 0;
+    vacate_guard_count_.store(0, std::memory_order_relaxed);
     // ZEROED BESIDE THE MAP IT COUNTS, like harvest_inflight_ above. Clearing
     // live_spans_ while leaving this charged left the one counter va_alarm
     // keys on reporting spans that no longer exist on a dead device. The

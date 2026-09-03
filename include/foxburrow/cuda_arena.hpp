@@ -183,6 +183,15 @@ void set_place_hint(std::uintptr_t (*fn)(int device, std::size_t bytes,
 void set_settle_span(void (*fn)(int device, std::uintptr_t base,
                                 std::size_t bytes)) noexcept;
 
+// LANE-STREAM LISTER (vacate fence). Every stream a lane on `device` may
+// still have kernels enqueued on — what the slot reap records its fence
+// events against before a vacated span's granules become harvestable (see
+// VmmSpace::idle_span's vacate-fence contract). Installed by main (the
+// arena cannot look up at Gpus, by layering); unset = no fence, the
+// standalone-tool shape.
+using LaneStreamLister = void (*)(int device, std::vector<cudaStream_t>& out);
+void set_lane_stream_lister(LaneStreamLister fn) noexcept;
+
 // P6 slot authority, first flip: when installed AND armed, plan_fill answers
 // its pin question from this hook (the Ledger's owner-audited pin view, fed
 // by the same residency propagation that feeds slot pins) instead of the
@@ -478,6 +487,12 @@ public:
     // counter makes every stamp unique for the life of the process.
     static std::uint64_t next_gen() noexcept;
     bool  release() noexcept;          // drop the tenant; refuses while pinned
+    // Who held this slot LAST (captured by release()). The reap runs after
+    // release has cleared tenant_, and the vacate fence's [unmap-audit] line
+    // wants a name — this is the only place one survives to.
+    [[nodiscard]] const std::string& last_tenant() const noexcept {
+        return last_tenant_;
+    }
     [[nodiscard]] bool owns(std::uintptr_t p) const noexcept { return span_.contains(p); }
 
 private:
@@ -485,6 +500,7 @@ private:
     Span          span_{};
     std::size_t   bump_ = 0;
     std::string   tenant_;
+    std::string   last_tenant_;
     std::uint32_t pins_ = 0;
     std::uint32_t policy_pins_ = 0;
     std::uint64_t gen_  = 0;
@@ -1108,9 +1124,14 @@ public:
     }
     // Trim engine (WORKING_PLAN 2.6): called from the ~5 s watchdog cycle
     // with a fresh cudaMemGetInfo reading, never per-allocation.
+    // Sweeps the vacate fences FIRST: the watchdog is the liveness path for
+    // fence lifting on an otherwise-idle card (allocate's sweep only runs
+    // under traffic), and a trim that never sees a lift can never reclaim a
+    // vacated slot's granules.
     VmmSpace::TrimReport trim_space(std::size_t driver_free_now,
                                     std::size_t driver_free_target,
                                     std::size_t min_retain) noexcept {
+        sweep_slot_fences();
         return space_.trim(driver_free_now, driver_free_target, min_retain);
     }
     // emptyCache contract (2.9.f): settle what events allow, reap free
@@ -1143,10 +1164,18 @@ public:
     [[nodiscard]] std::size_t budget_squeeze() const noexcept {
         return space_.budget_squeeze();
     }
-    // Bounded idle->driver rescue (see VmmSpace::yield_to_driver).
+    // Bounded idle->driver rescue (see VmmSpace::yield_to_driver). Fence
+    // sweep first, same liveness reasoning as trim_space.
     std::size_t yield_to_driver(std::size_t bytes) noexcept {
+        sweep_slot_fences();
         return space_.yield_to_driver(bytes);
     }
+
+    // VACATE-FENCE SWEEP (host-async, never blocks): query the fence events
+    // recorded at slot vacate and lift the space-side guard for every span
+    // whose events have all fired. Bounded work — a cudaEventQuery per
+    // outstanding event, of which there are at most (vacated slots x lanes).
+    void sweep_slot_fences() noexcept;
     // MAPPED-but-idle bytes (lazy-decommit LRU) — the measured input for a
     // full flush (torch's "yield everything idle"), never a guessed size.
     [[nodiscard]] std::size_t idle_bytes() const noexcept {
@@ -1473,6 +1502,25 @@ private:
     [[nodiscard]] cudaEvent_t take_event_locked_() noexcept;
     void        release_immediate_locked_(std::uintptr_t base) noexcept;
     std::size_t drain_pending_locked_(bool block) noexcept;
+
+    // ---- vacate fences (slot spans) ----------------------------------------
+    // Slot spans are exempt from record_use/deallocate stream tracking BY
+    // DESIGN (wholesale reclaim), so nothing parked a vacated span behind
+    // the lane streams that may still have kernels reading it — and the
+    // host-immediate vacate→harvest→cuMemUnmap chain is the proven
+    // context-death class. One fence per vacated span: an event per live
+    // lane stream, recorded at vacate under mu_ (bounded, like deallocate's
+    // per-stream records), with the space-side guard registered atomically
+    // inside idle_span/release_span_fenced. sweep_slot_fences_locked_ lifts
+    // the guard once every event fires; a wedged fence (event error = dying
+    // context, the D52 shape) never lifts and is written off by abandon().
+    struct SlotFence {
+        std::vector<cudaEvent_t> events;
+        bool wedged = false;
+    };
+    std::unordered_map<std::uintptr_t, SlotFence> slot_fences_;
+    [[nodiscard]] std::vector<cudaEvent_t> record_vacate_events_locked_() noexcept;
+    void sweep_slot_fences_locked_() noexcept;
 
     // Bounding interval over every slot span, so the free path can skip the
     // slot scan with two comparisons. Frees are the hot path -- a stage does

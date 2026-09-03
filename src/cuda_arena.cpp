@@ -117,6 +117,13 @@ void set_place_hint(std::uintptr_t (*fn)(int, std::size_t, Span,
                                          bool)) noexcept {
     g_place_hint = fn;
 }
+// Vacate-fence stream source (see the header). Function pointer for the same
+// layering reason as every hook here: cuda_arena.cpp stays free of foxburrow
+// and libtorch types, and Lane lives above it.
+static LaneStreamLister g_lane_stream_lister = nullptr;
+void set_lane_stream_lister(LaneStreamLister fn) noexcept {
+    g_lane_stream_lister = fn;
+}
 // Returns whether the bytes are actually free now. False means the owner
 // declined -- something is still forwarding through that module -- and the
 // caller must leave the slot alone. With no hook installed nothing can have
@@ -772,6 +779,10 @@ bool WeightSlot::begin_fill(std::string tenant) noexcept {
 
 bool WeightSlot::release() noexcept {
     if (pins_ > 0) return false;
+    // Keep the name past the release: the reap's vacate fence labels its
+    // [unmap-audit] record with WHO was displaced, and by the time the reap
+    // runs, tenant_ is empty by definition.
+    if (!tenant_.empty()) last_tenant_ = tenant_;
     tenant_.clear();
     bump_ = 0;
     gen_ = next_gen();
@@ -1607,7 +1618,26 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
                 // an unreclaimable reservation, which the no-reserve rule
                 // forbids. reclaim re-pins on reuse.
                 space_.unpin(sp, VmmSpace::kPinSpan);
-                if (space_.idle_span(sp)) {
+                // FENCE BEFORE THE REFS DROP. Slot spans never enter the
+                // stream-use defer machinery (record_use exempts them by
+                // design), so nothing else orders this vacate against the
+                // lane streams — and a kernel enqueued against these weights
+                // can trail the host by SECONDS (Episode 5: a CLIP-L evicted
+                // 20 ms after a peer lane loaded it, encode kernels still
+                // queued). Record one event per live lane stream NOW, while
+                // refs still protect the granules; idle_span registers the
+                // space-side guard atomically with the drop, and the sweep
+                // lifts it when the events fire. No lister (standalone
+                // tools) = no fence = today's behaviour.
+                std::vector<cudaEvent_t> fence_evs =
+                    record_vacate_events_locked_();
+                if (space_.idle_span(sp, !fence_evs.empty(),
+                                     sl.last_tenant())) {
+                    if (!fence_evs.empty()) {
+                        auto& f = slot_fences_[sp.base];
+                        f.events.insert(f.events.end(), fence_evs.begin(),
+                                        fence_evs.end());
+                    }
                     sl.set_vacant(true);
                     vacant_bytes_ += sp.bytes;
                     // HONEST — AND ONLY SINCE THE HARVEST BECAME SPAN-ATOMIC.
@@ -1657,7 +1687,10 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
                     freed += sp.bytes;
                 } else {
                     // Space no longer recognises the span — keep the slot,
-                    // same as the old release-failure arm, and re-pin.
+                    // same as the old release-failure arm, and re-pin. The
+                    // fence events guard nothing now; back to the pool
+                    // (re-recording a pooled event is legal and resets it).
+                    for (cudaEvent_t e : fence_evs) event_pool_.push_back(e);
                     space_.pin(sp, VmmSpace::kPinSpan);
                 }
             }
@@ -1666,6 +1699,7 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
             continue;
         }
         // HARD reap (VA pressure / empty_cache): the pre-vacancy behaviour.
+        std::vector<cudaEvent_t> hard_fence_evs;
         if (!sl.vacant()) {
             if (g_settle_span != nullptr)
                 g_settle_span(device_, sp.base, sp.bytes);
@@ -1676,9 +1710,23 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
             // Back to the space. The span was pinned kPinSpan at carve; the
             // pin comes off first or trim could never touch these granules.
             space_.unpin(sp, VmmSpace::kPinSpan);
+            // FENCE the hard vacate too — same window as the soft arm, and
+            // this path goes straight to band-idle granules, which trim and
+            // the rungs would otherwise take immediately. An ALREADY-vacant
+            // slot needs nothing here: its fence from the original vacate is
+            // range-keyed and still standing.
+            hard_fence_evs = record_vacate_events_locked_();
         }
-        const bool ok = space_.release_span(sp);
+        const bool ok = hard_fence_evs.empty()
+            ? space_.release_span(sp)
+            : space_.release_span_fenced(sp, sl.last_tenant());
+        if (ok && !hard_fence_evs.empty()) {
+            auto& f = slot_fences_[sp.base];
+            f.events.insert(f.events.end(), hard_fence_evs.begin(),
+                            hard_fence_evs.end());
+        }
         if (!ok) {
+            for (cudaEvent_t e : hard_fence_evs) event_pool_.push_back(e);
             // The band no longer recognises this block. Dropping the slot anyway
             // would lose the region for the process's life, so keep the slot --
             // it is still a usable slot, just not reclaimable.
@@ -1697,6 +1745,9 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
 std::size_t Arena::reap_free_slots(bool hard) noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
+    // Lift what earlier vacates' events already allow, so this reap's freed
+    // credit is spent against granules a harvest can actually take.
+    if (!slot_fences_.empty()) sweep_slot_fences_locked_();
     return reap_free_slots_locked_(hard);
 }
 
@@ -1705,6 +1756,7 @@ std::size_t Arena::reap_free_slots(bool hard) noexcept {
 std::size_t Arena::settle_pending() noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
+    if (!slot_fences_.empty()) sweep_slot_fences_locked_();
     if (pending_blocks_.empty()) return 0;
     // NON-BLOCKING. This was cudaEventSynchronize, on the theory that reclaim
     // was failing because an eviction's frees were still parked behind events.
@@ -1725,6 +1777,7 @@ std::size_t Arena::settle_pending() noexcept {
 std::size_t Arena::settle_wait() noexcept {
     if (!carved()) return 0;
     std::unique_lock<std::mutex> lk(mu_);
+    if (!slot_fences_.empty()) sweep_slot_fences_locked_();
     if (pending_blocks_.empty()) return 0;
     std::vector<cudaEvent_t> heads;
     heads.reserve(pending_events_.size());
@@ -2389,6 +2442,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // 0. Reclaim deferred blocks whose streams have retired. Non-blocking: a
     //    cudaEventQuery per stream FRONT, and only when there are any.
     if (!pending_blocks_.empty()) (void)drain_pending_locked_(/*block=*/false);
+    //    ... and lift any vacate fences whose events fired, so the rungs
+    //    below see the granules a finished stream just made harvestable.
+    if (!slot_fences_.empty()) sweep_slot_fences_locked_();
 
     if (lt == Lifetime::Weights || lt == Lifetime::Ring) {
         // Inside a streamed block, weights come from THE RING ENTRY for that
@@ -2669,6 +2725,85 @@ cudaEvent_t Arena::take_event_locked_() noexcept {
     return e;
 }
 
+// One event per LIVE LANE STREAM on this device, recorded now — the vacate
+// fence's readiness set. Under mu_, like deallocate's per-stream records:
+// the critical section holds a BOUNDED number of driver calls (<= kMaxLanes
+// event records), which is the rule that separates this from the O(pending)
+// serialisation class. Device-guarded for the same reason deallocate is —
+// the reap runs on whichever thread needed room.
+std::vector<cudaEvent_t> Arena::record_vacate_events_locked_() noexcept {
+    std::vector<cudaEvent_t> out;
+    if (g_lane_stream_lister == nullptr) return out;
+    std::vector<cudaStream_t> streams;
+    g_lane_stream_lister(device_, streams);
+    if (streams.empty()) return out;
+    // Unsplit cards report the default stream once per lane — dedupe so the
+    // fence carries one event per distinct stream.
+    std::sort(streams.begin(), streams.end());
+    streams.erase(std::unique(streams.begin(), streams.end()), streams.end());
+    int prev = -1;
+    if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
+    if (prev != device_ && cudaSetDevice(device_) != cudaSuccess)
+        cudaGetLastError();
+    for (cudaStream_t s : streams) {
+        cudaEvent_t e = take_event_locked_();
+        if (e == nullptr) continue;
+        if (cudaEventRecord(e, s) != cudaSuccess) {
+            cudaGetLastError();
+            event_pool_.push_back(e);
+            continue;
+        }
+        out.push_back(e);
+    }
+    if (prev >= 0 && prev != device_ && cudaSetDevice(prev) != cudaSuccess)
+        cudaGetLastError();
+    return out;
+}
+
+// Host-async fence sweep: query, never wait. A fence whose events all fired
+// lifts the space-side guard (arena→space is the one permitted lock
+// direction) and returns its events to the pool. An ERRORED event is the
+// D52 shape — a dying context, not a retired one — so the fence WEDGES:
+// its granules stay unharvestable (the safe direction; a dying DMA may
+// still touch them) until abandon() writes the state off. Handles of a
+// wedged fence are dropped, never pooled — they live on the dying context.
+void Arena::sweep_slot_fences_locked_() noexcept {
+    if (slot_fences_.empty()) return;
+    for (auto it = slot_fences_.begin(); it != slot_fences_.end(); ) {
+        SlotFence& f = it->second;
+        while (!f.wedged && !f.events.empty()) {
+            const cudaError_t st = cudaEventQuery(f.events.back());
+            if (st == cudaSuccess) {
+                event_pool_.push_back(f.events.back());
+                f.events.pop_back();
+                continue;
+            }
+            if (st == cudaErrorNotReady) break;
+            cudaGetLastError();
+            spdlog::error("[fb-slot] dev={} vacate-fence event errored ({}) "
+                          "for span base {:#x} — fence WEDGED: the granules "
+                          "stay unharvestable (context dying; abandon "
+                          "reclaims the state)",
+                          device_, cudaGetErrorName(st), it->first);
+            f.wedged = true;
+            f.events.clear();   // handles die with the context; never pooled
+        }
+        if (!f.wedged && f.events.empty()) {
+            space_.lift_vacate_fence(it->first);
+            it = slot_fences_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Arena::sweep_slot_fences() noexcept {
+    if (!carved()) return;
+    if (abandoned_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    sweep_slot_fences_locked_();
+}
+
 // The terminal free: the bytes genuinely return to service HERE and nowhere
 // else — the settle path (drain_pending) and the immediate tail both land
 // on it. release_span is pure bookkeeping under lazy decommit (granule refs
@@ -2813,8 +2948,10 @@ Span Arena::abandon() noexcept {
     // context a query can hang or lie, and the handles die with the context.
     std::size_t events = event_pool_.size();
     for (const auto& [s, q] : pending_events_) events += q.size();
+    for (const auto& [b, f] : slot_fences_) { (void)b; events += f.events.size(); }
     pending_events_.clear();
     pending_blocks_.clear();
+    slot_fences_.clear();   // vacate-fence events dropped unqueried, same rule
     event_pool_.clear();
     const std::size_t parked = pending_bytes_ + poisoned_bytes_;
     pending_bytes_  = 0;

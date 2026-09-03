@@ -2182,6 +2182,22 @@ int main(int argc, char** argv) {
                 return;
             }
         });
+        // Vacate-fence stream source: every lane stream on the device, so a
+        // vacated slot's granules stay unharvestable until the kernels those
+        // streams had enqueued at vacate time have retired (the slot-span
+        // unmap-under-kernels context-death class). Duplicates are fine —
+        // the arena dedupes; an unsplit card's lanes all report the default
+        // stream.
+        fb::set_lane_stream_lister([](int device,
+                                      std::vector<cudaStream_t>& out) {
+            if (!foxburrow::Gpus::initialised()) return;
+            auto& gpus = foxburrow::Gpus::instance();
+            for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
+                auto& lane = gpus.lane(static_cast<int>(i));
+                if (lane.card().cuda_index() != device) continue;
+                out.push_back(lane.stream().stream());
+            }
+        });
         fb::set_arena_verify(ini.defaults.arena_verify);
         // The NaN birthplace trace. Off by default: it is a reproducer's tool,
         // not something to charge real traffic for. See config.hpp.

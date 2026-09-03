@@ -1303,6 +1303,70 @@ bool case16(int dev) {
     return g_failures.load() == 0;
 }
 
+// case 17: THE VACATE FENCE HOLDS UNTIL LIFTED. A span vacated with the
+// fence up (idle_span(fenced) / release_span_fenced) keeps its granules OFF
+// every harvest path — trim, yield_to_driver, and a pressure alloc's rungs —
+// until lift_vacate_fence, after which they harvest normally. This is the
+// space-level half of the vacate→unmap context-death fix (the arena's event
+// half needs a live multi-lane workload and is exercised by the daemon-side
+// sweep); failing-capable: delete the fence_blocked term from the harvest
+// predicate, or register the guard outside idle_span's mu_ hold, and the
+// first trim below cashes the fenced vacancy.
+bool case17(int dev) {
+    std::printf("case 17: vacate fence — fenced granules unharvestable until "
+                "the lift\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    const std::size_t MiB = std::size_t(1) << 20;
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(512) << 20, /*va_multiple=*/4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    // A durable "slot", vacated FENCED.
+    auto rS = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
+    if (rS.fail != fb::VmmSpace::Fail::ok) { check(false, "slot alloc"); return false; }
+    const fb::Span span = *rS.span;
+    check(sp.idle_span(span, /*vacate_fence=*/true, "case17-tenant"),
+          "idle_span accepted the fenced vacate");
+    const auto st0 = sp.stats();
+    check(st0.committed_idle >= 128 * MiB,
+          "vacated granules are on the idle census (" +
+              std::to_string(st0.committed_idle >> 20) + " MiB)");
+
+    // Leg a: trim wants everything idle and must come back EMPTY-HANDED for
+    // the fenced span (nothing else is idle on the card).
+    const auto rep0 = sp.trim(0, 512 * MiB, 0);
+    check(rep0.bytes_unmapped == 0,
+          "trim skipped the FENCED vacancy (" +
+              std::to_string(rep0.bytes_unmapped >> 20) + " MiB unmapped, want 0)");
+
+    // Leg b: yield_to_driver, same contract.
+    check(sp.yield_to_driver(64 * MiB) == 0,
+          "yield_to_driver skipped the FENCED vacancy");
+
+    // Leg c: the vacancy still RECLAIMS whole with zero driver calls — the
+    // fence protects the backing, so the zero-copy refill fast path must
+    // still be intact underneath it (and the reclaim drops the guard).
+    const std::uint64_t calls_before = sp.driver_va_calls();
+    check(sp.reclaim_span(span), "reclaim_span re-took the fenced vacancy");
+    check(sp.driver_va_calls() == calls_before,
+          "reclaim of the fenced vacancy was driver-call-free");
+    // Re-vacate fenced for the lift leg.
+    check(sp.idle_span(span, /*vacate_fence=*/true, "case17-tenant"),
+          "idle_span #2 (fenced)");
+
+    // Leg d: the LIFT is what opens the gate — the same trim now cashes it.
+    sp.lift_vacate_fence(span.base);
+    const auto rep1 = sp.trim(0, 512 * MiB, 0);
+    check(rep1.bytes_unmapped == 128 * MiB,
+          "post-lift trim harvested the whole vacancy (" +
+              std::to_string(rep1.bytes_unmapped >> 20) + " of 128 MiB)");
+
+    check(sp.release_span(span), "release_span reconciled the drained vacancy");
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1354,6 +1418,7 @@ int main(int argc, char** argv) {
         ok &= case14(dev);
         ok &= case15(dev);
         ok &= case16(dev);
+        ok &= case17(dev);
     }
     if (!ok || g_failures.load() != 0) {
         std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures.load());

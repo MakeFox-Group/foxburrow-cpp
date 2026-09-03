@@ -361,12 +361,36 @@ public:
     // trim/empty_cache/span eviction unmap.
     // Returns false for an address this space does not own.
     bool release_span(Span s) noexcept;
+    // release_span + a VACATE FENCE registered atomically under the same mu_
+    // hold (see idle_span's fence parameters — this is the hard-reap twin).
+    // Using release_span and a separate fence call instead leaves a window
+    // where a concurrent harvest takes the granules unfenced.
+    bool release_span_fenced(Span s, std::string fence_label) noexcept;
     // Vacancy (reap survival): drop a span's granule refs to IDLE without
     // giving back its VA. Granules stay mapped (lazy decommit) and become
     // harvest/trim fodder; the span stays in live_spans_ so nothing can
     // overlay the VA and a later release_span still reconciles (its refs>0
     // guard makes the refs loop a no-op on an idled span).
-    bool idle_span(Span s) noexcept;
+    //
+    // VACATE FENCE (the vacate→unmap context-death class). vacate_fence=true
+    // registers a guard over the span's granules IN THE SAME mu_ HOLD that
+    // drops their refs, so there is no instant at which they are harvestable
+    // unfenced. While the guard is FENCED, every harvest consumer (the alloc
+    // rungs, trim, yield_to_driver — all route through harvest_idle_locked_)
+    // skips those granules, exactly the way pending frees are skipped: a
+    // still-enqueued kernel on a lane stream may be reading these bytes, and
+    // a cuMemUnmap under it is an invalid access that kills the whole CUDA
+    // context (five prod context deaths). The ARENA owns the CUDA events that
+    // decide readiness (this class knows no streams or events — layering) and
+    // lifts the fence via lift_vacate_fence once they fire; `fence_label` is
+    // an OPAQUE diagnostic tag (the arena passes the displaced tenant) used
+    // only by the [unmap-audit] tripwire — the space makes no decision on it.
+    bool idle_span(Span s, bool vacate_fence = false,
+                   std::string fence_label = {}) noexcept;
+    // The arena's fence events fired: the span's granules become harvestable.
+    // The guard record itself survives (un-fenced) for the [unmap-audit]
+    // window and is pruned ~30 s after the vacate.
+    void lift_vacate_fence(std::uintptr_t base) noexcept;
     // Re-take an idled span with ZERO driver calls. false ⇒ some granule is
     // no longer GState::mapped (harvest/trim took it, or mid-drain); the
     // caller must release_span and re-carve. Two-pass: verify, then re-ref.
@@ -1139,6 +1163,39 @@ private:
     [[nodiscard]] std::size_t band_largest_va_locked_(Band b) const noexcept;
     [[nodiscard]] std::size_t territory_bytes_locked_(Band b) const noexcept;
     [[nodiscard]] std::size_t unassigned_bytes_locked_() const noexcept;
+
+    // ---- vacate fence / unmap audit (see idle_span's contract) ------------
+    //
+    // One record per vacated slot span, keyed by span base. FENCED means the
+    // arena's per-lane-stream events have not all fired yet: no harvest may
+    // claim a granule inside [lo, hi). Un-fenced records linger only for the
+    // [unmap-audit] tripwire (a cuMemUnmap inside a span vacated <30 s ago is
+    // logged with the tenant captured at vacate) and are pruned lazily.
+    struct VacateGuard {
+        std::uintptr_t lo = 0, hi = 0;   // granule-aligned cover
+        bool           fenced = false;
+        std::int64_t   vacated_ms = 0;   // steady_ms_() at vacate
+        std::string    label;            // opaque tag from the arena (tenant)
+        std::uint64_t  audit_hits = 0;   // unmap-audit occurrences (rate limit)
+    };
+    static constexpr std::int64_t kVacateAuditWindowMs = 30'000;
+    std::map<std::uintptr_t, VacateGuard> vacate_guards_;   // guarded by mu_
+    std::size_t fenced_guard_count_ = 0;                    // guarded by mu_
+    // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:
+    // 0 guards ⇒ no mu_ taken per cuMemUnmap. Mirrors vacate_guards_.size().
+    std::atomic<std::size_t> vacate_guard_count_{0};
+    void register_vacate_guard_locked_(std::uintptr_t base, std::size_t bytes,
+                                       bool fenced, std::string label) noexcept;
+    void prune_vacate_guards_locked_(std::int64_t now_ms) noexcept;
+    // Is `va` inside a FENCED guard? Called per candidate granule in
+    // harvest_idle_locked_ — the fenced_guard_count_ short-circuit at the
+    // call site keeps the common (no fence) case at zero cost.
+    [[nodiscard]] bool vacate_fence_blocks_locked_(std::uintptr_t va) const noexcept;
+    // The [unmap-audit] tripwire — called (unlocked) by unmap_or_restore_ on
+    // every SUCCESSFUL cuMemUnmap while any guard exists; takes mu_ itself.
+    void unmap_audit_(std::uintptr_t va) noexcept;
+    // The shared body of release_span / release_span_fenced.
+    bool release_span_(Span s, bool vacate_fence, std::string label) noexcept;
 
     // Live spans, by base — release_span/owns resolve exact extents here.
     std::map<std::uintptr_t, std::size_t>        live_spans_;

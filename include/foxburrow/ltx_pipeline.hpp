@@ -18,6 +18,7 @@
 // the TAE.
 
 #include "foxburrow/residency.hpp"
+#include <initializer_list>
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/job_params.hpp"
 #include "foxburrow/ltx_dit.hpp"
@@ -263,6 +264,17 @@ public:
     LtxVideoVAE&    load_tae(std::size_t activation_bytes = 0);
     void unload_tae();   bool tae_loaded()   const;
     LtxLatentUpsampler& load_ups(); void unload_ups();  bool ups_loaded()   const;
+    // Drop every component HANDLE this pipeline holds except the subkinds
+    // named (the same strings ltx_sacrificial_for_stage takes). A handle is
+    // an adopted holder: the store's unload hook DECLINES while one exists,
+    // so a stage that names a component sacrificial while its own pipeline
+    // still holds it (the DiT at vae_decode — stage_dit_sample keeps dit_,
+    // load_tae only drops it INSIDE the stage, after the reserve) would have
+    // its sacrifice decline and torch anyway. Called by the decomposer
+    // before each stage's reserve. Handles only — the store keeps every
+    // copy warm, and each load_* re-resolves through it (a warm hit, no
+    // transfer), exactly as the stage-end releases already rely on.
+    void drop_handles_except(std::initializer_list<const char*> subkinds);
 
     // Return freed blocks to the driver, not just to the caching allocator.
     void release_free_vram();

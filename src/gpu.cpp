@@ -1108,7 +1108,8 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                 std::size_t sac_freed    = 0;
                 std::size_t sac_rows     = 0;
                 std::size_t sac_declined = 0;   // held/pinned/handout — stays
-                std::size_t sac_gone     = 0;   // row already retired
+                std::size_t sac_gone     = 0;   // granted with 0 bytes: row
+                                                // already retired, or empty
                 for (const TenantId t : sacrificial) {
                     if (t == kNoTenant || keep.count(t) != 0) continue;
                     bool fg = false;
@@ -1126,7 +1127,8 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                     spdlog::warn(
                         "[{}] stage reserve ({}/{}) self-sacrifice freed "
                         "NOTHING: {} named, {} declined (pinned/held), {} "
-                        "already gone — need={} MiB, torch-reachable {} MiB",
+                        "granted empty (row gone) — need={} MiB, "
+                        "torch-reachable {} MiB",
                         dev.str(), family ? family : "?",
                         stage ? stage : "?", sacrificial.size(), sac_declined,
                         sac_gone, room_ask >> 20, torch_reachable >> 20);

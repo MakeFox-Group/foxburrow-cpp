@@ -26,6 +26,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <random>
@@ -1434,6 +1435,20 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
 }
 void LtxPipeline::unload_tae() { tae_token_ = kNoTenant; tae_ = LtxVideoVAE{nullptr}; }
 bool LtxPipeline::tae_loaded() const { return static_cast<bool>(tae_); }
+
+void LtxPipeline::drop_handles_except(std::initializer_list<const char*> subkinds) {
+    auto kept = [&](const char* k) {
+        for (const char* s : subkinds)
+            if (std::strcmp(s, k) == 0) return true;
+        return false;
+    };
+    if (!kept("ltx_gemma")) unload_text();
+    // unload_conn drops BOTH connectors; keeping either keeps the pair.
+    if (!kept("ltx_connector") && !kept("ltx_audio_connector")) unload_conn();
+    if (!kept("ltx_dit")) unload_dit();
+    if (!kept("ltx_tae")) unload_tae();
+    if (!kept("ltx_ups")) unload_ups();
+}
 
 // ---- stages --------------------------------------------------------------
 

@@ -2412,7 +2412,11 @@ public:
         // for why set_stage_keep alone leaves these weights evictable mid-use.
         // SACRIFICIAL: every warm LTX row but Gemma (the previous job's
         // connectors/tae/DiT — the torch this rung replaces would drop them
-        // after killing peers). See LtxDitSampleStage for the class.
+        // after killing peers). See LtxDitSampleStage for the class. Handles
+        // dropped FIRST (drop_handles_except): a handle is an adopted holder
+        // the store's unload hook declines on, so a sacrifice named while
+        // this pipeline still holds it is a torch with extra steps.
+        pipe->drop_handles_except({"ltx_gemma"});
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "text_encode", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0,
@@ -2457,6 +2461,7 @@ public:
         // tae image_encode had just used (1385 MiB) — 10230 MiB "reachable
         // only by the torch" for a 1604 MiB shortfall, on a card where the
         // torch then dropped exactly those two rows with 0 peers killed.
+        pipe->drop_handles_except({"ltx_connector", "ltx_audio_connector"});
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "connect", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0,
@@ -2500,6 +2505,7 @@ public:
         // on a sibling lane (the two roots run in parallel) — its stage pin
         // and the store's handout count make that unload DECLINE; a Gemma
         // that is merely warm costs a restore the torch would force anyway.
+        pipe->drop_handles_except({"ltx_tae"});
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "image_encode", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0,
@@ -2607,6 +2613,7 @@ public:
         // the same shape one stage earlier, then this one hitting the torch
         // cooldown because its own connectors (idle 0.0 s) sat inside the
         // rung's since-removed 1 s idle floor.
+        pipe->drop_handles_except({"ltx_dit"});
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "dit_sample", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0,
@@ -2679,7 +2686,12 @@ public:
         // SACRIFICIAL: everything but the tae — the DiT this job just sampled
         // through (idle ~0 s, hot-vetoed) is the row the untiled decode
         // needs gone, and stage_vae_decode's own comment already says the
-        // DiT/connectors/encoder are all done with this job.
+        // DiT/connectors/encoder are all done with this job. The DiT HANDLE
+        // is still held here (stage_dit_sample keeps dit_; load_tae drops it
+        // only inside the stage, after this reserve), and a held handle makes
+        // the unload hook decline — so drop it first, exactly what load_tae's
+        // first line does moments later.
+        pipe->drop_handles_except({"ltx_tae"});
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "vae_decode", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0,
@@ -2753,6 +2765,7 @@ public:
         // encode needs no model weights, so eviction is free to drop all of them.
         // SACRIFICIAL: every warm LTX row — the encode needs no weights, so
         // the same "all of them" the empty keep set already offers cold.
+        pipe->drop_handles_except({});
         TenancyPins enc_hold = reserve_stage_run(
             g.device(), "ltx", "encode_video", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0,

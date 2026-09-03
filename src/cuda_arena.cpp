@@ -2837,7 +2837,15 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
         if (e == nullptr) { ++failed; continue; }
         if (cudaEventRecord(e, s) != cudaSuccess) {
             cudaGetLastError();
-            event_pool_.push_back(e);
+            // DESTROY, never pool. If the cudaSetDevice above failed, this
+            // event was CREATED against the wrong context and every record
+            // on this device's streams will fail forever — and the pool is
+            // LIFO, so pooling it plants a poison pill: every later take
+            // pops it first, fails, and pushes it back, turning every
+            // future vacate fence into the total-failure keep-slot arm
+            // (slots never vacate again for the process life). A healthy
+            // event lost to a transient failure costs one cheap re-create.
+            (void)cudaEventDestroy(e);
             ++failed;
             continue;
         }
@@ -3173,7 +3181,14 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
             if (e == nullptr) continue;
             if (cudaEventRecord(e, s) != cudaSuccess) {
                 cudaGetLastError();
-                event_pool_.push_back(e);
+                // DESTROY, never pool — the same poison-pill rule as
+                // record_vacate_events_locked_: a wrong-context event (the
+                // cudaSetDevice above failed) pooled here sits at the LIFO
+                // back and fails every later record on this device, which
+                // for THIS path silently turns every deferred free into an
+                // immediate one (outstanding==0 → release_immediate) — the
+                // stream fence the torn-weights class is held shut by.
+                (void)cudaEventDestroy(e);
                 continue;
             }
             pending_events_[s].emplace_back(e, base);

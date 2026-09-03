@@ -2349,11 +2349,17 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
         if (victims.empty()) break;
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> t_ok;
         t_ok.reserve(victims.size());
+        bool dead = false;
         for (const auto& [va, h] : victims) {
-            if (abandoned()) break;   // 2.4.e
+            if (abandoned()) { dead = true; break; }   // 2.4.e
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             // Failure restores + quarantines the granule; quarantine excludes
-            // it from the next pick, so the loop still advances.
+            // it from the next pick, so the loop still advances. SKIP, do not
+            // abort the trim: that is the pre-existing behaviour, and it is the
+            // right one — a quarantined granule shrinks the candidate set, so
+            // the outer loop still terminates, while aborting would leave a
+            // driver under genuine shortfall un-served because of one bad
+            // mapping.
             if (!unmap_or_restore_(va, h, "trim")) continue;
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             (void)a.MemRelease(h);
@@ -2368,7 +2374,12 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
         // abandoned break the tail stays draining forever, the honest record
         // of a mapping that leaks with the context.
         finalize_drained_(t_ok, t_ok.size());
-        if (t_ok.size() < victims.size()) break;   // a failure, or abandoned
+        if (dead) break;
+        // TERMINATION, with no counter and no timer: every iteration either
+        // takes at least one granule out of the idle set (t_ok non-empty, so
+        // deficit falls) or quarantines at least one (permanently excluded
+        // from every later harvest). Both shrink the candidate set, so
+        // `victims` eventually comes back empty and the guard above breaks.
     }
     if (rep.pooled_released + rep.bytes_unmapped > 0)
         spdlog::info("[vmm] dev={} trim: released {} MiB pooled + {} MiB idle "

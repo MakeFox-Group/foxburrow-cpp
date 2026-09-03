@@ -724,7 +724,33 @@ bool SchedulerDriver::try_begin_warm(bool job_origin) {
         // runs a warm of either class, and such a burrow does not advertise
         // hint/cold_model (http_server welcome.features), so the bot never
         // holds a job for it.
-        const bool gate_ok = gate_inflight + 1 < gate_permits;
+        //
+        // GRANTED WARMS COUNT AS GATE HOLDERS. gate.inflight() counts HOLDERS
+        // only, and a warm takes its permit on its own read thread INSIDE the
+        // pool's producer (ModelPool::get_or_produce_gated) — after the thread
+        // spawn, the pool probe and reserve_host's eviction, a multi-GiB pinned
+        // free under the pool mutex. For that whole window the gate cannot see
+        // the warm, and pump_once_ tries its next candidate microseconds after
+        // granting the first: two job-origin (or map + job) reads both passed
+        // `inflight + 1 < permits` against the same stale zero, both took a
+        // permit of the two-permit gate, and every accepted prep — the SDXL
+        // clean load and every video family's DiT read — parked behind two
+        // reads for jobs this burrow had not accepted. `warms` is the snapshot
+        // the CAS below grants against, so counting it keeps the check and the
+        // increment consistent. Exact for two permits (a warm already holding
+        // the gate blocked the next one anyway); with three or more it also
+        // counts a warm that already holds the gate, so a burrow runs one
+        // background read in the steady state and a second only inside the
+        // first's pre-gate window — conservative, never past the invariant.
+        // What this does NOT close is the header's "bounded, not absolute"
+        // residual: an ACCEPTED read in its own pre-gate window (a load prep
+        // between the Prep branch and its acquire, a video DiT read on a runner
+        // thread) is just as invisible here, and a warm granted in that window
+        // can hold a permit a third accepted reader then waits one file for.
+        // That is a race between two independent threads, not a grant the pump
+        // makes against itself, and the gate's own count catches it the moment
+        // the accepted read acquires.
+        const bool gate_ok = gate_inflight + static_cast<int>(warms) + 1 < gate_permits;
         bool ok;
         if (job_origin) {
             // A held job's read: an accepted-prep-class LANE permit (may take

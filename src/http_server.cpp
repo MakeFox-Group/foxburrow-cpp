@@ -3903,9 +3903,11 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // BOT-AUTHORED HOST CACHE MAP (owner directive 1). A RANKED list of
         // SDXL checkpoint stems the bot wants host-warm on THIS burrow, leased
         // by ttl_ms: the daemon prefetches them in rank order on the cpu_load
-        // lane (never the last permit, never evicting a wanted or in-use
-        // master) and orders the host pool's victims unwanted-first. Past the
-        // lease it is as if no map had been sent. No pins, no reservations.
+        // lane (never the last permit, never evicting an in-use master or one
+        // the bot ranks ABOVE the entry being prefetched — a re-ranked map
+        // re-shapes a full pool least-wanted-first) and orders the host pool's
+        // victims unwanted-first. Past the lease it is as if no map had been
+        // sent. No pins, no reservations.
         //   {"type":"cache_map","seq":N,"ttl_ms":90000,
         //    "host":[{"model":"stem","weight":312}, ...]}
         // TYPE-CHECKED reads (the `demand` handler's pattern): j.value() throws

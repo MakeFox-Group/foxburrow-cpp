@@ -99,7 +99,13 @@ public:
     //     hint read serves is NOT accepted here; accepted work never waits
     //     behind it. (A single-permit gate runs no warms at all, and the
     //     welcome frame then omits hint/cold_model so the bot never holds a
-    //     job for that burrow.)
+    //     job for that burrow.) Every GRANTED warm counts as a gate holder in
+    //     that test, not just the ones already holding one: a warm takes its
+    //     gate permit on its read thread inside the pool's producer, after
+    //     reserve_host's eviction, so the gate's own count lags the grant by
+    //     that whole window — long enough for the pump to grant the next.
+    //     On the default two permits that makes at most ONE background read
+    //     at a time per burrow, granted or holding.
     //
     // The Prep branch keeps reading load_in_flight_ alone, so an accepted
     // job's own sdxl_load is never DEFERRED behind a warm at the lane; the slot

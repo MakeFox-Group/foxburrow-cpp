@@ -483,16 +483,41 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
             // and walking the rest of the map would only repeat the same
             // decline at two stats per entry, every tick.
             if (!drv->try_begin_warm(job_origin)) return;
+            bool retired = false;
             {
                 std::lock_guard lk(mu_);
-                Inflight inf;
-                inf.bytes   = static_cast<std::size_t>(entry->size_bytes);
-                inf.started = std::chrono::steady_clock::now();
-                inf.reason  = c.reason;
-                inf.eta_ms  = eta_ms_locked_(inf.bytes, 0);
-                inflight_[entry->name] = inf;
-                for (auto it = pending_.begin(); it != pending_.end(); ++it)
-                    if (it->stem == c.stem) { pending_.erase(it); break; }
+                // A JOB-ORIGIN READ NOBODY WANTS ANY MORE IS NOT STARTED. Its
+                // pending entry was snapshotted into `cands` above and mu_ was
+                // released for the registry lookup, the pool probes and
+                // can_admit; in that window cancel_hint (the job placed
+                // elsewhere — the bot's first-hot-wins cancel), a lapsed hint's
+                // prune, or on_pool_insert (the bag landed) can have retired
+                // it. Starting it anyway read one file and evicted an idle bag
+                // for a job that was gone, and listed the stem in
+                // host_cache.loading as reason=hint after the daemon had
+                // acknowledged the cancel. Map candidates are never queued here,
+                // so there is nothing to re-check for them.
+                if (job_origin) {
+                    retired = true;
+                    for (const auto& p : pending_)
+                        if (p.stem == c.stem) { retired = false; break; }
+                }
+                if (!retired) {
+                    Inflight inf;
+                    inf.bytes   = static_cast<std::size_t>(entry->size_bytes);
+                    inf.started = std::chrono::steady_clock::now();
+                    inf.reason  = c.reason;
+                    inf.eta_ms  = eta_ms_locked_(inf.bytes, 0);
+                    inflight_[entry->name] = inf;
+                    for (auto it = pending_.begin(); it != pending_.end(); ++it)
+                        if (it->stem == c.stem) { pending_.erase(it); break; }
+                }
+            }
+            if (retired) {
+                // Give the permit back (outside mu_: end_warm wakes the driver
+                // under its own mutex) and try the next candidate.
+                drv->end_warm();
+                continue;
             }
             ModelEntry e = *entry;
             std::string reason = c.reason;

@@ -27,7 +27,10 @@
 // last cpu_load permit and protects only in-use masters (the map orders its
 // victims, it does not veto). NEITHER class ever takes the loader gate's last
 // permit: that one is for accepted work, which never waits behind a read for
-// a job this burrow has not accepted.
+// a job this burrow has not accepted — and a warm the driver has GRANTED
+// counts as holding one already (its read thread takes the permit inside the
+// producer, after reserve_host), so two back-to-back grants cannot both land
+// on a two-permit gate.
 
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_family.hpp"

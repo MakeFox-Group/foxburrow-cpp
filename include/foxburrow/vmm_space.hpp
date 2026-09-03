@@ -75,6 +75,13 @@ namespace fb {
 // accrue to the calling lane's active stage. Standalone tools leave it null.
 void set_idle_wait_notify(void (*fn)(std::int64_t ms)) noexcept;
 
+// Report a bounded allocator-path wait to the same meter (no-op when unwired
+// or ms <= 0). For callers OUTSIDE this file that stall on allocator state —
+// the arena's deadline-bounded pending-free event waits — so those seconds
+// land in the vram-wait overlay instead of inflating "compute" invisibly,
+// which was the exact unmeasurable-stall class the telemetry wave closed.
+void notify_idle_wait(std::int64_t ms) noexcept;
+
 // R1 (owner ruling 2026-08-31): the alloc ladder must never sleep waiting
 // for another lane to free memory. When starved it calls this hook to make
 // memory free NOW: evict unpinned residency above the arena (market-priced,
@@ -581,11 +588,20 @@ public:
         // operator auditing reuse should not have to discover that the
         // headline reuse counter never counts. Reintroduce it WITH its writer.
         std::uint64_t rung_entries     = 0;  // budget self-trim rung entries
-        // Times a band could not be served from its own idle and took the
-        // peer band's — vacant-span-atomic, never granule-scattered. MUST BE
-        // ZERO IN STEADY STATE. A rising count is not a reason to loosen the
-        // rule; it is the signal that the frontier is in the wrong place, and
-        // it is surfaced so that is visible rather than inferred.
+        // Calls to harvest_peer_locked_ that took at least one granule: a
+        // band's own tier came up short and the crossing funded the rest.
+        // WHAT A CROSSING TAKES: peer Tier A granules PER-GRANULE (they back
+        // nothing at all), and peer vacancies whole only for a span_atomic
+        // caller — a non-atomic (driver-rung) crossing legally stops at the
+        // ask. Earlier text here claimed "vacant-span-atomic, never
+        // granule-scattered" and "MUST BE ZERO IN STEADY STATE"; both were
+        // wrong — the first named a guarantee no guard provides, and the
+        // second was MEASURED wrong on glucose 2026-09-02 (xband bursts by
+        // ~1,400/interval during an eviction and is flat between bursts;
+        // that is granules reaching the band that now needs them, i.e. the
+        // design working). Read it against the eviction/swap rate: the fault
+        // signal is xband climbing on a card that is NOT swapping models —
+        // see the [alloc-outcomes] comment in main.cpp for the measurement.
         std::uint64_t cross_band_takes = 0;
         std::uint64_t frontier_moves   = 0;  // extends + contracts, both bands
         bool        va_alarm          = false;  // >= 80 percent of reservation consumed
@@ -824,11 +840,18 @@ private:
     // minimal-fragmentation choice), not an accident — but it is NOT "age still
     // decides", and Stats::committed_idle is not an LRU set.
     //
-    // VACANT SPANS LAST. A granule under a vacated weight slot is harvested only
-    // after every granule backing nothing at all has been taken. Taking 2 MiB
-    // out of a 4898 MiB vacant slot returns 2 MiB and condemns 4898 MiB to a
-    // cold PCIe reload, because it makes reclaim_span's all-or-nothing Pass 1
-    // fail — the zero-driver-call vacant-reclaim fast path becomes a coin flip.
+    // VACANT SPANS LAST — CARD-WIDE, which is what `tiers` exists for. A
+    // granule under a vacated weight slot is harvested only after every
+    // granule backing nothing at all has been taken, and "every" means BOTH
+    // bands': the rungs drain Tier A here, then Tier A across the peer
+    // escape, and only then open either band's Tier B. One combined call per
+    // band got that ordering wrong — the asking band's vacancies were
+    // condemned while the peer held gigabytes of disposable idle (on a video
+    // host that is a warm DiT slot dying for the sake of idle SDXL scratch,
+    // the exact inversion of video-first). Taking 2 MiB out of a 4898 MiB
+    // vacant slot returns 2 MiB and condemns 4898 MiB to a cold PCIe reload,
+    // because it makes reclaim_span's all-or-nothing Pass 1 fail — the
+    // zero-driver-call vacant-reclaim fast path becomes a coin flip.
     //
     // `span_atomic` DECIDES WHETHER TIER B MAY THEN OVERSHOOT `granules` TO TAKE
     // THAT SPAN WHOLE, and the answer is a property of the CALLER'S DISPOSITION,
@@ -851,9 +874,19 @@ private:
     //
     // Do NOT set it from "how strict this caller feels". Set it from whether the
     // bytes past the ask stay ours.
+    //
+    // `tiers` scopes the call to one tier or both. The alloc() rungs pass
+    // kTierA then kTierB in separate calls so the peer escape can be consulted
+    // BETWEEN them (own-A -> peer-A -> own-B -> peer-B: vacancies genuinely
+    // last, card-wide). trim() and yield_to_driver() pass kTierBoth: their
+    // ordering is lifetime-first (disposable workspace before durable), and a
+    // workspace vacancy — the one geometry kTierBoth could mis-order — does
+    // not exist (only durable slots are ever idle_span'd).
+    enum TierMask : std::uint8_t { kTierA = 1u, kTierB = 2u, kTierBoth = 3u };
     std::size_t harvest_idle_locked_(
         std::size_t granules, Band band,
         std::uintptr_t ex_lo, std::uintptr_t ex_hi, bool span_atomic,
+        TierMask tiers,
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
 
@@ -867,18 +900,25 @@ private:
     //
     // What the crossing may take is narrow, and the narrowness is the point:
     // peer granules that back NOTHING (free-list backing), and peer VACANT
-    // spans taken WHOLE — never a live span's backing and never a partial
-    // vacancy. So a transient can still never take backing from under a
-    // resident model; it can only be handed already-dead units.
+    // spans — never a live span's backing. So a transient can still never
+    // take backing from under a resident model; it can only be handed
+    // already-dead units.
     //
     // TIER A TAKES ARE PER-GRANULE, and saying otherwise ("never
     // granule-scattered") named a guarantee no guard here provides. What
     // bounds them is the same distance ordering the in-band harvest uses: they
     // come off the PEER's cold tail, ascending from its frontier, and they back
-    // nothing at all. The whole-or-nothing rule is Tier B's, about vacancies.
+    // nothing at all. The whole-or-nothing rule is Tier B's, about vacancies —
+    // and it binds the ATOMIC caller only: a span_atomic caller takes a fully
+    // takeable vacancy whole or not at all, while a non-atomic caller (the
+    // driver rung) legally stops at its ask, taking a vacancy IN PART. An
+    // earlier version of this comment said "never a partial vacancy"; that is
+    // the atomic case's rule, not the crossing's.
     //
     // `span_atomic` carries the caller's disposition through unchanged; see
-    // harvest_idle_locked_. It is NOT a strictness knob.
+    // harvest_idle_locked_. It is NOT a strictness knob. `tiers` likewise:
+    // the rungs consult peer Tier A BEFORE their own Tier B, so a reclaimable
+    // slot is never condemned while dead granules remain anywhere on the card.
     //
     // [ex_lo, ex_hi) is the caller's own pinned retry window, forwarded so the
     // crossing honours it too. It is provably dormant today — a kept span stays
@@ -892,6 +932,7 @@ private:
     std::size_t harvest_peer_locked_(
         std::size_t granules, Band asking,
         std::uintptr_t ex_lo, std::uintptr_t ex_hi, bool span_atomic,
+        TierMask tiers,
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
 

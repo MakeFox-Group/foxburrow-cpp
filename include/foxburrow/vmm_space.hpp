@@ -516,6 +516,16 @@ public:
     // never remapped; reclaimed only by abandon.
     void quarantine(Span s) noexcept;
 
+    // quarantine, but ONLY the granules that are mapped and ref==0. For the
+    // wedged-vacate-fence path: a HARD-reaped span's VA goes back to the
+    // free list at release, so by the time its fence event errors, another
+    // tenant may legitimately hold the range — a blind address-range
+    // quarantine would poison the NEW tenant's granules permanently (r3
+    // audit HIGH). refs>0 granules are someone else's live span and are
+    // already protected from every harvest by the refs themselves; the
+    // idle remainder is exactly the set the wedge needs to withhold.
+    void quarantine_idle(Span s) noexcept;
+
     // State-only, verbatim today's discipline: drop every record, mark
     // abandoned, answer handled-dead on frees, and issue ZERO cuMem calls on
     // the dead device (handles leak to process exit; the device is offline).

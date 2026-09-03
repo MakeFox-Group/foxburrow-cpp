@@ -3022,6 +3022,29 @@ void VmmSpace::quarantine(Span s) noexcept {
     }
 }
 
+void VmmSpace::quarantine_idle(Span s) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::uintptr_t lo = s.base & ~(gran_ - 1);
+    const std::uintptr_t hi = align_up_(s.end(), gran_);
+    for (std::uintptr_t g = lo; g < hi; g += gran_) {
+        const long gi = gindex_(g);
+        if (gi < 0) continue;
+        Granule& gr = granules_[static_cast<std::size_t>(gi)];
+        // ONLY mapped ref==0 granules — see the header. A refs>0 granule
+        // belongs to a live span (the range was legitimately re-served after
+        // a hard reap gave the VA back), and refs already keep every harvest
+        // off it; poisoning it would leak the bytes for the process life the
+        // moment that innocent tenant releases. A granule that is not even
+        // mapped is not ours to freeze either (a harvester already took it;
+        // its disposition ran or will run under its own rules).
+        if (gr.state != GState::mapped || gr.refs != 0) continue;
+        if (!gr.quarantined) {
+            gr.quarantined = true;
+            quarantined_bytes_ += gran_;
+        }
+    }
+}
+
 void VmmSpace::abandon() noexcept {
     // PUBLISH FIRST, THEN DRAIN THE DRIVER (owner order, 2026-08-30). With
     // abandoned_ visible, every NEW DriverClaim fails; taking drv_gate_

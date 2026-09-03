@@ -2798,7 +2798,14 @@ void Arena::sweep_slot_fences_locked_() noexcept {
             // Quarantine FIRST, then lift: the quarantine bit excludes the
             // granules from harvest on its own, so there is no instant of
             // unprotected harvestability between the two space calls.
-            space_.quarantine(f.span);
+            //
+            // quarantine_IDLE, not the blind range quarantine (r3 audit
+            // HIGH): a HARD-reaped span's VA went back to the free list at
+            // release, so by the time its event errors another tenant may
+            // legitimately hold this range — refs>0 granules are that
+            // tenant's live span (already harvest-proof via refs) and must
+            // not be poisoned for the process life.
+            space_.quarantine_idle(f.span);
             space_.lift_vacate_fence(it->first);
             it = slot_fences_.erase(it);
             continue;

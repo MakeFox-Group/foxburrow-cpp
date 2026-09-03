@@ -191,7 +191,6 @@ std::size_t torch_card(int dev, const JobId& own_job,
         const auto deadline = std::chrono::steady_clock::now()
                             + std::chrono::milliseconds(2000);
         bool timed_out = false;
-        bool errored   = false;
         for (cudaEvent_t e : evs) {
             for (;;) {
                 const cudaError_t st = cudaEventQuery(e);
@@ -208,7 +207,6 @@ std::size_t torch_card(int dev, const JobId& own_job,
                                  "errored ({}) — context may be dying; the "
                                  "strip proceeds under the vacate fence",
                                  dev, cudaGetErrorName(st));
-                    errored = true;
                     break;
                 }
                 if (std::chrono::steady_clock::now() >= deadline) {
@@ -226,7 +224,6 @@ std::size_t torch_card(int dev, const JobId& own_job,
             spdlog::warn("[torch] dev={} lane-stream drain hit the 2000 ms "
                          "deadline — killed work still in flight; the strip "
                          "proceeds under the vacate fence", dev);
-        (void)errored;
     }
     // Strip residency, POLICY PINS INCLUDED (R2: "evict every resident incl.
     // policy pins"). Stage pins of just-killed peers lift as their stages

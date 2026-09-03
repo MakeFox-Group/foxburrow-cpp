@@ -514,6 +514,17 @@ public:
 
     // Freeze every granule a span overlaps: never pooled, never trimmed,
     // never remapped; reclaimed only by abandon.
+    //
+    // NO DAEMON CALLER (r4 claims audit). The wedged-fence arm — the last
+    // production user — moved to quarantine_idle below, and the commit that
+    // moved it claimed "the blind quarantine() keeps its existing callers
+    // (poison paths that own their spans)"; there were none. The unmap-
+    // failure poison path marks its ONE granule inline (unmap_or_restore_),
+    // and drain_pending's errored arm withholds via the block's refs. Only
+    // vmm_check exercises this today. It stays because the tool's case
+    // needs it, but a NEW caller must OWN the whole range: on any span
+    // whose VA has been released, the r3-audit poisoning leak applies and
+    // quarantine_idle is the correct call.
     void quarantine(Span s) noexcept;
 
     // quarantine, but ONLY the granules that are mapped and ref==0. For the

@@ -298,6 +298,15 @@ int main(int argc, char** argv) {
                             "servable_now={}MiB committed={}MiB (idle {}MiB) "
                             "pool={}MiB squeeze={}MiB (granted {}MiB) "
                             "pending_free={}MiB "
+                            // BAND CENSUS. dur/ws are committed(idle) per
+                            // band; gap is unassigned VA either band may
+                            // still claim. xband is the count of allocations
+                            // that had to reach into the peer band — it MUST
+                            // be ~flat in steady state, and a climbing one is
+                            // the signal that the frontier is mis-placed, not
+                            // a reason to loosen the rule.
+                            "dur={}({})MiB ws={}({})MiB gap={}MiB "
+                            "frontier={} xband={} "
                             "drv_calls={} allocs={} zero_call={} "
                             "rung={} rings={}x{}MiB",
                             d, ss.falls - prev_falls[d],
@@ -313,6 +322,11 @@ int main(int argc, char** argv) {
                             // show when a card genuinely cannot be filled.
                             st.phys_granted_hw >> 20,
                             a->pending_free_bytes() >> 20,
+                            st.committed_durable >> 20, st.idle_durable >> 20,
+                            st.committed_workspace >> 20,
+                            st.idle_workspace >> 20,
+                            st.va_unassigned >> 20,
+                            st.frontier_moves, st.cross_band_takes,
                             // CUMULATIVE, like drv_calls — delta two lines to
                             // get rates. zero_call/allocs is the reuse hit
                             // rate; rung/interval is the self-trim churn the

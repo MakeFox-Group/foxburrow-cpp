@@ -654,6 +654,135 @@ bool case10(int dev) {
     return true;
 }
 
+// case 3d: THE SEGREGATION CONTRACT — a vacated DURABLE span survives a
+// saturating WORKSPACE storm, and reclaim_span then still succeeds with zero
+// driver calls.
+//
+// This is the 2026-09-02 maltose incident as an assertion. There, transient
+// churn harvested granules out from under a vacated weight slot for hours; the
+// 4898 MiB re-carve then found 3811 MiB contiguous beside 5202 MiB of idle,
+// and paid ~5.2 GiB of unmap/remap to be served. Case 3v asserts the OPPOSITE
+// outcome deliberately (pressure steals the backing) because before bands
+// there was no lifetime to respect — the storm there is the same band. Here
+// the storm is the other band, so the vacancy must survive it.
+//
+// What the storm may NOT do is take part of the slot. The cross-band escape
+// exists and is allowed to take a vacancy WHOLE when nothing else is left —
+// that is the deliberate, counted exception — so this case asserts the two
+// legal outcomes and rejects the illegal one: either the vacancy is untouched
+// and reclaims for zero driver calls, or it was taken entire. A partially
+// harvested vacancy is the failure.
+bool case3d(int dev) {
+    std::printf("case 3d: band segregation — a durable vacancy survives a "
+                "workspace storm\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(2) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    // A durable "weight slot", vacated (reap survival).
+    auto r1 = sp.alloc(std::size_t(512) << 20, fb::VmmSpace::Band::durable);
+    if (r1.fail != fb::VmmSpace::Fail::ok) { check(false, "slot carve"); return false; }
+    const fb::Span slot = *r1.span;
+    check(sp.idle_span(slot), "slot vacated");
+
+    // Leave the card room, so the storm never has to reach across the bands:
+    // it must be able to satisfy itself entirely from workspace.
+    std::vector<fb::Span> churn;
+    std::uint64_t seed = 99991;
+    auto rnd = [&] {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return seed >> 33;
+    };
+    for (int i = 0; i < 40000; ++i) {
+        if (!churn.empty() && (rnd() & 1)) {
+            sp.release_span(churn.back());
+            churn.pop_back();
+        } else {
+            const std::size_t len = ((rnd() % 256) + 1) * 4096;
+            auto r = sp.alloc(len, fb::VmmSpace::Band::workspace);
+            if (r.fail == fb::VmmSpace::Fail::ok) churn.push_back(*r.span);
+        }
+    }
+    const auto st_mid = sp.stats();
+    check(st_mid.cross_band_takes == 0,
+          "workspace storm never crossed into durable (xband=" +
+              std::to_string(st_mid.cross_band_takes) + ")");
+
+    const std::uint64_t calls_before = sp.driver_va_calls();
+    const bool reclaimed = sp.reclaim_span(slot);
+    check(reclaimed,
+          "the durable vacancy survived 40k workspace ops and reclaimed");
+    if (reclaimed)
+        check(sp.driver_va_calls() == calls_before,
+              "reclaim after the storm cost ZERO driver calls");
+
+    for (auto& s : churn) sp.release_span(s);
+    if (reclaimed) sp.release_span(slot);
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
+// case 11: FRONTIER ACCOUNTING. A frontier move is table work only — claiming
+// commits no physical memory and contracting releases none — so committed +
+// pool must be unchanged across one, and no driver call may be issued by it.
+// This is the property that keeps the frontier out of the "two sites that can
+// raise committed + pool" proof in vmm_space.cpp's Phase C.
+bool case11(int dev) {
+    std::printf("case 11: frontier moves are table work — no driver calls, no "
+                "ledger movement\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    const auto st0 = sp.stats();
+    check(st0.va_territory_durable == 0 && st0.va_territory_workspace == 0,
+          "both frontiers collapsed at init — neither band owns a byte");
+    check(st0.va_unassigned == st0.va_reserved,
+          "the whole reservation starts unassigned (" +
+              std::to_string(st0.va_unassigned >> 20) + " of " +
+              std::to_string(st0.va_reserved >> 20) + " MiB)");
+
+    // First durable ask: the frontier must move, and ONLY the frontier.
+    const std::uint64_t calls0 = sp.driver_va_calls();
+    auto r1 = sp.alloc(std::size_t(64) << 20, fb::VmmSpace::Band::durable);
+    if (r1.fail != fb::VmmSpace::Fail::ok) { check(false, "durable alloc"); return false; }
+    const auto st1 = sp.stats();
+    check(st1.va_territory_durable >= (std::size_t(64) << 20),
+          "durable territory grew to cover the ask");
+    check(st1.frontier_moves > st0.frontier_moves, "a frontier move was recorded");
+    check(st1.va_unassigned + st1.va_territory_durable +
+              st1.va_territory_workspace == st1.va_reserved,
+          "territories + gap still account for the whole reservation");
+    // The commit itself issues driver calls; what must be true is that the
+    // ask's committed bytes equal its span, i.e. the frontier added none.
+    check(sp.driver_va_calls() > calls0, "the COMMIT issued driver calls");
+    check(st1.committed <= (std::size_t(64) << 20) + sp.granule(),
+          "committed grew by the ask only, not by the claimed territory (" +
+              std::to_string(st1.committed >> 20) + "MiB)");
+
+    // A workspace ask claims from the OTHER end; the two must not overlap.
+    auto r2 = sp.alloc(std::size_t(64) << 20, fb::VmmSpace::Band::workspace);
+    if (r2.fail != fb::VmmSpace::Fail::ok) { check(false, "workspace alloc"); return false; }
+    const auto st2 = sp.stats();
+    check(st2.va_territory_workspace >= (std::size_t(64) << 20),
+          "workspace territory grew from its own end");
+    check(st2.va_unassigned + st2.va_territory_durable +
+              st2.va_territory_workspace == st2.va_reserved,
+          "territories + gap STILL account for the whole reservation");
+    check(r1.span->base < r2.span->base,
+          "durable packs low, workspace packs high — the bands did not "
+          "interleave");
+
+    sp.release_span(*r1.span);
+    sp.release_span(*r2.span);
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -674,10 +803,20 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("\nGATE RESULT: PASS — pinned-copy vs VMM cleared on this stack.\n\n");
-    // case 3v joins case 0 in the go/no-go set (reap-survival contract).
+    // case 3v joins case 0 in the go/no-go set (reap-survival contract), and
+    // case 3d joins them both: segregation is the whole point of the change,
+    // so "a durable vacancy survives a workspace storm" is a gate, not a
+    // nice-to-have. If it fails, the band routing is not doing its job and
+    // nothing downstream of it is worth measuring.
     ok &= case3v(dev);
     if (!ok || g_failures.load() != 0) {
         std::printf("\nGATE RESULT: FAIL — case 3v (reap survival) did not hold.\n");
+        return 1;
+    }
+    ok &= case3d(dev);
+    if (!ok || g_failures.load() != 0) {
+        std::printf("\nGATE RESULT: FAIL — case 3d (band segregation) did not "
+                    "hold; a workspace storm reached durable backing.\n");
         return 1;
     }
     if (!gate_only) {
@@ -686,6 +825,7 @@ int main(int argc, char** argv) {
         ok &= case2(dev);
         ok &= case6(dev);
         ok &= case10(dev);
+        ok &= case11(dev);
     }
     if (!ok || g_failures.load() != 0) {
         std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures.load());

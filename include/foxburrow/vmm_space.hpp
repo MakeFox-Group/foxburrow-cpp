@@ -723,32 +723,44 @@ private:
     // level up, in the frontier instead of the free list.
     std::size_t contract_band_locked_in_chunk_(Band band, std::size_t chunk_index,
                                                std::size_t want) noexcept;
-    // Harvest up to `granules` of the OLDEST idle (mapped, ref==0, unpinned,
-    // unquarantined, per-granule) granules: mark them unmapped and hand back
-    // their (va, handle) pairs for the CALLER to cuMemUnmap outside mu_.
-    // The in-alloc self-trim rung (2.5.d "trim own pool") and nothing else.
+    // Harvest up to `granules` idle (mapped, ref==0, unpinned, unquarantined,
+    // per-granule) granules, COLDEST-PLACED FIRST: mark them unmapped and hand
+    // back their (va, handle) pairs for the CALLER to cuMemUnmap outside mu_.
+    // The in-alloc self-trim rung (2.5.d "trim own pool"), trim() and
+    // yield_to_driver().
     //
     // [ex_lo, ex_hi) is a half-open VA range the scan SKIPS; pass 0,0 for no
     // exclusion. It exists for exactly one caller: alloc()'s budget rung,
     // which harvests while holding its OWN retry window pinned by
-    // unwind_locked(keep_va=true). unwind_locked drops refs but deliberately
-    // does NOT restamp gr.lru (only release_span does, at the "gr.lru =
-    // ++lru_clock_" line), so the caller's own just-unwound span granules
-    // carry the OLDEST stamps on the card and this oldest-first scan
-    // cannibalises them first. The retry then re-classifies them as unmapped,
-    // need_commit GROWS, and the stash sized from the previous need_commit no
-    // longer covers it — the "refused 76 MiB over, forever" shape, which the
-    // rung's since-deleted 256 MiB pooled margin used to paper over. With the
-    // margin gone this exclusion is the ONLY thing keeping need_commit stable
-    // across the retry: do not weaken it. Measured on maltose
-    // 2026-08-28 (boot 21:14, 82,177 rung entries in 124 min): "dev=4 budget
-    // self-trim: 177 granule(s) harvested for a 87 MiB ask — 38 released, 11
-    // stashed, 128 pooled" — an 87 MiB ask is 44 granules of which only 11
-    // needed commit, i.e. 33 were already mapped, ref-dropped by the unwind,
-    // and squarely in the harvest's oldest-first head. Excluding the window
-    // makes need_commit stable across the retry, which makes need_new
-    // provably 0 whenever the stash covered, which is what makes trim ->
-    // stash -> retry a ONE-round operation.
+    // unwind_locked(keep_va=true). If the harvest takes those granules the
+    // retry re-classifies them as unmapped, need_commit GROWS, and the stash
+    // sized from the previous need_commit no longer covers it — the "refused
+    // 76 MiB over, forever" shape, which the rung's since-deleted 256 MiB
+    // pooled margin used to paper over. With the margin gone this exclusion is
+    // the ONLY thing keeping need_commit stable across the retry: DO NOT
+    // WEAKEN IT.
+    //
+    // WHY IT IS STILL NEEDED NOW THAT SELECTION IS POSITIONAL. The original
+    // argument was about age: unwind_locked drops refs but deliberately does
+    // NOT restamp gr.lru (only release_span does, at the "gr.lru =
+    // ++lru_clock_" line), so the caller's own just-unwound granules carry the
+    // OLDEST stamps on the card and a global oldest-first scan ate them first.
+    // That mechanism is gone — the scan is ordered by distance from the band's
+    // frontier now, and the caller's window, freshly taken from the band's
+    // PACKED end, sorts near the back. The exclusion is therefore no longer the
+    // difference between working and not on the common path, and that is
+    // exactly why it must not be deleted as redundant: nothing places the
+    // window, a partially-mapped mosaic can put it anywhere, and pass 2 takes
+    // address-preferred. It costs one range test per granule to be certain.
+    //
+    // Measured on maltose 2026-08-28 (boot 21:14, 82,177 rung entries in
+    // 124 min): "dev=4 budget self-trim: 177 granule(s) harvested for a 87 MiB
+    // ask — 38 released, 11 stashed, 128 pooled" — an 87 MiB ask is 44 granules
+    // of which only 11 needed commit, i.e. 33 were already mapped and
+    // ref-dropped by the unwind. Excluding the window makes need_commit stable
+    // across the retry, which makes need_new provably 0 whenever the stash
+    // covered, which is what makes trim -> stash -> retry a ONE-round
+    // operation.
     //
     // BAND-SCOPED (the doctrine, enforced on the reclaim side). Candidates come
     // from `band` only, so a transient commit can no longer fund itself out of

@@ -1310,8 +1310,10 @@ bool case16(int dev) {
 // space-level half of the vacate→unmap context-death fix (the arena's event
 // half needs a live multi-lane workload and is exercised by the daemon-side
 // sweep); failing-capable: delete the fence_blocked term from the harvest
-// predicate, or register the guard outside idle_span's mu_ hold, and the
-// first trim below cashes the fenced vacancy.
+// predicate and the first trim below cashes the fenced vacancy (a guard
+// registered outside idle_span's mu_ hold still passes single-threaded —
+// only the concurrent-harvest window it opens is real). Legs e/f/g each
+// name their own reverting mutation.
 bool case17(int dev) {
     std::printf("case 17: vacate fence — fenced granules unharvestable until "
                 "the lift\n");
@@ -1431,6 +1433,38 @@ bool case17(int dev) {
               std::to_string(repF3.bytes_unmapped >> 20) + " of 32 MiB)");
     check(sp.release_span(*rF2.span), "leg f reconciled the drained vacancy");
     check(sp.release_span(*rF1.span), "leg f released the live low span");
+
+    // Leg g (audit r5 HIGH): MID-GRANULE SPAN BASE. Spans are 512-B aligned
+    // (kAlignVmm), so a slot's vacate guard can key up to gran-1 bytes past
+    // its own aligned-down cover lo — and the HEAD granule of such a fenced
+    // span probes at va < key, which a descending-only guard walk never
+    // tests. Carve a 512-B durable runt, pack a second span right after it
+    // (mid-granule base), release the runt PLAIN, hard-vacate the second
+    // FENCED: nothing of the fenced cover may be harvested until the lift.
+    // Failing-capable: revert the forward (above-key) probe in
+    // vacate_fence_blocks_locked_ and the pre-lift trim cashes the head
+    // granule (2 MiB).
+    (void)sp.trim(0, 512 * MiB, 0);   // drain leg f's plain-released leftovers
+    auto rGa = sp.alloc(512, fb::VmmSpace::Band::durable);
+    if (rGa.fail != fb::VmmSpace::Fail::ok) { check(false, "leg g runt alloc"); return false; }
+    auto rGb = sp.alloc(6 * MiB, fb::VmmSpace::Band::durable);
+    if (rGb.fail != fb::VmmSpace::Fail::ok) { check(false, "leg g alloc"); return false; }
+    const fb::Span spanG = *rGb.span;
+    check(spanG.base == rGa.span->base + 512,
+          "leg g span based mid-granule (geometry precondition)");
+    check(sp.release_span(*rGa.span), "leg g released the runt plain");
+    check(sp.release_span_fenced(spanG, "g-tenant"),
+          "leg g hard vacate fenced");
+    const auto repG = sp.trim(0, 512 * MiB, 0);
+    check(repG.bytes_unmapped == 0,
+          "fence covered the HEAD granule of the mid-granule-based span (" +
+              std::to_string(repG.bytes_unmapped >> 20) +
+              " MiB unmapped, want 0)");
+    sp.lift_vacate_fence(spanG.base);
+    const auto repG2 = sp.trim(0, 512 * MiB, 0);
+    check(repG2.bytes_unmapped == 8 * MiB,
+          "post-lift trim cashed the whole cover incl. the head granule (" +
+              std::to_string(repG2.bytes_unmapped >> 20) + " of 8 MiB)");
 
     sp.empty_cache();
     return g_failures.load() == 0;

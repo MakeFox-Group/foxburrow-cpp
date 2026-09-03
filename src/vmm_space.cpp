@@ -2836,6 +2836,23 @@ bool VmmSpace::vacate_fence_blocks_locked_(std::uintptr_t va) const noexcept {
     // fence's events unfired. Walk every record with base <= va; the map is
     // small (pruned to the audit window) and this path only runs while
     // fenced_guard_count_ != 0, so the walk costs nothing where it matters.
+    //
+    // AND A GUARD CAN COVER va FROM A KEY ABOVE IT (audit r5 HIGH). Span
+    // bases are kAlignVmm(512)-aligned, not granule-aligned, so a
+    // mid-granule-based span's record keys up to gran_-1 bytes PAST its own
+    // aligned-down cover lo. The harvest probes granule-aligned addresses:
+    // for the HEAD granule of every such fenced span, va = lo < key, and a
+    // walk that only descends never tests the guard — handing that granule
+    // to the harvest with the lane-stream events unfired, the exact
+    // vacate→unmap context-death class on a one-granule window per vacate.
+    // Since lo == key & ~(gran_-1) structurally (both register arms derive
+    // it from the map key), only keys in (va, va + gran_) can reach down to
+    // va: probe those first — typically zero or one — then walk down.
+    for (auto it = vacate_guards_.upper_bound(va);
+         it != vacate_guards_.end() && it->first < va + gran_; ++it) {
+        const VacateGuard& g = it->second;
+        if (g.fenced && va >= g.lo && va < g.hi) return true;
+    }
     for (auto it = vacate_guards_.upper_bound(va);
          it != vacate_guards_.begin(); ) {
         --it;
@@ -2850,12 +2867,25 @@ void VmmSpace::unmap_audit_(std::uintptr_t va) noexcept {
     // Overlap-aware for the same reason vacate_fence_blocks_locked_ is —
     // an unmap inside an OUTER record's tail must still carry the audit
     // line. First covering record walking down by base (the innermost).
-    auto it = vacate_guards_.upper_bound(va);
-    for (;;) {
-        if (it == vacate_guards_.begin()) return;
+    auto hit = vacate_guards_.end();
+    for (auto it = vacate_guards_.upper_bound(va);
+         it != vacate_guards_.begin(); ) {
         --it;
-        if (va >= it->second.lo && va < it->second.hi) break;
+        if (va >= it->second.lo && va < it->second.hi) { hit = it; break; }
     }
+    if (hit == vacate_guards_.end()) {
+        // Above-key geometry, mirroring vacate_fence_blocks_locked_ (audit
+        // r5 HIGH): the head granule of a mid-granule-based span keys past
+        // its own cover lo, and without this probe the tripwire built for
+        // exactly the head-granule unmap class is silent in the one
+        // geometry where the fence used to fail.
+        for (auto it = vacate_guards_.upper_bound(va);
+             it != vacate_guards_.end() && it->first < va + gran_; ++it) {
+            if (va >= it->second.lo && va < it->second.hi) { hit = it; break; }
+        }
+    }
+    if (hit == vacate_guards_.end()) return;
+    auto it = hit;
     VacateGuard& g = it->second;
     const std::int64_t ago = steady_ms_() - g.vacated_ms;
     if (ago > kVacateAuditWindowMs) return;

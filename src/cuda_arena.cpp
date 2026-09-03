@@ -904,10 +904,22 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     }
 
     // The small-layout contiguity guard (18 clip_l orphans vs the UNet run)
-    // is DELETED: under VMM an ask that fits the physical budget gets
+    // is DELETED, and the reason it stays deleted has changed.
+    //
+    // It used to read "under VMM an ask that fits the physical budget gets
     // contiguous VA by construction, so a small slot cannot eat a large
-    // layout's run. Orphan accumulation is bounded by LRU eviction under
-    // commit_oom pressure instead.
+    // layout's run." That is TRUE OF VA AND FALSE OF BACKING, and the elision
+    // cost a production incident: on maltose 2026-09-02 a 4898 MiB carve got
+    // its contiguous VA instantly and then found 3811 MiB of it mapped beside
+    // 5202 MiB of idle granules elsewhere on the card. Contiguous VA was never
+    // the scarce thing.
+    //
+    // What makes it safe to stay deleted now is granule-band segregation: a
+    // small DURABLE slot and a large one draw from the same band, so the
+    // orphan-vs-run question is real but confined and still bounded by LRU
+    // eviction under commit_oom pressure — while transient churn, which is
+    // what actually shredded the run, can no longer reach these addresses at
+    // all.
 
     if (idx < 0) {
         const std::size_t want = align_up(bytes, kSlotAlign);
@@ -993,9 +1005,18 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // the least recently used unpinned slot of this same layout,
             // re-resolved by span base (a reap may have compacted slots_
             // while the lock was down). Plain LRU is the whole policy — the
-            // coalescing-yield override died with the bands, because a
-            // refused carve under VMM means the PHYSICAL budget is short,
-            // never that the free bytes are in the wrong places.
+            // coalescing-yield override died with the bands.
+            //
+            // Its justification was "a refused carve under VMM means the
+            // PHYSICAL budget is short, never that the free bytes are in the
+            // wrong places", which the 2026-09-02 incident refuted: the bytes
+            // WERE in the wrong places, 5202 MiB of them, and the carve was
+            // refused anyway. The right answer was not to restore a
+            // placement-aware eviction policy here but to stop the bytes
+            // landing in the wrong places at all — granule-band segregation in
+            // VmmSpace, which makes the old sentence true by construction
+            // instead of by assertion. Plain LRU stays correct because within
+            // the durable band the free bytes now genuinely are interchangeable.
             idx = slot_index_at_(key, lru_base);
             if (idx < 0) return std::nullopt;
             // The lock was DOWN across the carve attempt — a concurrent soft
@@ -1555,7 +1576,27 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
                 if (space_.idle_span(sp)) {
                     sl.set_vacant(true);
                     vacant_bytes_ += sp.bytes;
-                    freed += sp.bytes;   // honest: obtainable via harvest NOW
+                    // HONEST — AND ONLY SINCE THE HARVEST BECAME SPAN-ATOMIC.
+                    //
+                    // This number is what both retry rungs believe: the caller
+                    // reaps, sees freed > 0, and retries a contiguous carve
+                    // against it. It claimed the vacancy is "obtainable via
+                    // harvest NOW", and until the harvest treated a vacancy as
+                    // an atomic unit that was a claim about a pile of
+                    // confetti: any concurrent transient commit could take two
+                    // granules out of the middle of this span, after which the
+                    // bytes were still counted here but the contiguous run
+                    // they described no longer existed. That is precisely how
+                    // a 4898 MiB ask gets funded out of 5202 MiB of scattered
+                    // idle and then finds 3811 MiB.
+                    //
+                    // It is true by construction now: a vacated span's
+                    // granules leave together or not at all, so a vacancy that
+                    // is still backed is still a contiguous run of exactly
+                    // this many bytes. DO NOT LAND THIS SENTENCE AHEAD OF THAT
+                    // MECHANISM — on its own it would only make the rungs
+                    // believe a lie more firmly.
+                    freed += sp.bytes;
                 } else {
                     // Space no longer recognises the span — keep the slot,
                     // same as the old release-failure arm, and re-pin.
@@ -1745,7 +1786,16 @@ std::vector<std::string> Arena::plan_reclaim(std::size_t bytes) const {
     return out;
 }
 
-// plan_hole_evictions is DELETED (2.11.a): no contiguity misses under VMM.
+// plan_hole_evictions is DELETED (2.11.a) and STAYS deleted — but not for the
+// reason originally given ("no contiguity misses under VMM"). There were
+// contiguity misses: the 2026-09-02 maltose carve is one, and it was a BACKING
+// miss rather than a VA miss, which is the distinction that sentence blurred.
+// A hole planner is the wrong repair even so — it lets the holes form and then
+// evicts to close them. Granule-band segregation stops transient churn minting
+// them in durable space in the first place, and the harvest's span-atomic
+// vacancy rule stops a partial take shredding a slot that is already dead.
+// If a hole planner is ever wanted again, it needs a measurement showing holes
+// forming WITHIN the durable band, which is a different claim entirely.
 
 std::uint64_t Arena::tenant_generation(const std::string& tenant) const noexcept {
     if (!carved() || tenant.empty()) return 0;

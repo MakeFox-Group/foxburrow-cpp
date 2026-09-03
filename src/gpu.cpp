@@ -970,7 +970,15 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                     VideoPreemption::instance().disarm(dev.index());
                     (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
                     (void)evict_unpinned_for(card, room_ask, keep);
-                    torched = true;
+                    // HONEST FLAG (audit r5 F4): a cooldown denial means no
+                    // torch ran, and this flag feeds only the words — the
+                    // recovered/REFUSED lines' torched= and the thrown
+                    // "...and a full torch" suffix. Claiming a torch that
+                    // never happened sent refusal triage down the wrong
+                    // path (the function's own decision-before-words rule).
+                    // The ledger side is already handled by the cancel
+                    // above; the re-measure below is right either way.
+                    torched = !torch_denied;
                     const auto fit2 = ar->can_fit(room_ask);
                     structural = fit2.ceiling > fit2.stage_pinned_bytes
                                      ? fit2.ceiling - fit2.stage_pinned_bytes

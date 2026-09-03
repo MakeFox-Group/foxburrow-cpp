@@ -561,11 +561,16 @@ public:
     // resetPeakStats support: collapse the high-water marks to current.
     void reset_peaks() noexcept;
 
-    // The number a single new allocation can actually get right now without
-    // eviction: min(largest free VA run, committed-idle + pool + uncommitted
-    // budget headroom). This is what max_contiguous_bytes() reports upward —
-    // NEVER the raw VA run (WORKING_PLAN section 4).
-    [[nodiscard]] std::size_t servable_now() const noexcept;
+    // The number a single new allocation IN THIS BAND can actually get right
+    // now without eviction: min(that band's largest claimable VA run,
+    // committed-idle + pool + uncommitted budget headroom). This is what
+    // max_contiguous_bytes() reports upward — NEVER the raw VA run
+    // (WORKING_PLAN section 4).
+    //
+    // Band-scoped on the VA term only. The physical term is deliberately
+    // card-wide; the reasoning is at the definition and it is the opposite of
+    // what it looks like it should be.
+    [[nodiscard]] std::size_t servable_now(Band band) const noexcept;
 
     // The driver-VA-call counter alone, for vmm_check case 2's flatness
     // assert (steady state must be provably driver-call-free).

@@ -2547,7 +2547,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     return st;
 }
 
-std::size_t VmmSpace::servable_now() const noexcept {
+std::size_t VmmSpace::servable_now(Band band) const noexcept {
     const Stats st = stats();
     // The SAME six terms alloc() spends against: effective budget (budget
     // minus squeeze), committed, in_flight, pool, stash_outstanding,
@@ -2565,10 +2565,34 @@ std::size_t VmmSpace::servable_now() const noexcept {
     const std::size_t spoken_for =
         st.committed + st.pool_held + st.in_flight + st.stash
       + harvest_inflight_.load(std::memory_order_relaxed);
+    // THE PHYSICAL TERM STAYS CARD-WIDE, and this is a deliberate answer to
+    // an obvious-looking "fix". It is tempting to band-scope committed_idle
+    // here, so a workspace ask is told only about workspace idle. That would
+    // be WRONG, and measurably too conservative: the cross-band escape lets
+    // either band reach the peer's idle — Tier A granules directly, vacant
+    // spans whole — so every idle granule on the card genuinely is obtainable
+    // by this ask. Scoping it would halve the number a tile sizer sees on an
+    // image card, where idle is overwhelmingly durable, for no gain in safety.
+    //
+    // Physical is one shared ledger. Bands partition VA and granule OWNERSHIP,
+    // not bytes. That is also why admissible_bytes, admissible_from,
+    // would_need and max_admissible_bytes are NOT band-scoped: they are
+    // fungible-byte questions, their proofs are about the budget, and every
+    // one of those proofs survives the split untouched. Do not "complete" the
+    // lockstep by scoping them — the divergence to avoid is between what
+    // admission promises and what alloc() delivers, and alloc() spends the
+    // same shared budget.
     const std::size_t physical =
         st.committed_idle + st.pool_held +
         (eff > spoken_for ? eff - spoken_for : 0);
-    return std::min(st.va_largest_free, physical);
+    // THE VA TERM IS BAND-SCOPED, because that one is not fungible. A run in
+    // durable's territory cannot serve a workspace ask at all — a band's
+    // search cannot even see it. Reporting the better of the two, as
+    // st.va_largest_free does for the census, would advertise a contiguous run
+    // to a caller that structurally cannot be given it.
+    const std::size_t va_run = band == Band::durable ? st.va_largest_durable
+                                                     : st.va_largest_workspace;
+    return std::min(va_run, physical);
 }
 
 bool VmmSpace::owns(std::uintptr_t p) const noexcept {

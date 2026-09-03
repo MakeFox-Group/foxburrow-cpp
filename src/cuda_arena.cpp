@@ -645,11 +645,17 @@ Arena::LayoutView Arena::layout_view() const {
     }
     v.pending_free = pending_bytes_;
     v.poisoned     = poisoned_bytes_ + st.quarantined;
-    v.max_contiguous = space_.servable_now();
+    // The workspace band, in lockstep with max_contiguous_bytes() — this feeds
+    // the same capacity dashboards, and the two disagreeing about the same
+    // question is the exact class of divergence the mirrors exist to prevent.
+    v.max_contiguous = space_.servable_now(VmmSpace::Band::workspace);
 
     // ONE view row for the unified space, where six band rows used to be.
     // The blocks are the granule commit-state map — the thing every hard
-    // diagnosis this month actually needed (WORKING_PLAN section 4).
+    // diagnosis this month actually needed (WORKING_PLAN section 4). The
+    // granule map now carries a per-band summary in its first three lines
+    // (VmmSpace::layout_lines), so an operator reading /vram can still see
+    // which band was short without a second row here.
     BandView bv;
     bv.name         = "space";
     bv.base         = span_.base;
@@ -2157,7 +2163,10 @@ std::size_t Arena::would_need(std::size_t bytes) const noexcept {
                            + std::min(vacant_bytes_, st.vacant_backed);
                                               // lockstep with admissible_bytes
                                               // (squeeze + phantom-credit
-                                              // derivation both included)
+                                              // derivation both included, and
+                                              // band-UNSCOPED for the same
+                                              // reason stated there: bytes are
+                                              // fungible, contiguity is not)
     if (bytes <= have) return 0;
     const std::size_t deficit = bytes - have;
 
@@ -2864,8 +2873,20 @@ std::size_t Arena::admissible_bytes() const noexcept {
     const VmmSpace::Stats st = space_.stats();
     std::lock_guard<std::mutex> lk(mu_);
     // What a NEW allocation can get right now without eviction: the budget
-    // less handed-out spans less frees still parked behind events. One pool —
-    // the reachability split between bands died with them.
+    // less handed-out spans less frees still parked behind events.
+    //
+    // NOT BAND-SCOPED, AND THAT IS THE CORRECT ANSWER, not an omission. This
+    // is a fungible-BYTE question and the physical budget is one shared
+    // ledger: granule bands partition VA and granule OWNERSHIP, never bytes.
+    // Every proof this function rests on — the squeeze subtraction, the
+    // derived vacant credit, the pending_bytes_ term — is a statement about
+    // that one budget and survives the split untouched. alloc() spends against
+    // the same shared budget, so scoping here would make admission answer a
+    // question the allocator does not ask, which is precisely the divergence
+    // the mirrors exist to prevent.
+    //
+    // The one term that genuinely is NOT fungible is contiguity, and that one
+    // IS band-scoped: see max_contiguous_bytes() and VmmSpace::servable_now.
     //
     // MINUS THE SQUEEZE, because that is what alloc() actually spends against:
     // both commit paths in VmmSpace size themselves on
@@ -2909,7 +2930,16 @@ std::size_t Arena::max_contiguous_bytes() const noexcept {
     // min(largest free VA run, servable physical) — NEVER the raw VA run
     // (section 4). The tile choosers and batch sizers keep their contract:
     // this is the biggest single buffer a request can actually be given.
-    return space_.servable_now();
+    //
+    // THE WORKSPACE BAND, because that is the band every caller of this
+    // function will actually allocate from. Each one is sizing a TRANSIENT
+    // buffer — pick_vae_tile_decode and pick_vae_tile_encode in
+    // anima_pipeline.cpp and sdxl_helpers.cpp are the whole consumer list,
+    // through Gpu::arena_max_contiguous. Answering with the better of the two
+    // bands' runs (which is what the census term va_largest_free reports)
+    // would hand a tile sizer a contiguous run that lives in durable territory
+    // and that its allocation structurally cannot be given.
+    return space_.servable_now(VmmSpace::Band::workspace);
 }
 
 std::size_t Arena::max_admissible_bytes() const noexcept {

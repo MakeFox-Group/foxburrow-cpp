@@ -1275,7 +1275,12 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
 
 bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes,
                         const std::string& tenant) {
-    if (!carved() || depth == 0 || entry_bytes == 0) return false;
+    // key != 0 is an INVARIANT, not a convenience: t_ring_filling == 0 is
+    // the not-filling sentinel, and end_ring_block matches rings by key —
+    // a ring carved at key 0 would make the refused/no-op bracket's
+    // end_ring_block spuriously end_block() it. release_ring already
+    // refuses key 0; refuse it at the mint too.
+    if (!carved() || key == 0 || depth == 0 || entry_bytes == 0) return false;
     if (abandoned_.load(std::memory_order_acquire)) return false;
     std::unique_lock<std::mutex> lk(mu_);
     for (auto& r : rings_) {
@@ -1757,13 +1762,28 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
                 bool fence_degraded = false;
                 std::vector<cudaEvent_t> fence_evs =
                     record_vacate_events_locked_(&fence_degraded);
-                if (fence_degraded && fence_evs.empty()) {
-                    // The fence could not be armed at all (every stream's
-                    // event create/record failed). Vacating anyway would be
-                    // the pre-fix unfenced vacate→harvest→unmap window, in
-                    // exactly the distressed regime that kills contexts —
-                    // keep the slot instead (re-pin, same shape as the
+                if (fence_degraded) {
+                    // ANY degraded record keeps the slot, not just a total
+                    // failure (audit r5 HIGH — the r4 fix stopped at
+                    // evs.empty()). A PARTIAL set arms a fence that is
+                    // missing at least one live lane stream: the recorded
+                    // events fire, the sweep lifts the guard, and the
+                    // harvest unmaps under the un-evented stream's still
+                    // queued kernels — the five-deaths class with the fence
+                    // nominally armed. Which stream loses its event is
+                    // arbitrary (the pool feeds the sorted list head-first,
+                    // and take_event_locked_ CREATES only when the pool is
+                    // dry — i.e. precisely during concurrent-vacate bursts,
+                    // when driver memory is shortest). Vacating on a partial
+                    // fence is therefore the same bet as vacating unfenced.
+                    // Keep the slot instead (re-pin, same shape as the
                     // idle_span-false arm below); the next reap retries.
+                    // Under PERSISTENT create failure slots wedge un-vacated
+                    // for reap cycles — bounded, recoverable, visible (the
+                    // DEGRADED warn) — versus a context death.
+                    // The partial events guard nothing: back to the pool
+                    // (re-recording a pooled event is legal and resets it).
+                    for (cudaEvent_t e : fence_evs) event_pool_.push_back(e);
                     space_.pin(sp, VmmSpace::kPinSpan);
                     if (w != i) slots_[w] = std::move(slots_[i]);
                     ++w;
@@ -1862,10 +1882,16 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
             // slot needs nothing here: its fence from the original vacate is
             // range-keyed and still standing.
             hard_fence_evs = record_vacate_events_locked_(&hard_degraded);
-            if (hard_degraded && hard_fence_evs.empty()) {
-                // Same rule as the soft arm: no fence could be armed, so do
-                // not release unfenced into the exact window this stack
-                // closes. Re-pin, keep the slot, let the next reap retry.
+            if (hard_degraded) {
+                // Same rule as the soft arm (audit r5 HIGH): ANY degraded
+                // record — partial included — keeps the slot. A partial
+                // fence is missing at least one live lane stream, and this
+                // path goes straight to band-idle granules trim and the
+                // rungs take immediately: releasing on it is the same bet
+                // as releasing unfenced. Give the partial events back,
+                // re-pin, keep the slot, let the next reap retry.
+                for (cudaEvent_t e : hard_fence_evs) event_pool_.push_back(e);
+                hard_fence_evs.clear();
                 space_.pin(sp, VmmSpace::kPinSpan);
                 if (w != i) slots_[w] = std::move(slots_[i]);
                 ++w;
@@ -2892,6 +2918,13 @@ cudaEvent_t Arena::take_event_locked_() noexcept {
 std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
         bool* degraded) noexcept {
     std::vector<cudaEvent_t> out;
+    // The two early returns below are the ONE silent unfenced arm left
+    // (audit r5): empty-and-not-degraded means the caller vacates plain.
+    // That is correct exactly because no lane stream exists — no lister
+    // (standalone tools own their whole context) or a lister that lists
+    // nothing (before lane bring-up) means nothing can have enqueued a
+    // kernel against these bytes. If lane streams ever stop being the
+    // complete reader set, these returns must set *degraded instead.
     if (g_lane_stream_lister == nullptr) return out;
     std::vector<cudaStream_t> streams;
     g_lane_stream_lister(device_, streams);
@@ -2933,11 +2966,16 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
         cudaGetLastError();
     if (failed > 0) {
         if (degraded != nullptr) *degraded = true;
-        // NEVER SILENT (audit r4): a partial set narrows the fence to the
-        // streams that recorded; an empty set means no fence can be armed —
-        // both happen exactly in the driver-distress regime the five prod
-        // context deaths occurred in, and the operator must be able to see
-        // it. Rate-limited: this runs under mu_.
+        // NEVER SILENT (audit r4): any failed record happens exactly in the
+        // driver-distress regime the five prod context deaths occurred in,
+        // and the operator must be able to see it. What the caller does with
+        // `degraded` differs by retry-ability (audit r5): the slot reap arms
+        // KEEP the slot on any degraded record — partial or total — because
+        // a partial fence is missing a live stream and lifts early (the
+        // next reap retries); ring releases have no retry path (the owner
+        // is gone), so they arm the partial fence they got, or release
+        // unfenced on total failure, warned — the accepted residual.
+        // Rate-limited: this runs under mu_.
         static std::atomic<std::uint64_t> n{0};
         const auto k = n.fetch_add(1, std::memory_order_relaxed);
         if (k < 8 || (k & 0x3Fu) == 0)

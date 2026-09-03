@@ -35,6 +35,7 @@
 #include <memory>
 #include <optional>
 #include <shared_mutex>
+#include <unordered_set>
 #include <vector>
 
 namespace foxburrow {
@@ -149,6 +150,21 @@ bool ltx_cuda_graph_enabled();
 // because the decoder's convs zero-pad at every tile border).
 void ltx_set_tiled_decode_allowed(int cuda_index, bool allowed);
 bool ltx_tiled_decode_allowed(int cuda_index);
+
+// The tenants LTX's dit_sample reserve may SACRIFICE — this job's own
+// just-used, deliberately store-warm components (gemma, connectors, tae,
+// upsampler), resolved to live residency tokens on `cuda_index` by the exact
+// tenant names this file mints (never a pipeline handle — those are null-by-
+// design here, see the sticky-residency comments). Passed to
+// reserve_stage_run's `sacrificial` parameter: evicted ONLY at the last rung
+// before a torch, so the store-warmth these components exist for (tae at
+// decode, gemma for the next job) survives every routine reserve — this
+// job's and everyone else's. The DiT itself is the stage's KEEP set and is
+// never in here. Measured class: glucose 04:09-04:26, 5 of 6 torches were
+// dit_sample hot-vetoing exactly these components, then the torch dropping
+// exactly those rows with 0 peers killed.
+[[nodiscard]] std::unordered_set<TenantId>
+ltx_sacrificial_for_dit_sample(int cuda_index);
 
 // ---------------------------------------------------------------------------
 // LtxPipeline — the staged (production) LTX-2.3 path.

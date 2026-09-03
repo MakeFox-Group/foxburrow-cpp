@@ -4,12 +4,28 @@
 // residency stripped policy pins included, pools flushed — and the accepted
 // work runs on the cleared card. Both refusal entry points call this through
 // TorchLedger's progress-stamped grant, never directly in a loop.
+#include <chrono>
 #include <cstddef>
 #include <string>
 
 #include "foxburrow/job.hpp"
 
 namespace foxburrow {
+
+// Deadline-bounded drain of every lane stream on `dev` — the sequencing that
+// makes displacing a hot (recently-touched) tenant safe: after it returns
+// clean, no already-enqueued kernel can still be reading the victim's bytes,
+// and anything enqueued AFTER it must come from a stage that holds the
+// component (whose unload hook then DECLINES). NEVER a bare
+// cudaDeviceSynchronize (r-dc Q1c: 8 of 9 lane threads once wedged on an
+// unbounded wait): one event per DISTINCT lane stream, device-guarded,
+// polled to the deadline. Returns false when the deadline was hit or an
+// event errored (callers proceed under the arena's vacate fence, the
+// durable guarantee, exactly as torch_card does). `who` names the caller in
+// the log lines. Extracted from torch_card so the self-sacrifice rung
+// (reserve_stage_run) and the torch cannot drift.
+bool drain_lane_streams(int dev, std::chrono::milliseconds deadline,
+                        const char* who);
 
 // How many ONLINE physical cards can run this op — the scarcity measurement
 // that replaces any hardcoded "never kill <family>" list. Computed from the

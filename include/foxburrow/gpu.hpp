@@ -900,9 +900,22 @@ struct StageCtx {
 const StageCtx* current_stage_ctx() noexcept;
 void set_current_stage_ctx(const StageCtx* c) noexcept;   // RAII at the caller
 
+// `sacrificial` (optional): tenants the REQUESTING stage names as its own
+// job's just-used, store-warm components — evictable BY THIS RESERVE when the
+// only alternative left is the torch rung (owner doctrine: hot weights are a
+// preference, never a veto for the job's own progress). It is the keep set's
+// mirror: keep says "never displace these for me", sacrificial says "displace
+// MINE before you torch the card". It changes NOTHING on the routine path —
+// the market and backstop still evict cold tenants first and the hot veto
+// still spares these against every OTHER job's reserve — so the family's
+// warmth preference survives everywhere except the one rung where the card
+// was about to be torched (which would have dropped them anyway, after
+// killing peers). See the SELF-SACRIFICE rung in reserve_stage_run for the
+// safety sequencing (lane-stream drain + decline-honouring unloads).
 [[nodiscard]] TenancyPins reserve_stage_run(
     torch::Device dev, const char* family, const char* stage, std::size_t need,
-    const std::unordered_set<TenantId>& keep, std::size_t churn_floor);
+    const std::unordered_set<TenantId>& keep, std::size_t churn_floor,
+    const std::unordered_set<TenantId>& sacrificial = {});
 
 // THE VRAM INVENTORY (owner-requested, 2026-08-10). Logged on EVERY wont_fit
 // and OOM for the relevant device: one line per named resident component

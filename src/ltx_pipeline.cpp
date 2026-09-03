@@ -481,6 +481,33 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
               "here means it did not do it.");
 }
 
+// See the header comment. Lives HERE, beside the ltx_*_cache().get calls that
+// mint these exact (label, subkind) pairs, so the names cannot drift apart in
+// two files. Resolution is by residency token_for_tenant — the same live-token
+// lookup load_dit's soft-keep uses (:987) — because the pipeline handles are
+// null-by-design at dit_sample time (the store keeps the DeviceCopy warm; the
+// handles were dropped at each stage's end). A missing tenant simply does not
+// resolve: the set names only what is actually resident right now.
+std::unordered_set<TenantId> ltx_sacrificial_for_dit_sample(int cuda_index) {
+    static constexpr std::pair<const char*, const char*> kOwn[] = {
+        {"LTX-Gemma3",         "ltx_gemma"},
+        {"LTX-Connector",      "ltx_connector"},
+        {"LTX-AudioConnector", "ltx_audio_connector"},
+        {"LTX-VAE",            "ltx_tae"},
+        // The upsampler is same-shaped (this job's own store-warm component,
+        // re-loadable mid-stage): sacrificing it costs a reload the torch
+        // would have forced anyway.
+        {"LTX-Upsampler",      "ltx_ups"},
+    };
+    std::unordered_set<TenantId> out;
+    auto& r = residency_of(cuda_index);
+    for (const auto& [label, subkind] : kOwn) {
+        const TenantId t = r.token_for_tenant(component_tenant(label, subkind));
+        if (t != kNoTenant) out.insert(t);
+    }
+    return out;
+}
+
 void set_ltx_dir(const std::filesystem::path& p) { if (!p.empty()) g_ltx_dir = p; }
 std::filesystem::path ltx_dir() { return g_ltx_dir; }
 

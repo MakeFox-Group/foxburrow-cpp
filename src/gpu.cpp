@@ -703,6 +703,15 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         // components BEFORE the stage reserve (MinimaxH3Pipeline::
         // release_for_dit_sample, called from the decomposer), so its own
         // tenants are gone rather than exempted.
+        //
+        // The families that DELIBERATELY keep those components store-warm
+        // (LTX: tae reused at decode, gemma by the next job — a release
+        // hoist would destroy wanted warmth) are handled ELSEWHERE, and
+        // still not by weakening this veto: reserve_stage_run's
+        // SELF-SACRIFICE rung lets the stage name its own warm tenants
+        // sacrificial, and converts them only when the alternative is the
+        // torch — after a torch-identical lane-stream drain, through the
+        // same decline-honouring unload. The veto here stays absolute.
         const bool hot = s.idle_s < 5.0;
         if (hot) heat = 1e9;
         if (hot && hot_spared_bytes != nullptr) *hot_spared_bytes += s.bytes;
@@ -827,7 +836,8 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
 TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                               const char* stage, std::size_t need,
                               const std::unordered_set<TenantId>& keep,
-                              std::size_t /*churn_floor*/)
+                              std::size_t /*churn_floor*/,
+                              const std::unordered_set<TenantId>& sacrificial)
 {
     if (need == 0) return {};
     Gpu& card = Gpus::instance().card(dev.index());
@@ -1015,6 +1025,96 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                                 std::chrono::milliseconds(20));
                         }
                     }
+                }
+            }
+            // SELF-SACRIFICE RUNG (the LTX torch class, glucose 04:09-04:26:
+            // 5 of the hour's 6 torches). ltx/dit_sample's reserve found the
+            // SAME job's own just-used components — gemma 8845, connector
+            // 3076, audio connector 770, tae 1385 MiB — hot-vetoed (idle
+            // < 5 s because THIS job had just used them), read the 14,075
+            // hot-spared MiB as torch-only-reachable, and torched a card
+            // whose torch then dropped exactly those 4 rows, 0 peers killed,
+            // 0 declined. The h3 shape (9360f75) was fixed by releasing
+            // before the reserve, but LTX DELIBERATELY keeps these
+            // store-warm (tae is reused at decode, gemma by the next job),
+            // so a release hoist would destroy wanted warmth on every job
+            // including the roomy-card majority. Instead the stage NAMES
+            // them sacrificial and this rung — which runs only when the
+            // alternative is the torch — converts them.
+            //
+            // SAFETY (why this does not reopen the context-death class the
+            // hot veto exists for — the CLIP-L evicted 20 ms after a peer
+            // lane loaded it, cuMemUnmap under an in-flight read): this is
+            // NOT a veto exemption at the market/backstop (that stays
+            // rejected — see the veto comment in evict_unpinned_for: idle_s
+            // is label-level and "no peer lane is mid load->pin" is
+            // unprovable there). It is the torch's OWN sequencing minus the
+            // peer kills, in the torch's own order:
+            //   1. drain_lane_streams — the torch's deadline-bounded
+            //      per-lane-stream event drain (one implementation, shared).
+            //      After a clean drain no already-enqueued kernel, on ANY
+            //      lane, can still be reading the victims' bytes.
+            //   2. Any use enqueued AFTER the drain must come from a stage
+            //      that holds the component's DeviceCopy — and then
+            //      unload_model's hook sees holders_on > 0 and DECLINES:
+            //      the bytes stay, the shortfall stands, and the ladder
+            //      escalates exactly as before. Pinned rows likewise
+            //      decline. Nothing is ripped from a reader.
+            //   3. A drain timeout/error is not a hole: the frees behind a
+            //      granted unload stay stream-ordered (pending-free events)
+            //      and vacates stay behind the arena's vacate fence — the
+            //      same durable guarantee torch_card's strip proceeds under.
+            // No lock is held across the drain or the unloads (mu_-under-
+            // s.mu cannot arise: nothing here takes either).
+            //
+            // WARMTH IS PRESERVED where it is wanted: only the stage that
+            // passed the set can spend it, only at this rung — every other
+            // job's reserve still hot-vetoes these tenants, and this job's
+            // own routine path (cold eviction met the need, or fence-settle
+            // covered it) never reaches here.
+            if (torch_reachable < room_ask && !sacrificial.empty()) {
+                (void)drain_lane_streams(dev.index(),
+                                         std::chrono::milliseconds(2000),
+                                         "self-sacrifice");
+                std::size_t sac_freed = 0;
+                std::size_t sac_rows  = 0;
+                for (const TenantId t : sacrificial) {
+                    if (t == kNoTenant || keep.count(t) != 0) continue;
+                    bool fg = false;
+                    sac_freed += card.unload_model(t, &fg);
+                    if (fg) ++sac_rows;
+                }
+                if (sac_freed > 0) {
+                    if (fb::Arena* arw = card.arena(); arw != nullptr) {
+                        // Streams just drained, so the fences/pendings the
+                        // unloads parked are retirable NOW; lift and harvest
+                        // them, then vacate the emptied slots (band-backed
+                        // components reap to nothing, harmlessly).
+                        arw->sweep_slot_fences();
+                        (void)arw->settle_pending();
+                        (void)arw->reap_free_slots();
+                    }
+                    // Fresh hot accounting: the sacrifice shrank the
+                    // hot-spared pool, and cold eviction may now finish the
+                    // job (early-exits and zeroes hot_spared if the need is
+                    // already met).
+                    (void)evict_unpinned_for(card, room_ask, keep,
+                                             &hot_spared);
+                    const auto fits = ar->can_fit(room_ask);
+                    structural = fits.ceiling > fits.stage_pinned_bytes
+                                     ? fits.ceiling - fits.stage_pinned_bytes
+                                     : 0;
+                    torch_reachable = structural > hot_spared
+                                          ? structural - hot_spared : 0;
+                    spdlog::info(
+                        "[{}] stage reserve ({}/{}) self-sacrifice: dropped "
+                        "{} of this job's own warm component(s) ({} MiB) — "
+                        "need={} MiB, torch-reachable now {} MiB{}",
+                        dev.str(), family ? family : "?",
+                        stage ? stage : "?", sac_rows, sac_freed >> 20,
+                        room_ask >> 20, torch_reachable >> 20,
+                        torch_reachable >= room_ask ? " — torch averted"
+                                                    : "");
                 }
             }
             // NO torch_can_help GATE (D4 reverted per its own audit): the

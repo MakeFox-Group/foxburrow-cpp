@@ -55,6 +55,86 @@ static std::size_t job_scarcity_of(WorkQueue& wq, const JobId& job) {
     return scarcest;
 }
 
+// The deadline-bounded per-lane-stream drain torch_card has always run before
+// its residency strip, factored out so the self-sacrifice rung in
+// reserve_stage_run runs the IDENTICAL sequencing (one implementation, no
+// drift). See the header comment for the safety contract.
+bool drain_lane_streams(int dev, std::chrono::milliseconds deadline_ms,
+                        const char* who) {
+    int prev = -1;
+    if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
+    if (prev != dev && cudaSetDevice(dev) != cudaSuccess) cudaGetLastError();
+    // One event per DISTINCT stream: an unsplit card's lanes all report
+    // the default stream, and N events on one stream retire together —
+    // redundant records for nothing (same dedupe the vacate-fence
+    // lister's consumer does).
+    std::vector<cudaStream_t> streams;
+    auto& gpus = Gpus::instance();
+    for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
+        auto& lane = gpus.lane(static_cast<int>(i));
+        if (lane.card().cuda_index() != dev) continue;
+        streams.push_back(lane.stream().stream());
+    }
+    std::sort(streams.begin(), streams.end());
+    streams.erase(std::unique(streams.begin(), streams.end()),
+                  streams.end());
+    std::vector<cudaEvent_t> evs;
+    for (cudaStream_t s : streams) {
+        cudaEvent_t e = nullptr;
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming)
+            != cudaSuccess) { cudaGetLastError(); continue; }
+        if (cudaEventRecord(e, s) != cudaSuccess) {
+            cudaGetLastError();
+            (void)cudaEventDestroy(e);
+            cudaGetLastError();   // a failing destroy latches too
+            continue;
+        }
+        evs.push_back(e);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + deadline_ms;
+    bool timed_out = false;
+    bool errored   = false;
+    for (cudaEvent_t e : evs) {
+        for (;;) {
+            const cudaError_t st = cudaEventQuery(e);
+            if (st == cudaSuccess) break;
+            if (st != cudaErrorNotReady) {
+                // NOT "retired" — a context error, and this call site is
+                // the one most likely to see a genuine one (it runs on a
+                // card in trouble). Say WHICH, distinctly from the deadline
+                // case: the operator must be able to tell clean retirement,
+                // deadline, and a dying context apart.
+                cudaGetLastError();
+                spdlog::warn("[{}] dev={} lane-stream drain event errored "
+                             "({}) — context may be dying; caller proceeds "
+                             "under the vacate fence",
+                             who, dev, cudaGetErrorName(st));
+                errored = true;
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                timed_out = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        if (timed_out) break;
+    }
+    for (cudaEvent_t e : evs) (void)cudaEventDestroy(e);
+    // A failing destroy (likely here of all places — this runs on a card in
+    // trouble) latches the thread's sticky error; the very next thing this
+    // thread does is run the stage's forward, whose post-launch checks must
+    // not inherit it. Same rule as the arena/prefetcher destroy arms.
+    cudaGetLastError();
+    if (prev >= 0 && prev != dev && cudaSetDevice(prev) != cudaSuccess)
+        cudaGetLastError();
+    if (timed_out)
+        spdlog::warn("[{}] dev={} lane-stream drain hit the {} ms deadline "
+                     "— enqueued work still in flight; caller proceeds "
+                     "under the vacate fence", who, dev, deadline_ms.count());
+    return !timed_out && !errored;
+}
+
 std::size_t torch_card(int dev, const JobId& own_job,
                        const std::string& own_op, bool* denied) {
     if (denied) *denied = false;
@@ -158,80 +238,7 @@ std::size_t torch_card(int dev, const JobId& own_job,
     // the same bound every other event wait in the tree uses. On timeout the
     // strip proceeds; the arena's vacate fence (the durable guarantee) still
     // keeps any not-yet-retired granules off the unmap path.
-    {
-        int prev = -1;
-        if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
-        if (prev != dev && cudaSetDevice(dev) != cudaSuccess) cudaGetLastError();
-        // One event per DISTINCT stream: an unsplit card's lanes all report
-        // the default stream, and N events on one stream retire together —
-        // redundant records for nothing (same dedupe the vacate-fence
-        // lister's consumer does).
-        std::vector<cudaStream_t> streams;
-        auto& gpus = Gpus::instance();
-        for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
-            auto& lane = gpus.lane(static_cast<int>(i));
-            if (lane.card().cuda_index() != dev) continue;
-            streams.push_back(lane.stream().stream());
-        }
-        std::sort(streams.begin(), streams.end());
-        streams.erase(std::unique(streams.begin(), streams.end()),
-                      streams.end());
-        std::vector<cudaEvent_t> evs;
-        for (cudaStream_t s : streams) {
-            cudaEvent_t e = nullptr;
-            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming)
-                != cudaSuccess) { cudaGetLastError(); continue; }
-            if (cudaEventRecord(e, s) != cudaSuccess) {
-                cudaGetLastError();
-                (void)cudaEventDestroy(e);
-                cudaGetLastError();   // a failing destroy latches too
-                continue;
-            }
-            evs.push_back(e);
-        }
-        const auto deadline = std::chrono::steady_clock::now()
-                            + std::chrono::milliseconds(2000);
-        bool timed_out = false;
-        for (cudaEvent_t e : evs) {
-            for (;;) {
-                const cudaError_t st = cudaEventQuery(e);
-                if (st == cudaSuccess) break;
-                if (st != cudaErrorNotReady) {
-                    // NOT "retired" — a context error, and this call site is
-                    // the one most likely to see a genuine one (it runs right
-                    // after peer kills, on a card in trouble). Say WHICH,
-                    // distinctly from the deadline case: the operator must be
-                    // able to tell clean retirement, deadline, and a dying
-                    // context apart.
-                    cudaGetLastError();
-                    spdlog::warn("[torch] dev={} lane-stream drain event "
-                                 "errored ({}) — context may be dying; the "
-                                 "strip proceeds under the vacate fence",
-                                 dev, cudaGetErrorName(st));
-                    break;
-                }
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    timed_out = true;
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
-            }
-            if (timed_out) break;
-        }
-        for (cudaEvent_t e : evs) (void)cudaEventDestroy(e);
-        // A failing destroy (likely here of all places — this runs right
-        // after peer kills on a card in trouble) latches the thread's sticky
-        // error; the very next thing this thread does is run the stage's
-        // forward, whose post-launch checks must not inherit it. Same rule
-        // as the arena/prefetcher destroy arms.
-        cudaGetLastError();
-        if (prev >= 0 && prev != dev && cudaSetDevice(prev) != cudaSuccess)
-            cudaGetLastError();
-        if (timed_out)
-            spdlog::warn("[torch] dev={} lane-stream drain hit the 2000 ms "
-                         "deadline — killed work still in flight; the strip "
-                         "proceeds under the vacate fence", dev);
-    }
+    (void)drain_lane_streams(dev, std::chrono::milliseconds(2000), "torch");
     // Strip residency, POLICY PINS INCLUDED (R2: "evict every resident incl.
     // policy pins"). Stage pins of just-killed peers lift as their stages
     // unwind; the caller's retry ladder sweeps those the moment they free —

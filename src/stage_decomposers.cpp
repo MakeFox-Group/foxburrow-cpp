@@ -2565,9 +2565,23 @@ public:
         // reserve_for_stage). LTX and H3 pinned ONLY in encode_video, where the
         // keep set is deliberately EMPTY, so the one place a pin was taken was
         // the one place it could not matter.
+        // SACRIFICIAL SET (the 04:09-04:26 glucose torch class): this job's
+        // own just-used, store-warm components — gemma, connectors, tae,
+        // upsampler. On a tight card the dit_sample reserve used to find
+        // them hot-vetoed (idle < 5 s, because THIS job just used them),
+        // count 14 GiB as reachable only by the torch, and torch — 5 of
+        // that hour's 6 torches, each dropping exactly these rows with 0
+        // peers killed. Unlike H3 (which releases before the reserve,
+        // 9360f75), LTX keeps them store-warm ON PURPOSE (tae is reused at
+        // this very job's decode, gemma by the next job), so instead of
+        // releasing them the stage NAMES them: reserve_stage_run's
+        // self-sacrifice rung evicts them only when the alternative was the
+        // torch, after the torch's own lane-stream drain. Roomy cards keep
+        // full warmth; other jobs' reserves still hot-veto them.
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "dit_sample", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
+            pipe->stage_keep(), /*churn_floor=*/0,
+            foxburrow::ltx_sacrificial_for_dit_sample(g.cuda_index()));
         auto ctx  = take_or_cached(bus, 0, g.device());
         auto cond = has_cond_ ? take_or_cached(bus, 1, g.device()) : torch::Tensor();
         bus.publish(id(), kSlotLtxLatent,

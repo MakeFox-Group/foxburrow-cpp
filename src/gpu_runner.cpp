@@ -669,13 +669,16 @@ void GpuRunner::loop() {
                             c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
                             at::cuda::getCurrentCUDAStream(dev).synchronize();
                         }
-                        // Reset the lane's transient band to empty. This is what
-                        // stops fragmentation accumulating ACROSS stages: the
-                        // band ceases to exist and is re-created, so whatever
-                        // interior holes a stage left cannot outlive it. A
-                        // non-empty residual means something took a Transient
-                        // lifetime it had no right to, and is reported rather
-                        // than silently leaked.
+                        // The lane's stage boundary. READ THE drain_lane NOTE
+                        // BELOW BEFORE REASONING ABOUT THIS SITE — a comment
+                        // here used to claim the transient band "ceases to
+                        // exist and is re-created, so whatever interior holes a
+                        // stage left cannot outlive it". That was true of the
+                        // pre-VMM banded arena and false since; the correcting
+                        // note ten lines down was added when it cost a NaN
+                        // investigation a whole refuted hypothesis, but the
+                        // wrong sentence above it was never deleted and a
+                        // reader hits it first. Deleted now.
                         if (auto* a = fb::FbCudaAllocator::instance().arena(dev)) {
                             if (foxburrow::runtime_tuning().block_probe) {
                                 const auto s = a->stream_stats();

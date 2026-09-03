@@ -298,7 +298,7 @@ int main(int argc, char** argv) {
                             "servable_now={}MiB committed={}MiB (idle {}MiB) "
                             "pool={}MiB squeeze={}MiB (granted {}MiB) "
                             "pending_free={}MiB "
-                            "drv_calls={} allocs={} zero_call={} interior={} "
+                            "drv_calls={} allocs={} zero_call={} "
                             "rung={} rings={}x{}MiB",
                             d, ss.falls - prev_falls[d],
                             ss.oom - prev_oom[d],
@@ -314,11 +314,11 @@ int main(int argc, char** argv) {
                             st.phys_granted_hw >> 20,
                             a->pending_free_bytes() >> 20,
                             // CUMULATIVE, like drv_calls — delta two lines to
-                            // get rates. interior/allocs is the reuse hit rate
-                            // the interior pass exists to raise; rung/interval
-                            // is the self-trim churn it exists to remove.
+                            // get rates. zero_call/allocs is the reuse hit
+                            // rate; rung/interval is the self-trim churn the
+                            // reuse path exists to remove.
                             st.driver_va_calls, st.allocs, st.allocs_zero_call,
-                            st.interior_takes, st.rung_entries,
+                            st.rung_entries,
                             a->ring_summary().first,
                             a->ring_summary().second >> 20);
                         prev_falls[d] = ss.falls;

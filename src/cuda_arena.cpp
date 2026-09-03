@@ -923,7 +923,14 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         // design had this property by construction; this rule restores it.
         if (lru_base != 0) {
             const auto sst = space_.stats();
-            const std::size_t eff = sst.budget - sst.budget_squeeze;
+            // GUARDED, like every sibling (:639, :2079, :2740, :2769). Dormant
+            // only because set_budget_squeeze clamps the squeeze to budget_/4;
+            // it is one clamp change away from wrapping, and a wrapped eff is
+            // ~SIZE_MAX, which makes this test always false — refill-in-place
+            // silently stops and the ~10k-driver-calls-per-model-switch regime
+            // it exists to prevent comes back with no log line to say so.
+            const std::size_t eff = sst.budget > sst.budget_squeeze
+                                        ? sst.budget - sst.budget_squeeze : 0;
             // + in_flight: same undercount the watchdog's identity/drift
             // sites fixed — a peer's mid-commit is driver-held NOW, and
             // pretending otherwise picks a fresh carve that the space's
@@ -1498,12 +1505,22 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
         // Keep anything a tenant still occupies, anything a live stage has
         // pinned, and the slot currently being filled -- that one has no tenant
         // recorded yet at the moment its first tensor is allocated.
-        // filling_keys_ (SHARED), not the thread-local: this runs on whichever
-        // thread needs room, and "is ANY lane mid-fill on this slot" is the
-        // question. Asking our own key would happily reap a slot another lane
-        // is writing into.
+        //
+        // SHARED, not the thread-local: this runs on whichever thread needs
+        // room, and "is ANY lane mid-fill on this slot" is the question. Asking
+        // our own key would happily reap a slot another lane is writing into.
+        // That requirement is absolute and unchanged.
+        //
+        // filling_bases_, not filling_keys_ (both are shared, so the safety
+        // argument above holds identically for either). The scope is what
+        // changes: multiple slots share a layout by design, so a key-scoped
+        // keep-test froze EVERY sibling slot of a layout out of the reap set
+        // for the whole duration of any one fill of it — the exact
+        // over-scoping audit r2 B1-1a already corrected at the take-time veto
+        // (see filling_bases_' declaration). The base names the one slot
+        // actually being written into.
         const bool keep = sl.occupied() || sl.pins() > 0
-                       || filling_keys_.count(sl.key()) > 0;
+                       || filling_bases_.count(sl.span().base) > 0;
         if (keep) {
             if (w != i) slots_[w] = std::move(slots_[i]);
             ++w;

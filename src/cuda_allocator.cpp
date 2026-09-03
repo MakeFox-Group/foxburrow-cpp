@@ -43,6 +43,46 @@ struct Wrap {
 
 std::array<std::atomic<int>, kMaxDevices> g_pool_window{};
 
+namespace {
+// D37 SCOPING. g_pool_window is per-DEVICE, but a capture-to-pool window is
+// per-STREAM: torch hands beginAllocateToPool a filter that answers "does this
+// stream belong to the capture?", forwards it to the stock allocator, and our
+// own Transient->Pool promotion never consulted it. On a multi-lane card that
+// promoted every OTHER lane's unrelated scratch to Pool for the duration of a
+// tagger capture — and Pool is durable (a replayed graph reads those addresses
+// long after the capturing stage ended), so those transients became permanent
+// residents placed among the weights.
+//
+// One entry per OPEN window, so nesting and concurrent captures on one device
+// both work: promote iff SOME open window claims this stream. A null filter is
+// torch's "every stream on this device", which is the pre-existing behaviour
+// and stays exactly that.
+//
+// Guarded by a plain mutex rather than made lock-free: the read happens only
+// when the device's window counter is already non-zero, i.e. during a capture,
+// which is rare and short. The counter stays the fast-path gate.
+struct PoolWindow {
+    c10::MempoolId_t                     id{};
+    std::function<bool(cudaStream_t)>    filter;
+};
+std::mutex                       g_pool_filter_mu;
+std::vector<PoolWindow>          g_pool_filters[kMaxDevices];
+
+// Called ONLY with g_pool_window[dev] > 0 already observed.
+bool pool_window_claims_stream(int dev, cudaStream_t s) noexcept {
+    std::lock_guard<std::mutex> lk(g_pool_filter_mu);
+    if (g_pool_filters[dev].empty()) {
+        // The counter is up but no filter was recorded: a begin/end pair
+        // racing our read. Fall back to the pre-D37-scoping behaviour rather
+        // than under-promoting a genuinely graph-private allocation.
+        return true;
+    }
+    for (const auto& w : g_pool_filters[dev])
+        if (!w.filter || w.filter(s)) return true;
+    return false;
+}
+}  // namespace
+
 FbCudaAllocator& FbCudaAllocator::instance() {
     // Deliberately leaked. torch freezes raw_deleter() into every DataPtr as a
     // bare function pointer that is never re-resolved, and DataPtrs are
@@ -373,8 +413,18 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
             Lifetime lt = LifetimeScope::current();
             // D37: inside a graph-capture pool window, a would-be transient
             // is graph-private. Pool never resets at stage boundaries.
+            //
+            // SCOPED BY THE STREAM FILTER torch already handed us (see
+            // pool_window_claims_stream). The device counter alone promoted a
+            // peer lane's ordinary scratch into durable Pool memory whenever
+            // any lane on the card captured — and under band segregation that
+            // scratch would then be minted into the durable band, which is the
+            // opposite of what the promotion is for.
             if (lt == Lifetime::Transient &&
-                g_pool_window[dev].load(std::memory_order_acquire) > 0)
+                g_pool_window[dev].load(std::memory_order_acquire) > 0 &&
+                pool_window_claims_stream(
+                    dev, at::cuda::getCurrentCUDAStream(
+                             static_cast<c10::DeviceIndex>(dev)).stream()))
                 lt = Lifetime::Pool;
 
             // THE ARENA SERVES EVERY LIFETIME ON A CARVED DEVICE. The stock
@@ -556,7 +606,19 @@ void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream)
     const int dev = current_device();
     if (g_mode == AllocatorMode::Own && nbytes > 0) {
         if (Arena* a = arena(dev)) {
-            const Lifetime lt = LifetimeScope::current();
+            // ALWAYS Workspace, never the ambient scope. This entry point is
+            // the cuDNN/cuBLAS/cuBLASLt door: everything that arrives here is
+            // library scratch, disposable by definition, and it is requested
+            // from inside whatever LifetimeScope the calling code left on the
+            // stack. A cuDNN benchmark workspace asked for during a weight
+            // load therefore inherited Lifetime::Weights and was committed
+            // beside — under band segregation, INSIDE — the durable weight
+            // slots, where nothing ever resets it.
+            //
+            // "Lifetime is a property of the ALLOCATION, never inherited from
+            // the enclosing scope" (cuda_arena.hpp) — this site was the last
+            // one in the tree still inheriting it.
+            const Lifetime lt = Lifetime::Workspace;
             auto out = a->allocate(nbytes, lt, current_lane());
             if (out.fail == VmmSpace::Fail::ok) {
                 Tracer::instance().on_alloc(dev, current_lane(), lt,
@@ -758,16 +820,34 @@ void FbCudaAllocator::beginAllocateToPool(c10::DeviceIndex device, c10::MempoolI
     // after the stage that captured them ended). allocate() promotes
     // Transient→Pool while the counter is nonzero.
     if (device >= 0 && device < kMaxDevices) {
+        // Record the filter BEFORE raising the counter: the counter is the
+        // fast-path gate, so a promotion that observes it must be able to find
+        // the filter that scopes it.
+        {
+            std::lock_guard<std::mutex> lk(g_pool_filter_mu);
+            g_pool_filters[device].push_back({id, filter});
+        }
         if (g_pool_window[device].fetch_add(1, std::memory_order_acq_rel) == 0)
             spdlog::info("[fb-alloc] dev={} graph-capture pool window OPEN — "
-                         "transients promoted to Pool lifetime (D37)",
+                         "transients on the CAPTURING stream(s) promoted to "
+                         "Pool lifetime (D37)",
                          static_cast<int>(device));
     }
     if (fallback_ != nullptr) fallback_->beginAllocateToPool(device, id, std::move(filter));
 }
 void FbCudaAllocator::endAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t id) {
-    if (device >= 0 && device < kMaxDevices)
+    if (device >= 0 && device < kMaxDevices) {
+        // Drop the counter FIRST, then the filter, mirroring begin's order so
+        // the window is never observable without its filter.
         g_pool_window[device].fetch_sub(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lk(g_pool_filter_mu);
+        auto& v = g_pool_filters[device];
+        // The LAST entry with this id: nested begins on one id must unwind in
+        // reverse, and erasing the first would retire the outer window early.
+        for (auto it = v.rbegin(); it != v.rend(); ++it) {
+            if (it->id == id) { v.erase(std::next(it).base()); break; }
+        }
+    }
     if (fallback_ != nullptr) fallback_->endAllocateToPool(device, id);
 }
 // REAL capture state (2.8.a): while ANY device is between begin and end,

@@ -1983,7 +1983,6 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.driver_va_calls = va_calls_.load(std::memory_order_relaxed);
     st.allocs           = allocs_.load(std::memory_order_relaxed);
     st.allocs_zero_call = allocs_zero_call_.load(std::memory_order_relaxed);
-    st.interior_takes   = interior_takes_.load(std::memory_order_relaxed);
     st.rung_entries     = rung_entries_.load(std::memory_order_relaxed);
     std::size_t idle = 0, pinned = 0;
     for (const auto& gr : granules_) {

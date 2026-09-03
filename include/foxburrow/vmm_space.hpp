@@ -471,7 +471,12 @@ public:
         // that decides whether the interior pass earns its keep.
         std::uint64_t allocs           = 0;  // alloc() calls that returned ok
         std::uint64_t allocs_zero_call = 0;  // ... served with need_commit empty
-        std::uint64_t interior_takes   = 0;  // ... where the interior pass found the run
+        // `interior_takes` lived here and was DEAD in the same way `large`
+        // was: no writer anywhere in the tree, so every prod line printed
+        // interior=0 and every reading of "the interior pass earns its keep"
+        // was a reading of a constant. Removed rather than documented — an
+        // operator auditing reuse should not have to discover that the
+        // headline reuse counter never counts. Reintroduce it WITH its writer.
         std::uint64_t rung_entries     = 0;  // budget self-trim rung entries
         bool        va_alarm          = false;  // >= 80 percent of reservation consumed
     };
@@ -555,12 +560,9 @@ private:
         std::uint64_t lru   = 0;          // stamp when refs hit 0
         CUmemGenericAllocationHandle handle{};   // valid when mapped
     };
-    struct LargeMap {              // one large-handle mapping (slot/ring span)
-        std::uintptr_t base  = 0;
-        std::size_t    bytes = 0;
-        CUmemGenericAllocationHandle handle{};
-        bool           live  = false;
-    };
+    // `LargeMap` and `large_maps_` lived here and were DEAD with `large`:
+    // nothing ever constructed one, nothing ever read the vector. They went
+    // out with the flag, for the same reason the flag went.
     struct FreeBlock {             // VA free-list node (address-ordered map)
         std::size_t bytes = 0;
     };
@@ -731,7 +733,6 @@ private:
     // table index of chunks_[i]'s first granule.
     std::vector<Granule>      granules_;
     std::vector<std::size_t>  granule_base_;
-    std::vector<LargeMap>     large_maps_;
 
     // VA free list: address-ordered, coalescing, with an 8-bucket size index
     // in front (the measured run200 rationale).
@@ -786,7 +787,6 @@ private:
     // only to be printed, so no ordering is required anywhere.
     std::atomic<std::uint64_t> allocs_{0};
     std::atomic<std::uint64_t> allocs_zero_call_{0};
-    std::atomic<std::uint64_t> interior_takes_{0};
     std::atomic<std::uint64_t> rung_entries_{0};
 
     static std::atomic<int>  g_capture_gate;      // process-wide depth

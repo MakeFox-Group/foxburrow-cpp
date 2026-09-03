@@ -1426,11 +1426,30 @@ std::size_t Arena::ring_bytes_for_tenant(const std::string& tenant) const noexce
 // the streaming path had ever run in.
 thread_local LayoutKey t_ring_filling = 0;
 
-void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index) noexcept {
+void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index,
+                             std::uint32_t min_depth) noexcept {
     if (!carved()) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& r : rings_)
         if (r.key() == key) {
+            // DEPTH GUARD AT THE BRACKET (audit r6): ensure_ring's refusal
+            // runs under a DIFFERENT mu_ hold, so its answer is stale here —
+            // a peer releasing this ring and re-carving the key shallower in
+            // the gap would hand this thread entries whose reuse distance is
+            // below its in-flight window (entry overwritten while the
+            // forward still reads it: torn weights). Refuse at the one place
+            // the fill is actually armed; the block streams from the bands.
+            if (r.depth() < min_depth) {
+                static std::atomic<std::uint64_t> n{0};
+                const auto k = n.fetch_add(1, std::memory_order_relaxed);
+                if (k < 8 || (k & 0xFFu) == 0)
+                    spdlog::warn("[fb-ring] dev={} key=0x{:x} bracket refused: "
+                                 "ring depth {} < in-flight window {} (ring "
+                                 "swapped shallower since ensure); block "
+                                 "streams from the bands (occurrence {})",
+                                 device_, key, r.depth(), min_depth, k + 1);
+                return;
+            }
             // ONE WRITER PER RING, for the same reason a slot has one filler.
             // active_ and bump_[active_] are per-RING state: a second lane
             // calling begin_block resets the entry the first is mid-way through

@@ -1012,7 +1012,16 @@ public:
 
     // Bracket one block's fill. Between these, Weights/Ring allocations on this
     // thread come from the ring entry for `block_index` and cost nothing.
-    void begin_ring_block(LayoutKey key, std::uint64_t block_index) noexcept;
+    // `min_depth` is the caller's in-flight window (lookahead+1): a ring
+    // shallower than it is refused HERE, at the bracket, not only at
+    // ensure_ring — the ensure's answer is stale by the time this takes mu_
+    // (a peer can release the ring and re-carve the key shallower in the
+    // gap), and filling a shallower ring reuses an entry the forward pass is
+    // still reading. Refusal leaves the thread's bracket unset, which sends
+    // this block to the bands — the documented safe direction, same as the
+    // mid-fill refusal.
+    void begin_ring_block(LayoutKey key, std::uint64_t block_index,
+                          std::uint32_t min_depth) noexcept;
     void end_ring_block() noexcept;
 
     [[nodiscard]] std::size_t ring_bytes_for(LayoutKey key) const noexcept;

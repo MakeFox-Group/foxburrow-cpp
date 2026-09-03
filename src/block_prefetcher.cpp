@@ -440,7 +440,13 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
                 if (arena->ensure_ring(lay.hash,
                                        static_cast<std::uint32_t>(lookahead_ + 1),
                                        it->second, tenant_)) {
-                    arena->begin_ring_block(lay.hash, block_seq_);
+                    // min_depth = the same in-flight window the ensure asked
+                    // for: the bracket re-checks it under ITS OWN mu_ hold,
+                    // closing the ensure→begin gap a peer's release+re-carve
+                    // can race through.
+                    arena->begin_ring_block(
+                        lay.hash, block_seq_,
+                        static_cast<std::uint32_t>(lookahead_ + 1));
                     _ring.a = arena;
                 }
             }

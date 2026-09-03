@@ -1533,67 +1533,12 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
     return 0;
 }
 
-// ZERO CALLERS, DELIBERATELY (r6 unmap-path audit) — and the fence inside
-// does NOT make calling this safe. make_room's note (cuda_allocator.cpp)
-// records the measured black-frame incident: "nobody is filling it" is not
-// "nobody is using it" — a CACHED module's tensors point into ring memory
-// between jobs. Two further holes the vacate fence cannot close for a ring
-// whose OWNER IS ALIVE: (1) queued H2D fills run on the owner prefetcher's
-// private copy stream, which the lane-stream fence never covers (only
-// ~BlockPrefetcher's own drain does, and it has not run here); (2) the
-// owner's NEXT wait_for_next/forward enqueues reads AFTER the fence events
-// are recorded, so they land past the lift. Do not wire this back without a
-// ring→tenant back-reference proving the owner is gone AND a copy-stream
-// drain — at which point it is ~BlockPrefetcher's path, which exists.
-std::size_t Arena::release_unused_rings() noexcept {
-    if (!carved()) return 0;
-    std::lock_guard<std::mutex> lk(mu_);
-    std::size_t freed = 0, w = 0;
-    for (std::size_t i = 0; i < rings_.size(); ++i) {
-        auto& r = rings_[i];
-        // r.filling() ONLY. "Is some thread inside this ring's bracket" is
-        // per-RING state and lives on the ring; the current key is per-THREAD
-        // and would answer for the wrong thread here -- this runs from whoever
-        // needs room, which is rarely the thread that is streaming.
-        if (r.filling()) {
-            if (w != i) rings_[w] = std::move(rings_[i]);
-            ++w;
-            continue;
-        }
-        const Span sp = r.span();
-        if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
-        space_.unpin(sp, VmmSpace::kPinSpan);
-        // Fenced for the same reason release_ring is (see its header note).
-        bool degraded = false;
-        std::vector<cudaEvent_t> evs = record_vacate_events_locked_(&degraded);
-        const bool ok = evs.empty()
-            ? space_.release_span(sp)
-            : space_.release_span_fenced(sp, "ring:" + std::to_string(r.key()));
-        if (!ok) {
-            for (cudaEvent_t e : evs) event_pool_.push_back(e);
-            space_.pin(sp, VmmSpace::kPinSpan);
-            if (w != i) rings_[w] = std::move(rings_[i]);
-            ++w;
-            continue;
-        }
-        if (!evs.empty()) {
-            auto& f = slot_fences_[sp.base];
-            if (f.span.bytes == 0) f.span = sp;
-            else f.span.bytes = std::max(f.span.bytes, sp.bytes);
-            f.events.insert(f.events.end(), evs.begin(), evs.end());
-        } else if (degraded) {
-            spdlog::warn("[fb-ring] dev={} key=0x{:x} released UNFENCED — "
-                         "vacate-fence events could not be recorded",
-                         device_, r.key());
-        }
-        freed += sp.bytes;
-    }
-    rings_.resize(w);
-    if (freed > 0)
-        spdlog::info("[fb-ring] dev={} released {} MiB of unused ring span",
-                     device_, freed >> 20);
-    return freed;
-}
+// release_unused_rings() lived here and is DELETED (r4 vacate-fence audit).
+// It had zero callers since the r6 unmap-path audit, and the vacate fence
+// inside it could not make it callable for a ring whose owner is alive —
+// the holes are recorded at make_room's note (cuda_allocator.cpp), with the
+// measured black-frame incident. Wholesale ring reclaim that proves the
+// owner gone and drains the copy stream IS ~BlockPrefetcher -> release_ring.
 
 bool Arena::ring_filling() const noexcept {
     // No lock: this is THIS thread's own bracket state. Taking mu_ here would

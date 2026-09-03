@@ -291,11 +291,12 @@ std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
     // RINGS ARE NOT RECLAIMED HERE. See the note below -- this is a correctness
     // hold, not a tuning choice.
     //
-    // release_unused_rings() frees any ring no thread is currently FILLING, on
-    // the plan's stated reasoning that "releasing costs a re-carve rather than
-    // correctness, because ensure_ring is idempotent and the loader re-claims on
-    // the next block". That reasoning is wrong, and the failure it produces is a
-    // silent one.
+    // release_unused_rings() — DELETED (r4 vacate-fence audit; the body is in
+    // git history) — freed any ring no thread was currently FILLING, on the
+    // stated reasoning that "releasing costs a re-carve rather than
+    // correctness, because ensure_ring is idempotent and the loader re-claims
+    // on the next block". That reasoning is wrong, and the failure it produces
+    // is a silent one.
     //
     // A ring's entries hold the live weights of a module that stays CACHED
     // between jobs. "Nobody is filling it" is not "nobody is using it": the
@@ -317,6 +318,15 @@ std::size_t FbCudaAllocator::make_room(int dev, std::size_t bytes) {
     // TENANT, the way slots do, so residency can be asked whether anyone still
     // holds it. Section 0.3 still applies; the ring just is not evictable
     // without that back-reference.
+    //
+    // NOR does the slot-reap vacate fence close this for a ring whose owner is
+    // alive (r4 audit, recorded when the dead function was deleted): (1) queued
+    // H2D fills run on the owner prefetcher's PRIVATE copy stream, which the
+    // lane-stream fence never covers -- only ~BlockPrefetcher's own drain does,
+    // and it has not run while the owner lives; (2) the owner's next
+    // wait_for_next/forward enqueues reads AFTER the fence events are recorded,
+    // so they land past the lift. Owner-gone proof plus a copy-stream drain IS
+    // the ~BlockPrefetcher -> release_ring path, which exists.
     std::size_t reaped = a->reap_free_slots();
     // AND WAIT FOR WHAT THE EVICTION ACTUALLY FREED.
     //

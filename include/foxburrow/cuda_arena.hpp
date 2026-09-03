@@ -1030,15 +1030,13 @@ public:
     // ring entry and nowhere else.
     [[nodiscard]] bool ring_filling() const noexcept;
 
-    // Give back every ring nothing is currently filling. Returns bytes freed.
-    //
-    // A ring is a standing reservation -- depth x max_block_bytes held for the
-    // life of the component -- and three Z-Image rings came to 5,262 MiB, which
-    // starved every other engine on a 12 GiB card. Section 0.3 applies to rings
-    // exactly as it does to slots: memory no live stage is using is evictable,
-    // whatever it is. ensure_ring is idempotent and the loader re-claims on the
-    // next block, so releasing costs a re-carve rather than correctness.
-    std::size_t release_unused_rings() noexcept;
+    // release_unused_rings() is DELETED, not merely uncalled. Its declaration
+    // comment here sold the exact reasoning the black-frame incident refuted
+    // ("releasing costs a re-carve rather than correctness") while the
+    // definition forbade calling it -- a trap for whoever read only this
+    // header. Wholesale ring reclaim needs owner-gone proof plus a
+    // copy-stream drain, which IS ~BlockPrefetcher -> release_ring below;
+    // make_room's note (cuda_allocator.cpp) keeps the incident record.
 
     // Give back ONE ring, named by its layout. Returns bytes freed.
     //

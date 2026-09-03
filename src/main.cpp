@@ -1326,6 +1326,8 @@ int main(int argc, char** argv) {
     if (batch_window_ms_from_cli) cfg.defaults.batch_window_ms = batch_window_ms;
     if (batch_max_from_cli)       cfg.defaults.batch_max       = batch_max;
     cfg.overprovision_slots = ini.scheduler.overprovision_slots;
+    cfg.cold_claim_refuse   = ini.scheduler.cold_claim_refuse;
+    cfg.host_full_refuse    = ini.scheduler.host_full_refuse;
     if (cfg.defaults.batch_window_ms > 0 && cfg.defaults.batch_max > 1) {
         spdlog::info("batching: window={}ms, max={} (fusion {})",
                      cfg.defaults.batch_window_ms, cfg.defaults.batch_max,
@@ -2557,7 +2559,8 @@ int main(int argc, char** argv) {
     // can echo them; publishes ConfigReloaded with the same list.
     {
         const std::string ini_path = config_path;
-        foxburrow::register_reload_handler([ini_path, &driver]() {
+        foxburrow::register_reload_handler([ini_path, &driver, &dispatcher]() {
+            (void)driver;
             std::vector<std::string> applied;
             try {
                 auto new_ini = foxburrow::load_config_from_ini(ini_path);
@@ -2566,6 +2569,19 @@ int main(int argc, char** argv) {
                 // arena is runtime-tunable by design: its geometry is fixed at
                 // carve, and a mid-flight change to a frontier would move
                 // addresses that live tensors are already using.
+                // The claim-time host-cache gate IS runtime-safe: two atomics
+                // read per claim, so an operator can flip the refusal policy on
+                // a live burrow without a restart (the rollout gate needs it).
+                if (new_ini.scheduler.cold_claim_refuse != dispatcher.cold_claim_refuse()
+                    || new_ini.scheduler.host_full_refuse != dispatcher.host_full_refuse()) {
+                    dispatcher.set_cold_policy(new_ini.scheduler.cold_claim_refuse,
+                                               new_ini.scheduler.host_full_refuse);
+                    applied.push_back("scheduler.cold_claim_refuse");
+                    applied.push_back("scheduler.host_full_refuse");
+                    spdlog::info("[scheduler] cold_claim_refuse={} host_full_refuse={} (reloaded)",
+                                 new_ini.scheduler.cold_claim_refuse,
+                                 new_ini.scheduler.host_full_refuse);
+                }
                 spdlog::info("config reload from '{}': {} key(s) applied",
                              ini_path, applied.size());
             } catch (const std::exception& e) {

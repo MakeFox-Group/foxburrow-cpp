@@ -502,6 +502,28 @@ fbcache_taylor_order = 1
 # burrow configured on the advice above would force-fail healthy renders.
 # job_stall_deadline_seconds = 300
 
+# CLAIM-TIME HOST-CACHE GATE (the bot-authored cache map, 2026-09-03). Both
+# keys are applied by POST /admin/reload_config without a restart.
+#
+# cold_claim_refuse: when the bot marks a claim `cold_ok=false` (it does so for
+# SDXL jobs it is holding in its own queue until some burrow is host-warm), a
+# claim whose checkpoint is NOT in host RAM is refused with
+# `claim_error code=cold_model retry_after_ms=<ETA measured on this host>` and
+# the disk read is kicked in the background on the cpu_load lane. Nothing is
+# accepted: no slot, no accept pin, no fence commit, no GPU. Claims without the
+# flag (an older bot) are accepted and prepped exactly as before, so the default
+# is safe under any bot. false = always accept (legacy accept-then-prep).
+# cold_claim_refuse = true
+#
+# host_full_refuse: refuse a claim whose checkpoint cannot be admitted to the
+# SDXL host pool beside the masters live jobs are holding
+# (`claim_error code=host_full`, 5 s ETA) instead of accepting it and re-reading
+# the checkpoint at every stage. Off for the first roll; the situation is logged
+# either way ([host-pool] cannot free host bytes ...). On a host whose pool holds
+# only 3 masters (sucrose cache-2) this turns silent thrash into routed-around
+# refusals — expected, and the reason to size the pool.
+# host_full_refuse = false
+
 # §S.3.1 use predicted_free_ms for busy-card pricing: price a busy GPU by its real remaining time
 # (expected op runtime − ms already run) instead of a flat 1500 ms guess. Foundation for the
 # I·imminent_free look-ahead. DEFAULT FALSE — its benefit is measured on the 8-10 GPU fleet.

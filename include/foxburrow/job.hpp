@@ -171,6 +171,22 @@ public:
         timings_.enqueued_at = timings_.submitted_at - std::chrono::milliseconds(ms < 0 ? 0 : ms);
     }
 
+    // HOST-CACHE HOLDS. A job keeps the pool's OWN handle (the SdxlCheckpointModel
+    // master, never the inner Checkpoint pointer) to every checkpoint bag it
+    // resolved — clean at the load prep / claim probe, baked at the bake prep —
+    // from that moment until it goes terminal. The pool's "never evict a master
+    // a running job holds" rule tests the master's use_count, and before this
+    // hold that count was 1 for every SDXL bag at every moment (the pipeline
+    // held only the inner pointer), so the prep-loaded bag was the FIRST victim
+    // between prep and text_encode: sucrose re-read a checkpoint for 0.71 of
+    // every image job, up to 14.5 GPU-hours/day of the 5090 idle on disk.
+    //
+    // Released at the single terminal door (set_state into Done/Failed/
+    // Cancelled) and by the destructor. Holds are a host-RAM preference for the
+    // job's own working set, never a VRAM pin: emergency_release and explicit
+    // erase still drop the map entry; the bytes then die with the last hold.
+    void add_hold(std::shared_ptr<void> h);
+
     // Result accessor (for HTTP/WS handler to ship to the client).
     //
     // Returns BY VALUE — a copy taken under the lock. It must not return a
@@ -214,7 +230,11 @@ private:
     JobTimings            timings_{};
     std::string           error_;
     JobResult             result_;
-    mutable std::mutex    mu_;   // protects error_ + result_
+    std::vector<std::shared_ptr<void>> holds_;   // host-cache holds, see add_hold
+    mutable std::mutex    mu_;   // protects error_ + result_ + holds_
+    // Move the holds out under mu_ and drop them after — a multi-GiB host free
+    // (when the pool has already forgotten the entry) must not run under mu_.
+    void release_holds_();
 };
 
 // ============================================================================

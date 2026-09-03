@@ -1,0 +1,144 @@
+#pragma once
+
+// HostWarmer — the burrow half of the bot-authored HOST cache map and of the
+// bot's readiness hints.
+//
+// The bot decides (owner directive 1): it sends a RANKED `cache_map` of SDXL
+// checkpoint stems it wants host-warm here, leased with a ttl, and per-job
+// `hint` frames ("get a GPU ready for this job"). This class turns both into
+// background disk reads on the cpu_load lane through the same single-flight,
+// gated producer every job uses (load_checkpoint_pooled_master), and into a
+// retention PREFERENCE on the pool's eviction order (ModelPool::set_wanted_lookup).
+//
+// Modelled on the slot-drain path (owner addendum 2026-09-03): a live hint for a
+// family counts as demand for that family in Dispatcher::demand_for, so a card
+// that cannot advertise the family drains toward it exactly as the bot's
+// `demand` frame makes it; readiness is then advertised per (card, model) in
+// status_update.readiness and the bot dispatches when it sees an opening.
+//
+// What this is NOT: a VRAM pin, a host pin, or a reservation. Everything here
+// is a preference with a lease — past the lease wanted_rank() answers 0 for
+// everything, unstarted map reads are dropped, and the pool is plain
+// priority x LRU again. Warm reads never take the last cpu_load permit
+// (SchedulerDriver::try_begin_warm), so accepted work never waits on a forecast.
+
+#include "foxburrow/content_key.hpp"
+#include "foxburrow/model_family.hpp"
+#include "foxburrow/model_registry.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace foxburrow {
+
+class Dispatcher;
+class ModelBase;
+
+// One sample per REAL cold checkpoint read on this host: (file bytes, wall ms).
+// Fed by the clean-checkpoint producer in load_checkpoint_pooled_master, whoever
+// triggered the read. The ETA the burrow quotes on a cold refusal is derived
+// from this ring — measured on this host, never a fleet constant.
+void note_cold_checkpoint_read(std::size_t file_bytes, double wall_ms);
+
+class HostWarmer {
+public:
+    explicit HostWarmer(Dispatcher& d);
+
+    // ---- cache map (bot -> burrow, leased) ----------------------------------
+    struct MapEntry { std::string stem; int weight = 0; };
+    struct MapAck   { int accepted = 0; int ignored = 0; };
+    // Replaces the previous map wholesale. Entries that are not a Ready SDXL
+    // checkpoint in this registry are counted `ignored`. Kicks pump().
+    MapAck set_cache_map(std::uint64_t seq, int ttl_ms, const std::vector<MapEntry>& ranked);
+    // 0 = not wanted (or the lease lapsed); else the rank, 1 = most wanted.
+    // Installed on the SDXL checkpoint pool. Takes only mu_ — never the pool's.
+    int  wanted_rank(const ContentKey& k) const;
+    bool map_fresh() const;
+
+    // ---- hints (bot -> burrow, per job) -------------------------------------
+    struct HintAck { std::string state; int eta_ms = 0; };
+    // "Get a GPU ready for <stem>": host-warm it (claim-origin priority) and
+    // count it as demand for its family until cancelled or expired.
+    // Idempotent: a repeat refreshes the ttl. state: warm | loading | queued |
+    // host_full | not_ready | failed | unknown_model | unsupported.
+    HintAck set_hint(const std::string& hint_id, const std::string& stem, int ttl_ms);
+    bool    cancel_hint(const std::string& hint_id);
+    // Live hints for `family` — the drain rule's demand term.
+    int     hinted_demand(std::string_view family) const;
+    // Live hints naming `stem` (readiness advert: which models the bot is waiting on).
+    bool    hinted(std::string_view stem) const;
+
+    // ---- claim-time probe ----------------------------------------------------
+    enum class ProbeKind { Warm, Loading, Cold, FailedRecently, HostFull, Unsupported };
+    struct Probe {
+        ProbeKind kind = ProbeKind::Unsupported;
+        int eta_ms = 0;                        // Loading/Cold: measured ETA, 0 = unknown
+        std::shared_ptr<ModelBase> master;     // Warm: the pool handle to hold
+    };
+    // O(1) pool lookup + two stats; never parks on the produce latch. `kick`:
+    // on Cold, queue a claim-origin read (front of the FIFO) and pump.
+    Probe probe_sdxl(const ModelEntry& entry, bool kick);
+
+    // Start background reads while the driver grants warm permits. Safe from
+    // any thread; re-entrant-safe (never holds mu_ across a pool or registry
+    // call). Called on every map/hint, on every pool insert/evict, at the end
+    // of each warm, and once per scheduler tick.
+    void pump();
+    void on_pool_insert(const ContentKey& k);
+    void on_pool_evict(const ContentKey& k);
+
+    // status_update.host_cache
+    nlohmann::json snapshot_json() const;
+
+private:
+    struct Inflight {
+        std::size_t bytes = 0;
+        std::chrono::steady_clock::time_point started{};
+        std::string reason;    // "map" | "claim" | "hint"
+        int eta_ms = 0;
+    };
+    struct Hint {
+        std::string stem;
+        std::string family;
+        std::chrono::steady_clock::time_point deadline{};
+    };
+    struct Pending { std::string stem; std::string reason; };
+
+    int  eta_ms_locked_(std::size_t bytes, std::size_t ahead) const;
+    bool failed_recently_locked_(const std::string& stem) const;
+    bool map_fresh_locked_() const;
+    void prune_hints_locked_();
+    void run_warm_(ModelEntry entry, std::string reason);
+    void queue_front_(const std::string& stem, const std::string& reason);
+
+    Dispatcher& disp_;
+    mutable std::mutex mu_;
+
+    std::uint64_t map_seq_ = 0;
+    int           map_ttl_ms_ = 0;
+    std::chrono::steady_clock::time_point map_at_{};
+    std::vector<std::string>              map_order_;   // canonical stems, best first
+    std::unordered_map<std::string, int>  rank_of_;     // stem -> rank (1 = best)
+    std::unordered_map<std::string, int>  weight_of_;
+
+    std::deque<Pending>                                  pending_;    // claim/hint-origin FIFO
+    std::unordered_map<std::string, Inflight>            inflight_;
+    std::unordered_map<std::string,
+                       std::chrono::steady_clock::time_point> failed_;
+    std::unordered_map<std::string, Hint>                hints_;
+    std::size_t reads_done_ = 0;
+    double      reads_ms_   = 0.0;
+};
+
+}  // namespace foxburrow

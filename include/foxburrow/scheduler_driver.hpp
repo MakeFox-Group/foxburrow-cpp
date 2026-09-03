@@ -75,6 +75,20 @@ public:
     std::size_t load_in_flight() const { return load_in_flight_.load(std::memory_order_relaxed); }
     std::size_t load_limit()     const { return load_lane_limit_; }
 
+    // BACKGROUND HOST WARMS (the bot's cache map / hints), on the SAME disk as
+    // the cpu_load preps but on their OWN counter. Rule: a forecast read never
+    // takes the LAST cpu_load permit — with limit >= 2 it starts only while
+    // loads + warms < limit - 1, with limit 1 only when nothing is loading and
+    // no accepted prep is waiting. The Prep branch keeps reading load_in_flight_
+    // alone, so an accepted job's own sdxl_load never queues behind a forecast
+    // (owner: accepted work never waits); the slot advert counts both so the
+    // bot stops sending cold work to a saturated disk. try_begin_warm() takes a
+    // permit (true) or declines (false); end_warm() releases it — WAKE FIRST,
+    // then decrement, for the same reason the prep threads do.
+    bool        try_begin_warm();
+    void        end_warm();
+    std::size_t warm_in_flight() const { return warm_in_flight_.load(std::memory_order_relaxed); }
+
 private:
     void loop();
     void run_stage_pool_tick(WorkQueue& wq);   // §S.2 ACCEPT + ReadyPool + TailDrain tick
@@ -211,6 +225,7 @@ private:
     // discipline as the bake lane; advertises the "cpu_load" slot (free = limit − in_flight).
     std::atomic<std::size_t> load_in_flight_{0};
     std::size_t              load_lane_limit_{2};
+    std::atomic<std::size_t> warm_in_flight_{0};   // see try_begin_warm
     std::atomic<bool>        stop_{false};
     std::thread              thread_;
 

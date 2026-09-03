@@ -106,6 +106,10 @@ void set_stage_load_context(const std::string& job_id, const std::string& stage_
     t_stage_kind_override = StageKind::UNKNOWN;
 }
 
+std::string stage_load_job_id() {
+    return t_load_active ? t_load_job_id : std::string{};
+}
+
 void clear_stage_load_context() {
     t_load_active = false;
     t_load_job_id.clear();

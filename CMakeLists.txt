@@ -315,6 +315,7 @@ add_library(foxburrow_core STATIC
     src/model.cpp
     src/model_base.cpp
     src/model_cache.cpp
+    src/host_warmer.cpp
     src/model_type.cpp
     src/numa.cpp
     src/gpu_runner.cpp

@@ -42,7 +42,31 @@ Job::Job(JobId id, JobKind kind, SchedulingClass sc)
     timings_.enqueued_at = timings_.submitted_at;
 }
 
-Job::~Job() = default;
+Job::~Job() {
+    release_holds_();
+}
+
+void Job::add_hold(std::shared_ptr<void> h) {
+    if (!h) return;
+    // A job already terminal takes no new hold: the release ran at set_state and
+    // nothing would release a late one until the destructor (reap ttl later).
+    const JobState cur = state_.load(std::memory_order_acquire);
+    if (cur == JobState::Done || cur == JobState::Failed || cur == JobState::Cancelled) return;
+    std::lock_guard lk(mu_);
+    for (const auto& e : holds_) if (e == h) return;   // idempotent: prep + probe + prepare all resolve the same bag
+    holds_.push_back(std::move(h));
+}
+
+void Job::release_holds_() {
+    std::vector<std::shared_ptr<void>> gone;
+    {
+        std::lock_guard lk(mu_);
+        gone.swap(holds_);
+    }
+    // `gone` dies here, outside mu_. Usually the pool still holds the entry and
+    // this is a refcount decrement; when the pool has already dropped it, this
+    // is the last reference and the bag's host allocations are freed here.
+}
 
 bool Job::set_state(JobState s) {
     // D#6 terminal guard: a terminal state (Cancelled / Failed / Done) is FINAL. A bot cancel that lands
@@ -75,8 +99,15 @@ bool Job::set_state(JobState s) {
         // a huge age, and reap the job before on_job_complete publishes JobDone — losing the result and
         // hanging the client. On CAS failure `cur` is reloaded and the loop re-checks the terminal guard.
         if (state_.compare_exchange_weak(cur, s,
-                std::memory_order_release, std::memory_order_acquire))
+                std::memory_order_release, std::memory_order_acquire)) {
+            // THE TERMINAL DOOR. Every path that ends a job — on_job_complete,
+            // cancel, on_stage_failed, reap_stalled — goes through this CAS, so
+            // the host-cache holds are released exactly here (and in ~Job for a
+            // job that is destroyed without ever going terminal).
+            if (s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled)
+                release_holds_();
             return true;
+        }
     }
 }
 

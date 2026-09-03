@@ -13,6 +13,7 @@
 #include "foxburrow/video_preemption.hpp"
 #include "foxburrow/pipeline.hpp"        // §7.10.7 generate_params_can_batch (fusion predicate)
 #include "foxburrow/dispatcher.hpp"      // per-GPU batch_max (INI fuse-width cap)
+#include "foxburrow/host_warmer.hpp"     // pump() once per tick: map/hint reads on freed permits
 #include "foxburrow/cost_model.hpp"      // §7.8.6 kSdxlUnetSeedBpp (per-sample activation)
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/lora_bake.hpp"       // set_bake_thread_budget (bounded CPU bake lane)
@@ -675,16 +676,41 @@ void SchedulerDriver::stop() {
         const auto deadline = steady_clock::now() + seconds(30);
         while (steady_clock::now() < deadline
                && (load_in_flight_.load(std::memory_order_acquire) > 0
-                   || bake_in_flight_.load(std::memory_order_acquire) > 0)) {
+                   || bake_in_flight_.load(std::memory_order_acquire) > 0
+                   || warm_in_flight_.load(std::memory_order_acquire) > 0)) {
             std::this_thread::sleep_for(milliseconds(20));
         }
         const auto still = load_in_flight_.load(std::memory_order_acquire)
-                         + bake_in_flight_.load(std::memory_order_acquire);
+                         + bake_in_flight_.load(std::memory_order_acquire)
+                         + warm_in_flight_.load(std::memory_order_acquire);
         if (still > 0)
             spdlog::warn("scheduler driver: {} CPU-prep thread(s) still running at "
                          "shutdown after 30s — proceeding", still);
     }
     runners_.clear();   // joins each runner thread
+}
+
+bool SchedulerDriver::try_begin_warm() {
+    for (;;) {
+        std::size_t warms = warm_in_flight_.load(std::memory_order_acquire);
+        const std::size_t loads = load_in_flight_.load(std::memory_order_acquire);
+        bool ok;
+        if (load_lane_limit_ >= 2)
+            ok = loads + warms + 1 < load_lane_limit_;   // leaves >= 1 permit for accepted preps
+        else
+            ok = loads == 0 && warms == 0 && !prep_pending_.load(std::memory_order_acquire);
+        if (!ok) return false;
+        if (warm_in_flight_.compare_exchange_weak(warms, warms + 1,
+                std::memory_order_acq_rel, std::memory_order_acquire))
+            return true;
+    }
+}
+
+void SchedulerDriver::end_warm() {
+    // WAKE FIRST, then release — stop()'s drain gates on the counter, so the
+    // driver must still see us as live while we touch its mu_/cv_.
+    wake();
+    warm_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 void SchedulerDriver::wake() {
@@ -1014,6 +1040,9 @@ void SchedulerDriver::loop() {
         // CLAIM-drain, and TailDrain. The legacy push-style ready-stage loop and its opt-in
         // flag were removed 2026-06-20 (all-stage intra-burrow mobility pivot, §S.1.6).
         run_stage_pool_tick(wq);
+        // Host warmer: start any map/hint read a freed cpu_load permit now
+        // allows. Returns immediately when nothing is pending; never blocks.
+        if (auto* d = dispatcher_for_generate()) d->host_warmer().pump();
 
         // §7.10 SPECULATION pre-warm EXECUTION lives in the status tick
         // (http_server StatusBroadcaster::loop), which has the dispatcher/registry

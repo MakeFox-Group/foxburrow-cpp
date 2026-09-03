@@ -10,6 +10,7 @@
 #include "foxburrow/component_id.hpp"   // content_tag / payload_hash_of (shared payload-key helpers)
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/model_cache.hpp"       // ModelPool: SDXL checkpoints live here now
+#include "foxburrow/host_warmer.hpp"       // the bot's cache map + readiness hints
 #include "foxburrow/model_loader_gate.hpp" // was reaching us via cache.hpp, now deleted
 #include "foxburrow/sdxl_components.hpp"   // load_checkpoint_pooled
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_LORA / BAKE_LORA timing)
@@ -146,6 +147,11 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     rcfg.h3_dirs         = config_.h3_dirs;
     rcfg.hasher_threads  = config_.hasher_threads;
     registry_ = std::make_unique<ModelRegistry>(std::move(rcfg));
+    // The host warmer resolves map/hint stems through the registry, so it is
+    // built right after it. The pools it warms into exist only after
+    // ModelCache::init(); every pool touch inside it is guarded on that.
+    warmer_ = std::make_unique<HostWarmer>(*this);
+    set_cold_policy(config_.cold_claim_refuse, config_.host_full_refuse);
     registry_->start();
 
     // Publish upscaler dirs to the process-global cache. Lazy-load on demand.
@@ -1534,7 +1540,8 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     SdxlCheckpointLoader clean_loader,
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack,
     const std::vector<LoraRequest>& loras,
-    torch::Device bake_dev)
+    torch::Device bake_dev,
+    std::shared_ptr<ModelBase>* master_out)
 {
     const std::string sig = canonical_stack_sig(loras);
     // One (name, delta bytes) per LoRA → one short per-LoRA LOAD_LORA/BAKE_LORA row each (never the
@@ -1548,8 +1555,8 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     // Baked variant: same base weights, own key via the canonical stack sig, so
     // clean and each stack coexist in the pool and evict independently. The
     // Bake subkind gives it the sdxl-bakes evict priority (was `ephemeral`).
-    return std::static_pointer_cast<const SDXLCheckpoint>(load_sdxl_checkpoint_pooled(
-        base_path, sig,
+    auto master = load_checkpoint_pooled_master(
+        ModelFamily::SDXL, base_path, sig,
         [base_path, clean_loader, stack, sig, bake_dev, lora_rows](
                 std::function<void()> release_gate) {
             release_gate();    // nested clean load takes its own gate
@@ -1562,14 +1569,27 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
             LoraBakeScope bake_scope(lora_rows);
             return std::make_shared<const SDXLCheckpoint>(
                 bake_loras_into_weights(*clean, stack, sig, bake_dev));
-        }));   // evict-before-clean now comes from the sdxl-bakes type priority
+        });   // evict-before-clean now comes from the sdxl-bakes type priority
+    if (!master) return nullptr;
+    if (master_out) *master_out = master;
+    return std::static_pointer_cast<const SDXLCheckpoint>(
+        static_cast<SdxlCheckpointModel*>(master.get())->checkpoint());
 }
+
+namespace {
+// Attach a pool handle to the job as a lifetime hold. A null/unknown job (already
+// reaped, or a path with no job — the warmer's own reads) just drops the handle.
+void hold_for_job(const std::string& job_id, const std::shared_ptr<ModelBase>& master) {
+    if (job_id.empty() || !master) return;
+    if (auto pj = WorkQueue::instance().get_job(job_id)) pj->add_hold(master);
+}
+}  // namespace
 
 // CPU-only resolve + SDXL LoRA host-bake into the SDXLCheckpoint cache, run by the off-GPU bake prep
 // stage AHEAD of text_encode. Mirrors prepare_pipeline_for_generate's SDXL baked path (same resolve,
 // shared key + clean loader + bake helper) but bakes on the CPU and does NOT build the pipeline/bundle or
 // touch any GPU — text_encode's prepare later hits the warm variant. No-op for non-SDXL / no-LoRA jobs.
-void Dispatcher::bake_loras_for(GenerateParams& req)
+void Dispatcher::bake_loras_for(GenerateParams& req, const std::string& job_id)
 {
     std::string model_name = req.model;
     if (model_name.empty()) {
@@ -1615,10 +1635,14 @@ void Dispatcher::bake_loras_for(GenerateParams& req)
     const std::filesystem::path base_path = entry->path;
     auto clean_loader = make_clean_sdxl_loader(base_path, config_.inference_dtype, want_embedded_vae);
     // Bake on the CPU (Broadwell prod fp32 is the fast path; the whole fleet emulates bf16 ~10x slower).
-    (void)bake_sdxl_variant(base_path, clean_loader, stack, req.loras, torch::kCPU);
+    // The job HOLDS the baked bag from here to terminal: the baked variant carries evict priority
+    // 0.10 and was otherwise the first thing out of the pool between this prep and text_encode.
+    std::shared_ptr<ModelBase> master;
+    (void)bake_sdxl_variant(base_path, clean_loader, stack, req.loras, torch::kCPU, &master);
+    hold_for_job(job_id, master);
 }
 
-void Dispatcher::load_checkpoint_for(GenerateParams& req)
+void Dispatcher::load_checkpoint_for(GenerateParams& req, const std::string& job_id)
 {
     std::string model_name = req.model;
     if (model_name.empty()) {
@@ -1648,8 +1672,31 @@ void Dispatcher::load_checkpoint_for(GenerateParams& req)
     auto clean_loader = make_clean_sdxl_loader(base_path, config_.inference_dtype, want_embedded_vae);
     // Warm the CLEAN checkpoint into the host cache — the cold disk read happens HERE, off-GPU on the
     // cpu_load lane; the bake prep's get_or_load(clean) and text_encode's prepare then hit it warm. A
-    // checkpoint already resident makes this an instant cache hit. Discard the handle; the cache holds it.
-    (void)load_sdxl_checkpoint_pooled(base_path, /*bake_sig=*/"", clean_loader);
+    // checkpoint already resident makes this an instant cache hit. The JOB HOLDS the handle from here
+    // to terminal — "the cache holds it" was the assumption that failed under thrash: with only the
+    // pool's reference the bag's use_count was 1 and it was evicted between this prep and text_encode
+    // (sucrose: 0.71 in-lane re-reads per job, 14.5 GPU-h/day of the 5090 on disk).
+    hold_for_job(job_id, load_checkpoint_pooled_master(ModelFamily::SDXL, base_path,
+                                                       /*bake_sig=*/"", clean_loader));
+}
+
+std::shared_ptr<ModelBase> Dispatcher::warm_sdxl_checkpoint_host(const ModelEntry& entry) {
+    // The SAME key a job with no VAE override would produce under: the clean
+    // checkpoint is keyed by base path and the first loader to win fixes
+    // want_embedded_vae, so the warmer must decide it the way load_checkpoint_for
+    // does for an override-less request.
+    const bool want_embedded_vae = config_.vae_sdxl_default.empty();
+    auto clean_loader = make_clean_sdxl_loader(entry.path, config_.inference_dtype, want_embedded_vae);
+    return load_checkpoint_pooled_master(ModelFamily::SDXL, entry.path, /*bake_sig=*/"", clean_loader);
+}
+
+void Dispatcher::fire_status_dirty() {
+    std::function<void()> hook;
+    {
+        std::lock_guard lk(status_dirty_hook_mu_);
+        hook = status_dirty_hook_;
+    }
+    if (hook) hook();   // StatusBroadcaster::notify_dirty: a flag + notify, never blocks
 }
 
 void Dispatcher::wire_pool_eviction() {
@@ -1657,9 +1704,8 @@ void Dispatcher::wire_pool_eviction() {
     // Both roles: a baked variant is a different ModelType from its clean base,
     // so it lives in its own pool bucket and needs its own hook.
     for (ModelRole role : {ModelRole::Checkpoint, ModelRole::Bake}) {
-        ModelCache::system()
-            .pool_for(ModelType{ModelFamily::SDXL, role})
-            .set_on_evict([drop = pipeline_drop_](const ContentKey& k) {
+        auto& pool = ModelCache::system().pool_for(ModelType{ModelFamily::SDXL, role});
+        pool.set_on_evict([drop = pipeline_drop_, this](const ContentKey& k) {
                 drop(std::filesystem::path(k.ref.label));
                 // (The derived-master sweep that used to follow is GONE. It existed because
                 // UnetStore/ClipStore only ever INSERTED, so three immortal
@@ -1668,8 +1714,27 @@ void Dispatcher::wire_pool_eviction() {
                 // inside its budget. Those masters are ordinary pool entries now,
                 // with their own LRU and their own byte charge, so the condition
                 // the sweep corrected for cannot arise.)
+                // Advertise the drop within one frame (warm_models shrinks) and
+                // let the warmer re-check a read that could not fit. This runs
+                // UNDER the pool mutex: both callees are non-blocking enqueues /
+                // take only their own locks (pool mu_ -> warmer mu_ is the one
+                // permitted order; the warmer never calls the pool while locked).
+                fire_status_dirty();
+                warmer_->on_pool_evict(k);
             });
+        // A landed host load flips warm_models on the very next frame instead of
+        // up to 5 s late — the ETA-timed re-offer must not bounce off a stale
+        // "cold" advert. Fires with NO pool lock held (after the latch publish).
+        pool.set_on_insert([this](const ContentKey& k) {
+            fire_status_dirty();
+            warmer_->on_pool_insert(k);
+        });
     }
+    // The bot's map orders the CLEAN checkpoint pool's victims; baked variants
+    // keep their own low priority (wanted_rank answers 0 for a Bake subkind).
+    ModelCache::system()
+        .pool_for(ModelType{ModelFamily::SDXL, ModelRole::Checkpoint})
+        .set_wanted_lookup([this](const ContentKey& k) { return warmer_->wanted_rank(k); });
 }
 
 Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
@@ -1927,6 +1992,20 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         // inline and prep-stage bake paths can't diverge on payloads / embedded-VAE choice).
         SdxlCheckpointLoader clean_loader =
             make_clean_sdxl_loader(base_path, target_dtype, want_embedded_vae);
+        // The job running this stage HOLDS whatever bag it resolves here (the
+        // reactive in-lane path: a probe-time hit that was evicted before the
+        // prep, an old bot's accepted-cold claim, an emergency_release). The
+        // hold is idempotent with the prep's, and it is what keeps the bag from
+        // being re-read between THIS stage and the next one.
+        const std::string holder = stage_load_job_id();
+        auto clean_master = [&]() -> std::shared_ptr<const SDXLCheckpoint> {
+            auto m = load_checkpoint_pooled_master(ModelFamily::SDXL, base_path,
+                                                   /*bake_sig=*/"", clean_loader);
+            if (!m) return nullptr;
+            hold_for_job(holder, m);
+            return std::static_pointer_cast<const SDXLCheckpoint>(
+                static_cast<SdxlCheckpointModel*>(m.get())->checkpoint());
+        };
         if (!req.resolved_loras.empty() && foxburrow::bake_on_gpu()) {
             // GPU-RESIDENT bake: bind the CLEAN checkpoint and stage the stack to be merged W+=Δ straight
             // into the resident device UNet in get_unet, on the DENOISE card (get_unet is lazy — only the
@@ -1935,8 +2014,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             // encode_prompts_only (the content-shared text encoders are NOT baked in place); the pipeline
             // skips the at-output UNet apply via SDXLPipeline::has_pending_bake() so the merged deltas
             // are never doubled.
-            bundle.sdxl_ckpt          = std::static_pointer_cast<const SDXLCheckpoint>(
-                load_sdxl_checkpoint_pooled(base_path, /*bake_sig=*/"", clean_loader));
+            bundle.sdxl_ckpt          = clean_master();
             bundle.pending_bake_stack = req.resolved_loras;
             bundle.pending_bake_sig   = canonical_stack_sig(req.loras);
         } else if (!req.resolved_loras.empty()) {
@@ -1944,12 +2022,13 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             // inline gen the bake runs here on w->device; for a baked-LoRA job the off-GPU prep stage
             // already warmed this EXACT key on the CPU bake lane, so this is a cache hit. Deltas are
             // pre-merged into the variant → the pipeline must NOT re-apply them at-output.
+            std::shared_ptr<ModelBase> baked_master;
             bundle.sdxl_ckpt = bake_sdxl_variant(
-                base_path, clean_loader, req.resolved_loras, req.loras, w->device);
+                base_path, clean_loader, req.resolved_loras, req.loras, w->device, &baked_master);
+            hold_for_job(holder, baked_master);
             req.resolved_loras.clear();
         } else {
-            bundle.sdxl_ckpt = std::static_pointer_cast<const SDXLCheckpoint>(
-                load_sdxl_checkpoint_pooled(base_path, /*bake_sig=*/"", clean_loader));
+            bundle.sdxl_ckpt = clean_master();
         }
     }
     pipe->set_bundle(std::move(bundle));
@@ -2579,11 +2658,22 @@ void Dispatcher::set_demand(const std::map<std::string, int>& depths,
 }
 
 int Dispatcher::demand_for(const std::string& family) const {
-    std::lock_guard<std::mutex> lk(demand_mu_);
-    if (std::chrono::steady_clock::now() - demand_at_ > std::chrono::seconds(5))
-        return 0;   // stale — a disconnected bot must not pin a drain
-    auto it = demand_depths_.find(family);
-    return it == demand_depths_.end() ? 0 : it->second;
+    int depth = 0;
+    {
+        std::lock_guard<std::mutex> lk(demand_mu_);
+        if (std::chrono::steady_clock::now() - demand_at_ <= std::chrono::seconds(5)) {
+            // fresh — a disconnected bot must not pin a drain
+            auto it = demand_depths_.find(family);
+            if (it != demand_depths_.end()) depth = it->second;
+        }
+    }
+    // A live readiness HINT is demand too (owner addendum: the hint is modelled
+    // on the slot-drain path). A job the bot is holding until some card here is
+    // ready for its model must make a card drain toward its family exactly as a
+    // queued job of that family does; hints carry their own ttl, so a bot that
+    // vanishes cannot pin a drain through them either.
+    if (warmer_) depth = std::max(depth, warmer_->hinted_demand(family));
+    return depth;
 }
 
 std::vector<std::string> Dispatcher::demand_models() const {
@@ -2594,6 +2684,22 @@ std::vector<std::string> Dispatcher::demand_models() const {
 }
 
 std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
+    // The per-card openings, aggregated by identical cap-set. Cards whose
+    // opening honours nothing (full for every family, or drained) are absent
+    // from the groups but present in slot_openings() for the readiness advert.
+    std::map<std::vector<std::string>, std::size_t> agg;   // caps-set → count
+    for (const auto& [dev, op] : slot_openings()) {
+        if (op.caps.empty()) continue;
+        ++agg[op.caps];
+    }
+    std::vector<SlotGroup> out;
+    out.reserve(agg.size());
+    for (auto& [caps, count] : agg)
+        out.push_back(SlotGroup{count, caps});
+    return out;
+}
+
+std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
     // ── Per device: is there an opening, and what can it honour? ────────
     // "Opening" = the accept-gated reveal: a card advertises AT MOST ONE
     // slot beyond the jobs already committed to it, so the count walks up
@@ -2623,11 +2729,14 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
     // rule adjusts them globally before aggregation.
     std::map<int, std::vector<std::string>> dev_openings;
     std::map<int, std::size_t>              dev_headroom;
+    std::map<int, std::pair<std::size_t, std::size_t>> dev_lanes;   // dev -> (lanes, free lanes)
 
     for (const auto& [dev, wcount] : workers_on_dev) {
         auto& card = Gpus::instance().card(dev);
         // ACCEPT-GATED REVEAL: one opening iff the card has an idle worker.
-        if (card.committed_jobs().size() >= wcount) continue;
+        const std::size_t committed_n = card.committed_jobs().size();
+        if (committed_n >= wcount) continue;
+        dev_lanes[dev] = {wcount, wcount - committed_n};
 
         // Effective headroom = discounted ceiling less one working set per
         // DISTINCT committed model — the SAME accounting the admission gate
@@ -2847,15 +2956,17 @@ std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
         }
     }
 
-    std::map<std::vector<std::string>, std::size_t> agg;   // caps-set → count
+    std::map<int, Opening> out;
     for (auto& [dev, caps] : dev_openings) {
-        if (caps.empty()) continue;
-        ++agg[caps];
+        Opening op;
+        op.caps           = std::move(caps);
+        op.headroom_bytes = dev_headroom.count(dev) ? dev_headroom[dev] : 0;
+        if (auto it = dev_lanes.find(dev); it != dev_lanes.end()) {
+            op.lanes      = it->second.first;
+            op.lanes_free = it->second.second;
+        }
+        out.emplace(dev, std::move(op));
     }
-    std::vector<SlotGroup> out;
-    out.reserve(agg.size());
-    for (auto& [caps, count] : agg)
-        out.push_back(SlotGroup{count, caps});
     return out;
 }
 

@@ -1246,6 +1246,15 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             auto v = get_or<std::string>(*s, "use_predicted_free_ms", "false");
             c.scheduler.use_predicted_free_ms = (v == "true" || v == "1" || v == "on" || v == "yes");
         }
+        {
+            auto on = [](const std::string& v) {
+                return v == "true" || v == "1" || v == "on" || v == "yes";
+            };
+            c.scheduler.cold_claim_refuse = on(get_or<std::string>(
+                *s, "cold_claim_refuse", c.scheduler.cold_claim_refuse ? "true" : "false"));
+            c.scheduler.host_full_refuse = on(get_or<std::string>(
+                *s, "host_full_refuse", c.scheduler.host_full_refuse ? "true" : "false"));
+        }
         // SLA force budgets (ms): wait at which premium/free forces placement (no premium > 2 min,
         // no free > 5 min by default). Applied to the urgency broker at startup.
         c.scheduler.urgency_premium_budget_ms =

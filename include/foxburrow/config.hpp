@@ -912,6 +912,21 @@ struct SchedulerConfig {
     // here. Advertised as the "cpu_load" slot lane (free = limit − in-flight). 0 → treated as 1.
     int cpu_load_slots = 2;
 
+    // CLAIM-TIME HOST-CACHE GATE (bot-authored cache map + hints, 2026-09-03).
+    //
+    // cold_claim_refuse: honour a claim's `cold_ok=false` (the new bot sends it for SDXL jobs while
+    // it holds the job in its own queue waiting for a warm burrow): a claim whose checkpoint is not
+    // in host RAM is REFUSED with `claim_error code=cold_model retry_after_ms=<measured ETA>` and the
+    // read is kicked in the background — nothing accepted, no slot, no accept pin, no fence commit.
+    // A claim without cold_ok (an older bot) is accepted and prepped exactly as before, so this key
+    // is safe to leave on under any bot. false = always accept (the legacy accept-then-prep path).
+    bool cold_claim_refuse = true;
+    // host_full_refuse: refuse a claim whose checkpoint cannot be admitted to the host pool beside
+    // the masters live jobs hold (`claim_error code=host_full`, 5 s ETA) instead of accepting it and
+    // thrashing the pool between its stages. OFF for the first roll — turn on per host after one
+    // soak; the refusal is logged with the pool's live/evictable sums either way.
+    bool host_full_refuse = false;
+
     // BURROW-LEVEL claim-ahead overprovision — a FLAT per-burrow buffer, NOT per-GPU. This is the extra
     // number of jobs the bot may hold in-flight on this burrow beyond its idle GPUs, so a card never sits
     // idle waiting for the dispatch round-trip to deliver its next job. It is advertised as the

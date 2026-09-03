@@ -21,6 +21,7 @@
 
 #include <thread>
 #include "foxburrow/lora_master.hpp"   // LoraMasterModel — pooled host-only Weights bag
+#include "foxburrow/host_warmer.hpp"   // note_cold_checkpoint_read — the cold-read ETA ring
 
 #include <algorithm>
 #include <chrono>
@@ -962,13 +963,12 @@ std::shared_ptr<UnetModel> UnetStore::get_or_produce(
     return m;
 }
 
-namespace {
 // Bake subkind when a stack is merged in, so the master types as
 // "<family>-bakes" and picks up that type's evict_priority -- the pool's
 // expression of Cache<T>'s `ephemeral=true` (baked variants go before clean).
-ContentKey checkpoint_key(ModelFamily family,
-                          const std::filesystem::path& base_path,
-                          const std::string& bake_sig) {
+ContentKey sdxl_checkpoint_pool_key(ModelFamily family,
+                                    const std::filesystem::path& base_path,
+                                    const std::string& bake_sig) {
     ContentKey k;
     k.ref  = ModelRef{family,
                       bake_sig.empty() ? ModelSubkind::Unknown : ModelSubkind::Bake,
@@ -976,9 +976,19 @@ ContentKey checkpoint_key(ModelFamily family,
     k.hash = payload_hash_of(content_tag(base_path) + ":ckpt:" + bake_sig);
     return k;
 }
-}  // namespace
 
 std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
+    ModelFamily                  family,
+    const std::filesystem::path& base_path,
+    const std::string&           bake_sig,
+    const SdxlCheckpointLoader&  loader)
+{
+    auto master = load_checkpoint_pooled_master(family, base_path, bake_sig, loader);
+    if (!master) return nullptr;
+    return static_cast<SdxlCheckpointModel*>(master.get())->checkpoint();
+}
+
+std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
     ModelFamily                  family,
     const std::filesystem::path& base_path,
     const std::string&           bake_sig,
@@ -988,7 +998,7 @@ std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
     // warm_baked distinguishes them from the VALUE's baked_lora_sig, never from
     // the key, so synthesising a "<stem>#bake=<hex>" label would buy nothing and
     // add a place the wire format could drift.
-    const ContentKey key = checkpoint_key(family, base_path, bake_sig);
+    const ContentKey key = sdxl_checkpoint_pool_key(family, base_path, bake_sig);
 
     auto& pool = ModelCache::system().pool_for(key.type());
 
@@ -1049,7 +1059,20 @@ std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
             if (!miss_scope)
                 cold_scope.emplace(StageKind::LOAD_CHECKPOINT,
                                    base_path.stem().string());
+            const auto t_read0 = std::chrono::steady_clock::now();
             auto ck = loader(std::move(release));
+            // ONE SAMPLE PER REAL READ into the cold-read ETA ring, whoever
+            // triggered it (a job's prep, a claim kick, a map prefetch). The
+            // clean load is the disk read; a bake producer's time is the merge,
+            // so it is not a read sample (its nested clean load records its own).
+            if (bake_sig.empty()) {
+                std::error_code ec2;
+                const auto fb = std::filesystem::file_size(base_path, ec2);
+                note_cold_checkpoint_read(
+                    ec2 ? 0 : static_cast<std::size_t>(fb),
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_read0).count());
+            }
             // DROP THE PRE-COMMIT NOW, before the insert charges the real bytes.
             //
             // The reservation exists to stop two concurrent cold produces from
@@ -1064,8 +1087,7 @@ std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
             hold = ModelPool::HostReservation{};
             return std::make_shared<SdxlCheckpointModel>(key, std::move(ck));
         });
-    if (!master) return nullptr;
-    return static_cast<SdxlCheckpointModel*>(master.get())->checkpoint();
+    return master;
 }
 
 UnetStore& unet_store() {

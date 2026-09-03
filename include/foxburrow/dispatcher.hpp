@@ -36,6 +36,7 @@
 namespace foxburrow {
 
 class Weights;
+class HostWarmer;
 
 // One-job-per-GPU dispatcher.
 //
@@ -112,6 +113,10 @@ public:
         // Flat per-burrow claim-ahead overprovision ([scheduler] overprovision_slots). Advertised as the
         // main_lane overprovision so the bot caps total in-flight at (gpu_count + this). NOT per-GPU.
         int overprovision_slots = 2;
+        // [scheduler] cold_claim_refuse / host_full_refuse — the claim-time host-cache gate's two
+        // switches (live-reloadable; see set_cold_policy). Seeded from the INI at construction.
+        bool cold_claim_refuse = true;
+        bool host_full_refuse  = false;
         c10::ScalarType inference_dtype = c10::kHalf;
 
         // Baked-LoRA (SDXL) knob — mirrored from CachesConfig.
@@ -156,13 +161,36 @@ public:
     // CPU-only resolve + SDXL LoRA host-bake into the SDXLCheckpoint cache, run by the off-GPU bake prep
     // stage (StageRole::Prep) AHEAD of text_encode so the card isn't held Busy during the bake. Warms the
     // SAME cache key prepare_pipeline_for_generate looks up. No-op for non-SDXL / no-LoRA requests.
-    void bake_loras_for(GenerateParams& req);
+    // `job_id` (when given) takes a job-lifetime HOLD on the baked bag (Job::add_hold), so the pool
+    // cannot evict it between the bake prep and the text_encode that consumes it.
+    void bake_loras_for(GenerateParams& req, const std::string& job_id = {});
 
     // CPU-only resolve + clean-checkpoint disk LOAD into the SDXLCheckpoint cache, run by the off-GPU
     // load prep stage (StageRole::Prep) AHEAD of the bake/text_encode for every SDXL job so a COLD disk
     // read isn't held on a Busy card. Warms the SAME base_path key prepare_pipeline_for_generate +
     // bake_loras_for look up. Instant when the checkpoint is already resident; no-op for non-SDXL.
-    void load_checkpoint_for(GenerateParams& req);
+    // `job_id` (when given) takes a job-lifetime HOLD on the clean bag — this is what makes the
+    // "never evict a master a running job holds" rule true between the prep and the GPU stages.
+    void load_checkpoint_for(GenerateParams& req, const std::string& job_id = {});
+
+    // HOST WARMER — the bot's cache map + readiness hints (host_warmer.hpp).
+    HostWarmer& host_warmer() { return *warmer_; }
+    const HostWarmer& host_warmer() const { return *warmer_; }
+    // Background host-warm of ONE clean SDXL checkpoint, keyed exactly as a job with no VAE override
+    // would key it (config_.vae_sdxl_default decides want_embedded_vae) so the produce lands under the
+    // key prepare_pipeline_for_generate / load_checkpoint_for look up. Returns the pool's handle.
+    std::shared_ptr<ModelBase> warm_sdxl_checkpoint_host(const ModelEntry& entry);
+    // Claim-time host-cache gate switches (INI [scheduler], reloadable without a restart).
+    void set_cold_policy(bool cold_claim_refuse, bool host_full_refuse) {
+        cold_claim_refuse_.store(cold_claim_refuse, std::memory_order_relaxed);
+        host_full_refuse_.store(host_full_refuse, std::memory_order_relaxed);
+    }
+    bool cold_claim_refuse() const { return cold_claim_refuse_.load(std::memory_order_relaxed); }
+    bool host_full_refuse()  const { return host_full_refuse_.load(std::memory_order_relaxed); }
+    // Fire the status dirty hook (StatusBroadcaster::notify_dirty) — a landed host load, an
+    // eviction, or a warmer state change must be advertised within one frame, not at the 5 s
+    // heartbeat. Non-blocking enqueue; safe from any thread, including under the pool mutex.
+    void fire_status_dirty();
 
     // Per-GPU status snapshot for the /gpus endpoint.
     struct WorkerStatus {
@@ -375,12 +403,16 @@ private:
     // GPU bake) and bake_loras_for (off-GPU prep bake) so they cannot drift.
     SdxlCheckpointLoader make_clean_sdxl_loader(
         std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae);
+    // `master_out` (optional) receives the pool's handle to the baked bag, for
+    // the job-lifetime hold (Job::add_hold) — the inner Checkpoint pointer the
+    // return value carries does not move the pool's use_count.
     std::shared_ptr<const SDXLCheckpoint> bake_sdxl_variant(
         const std::filesystem::path& base_path,
         SdxlCheckpointLoader clean_loader,
         std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack,
         const std::vector<LoraRequest>& loras,
-        torch::Device bake_dev);
+        torch::Device bake_dev,
+        std::shared_ptr<ModelBase>* master_out = nullptr);
 
     struct Worker {
         // A worker no longer carries a residency handle. It used to take a
@@ -594,6 +626,21 @@ public:
     };
     std::vector<SlotGroup> slot_groups() const;
 
+    // The per-CARD form slot_groups() aggregates from: for every physical card
+    // with an opening, the caps that opening honours (post fit-filter, post
+    // accepted-unplaced trim, post drain rule), its book headroom, and its lane
+    // count / free lanes. This is the readiness advert's input (owner directive
+    // 5): "GPU ready" = a free lane on a card whose resident set already holds
+    // the model, and the caps say whether that lane may run the job's family.
+    // Cards with no opening are absent. Keyed by CUDA ordinal.
+    struct Opening {
+        std::vector<std::string> caps;        // empty = card full for every family (or drained)
+        std::size_t              headroom_bytes = 0;
+        std::size_t              lanes = 0;
+        std::size_t              lanes_free = 0;
+    };
+    std::map<int, Opening> slot_openings() const;
+
     // Bot demand hints (wire v2 `demand`): per-family queued-work depths and
     // the top queued model labels. Drives the drain rule in slot_groups() and
     // the learner's additive recovery. Entries older than ~5 s are ignored.
@@ -696,6 +743,12 @@ private:
     std::map<std::string, int> demand_depths_;
     std::vector<std::string>   demand_models_;
     std::chrono::steady_clock::time_point demand_at_{};
+
+    // The bot's cache map / readiness hints (host_warmer.hpp). Process-lifetime,
+    // constructed after registry_ (it resolves stems through it).
+    std::unique_ptr<HostWarmer> warmer_;
+    std::atomic<bool> cold_claim_refuse_{true};
+    std::atomic<bool> host_full_refuse_{false};
 
     std::atomic<bool> stopping_{false};
 

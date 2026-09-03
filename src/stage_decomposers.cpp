@@ -455,7 +455,7 @@ public:
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         if (auto* disp = dispatcher_for_generate())
-            disp->bake_loras_for(req);   // CPU resolve + host-bake into the SDXLCheckpoint cache
+            disp->bake_loras_for(req, job_id());   // CPU resolve + host-bake; the job HOLDS the baked bag
         set_state(StageState::Done);
     }
 };
@@ -484,7 +484,7 @@ public:
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         if (auto* disp = dispatcher_for_generate())
-            disp->load_checkpoint_for(req);   // CPU resolve + clean-checkpoint disk read into the cache
+            disp->load_checkpoint_for(req, job_id());   // CPU resolve + disk read; the job HOLDS the clean bag
         set_state(StageState::Done);
     }
 };

@@ -48,6 +48,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace foxburrow {
@@ -171,6 +172,10 @@ private:
     std::unordered_map<std::string,
                        std::chrono::steady_clock::time_point> failed_;
     std::unordered_map<std::string, Hint>                hints_;
+    // Map stems the registry does not know (renamed/removed since the bot's
+    // last inventory): skipped by the map walk until the next set_cache_map,
+    // instead of one registry lookup per stem on every scheduler tick.
+    std::unordered_set<std::string>                      map_unknown_;
     std::size_t reads_done_ = 0;
     double      reads_ms_   = 0.0;
     // pump() serialisation (under mu_): one runner, and a flag the runner

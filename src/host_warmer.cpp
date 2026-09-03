@@ -155,6 +155,7 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
         map_order_  = std::move(order);
         rank_of_    = std::move(rank);
         weight_of_  = std::move(weight);
+        map_unknown_.clear();   // a fresh map may name stems the registry has since learned
     }
     pump();
     return ack;
@@ -421,7 +422,8 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
                 if (!inflight_.count(p.stem)) cands.push_back(p);
             if (map_fresh_locked_()) {
                 for (const auto& s : map_order_) {
-                    if (warm_labels.count(s) || inflight_.count(s) || failed_recently_locked_(s)) continue;
+                    if (warm_labels.count(s) || inflight_.count(s) || failed_recently_locked_(s)
+                        || map_unknown_.count(s)) continue;
                     bool queued = false;
                     for (const auto& p : pending_) if (p.stem == s) { queued = true; break; }
                     if (queued) continue;
@@ -439,7 +441,14 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
                 for (auto it = pending_.begin(); it != pending_.end(); ++it)
                     if (it->stem == c.stem) { pending_.erase(it); break; }
             };
-            if (!entry) { drop_pending(); continue; }
+            if (!entry) {
+                // A map stem the registry does not know is skipped until the
+                // next map (set_cache_map clears the set); a pending (job-origin)
+                // entry for an unknown stem is dropped as before.
+                if (c.reason == "map") { std::lock_guard lk(mu_); map_unknown_.insert(c.stem); }
+                drop_pending();
+                continue;
+            }
             if (entry->status == HashStatus::Pending || entry->status == HashStatus::Hashing) {
                 disp_.registry().prioritize(entry->path);
                 continue;   // stays queued; the hasher will get to it

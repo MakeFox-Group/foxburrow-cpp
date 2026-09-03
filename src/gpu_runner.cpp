@@ -838,11 +838,14 @@ void GpuRunner::loop() {
                 // below, never subtracted.
                 const std::int64_t comp_ms =
                     std::max<std::int64_t>(0, wall_ms - load_ms);
-                // vram-wait is an OVERLAY like co-resident, never subtracted:
-                // the meter is fed again as of 2026-08-31 (vmm_space.cpp
-                // wait_for_idle — 54,017 silent 500 ms sleeps in one maltose
-                // boot billed as compute; a 43 s warm text_encode left no
-                // trace). This field is the number that was unmeasurable.
+                // vram-wait is an OVERLAY like co-resident, never subtracted.
+                // Feeders (all via foxburrow::add_stage_vram_wait_ms): the
+                // ladder's immediate-reclaim wall (vmm_space.cpp reclaim_now —
+                // R1 deleted the old wait_for_idle sleeps, whose 54,017 silent
+                // 500 ms naps in one maltose boot billed as compute; a 43 s
+                // warm text_encode left no trace), the peer-commit naps, the
+                // capture-gate wait, and the arena's pending-free event waits.
+                // This field is the number that was unmeasurable.
                 const std::int64_t vram_wait_ms = std::min<std::int64_t>(
                     std::max<std::int64_t>(
                         0, foxburrow::stage_vram_wait_ms() - vram_wait_ms0),

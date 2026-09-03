@@ -139,6 +139,14 @@ private:
     std::int64_t excl_snap_  = 0;   // nested-exclusion counter at ctor
     std::uint64_t h2d_snap_  = 0;   // per-thread H2D byte counter at ctor
     std::int64_t alloc_snap_ = 0;   // stage alloc-overlay ms at ctor
+    // Nested-exclusion snapshots for the ROW OVERLAYS, same idiom as
+    // excl_snap_ for the duration: without them an outer scope's row
+    // re-reported a nested scope's alloc_ms/h2d_bytes across its whole wall
+    // (a row's alloc_ms could exceed its own net duration, and per-job sums
+    // of row overlays double-counted). Benign while nested scopes load
+    // host-side only; exact once any nested scope loads CUDA weights.
+    std::int64_t  excl_alloc_snap_ = 0;   // nested-billed alloc ms at ctor
+    std::uint64_t excl_h2d_snap_   = 0;   // nested-billed H2D bytes at ctor
 };
 
 // RAII scope around a LoRA bake (SDXL host-bake, and the GPU-resident bakes in

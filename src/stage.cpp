@@ -68,6 +68,14 @@ thread_local bool         t_lora_read_gate = false; // gate: only accrue lora-re
 // enclosing scope subtracts the delta across its window from both its row and its
 // t_load_total_ms contribution, so nested work is billed exactly once.
 thread_local std::int64_t t_nested_billed_ms = 0;
+// Overlay twins of t_nested_billed_ms: alloc ms and H2D bytes a NESTED
+// ComponentLoadScope already reported on its own row. The enclosing scope
+// diffs these across its window and subtracts, so each overlay unit lands on
+// exactly one row — previously the outer row re-reported the nested scope's
+// alloc/h2d (a row's alloc_ms could exceed its own net duration). Monotone
+// per thread, snapshot-diffed like t_h2d_bytes; never reset.
+thread_local std::int64_t  t_nested_alloc_ms = 0;
+thread_local std::uint64_t t_nested_h2d      = 0;
 // Per-thread H2D byte counter, fed by PinnedStagingRing::copy_h2d. Monotonic per thread;
 // ComponentLoadScope diffs it across its window for the per-component H2D log line.
 thread_local std::uint64_t t_h2d_bytes = 0;
@@ -278,10 +286,12 @@ LoraBakeScope::~LoraBakeScope() {
 ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)
     : active_(t_load_active), kind_(kind), model_(std::move(model)), start_ms_(0) {
     if (!active_) return;
-    start_ms_   = now_utc_ms();
-    excl_snap_  = t_nested_billed_ms;
-    h2d_snap_   = t_h2d_bytes;
-    alloc_snap_ = t_alloc_ms;
+    start_ms_        = now_utc_ms();
+    excl_snap_       = t_nested_billed_ms;
+    h2d_snap_        = t_h2d_bytes;
+    alloc_snap_      = t_alloc_ms;
+    excl_alloc_snap_ = t_nested_alloc_ms;
+    excl_h2d_snap_   = t_nested_h2d;
     if (EventBus* bus = current_event_bus()) {
         bus->publish(ComponentLoadStarted{t_load_stage_id, t_load_job_id, t_load_gpu_index, kind_});
     }
@@ -322,8 +332,21 @@ ComponentLoadScope::~ComponentLoadScope() {
         // own transfer volume at fill end. The rate is EFFECTIVE (bytes over the scope's net
         // wall, which still includes the disk read / build) — a floor on the link rate, not a
         // link measurement; the pure-copy GB/s lines at the fill sites measure the link itself.
-        const std::uint64_t h2d_b    = t_h2d_bytes - h2d_snap_;
-        const std::int64_t  alloc_ms = t_alloc_ms - alloc_snap_;
+        //
+        // NET OF NESTED ROWS, like the duration: a nested ComponentLoadScope already reported
+        // its own alloc/h2d slice, so this row carries only its own share, and the enclosing
+        // scope is told to exclude ours in turn (nested's share was already accrued by the
+        // nested scopes themselves — same telescoping as t_nested_billed_ms).
+        const std::int64_t nested_alloc =
+            std::clamp<std::int64_t>(t_nested_alloc_ms - excl_alloc_snap_, 0,
+                                     t_alloc_ms - alloc_snap_);
+        const std::uint64_t nested_h2d =
+            std::min<std::uint64_t>(t_nested_h2d - excl_h2d_snap_,
+                                    t_h2d_bytes - h2d_snap_);
+        const std::uint64_t h2d_b    = (t_h2d_bytes - h2d_snap_) - nested_h2d;
+        const std::int64_t  alloc_ms = (t_alloc_ms - alloc_snap_) - nested_alloc;
+        t_nested_alloc_ms += alloc_ms;
+        t_nested_h2d      += h2d_b;
         // LOG IT. This scope published a StageTimingRecord to the EventBus and
         // nothing else, so component loads were invisible in the daemon log --
         // only the `stage X done in Nms` lines showed, and those cover COMPUTE.

@@ -311,11 +311,20 @@ int main(int argc, char** argv) {
                             // unassigned VA either band may still claim.
                             // xband counts CROSSINGS THAT TOOK SOMETHING, not
                             // allocations: harvest_peer_locked_ increments once
-                            // per call that returned a granule, and one alloc()
-                            // can reach both rungs and each rung twice, so the
-                            // ceiling is 4 per allocation. (trim and
-                            // yield_to_driver visit both bands by design and are
-                            // deliberately not counted at all.)
+                            // per call that returned a granule, and a rung
+                            // entry makes up to TWO such calls (a Tier A
+                            // crossing and a Tier B crossing are separate
+                            // since the card-wide-Tier-A reorder). There is NO
+                            // fixed per-allocation ceiling — an earlier
+                            // version claimed 4, which was wrong even then:
+                            // trim_attempts is shared across both rungs, but
+                            // theft refunds hand back up to 4 attempts and a
+                            // productive immediate-reclaim resets the count to
+                            // 0, so a tight-card alloc can legally re-enter
+                            // the rungs many times. Sanity-check xband against
+                            // rung= in this same line, never against allocs=.
+                            // (trim and yield_to_driver visit both bands by
+                            // design and are deliberately not counted at all.)
                             //
                             // "IT MUST BE ~FLAT IN STEADY STATE, AND A CLIMBING
                             // ONE MEANS THE FRONTIER IS MIS-PLACED" IS THE WRONG

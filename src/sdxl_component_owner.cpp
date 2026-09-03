@@ -597,7 +597,10 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
             "CLIP_L weights displaced during load (slot refilled by a "
             "concurrent load) — retriable, reload on retry");
     await_retire(device_.index(), tok_clip_l_);
-    release_clip_handles();
+    // ONLY this encoder's handle. release_clip_handles() here nulled the
+    // SIBLING holder too, invalidating a clip_g reference a caller may
+    // already hold — see release_clip_l_handle's header note.
+    release_clip_l_handle();
   }
 }
 
@@ -661,7 +664,13 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
             "CLIP_G weights displaced during load (slot refilled by a "
             "concurrent load) — retriable, reload on retry");
     await_retire(device_.index(), tok_clip_g_);
-    release_clip_handles();
+    // ONLY this encoder's handle. The old release_clip_handles() nulled
+    // clip_l_ too, and encode_prompts_only had already bound `auto& clip_l
+    // = get_clip_l()` — a successful CLIP-G retry then returned into an
+    // encode against an EMPTY clip_l holder: the 3x-ever "Accessing empty
+    // ModuleHolder" crash right after this very warn line. The batch path
+    // (generate_batch) holds the same reference shape.
+    release_clip_g_handle();
   }
 }
 
@@ -1058,6 +1067,27 @@ void SDXLPipeline::release_clip_handles() {
     clip_l_        = CLIPLEncoder(nullptr);
     clip_g_        = CLIPGEncoder(nullptr);
     clip_l_loaded_ = false;
+    clip_g_loaded_ = false;
+}
+
+// Single-encoder variants for the pin-miss retry paths — see the header:
+// nulling the SIBLING holder there invalidated references the caller had
+// already taken from an earlier get_clip_*() (the "Accessing empty
+// ModuleHolder" crash after "CLIP-G load pin did NOT land"). Same handle
+// discipline as release_clip_handles: pin first (lock order), then holder +
+// flag together under life_->m; tokens kept; factors and slot accounting
+// left alone.
+void SDXLPipeline::release_clip_l_handle() {
+    load_pin_clip_l_ = TenancyPins{};
+    std::lock_guard<std::mutex> _life_lk(life_->m);
+    clip_l_        = CLIPLEncoder(nullptr);
+    clip_l_loaded_ = false;
+}
+
+void SDXLPipeline::release_clip_g_handle() {
+    load_pin_clip_g_ = TenancyPins{};
+    std::lock_guard<std::mutex> _life_lk(life_->m);
+    clip_g_        = CLIPGEncoder(nullptr);
     clip_g_loaded_ = false;
 }
 

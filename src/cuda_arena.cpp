@@ -2555,7 +2555,15 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             }
             if (waits.empty()) break;
             lk.unlock();
+            const auto pw0 = std::chrono::steady_clock::now();
             const bool all_done = bounded_event_wait(waits, 2000);
+            // Billed to the vram-wait overlay: up to 2 x 2000 ms of real
+            // stall on the busiest allocation path, previously invisible
+            // (read as compute with every overlay 0 — the same unmeasurable
+            // class as the 43 s warm text_encode). Called unlocked.
+            fb::notify_idle_wait(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - pw0).count());
             lk.lock();
             (void)drain_pending_locked_(/*block=*/false);
             got = serve();
@@ -2975,6 +2983,9 @@ std::size_t Arena::free_middle() const noexcept {
 
 std::size_t Arena::admissible_from(const VmmSpace::Stats& st) const noexcept {
     if (!carved()) return 0;
+    // NOT band-scoped — a fungible-byte question against the one shared
+    // physical budget, same as admissible_bytes() (the full argument is
+    // there); the caller-supplied snapshot only saves a second stats() walk.
     std::lock_guard<std::mutex> lk(mu_);
     const std::size_t eff_af =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
@@ -3064,6 +3075,9 @@ std::size_t Arena::max_contiguous_bytes(Lifetime lt) const noexcept {
 
 std::size_t Arena::max_admissible_bytes() const noexcept {
     if (!carved()) return 0;
+    // NOT band-scoped — the ceiling is a fungible-byte question against the
+    // one shared physical budget (admissible_bytes() carries the argument;
+    // contiguity, the one non-fungible term, lives in max_contiguous_bytes).
     // NOT space_.stats() — that takes the space's hot lock and walks the
     // granule map, and this sits on the placement path (can_ever_fit is
     // called per candidate per decision; the 2026-08-26 outage note above

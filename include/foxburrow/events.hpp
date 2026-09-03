@@ -423,7 +423,9 @@ struct StageTimingRecord {
                                            // started_at_ms is end−compute, a synthetic start; 0 = same)
     std::int64_t load_ms      = -1;  // component-load ms billed out of this compute row
     std::int64_t overlap_ms   = -1;  // co-resident overlay: ms sharing the card with another job
-    std::int64_t vram_wait_ms = -1;  // overlay: ms blocked waiting for VRAM (never subtracted)
+    std::int64_t vram_wait_ms = -1;  // overlay: ms stalled in the allocator's reclaim/wait paths
+                                     // (immediate reclamation, peer-commit naps, capture-gate and
+                                     // pending-free event waits; never subtracted)
     std::int64_t alloc_ms     = -1;  // overlay: allocator time inside the loads (never subtracted)
     std::uint64_t h2d_bytes   = 0;   // LOAD rows: bytes this load moved host->device (0 = none/unknown)
 };

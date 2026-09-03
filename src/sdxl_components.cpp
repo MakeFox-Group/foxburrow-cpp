@@ -1036,6 +1036,19 @@ std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
 
     auto master = pool.get_or_produce_gated(
         key, [&](ModelPool::GateRelease release) -> std::shared_ptr<ModelBase> {
+            // PROBE-TO-GATE EVICTION WINDOW: the probe above said HIT (no
+            // miss_scope), but the entry was evicted before the gate and THIS
+            // caller is now the producer of a full cold load — without a
+            // scope it billed as stage compute with every overlay 0. Open one
+            // here, covering the produce itself. Residual: a caller in the
+            // same window who is NOT the producer waits on the single-flight
+            // gate unmetered — rarer still (needs the eviction AND a
+            // concurrent producer), and a scope cannot be opened
+            // retroactively around a wait that already happened.
+            std::optional<ComponentLoadScope> cold_scope;
+            if (!miss_scope)
+                cold_scope.emplace(StageKind::LOAD_CHECKPOINT,
+                                   base_path.stem().string());
             auto ck = loader(std::move(release));
             // DROP THE PRE-COMMIT NOW, before the insert charges the real bytes.
             //

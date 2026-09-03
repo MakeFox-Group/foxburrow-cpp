@@ -81,11 +81,18 @@ bool pool_window_claims_stream(int dev, cudaStream_t s) noexcept {
     try {
         std::lock_guard<std::mutex> lk(g_pool_filter_mu);
         if (g_pool_filters[dev].empty()) {
-            // The counter is up but no filter was recorded: a begin/end pair
-            // racing our read. Fall back to the pre-D37-scoping behaviour
-            // rather than under-promoting a genuinely graph-private
-            // allocation.
-            return true;
+            // The caller sampled the counter as non-zero, but counter and
+            // filter list move TOGETHER under this mutex (begin/end), so an
+            // empty list here means the last window has ALREADY CLOSED — the
+            // caller's read simply lost the race. Re-read the counter under
+            // the lock and answer from the truth: promoting on this path
+            // minted one transient as Pool with zero windows open, i.e. a
+            // permanent resident placed among the weights (the old
+            // "conservative" true was conservative about the wrong hazard).
+            // The >0 arm is belt-and-suspenders: it cannot occur while both
+            // mutations share this lock, and if a future edit splits them,
+            // promoting is again the safe answer for a genuinely open window.
+            return g_pool_window[dev].load(std::memory_order_acquire) > 0;
         }
         fns.reserve(g_pool_filters[dev].size());
         for (const auto& w : g_pool_filters[dev]) fns.push_back(w.filter);

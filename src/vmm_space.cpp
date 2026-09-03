@@ -1394,6 +1394,18 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 // need_commit.size() is the ask's TOTAL span, and with a
                 // partially-filled stash from an earlier round that over-
                 // released up to 2.5x again), same derivation as need_g above.
+                //
+                // KNOWN NULL FOR THIS ASK'S OWN ADMISSION, kept deliberately
+                // (r1 audit): at this rung budget_short implies pool < need −
+                // stash, so every released handle was coverable — the pool
+                // term falls by X while need_new rises by exactly X and the
+                // admission sum is provably unchanged. What it buys is for
+                // OTHERS: real bytes to the driver and a smaller sum for
+                // peers whose own need the pool over-covered. It burns one
+                // trim_attempt and MemRelease/MemCreate churn for that; on
+                // the DRIVER rung the same escape is load-bearing (the
+                // driver genuinely needs bytes back). Removing it here is a
+                // separate measured change, not a rider on an audit fix.
                 if (raid_pool((need_new_bytes + gran_ - 1) / gran_)) { ++trim_attempts; continue; }
                 if (reclaim_now()) { trim_attempts = 0; continue; }   // waits do not consume trims
             }

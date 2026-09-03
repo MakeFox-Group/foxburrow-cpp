@@ -183,6 +183,20 @@ public:
     // component during a forward, and that is the correct guard.
     void release_clip_handles();
 
+    // ONE encoder's handle, for the pin-miss retry paths ONLY. get_clip_g's
+    // miss path used to call release_clip_handles(), which nulls BOTH
+    // holders — so a caller that had already bound `auto& clip_l =
+    // get_clip_l()` (encode_prompts_only, the batch path) came back from a
+    // successful CLIP-G retry holding a reference to an EMPTIED clip_l_
+    // that nothing re-fetched: the 3x-ever "Accessing empty ModuleHolder"
+    // crash right after "CLIP-G load pin did NOT land". The retry only
+    // needs the MISSING encoder's module reference dropped (its row must
+    // retire; the sibling's row is a different tenant), so it releases
+    // exactly that one. release_clip_handles() stays the both-encoder
+    // release for scope teardown, where no caller holds a reference.
+    void release_clip_l_handle();
+    void release_clip_g_handle();
+
     // STAGE-LIFETIME HANDLE SCOPE (root-cause D2). The releases below are
     // correct and stay where they are: releasing CLIP before the denoise
     // reservation and the UNet before the decode reservation is what makes

@@ -5176,11 +5176,19 @@ void handle_one_request(
                     // may be internally chopped by churn. Only the second is
                     // fragmentation.
                     j["max_contiguous"] = v.max_contiguous;
-                    // INTRA-BAND fragmentation: free bytes that are not in
-                    // their own band's largest run. Zero on a freshly carved
-                    // card, which admissible-minus-max_contiguous was not -- it
-                    // reported 12800 MiB "fragmented" on an empty 5090, which
-                    // is just the weights band being a separate region.
+                    // COARSE fragmentation figure, and honestly labelled as
+                    // such: under the unified space there is ONE view row, so
+                    // this is (physical budget - va_live) minus the WORKSPACE
+                    // band's largest claimable VA run. Free bytes whose reach
+                    // lives in the durable band (post-eviction) therefore
+                    // count as "fragmented" here even though they are one
+                    // contiguous durable run — the per-band derivation this
+                    // comment used to describe needs per-band rows this view
+                    // no longer carries. Usually masked by the 4x VA reserve
+                    // (the workspace run dwarfs physical free); feeds no
+                    // admission decision; the per-band truth an operator
+                    // needs is in the granule map's first three lines
+                    // (bands[0].blocks).
                     std::size_t frag = 0;
                     for (const auto& b : v.bands) {
                         const std::size_t free_b = b.capacity > b.live

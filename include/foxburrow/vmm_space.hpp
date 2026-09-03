@@ -585,8 +585,10 @@ private:
     // carry the OLDEST stamps on the card and this oldest-first scan
     // cannibalises them first. The retry then re-classifies them as unmapped,
     // need_commit GROWS, and the stash sized from the previous need_commit no
-    // longer covers it — the "refused 76 MiB over, forever" shape, papered
-    // over today by the rung's 256 MiB pooled margin. Measured on maltose
+    // longer covers it — the "refused 76 MiB over, forever" shape, which the
+    // rung's since-deleted 256 MiB pooled margin used to paper over. With the
+    // margin gone this exclusion is the ONLY thing keeping need_commit stable
+    // across the retry: do not weaken it. Measured on maltose
     // 2026-08-28 (boot 21:14, 82,177 rung entries in 124 min): "dev=4 budget
     // self-trim: 177 granule(s) harvested for a 87 MiB ask — 38 released, 11
     // stashed, 128 pooled" — an 87 MiB ask is 44 granules of which only 11
@@ -762,7 +764,10 @@ private:
     // reserved_bytes: physical this space holds from the driver, mapped OR pooled.
     // committed_peak_ alone is NOT that, and reporting it as the peak of a
     // `current` that includes pool_held printed peak < current whenever the pool
-    // was stocked — which the 256 MiB budget-rung margin makes the steady state.
+    // was stocked — which the budget rung's since-deleted 256 MiB margin made
+    // the steady state. The pool is stocked more rarely now (the driver rung's
+    // escapes, and Phase C's from_pool restores), so the broken invariant is
+    // rarer — not gone, which is why this counter stays.
     // A DeviceStats whose peak sits below its own current is a broken invariant.
     // Updated at exactly ONE site (Phase C, under mu_) because that is the only
     // transition that can RAISE the sum; the proof is written at that site.

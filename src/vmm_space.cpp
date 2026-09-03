@@ -777,9 +777,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         // self-trim events grinding 516k granules through release/recommit
         // in four minutes, because an eviction leaves its granules
         // committed-IDLE and every next ask paid the ledger down one ask
-        // at a time). ONE harvest funds the ask plus a 256 MiB pooled
-        // margin, so the ask and its successors remap at one call per
-        // granule instead of create+map.
+        // at a time). ONE harvest funds the whole ask, so the ask remaps at
+        // one call per granule instead of create+map. It no longer funds a
+        // pooled margin for its successors — see the sizing note below.
         //
         // RE-PLACEMENT IS NOT NEW PHYSICAL, so this rung RELEASES only the
         // ledger's genuine excess and never the ask. Proof, from the budget
@@ -859,19 +859,50 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
                 committed_bytes_ + in_flight_bytes_ + pool_.size() * gran_ +
                 stash_outstanding_.load(std::memory_order_relaxed);
             overshoot_g = held > eff ? (held - eff + gran_ - 1) / gran_ : 0;
-            // UNCHANGED, deliberately: the 256 MiB pooled margin is
-            // pre-existing (098f5c8). Re-tuning it is a separate change that
-            // needs its own measurement, not a rider on a release fix.
+            // THE 256 MiB POOLED MARGIN IS DELETED. Its own comment asked for
+            // exactly one thing before it was touched — "re-tuning it is a
+            // separate change that needs its own measurement, not a rider on a
+            // release fix" — so here is the measurement, taken on maltose over
+            // the 2026-09-02 run (boot 09:09, sampled at 19:43, 10.5 h):
             //
-            // Its stated purpose — letting the NEXT ask of this shape find
-            // pool_can_cover >= need_bytes and skip the rung — only holds for
-            // COLD SMALL asks. Measured post-patch, a large ask swallows the
-            // whole margin into the stash instead (glucose, verbatim:
-            // "0 released, 644 stashed of 644 wanted, 0 pooled"), because
-            // stash_want is need_commit.size(). Do not reason about this
-            // margin as if it always survives the harvest that creates it.
-            need_g = (need_new_bytes + gran_ - 1) / gran_ +
-                     (std::size_t(256) << 20) / gran_;
+            //   - 403,457 budget-rung entries. EVERY sampled line reads
+            //     "0 released" and "128 pooled": the margin is 128 of the ~180
+            //     granules an average harvest takes, i.e. ~71% of all harvest
+            //     work, for asks whose own need is a handful of granules
+            //     ("160 granule(s) harvested for a 64 MiB ask — 0 released,
+            //     32 stashed of 32 wanted, 128 pooled").
+            //   - The margin does not survive to be spent. pool= reads 0 MiB
+            //     on 7 of the 9 devices in the same census line that reports
+            //     the rung count, and the fence watchdog logged
+            //     "trim: released 256 MiB pooled + 0 MiB idle" 4,577 times in
+            //     the same window — it releases the margin the rung just
+            //     minted, so the next ask finds pool_can_cover == 0 and pays
+            //     its own rung anyway.
+            //   - The rung rate it was supposed to suppress did not fall:
+            //     ~10.7/s process-wide here against the 11/s this file's own
+            //     comment records from 2026-08-28, before the margin's effect
+            //     could have been felt.
+            //
+            // So it bought nothing and cost two unmaps plus a later map per
+            // margin granule, on the shared driver lock, ~400k times.
+            //
+            // WITHOUT IT THE RUNG STILL CONVERGES IN ONE ROUND, and that is
+            // the property that mattered. Harvesting exactly need_new stashes
+            // exactly need_new (nothing reaches the pool branch), and because
+            // 50c4683 pins the VA window across the retry, need_commit is
+            // unchanged on the retry, so stash_cover grows by precisely the
+            // shortfall and the "need_new_bytes > 0 &&" guard (2f5d3b5)
+            // short-circuits the budget check outright. The margin was never
+            // what made trim -> stash -> retry deterministic; those two were.
+            //
+            // NOT the 64 MiB slack. That is a DIFFERENT constant, removed by
+            // 2f5d3b5 + 50c4683, and the note recording why it existed is
+            // above and stays there. Do not conflate them.
+            //
+            // The DRIVER rung's margin at the other harvest site is NOT
+            // deleted — see the note there. It is not the same constant doing
+            // the same job.
+            need_g = (need_new_bytes + gran_ - 1) / gran_;
         }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
@@ -1266,8 +1297,28 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, End end,
         if (!rung_claim) { ++trim_attempts; continue; }
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
-            // Ask + 256 MiB margin: one storm event buys headroom for the
-            // next ~128 asks instead of every ask paying its own.
+            // THIS MARGIN SURVIVES ITS SIBLING'S DELETION, and the difference
+            // is the disposition, not the size. On the BUDGET rung every
+            // margin granule is POOLED — retained physical that the fence
+            // watchdog then releases, so the rung minted work for nothing
+            // (measured; see the note at that site). Here every granule past
+            // the ask's own need is MemRelease'd, and that release IS the
+            // point: the driver has just refused a MemCreate, and handing it
+            // back only the ask's own footprint returns nothing at all to the
+            // consumer that is actually short.
+            //
+            // Measured in the same maltose window: 54,017 driver-rung entries
+            // whose disposition lines read "281 idle granule(s) harvested
+            // (0 stashed, 281 released)" and "148 ... (16 stashed, 132
+            // released)". The released slice is real give-back under real
+            // foreign pressure, not pool churn. Deleting it on a measurement
+            // taken at the other rung would be the mistake this file's own
+            // comment warns about.
+            //
+            // It is still a guessed constant, and it is still the only
+            // give-back sizing this rung has: the driver reports THAT it
+            // refused, never by how much. Sizing it from a measured deficit
+            // needs a source of that deficit which does not exist yet.
             std::lock_guard<std::mutex> lk(mu_);
             // NO exclusion here (0,0), deliberately: the DRIVER refused. A
             // real shortfall outranks our own latency, so this rung stays

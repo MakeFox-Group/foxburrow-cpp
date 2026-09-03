@@ -183,9 +183,20 @@ public:
     //
     // Released at the single terminal door (set_state into Done/Failed/
     // Cancelled) and by the destructor. Holds are a host-RAM preference for the
-    // job's own working set, never a VRAM pin: emergency_release and explicit
-    // erase still drop the map entry; the bytes then die with the last hold.
+    // job's own working set, never a VRAM pin. The pool's eviction paths
+    // (evict_to_fit_ AND emergency_release) SKIP a held entry — erasing it would
+    // free nothing and buy the holder a second read of the same file — so a held
+    // bag is unevictable for the job's lifetime; only an explicit erase drops the
+    // map entry, and the bytes then die with the last hold. That is why a hold
+    // must be DROPPED the moment the job stops needing the bag (drop_hold): a
+    // CPU-baked LoRA job binds only the baked variant after the bake lands, and
+    // keeping the clean bag held to terminal doubled that job's unevictable host
+    // bytes (~6.5 GiB) for no reader.
     void add_hold(std::shared_ptr<void> h);
+    // Release ONE hold early (same identity test as add_hold's dedup). No-op
+    // when the job never held it. The last reference, if this was it, dies
+    // outside mu_ like the terminal release.
+    void drop_hold(const std::shared_ptr<void>& h);
 
     // Result accessor (for HTTP/WS handler to ship to the client).
     //

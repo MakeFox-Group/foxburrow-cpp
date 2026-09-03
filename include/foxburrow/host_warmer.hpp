@@ -19,8 +19,11 @@
 // What this is NOT: a VRAM pin, a host pin, or a reservation. Everything here
 // is a preference with a lease — past the lease wanted_rank() answers 0 for
 // everything, unstarted map reads are dropped, and the pool is plain
-// priority x LRU again. Warm reads never take the last cpu_load permit
-// (SchedulerDriver::try_begin_warm), so accepted work never waits on a forecast.
+// priority x LRU again. Two classes of read (SchedulerDriver::try_begin_warm):
+// a MAP read is a forecast — it never takes the last cpu_load or loader-gate
+// permit and never evicts a wanted or in-use master; a CLAIM/HINT read serves
+// a job the bot is holding — it competes for permits like an accepted prep and
+// protects only in-use masters (the map orders its victims, it does not veto).
 
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_family.hpp"
@@ -68,6 +71,12 @@ public:
 
     // ---- hints (bot -> burrow, per job) -------------------------------------
     struct HintAck { std::string state; int eta_ms = 0; };
+    // The lease a REFUSED CLAIM registers its read under (hint_id = the job
+    // id). The bot refreshes it with its own hints while it keeps holding the
+    // job (lease/3 cadence); unrefreshed — the job placed elsewhere, or a bot
+    // that lost its cancel — it lapses on its own, so a lost cancel costs at
+    // most this much drain demand.
+    static constexpr int kClaimHintTtlMs = 20000;
     // "Get a GPU ready for <stem>": host-warm it (claim-origin priority) and
     // count it as demand for its family until cancelled or expired.
     // Idempotent: a repeat refreshes the ttl. state: warm | loading | queued |
@@ -89,13 +98,16 @@ public:
     // O(1) pool lookup + two stats; never parks on the produce latch. `kick`:
     // on Cold, queue a read at the front of the FIFO under `reason` ("claim"
     // for a refused claim, "hint" for a readiness hint — a cancelled hint drops
-    // only its own unstarted read) and pump.
+    // only its own unstarted read) and pump. Admission protects only in-use
+    // masters (never the wanted set — see the class comment).
     Probe probe_sdxl(const ModelEntry& entry, bool kick, std::string_view reason = "claim");
 
     // Start background reads while the driver grants warm permits. Safe from
     // any thread; re-entrant-safe (never holds mu_ across a pool or registry
-    // call). Called on every map/hint, on every pool insert/evict, at the end
-    // of each warm, and once per scheduler tick.
+    // call). Called on every map/hint, on every pool insert, and once per
+    // scheduler tick — a finished warm wakes the driver, whose tick chains the
+    // next read (the warm thread itself touches nothing after releasing its
+    // permit, so shutdown's drain cannot pass it mid-call).
     void pump();
     void on_pool_insert(const ContentKey& k);
     void on_pool_evict(const ContentKey& k);

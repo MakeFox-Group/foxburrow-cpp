@@ -640,6 +640,12 @@ public:
         std::size_t              lanes_free = 0;
     };
     std::map<int, Opening> slot_openings() const;
+    // slot_groups() == aggregate_slot_groups(slot_openings()). Exposed so one
+    // status frame computes the openings ONCE and derives both slots_v2 and the
+    // readiness advert from the same evaluation — slot_openings() runs the
+    // planner's fit filter and the drain rule (which logs), and two evaluations
+    // per frame both doubled that cost and could disagree within one frame.
+    static std::vector<SlotGroup> aggregate_slot_groups(const std::map<int, Opening>& openings);
 
     // Bot demand hints (wire v2 `demand`): per-family queued-work depths and
     // the top queued model labels. Drives the drain rule in slot_groups() and

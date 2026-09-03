@@ -516,12 +516,19 @@ fbcache_taylor_order = 1
 # cold_claim_refuse = true
 #
 # host_full_refuse: refuse a claim whose checkpoint cannot be admitted to the
-# SDXL host pool beside the masters live jobs are holding
-# (`claim_error code=host_full`, 5 s ETA) instead of accepting it and re-reading
-# the checkpoint at every stage. Off for the first roll; the situation is logged
-# either way ([host-pool] cannot free host bytes ...). On a host whose pool holds
-# only 3 masters (sucrose cache-2) this turns silent thrash into routed-around
-# refusals — expected, and the reason to size the pool.
+# SDXL host pool beside the masters live jobs are holding — ONLY those; the
+# bot's wanted list orders the pool's victims, it never vetoes a claim
+# (`claim_error code=host_full`, 5 s ETA) instead of accepting it. Off for the
+# first roll; the situation is logged either way ([host-pool] cannot free host
+# bytes ...). WHAT "OFF" COSTS: a job holds its checkpoint bag from claim to
+# terminal and the pool never evicts a held bag (the host-OOM rescue frees
+# nothing from them either), so an accepted claim the pool cannot admit inserts
+# OVER budget. The overshoot is bounded by the distinct bags live claims can
+# hold at once — up to (SDXL lanes + overprovision_slots) bags per burrow; a
+# CPU-baked LoRA job drops its clean-bag hold when the bake lands and keeps only
+# the baked one. On a host whose pool holds fewer bags than that (sucrose
+# cache-2: ~3.7 bags) turn this ON: it turns the overshoot into routed-around
+# refusals, which is what capacity classes are for.
 # host_full_refuse = false
 
 # §S.3.1 use predicted_free_ms for busy-card pricing: price a busy GPU by its real remaining time

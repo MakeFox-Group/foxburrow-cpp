@@ -14,6 +14,7 @@
 #include "foxburrow/pipeline.hpp"        // §7.10.7 generate_params_can_batch (fusion predicate)
 #include "foxburrow/dispatcher.hpp"      // per-GPU batch_max (INI fuse-width cap)
 #include "foxburrow/host_warmer.hpp"     // pump() once per tick: map/hint reads on freed permits
+#include "foxburrow/model_loader_gate.hpp"   // try_begin_warm: a forecast never takes the gate's last permit
 #include "foxburrow/cost_model.hpp"      // §7.8.6 kSdxlUnetSeedBpp (per-sample activation)
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/lora_bake.hpp"       // set_bake_thread_budget (bounded CPU bake lane)
@@ -690,15 +691,28 @@ void SchedulerDriver::stop() {
     runners_.clear();   // joins each runner thread
 }
 
-bool SchedulerDriver::try_begin_warm() {
+bool SchedulerDriver::try_begin_warm(bool job_origin) {
+    // The global loader gate is the disk cap EVERY family's cold read shares
+    // (VLM shards, ComponentModel materialise, taggers, the SDXL pool). The lane
+    // counters alone cannot see those, so both are consulted — see the header.
+    auto& gate = model_loader_gate();
     for (;;) {
         std::size_t warms = warm_in_flight_.load(std::memory_order_acquire);
         const std::size_t loads = load_in_flight_.load(std::memory_order_acquire);
+        const int gate_permits  = std::max(1, gate.permits());
+        const int gate_inflight = gate.inflight();
         bool ok;
-        if (load_lane_limit_ >= 2)
-            ok = loads + warms + 1 < load_lane_limit_;   // leaves >= 1 permit for accepted preps
-        else
-            ok = loads == 0 && warms == 0 && !prep_pending_.load(std::memory_order_acquire);
+        if (job_origin) {
+            // A held job's read: an accepted-prep-class permit (never past the
+            // lane limit) plus a gate permit free right now.
+            ok = loads + warms < load_lane_limit_ && gate_inflight < gate_permits;
+        } else if (load_lane_limit_ >= 2) {
+            ok = loads + warms + 1 < load_lane_limit_          // never the lane's last permit
+              && gate_inflight + 1 < gate_permits;             // never the gate's last permit
+        } else {
+            ok = loads == 0 && warms == 0 && !prep_pending_.load(std::memory_order_acquire)
+              && gate_inflight + 1 < gate_permits;
+        }
         if (!ok) return false;
         if (warm_in_flight_.compare_exchange_weak(warms, warms + 1,
                 std::memory_order_acq_rel, std::memory_order_acquire))

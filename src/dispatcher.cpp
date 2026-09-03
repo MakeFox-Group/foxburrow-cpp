@@ -1583,6 +1583,12 @@ void hold_for_job(const std::string& job_id, const std::shared_ptr<ModelBase>& m
     if (job_id.empty() || !master) return;
     if (auto pj = WorkQueue::instance().get_job(job_id)) pj->add_hold(master);
 }
+// Release one of a job's holds early (Job::drop_hold): the bag is no longer in
+// the job's working set and keeping it held only pins host bytes.
+void drop_hold_for_job(const std::string& job_id, const std::shared_ptr<ModelBase>& master) {
+    if (job_id.empty() || !master) return;
+    if (auto pj = WorkQueue::instance().get_job(job_id)) pj->drop_hold(master);
+}
 }  // namespace
 
 // CPU-only resolve + SDXL LoRA host-bake into the SDXLCheckpoint cache, run by the off-GPU bake prep
@@ -1640,6 +1646,21 @@ void Dispatcher::bake_loras_for(GenerateParams& req, const std::string& job_id)
     std::shared_ptr<ModelBase> master;
     (void)bake_sdxl_variant(base_path, clean_loader, stack, req.loras, torch::kCPU, &master);
     hold_for_job(job_id, master);
+    // The CLEAN bag's hold (taken by the load prep / claim probe) existed to carry the bag from the
+    // disk read to THIS bake. From here text_encode and denoise bind the BAKED variant only —
+    // bake_loras_into_weights shares just the VAE with the clean bag, the UNet/CLIPs are fresh
+    // allocations — so the clean bag is dead weight to this job. Holding it to terminal made every
+    // running LoRA job pin ~6.5 GiB (clean) + ~6.2 GiB (baked) unevictable, doubling the host-pool
+    // overshoot on maltose, where every job is a LoRA job across several lanes per card. Drop it
+    // now; the pool's LRU (and the bot's map) decide whether it stays warm for the next job. The
+    // pool handle is a hit here (the bake just read through it), and get() does not touch the LRU.
+    // The GPU-bake path never runs this prep (the decomposer gates the stage on !bake_on_gpu()),
+    // so a job that binds the clean bag at prepare keeps its hold untouched.
+    if (master && ModelCache::initialised()) {
+        const ContentKey clean_key = sdxl_checkpoint_pool_key(ModelFamily::SDXL, base_path, "");
+        if (auto clean = ModelCache::system().pool_for(clean_key.type()).get(clean_key))
+            drop_hold_for_job(job_id, clean);
+    }
 }
 
 void Dispatcher::load_checkpoint_for(GenerateParams& req, const std::string& job_id)
@@ -2684,11 +2705,16 @@ std::vector<std::string> Dispatcher::demand_models() const {
 }
 
 std::vector<Dispatcher::SlotGroup> Dispatcher::slot_groups() const {
+    return aggregate_slot_groups(slot_openings());
+}
+
+std::vector<Dispatcher::SlotGroup>
+Dispatcher::aggregate_slot_groups(const std::map<int, Opening>& openings) {
     // The per-card openings, aggregated by identical cap-set. Cards whose
     // opening honours nothing (full for every family, or drained) are absent
     // from the groups but present in slot_openings() for the readiness advert.
     std::map<std::vector<std::string>, std::size_t> agg;   // caps-set → count
-    for (const auto& [dev, op] : slot_openings()) {
+    for (const auto& [dev, op] : openings) {
         if (op.caps.empty()) continue;
         ++agg[op.caps];
     }

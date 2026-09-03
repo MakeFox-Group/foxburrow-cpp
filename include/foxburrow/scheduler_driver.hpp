@@ -76,16 +76,31 @@ public:
     std::size_t load_limit()     const { return load_lane_limit_; }
 
     // BACKGROUND HOST WARMS (the bot's cache map / hints), on the SAME disk as
-    // the cpu_load preps but on their OWN counter. Rule: a forecast read never
-    // takes the LAST cpu_load permit — with limit >= 2 it starts only while
-    // loads + warms < limit - 1, with limit 1 only when nothing is loading and
-    // no accepted prep is waiting. The Prep branch keeps reading load_in_flight_
-    // alone, so an accepted job's own sdxl_load never queues behind a forecast
-    // (owner: accepted work never waits); the slot advert counts both so the
-    // bot stops sending cold work to a saturated disk. try_begin_warm() takes a
-    // permit (true) or declines (false); end_warm() releases it — WAKE FIRST,
-    // then decrement, for the same reason the prep threads do.
-    bool        try_begin_warm();
+    // the cpu_load preps but on their OWN counter. Two classes of read:
+    //
+    //   job_origin=false — a MAP read (forecast). Never takes the LAST permit of
+    //     the cpu_load lane (limit >= 2: loads + warms + 1 < limit; limit 1:
+    //     only while nothing loads and no accepted prep waits) AND never the
+    //     last permit of the global loader gate (model_loader_gate: the disk
+    //     cap every family's cold read shares). Both are snapshots, so the
+    //     guarantee is bounded, not absolute: with N gate permits, a forecast
+    //     that took permit N-1 followed by TWO accepted preps parks the second
+    //     prep at the gate for the remainder of ONE read — exactly what three
+    //     accepted preps would do to each other. A forecast never occupies more
+    //     than one permit and never one it was not allowed to take.
+    //   job_origin=true — a CLAIM/HINT read: a real job the bot is holding waits
+    //     on it, so it competes for the lane like an accepted prep (may take
+    //     the last lane permit, never exceeds the limit) and needs a free gate
+    //     permit NOW. Without this a hint read only ever started on an idle
+    //     lane, and under cold-heavy load the read the held job depended on
+    //     never began.
+    //
+    // The Prep branch keeps reading load_in_flight_ alone, so an accepted
+    // job's own sdxl_load is never DEFERRED behind a warm at the lane; the slot
+    // advert counts both so the bot sees a saturated disk. try_begin_warm()
+    // takes a permit (true) or declines (false); end_warm() releases it —
+    // WAKE FIRST, then decrement, for the same reason the prep threads do.
+    bool        try_begin_warm(bool job_origin);
     void        end_warm();
     std::size_t warm_in_flight() const { return warm_in_flight_.load(std::memory_order_relaxed); }
 

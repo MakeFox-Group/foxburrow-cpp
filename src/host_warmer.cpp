@@ -161,6 +161,14 @@ HostWarmer::HintAck HostWarmer::set_hint(const std::string& hint_id, const std::
         return ack;
     }
     if (entry->status != HashStatus::Ready) { ack.state = "failed"; return ack; }
+    if (family_of(entry->kind) != ModelFamily::SDXL) {
+        // Non-SDXL families have no host-only load path today (their masters
+        // are built in-lane), so there is nothing here to get ready — and an
+        // "unsupported" hint must not linger as drain demand for a family the
+        // bot's own `demand` frame already describes. Not registered.
+        ack.state = "unsupported";
+        return ack;
+    }
     const std::string fam(family_to_string(family_of(entry->kind)));
     {
         std::lock_guard lk(mu_);
@@ -168,12 +176,6 @@ HostWarmer::HintAck HostWarmer::set_hint(const std::string& hint_id, const std::
         hints_[hint_id] = Hint{entry->name, fam,
             std::chrono::steady_clock::now()
                 + std::chrono::milliseconds(std::clamp(ttl_ms, 1000, 600000))};
-    }
-    if (family_of(entry->kind) != ModelFamily::SDXL) {
-        // Non-SDXL families have no host-only load path today (their masters
-        // are built in-lane); the hint still counts as drain demand.
-        ack.state = "unsupported";
-        return ack;
     }
     const auto pr = probe_sdxl(*entry, /*kick=*/true, "hint");
     switch (pr.kind) {
@@ -260,13 +262,18 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
         pr.eta_ms = eta_ms_locked_(bytes, 0);
         return pr;
     }
-    // ADMISSION for a kicked read protects the wanted set (a forecast read
-    // never evicts what the bot values more); in-use masters are protected by
-    // can_admit itself. A pool that cannot hold this beside those answers
-    // HostFull and the claim gate turns that into a routed-around refusal.
-    const bool fits = pool.can_admit(bytes, [this](const ContentKey& k) {
-        return wanted_rank(k) > 0;
-    });
+    // ADMISSION for a claim/hint read protects ONLY the masters live jobs hold
+    // (can_admit's own use_count test) — never the bot's wanted set. This
+    // probe answers for a REAL job (a claim, or a job the bot is holding for
+    // this burrow), and the map is a preference: it orders the pool's victims
+    // (evict_to_fit_ takes unwanted entries first, then least-wanted), it does
+    // not veto work. Protecting the wanted set here turned a pool full of idle
+    // wanted masters into a spurious HostFull for every unmapped model. Only
+    // the MAP prefetch in pump() protects the wanted set (a forecast must not
+    // evict what the bot values more than the thing it prefetches). A pool
+    // that cannot hold this beside live jobs' masters answers HostFull and the
+    // claim gate turns that into a routed-around refusal.
+    const bool fits = pool.can_admit(bytes, {});
     if (!fits) { pr.kind = ProbeKind::HostFull; return pr; }
     pr.kind = ProbeKind::Cold;
     {
@@ -281,6 +288,13 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
 void HostWarmer::pump() {
     auto* drv = scheduler_driver_instance();
     if (!drv || !ModelCache::initialised()) return;
+    // IDLE FAST PATH: this runs once per scheduler tick (~20 ms). With nothing
+    // queued and no live map there is nothing to start, so do not take the
+    // pool mutex for the entry snapshot below every tick.
+    {
+        std::lock_guard lk(mu_);
+        if (pending_.empty() && !map_fresh_locked_()) return;
+    }
     // What the SDXL checkpoint pool already holds, by label — one O(entries)
     // snapshot per pump so a fully-warm map costs no per-stem stat() on every
     // scheduler tick (the key probe below needs content_tag = two stats).
@@ -332,17 +346,36 @@ void HostWarmer::pump() {
             const ContentKey key = sdxl_checkpoint_pool_key(ModelFamily::SDXL, entry->path, "");
             auto& pool = ModelCache::system().pool_for(key.type());
             if (pool.get(key) || pool.producing(key)) { drop_pending(); continue; }   // already there
-            const bool fits = pool.can_admit(static_cast<std::size_t>(entry->size_bytes),
-                                             [this](const ContentKey& k) { return wanted_rank(k) > 0; });
+            // ADMISSION. A MAP read (forecast) protects the wanted set: it must
+            // never evict what the bot values more than the thing it prefetches.
+            // A CLAIM/HINT read is on behalf of a real job and protects only the
+            // masters live jobs hold (can_admit's own test) — the map still
+            // ORDERS its victims (unwanted first, then least-wanted), so a held
+            // job's read evicts a forecast, never the reverse. Protecting the
+            // wanted set for job-origin reads deferred them for as long as the
+            // pool stayed full of idle wanted masters — i.e. forever under a
+            // saturated map, which is exactly when the bot is holding jobs.
+            const bool job_origin = c.reason != "map";
+            const bool fits = job_origin
+                ? pool.can_admit(static_cast<std::size_t>(entry->size_bytes), {})
+                : pool.can_admit(static_cast<std::size_t>(entry->size_bytes),
+                                 [this](const ContentKey& k) { return wanted_rank(k) > 0; });
             if (!fits) {
                 // Never warm out of rank order: the map stops at the first
                 // entry that does not fit beside the more-wanted ones. A
                 // claim/hint-origin read waits for an eviction/insert to re-pump.
-                if (c.reason == "map") break;
+                if (!job_origin) break;
                 continue;
             }
-            // NEVER THE LAST cpu_load PERMIT — see SchedulerDriver::try_begin_warm.
-            if (!drv->try_begin_warm()) return;
+            // Permit class by origin — see SchedulerDriver::try_begin_warm: a
+            // forecast never takes the last lane/gate permit; a held job's read
+            // competes like an accepted prep.
+            // No permit of this class right now: stop. `cands` lists every
+            // job-origin read (the pending FIFO) BEFORE the map entries, so a
+            // declined forecast never has a held job's read queued behind it,
+            // and walking the rest of the map would only repeat the same
+            // decline at two stats per entry, every tick.
+            if (!drv->try_begin_warm(job_origin)) return;
             {
                 std::lock_guard lk(mu_);
                 Inflight inf;
@@ -360,6 +393,12 @@ void HostWarmer::pump() {
                 run_warm_(std::move(e), std::move(reason));
             }).detach();
             warm_labels.insert(c.stem);   // do not re-consider it in the next iteration
+            // The read is now in host_cache.loading with its ETA: advertise it
+            // within one frame. The bot's hold logic skips a claim round-trip
+            // to a burrow that is reading (it would only be refused) and sizes
+            // its fan-out on the quoted ETA — both need the start, not just the
+            // landing (which the insert hook already advertises).
+            disp_.fire_status_dirty();
             started = true;
             break;
         }
@@ -401,9 +440,12 @@ void HostWarmer::run_warm_(ModelEntry entry, std::string reason) {
                      ms > 0 ? (static_cast<double>(entry.size_bytes) / (1024.0 * 1024.0)) / (ms / 1000.0) : 0.0,
                      reason);
     // Release the permit (wake first, then decrement — the drain in stop()
-    // gates on the counter), then chain the next read.
+    // gates on the counter). NOTHING after end_warm() touches this object, the
+    // registry or the pool: once the counter drops, stop() may return and
+    // teardown proceed while this detached thread is still running. The next
+    // read is chained by the driver itself — end_warm()'s wake() re-ticks the
+    // scheduler loop, and that tick pumps (SchedulerDriver::loop).
     if (drv) drv->end_warm();
-    pump();
 }
 
 void HostWarmer::on_pool_insert(const ContentKey& k) {

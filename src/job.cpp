@@ -50,11 +50,36 @@ void Job::add_hold(std::shared_ptr<void> h) {
     if (!h) return;
     // A job already terminal takes no new hold: the release ran at set_state and
     // nothing would release a late one until the destructor (reap ttl later).
+    //
+    // The state test runs UNDER mu_, and that ordering is the whole guarantee.
+    // set_state's terminal CAS happens first and release_holds_ then takes mu_;
+    // so either this push lands before release_holds_'s swap (and is released
+    // by it), or mu_ is acquired after that swap and the state read here is
+    // already terminal. Testing the state before taking mu_ left a window in
+    // which a prep thread finishing a read just as the job was cancelled pushed
+    // a hold nobody released until ~Job at reap (~120 s), keeping one bag
+    // unevictable for a dead job.
+    std::lock_guard lk(mu_);
     const JobState cur = state_.load(std::memory_order_acquire);
     if (cur == JobState::Done || cur == JobState::Failed || cur == JobState::Cancelled) return;
-    std::lock_guard lk(mu_);
     for (const auto& e : holds_) if (e == h) return;   // idempotent: prep + probe + prepare all resolve the same bag
     holds_.push_back(std::move(h));
+}
+
+void Job::drop_hold(const std::shared_ptr<void>& h) {
+    if (!h) return;
+    std::shared_ptr<void> gone;
+    {
+        std::lock_guard lk(mu_);
+        for (auto it = holds_.begin(); it != holds_.end(); ++it) {
+            if (*it == h) {
+                gone = std::move(*it);
+                holds_.erase(it);
+                break;
+            }
+        }
+    }
+    // `gone` dies here, outside mu_ (see release_holds_).
 }
 
 void Job::release_holds_() {

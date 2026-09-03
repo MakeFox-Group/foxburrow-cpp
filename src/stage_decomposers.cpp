@@ -3013,6 +3013,16 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        // RELEASE BEFORE RESERVE. The pipeline sheds its just-used text
+        // encoder (~25.9 GiB), both VAEs, and the other engine's warm DiT,
+        // then settles the fences — so the reserve below prices a card that
+        // actually has the room. Run only inside stage_dit_sample (i.e.
+        // after this reserve), the encoder was still a RESIDENT tenant at
+        // reserve time, the backstop hot-veto spared it (idle 0.3 s < 5 s),
+        // and the torch gate counted the job's OWN encoder as an
+        // unreachable 11,388 MiB shortfall — second torch in 27 s, TORCH
+        // COOLDOWN, job bounced (glucose 04:27:01, 0f0d005).
+        pipe->release_for_dit_sample();
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "h3", "dit_sample", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0);

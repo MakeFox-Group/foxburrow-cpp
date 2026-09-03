@@ -1621,29 +1621,26 @@ torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
     return rows.size() == 1 ? rows[0] : torch::cat(rows, 0);
 }
 
-MinimaxH3Pipeline::SampleOut
-MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& geo,
-                                    const torch::Tensor& text_states,
-                                    const torch::Tensor& text_tags,
-                                    const torch::Tensor& cond_rows) {
-    torch::NoGradGuard ng;
-    // Name the DiT this job ACTUALLY samples with: the bundle's primary is the
-    // registry entry the request named (w4a8_mixed, nvfp4, ...). This used to
-    // report h3_dit_path() -- the hard-coded nvfp4 default -- so every
-    // queue_stages DIT_SAMPLE row said "nvfp4" while the job ran w4a8_mixed
-    // (verified against the load path: load_dit reads bundle_.primary).
-    set_stage_model((bundle_.primary ? bundle_.primary.path() : h3_dit_path())
-                        .filename().string());
+void MinimaxH3Pipeline::release_for_dit_sample() {
     // RELEASE THE TEXT ENCODER before the DiT lands. The conditioning tensors
-    // are already in hand (they are this stage's inputs); the encoder will not
-    // run again this job, but its handle keeps the unload hook DECLINING every
-    // eviction — so gemma (~8.8 GiB) sat beside the ~13 GiB DiT on a card that
-    // cannot hold both plus the forward's transients. Measured: solo H3, four
-    // reserve attempts, the reserve's evictor found only declining hooks, the
-    // middle band stayed 21 GiB live, and the DiT forward starved at a 390 MiB
-    // to_dtype. unload_text() existed for exactly this and had NO caller in
-    // the H3 flow. The next job's text_encode restores from the host master —
-    // a pure H2D, exactly what the masters exist for.
+    // are already in hand (they are the sample stage's inputs); the encoder
+    // will not run again this job, but its handle keeps the unload hook
+    // DECLINING every eviction — so gemma (~8.8 GiB) sat beside the ~13 GiB
+    // DiT on a card that cannot hold both plus the forward's transients.
+    // Measured: solo H3, four reserve attempts, the reserve's evictor found
+    // only declining hooks, the middle band stayed 21 GiB live, and the DiT
+    // forward starved at a 390 MiB to_dtype. unload_text() existed for
+    // exactly this and had NO caller in the H3 flow. The next job's
+    // text_encode restores from the host master — a pure H2D, exactly what
+    // the masters exist for.
+    //
+    // ORDER MATTERS: this whole set runs from the stage decomposer BEFORE
+    // reserve_stage_run, not merely before load_dit. The reserve is where
+    // the torch rung lives, and a reserve taken while the job's own
+    // just-used encoder is still resident reads it as a hot-vetoed
+    // shortfall (glucose 04:27:01: second torch in 27 s, TORCH COOLDOWN,
+    // job bounced — the release then freed the exact 25,884 MiB 5 ms
+    // later and the DiT loaded fine).
     unload_text();
     // Same reasoning for the VAEs: the video VAE (~5 GiB) encoded the keyframe
     // stages ago and is not consulted again until the decode AFTER this
@@ -1661,9 +1658,9 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // is running here, so the foreign DiT is idle and its hook grants.
     if (device_.is_cuda())
         Gpus::instance().card(device_.index()).evict_foreign_video_dits("h3_dit");
-    // SETTLE the releases before the load. Their frees are deferred behind
-    // lane-stream events; unsettled, the DiT cannot reuse the space and the
-    // card fills twice (measured: 14,988 MiB pending at this exact point).
+    // SETTLE the releases before the reserve/load. Their frees are deferred
+    // behind lane-stream events; unsettled, the DiT cannot reuse the space and
+    // the card fills twice (measured: 14,988 MiB pending at this exact point).
     // The stream is quiet here — the waits are near-free.
     if (device_.is_cuda()) {
         if (auto* card = Gpus::instance().card(device_.index()).arena();
@@ -1676,6 +1673,27 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                          settled >> 20, card->occupancy());
         }
     }
+}
+
+MinimaxH3Pipeline::SampleOut
+MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& geo,
+                                    const torch::Tensor& text_states,
+                                    const torch::Tensor& text_tags,
+                                    const torch::Tensor& cond_rows) {
+    torch::NoGradGuard ng;
+    // Name the DiT this job ACTUALLY samples with: the bundle's primary is the
+    // registry entry the request named (w4a8_mixed, nvfp4, ...). This used to
+    // report h3_dit_path() -- the hard-coded nvfp4 default -- so every
+    // queue_stages DIT_SAMPLE row said "nvfp4" while the job ran w4a8_mixed
+    // (verified against the load path: load_dit reads bundle_.primary).
+    set_stage_model((bundle_.primary ? bundle_.primary.path() : h3_dit_path())
+                        .filename().string());
+    // Pre-sample releases + settle. Normally already ran in the decomposer
+    // BEFORE the stage reserve (see release_for_dit_sample's header comment
+    // — running it only here handed the reserve a card still carrying the
+    // job's own 25.9 GiB text encoder, hot-vetoed, and torched it); kept
+    // here too, idempotently, so any future direct caller stays correct.
+    release_for_dit_sample();
     auto& dit = load_dit(req);
     const auto _pin = Gpus::instance().card(device_.index()).pin(
         h3_active({dit_token_}));

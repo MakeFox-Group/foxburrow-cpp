@@ -132,6 +132,17 @@ public:
     torch::Tensor stage_image_encode(const GenerateParams& req, const Geometry& geo);
 
     struct SampleOut { torch::Tensor video, audio; };
+    // The pre-sample release set — text encoder, both VAEs, the other video
+    // engine's warm DiT — plus a full fence settle, hoisted out of
+    // stage_dit_sample so the STAGE DECOMPOSER can run it BEFORE the
+    // framework's reserve_stage_run. Run after, the ~25.9 GiB just-used text
+    // encoder was still a RESIDENT tenant at the dit_sample reserve, the
+    // backstop hot-veto spared it (idle 0.3 s < 5 s), and the torch gate read
+    // the job's OWN encoder as an unreachable shortfall — second torch in
+    // 27 s, TORCH COOLDOWN, job bounced (glucose 04:27:01, 0f0d005), while
+    // the release that would have freed it ran 5 ms later. Idempotent: the
+    // second call inside stage_dit_sample unloads nothing and settles 0.
+    void release_for_dit_sample();
     SampleOut stage_dit_sample(const GenerateParams& req, const Geometry& geo,
                                const torch::Tensor& text_states,
                                const torch::Tensor& text_tags,

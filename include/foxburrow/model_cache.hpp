@@ -107,6 +107,13 @@ public:
     // whole multi-GiB read).
     [[nodiscard]] bool producing(const ContentKey&) const;
 
+    // Every key with a produce in flight right now (the single-flight latches),
+    // for the host_cache.loading advert: a job's own load prep or a reactive
+    // in-lane load is a read that has STARTED on this host exactly like one the
+    // warmer began, and the bot's hold logic keys "some asked burrow is reading"
+    // on that list. O(in-flight) under mu_; never parks on a latch.
+    [[nodiscard]] std::vector<ContentKey> producing_keys() const;
+
     // Bot-authored retention PREFERENCE (the cache map). Returns 0 = not wanted,
     // else the map rank (1 = most wanted). Consulted by evict_to_fit_: unwanted
     // entries are victims first; wanted ones go least-wanted-first only when

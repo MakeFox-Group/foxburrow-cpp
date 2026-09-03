@@ -634,6 +634,30 @@ void HostWarmer::on_pool_evict(const ContentKey&) {
 }
 
 nlohmann::json HostWarmer::snapshot_json() const {
+    // READS A JOB OWNS. The SDXL checkpoint pool's single-flight latch is in
+    // flight for a job's own load prep (an accepted-cold claim — an old bot, or
+    // the bot's force backstop) and for a reactive in-lane load, neither of
+    // which this warmer started — yet each is a clean-bag read that has
+    // STARTED on this host, and the bot's hold logic keys "some asked burrow
+    // is reading" on loading[] (a hinted burrow whose read is another job's
+    // prep acked "loading" and then showed nothing here, so the bot's
+    // idle-burrow rule asked a second burrow for the same file). Listed as
+    // reason "prep", deduped against the warmer's own reads (pool produces
+    // too) under mu_ below. Clean bags only, like everything else here.
+    // Resolved OUTSIDE mu_: the pool and the registry are never taken under it.
+    struct Producing { std::string stem; std::size_t bytes; };
+    std::vector<Producing> producing;
+    if (ModelCache::initialised()) {
+        auto& pool = ModelCache::system().pool_for(
+            ModelType{ModelFamily::SDXL, ModelRole::Checkpoint});
+        for (const auto& k : pool.producing_keys()) {
+            if (k.ref.family != ModelFamily::SDXL || k.ref.subkind != ModelSubkind::Unknown) continue;
+            std::size_t bytes = 0;
+            if (auto entry = disp_.registry().find_checkpoint(k.ref.label))
+                bytes = static_cast<std::size_t>(entry->size_bytes);
+            producing.push_back(Producing{k.ref.label, bytes});
+        }
+    }
     nlohmann::json out;
     {
         std::lock_guard lk(mu_);
@@ -649,6 +673,16 @@ nlohmann::json HostWarmer::snapshot_json() const {
             const double elapsed = std::chrono::duration<double, std::milli>(now - inf.started).count();
             const int total = inf.eta_ms > 0 ? inf.eta_ms : eta_ms_locked_(inf.bytes, 0);
             e["eta_ms"] = total > 0 ? std::max(500, static_cast<int>(total - elapsed)) : 0;
+            loading.push_back(std::move(e));
+        }
+        for (const auto& p : producing) {
+            if (inflight_.count(p.stem)) continue;   // the warmer's own read, listed above
+            nlohmann::json e;
+            e["model"]  = p.stem;
+            e["reason"] = "prep";
+            // The produce's start is not known here: quote the full read (the
+            // same answer probe_sdxl gives for a latch another thread owns).
+            e["eta_ms"] = eta_ms_locked_(p.bytes, 0);
             loading.push_back(std::move(e));
         }
         out["loading"] = std::move(loading);

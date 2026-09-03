@@ -45,6 +45,14 @@ bool ModelPool::producing(const ContentKey& k) const {
     return inflight_.count(k) > 0;
 }
 
+std::vector<ContentKey> ModelPool::producing_keys() const {
+    std::lock_guard lk(mu_);
+    std::vector<ContentKey> out;
+    out.reserve(inflight_.size());
+    for (const auto& [k, latch] : inflight_) { (void)latch; out.push_back(k); }
+    return out;
+}
+
 std::shared_ptr<ModelBase> ModelPool::get(const ContentKey& k) const {
     std::lock_guard lk(mu_);
     auto it = map_.find(k);

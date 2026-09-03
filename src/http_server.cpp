@@ -1827,11 +1827,15 @@ void ws_handle_claim(WSSession& session,
             //                      it on a burrow that is already warm first.
             //                      cold_ok absent/true (an older bot, or the bot's
             //                      force backstop): accept and prep as before.
-            //   HostFull        -> the pool cannot hold this beside live jobs'
-            //                      masters (ONLY those — the bot's wanted set orders
-            //                      victims, it never vetoes a claim): refuse
-            //                      (host_full, 5 s) when [scheduler] host_full_refuse
-            //                      is on; logged either way.
+            //   HostFull        -> ACCEPT (owner ruling 2026-09-03: a burrow never
+            //                      refuses a claim it is structurally capable of).
+            //                      The prep's own read drives evict_to_fit_, which
+            //                      takes victims in the bot's cache-map order
+            //                      (unwanted first, then least-wanted) and
+            //                      over-budgets by at most this job's own bag when
+            //                      everything left is held. Logged, so the pressure
+            //                      stays visible — the bot relieves it with its map
+            //                      and its dispatch, never by being refused.
             //   FailedRecently  -> accept: the prep fails with the REAL error and
             //                      the bot terminalizes through the class map,
             //                      instead of an ETA loop hiding a broken file.
@@ -1862,17 +1866,12 @@ void ws_handle_claim(WSSession& session,
                     // refusal left the bot believing it live (no drain demand
                     // here until its lease/3 refresh re-registered it).
                     hint_burrow_taking_job = true;
-                    auto host_full = [&]() -> bool {   // true = refused (reply sent)
+                    auto note_host_full = [&]() {      // never refuses — logs only
                         spdlog::warn("[claim] job {} host_full: pool cannot admit '{}' ({} MiB) "
-                                     "beside the masters live jobs hold{}", job_id, p.model,
-                                     entry->size_bytes >> 20,
-                                     dispatcher.host_full_refuse() ? " — refusing" : " — accepting (host_full_refuse=false)");
-                        if (!dispatcher.host_full_refuse()) return false;
-                        err("host_full",
-                            "host pool cannot hold '" + p.model + "' beside the checkpoints "
-                            "running jobs hold on this burrow",
-                            /*retry_after_ms=*/5000);
-                        return true;
+                                     "beside the masters live jobs hold — ACCEPTING; the prep's "
+                                     "read evicts in the bot's cache-map order and the insert "
+                                     "over-budgets by this job's own bag",
+                                     job_id, p.model, entry->size_bytes >> 20);
                     };
                     switch (pr.kind) {
                         case PK::Warm:
@@ -1899,10 +1898,14 @@ void ws_handle_claim(WSSession& session,
                                 // did not (a peer's reservation landed in between): a
                                 // read that CANNOT start here. A cold_model refusal
                                 // would tell the bot to wait on it and cool the pair
-                                // for an ETA nothing will meet. host_full takes the
-                                // HostFull policy below; a recent failure is accepted
-                                // so the prep fails with the real error class.
-                                if (hk.state == "host_full") { if (host_full()) return; break; }
+                                // for an ETA nothing will meet — the WARMER's read
+                                // cannot begin, and no eviction order changes that.
+                                // So host_full is ACCEPTED: the accepted job's own
+                                // prep reads it and the pool makes room for that bag
+                                // (evict_to_fit_, bot's map order). A recent failure
+                                // is accepted too, so the prep fails with the real
+                                // error class.
+                                if (hk.state == "host_full") { note_host_full(); break; }
                                 if (hk.state == "failed") break;
                                 const int eta = hk.eta_ms > 0 ? hk.eta_ms : pr.eta_ms;
                                 spdlog::info("[claim] job {} refused cold_model: '{}' not in host RAM "
@@ -1922,7 +1925,7 @@ void ws_handle_claim(WSSession& session,
                             }
                             break;
                         case PK::HostFull:
-                            if (host_full()) return;
+                            note_host_full();
                             break;
                         case PK::FailedRecently:
                         case PK::Unsupported:
@@ -4447,6 +4450,11 @@ void handle_one_request(
                         // this set instead of provoking unknown_command. An
                         // older daemon has no `features`; the bot then sends
                         // no cache_map/hint and never sets cold_ok.
+                        // "host_full" advertises the HINT ACK STATE, not a
+                        // refusal: since 2026-09-03 no claim is ever refused
+                        // host_full. It stays in the set because the ack still
+                        // speaks it, and because removing a string a fielded
+                        // bot may gate on buys nothing.
                         {
                             nlohmann::json feats = nlohmann::json::array(
                                 {"cache_map", "host_full", "host_cache", "readiness"});

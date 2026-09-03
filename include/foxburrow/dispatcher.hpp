@@ -113,10 +113,10 @@ public:
         // Flat per-burrow claim-ahead overprovision ([scheduler] overprovision_slots). Advertised as the
         // main_lane overprovision so the bot caps total in-flight at (gpu_count + this). NOT per-GPU.
         int overprovision_slots = 2;
-        // [scheduler] cold_claim_refuse / host_full_refuse — the claim-time host-cache gate's two
-        // switches (live-reloadable; see set_cold_policy). Seeded from the INI at construction.
+        // [scheduler] cold_claim_refuse — the claim-time host-cache gate's ONE switch
+        // (live-reloadable; see set_cold_policy). Seeded from the INI at construction. There is no
+        // host-full switch: a burrow never refuses a claim it is structurally capable of.
         bool cold_claim_refuse = true;
-        bool host_full_refuse  = false;
         c10::ScalarType inference_dtype = c10::kHalf;
 
         // Baked-LoRA (SDXL) knob — mirrored from CachesConfig.
@@ -180,13 +180,11 @@ public:
     // would key it (config_.vae_sdxl_default decides want_embedded_vae) so the produce lands under the
     // key prepare_pipeline_for_generate / load_checkpoint_for look up. Returns the pool's handle.
     std::shared_ptr<ModelBase> warm_sdxl_checkpoint_host(const ModelEntry& entry);
-    // Claim-time host-cache gate switches (INI [scheduler], reloadable without a restart).
-    void set_cold_policy(bool cold_claim_refuse, bool host_full_refuse) {
+    // Claim-time host-cache gate switch (INI [scheduler], reloadable without a restart).
+    void set_cold_policy(bool cold_claim_refuse) {
         cold_claim_refuse_.store(cold_claim_refuse, std::memory_order_relaxed);
-        host_full_refuse_.store(host_full_refuse, std::memory_order_relaxed);
     }
     bool cold_claim_refuse() const { return cold_claim_refuse_.load(std::memory_order_relaxed); }
-    bool host_full_refuse()  const { return host_full_refuse_.load(std::memory_order_relaxed); }
     // Fire the status dirty hook (StatusBroadcaster::notify_dirty) — a landed host load, an
     // eviction, or a warmer state change must be advertised within one frame, not at the 5 s
     // heartbeat. Non-blocking enqueue; safe from any thread, including under the pool mutex.
@@ -754,7 +752,6 @@ private:
     // constructed after registry_ (it resolves stems through it).
     std::unique_ptr<HostWarmer> warmer_;
     std::atomic<bool> cold_claim_refuse_{true};
-    std::atomic<bool> host_full_refuse_{false};
 
     std::atomic<bool> stopping_{false};
 

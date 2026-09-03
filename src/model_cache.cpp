@@ -331,9 +331,10 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
                 spdlog::warn("[host-pool] cannot free host bytes: {} master(s) skipped "
                              "because running jobs still hold them ({} more declined a "
                              "device release). The pool is oversubscribed by concurrent "
-                             "jobs — the claim-time can_admit() term refuses this when "
-                             "[scheduler] host_full_refuse is on; a reactive (accepted) "
-                             "load still overshoots here.",
+                             "jobs and this insert proceeds OVER budget by the accepted "
+                             "job's own bag — by design: a burrow never refuses work it "
+                             "can run. The bot's cache map and its dispatch are what "
+                             "relieve this.",
                              in_use_skipped, declined_skipped);
             else if (declined_skipped > 0)
                 spdlog::warn("[host-pool] cannot free host bytes: all {} remaining "

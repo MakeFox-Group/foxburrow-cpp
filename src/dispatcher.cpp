@@ -151,7 +151,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // built right after it. The pools it warms into exist only after
     // ModelCache::init(); every pool touch inside it is guarded on that.
     warmer_ = std::make_unique<HostWarmer>(*this);
-    set_cold_policy(config_.cold_claim_refuse, config_.host_full_refuse);
+    set_cold_policy(config_.cold_claim_refuse);
     registry_->start();
 
     // Publish upscaler dirs to the process-global cache. Lazy-load on demand.
@@ -1755,11 +1755,18 @@ void Dispatcher::wire_pool_eviction() {
             fire_status_dirty();
         });
     }
-    // The bot's map orders the CLEAN checkpoint pool's victims; baked variants
-    // keep their own low priority (wanted_rank answers 0 for a Bake subkind).
-    ModelCache::system()
-        .pool_for(ModelType{ModelFamily::SDXL, ModelRole::Checkpoint})
-        .set_wanted_lookup([this](const ContentKey& k) { return warmer_->wanted_rank(k); });
+    // The bot's map orders EVERY pool's victims. Video families master in their own
+    // [cache-N] pool (a type masters in exactly one pool and is never evicted by
+    // another's traffic), and the owner ruling makes the bot's rank authoritative
+    // there too: the DiT/TE/VAE masters carry the checkpoint stem as their label
+    // (stage_decomposers LtxStageDecomposer / MinimaxH3StageDecomposer), so a
+    // ranked video stem protects the durable base while a LoRA'd DiT variant
+    // (label + "#lora:...") stays rank 0 and goes first. Baked variants keep their
+    // own low priority (wanted_rank answers 0 for a Bake subkind). A pool the map
+    // names nothing in sees rank 0 for every entry — evict_to_fit_'s pass 1 only,
+    // i.e. exactly the pre-map single scan — so this is inert until the bot ranks.
+    for (auto* pool : ModelCache::system().pools())
+        pool->set_wanted_lookup([this](const ContentKey& k) { return warmer_->wanted_rank(k); });
 }
 
 Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,

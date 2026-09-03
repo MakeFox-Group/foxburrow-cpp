@@ -921,11 +921,10 @@ struct SchedulerConfig {
     // A claim without cold_ok (an older bot) is accepted and prepped exactly as before, so this key
     // is safe to leave on under any bot. false = always accept (the legacy accept-then-prep path).
     bool cold_claim_refuse = true;
-    // host_full_refuse: refuse a claim whose checkpoint cannot be admitted to the host pool beside
-    // the masters live jobs hold (`claim_error code=host_full`, 5 s ETA) instead of accepting it and
-    // thrashing the pool between its stages. OFF for the first roll — turn on per host after one
-    // soak; the refusal is logged with the pool's live/evictable sums either way.
-    bool host_full_refuse = false;
+    // There is NO host-full switch (owner ruling 2026-09-03). A burrow always accepts a claim it is
+    // structurally capable of; when the host pool is full it evicts in the bot's cache-map order
+    // (HostWarmer::wanted_rank) and over-budgets by at most the accepted job's own bag. The bot
+    // steers demand with its map and its dispatch, never by being refused.
 
     // BURROW-LEVEL claim-ahead overprovision — a FLAT per-burrow buffer, NOT per-GPU. This is the extra
     // number of jobs the bot may hold in-flight on this burrow beyond its idle GPUs, so a card never sits

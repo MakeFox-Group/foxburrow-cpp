@@ -1298,10 +1298,19 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
         // bump() returns nullopt for a block that outgrows its entry and
         // that region falls back to a band.
         if (r.depth() < depth) {
-            spdlog::warn("[fb-ring] dev={} key=0x{:x} exists at depth {} < "
-                         "requested {} — NOT adopted (ownerless leftover); "
-                         "caller falls back to band streaming",
-                         device_, key, r.depth(), depth);
+            // RATE-LIMITED (audit r6): the prefetcher re-claims the ring per
+            // BLOCK, so a standing leftover repeats this refusal for every
+            // streamed block of every job of the layout — one line per block
+            // is log spam in exactly the wedged regime the operator is
+            // reading the log in.
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 8 || (k & 0xFFu) == 0)
+                spdlog::warn("[fb-ring] dev={} key=0x{:x} exists at depth {} < "
+                             "requested {} — NOT adopted (ownerless leftover); "
+                             "caller falls back to band streaming "
+                             "(occurrence {})",
+                             device_, key, r.depth(), depth, k + 1);
             return false;
         }
         // Idempotent, but adopt a tenant if this call supplies one and the ring
@@ -1345,11 +1354,32 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
         if (r.key() != key) continue;
         // Another lane carved this ring while the lock was down. Keep
         // theirs; give ours back (unpinned — it never was).
+        //
+        // SAME DEPTH GUARD AS THE FIRST LOOP (audit r6): the winner's depth
+        // is ITS caller's headroom-derived ask, which can differ from ours —
+        // two lanes configuring one layout race exactly this window, and
+        // adopting a shallower winner here re-opens the entry-reuse tear
+        // (fill overwrites an entry the forward's in-flight window is still
+        // reading) that the first loop's refusal closes. Decide and adopt
+        // the tenant NOW, while the reference is valid: rings_ is a vector
+        // and the unlock below lets a peer emplace (reallocate) or release
+        // (compact) it, so `r` must not be touched after the gap.
+        const std::uint32_t theirs = r.depth();
+        const bool too_shallow = theirs < depth;
+        if (!too_shallow && r.tenant().empty() && !tenant.empty())
+            r.set_tenant(tenant);
         Span mine = *got.span;
         lk.unlock();
         (void)space_.release_span(mine);
         lk.lock();
-        if (r.tenant().empty() && !tenant.empty()) r.set_tenant(tenant);
+        if (too_shallow) {
+            spdlog::warn("[fb-ring] dev={} key=0x{:x} raced a peer carve that "
+                         "won at depth {} < requested {} — ours released, "
+                         "theirs NOT adopted; caller falls back to band "
+                         "streaming",
+                         device_, key, theirs, depth);
+            return false;
+        }
         return true;
     }
     auto span = got.span;

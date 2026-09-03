@@ -184,6 +184,7 @@ std::size_t torch_card(int dev, const JobId& own_job,
             if (cudaEventRecord(e, s) != cudaSuccess) {
                 cudaGetLastError();
                 (void)cudaEventDestroy(e);
+                cudaGetLastError();   // a failing destroy latches too
                 continue;
             }
             evs.push_back(e);
@@ -218,6 +219,12 @@ std::size_t torch_card(int dev, const JobId& own_job,
             if (timed_out) break;
         }
         for (cudaEvent_t e : evs) (void)cudaEventDestroy(e);
+        // A failing destroy (likely here of all places — this runs right
+        // after peer kills on a card in trouble) latches the thread's sticky
+        // error; the very next thing this thread does is run the stage's
+        // forward, whose post-launch checks must not inherit it. Same rule
+        // as the arena/prefetcher destroy arms.
+        cudaGetLastError();
         if (prev >= 0 && prev != dev && cudaSetDevice(prev) != cudaSuccess)
             cudaGetLastError();
         if (timed_out)

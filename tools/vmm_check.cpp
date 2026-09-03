@@ -619,6 +619,62 @@ bool case6(int dev) {
     return true;
 }
 
+// case 6v: A FENCE TRIM MAY NOT CASH A WHOLE VACATED SLOT FOR A SMALL DEFICIT.
+//
+// harvest_idle_locked_'s Tier B takes a vacant span WHOLE, which is the right
+// trade at the budget rung (that caller POOLS the surplus, so a condemned slot
+// becomes remap fuel). trim(), the driver rung's margin and yield_to_driver
+// MemRelease the surplus instead, and there the same rule is a driver-call
+// amplifier: a 64 MiB fence deficit taking a 512 MiB vacancy issues its unmaps
+// and releases under the shared driver lock and buys the same again in
+// MemCreate+MemMap to re-fill — the amplification this whole design exists to
+// remove — and blows straight through min_retain, whose entire purpose is to
+// stop a trim eating a job's warm set mid-job.
+//
+// Both legs FAIL on a binary where Tier B overshoots at a releasing consumer.
+bool case6v(int dev) {
+    std::printf("case 6v: trim vs a vacancy — deficit-sized, min_retain honoured\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    auto r1 = sp.alloc(std::size_t(512) << 20, fb::VmmSpace::Band::durable);
+    if (r1.fail != fb::VmmSpace::Fail::ok) { check(false, "slot carve"); return false; }
+    const fb::Span slot = *r1.span;
+    check(sp.idle_span(slot), "slot vacated");
+    const auto st0 = sp.stats();
+    // Tier A is empty by construction here: every idle granule on the card is
+    // covered by this vacancy, so the trim MUST go through Tier B.
+    check(st0.committed_durable >= (std::size_t(512) << 20),
+          "the vacancy is the only backing on the card");
+
+    // Leg 1: a SMALL deficit takes the deficit, not the slot.
+    auto rep = sp.trim(0, std::size_t(64) << 20, 0);
+    const auto st1 = sp.stats();
+    check(rep.bytes_unmapped <= (std::size_t(64) << 20) + sp.granule(),
+          "a 64 MiB fence deficit released 64 MiB, not the whole slot (" +
+              std::to_string(rep.bytes_unmapped >> 20) + "MiB)");
+    check(st1.committed_durable > 0,
+          "the vacated slot was not destroyed wholesale for a 64 MiB ask");
+    check(st1.vacant_backed == 0,
+          "a partially harvested vacancy credits ZERO reclaimable bytes");
+
+    // Leg 2: min_retain is a floor Tier B may not step over.
+    const std::size_t retain = std::size_t(256) << 20;
+    (void)sp.trim(0, std::size_t(512) << 20, retain);
+    const auto st2 = sp.stats();
+    check(st2.committed + sp.granule() >= retain,
+          "min_retain survived a trim that wanted far more (" +
+              std::to_string(st2.committed >> 20) + "MiB vs retain " +
+              std::to_string(retain >> 20) + "MiB)");
+
+    sp.release_span(slot);
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
 // case 10 subset: quarantine freeze + abandon issues zero driver calls.
 bool case10(int dev) {
     std::printf("case 10: quarantine freeze + state-only abandon\n");
@@ -882,6 +938,7 @@ int main(int argc, char** argv) {
         ok &= case1(dev);
         ok &= case2(dev);
         ok &= case6(dev);
+        ok &= case6v(dev);
         ok &= case10(dev);
         ok &= case11(dev);
     }

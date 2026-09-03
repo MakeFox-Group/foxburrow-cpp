@@ -145,6 +145,8 @@ private:
     // (a row's alloc_ms could exceed its own net duration, and per-job sums
     // of row overlays double-counted). Benign while nested scopes load
     // host-side only; exact once any nested scope loads CUDA weights.
+    // LoraBakeScope feeds the SAME twins (see its note), so a resident
+    // bake's window is excluded from the enclosing row's overlays too.
     std::int64_t  excl_alloc_snap_ = 0;   // nested-billed alloc ms at ctor
     std::uint64_t excl_h2d_snap_   = 0;   // nested-billed H2D bytes at ctor
 };
@@ -154,7 +156,11 @@ private:
 // accrues into it) + publishes ComponentLoadStarted(BAKE_LORA); dtor splits the bake into LOAD_LORA
 // (the accrued read) + BAKE_LORA (the remaining merge) rows and charges the whole bake out of the
 // parent stage's compute. The dtor also feeds the nested-exclusion counter, so an ENCLOSING
-// ComponentLoadScope (LOAD_UNET around the resident bake) bills only its own load, never the bake.
+// ComponentLoadScope (LOAD_UNET around the resident bake) bills only its own load, never the bake
+// — and it feeds the OVERLAY TWINS (t_nested_alloc_ms/t_nested_h2d) symmetrically, so the
+// enclosing row's alloc_ms/h2d_bytes exclude the bake window too (today's resident bake feeds
+// neither counter — bare .to(dev) — so both deltas are zero; the telescoping is the invariant
+// that keeps a future ring-fed or alloc-bracketed bake from landing on LOAD_UNET's overlays).
 // Replaces a plain ComponentLoadScope(BAKE_LORA). No-op outside a stage run.
 class LoraBakeScope {
 public:
@@ -170,6 +176,11 @@ private:
     std::vector<std::pair<std::string, std::size_t>> loras_;
     std::int64_t start_ms_;
     std::int64_t excl_snap_ = 0;   // nested-exclusion counter at ctor (symmetry with ComponentLoadScope)
+    // Overlay-twin snapshots, same roles as ComponentLoadScope's four.
+    std::uint64_t h2d_snap_        = 0;   // per-thread H2D byte counter at ctor
+    std::int64_t  alloc_snap_      = 0;   // stage alloc-overlay ms at ctor
+    std::int64_t  excl_alloc_snap_ = 0;   // nested-billed alloc ms at ctor
+    std::uint64_t excl_h2d_snap_   = 0;   // nested-billed H2D bytes at ctor
 };
 
 class StageBus {

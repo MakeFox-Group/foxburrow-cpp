@@ -213,6 +213,13 @@ LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> lo
     if (!active_) return;
     start_ms_  = now_utc_ms();
     excl_snap_ = t_nested_billed_ms;
+    // Overlay-twin snapshots, symmetric with ComponentLoadScope's ctor: the
+    // dtor claims this bake window's alloc/h2d so the ENCLOSING scope — whose
+    // duration already excludes the bake — excludes its overlays too.
+    h2d_snap_        = t_h2d_bytes;
+    alloc_snap_      = t_alloc_ms;
+    excl_alloc_snap_ = t_nested_alloc_ms;
+    excl_h2d_snap_   = t_nested_h2d;
     if (EventBus* bus = current_event_bus()) {
         bus->publish(ComponentLoadStarted{t_load_stage_id, t_load_job_id, t_load_gpu_index,
                                           StageKind::BAKE_LORA});
@@ -243,6 +250,23 @@ LoraBakeScope::~LoraBakeScope() {
     // (the GPU-resident bake runs inside LOAD_UNET's scope) to bill its window MINUS this bake,
     // so the bake is charged exactly once and LOAD_UNET reports only the actual load.
     t_nested_billed_ms += total;
+    // OVERLAY TWINS, telescoped exactly like ComponentLoadScope's dtor: claim this bake window's
+    // own alloc-bracket ms and ring-fed H2D bytes (net of any scope nested INSIDE the bake, which
+    // already claimed its share) so the enclosing row's alloc_ms/h2d_bytes exclude the bake window
+    // the way its duration already does. Without this, a bake that routes uploads through
+    // PinnedStagingRing::copy_h2d or an alloc bracket lands them on LOAD_UNET's overlays — a row
+    // whose alloc_ms exceeds its own net duration. (Today's resident bake is a bare .to(dev), so
+    // both deltas are zero; the telescoping is the invariant, not a live-bug fix.)
+    {
+        const std::int64_t nested_alloc =
+            std::clamp<std::int64_t>(t_nested_alloc_ms - excl_alloc_snap_, 0,
+                                     t_alloc_ms - alloc_snap_);
+        const std::uint64_t nested_h2d =
+            std::min<std::uint64_t>(t_nested_h2d - excl_h2d_snap_,
+                                    t_h2d_bytes - h2d_snap_);
+        t_nested_alloc_ms += (t_alloc_ms - alloc_snap_) - nested_alloc;
+        t_nested_h2d      += (t_h2d_bytes - h2d_snap_) - nested_h2d;
+    }
     const std::int64_t read_ms  = std::min((read_us + 500) / 1000, total);
     const std::int64_t merge_ms = (total > read_ms) ? (total - read_ms) : 0;
     EventBus* bus = current_event_bus();

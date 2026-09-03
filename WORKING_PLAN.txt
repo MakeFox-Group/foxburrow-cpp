@@ -1000,3 +1000,63 @@ reserve, va_exhausted entering the eviction ladder + hard reap, the arm-2
 band-starvation alarm, and the honest "restart required to recover VA
 holes" log. No in-band compaction exists by design; revisit only if the
 arm-2 alarm actually fires in production.
+
+=== 2026-09-03 session record: vacate->unmap context-death fix stack ===
+Five commits against the root-caused slot-span unmap-under-kernels class
+(five prod context deaths; slot spans exempt from stream-use tracking by
+design + host-immediate vacate->harvest->cuMemUnmap, three eviction windows,
+prefetch-burst amplifier):
+- 4a428b5 vacate fence: slot vacates (soft idle_span arm AND hard
+  release_span arm of reap_free_slots_locked_) record one CUDA event per
+  live lane stream (LaneStreamLister hook, installed by main); the space
+  registers a range-keyed guard ATOMICALLY with the ref drop and
+  harvest_idle_locked_ — the single victim selector for the alloc rungs,
+  trim, yield and empty_cache — skips fenced granules the way pending frees
+  are skipped. Arena::sweep_slot_fences (allocate step 0, settle_pending/
+  settle_wait, reap_free_slots, trim_space/yield passthroughs) lifts on
+  event retirement. NOTE: the plan's "reuse pending_events_" was not
+  workable as described — that machinery release_span's a block to a BAND at
+  settle, which would destroy reap survival (vacancy keeps VA+slot for the
+  zero-call reclaim); the guard registry is the equivalent that achieves the
+  same invariant. [unmap-audit] tripwire logs any cuMemUnmap inside a span
+  vacated <30 s ago with the tenant captured at vacate (WeightSlot::
+  last_tenant). vmm_check case 17 (full mode) proves the space half
+  failing-capably: fenced vacancy survives trim+yield, reclaims whole with
+  zero driver calls, and the SAME trim cashes it after the lift. The EVENT
+  half (arena sweep against real lane streams) is deliberately not in the
+  tool: it needs a live multi-lane workload with kernels in flight at vacate
+  time, which vmm_check's single-threaded space-level harness cannot
+  construct honestly — covered by the daemon-side [unmap-audit]/fence lines
+  under the testset instead.
+- 3518707 hot-is-a-veto: evict_unpinned_for's backstop walk never evicts
+  idle<5s (heat=1e9) tenants — logged "reserve evict (BACKSTOP, hot)";
+  supersedes r5 B2's price-only reading (Episode 5 refuted it). torch_card
+  drains the torched device's lane streams (deadline-bounded event ladder,
+  2000 ms, device-guarded — never cudaDeviceSynchronize, r-dc Q1c stands)
+  BEFORE the residency strip.
+- 50b2bb3 load->pin gap: CLIP-L/CLIP-G load pins land at copy_on return
+  (the UNet's PIN-BEFORE-PUBLISH treatment), checksum walk under the held
+  pin. VAE residual: its pin is already the statement after the cache get;
+  moving it inside VAECache::get needs an API change — open.
+- 90998ff post-audit fixes (three background audits, all findings fixed
+  same-session): unmap-audit gate is a bounding interval (no extra mu_ per
+  unmap under steady churn); a WEDGED fence (event error = D52) now
+  QUARANTINES its span instead of lingering as phantom committed_idle;
+  torch drain logs event errors distinctly + dedupes streams; sdxl tail
+  re-pins skipped when the copy-time pin holds (each redundant re-pin cost
+  a TenancyPins-release stream sync per cold load).
+- 9b59de9 prefetch amplifier: vram_bytes counts DEVICE tensors only (the
+  ~7x host-placeholder overcount), and the depth scan hard-caps at measured
+  headroom (the would_need()-as-cost pricing that answered 0 at job start
+  is deleted; depth never displaces residents).
+KNOWN RESIDUALS (stated in the commit messages): the fence gates UNMAP
+only — zero-copy refill (reclaim_span) or VA-reuse classify can still
+overwrite fenced bytes a doomed job's enqueued kernels read (data-tear on
+discarded output, not a context death); fenced bytes are invisible to
+harvest for the events' lifetime (a big transient ask in that window fails
+to the runner ladder); a partial event-record failure narrows the fence to
+the streams that recorded (deallocate's accepted best-effort shape); a
+vacate whose original idle_span ran before the lister was installed (boot
+window) is unfenced through later hard reaps too. Suite NOT run this
+session (needs the card; daemon must stay up): run vmm_check gate + full
+mode (now including case 17) before any deploy.

@@ -77,7 +77,9 @@ public:
     // Kicks pump().
     MapAck set_cache_map(std::uint64_t seq, int ttl_ms, const std::vector<MapEntry>& ranked);
     // 0 = not wanted (or the lease lapsed); else the rank, 1 = most wanted.
-    // Installed on the SDXL checkpoint pool. Takes only mu_ — never the pool's.
+    // Installed on EVERY pool (Dispatcher installs it over ModelCache::system().pools()),
+    // not just the SDXL one — that is what makes the video head a retention rank in the
+    // video pool. Takes only mu_ — never the pool's.
     int  wanted_rank(const ContentKey& k) const;
     bool map_fresh() const;
 

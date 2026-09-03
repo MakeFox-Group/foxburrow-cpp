@@ -2560,13 +2560,22 @@ constexpr int kMinGenEdge = 64;
 // 32 is far past any real stack (the canonical heavy repro uses 8).
 constexpr std::size_t kMaxLoras = 32;
 
-// Ceiling on RAW prompt text, in bytes, per field. The caps added in round 3
-// bound what a prompt expands INTO (nesting depth, regions, composable
-// subprompts, 75-token chunks); this bounds the string those parsers walk in the
-// first place, which they all do before any of those caps can reject anything.
-// Without it the only limit was the 64 MiB body cap. 64 KiB is ~1000x a real
-// prompt and still clears the adversarial 40 KB case round 3 verified.
-constexpr std::size_t kMaxPromptChars = 65536;
+// Ceiling on RAW prompt text, in Unicode code points, per field (positive and
+// negative each). Owner ruling 2026-09-03: 6,000 — the bot enforces the same
+// number politely at submit (FoxGenerate.MaxPromptChars); this is the hard
+// backstop for anything that reaches a burrow another way. Measured basis: over
+// 30 days no user but one ever exceeded 4,664 / 4,085; that one submitted
+// ~40k-character prompts on ~1% of all fleet jobs, each costing ~60 s of pure
+// CLIP encode (77-token windows) for no effect on the image. Code points, not
+// bytes, so the daemon and the bot's .Length agree for non-ASCII prompts.
+constexpr std::size_t kMaxPromptChars = 6000;
+
+// UTF-8 code-point count: every byte that is not a continuation byte.
+inline std::size_t utf8_codepoints(const std::string& s) {
+    std::size_t n = 0;
+    for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+    return n;
+}
 
 // Smallest ACCEPTED explicit tile edge, in pixels. 0 stays "auto" (the selector
 // picks from free VRAM); anything positive but tiny is the hazard. The ESRGAN
@@ -2969,22 +2978,20 @@ GenerateParams parse_generate_query(
     //   ?vae_dtype=fp16|bf16|fp32   (empty = use [vae] config default)
     g.vae_dtype = get_or<std::string>(q, "vae_dtype", "");
 
-    // BOUND THE RAW TEXT before anything walks it. Round 3 capped the things a
-    // prompt EXPANDS into -- nesting depth, regions, composable subprompts,
-    // chunks -- but never its length, and the body cap is 64 MiB. Everything
-    // upstream of those caps is O(n) over the raw string and runs first: the
-    // schedule/alternation parser, extract_loras, then BPE tokenization, which
-    // allocates per token before the chunk cap can reject anything.
-    //
-    // 64 KiB is ~1000x any real prompt (A1111 prompts run to hundreds of bytes)
-    // and still leaves the deliberately adversarial 40 KB case from round 3
-    // working, so this rejects abuse without narrowing legitimate use.
+    // BOUND THE RAW TEXT before anything walks it. Everything upstream of the
+    // expansion caps (nesting depth, regions, composable subprompts, chunks) is
+    // O(n) over the raw string and runs first: the schedule/alternation parser,
+    // extract_loras, then BPE tokenization. Beyond that, every extra 77-token
+    // chunk is a full CLIP forward on both encoders, on the base leg AND the
+    // hires re-encode — the length itself is the cost. BadParamError is a
+    // terminal ParamInvalid: the bot fails just this job, no retry, no reroute.
     for (const char* field : {"prompt", "negative"}) {
         const auto raw = get_or<std::string>(q, field, "");
-        if (raw.size() > kMaxPromptChars) {
+        const std::size_t cps = utf8_codepoints(raw);
+        if (cps > kMaxPromptChars) {
             throw BadParamError(field,
-                std::string(field) + " is " + std::to_string(raw.size()) +
-                " bytes, limit is " + std::to_string(kMaxPromptChars), 0);
+                std::string(field) + " is " + std::to_string(cps) +
+                " characters, limit is " + std::to_string(kMaxPromptChars), 0);
         }
     }
     auto [stripped_pos, prompt_loras] =

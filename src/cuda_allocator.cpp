@@ -664,6 +664,15 @@ void FbCudaAllocator::copy_data(void* dest, const void* src, std::size_t count) 
 // ---------------------------------------------------------------------------
 
 void FbCudaAllocator::cacheInfo(c10::DeviceIndex device, size_t* largestBlock) {
+    // DELIBERATELY STATIC, and not band-scoped like max_contiguous_bytes().
+    // cuDNN and cuBLAS use largestBlock to pick a PLAN, and plans are cached
+    // keyed on the workspace size they were chosen for — feeding a live,
+    // fluctuating figure here would thrash that cache and re-benchmark
+    // algorithms as the card breathes, which is a step-time regression dressed
+    // as honesty. The configured grant is a CEILING on what they will ask for,
+    // and the honest answer to "can the band actually serve it" is delivered
+    // where it belongs: raw_alloc_with_stream returns nullptr on refusal and
+    // cuDNN reads that as plan-too-big, which is its documented contract.
     const int dev = static_cast<int>(device);
     if (workspace_grant_[dev] != 0) {
         if (largestBlock != nullptr) *largestBlock = workspace_grant_[dev];

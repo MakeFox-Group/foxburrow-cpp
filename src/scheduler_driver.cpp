@@ -697,6 +697,15 @@ bool SchedulerDriver::try_begin_warm(bool job_origin) {
     // counters alone cannot see those, so both are consulted — see the header.
     auto& gate = model_loader_gate();
     for (;;) {
+        // NO NEW WARM ONCE STOPPING. stop() joins the loop and then drains the
+        // in-flight counters, but a warm that finishes during that drain fires
+        // the pool's insert hook on its own thread, and that hook pumps — and
+        // the WS thread is still live (the server is torn down after the
+        // driver's drain) with its map/hint frames. Either could start the
+        // next read against a driver that is leaving: each one extends the
+        // drain by a full file, and past the 30 s cap a detached read is still
+        // walking the registry and the pool while main tears both down.
+        if (stop_.load(std::memory_order_acquire)) return false;
         std::size_t warms = warm_in_flight_.load(std::memory_order_acquire);
         const std::size_t loads = load_in_flight_.load(std::memory_order_acquire);
         const int gate_permits  = std::max(1, gate.permits());

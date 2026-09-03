@@ -299,9 +299,25 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
     // claim gate turns that into a routed-around refusal.
     const bool fits = pool.can_admit(bytes, {});
     if (!fits) { pr.kind = ProbeKind::HostFull; return pr; }
-    pr.kind = ProbeKind::Cold;
     {
         std::lock_guard lk(mu_);
+        // RE-CHECK UNDER THIS HOLD. The in-flight test above and this queue
+        // are two acquisitions with a pool probe and a can_admit between them,
+        // and a concurrent pump can move the stem to inflight_ in that gap.
+        // Queuing it again left a duplicate pending entry behind a read already
+        // running; the entry survived the read, and when that read FAILED it
+        // started one immediate retry past failed_ (the pending FIFO is never
+        // checked against it). The honest answer now is Loading, with the
+        // running read's own ETA.
+        if (auto it = inflight_.find(entry.name); it != inflight_.end()) {
+            pr.kind = ProbeKind::Loading;
+            const double elapsed = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - it->second.started).count();
+            const int total = it->second.eta_ms > 0 ? it->second.eta_ms : eta_ms_locked_(bytes, 0);
+            pr.eta_ms = total > 0 ? std::max(500, static_cast<int>(total - elapsed)) : 0;
+            return pr;
+        }
+        pr.kind   = ProbeKind::Cold;
         pr.eta_ms = eta_ms_locked_(bytes, pending_.size() + inflight_.size());
         if (kick) queue_front_(entry.name, std::string(reason));
     }
@@ -333,15 +349,25 @@ void HostWarmer::pump() {
         pumping_ = true;
         repump_  = false;
     }
-    struct Runner {   // clears the flag on every exit path, a throw included
+    struct Runner {   // clears the flag if a round THROWS; the normal exit clears it itself
         HostWarmer& w;
-        ~Runner() { std::lock_guard lk(w.mu_); w.pumping_ = false; }
+        bool armed = true;
+        ~Runner() { if (armed) { std::lock_guard lk(w.mu_); w.pumping_ = false; } }
     } runner{*this};
     for (;;) {
         pump_once_(drv);
         std::lock_guard lk(mu_);
-        if (!repump_) break;
-        repump_ = false;
+        if (repump_) { repump_ = false; continue; }
+        // EXIT AND RELEASE UNDER ONE HOLD OF mu_. Releasing from the guard's
+        // destructor re-acquired mu_ after this check, and a pump that arrived
+        // in that gap flagged repump_ against a runner that was already leaving:
+        // the flag was cleared unread by the next entry and the work it stood
+        // for (a hint's read, a fresh map) waited for the next trigger — the
+        // scheduler tick, up to 5 s on an idle burrow, exactly where a held
+        // job's read should start at once.
+        pumping_     = false;
+        runner.armed = false;
+        break;
     }
 }
 
@@ -470,9 +496,27 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
             }
             ModelEntry e = *entry;
             std::string reason = c.reason;
-            std::thread([this, e = std::move(e), reason = std::move(reason)]() mutable {
-                run_warm_(std::move(e), std::move(reason));
-            }).detach();
+            try {
+                std::thread([this, e = std::move(e), reason = std::move(reason)]() mutable {
+                    run_warm_(std::move(e), std::move(reason));
+                }).detach();
+            } catch (const std::exception& ex) {
+                // No thread, no read: the permit and the in-flight mark must not
+                // outlive this failure. A leaked mark answers Loading to every
+                // probe of this stem for the life of the process (the bot never
+                // offers here again for it) and a leaked permit shrinks the
+                // cpu_load lane by one. Mark it failed so the map skips it for
+                // kFailedHold and a claim for it is accepted (prep-class read).
+                {
+                    std::lock_guard lk(mu_);
+                    inflight_.erase(entry->name);
+                    failed_[entry->name] = std::chrono::steady_clock::now();
+                }
+                drv->end_warm();
+                spdlog::error("[host-warm] {} ({}): cannot start a read thread: {}",
+                              entry->name, c.reason, ex.what());
+                return;
+            }
             warm_labels.insert(c.stem);   // do not re-consider it in the next iteration
             // The read is now in host_cache.loading with its ETA: advertise it
             // within one frame. The bot's hold logic skips a claim round-trip
@@ -530,6 +574,14 @@ void HostWarmer::run_warm_(ModelEntry entry, std::string reason) {
 }
 
 void HostWarmer::on_pool_insert(const ContentKey& k) {
+    // CLEAN BAGS ONLY — the same rule as the warm set and the claim probe. The
+    // SDXL pool fires this hook for every insert that carries the stem as its
+    // label: a BAKED variant, a UNet/CLIP master carved from a bag. None of
+    // those makes the stem host-warm for a claim, so none may retire a queued
+    // clean read: a job's CPU bake landing while another job's hint had the
+    // clean read queued behind a permit dropped that read on the floor, and
+    // the held job waited for the bot's next lease refresh to re-queue it.
+    if (k.ref.family != ModelFamily::SDXL || k.ref.subkind != ModelSubkind::Unknown) return;
     {
         std::lock_guard lk(mu_);
         failed_.erase(k.ref.label);
@@ -543,8 +595,7 @@ void HostWarmer::on_pool_insert(const ContentKey& k) {
         // advert says — so the burrow the job had waited for was passed over
         // until the next frame. run_warm_'s own erase is then a no-op; its
         // bookkeeping (reads_done_, failed_) is untouched.
-        if (k.ref.family == ModelFamily::SDXL && k.ref.subkind == ModelSubkind::Unknown)
-            inflight_.erase(k.ref.label);
+        inflight_.erase(k.ref.label);
     }
     pump();
 }

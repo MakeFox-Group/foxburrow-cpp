@@ -1195,6 +1195,114 @@ bool case15(int dev) {
     return g_failures.load() == 0;
 }
 
+// case 16: THE GAP IS HARVESTABLE — partial peer contraction's residue is
+// visible, reclaimable, and its VA reusable. The deliberate no-rollback in
+// extend_band_locked_ ("surrendered granules land in the unassigned gap")
+// is refuted-by-design ONLY because the in_gap arm of the harvest predicate
+// and the committed_gap census row exist; before this case, deleting
+// `in_gap` from the usable predicate greened the entire suite while turning
+// every partially-contracted mapped granule into a silent committed-bytes
+// leak whose only symptom is a refusal storm.
+//
+// Geometry (granule G): 256 MiB VA (va_multiple=1) == budget. Durable D1
+// 64 MiB LIVE at the bottom; workspace W_top = 1 granule LIVE at the very
+// top; W_mid 176 MiB allocated below it and RELEASED (mapped idle at the
+// workspace frontier edge). A 192 MiB durable ask then needs
+// 192 - (16 - G) MiB of contraction, but the walk breaks at W_top's live
+// granule after surrendering all 176 MiB of W_mid — the ask dies
+// va_exhausted and the surrendered granules sit MAPPED in the gap.
+// Three assertions, each failing-capable:
+//   a) census: committed_gap == 176 MiB and dur+ws+gap == committed
+//      (delete the gap rows from stats() and (a) fails);
+//   b) trim(176 MiB) unmaps EXACTLY the gap granules — the only idle on
+//      the card (delete `in_gap` from the harvest predicate and trim
+//      returns 0: the exact-bytes check fails);
+//   c) a 176 MiB durable ask afterwards extends OVER the drained gap VA
+//      and serves (stranded-VA regression fails it va_exhausted).
+bool case16(int dev) {
+    std::printf("case 16: gap residue — partial contraction is census'd, "
+                "harvestable, and its VA reusable\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    const std::size_t MiB = std::size_t(1) << 20;
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(256) << 20, /*va_multiple=*/1);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+    const std::size_t gsz = sp.granule();
+    if (gsz > 16 * MiB || (16 * MiB) % gsz != 0) {
+        std::printf("  SKIP: granularity %zu KiB outside the case's "
+                    "16 MiB-unit geometry\n", gsz >> 10);
+        return true;
+    }
+    const auto census_ok = [&](const char* where) {
+        const auto st = sp.stats();
+        check(st.committed_durable + st.committed_workspace +
+                  st.committed_gap == st.committed,
+              std::string("band census sums to committed (") + where + "): " +
+                  std::to_string(st.committed_durable >> 20) + "+" +
+                  std::to_string(st.committed_workspace >> 20) + "+" +
+                  std::to_string(st.committed_gap >> 20) + " vs " +
+                  std::to_string(st.committed >> 20) + " MiB");
+    };
+
+    auto rD = sp.alloc(64 * MiB, fb::VmmSpace::Band::durable);     // LIVE
+    auto rT = sp.alloc(gsz, fb::VmmSpace::Band::workspace);        // LIVE blocker at the top
+    auto rM = sp.alloc(176 * MiB, fb::VmmSpace::Band::workspace);  // the future gap residue
+    if (rD.fail != fb::VmmSpace::Fail::ok || rT.fail != fb::VmmSpace::Fail::ok ||
+        rM.fail != fb::VmmSpace::Fail::ok) {
+        check(false, "carve allocs failed"); return false;
+    }
+    sp.release_span(*rM.span);   // 176 MiB mapped idle at the ws frontier edge
+    census_ok("after carve");
+
+    // The over-ask: contraction surrenders W_mid's 176 MiB, breaks at
+    // W_top's live granule, and the ask still fails — NO rollback.
+    auto rBig = sp.alloc(192 * MiB, fb::VmmSpace::Band::durable);
+    check(rBig.fail == fb::VmmSpace::Fail::va_exhausted,
+          "the over-ask died va_exhausted at the live blocker");
+    const auto stg = sp.stats();
+    check(stg.committed_gap == 176 * MiB && stg.idle_gap == 176 * MiB,
+          "surrendered granules sit MAPPED in the gap (committed_gap=" +
+              std::to_string(stg.committed_gap >> 20) + " idle_gap=" +
+              std::to_string(stg.idle_gap >> 20) + " MiB of 176)");
+    check(stg.committed_idle == 176 * MiB,
+          "the gap residue is the ONLY idle on the card (" +
+              std::to_string(stg.committed_idle >> 20) + " MiB)");
+    check(stg.va_territory_durable == 64 * MiB &&
+              stg.va_territory_workspace == gsz,
+          "no rollback and no phantom advance: durable kept 64 MiB, "
+          "workspace kept exactly the blocker granule");
+    census_ok("after the failed over-ask");
+
+    // THE DISCRIMINATOR: a trim must reach the gap granules through the
+    // in_gap arm — nothing else on the card is harvestable.
+    const auto rep = sp.trim(0, 176 * MiB, 0);
+    check(rep.bytes_unmapped == 176 * MiB,
+          "trim harvested EXACTLY the gap residue via the in_gap arm (" +
+              std::to_string(rep.bytes_unmapped >> 20) + " of 176 MiB)");
+    const auto stt = sp.stats();
+    check(stt.committed_gap == 0,
+          "committed_gap drained to zero (" +
+              std::to_string(stt.committed_gap >> 20) + " MiB left)");
+    census_ok("after the gap trim");
+
+    // The gap VA is not stranded: a durable ask extends over it and serves.
+    auto rRe = sp.alloc(176 * MiB, fb::VmmSpace::Band::durable);
+    check(rRe.fail == fb::VmmSpace::Fail::ok,
+          "a durable ask extended over the drained gap VA and served");
+    const auto str = sp.stats();
+    check(str.committed_durable == 240 * MiB,
+          "durable band absorbed the gap territory (" +
+              std::to_string(str.committed_durable >> 20) + " of 240 MiB)");
+    census_ok("after the re-extend");
+
+    if (rRe.fail == fb::VmmSpace::Fail::ok) sp.release_span(*rRe.span);
+    sp.release_span(*rT.span);
+    sp.release_span(*rD.span);
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1245,6 +1353,7 @@ int main(int argc, char** argv) {
         ok &= case13(dev);
         ok &= case14(dev);
         ok &= case15(dev);
+        ok &= case16(dev);
     }
     if (!ok || g_failures.load() != 0) {
         std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures.load());

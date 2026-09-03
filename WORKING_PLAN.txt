@@ -581,12 +581,12 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
     - DEVIATION per-lane magazines (2.3.c): NOT implemented in the first
       cut. The lock profile matches the proven banded code (one mutex per
       device, no driver calls under it), and the magazine layer adds real
-      drain/stream-affinity interactions. Case 3's 4-lane latency gate
-      decides: if it regresses against the banded binary, magazines go in
-      before acceptance; if not, they stay out.
+      drain/stream-affinity interactions. Case P3's 4-lane latency gate
+      (6.1 planned list) decides: if it regresses against the banded
+      binary, magazines go in before acceptance; if not, they stay out.
     - DEVIATION allocateWithAddress: refuses loudly on carved devices
       instead of the native VMM claim. No caller exists in this stack;
-      case 4's reachability probe watches for one, and the claim path is
+      case P4's reachability probe watches for one, and the claim path is
       implemented if it ever fires. Uncarved devices forward to stock.
     - The slot-pin/occupancy authority was armed to the shadow in CODE
       (unconditional, main.cpp), not via INI; the 2.11.b check therefore
@@ -620,7 +620,7 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
       holds physical memory). Audit MEDIUMs: getDeviceStats peaks now real
       (va_live/committed peaks + resetPeakStats); arena_verify honestly
       logs as a no-op until a VMM ledger cross-check exists; large-handle
-      backing remains per-granule (case-13 work, already logged).
+      backing remains per-granule (case-P13 work, already logged).
     - Refusal-reason instrumentation (b71eae1) immediately named two more:
       the budget self-trim POOLED its victims (committed+pool invariant
       under pooling — the failed check could never clear) and the squeeze
@@ -666,7 +666,7 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
       driver-free — the single user-visible event of the soak, one job
       reassigned). Since edff047: zero OOM throws, zero stock falls,
       squeeze truthful (150-400 MiB), full-budget utilization under
-      H3+SDXL co-residency. OPEN (case 13): driver-call churn during
+      H3+SDXL co-residency. OPEN (case P13): driver-call churn during
       video phases (~14k calls/s worst observed pre-fixes; still elevated)
       — design direction is size-class span caching or large-handle
       backing for the big-transient class; measure step times vs the
@@ -707,21 +707,64 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
       the 4-lane latency gate that the per-lane-magazines deviation was
       supposed to be decided by, so that deviation remains formally
       undecided — see the resolution pass below.
+      [SUPERSEDED NOTE 2026-09-02: true as a record of THAT run, but the
+      tool has since grown cases 3v/3d/6v/R1/11-16 — under numbers 11-15
+      with DIFFERENT subjects than this plan's originals. Those planned
+      probes are now P3-P15; see the renumbered 6.1 for what actually
+      runs today.]
 
 6. ACCEPTANCE TESTS
 
 6.1 vmm_check (real CUDA, run on glucose; all cases must pass before the
-    canonical testset is attempted):
-      case 0: the Phase 0 pinned-copy gate, kept in the suite permanently.
-      case 1: granule refcount fuzz at full-card scale on the 5090 (16k+
-        live handles plus pool); assert no handle-count exhaustion while
-        driver-free is healthy.
-      case 2: steady-state SDXL-shaped churn window across threads and
-        streams; assert the driver-VA-call counter is ZERO for the window
-        (the only honest proof of driver-call-free).
-      case 3: 4-lane SDXL-rate contention benchmark with explicit latency
+    canonical testset is attempted).
+
+    IMPLEMENTED (tools/vmm_check.cpp — these ids are the AUTHORITATIVE
+    names; the go/no-go gate is case 0 -> 3v -> 3d, full mode adds the
+    rest). RENUMBERING NOTE 2026-09-02: the tool grew real cases numbered
+    11-15 with DIFFERENT subjects than this section's original planned
+    cases 11-15, so a "case 12 ... PASS" suite line could tick the planned
+    weight-identity gate that nothing implements. The planned-but-
+    unimplemented probes are now P-ids (below); a bare "case N" in suite
+    output always means the tool's case:
+      case 0:  the Phase 0 pinned-copy gate, kept permanently.
+      case 3v: reap survival — idle_span/reclaim_span driver-call-free;
+        its pressure leg is a CROSS-BAND saturating storm (workspace vs a
+        durable vacancy) that MUST take the vacancy whole+counted, after
+        which reclaim answers false. GATE.
+      case 3d: band segregation — a durable vacancy survives a saturating
+        workspace storm or leaves ENTIRE, never in part; a rung_entries
+        assert proves the storm actually reached the rung. GATE.
+      case R1: immediate-reclaim hook — retry on progress, typed exit on
+        none, no sleep component.
+      case 1:  granule refcount fuzz (16k mixed ops, 4 threads), drain +
+        empty_cache census zeros.
+      case 2:  steady-state churn window; driver-VA-call counter FLAT.
+      case 6:  trim engine — pool-first, pins excluded, min-retain.
+      case 6v: a fence trim takes its deficit, never a whole vacancy;
+        min_retain honoured (span_atomic=false at releasing consumers).
+      case 10: quarantine freeze + state-only abandon (zero driver calls,
+        typed refusals afterwards).
+      case 11: frontier moves are table work — no driver calls, no ledger
+        movement, territories + gap == reservation at every step.
+      case 12: frontier sizing — advertise==take (shortfall-not-ask,
+        shared helper), contraction hand-over stays mapped (zero-call),
+        census identity, cold-tail harvest direction.
+      case 13: rung tier order — peer Tier A funds a budget-short ask
+        before any vacancy is condemned (own-A -> peer-A -> own-B ->
+        peer-B).
+      case 14: shared-edge (filtered) vacancy — the span-atomic rung stops
+        at its ask, exact-byte outcome, no phantom credit.
+      case 15: Tier B drain order — condemned vacancies drain before
+        intact ones (no serial condemnation).
+      case 16: gap residue — partial peer contraction is census'd
+        (committed_gap), harvestable via the harvest predicate's in_gap
+        arm, and its VA reusable by a later extend.
+
+    PLANNED, NOT IMPLEMENTED (original numbering retired to P-ids; these
+    remain open work, not superseded):
+      P3: 4-lane SDXL-rate contention benchmark with explicit latency
         gates; wall time within noise of the current banded binary.
-      case 4: capture suite: empirical legality probe of cuMem calls during
+      P4: capture suite: empirical legality probe of cuMem calls during
         global-mode and relaxed-mode capture from the capturing thread and
         a sibling thread (measured per the diagnostics-lie rule; the design
         assumes the strict answer regardless); full MemPool lifecycle
@@ -730,41 +773,68 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
         the same device; commit-needed-mid-capture fails the allocation
         cleanly; allocateWithAddress reachability probe under the tagger
         workload.
-      case 5: cross-stream free on copy streams with concurrent trim
+      P5: cross-stream free on copy streams with concurrent trim
         pressure (unmap-vs-inflight-copy hazard).
-      case 6: fence-pressure behavior: hysteresis verified, oscillation
-        test against a synthetic foreign allocator loop, pool-first release
-        ordering, escalation to eviction when the pool is empty.
-      case 7: commit storm: synthetic full-model commit (about 23 GiB /
+      P7: commit storm: synthetic full-model commit (about 23 GiB /
         11800 granules) while another lane runs kernels; measure other-lane
         launch latency; verify batching bounds it.
-      case 8: NVENC encode from VMM-mapped frames, including a frame
+      P8: NVENC encode from VMM-mapped frames, including a frame
         buffer spanning many granule boundaries. Required before ANY card
         that encodes video receives the binary.
-      case 9: cross-device copies both directions including copy streams
+      P9: cross-device copies both directions including copy streams
         (peer access grants).
-      case 10: poisoned-context suite via fb_simulate_poison_device:
-        quarantine-then-trim-pressure, free-after-abandon, double free,
-        partial-commit unwind, abandon-with-mapped-granules (zero driver
-        calls on the dead device).
-      case 11: read-after-free probe characterizing unmapped-VA behavior;
+      P11: read-after-free probe characterizing unmapped-VA behavior;
         results recorded in the runbook (new IMA bursts post-deploy are
         triaged as this class first).
-      case 12: evict -> trim -> slot identity refill recommit -> verify
-        weights intact at the same VA.
-      case 13: kernel-side perf: measured denoise and dit_sample step time
+      P12: evict -> trim -> slot identity refill recommit -> verify
+        weights intact at the same VA (a weight-INTEGRITY gate — nothing
+        implements it; do not tick it off a "case 12 PASS" line).
+      P13: kernel-side perf: measured denoise and dit_sample step time
         per family against the old binary (TLB/large-page effect of granule
         mappings; large-handle backing for slots exists to win this).
         Never-trust-benchmark rule: these are fresh measurements, not
         comparisons against remembered numbers.
-      case 14: compressed multi-day VA fragmentation soak with realistic
+      P14: compressed multi-day VA fragmentation soak with realistic
         model churn; report largest-free-VA-run decay and committed-vs-live
         drift; the 80 percent VA alarm must fire in a forced-exhaustion
         variant.
-      case 15: OOM contract: forced commit_oom surfaces as
+      P15: OOM contract: forced commit_oom surfaces as
         c10::OutOfMemoryError carrying CUDA out of memory, the gpu_runner
         is_oom classifier and the sdxl_helpers/image_ops tile fallbacks all
         fire; forced poisoned surfaces as the non-OOM device failure.
+
+    WHAT vmm_check STRUCTURALLY CANNOT CATCH (it links vmm_driver +
+    vmm_space only — no arena, no allocator shim, no torch; keep this list
+    beside the case list so a green suite is never read as more than it
+    is):
+      - everything in cuda_arena.cpp (slot/vacancy layer, vacant_bytes vs
+        vacant_backed lockstep, admission mirrors, hard-reap escalation on
+        va_exhausted) — covered by the canonical testset (6.2) plus the
+        "[fb-slot] ... vacant slot reclaimed ... 0 driver calls" prod line;
+      - everything in cuda_allocator.cpp (D37 pool windows, Transient->
+        Pool promotion, va_exhausted -> eviction-ladder routing, is_oom
+        classification);
+      - the pipeline layer (e.g. the ModuleHolder single-encoder release)
+        and telemetry truth (stage_bus overlays, vram-wait feeds, census
+        lines);
+      - multi-chunk geometry (contract/extend cross-chunk arms, harvest VA
+        stamping) — no forced-chunk init hook exists; dormant while every
+        host reports "VA in 1 chunk(s)", armed by a memory-pressured boot;
+      - concurrency-window fixes (StashDrain decrement ordering, drop_kept
+        abandon race, theft refunds, DriverClaim/capture-gate ordering) —
+        case 1's fuzz cannot deterministically drive them;
+      - fault paths (unmap_or_restore_ failure -> quarantine + skip,
+        mid-batch MemCreate unwind, real graph-capture legality — the
+        capture gate is only ever tested down);
+      - the DRIVER rung's own wiring (256 MiB margin sizing, deliberately-
+        no-exclusion harvest, live-term raid sizing) and the positive
+        typing of Fail::va_exhausted under GENUINE exhaustion — driving
+        either needs a real cuMemCreate refusal or true VA exhaustion,
+        i.e. fault injection or a side-process squeeze, both flaky by
+        nature; left untested deliberately, recorded here;
+      - the exclusion-window CAUSE of a `filtered` vacancy specifically
+        (case 14 exercises the refs cause; both flow through the same
+        single rejection point).
 6.2 Canonical testset gate (tools/testset), on glucose, FIRST and
     unchanged, old binary vs new compared DECISION-FOR-DECISION, not just
     pass/fail: resident-vs-stream choices, tile sizes, admission verdicts,
@@ -808,7 +878,7 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
     workspace sub-allocator, since this space serves ~25k allocations/second
     and rounding each to 2 MiB would consume the reservation in one step.
 7.4 TLB/PTE step-time regression for bandwidth-bound GEMMs may survive
-    below the case 13 gate's noise floor. Accepted at that magnitude.
+    below the case P13 gate's noise floor. Accepted at that magnitude.
 7.5 Some accept-time refusals become mid-job commit OOMs: the debit ledger
     narrows but cannot eliminate races with foreign consumers. The runner
     ladder and eviction handle them; oom-retry deltas are watched on the
@@ -883,3 +953,50 @@ both documented in code, neither is a silent gap):
    durable and Tier A-harvestable (pre-existing exposure, honestly stated
    at VmmSpace::PinBits / band_for). The real fix is a pin taken at the
    promotion site WITH a release at graph destruction; unwritten.
+
+=== 2026-09-02 session record: r2 audit fixes (appended by the audit chief) ===
+Six lenses over 53b7a57..13f6a82 re-verified every r1 fix in code and raised
+no blocker. Everything they did raise is fixed or refuted this round (suite
+STILL not run — needs the card, daemon must stay up; run the gate + full
+mode, now including case 16, before any deploy):
+- Comment truth (all verified against code before editing): budget-rung
+  theft note + log now name the self-inflicted driver-rung route (no
+  exclusion there — a 1-lane card can "lose" window granules to itself);
+  the peer-commit nap is a FIXED 100 ms (predicate deliberately false —
+  "any publish wakes us" was wrong); trim()/yield_to_driver() decl comments
+  no longer claim LRU selection (lifetime-first + cold-tail-positional);
+  the reap freed-credit "leave as a unit" sentence is scoped to the atomic
+  budget-rung crossing; durable_unslotted() documented as counting refused
+  asks too; case 3d's header no longer calls 3v a same-band storm; the
+  gpu_runner dead-meter sentence is past-tense with a pointer to the live
+  feeder list; the tile selector documents the eviction-credit VA blind
+  spot; the Tier B intra-span take order is stated (address order).
+- LoraBakeScope now telescopes the overlay twins (t_nested_alloc_ms/
+  t_nested_h2d) exactly like its duration, closing the one geometry the
+  twins' caveat missed (zero live-number change: today's bake is a bare
+  .to(dev)).
+- idle_span() carries a tripwire log if a WORKSPACE span is ever vacated —
+  pinning the "only durable slots are idle_span'd" premise that
+  trim/yield's kTierBoth ordering rests on.
+- vmm_check case 16 (full mode): partial peer contraction's gap residue is
+  census'd (committed_gap), harvestable via the in_gap arm (the trim leg
+  fails with the arm deleted — previously the whole suite greened), and
+  its VA reusable. 6.1 renumbered: the tool's cases are authoritative,
+  the unimplemented planned probes are P3-P15, and the cannot-catch list
+  now sits beside them (driver-rung wiring + genuine va_exhausted typing
+  recorded as deliberately untestable here).
+- Refuted, no change: the 7-arg publish_stage_timing overload is NOT dead
+  (emit_lora_apply_timing calls it — stage.cpp); 47f3f8d's "no behaviour
+  change" wording is an immutable commit message (the dur_ns census-line
+  field it added is real but documented; code and docs at HEAD are honest).
+
+DESIGN RESIDUAL, tracked (not a defect, no fix by design): edge-blocked
+territory return — a long-lived stream-lifetime workspace span pinned at
+ws_lw (raw_alloc_with_stream forces Lifetime::Workspace) blocks contraction
+at the band edge for its lifetime, so both bands can ratchet toward
+historical peak and, once the 4x gap drains, a carve can refuse
+va_exhausted with the card mostly free. Mitigations already shipped: the 4x
+reserve, va_exhausted entering the eviction ladder + hard reap, the arm-2
+band-starvation alarm, and the honest "restart required to recover VA
+holes" log. No in-band compaction exists by design; revisit only if the
+arm-2 alarm actually fires in production.

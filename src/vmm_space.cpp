@@ -2587,6 +2587,23 @@ bool VmmSpace::idle_span(Span s) noexcept {
     if (vacant_spans_.count(s.base)) return true;   // already idled: no-op,
                                                     // never double-decrement
     const std::size_t bytes = it->second;   // STORED extent, never the ask
+    // TRIPWIRE, not a gate: "only durable slots are ever idle_span'd" is the
+    // premise trim()/yield_to_driver()'s kTierBoth lifetime-first ordering
+    // rests on (a workspace vacancy is the one geometry that ordering could
+    // mis-rank against durable Tier A, and it must not exist). The sole
+    // caller today is the arena's slot reap, which vacates durable carves
+    // only — this line pins the invariant against a future vacancy caller
+    // instead of leaving it to a comment. Behaviour is unchanged either way.
+    if (band_of_locked_(s.base) == Band::workspace) {
+        static std::atomic<std::uint64_t> n{0};
+        const auto k = n.fetch_add(1, std::memory_order_relaxed);
+        if (k < 8 || (k & 0xFFu) == 0)
+            spdlog::error("[vmm] dev={} idle_span on a WORKSPACE span "
+                          "(base={:#x}, {} MiB) — violates the only-durable-"
+                          "slots-vacate premise trim/yield's tier ordering "
+                          "rests on (occurrence {})",
+                          device_, s.base, bytes >> 20, k + 1);
+    }
     const std::uintptr_t lo = s.base & ~(gran_ - 1);
     const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
     bool freed_idle = false;

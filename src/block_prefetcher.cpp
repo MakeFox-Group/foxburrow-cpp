@@ -48,6 +48,28 @@ BlockPrefetcher::~BlockPrefetcher() {
     if (!device_.is_cuda() || ring_bytes_.empty()) return;
     auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
     if (arena == nullptr) return;
+    // Retire OUR OWN copy stream before the rings go back. release_ring's
+    // vacate fence covers the LANE streams' readers, but the H2D writes into
+    // ring entries run on this prefetcher's private copy stream — a torched
+    // job can die with a prefetch mid-flight, and an unmapped granule under
+    // that copy is the same context-death class. Bounded: the stream holds
+    // only our copies and dtype-conversion kernels, which retire on their
+    // own; on a dying context the sync returns an error immediately. RAW
+    // device guard, not c10's CUDAGuard: this is a destructor on a card
+    // that may be in trouble, and CUDAGuard THROWS on a failed set-device —
+    // a terminate() in unwind. Same swallow-and-restore shape as the
+    // arena's record_vacate_events_locked_.
+    if (copy_stream_.has_value()) {
+        int prev = -1;
+        if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
+        const int want = static_cast<int>(device_.index());
+        if (prev != want && cudaSetDevice(want) != cudaSuccess)
+            cudaGetLastError();
+        if (cudaStreamSynchronize(copy_stream_->stream()) != cudaSuccess)
+            cudaGetLastError();
+        if (prev >= 0 && prev != want && cudaSetDevice(prev) != cudaSuccess)
+            cudaGetLastError();
+    }
     std::size_t freed = 0;
     for (const auto& [key, bytes] : ring_bytes_) {
         (void)bytes;

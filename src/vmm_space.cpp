@@ -2626,8 +2626,23 @@ bool VmmSpace::idle_span(Span s, bool vacate_fence,
     std::lock_guard<std::mutex> lk(mu_);
     auto it = live_spans_.find(s.base);
     if (it == live_spans_.end()) return false;
-    if (vacant_spans_.count(s.base)) return true;   // already idled: no-op,
-                                                    // never double-decrement
+    if (vacant_spans_.count(s.base)) {
+        // Already idled: no-op, never double-decrement. Unreachable with
+        // vacate_fence=true today (the reap's soft arm gates on !vacant()),
+        // and this arm registers NO guard — a fence "armed" here would be a
+        // caller's false belief. Tripwire, not a gate (audit r4 INFO).
+        if (vacate_fence) {
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 8 || (k & 0xFFu) == 0)
+                spdlog::warn("[vmm] dev={} idle_span(fenced) on an ALREADY-"
+                             "vacant span (base={:#x}) — no new guard is "
+                             "registered; the original vacate's range-keyed "
+                             "guard is the only cover (occurrence {})",
+                             device_, s.base, k + 1);
+        }
+        return true;
+    }
     const std::size_t bytes = it->second;   // STORED extent, never the ask
     // TRIPWIRE, not a gate: "only durable slots are ever idle_span'd" is the
     // premise trim()/yield_to_driver()'s kTierBoth lifetime-first ordering
@@ -2707,13 +2722,24 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
     }
     vacant_spans_.erase(s.base);
     // The span is LIVE again: refs > 0 protect every granule from harvest,
-    // so the vacate guard has nothing left to guard, and leaving it would
-    // make a later legitimate trim of the RE-vacated span audit-log against
-    // this reclaim's stale timestamp.
+    // so a guard that covers EXACTLY this span has nothing left to guard,
+    // and leaving it would make a later legitimate trim of the RE-vacated
+    // span audit-log against this reclaim's stale timestamp.
+    //
+    // A still-FENCED guard WIDER than the span is the one exception (audit
+    // r4 HIGH, VA-reuse geometry): this span is a smaller re-carve at the
+    // base of a fenced hard-reaped predecessor, and the guard's tail —
+    // beyond this span's extent, refs==0, the old tenant's events unfired —
+    // is protected by nothing but the guard. It must outlive the reclaim;
+    // the arena sweep lifts it when the events fire, and the stale-audit
+    // cost in this rare shape is accepted.
     if (auto git = vacate_guards_.find(s.base); git != vacate_guards_.end()) {
-        if (git->second.fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
-        vacate_guards_.erase(git);
-        refresh_guard_bounds_locked_();
+        VacateGuard& g = git->second;
+        if (!g.fenced || (g.lo >= lo && g.hi <= hi)) {
+            if (g.fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
+            vacate_guards_.erase(git);
+            refresh_guard_bounds_locked_();
+        }
     }
     return true;
 }
@@ -2739,16 +2765,33 @@ void VmmSpace::register_vacate_guard_locked_(std::uintptr_t base,
                                              std::string label) noexcept {
     const std::int64_t now = steady_ms_();
     prune_vacate_guards_locked_(now);
+    const std::uintptr_t lo = base & ~(gran_ - 1);
+    const std::uintptr_t hi = align_up_(base + bytes, gran_);
     auto& g = vacate_guards_[base];
     // A re-vacate of a base whose old record lingers: fold, keeping the
     // fenced count honest (a still-fenced old record stays one fenced unit).
     if (!g.fenced && fenced) ++fenced_guard_count_;
-    g.lo = base & ~(gran_ - 1);
-    g.hi = align_up_(base + bytes, gran_);
+    if (g.fenced) {
+        // NEVER SHRINK A STILL-FENCED COVER (audit r4 HIGH). The old
+        // record's arena events are unfired: a hard-reaped span's freed VA
+        // re-carved into a SMALLER slot at the same base re-registers here
+        // on that slot's own vacate, and overwriting the extent exposed the
+        // old span's tail — mapped, refs==0, events pending — to the very
+        // next harvest. Union the covers; the arena merges the event sets
+        // the same way (slot_fences_[base]), so the sweep lifts this record
+        // only when EVERY vacate's events have fired. The label stays the
+        // oldest tenant's — its kernels are the longest-trailing readers.
+        g.lo = std::min(g.lo, lo);
+        g.hi = std::max(g.hi, hi);
+        g.vacated_ms = now;
+    } else {
+        g.lo = lo;
+        g.hi = hi;
+        g.vacated_ms = now;
+        g.label = std::move(label);
+        g.audit_hits = 0;
+    }
     g.fenced = g.fenced || fenced;
-    g.vacated_ms = now;
-    g.label = std::move(label);
-    g.audit_hits = 0;
     refresh_guard_bounds_locked_();
 }
 
@@ -2770,26 +2813,50 @@ void VmmSpace::lift_vacate_fence(std::uintptr_t base) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = vacate_guards_.find(base);
     if (it == vacate_guards_.end()) return;
-    if (it->second.fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
+    const bool was_fenced = it->second.fenced;
+    if (was_fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
     it->second.fenced = false;   // record stays for the audit window
     prune_vacate_guards_locked_(steady_ms_());
+    // The granules this fence was withholding are harvestable NOW — wake the
+    // rungs parked in their bounded idle waits, or a retry sleeps out its
+    // full 3x100 ms against bytes that just became cashable (audit r4 LOW).
+    if (was_fenced) {
+        ++idle_epoch_;
+        idle_cv_.notify_all();
+    }
 }
 
 bool VmmSpace::vacate_fence_blocks_locked_(std::uintptr_t va) const noexcept {
-    auto it = vacate_guards_.upper_bound(va);
-    if (it == vacate_guards_.begin()) return false;
-    --it;
-    const VacateGuard& g = it->second;
-    return g.fenced && va >= g.lo && va < g.hi;
+    // GUARDS MAY OVERLAP (audit r4 HIGH): a fenced hard-reaped span's freed
+    // VA can be re-carved into smaller slots whose own vacates register
+    // records at INTERIOR bases. The predecessor-by-base record is then not
+    // the only candidate — an outer still-fenced guard covers addresses the
+    // inner record's [lo, hi) does not, and testing only the predecessor
+    // handed exactly those tail granules to the harvest with the outer
+    // fence's events unfired. Walk every record with base <= va; the map is
+    // small (pruned to the audit window) and this path only runs while
+    // fenced_guard_count_ != 0, so the walk costs nothing where it matters.
+    for (auto it = vacate_guards_.upper_bound(va);
+         it != vacate_guards_.begin(); ) {
+        --it;
+        const VacateGuard& g = it->second;
+        if (g.fenced && va >= g.lo && va < g.hi) return true;
+    }
+    return false;
 }
 
 void VmmSpace::unmap_audit_(std::uintptr_t va) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
+    // Overlap-aware for the same reason vacate_fence_blocks_locked_ is —
+    // an unmap inside an OUTER record's tail must still carry the audit
+    // line. First covering record walking down by base (the innermost).
     auto it = vacate_guards_.upper_bound(va);
-    if (it == vacate_guards_.begin()) return;
-    --it;
+    for (;;) {
+        if (it == vacate_guards_.begin()) return;
+        --it;
+        if (va >= it->second.lo && va < it->second.hi) break;
+    }
     VacateGuard& g = it->second;
-    if (va < g.lo || va >= g.hi) return;
     const std::int64_t ago = steady_ms_() - g.vacated_ms;
     if (ago > kVacateAuditWindowMs) return;
     // A whole-span disposition is thousands of granules; first hit and every

@@ -1363,6 +1363,75 @@ bool case17(int dev) {
               std::to_string(rep1.bytes_unmapped >> 20) + " of 128 MiB)");
 
     check(sp.release_span(span), "release_span reconciled the drained vacancy");
+
+    // Legs e/f (audit r4 HIGH): VA-REUSE GEOMETRY. A fenced HARD reap frees
+    // the VA while the fence stands; the durable carve preferentially reuses
+    // the low edge, so a smaller span lands at (leg e) or inside (leg f) the
+    // old extent while the old fence's events are unfired. The old span's
+    // TAIL must stay unharvestable until the lift. Failing-capable: restore
+    // the extent overwrite in register_vacate_guard_locked_ and leg e's
+    // fold-trim cashes 96 MiB; restore the predecessor-only lookup in
+    // vacate_fence_blocks_locked_ and leg f's shadow-trim cashes 64 MiB.
+    auto rE = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
+    if (rE.fail != fb::VmmSpace::Fail::ok) { check(false, "leg e alloc"); return false; }
+    const fb::Span spanE = *rE.span;
+    check(sp.release_span_fenced(spanE, "e-old-tenant"),
+          "release_span_fenced accepted the hard vacate");
+    check(sp.trim(0, 512 * MiB, 0).bytes_unmapped == 0,
+          "trim skipped the hard-reap-fenced span (release arm fences too)");
+    auto rE2 = sp.alloc(32 * MiB, fb::VmmSpace::Band::durable);
+    if (rE2.fail != fb::VmmSpace::Fail::ok) { check(false, "leg e re-carve"); return false; }
+    check(rE2.span->base == spanE.base,
+          "re-carve reused the freed low edge (leg e geometry precondition)");
+    check(sp.idle_span(*rE2.span, /*vacate_fence=*/true, "e-new-tenant"),
+          "idle_span (fenced) folded onto the standing guard");
+    const auto repE = sp.trim(0, 512 * MiB, 0);
+    check(repE.bytes_unmapped == 0,
+          "same-base fold kept the OLD span's tail fenced (" +
+              std::to_string(repE.bytes_unmapped >> 20) + " MiB unmapped, want 0)");
+    sp.lift_vacate_fence(spanE.base);
+    const auto repE2 = sp.trim(0, 512 * MiB, 0);
+    check(repE2.bytes_unmapped == 128 * MiB,
+          "post-lift trim cashed old tail + folded vacancy (" +
+              std::to_string(repE2.bytes_unmapped >> 20) + " of 128 MiB)");
+    check(sp.release_span(*rE2.span), "leg e reconciled the drained vacancy");
+
+    auto rF = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
+    if (rF.fail != fb::VmmSpace::Fail::ok) { check(false, "leg f alloc"); return false; }
+    const fb::Span spanF = *rF.span;
+    check(sp.release_span_fenced(spanF, "f-old-tenant"),
+          "leg f hard vacate fenced");
+    auto rF1 = sp.alloc(32 * MiB, fb::VmmSpace::Band::durable);
+    auto rF2 = sp.alloc(32 * MiB, fb::VmmSpace::Band::durable);
+    if (rF1.fail != fb::VmmSpace::Fail::ok ||
+        rF2.fail != fb::VmmSpace::Fail::ok) {
+        check(false, "leg f re-carves"); return false;
+    }
+    check(rF1.span->base == spanF.base, "leg f low re-carve at the old base");
+    check(rF2.span->base == spanF.base + 32 * MiB,
+          "leg f second re-carve at an INTERIOR base (shadow precondition)");
+    check(sp.idle_span(*rF2.span, /*vacate_fence=*/true, "f-inner-tenant"),
+          "idle_span (fenced) registered the interior-base guard");
+    // The tail [F+64M, F+128M) is covered ONLY by the outer guard; for those
+    // addresses the interior record is the predecessor-by-base. Nothing may
+    // be taken while the outer fence stands.
+    const auto repF = sp.trim(0, 512 * MiB, 0);
+    check(repF.bytes_unmapped == 0,
+          "outer fence covered the tail SHADOWED by the interior guard (" +
+              std::to_string(repF.bytes_unmapped >> 20) + " MiB unmapped, want 0)");
+    sp.lift_vacate_fence(spanF.base);
+    const auto repF2 = sp.trim(0, 512 * MiB, 0);
+    check(repF2.bytes_unmapped == 64 * MiB,
+          "outer lift released exactly the tail; interior stays fenced (" +
+              std::to_string(repF2.bytes_unmapped >> 20) + " of 64 MiB)");
+    sp.lift_vacate_fence(rF2.span->base);
+    const auto repF3 = sp.trim(0, 512 * MiB, 0);
+    check(repF3.bytes_unmapped == 32 * MiB,
+          "interior lift released the inner vacancy (" +
+              std::to_string(repF3.bytes_unmapped >> 20) + " of 32 MiB)");
+    check(sp.release_span(*rF2.span), "leg f reconciled the drained vacancy");
+    check(sp.release_span(*rF1.span), "leg f released the live low span");
+
     sp.empty_cache();
     return g_failures.load() == 0;
 }

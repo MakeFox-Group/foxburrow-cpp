@@ -1403,6 +1403,16 @@ void Arena::end_ring_block() noexcept {
     t_ring_filling = 0;
 }
 
+// Ring releases carry the SAME vacate fence as slot reaps (audit r4: rings
+// were the one wholesale release outside the fence while sharing its crash
+// shape — a torched streamed job's lane stream still holds kernels READING
+// ring entries when ~BlockPrefetcher drops them, and an unfenced release
+// put those granules on the vacate→harvest→cuMemUnmap path). On a normal
+// job-end teardown the events fire near-immediately and the next sweep
+// pools them — the fence costs nothing where nothing is in flight. Total
+// record failure releases UNFENCED with a warn rather than leaking the
+// ring for the process life (unlike a slot, nothing ever retries a ring
+// release — its owner is already gone).
 std::size_t Arena::release_ring(LayoutKey key) noexcept {
     if (!carved() || key == 0) return 0;
     std::lock_guard<std::mutex> lk(mu_);
@@ -1415,7 +1425,28 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
         const Span sp = r.span();
         if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
         space_.unpin(sp, VmmSpace::kPinSpan);
-        if (!space_.release_span(sp)) return 0;
+        bool degraded = false;
+        std::vector<cudaEvent_t> evs = record_vacate_events_locked_(&degraded);
+        const bool ok = evs.empty()
+            ? space_.release_span(sp)
+            : space_.release_span_fenced(
+                  sp, "ring:" + std::to_string(key));
+        if (!ok) {
+            for (cudaEvent_t e : evs) event_pool_.push_back(e);
+            space_.pin(sp, VmmSpace::kPinSpan);
+            return 0;
+        }
+        if (!evs.empty()) {
+            auto& f = slot_fences_[sp.base];
+            if (f.span.bytes == 0) f.span = sp;
+            else f.span.bytes = std::max(f.span.bytes, sp.bytes);
+            f.events.insert(f.events.end(), evs.begin(), evs.end());
+        } else if (degraded) {
+            spdlog::warn("[fb-ring] dev={} key=0x{:x} released UNFENCED — "
+                         "vacate-fence events could not be recorded (driver "
+                         "distress); in-flight readers of this ring race the "
+                         "next harvest", device_, key);
+        }
         rings_.erase(rings_.begin() + static_cast<std::ptrdiff_t>(i));
         spdlog::info("[fb-ring] dev={} key=0x{:x} released {} MiB (owner gone)",
                      device_, key, sp.bytes >> 20);
@@ -1442,8 +1473,29 @@ std::size_t Arena::release_unused_rings() noexcept {
         const Span sp = r.span();
         if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
         space_.unpin(sp, VmmSpace::kPinSpan);
-        const bool ok = space_.release_span(sp);
-        if (!ok) { if (w != i) rings_[w] = std::move(rings_[i]); ++w; continue; }
+        // Fenced for the same reason release_ring is (see its header note).
+        bool degraded = false;
+        std::vector<cudaEvent_t> evs = record_vacate_events_locked_(&degraded);
+        const bool ok = evs.empty()
+            ? space_.release_span(sp)
+            : space_.release_span_fenced(sp, "ring:" + std::to_string(r.key()));
+        if (!ok) {
+            for (cudaEvent_t e : evs) event_pool_.push_back(e);
+            space_.pin(sp, VmmSpace::kPinSpan);
+            if (w != i) rings_[w] = std::move(rings_[i]);
+            ++w;
+            continue;
+        }
+        if (!evs.empty()) {
+            auto& f = slot_fences_[sp.base];
+            if (f.span.bytes == 0) f.span = sp;
+            else f.span.bytes = std::max(f.span.bytes, sp.bytes);
+            f.events.insert(f.events.end(), evs.begin(), evs.end());
+        } else if (degraded) {
+            spdlog::warn("[fb-ring] dev={} key=0x{:x} released UNFENCED — "
+                         "vacate-fence events could not be recorded",
+                         device_, r.key());
+        }
         freed += sp.bytes;
     }
     rings_.resize(w);
@@ -1629,13 +1681,32 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
                 // space-side guard atomically with the drop, and the sweep
                 // lifts it when the events fire. No lister (standalone
                 // tools) = no fence = today's behaviour.
+                bool fence_degraded = false;
                 std::vector<cudaEvent_t> fence_evs =
-                    record_vacate_events_locked_();
+                    record_vacate_events_locked_(&fence_degraded);
+                if (fence_degraded && fence_evs.empty()) {
+                    // The fence could not be armed at all (every stream's
+                    // event create/record failed). Vacating anyway would be
+                    // the pre-fix unfenced vacate→harvest→unmap window, in
+                    // exactly the distressed regime that kills contexts —
+                    // keep the slot instead (re-pin, same shape as the
+                    // idle_span-false arm below); the next reap retries.
+                    space_.pin(sp, VmmSpace::kPinSpan);
+                    if (w != i) slots_[w] = std::move(slots_[i]);
+                    ++w;
+                    continue;
+                }
                 if (space_.idle_span(sp, !fence_evs.empty(),
                                      sl.last_tenant())) {
                     if (!fence_evs.empty()) {
                         auto& f = slot_fences_[sp.base];
-                        f.span = sp;
+                        // UNION, never overwrite (audit r4 HIGH): a lingering
+                        // same-base fence still carries the predecessor
+                        // span's unfired events, and its extent is what the
+                        // wedge path quarantines — shrinking it would leave
+                        // the old tail outside the quarantine.
+                        if (f.span.bytes == 0) f.span = sp;
+                        else f.span.bytes = std::max(f.span.bytes, sp.bytes);
                         f.events.insert(f.events.end(), fence_evs.begin(),
                                         fence_evs.end());
                     }
@@ -1701,6 +1772,7 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
         }
         // HARD reap (VA pressure / empty_cache): the pre-vacancy behaviour.
         std::vector<cudaEvent_t> hard_fence_evs;
+        bool hard_degraded = false;
         if (!sl.vacant()) {
             if (g_settle_span != nullptr)
                 g_settle_span(device_, sp.base, sp.bytes);
@@ -1716,14 +1788,25 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
             // the rungs would otherwise take immediately. An ALREADY-vacant
             // slot needs nothing here: its fence from the original vacate is
             // range-keyed and still standing.
-            hard_fence_evs = record_vacate_events_locked_();
+            hard_fence_evs = record_vacate_events_locked_(&hard_degraded);
+            if (hard_degraded && hard_fence_evs.empty()) {
+                // Same rule as the soft arm: no fence could be armed, so do
+                // not release unfenced into the exact window this stack
+                // closes. Re-pin, keep the slot, let the next reap retry.
+                space_.pin(sp, VmmSpace::kPinSpan);
+                if (w != i) slots_[w] = std::move(slots_[i]);
+                ++w;
+                continue;
+            }
         }
         const bool ok = hard_fence_evs.empty()
             ? space_.release_span(sp)
             : space_.release_span_fenced(sp, sl.last_tenant());
         if (ok && !hard_fence_evs.empty()) {
             auto& f = slot_fences_[sp.base];
-            f.span = sp;
+            // UNION, never overwrite — see the soft arm.
+            if (f.span.bytes == 0) f.span = sp;
+            else f.span.bytes = std::max(f.span.bytes, sp.bytes);
             f.events.insert(f.events.end(), hard_fence_evs.begin(),
                             hard_fence_evs.end());
         }
@@ -2733,7 +2816,8 @@ cudaEvent_t Arena::take_event_locked_() noexcept {
 // event records), which is the rule that separates this from the O(pending)
 // serialisation class. Device-guarded for the same reason deallocate is —
 // the reap runs on whichever thread needed room.
-std::vector<cudaEvent_t> Arena::record_vacate_events_locked_() noexcept {
+std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
+        bool* degraded) noexcept {
     std::vector<cudaEvent_t> out;
     if (g_lane_stream_lister == nullptr) return out;
     std::vector<cudaStream_t> streams;
@@ -2747,18 +2831,36 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_() noexcept {
     if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
     if (prev != device_ && cudaSetDevice(device_) != cudaSuccess)
         cudaGetLastError();
+    std::size_t failed = 0;
     for (cudaStream_t s : streams) {
         cudaEvent_t e = take_event_locked_();
-        if (e == nullptr) continue;
+        if (e == nullptr) { ++failed; continue; }
         if (cudaEventRecord(e, s) != cudaSuccess) {
             cudaGetLastError();
             event_pool_.push_back(e);
+            ++failed;
             continue;
         }
         out.push_back(e);
     }
     if (prev >= 0 && prev != device_ && cudaSetDevice(prev) != cudaSuccess)
         cudaGetLastError();
+    if (failed > 0) {
+        if (degraded != nullptr) *degraded = true;
+        // NEVER SILENT (audit r4): a partial set narrows the fence to the
+        // streams that recorded; an empty set means no fence can be armed —
+        // both happen exactly in the driver-distress regime the five prod
+        // context deaths occurred in, and the operator must be able to see
+        // it. Rate-limited: this runs under mu_.
+        static std::atomic<std::uint64_t> n{0};
+        const auto k = n.fetch_add(1, std::memory_order_relaxed);
+        if (k < 8 || (k & 0x3Fu) == 0)
+            spdlog::warn("[fb-slot] dev={} vacate-fence event record "
+                         "DEGRADED: {} of {} distinct streams recorded "
+                         "(event create/record failed — driver distress or "
+                         "dying context; occurrence {})",
+                         device_, out.size(), streams.size(), k + 1);
+    }
     return out;
 }
 

@@ -1123,11 +1123,17 @@ public:
         return space_.stats();
     }
     // Trim engine (WORKING_PLAN 2.6): called from the ~5 s watchdog cycle
-    // with a fresh cudaMemGetInfo reading, never per-allocation.
-    // Sweeps the vacate fences FIRST: the watchdog is the liveness path for
-    // fence lifting on an otherwise-idle card (allocate's sweep only runs
-    // under traffic), and a trim that never sees a lift can never reclaim a
-    // vacated slot's granules.
+    // with a fresh cudaMemGetInfo reading, never per-allocation — and only
+    // under driver-fence pressure (free < kDriverFenceFloor), so this is
+    // NOT a periodic fence-lift liveness path (audit r4 LOW: the old claim
+    // here overstated it). Liveness needs none: every consumer that a
+    // standing fence could block sweeps on entry (allocate rung 0,
+    // reap_free_slots, settle_pending/settle_wait, yield_to_driver, and
+    // this trim), so a fired fence lifts at the first moment anything
+    // wants the bytes; on a genuinely idle card it simply stays armed —
+    // bounded state, one guard per span base, events out of the pool.
+    // The sweep below is still FIRST so this trim can reclaim what earlier
+    // vacates' events already allow.
     VmmSpace::TrimReport trim_space(std::size_t driver_free_now,
                                     std::size_t driver_free_target,
                                     std::size_t min_retain) noexcept {
@@ -1524,7 +1530,14 @@ private:
         std::vector<cudaEvent_t> events;
     };
     std::unordered_map<std::uintptr_t, SlotFence> slot_fences_;
-    [[nodiscard]] std::vector<cudaEvent_t> record_vacate_events_locked_() noexcept;
+    // `degraded`, when non-null, is set true if any live lane stream FAILED
+    // to get an event recorded (create/record failure — driver distress).
+    // An empty return with *degraded==true means the fence could not be
+    // armed AT ALL; the vacate arms keep the slot instead of proceeding
+    // unfenced (audit r4: the silent all-fail arm restored the pre-fix
+    // vacate→harvest→unmap behaviour in exactly the regime that kills).
+    [[nodiscard]] std::vector<cudaEvent_t>
+    record_vacate_events_locked_(bool* degraded = nullptr) noexcept;
     void sweep_slot_fences_locked_() noexcept;
 
     // Bounding interval over every slot span, so the free path can skip the

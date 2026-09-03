@@ -8,6 +8,7 @@
 #include "foxburrow/gpu_class.hpp"   // /vram: per-card capability class
 #include "foxburrow/family_traits.hpp"   // accepts_init_image submit gate
 #include "foxburrow/model_cache.hpp"   // /host_cache: [cache-N] pool state
+#include "foxburrow/host_warmer.hpp"   // cache_map / hint frames, claim-time cold gate, readiness
 #include "foxburrow/sdxl_components.hpp"   // SdxlCheckpointModel (warm_baked reads its value)
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/birefnet.hpp"
@@ -420,8 +421,11 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
         // cpu_load — symmetric bounded off-GPU CPU clean-checkpoint disk-load lane. Same daemon-global
         // semantics as cpu_bake; the bot reads slots["cpu_load"].free to gate COLD-checkpoint generate
         // jobs (a WARM checkpoint, seen via affinity, bypasses it). Absent on an old daemon → ungated.
+        // Background host warms (the bot's cache map / hints) share the disk, so they count as busy
+        // here — the bot then stops sending cold work to a saturated lane — while the Prep branch
+        // keeps its own permit (SchedulerDriver::try_begin_warm never takes the last one).
         const std::size_t llim  = drv->load_limit();
-        const std::size_t lbusy = std::min(drv->load_in_flight(), llim);
+        const std::size_t lbusy = std::min(drv->load_in_flight() + drv->warm_in_flight(), llim);
         nlohmann::json le;
         le["total"]        = llim;
         le["busy"]         = lbusy;
@@ -953,6 +957,8 @@ template <> int64_t     get_or(const std::unordered_map<std::string, std::string
                                const std::string&, int64_t);
 template <> double      get_or(const std::unordered_map<std::string, std::string>&,
                                const std::string&, double);
+template <> bool        get_or(const std::unordered_map<std::string, std::string>&,
+                               const std::string&, bool);
 
 // ?tile_size: 0/absent = auto, else >= kMinExplicitTileSize. Declared here
 // because the upscale entry points above precede BadParamError's definition;
@@ -1792,14 +1798,83 @@ void ws_handle_claim(WSSession& session,
             validate_enhance_upscaler(p, family);
             if (auto why = validate_models_ready(dispatcher.registry(), p))
                 return err("model_not_ready", *why);
+            // CLAIM-TIME HOST-CACHE GATE (owner directive 3: a job must NEVER
+            // occupy a GPU — or a slot, an accept pin, a fence — waiting on a
+            // checkpoint disk read). SDXL only: it is the one family whose bag
+            // is a host-only master with a probe that costs two stats.
+            //
+            //   Warm            -> accept; the job HOLDS the bag from here to terminal.
+            //   Cold / Loading  -> if the bot said cold_ok=false: refuse with the
+            //                      ETA measured on THIS host and kick the read in
+            //                      the background (cpu_load lane, never the last
+            //                      permit). The bot holds the job in its queue and
+            //                      re-offers when warm_models flips — or finishes
+            //                      it on a burrow that is already warm first.
+            //                      cold_ok absent/true (an older bot, or the bot's
+            //                      force backstop): accept and prep as before.
+            //   HostFull        -> the pool cannot hold this beside live jobs'
+            //                      masters: refuse (host_full, 5 s) when
+            //                      [scheduler] host_full_refuse is on; logged
+            //                      either way.
+            //   FailedRecently  -> accept: the prep fails with the REAL error and
+            //                      the bot terminalizes through the class map,
+            //                      instead of an ETA loop hiding a broken file.
+            //
+            // All refusals precede the fence commit and the accept gate by
+            // construction, so nothing is poisoned and nothing is held.
+            std::shared_ptr<foxburrow::ModelBase> held_master;
+            if (family == foxburrow::ModelFamily::SDXL) {
+                if (auto entry = dispatcher.registry().find_checkpoint(p.model);
+                    entry && entry->status == foxburrow::HashStatus::Ready) {
+                    const bool cold_ok = get_or<bool>(q, "cold_ok", true);
+                    const bool refuse_cold = !cold_ok && dispatcher.cold_claim_refuse();
+                    auto pr = dispatcher.host_warmer().probe_sdxl(*entry, /*kick=*/refuse_cold);
+                    using PK = foxburrow::HostWarmer::ProbeKind;
+                    switch (pr.kind) {
+                        case PK::Warm:
+                            held_master = std::move(pr.master);
+                            break;
+                        case PK::Cold:
+                        case PK::Loading:
+                            if (refuse_cold) {
+                                spdlog::info("[claim] job {} refused cold_model: '{}' not in host RAM "
+                                             "({}, eta {} ms)", job_id, p.model,
+                                             pr.kind == PK::Loading ? "reading" : "read kicked",
+                                             pr.eta_ms);
+                                return err("cold_model",
+                                    "checkpoint '" + p.model + "' is not in host RAM on this burrow ("
+                                    + (pr.kind == PK::Loading ? "read in flight" : "read kicked")
+                                    + "); re-offer when warm",
+                                    pr.eta_ms);
+                            }
+                            break;
+                        case PK::HostFull:
+                            spdlog::warn("[claim] job {} host_full: pool cannot admit '{}' ({} MiB) "
+                                         "beside the masters live jobs hold{}", job_id, p.model,
+                                         entry->size_bytes >> 20,
+                                         dispatcher.host_full_refuse() ? " — refusing" : " — accepting (host_full_refuse=false)");
+                            if (dispatcher.host_full_refuse())
+                                return err("host_full",
+                                    "host pool cannot hold '" + p.model + "' beside the checkpoints "
+                                    "running jobs hold on this burrow",
+                                    /*retry_after_ms=*/5000);
+                            break;
+                        case PK::FailedRecently:
+                        case PK::Unsupported:
+                            break;
+                    }
+                }
+            }
             // Spec retention-heat (§7.12.6): record the real model use so the
             // keeper-lease (§7.9) + value() warmth bias (§7.10.3) track demand.
+            // Deliberately AFTER the gate: a refused claim recorded no heat.
             foxburrow::broker_instance().on_model_use(
                 p.model,
                 static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count()));
             job = std::make_shared<foxburrow::GenerateJob>(
                 job_id, family, std::move(p));
+            if (held_master) job->add_hold(std::move(held_master));
         }
     } catch (const std::exception& e) {
         return err("bad_params", e.what());
@@ -2124,6 +2199,45 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
     return gpus;
 }
 
+// READINESS PER (CARD, MODEL) — owner directive 5. One entry per physical card
+// that has an opening right now: its free lanes, the caps that opening honours
+// (post fit-filter, post trim, post drain — the same computation slot_groups
+// aggregates, so an entry here IS an opening the bot may claim against), and
+// the checkpoint stems whose UNet is resident on that card. "GPU ready for
+// model M" on the bot = a card listing M in `resident` with lanes_free > 0 and
+// the job's family in `caps`; "warm-ready" = any such card while M is in
+// warm_models. A 5090 running three SDXL lanes off one resident copy reports
+// one card with lanes_free up to 3 — readiness is per card, openings per lane,
+// and a second copy is never warmed on a card that already holds one because
+// residency is keyed by card, not lane.
+nlohmann::json build_readiness_json(Dispatcher& dispatcher) {
+    nlohmann::json arr = nlohmann::json::array();
+    if (!foxburrow::Gpus::initialised()) return arr;
+    for (const auto& [dev, op] : dispatcher.slot_openings()) {
+        nlohmann::json e;
+        e["dev"]        = dev;
+        e["lanes"]      = op.lanes;
+        e["lanes_free"] = op.lanes_free;
+        e["caps"]       = op.caps;
+        nlohmann::json res = nlohmann::json::array();
+        if (dev >= 0 && dev < static_cast<int>(foxburrow::Gpus::instance().card_count())) {
+            auto& card = foxburrow::Gpus::instance().card(dev);
+            if (card.has_residency()) {
+                std::set<std::string> stems;
+                for (const auto& rc : card.residency_snapshot())
+                    if (rc.subkind == "unet" && !rc.label.empty()) stems.insert(rc.label);
+                for (const auto& s : stems) res.push_back(s);
+            }
+            e["video_state"] = card.video_state() == foxburrow::Gpu::CardVideoState::Image ? "image"
+                             : card.video_state() == foxburrow::Gpu::CardVideoState::Video ? "video"
+                             : "draining";
+        }
+        e["resident"] = std::move(res);
+        arr.push_back(std::move(e));
+    }
+    return arr;
+}
+
 // Build the status_update snapshot. Pulled out of StatusBroadcaster::loop
 // so we can also use it as the canonical /api/v1/status REST shape.
 nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
@@ -2372,6 +2486,15 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         warm_baked.push_back(std::move(j));
     }
     out["warm_baked"] = std::move(warm_baked);
+
+    // The bot-authored host cache map's reflection (host_warmer.hpp): the SDXL
+    // checkpoint pool (budget, entries with in_use/wanted), reads in flight
+    // with measured ETAs, queued reads, live hints, recent failures, and the
+    // last applied map seq. Old bots ignore the key. warm_models above is
+    // UNCHANGED — it stays the residency tier's source.
+    out["host_cache"] = dispatcher.host_warmer().snapshot_json();
+    // Per-(card, model) readiness — owner directive 5. See build_readiness_json.
+    out["readiness"] = build_readiness_json(dispatcher);
 
     // LoRA count rather than full list — the bot got the list via the
     // initial inventory frame and tracks deltas. Sending 200k names per
@@ -2658,6 +2781,18 @@ int64_t get_or(const std::unordered_map<std::string, std::string>& q, const std:
 template <>
 double get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, double def) {
     auto it = q.find(k); return it == q.end() ? def : guarded_stod(k, it->second);
+}
+// Booleans arrive as the strings json_object_to_query_map writes ("true"/"false")
+// or as an HTTP query flag; anything else keeps the default rather than throwing
+// — an unparseable flag must never turn a claim into bad_params.
+template <>
+bool get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, bool def) {
+    auto it = q.find(k);
+    if (it == q.end()) return def;
+    const std::string& v = it->second;
+    if (v == "true" || v == "1" || v == "yes" || v == "on")  return true;
+    if (v == "false" || v == "0" || v == "no" || v == "off") return false;
+    return def;
 }
 
 // Serialize one ModelEntry to JSON for the /models /loras endpoints.
@@ -3638,6 +3773,75 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["type"] = "ack";
         a["of"]   = "demand";
         session->push_json(a);
+    } else if (type == "cache_map") {
+        // BOT-AUTHORED HOST CACHE MAP (owner directive 1). A RANKED list of
+        // SDXL checkpoint stems the bot wants host-warm on THIS burrow, leased
+        // by ttl_ms: the daemon prefetches them in rank order on the cpu_load
+        // lane (never the last permit, never evicting a wanted or in-use
+        // master) and orders the host pool's victims unwanted-first. Past the
+        // lease it is as if no map had been sent. No pins, no reservations.
+        //   {"type":"cache_map","seq":N,"ttl_ms":90000,
+        //    "host":[{"model":"stem","weight":312}, ...]}
+        std::uint64_t seq = j.value("seq", 0ULL);
+        int ttl_ms = j.value("ttl_ms", 90000);
+        ttl_ms = std::clamp(ttl_ms, 5000, 600000);
+        std::vector<foxburrow::HostWarmer::MapEntry> ranked;
+        if (auto it = j.find("host"); it != j.end() && it->is_array()) {
+            constexpr std::size_t kMaxEntries = 256;
+            for (auto& e : *it) {
+                if (ranked.size() >= kMaxEntries) break;
+                foxburrow::HostWarmer::MapEntry me;
+                if (e.is_string()) me.stem = e.get<std::string>();
+                else if (e.is_object()) {
+                    me.stem   = e.value("model", "");
+                    me.weight = std::clamp(e.value("weight", 0), 0, 1 << 20);
+                }
+                if (me.stem.empty() || me.stem.size() > 128) continue;
+                ranked.push_back(std::move(me));
+            }
+        }
+        const auto ack = dispatcher.host_warmer().set_cache_map(seq, ttl_ms, ranked);
+        nlohmann::json a;
+        a["type"]     = "ack";
+        a["of"]       = "cache_map";
+        a["seq"]      = seq;
+        a["accepted"] = ack.accepted;
+        a["ignored"]  = ack.ignored;
+        session->push_json(a);
+    } else if (type == "hint") {
+        // READINESS HINT (owner addendum 2026-09-03, modelled on the slot-drain
+        // path): "get a GPU ready for this job". op=ready host-warms the model
+        // (claim-origin priority) and counts as drain demand for its family
+        // until cancelled or expired; op=cancel drops it (a read already in
+        // flight finishes — one bounded file — and lands as an ordinary warm
+        // entry). Cheap, idempotent (a repeat refreshes the ttl), never a VRAM
+        // pin, never the last cpu_load permit. The bot holds the job in its
+        // queue until readiness/warm_models shows a ready (card, model) here
+        // or elsewhere, then dispatches there and cancels the rest.
+        //   {"type":"hint","op":"ready","hint_id":"<job>","model":"stem","ttl_ms":60000}
+        const std::string op      = j.value("op", "ready");
+        const std::string hint_id = j.value("hint_id", "");
+        const std::string model   = j.value("model", "");
+        nlohmann::json a;
+        a["type"]    = "ack";
+        a["of"]      = "hint";
+        a["op"]      = op;
+        a["hint_id"] = hint_id;
+        if (hint_id.empty() || hint_id.size() > 128) {
+            a["state"] = "bad_args";
+        } else if (op == "cancel") {
+            a["state"] = dispatcher.host_warmer().cancel_hint(hint_id) ? "cancelled" : "unknown";
+        } else if (model.empty() || model.size() > 128) {
+            a["state"] = "bad_args";
+        } else {
+            const int ttl_ms = std::clamp(j.value("ttl_ms", 60000), 1000, 600000);
+            const auto hk = dispatcher.host_warmer().set_hint(hint_id, model, ttl_ms);
+            a["state"] = hk.state;
+            if (hk.eta_ms > 0) a["eta_ms"] = hk.eta_ms;
+        }
+        session->push_json(a);
+        // A hint changes demand_for() (drain rule) and the readiness advert.
+        dispatcher.fire_status_dirty();
     } else if (type == "result_ack") {
         // Bot confirms it received the binary
         // result intact. Daemon frees the bytes
@@ -3740,6 +3944,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         nlohmann::json err;
         err["type"]    = "error";
         err["code"]    = "unknown_command";
+        err["of"]      = type;   // so a bot can attribute the refusal to the frame it sent
         err["message"] = "type='" + type + "' not recognized";
         session->push_json(err);
     }
@@ -4079,6 +4284,14 @@ void handle_one_request(
                             ec_list.push_back(foxburrow::to_string(ec));
                         }
                         welcome["error_classes"] = std::move(ec_list);
+                        // FEATURE ADVERT: the additive frames/fields this
+                        // daemon speaks, so a bot gates each new behaviour on
+                        // this set instead of provoking unknown_command. An
+                        // older daemon has no `features`; the bot then sends
+                        // no cache_map/hint and never sets cold_ok.
+                        welcome["features"] = nlohmann::json::array({
+                            "cache_map", "hint", "cold_model", "host_full",
+                            "host_cache", "readiness"});
                         // job_kinds / ops_available / models_available /
                         // pixel_limits — the bot's OnWelcomeFrame reads these
                         // to set its JobKind* flags + pixel ceilings. The

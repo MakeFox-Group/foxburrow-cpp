@@ -2400,8 +2400,14 @@ bool VmmSpace::unmap_or_restore_(std::uintptr_t va,
         // exactly the geometry of the vacate→unmap context-death class — with
         // the fence in place it can only mean the fence LIFTED first (events
         // fired), so the line is a cheap always-on record, not an alarm. The
-        // atomic gate keeps the no-guard steady state at one relaxed load.
-        if (vacate_guard_count_.load(std::memory_order_relaxed) != 0)
+        // bounding-interval gate (guard_lo_/guard_hi_, the slot_lo_/slot_hi_
+        // pattern) keeps the cost at two relaxed loads and two compares for
+        // every unmap that is nowhere near a guarded span — which under
+        // steady slot churn is nearly all of them, and an existence-only gate
+        // re-serialised whole trim batches through an extra mu_ per granule.
+        if (va >= guard_lo_.load(std::memory_order_relaxed) &&
+            va <  guard_hi_.load(std::memory_order_relaxed) &&
+            vacate_guard_count_.load(std::memory_order_relaxed) != 0)
             unmap_audit_(va);
         return true;
     }
@@ -2707,8 +2713,7 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
     if (auto git = vacate_guards_.find(s.base); git != vacate_guards_.end()) {
         if (git->second.fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
         vacate_guards_.erase(git);
-        vacate_guard_count_.store(vacate_guards_.size(),
-                                  std::memory_order_relaxed);
+        refresh_guard_bounds_locked_();
     }
     return true;
 }
@@ -2716,6 +2721,18 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
 // ---------------------------------------------------------------------------
 // vacate fence / unmap audit
 // ---------------------------------------------------------------------------
+
+void VmmSpace::refresh_guard_bounds_locked_() noexcept {
+    std::uintptr_t lo = 0, hi = 0;
+    for (const auto& [b, g] : vacate_guards_) {
+        (void)b;
+        if (hi == 0) { lo = g.lo; hi = g.hi; }
+        else { lo = std::min(lo, g.lo); hi = std::max(hi, g.hi); }
+    }
+    guard_lo_.store(lo, std::memory_order_relaxed);
+    guard_hi_.store(hi, std::memory_order_relaxed);
+    vacate_guard_count_.store(vacate_guards_.size(), std::memory_order_relaxed);
+}
 
 void VmmSpace::register_vacate_guard_locked_(std::uintptr_t base,
                                              std::size_t bytes, bool fenced,
@@ -2732,7 +2749,7 @@ void VmmSpace::register_vacate_guard_locked_(std::uintptr_t base,
     g.vacated_ms = now;
     g.label = std::move(label);
     g.audit_hits = 0;
-    vacate_guard_count_.store(vacate_guards_.size(), std::memory_order_relaxed);
+    refresh_guard_bounds_locked_();
 }
 
 void VmmSpace::prune_vacate_guards_locked_(std::int64_t now_ms) noexcept {
@@ -2746,7 +2763,7 @@ void VmmSpace::prune_vacate_guards_locked_(std::int64_t now_ms) noexcept {
         else
             ++it;
     }
-    vacate_guard_count_.store(vacate_guards_.size(), std::memory_order_relaxed);
+    refresh_guard_bounds_locked_();
 }
 
 void VmmSpace::lift_vacate_fence(std::uintptr_t base) noexcept {
@@ -3051,7 +3068,7 @@ void VmmSpace::abandon() noexcept {
     // space no longer owns.
     vacate_guards_.clear();
     fenced_guard_count_ = 0;
-    vacate_guard_count_.store(0, std::memory_order_relaxed);
+    refresh_guard_bounds_locked_();
     // ZEROED BESIDE THE MAP IT COUNTS, like harvest_inflight_ above. Clearing
     // live_spans_ while leaving this charged left the one counter va_alarm
     // keys on reporting spans that no longer exist on a dead device. The

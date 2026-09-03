@@ -1635,6 +1635,7 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
                                      sl.last_tenant())) {
                     if (!fence_evs.empty()) {
                         auto& f = slot_fences_[sp.base];
+                        f.span = sp;
                         f.events.insert(f.events.end(), fence_evs.begin(),
                                         fence_evs.end());
                     }
@@ -1722,6 +1723,7 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
             : space_.release_span_fenced(sp, sl.last_tenant());
         if (ok && !hard_fence_evs.empty()) {
             auto& f = slot_fences_[sp.base];
+            f.span = sp;
             f.events.insert(f.events.end(), hard_fence_evs.begin(),
                             hard_fence_evs.end());
         }
@@ -2763,15 +2765,19 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_() noexcept {
 // Host-async fence sweep: query, never wait. A fence whose events all fired
 // lifts the space-side guard (arena→space is the one permitted lock
 // direction) and returns its events to the pool. An ERRORED event is the
-// D52 shape — a dying context, not a retired one — so the fence WEDGES:
-// its granules stay unharvestable (the safe direction; a dying DMA may
-// still touch them) until abandon() writes the state off. Handles of a
-// wedged fence are dropped, never pooled — they live on the dying context.
+// D52 shape — a dying context, not a retired one — so the span is
+// QUARANTINED, exactly what drain_pending does to a poisoned block: the
+// granules leave the idle census (no phantom idle bytes advertised to the
+// flush logic), stay excluded from every harvest, fail reclaim_span (the
+// slot cold-reloads if the device somehow survives), and only abandon()
+// reclaims them. Handles of an errored fence are dropped, never pooled —
+// they live on the dying context.
 void Arena::sweep_slot_fences_locked_() noexcept {
     if (slot_fences_.empty()) return;
     for (auto it = slot_fences_.begin(); it != slot_fences_.end(); ) {
         SlotFence& f = it->second;
-        while (!f.wedged && !f.events.empty()) {
+        bool errored = false;
+        while (!f.events.empty()) {
             const cudaError_t st = cudaEventQuery(f.events.back());
             if (st == cudaSuccess) {
                 event_pool_.push_back(f.events.back());
@@ -2781,14 +2787,23 @@ void Arena::sweep_slot_fences_locked_() noexcept {
             if (st == cudaErrorNotReady) break;
             cudaGetLastError();
             spdlog::error("[fb-slot] dev={} vacate-fence event errored ({}) "
-                          "for span base {:#x} — fence WEDGED: the granules "
-                          "stay unharvestable (context dying; abandon "
+                          "for span base {:#x} — span QUARANTINED: bytes "
+                          "withheld from reuse (context dying; abandon "
                           "reclaims the state)",
                           device_, cudaGetErrorName(st), it->first);
-            f.wedged = true;
+            errored = true;
             f.events.clear();   // handles die with the context; never pooled
         }
-        if (!f.wedged && f.events.empty()) {
+        if (errored) {
+            // Quarantine FIRST, then lift: the quarantine bit excludes the
+            // granules from harvest on its own, so there is no instant of
+            // unprotected harvestability between the two space calls.
+            space_.quarantine(f.span);
+            space_.lift_vacate_fence(it->first);
+            it = slot_fences_.erase(it);
+            continue;
+        }
+        if (f.events.empty()) {
             space_.lift_vacate_fence(it->first);
             it = slot_fences_.erase(it);
         } else {

@@ -1512,11 +1512,16 @@ private:
     // lane stream, recorded at vacate under mu_ (bounded, like deallocate's
     // per-stream records), with the space-side guard registered atomically
     // inside idle_span/release_span_fenced. sweep_slot_fences_locked_ lifts
-    // the guard once every event fires; a wedged fence (event error = dying
-    // context, the D52 shape) never lifts and is written off by abandon().
+    // the guard once every event fires; a WEDGED fence (event error = dying
+    // context, the D52 shape) QUARANTINES the span instead — the same
+    // machinery drain_pending's poisoned blocks use: the granules leave the
+    // idle census (no phantom idle_bytes() for torch's flush logic, r1
+    // audit MEDIUM), stay excluded from every harvest and from
+    // reclaim_span (the covering slot cold-reloads), and only abandon()
+    // reclaims them. The span extent is carried for exactly that call.
     struct SlotFence {
+        Span span{};
         std::vector<cudaEvent_t> events;
-        bool wedged = false;
     };
     std::unordered_map<std::uintptr_t, SlotFence> slot_fences_;
     [[nodiscard]] std::vector<cudaEvent_t> record_vacate_events_locked_() noexcept;

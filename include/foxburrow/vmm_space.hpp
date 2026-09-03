@@ -1184,6 +1184,15 @@ private:
     // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:
     // 0 guards ⇒ no mu_ taken per cuMemUnmap. Mirrors vacate_guards_.size().
     std::atomic<std::size_t> vacate_guard_count_{0};
+    // Bounding interval over every guard (the slot_lo_/slot_hi_ pattern), so
+    // the audit hook costs two relaxed loads and two compares per unmap when
+    // guards exist but the VA is nowhere near one — under steady slot churn
+    // the guard set is non-empty almost continuously, and gating on
+    // existence alone re-serialised every trim/yield unmap batch through an
+    // extra mu_ acquisition per granule (r1 audit MEDIUM).
+    std::atomic<std::uintptr_t> guard_lo_{0};
+    std::atomic<std::uintptr_t> guard_hi_{0};
+    void refresh_guard_bounds_locked_() noexcept;
     void register_vacate_guard_locked_(std::uintptr_t base, std::size_t bytes,
                                        bool fenced, std::string label) noexcept;
     void prune_vacate_guards_locked_(std::int64_t now_ms) noexcept;

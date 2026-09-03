@@ -611,10 +611,13 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
     if (!tok_clip_l_) return clip_l_;
     card().touch_model(tok_clip_l_);
     // Pin handoff (see load_pin_unet_): outside life_->m, released when
-    // a stage pin covering CLIP_L lands. On the fresh path this RE-pins the
-    // token the copy_on-time pin above already holds (move-assign lands the
-    // new pin before releasing the old — no unpinned instant); on the warm
-    // path it is the only pin, guarding the inter-job gap.
+    // a stage pin covering CLIP_L lands. On the fresh path the copy_on-time
+    // pin above already holds this exact token — re-pinning would be a
+    // refcount no-op that COSTS a stream synchronize (TenancyPins move-assign
+    // releases the old guard, and release() syncs when non-empty), so skip
+    // it. The warm path (loaded flag set at entry, no copy-time pin) still
+    // takes the guard here against the inter-job gap.
+    if (load_pin_clip_l_.holds(tok_clip_l_)) return clip_l_;
     load_pin_clip_l_ = Gpus::instance().card(device_.index()).pin(
         std::vector<TenantId>{tok_clip_l_});
     if (load_pin_clip_l_.count() > 0) return clip_l_;
@@ -699,6 +702,8 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
     if (clip_g_fresh) publish_writer_fence(clip_g_mu_, device_);
     if (!tok_clip_g_) return clip_g_;
     card().touch_model(tok_clip_g_);
+    // Fresh path already holds the copy_on-time pin — see get_clip_l's tail.
+    if (load_pin_clip_g_.holds(tok_clip_g_)) return clip_g_;
     load_pin_clip_g_ = Gpus::instance().card(device_.index()).pin(
         std::vector<TenantId>{tok_clip_g_});
     if (load_pin_clip_g_.count() > 0) return clip_g_;
@@ -788,7 +793,11 @@ SDXLUNet& SDXLPipeline::get_unet() {
         // to the copy_on return itself.
         load_pin_unet_ = Gpus::instance().card(device_.index()).pin(
             std::vector<TenantId>{copy.token()});
-        if (load_pin_unet_.count() == 0) {
+        // copy.token() guard, same as the encoders': a tokenless copy (no
+        // residency on this card) has nothing to pin, and reading its empty
+        // guard as a displacement would drive a healthy load into the retry
+        // ladder for a row that never existed.
+        if (copy.token() && load_pin_unet_.count() == 0) {
             spdlog::warn("[{}] UNet load pin did NOT land on token {} — the "
                          "row was already retiring at copy_on return "
                          "({} of 3)",
@@ -880,6 +889,10 @@ SDXLUNet& SDXLPipeline::get_unet() {
     if (unet_fresh) publish_writer_fence(unet_mu_, device_);
     if (tok_unet_) {
         card().touch_model(tok_unet_);
+        // Fresh path already holds the copy_on-time pin on this exact token —
+        // re-pinning is a refcount no-op that costs a stream synchronize in
+        // the move-assign's release (see get_clip_l's tail).
+        if (load_pin_unet_.holds(tok_unet_)) return unet_;
         // Pin handoff: hold the freshly-loaded UNet until a stage's own pin
         // lands (released in ensure_vram_for_stage). Taken OUTSIDE life_->m —
         // pinning takes the residency lock, and an evictor holding it may be

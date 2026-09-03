@@ -162,15 +162,26 @@ std::size_t torch_card(int dev, const JobId& own_job,
         int prev = -1;
         if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
         if (prev != dev && cudaSetDevice(dev) != cudaSuccess) cudaGetLastError();
-        std::vector<cudaEvent_t> evs;
+        // One event per DISTINCT stream: an unsplit card's lanes all report
+        // the default stream, and N events on one stream retire together —
+        // redundant records for nothing (same dedupe the vacate-fence
+        // lister's consumer does).
+        std::vector<cudaStream_t> streams;
         auto& gpus = Gpus::instance();
         for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
             auto& lane = gpus.lane(static_cast<int>(i));
             if (lane.card().cuda_index() != dev) continue;
+            streams.push_back(lane.stream().stream());
+        }
+        std::sort(streams.begin(), streams.end());
+        streams.erase(std::unique(streams.begin(), streams.end()),
+                      streams.end());
+        std::vector<cudaEvent_t> evs;
+        for (cudaStream_t s : streams) {
             cudaEvent_t e = nullptr;
             if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming)
                 != cudaSuccess) { cudaGetLastError(); continue; }
-            if (cudaEventRecord(e, lane.stream().stream()) != cudaSuccess) {
+            if (cudaEventRecord(e, s) != cudaSuccess) {
                 cudaGetLastError();
                 (void)cudaEventDestroy(e);
                 continue;
@@ -179,27 +190,43 @@ std::size_t torch_card(int dev, const JobId& own_job,
         }
         const auto deadline = std::chrono::steady_clock::now()
                             + std::chrono::milliseconds(2000);
-        bool all = true;
+        bool timed_out = false;
+        bool errored   = false;
         for (cudaEvent_t e : evs) {
             for (;;) {
                 const cudaError_t st = cudaEventQuery(e);
                 if (st == cudaSuccess) break;
-                if (st != cudaErrorNotReady) { cudaGetLastError(); break; }
+                if (st != cudaErrorNotReady) {
+                    // NOT "retired" — a context error, and this call site is
+                    // the one most likely to see a genuine one (it runs right
+                    // after peer kills, on a card in trouble). Say WHICH,
+                    // distinctly from the deadline case: the operator must be
+                    // able to tell clean retirement, deadline, and a dying
+                    // context apart.
+                    cudaGetLastError();
+                    spdlog::warn("[torch] dev={} lane-stream drain event "
+                                 "errored ({}) — context may be dying; the "
+                                 "strip proceeds under the vacate fence",
+                                 dev, cudaGetErrorName(st));
+                    errored = true;
+                    break;
+                }
                 if (std::chrono::steady_clock::now() >= deadline) {
-                    all = false;
+                    timed_out = true;
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
-            if (!all) break;
+            if (timed_out) break;
         }
         for (cudaEvent_t e : evs) (void)cudaEventDestroy(e);
         if (prev >= 0 && prev != dev && cudaSetDevice(prev) != cudaSuccess)
             cudaGetLastError();
-        if (!all)
+        if (timed_out)
             spdlog::warn("[torch] dev={} lane-stream drain hit the 2000 ms "
                          "deadline — killed work still in flight; the strip "
                          "proceeds under the vacate fence", dev);
+        (void)errored;
     }
     // Strip residency, POLICY PINS INCLUDED (R2: "evict every resident incl.
     // policy pins"). Stage pins of just-killed peers lift as their stages

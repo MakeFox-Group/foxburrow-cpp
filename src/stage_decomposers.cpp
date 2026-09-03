@@ -888,7 +888,14 @@ public:
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
         // Pull upscaled image from upstream Esrgan stage's ctx slot.
-        auto enc = pipe->hires_vae_encode_only(ctx->hires_upscaled, req);
+        // Hand over the base TextEncode's prompts exactly as SdxlDenoiseStage
+        // does: this phase never reads the conditioning, and without `pre`
+        // the pipeline re-encoded the whole prompt (CLIP load + LoRA apply +
+        // every chunk) just to discard it. Empty encoded (regional) → the
+        // pipeline falls back to its local encode as before.
+        const SDXLPipeline::EncodedPrompts* pre =
+            ctx->encoded.pos_sequence.defined() ? &ctx->encoded : nullptr;
+        auto enc = pipe->hires_vae_encode_only(ctx->hires_upscaled, req, pre);
         ctx->hires_x_pre_noise = enc.x_hr_pre_noise;
         ctx->hires_width       = enc.hr_width;
         ctx->hires_height      = enc.hr_height;

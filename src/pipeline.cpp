@@ -4789,7 +4789,8 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
 // SdxlDenoiseStage can resume on a possibly-different GPU.
 SDXLPipeline::HiresEncodeResult
 SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
-                                    const GenerateParams& req)
+                                    const GenerateParams& req,
+                                    const EncodedPrompts* pre)
 {
     apply_vae_dtype(req);
     if (req.hires_upscale <= 1.001f) {
@@ -4798,11 +4799,29 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
     }
     SdxlSplitDecodeOut split;
     split.skip_after_hires_encode = true;
+    // Same hydration as hires_denoise_only. This phase returns at the
+    // phase-split exit before the conditioning is ever read, so a local
+    // encode here is pure waste — but sdxl_generate_impl's Stage 1 runs
+    // unconditionally, and without `pre` it re-loaded both CLIPs, re-applied
+    // the at-output LoRA stack and re-encoded every chunk (32 s on a
+    // 123-chunk prompt, billed as VAE_ENCODE compute). The fast path's own
+    // guards (regional / advanced-cond) still force the local encode where
+    // the precomputed tensors would be wrong.
+    SdxlPreEncodedIn pin{};
+    if (pre && pre->pos_sequence.defined() && pre->neg_sequence.defined()) {
+        pin.pos_sequence = pre->pos_sequence;
+        pin.pos_pooled   = pre->pos_pooled;
+        pin.pos_chunks   = pre->pos_chunks;
+        pin.neg_sequence = pre->neg_sequence;
+        pin.neg_pooled   = pre->neg_pooled;
+        pin.neg_chunks   = pre->neg_chunks;
+    }
     (void)sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                              upscaler_aux_finder_, req,
                              /*resume_base_image=*/&upscaled,
                              /*resume_image_pre_upscaled=*/true,
-                             &split);
+                             &split,
+                             pin.valid() ? &pin : nullptr);
     HiresEncodeResult out;
     out.x_hr_pre_noise = split.x_hr_pre_noise;
     out.hr_width       = split.width;

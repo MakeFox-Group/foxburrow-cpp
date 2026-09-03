@@ -626,8 +626,20 @@ public:
     // x_hr on CPU so SdxlDenoiseStage on a different GPU can
     // `.to(device)`. `upscaled` must already be at hires resolution
     // (run generate_hires_pre first).
+    //
+    // `pre`: the base TextEncode stage's EncodedPrompts, same contract as
+    // hires_denoise_only. This phase bails at the phase-split exit BEFORE
+    // anything reads the conditioning, yet sdxl_generate_impl still has to
+    // build pos/neg on the way in — and without `pre` that is a full local
+    // CLIP encode (CLIP load + at-output LoRA apply + every chunk through
+    // both encoders) whose output is thrown away. Prod maltose job 31971583:
+    // a 123-chunk prompt billed 32 s of that dead encode as VAE_ENCODE
+    // compute. With `pre` the fast path hydrates from CPU tensors instead.
+    // Regional / advanced-cond prompts ignore it exactly as the denoise
+    // phase does.
     HiresEncodeResult hires_vae_encode_only(const GeneratedImage& upscaled,
-                                            const GenerateParams& req);
+                                            const GenerateParams& req,
+                                            const EncodedPrompts* pre = nullptr);
 
     // Run JUST the hires noise-add + UNet denoise. Returns x_final on
     // CPU so SdxlVaeDecodeFinalHiresStage on a different GPU can

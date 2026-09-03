@@ -482,36 +482,41 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
 }
 
 // See the header comment. Lives HERE, beside the ltx_*_cache().get calls that
-// mint these exact (label, subkind) pairs, so the names cannot drift apart in
-// two files. Resolution is by residency token_for_tenant — the same live-token
-// lookup load_dit's soft-keep uses (:987) — because the pipeline handles are
-// null-by-design at dit_sample time (the store keeps the DeviceCopy warm; the
-// handles were dropped at each stage's end). A missing tenant simply does not
-// resolve: the set names only what is actually resident right now.
+// mint the "ltx" family and these subkind strings, so the names cannot drift
+// apart in two files. Resolution walks the residency SNAPSHOT (family ==
+// "ltx", subkind not in the stage's own set) rather than looking tenant names
+// up: the pipeline handles are null-by-design between stages (the store keeps
+// the DeviceCopy warm; each stage drops its handle at its end), the DiT's
+// label carries a per-job LoRA key ("LTX-DiT<key>") no fixed name table can
+// enumerate, and a name lookup returns only the FIRST of two live rows that
+// can briefly share a tenant (a declined retirement + a reload — the
+// ambiguity forget_label documents). The walk names every live row, so a
+// stale twin and its live sibling are both offered: unload_model retires BY
+// ROW with exact slot identity, the doomed one grants as a no-op and the
+// live one is decided on its own merits (pinned/held => decline).
 //
-// KNOWN AMBIGUITY, inherited not new: token_for_tenant returns the FIRST
-// live, non-retiring row for the name, and two live rows can briefly share
-// one tenant (a declined retirement + a reload — the same ambiguity
-// forget_label documents). Resolving the stale twin here is harmless-by-
-// construction: unload_model retires BY ROW with exact slot identity, so the
-// worst case is sacrificing the doomed copy (a no-op grant) while the live
-// one survives — the reserve then simply stays short and escalates.
-std::unordered_set<TenantId> ltx_sacrificial_for_dit_sample(int cuda_index) {
-    static constexpr std::pair<const char*, const char*> kOwn[] = {
-        {"LTX-Gemma3",         "ltx_gemma"},
-        {"LTX-Connector",      "ltx_connector"},
-        {"LTX-AudioConnector", "ltx_audio_connector"},
-        {"LTX-VAE",            "ltx_tae"},
-        // The upsampler is same-shaped (this job's own store-warm component,
-        // re-loadable mid-stage): sacrificing it costs a reload the torch
-        // would have forced anyway.
-        {"LTX-Upsampler",      "ltx_ups"},
-    };
+// WHY EVERYTHING BUT THE STAGE'S OWN SUBKINDS, and not "this job's finished
+// components": the safety argument (gpu.cpp, the self-sacrifice rung) does
+// not rest on ownership at all — it rests on the drain, the unload hook's
+// holder/handout decline, and the stage pins every running stage holds. What
+// ownership decided was the WARMTH policy, and the rung fires only when the
+// alternative is a torch that drops these very rows after killing peers. So
+// a previous job's warm connectors at text_encode, this job's finished DiT
+// at vae_decode, or a tae this job will reload at decode (a 26 ms host-
+// master restore on lactose) are all cheaper to spend than the torch. What a
+// stage must NEVER name is what it is about to use — its keep set is also
+// skipped by the rung, but the exclusion here is by subkind so a keep set
+// that failed to resolve (a cold component, kNoTenant) still cannot expose
+// the component a sibling lane is materialising for the same stage.
+std::unordered_set<TenantId> ltx_sacrificial_for_stage(
+    int cuda_index, std::initializer_list<const char*> stage_subkinds) {
     std::unordered_set<TenantId> out;
-    auto& r = residency_of(cuda_index);
-    for (const auto& [label, subkind] : kOwn) {
-        const TenantId t = r.token_for_tenant(component_tenant(label, subkind));
-        if (t != kNoTenant) out.insert(t);
+    for (const auto& s : residency_of(cuda_index).snapshot()) {
+        if (s.family != "ltx" || s.token == kNoTenant) continue;
+        bool own = false;
+        for (const char* k : stage_subkinds)
+            if (s.subkind == k) { own = true; break; }
+        if (!own) out.insert(s.token);
     }
     return out;
 }

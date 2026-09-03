@@ -151,20 +151,23 @@ bool ltx_cuda_graph_enabled();
 void ltx_set_tiled_decode_allowed(int cuda_index, bool allowed);
 bool ltx_tiled_decode_allowed(int cuda_index);
 
-// The tenants LTX's dit_sample reserve may SACRIFICE — this job's own
-// just-used, deliberately store-warm components (gemma, connectors, tae,
-// upsampler), resolved to live residency tokens on `cuda_index` by the exact
-// tenant names this file mints (never a pipeline handle — those are null-by-
-// design here, see the sticky-residency comments). Passed to
-// reserve_stage_run's `sacrificial` parameter: evicted ONLY at the last rung
-// before a torch, so the store-warmth these components exist for (tae at
-// decode, gemma for the next job) survives every routine reserve — this
-// job's and everyone else's. The DiT itself is the stage's KEEP set and is
-// never in here. Measured class: glucose 04:09-04:26, 5 of 6 torches were
-// dit_sample hot-vetoing exactly these components, then the torch dropping
-// exactly those rows with 0 peers killed.
+// The tenants an LTX stage's reserve may SACRIFICE: every live "ltx"-family
+// residency row on `cuda_index` EXCEPT the subkinds the stage itself is about
+// to use (`stage_subkinds`, the strings the ltx_*_cache().get calls mint:
+// "ltx_gemma", "ltx_connector", "ltx_audio_connector", "ltx_tae", "ltx_dit",
+// "ltx_ups"). Resolved from the residency snapshot, never a pipeline handle
+// (those are null-by-design between stages, see the sticky-residency
+// comments). Passed to reserve_stage_run's `sacrificial` parameter: spent
+// ONLY at the last rung before a torch, so the store-warmth these components
+// exist for (tae at decode, gemma for the next job) survives every routine
+// reserve — this job's and everyone else's. Measured classes: glucose
+// 04:09-04:26, 5 of 6 torches were dit_sample hot-vetoing gemma/connectors/
+// tae; lactose 05:57:37, connect hot-vetoing gemma+tae (10230 MiB) and, 240
+// ms later, dit_sample hot-vetoing the connectors (3845 MiB) into the torch
+// cooldown — every torch dropping exactly those rows with 0 peers killed.
 [[nodiscard]] std::unordered_set<TenantId>
-ltx_sacrificial_for_dit_sample(int cuda_index);
+ltx_sacrificial_for_stage(int cuda_index,
+                          std::initializer_list<const char*> stage_subkinds);
 
 // ---------------------------------------------------------------------------
 // LtxPipeline — the staged (production) LTX-2.3 path.

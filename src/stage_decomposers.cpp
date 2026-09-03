@@ -2410,9 +2410,13 @@ public:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         // Pin the Gemma encoder for the duration — see LtxDitSampleStage::run
         // for why set_stage_keep alone leaves these weights evictable mid-use.
+        // SACRIFICIAL: every warm LTX row but Gemma (the previous job's
+        // connectors/tae/DiT — the torch this rung replaces would drop them
+        // after killing peers). See LtxDitSampleStage for the class.
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "text_encode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
+            pipe->stage_keep(), /*churn_floor=*/0,
+            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_gemma"}));
         bus.publish(id(), kSlotLtxCtx, pipe->stage_text_encode(req), g.device());
         set_state(StageState::Done);
     }
@@ -2447,9 +2451,17 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        // SACRIFICIAL: everything but the two connectors this stage forwards
+        // through. The lactose 05:57:37 torch was THIS reserve hot-vetoing
+        // the job's own just-finished Gemma (8845 MiB, idle 4.4 s) and the
+        // tae image_encode had just used (1385 MiB) — 10230 MiB "reachable
+        // only by the torch" for a 1604 MiB shortfall, on a card where the
+        // torch then dropped exactly those two rows with 0 peers killed.
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "connect", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
+            pipe->stage_keep(), /*churn_floor=*/0,
+            foxburrow::ltx_sacrificial_for_stage(
+                g.cuda_index(), {"ltx_connector", "ltx_audio_connector"}));
         auto ctx = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxCtx, pipe->stage_connect(req, ctx), g.device());
         set_state(StageState::Done);
@@ -2484,9 +2496,14 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        // SACRIFICIAL: everything but the tae. Gemma may be mid-text_encode
+        // on a sibling lane (the two roots run in parallel) — its stage pin
+        // and the store's handout count make that unload DECLINE; a Gemma
+        // that is merely warm costs a restore the torch would force anyway.
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "image_encode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
+            pipe->stage_keep(), /*churn_floor=*/0,
+            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_tae"}));
         bus.publish(id(), kSlotLtxCond, pipe->stage_image_encode(req, geo_), g.device());
         set_state(StageState::Done);
     }
@@ -2584,11 +2601,16 @@ public:
         // releasing them the stage NAMES them: reserve_stage_run's
         // self-sacrifice rung evicts them only when the alternative was the
         // torch, after the torch's own lane-stream drain. Roomy cards keep
-        // full warmth; other jobs' reserves still hot-veto them.
+        // full warmth; other jobs' reserves still hot-veto them. Every LTX
+        // stage now passes its own set (all warm "ltx" rows but the subkinds
+        // it uses) — lactose 05:57:37 showed the connect reserve torching on
+        // the same shape one stage earlier, then this one hitting the torch
+        // cooldown because its own connectors (idle 0.0 s) sat inside the
+        // rung's since-removed 1 s idle floor.
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "dit_sample", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0,
-            foxburrow::ltx_sacrificial_for_dit_sample(g.cuda_index()));
+            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_dit"}));
         auto ctx  = take_or_cached(bus, 0, g.device());
         auto cond = has_cond_ ? take_or_cached(bus, 1, g.device()) : torch::Tensor();
         bus.publish(id(), kSlotLtxLatent,
@@ -2654,9 +2676,14 @@ public:
         // The decode's own VAE/TAE, pinned. This stage asks for ~10 GiB of
         // contiguous activation on the untiled path, so it is the LAST place
         // that should be racing an eviction of the weights it decodes with.
+        // SACRIFICIAL: everything but the tae — the DiT this job just sampled
+        // through (idle ~0 s, hot-vetoed) is the row the untiled decode
+        // needs gone, and stage_vae_decode's own comment already says the
+        // DiT/connectors/encoder are all done with this job.
         TenancyPins stage_hold = reserve_stage_run(
             g.device(), "ltx", "vae_decode", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
+            pipe->stage_keep(), /*churn_floor=*/0,
+            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_tae"}));
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxClip,
                     pipe->stage_vae_decode(req, geo_, latent), g.device());
@@ -2724,9 +2751,12 @@ public:
         // DiT/VAE still resident from sampling and the session opens against
         // whatever scraps are left. keep_set() is empty here BY DESIGN -- the
         // encode needs no model weights, so eviction is free to drop all of them.
+        // SACRIFICIAL: every warm LTX row — the encode needs no weights, so
+        // the same "all of them" the empty keep set already offers cold.
         TenancyPins enc_hold = reserve_stage_run(
             g.device(), "ltx", "encode_video", expected_vram_cost(g),
-            pipe->stage_keep(), /*churn_floor=*/0);
+            pipe->stage_keep(), /*churn_floor=*/0,
+            foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {}));
 
         auto clip = take_or_cached(bus, 0, g.device());
         JobResult r;

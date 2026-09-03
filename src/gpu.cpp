@@ -623,9 +623,19 @@ std::vector<std::string> vram_map_lines(int device) {
 // D67 fix: the reserve path can now displace anything residency holds
 // unpinned — market-priced order (bytes × heat, see below) — while the keep
 // set (about to be pinned, not yet) is never named a victim.
+// `hot_spared_bytes`, when non-null, receives the Σ bytes of unpinned
+// residents the HOT VETO (idle < 5 s) kept off every eviction path here —
+// bytes that are structurally present but reachable only via the torch
+// (whose stream drain is the one sequencing that makes displacing a hot
+// tenant safe). The reserve path subtracts them when deciding whether the
+// torch rung must fire (audit r4 MEDIUM: counting them as obtainable made
+// the terminal rung unreachable exactly when the veto was what starved the
+// ask, and the stage proceeded hopefully into a mid-forward OOM bounce).
 static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
-                                      const std::unordered_set<TenantId>& keep) {
+                                      const std::unordered_set<TenantId>& keep,
+                                      std::size_t* hot_spared_bytes = nullptr) {
     std::size_t freed = 0;
+    if (hot_spared_bytes != nullptr) *hot_spared_bytes = 0;
     if (card.available_bytes() >= need) return freed;
 
     auto snap = card.residency_snapshot();
@@ -679,6 +689,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         // marker the skip keys on (and keeps Σ bytes×heat finite).
         const bool hot = s.idle_s < 5.0;
         if (hot) heat = 1e9;
+        if (hot && hot_spared_bytes != nullptr) *hot_spared_bytes += s.bytes;
         elig.push_back(&s);
         cands.push_back({s.bytes, heat});
         quote_cands.push_back({hot ? std::uint64_t{0} : s.bytes, heat});
@@ -738,6 +749,12 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         }
         try_unload(*elig[i], cands[i].heat);
     }
+    // hot_spared only means anything when this pass ENDED SHORT — if the
+    // cold evictions met the need, the veto starved nothing, and reporting
+    // the (untouched) hot bytes would fire the caller's torch rung against
+    // a card that has the room.
+    if (hot_spared_bytes != nullptr && card.available_bytes() >= need)
+        *hot_spared_bytes = 0;
     return freed;
 }
 
@@ -870,7 +887,8 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
         (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
         // Slots reaped; now the band-backed remainder (H3/LTX have no slots
         // at all — make_room alone frees nothing on their cards).
-        (void)evict_unpinned_for(card, room_ask, keep);
+        std::size_t hot_spared = 0;
+        (void)evict_unpinned_for(card, room_ask, keep, &hot_spared);
 
         // REFUSE, DO NOT PROCEED HOPEFULLY. `need` used to be read only to
         // test against zero. Measured glucose 2026-08-31: 154 h3/text_encode
@@ -895,6 +913,19 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
             std::size_t structural =
                 fit.ceiling > fit.stage_pinned_bytes
                     ? fit.ceiling - fit.stage_pinned_bytes : 0;
+            // TORCH-RUNG REACHABILITY (audit r4 MEDIUM): bytes the hot veto
+            // spared are structurally present but unreachable by every
+            // non-torch path — the veto's own comment promises "this path
+            // fails short and the caller's ladder escalates to the torch",
+            // and a gate that counts hot bytes as obtainable breaks exactly
+            // that promise: the stage proceeds hopefully, the R1 hook vetoes
+            // the same tenants mid-forward, and the job bounces for as long
+            // as the touch cadence stays under 5 s. Subtract them HERE ONLY.
+            // The REFUSAL below stays on the plain structural test: hot is a
+            // <=5 s transient, and refusing on transients bounces jobs — the
+            // same doctrine that keeps va_live contamination out of it.
+            const std::size_t torch_reachable =
+                structural > hot_spared ? structural - hot_spared : 0;
             bool torched = false;
             // NO torch_can_help GATE (D4 reverted per its own audit): the
             // gate assumed a torch cannot move stage_pinned_bytes, but
@@ -908,7 +939,7 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
             // (HandleScope, D2), and the phantom-credit fix (D1) means the
             // ladder above actually works — so reaching here at all should
             // be exceedingly rare.
-            if (structural < room_ask) {
+            if (torch_reachable < room_ask) {
                 // R2 (owner ruling): torch once, progress-guarded by the
                 // ledger, re-measure; only then is refusal honest physics.
                 if (const auto* sc = current_stage_ctx();
@@ -917,12 +948,13 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                            dev.index(), sc->job, sc->stage,
                            {sc->live->oom_attempts(),
                             sc->live->requeue_count()})) {
-                    spdlog::warn("[{}] stage reserve ({}/{}) {} MiB "
-                                 "structurally short — TORCHING the card "
-                                 "(owner ruling R2)",
+                    spdlog::warn("[{}] stage reserve ({}/{}) {} MiB short of "
+                                 "torch-reachable bytes (hot-vetoed {} MiB) "
+                                 "— TORCHING the card (owner ruling R2)",
                                  dev.str(), family ? family : "?",
                                  stage ? stage : "?",
-                                 (room_ask - structural) >> 20);
+                                 (room_ask - torch_reachable) >> 20,
+                                 hot_spared >> 20);
                     bool torch_denied = false;
                     (void)torch_card(dev.index(), sc->job, sc->op_tag,
                                      &torch_denied);

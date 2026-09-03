@@ -1060,3 +1060,51 @@ vacate whose original idle_span ran before the lister was installed (boot
 window) is unfenced through later hard reaps too. Suite NOT run this
 session (needs the card; daemon must stay up): run vmm_check gate + full
 mode (now including case 17) before any deploy.
+
+2026-09-03 (later) — r4 chief audit of e53761d..55d6aa2: geometry HIGH fixed
+----------------------------------------------------------------------------
+Three parallel audit rounds spot-checked; every confirmed finding fixed:
+- HIGH (all rounds): vacate-guard geometry was not VA-reuse safe. A fenced
+  HARD reap frees the VA while the fence stands; the durable carve reuses
+  the low edge, so a smaller span lands at (or inside) the old extent and
+  its own vacate (a) SHRANK the still-fenced cover via the register
+  overwrite and (b) SHADOWED the outer guard via the predecessor-only
+  lookup — either way the old span's tail went Tier-A harvestable with its
+  events unfired: the vacate->harvest->cuMemUnmap context-death class
+  reopened. Fixes: register folds by UNION while fenced; the blocked-lookup
+  walks every guard with base <= va (gated on fenced_guard_count_ != 0);
+  reclaim_span keeps a still-fenced guard WIDER than the reclaimed span
+  (erase would strip the tail's only cover); the arena SlotFence span and
+  the wedge-quarantine extent union the same way; unmap_audit_ is
+  overlap-aware. vmm_check case 17 grew legs e/f that fail against either
+  half reverted (same-base fold trim, interior-base shadow trim).
+- MEDIUM: total vacate-event record failure silently degraded the vacate to
+  UNFENCED (pre-fix behaviour, in exactly the distressed regime of the five
+  deaths). Now: rate-limited DEGRADED warn on any record failure; on
+  total failure the reap arms RE-PIN and KEEP the slot (next reap retries);
+  ring releases warn and proceed (no retry path exists for an ownerless
+  ring — leaking it for the process life is worse).
+- MEDIUM: ring spans were the one wholesale release outside the fence with
+  the same crash shape (a torched streamed job's lane kernels read ring
+  entries past the 2000 ms drain deadline; ~BlockPrefetcher released
+  host-immediately). release_ring/release_unused_rings now fence exactly
+  like the reap arms; ~BlockPrefetcher retires its own copy stream first
+  (H2D writes into ring entries run there, not on a lane stream). This
+  makes torch.cpp's "the strip proceeds under the vacate fence" true for
+  streamed tenants too.
+- MEDIUM: the torch rung was unreachable for a hot-starved reserve —
+  structural (= ceiling - stage_pinned) counted hot-vetoed unpinned bytes
+  as obtainable, so the stage proceeded hopefully and OOM-bounced
+  mid-forward with the R1 hook vetoing the same tenants. The TORCH GATE now
+  subtracts evict_unpinned_for's hot_spared bytes; the REFUSAL keeps the
+  plain structural test (hot is a <=5 s transient — same doctrine that
+  keeps va_live out of it).
+- LOW: lift_vacate_fence now bumps idle_epoch_ + notifies idle_cv_ (a rung
+  parked in its 3x100 ms wait no longer sleeps through a lift). trim_space
+  header no longer claims the watchdog is the fence-lift liveness path
+  (it runs only under kDriverFenceFloor pressure; consumers sweep on
+  entry). idle_span(fenced) on an already-vacant span tripwires (no guard
+  is registered there; a caller must not believe a fence armed).
+STILL OWED BEFORE DEPLOY: vmm_check gate + full mode on a free card (case
+17 legs a-f), per the acceptance-suite procedure — not runnable while the
+daemon holds the cards; plus a fresh audit round over these fixes.

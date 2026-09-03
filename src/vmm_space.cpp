@@ -1887,9 +1887,31 @@ std::size_t VmmSpace::harvest_idle_locked_(
                   [](const VacSpan* x, const VacSpan* y) { return x->lru < y->lru; });
         for (const VacSpan* vs : spans) {
             if (taken >= granules) break;
-            // WHOLE OR NOT AT ALL. Overshooting the request by up to one
-            // vacancy is correct: the alternative is returning part of a slot
-            // and destroying the rest of it for nothing.
+            // WHOLE OR NOT AT ALL, and the overshoot is deliberate.
+            //
+            // A 3-granule ask can take a 2,449-granule vacancy here. That
+            // looks alarming and is the better of the two available outcomes:
+            // Tier B is reached ONLY when there is no idle granule on the card
+            // that backs nothing, so the vacancy is going to be destroyed
+            // either way. Taking 3 granules out of it returns 6 MiB and
+            // condemns 4898 MiB to a cold PCIe reload; taking it whole returns
+            // 4898 MiB, of which the ask keeps its own need and the rest
+            // becomes pooled remap fuel that lets the following asks skip the
+            // rung entirely — demand-driven, where the deleted 256 MiB margin
+            // was a constant.
+            //
+            // THE COST, stated so nobody has to rediscover it: harvest_inflight_
+            // carries the whole vacancy for the length of the caller's unmap
+            // loop (~50 ms for 2,449 granules), and peers' admission checks see
+            // it as spoken-for for that window. Unlike the phantom charge the
+            // per-victim decrement exists to prevent, this one is REAL — the
+            // driver does still hold those bytes — and it is bounded by one
+            // slot, which is the only unit a vacancy has.
+            //
+            // Coldest-first, and no size preference: LRU is the eviction
+            // policy everywhere else in this system, and VmmSpace deliberately
+            // knows nothing about what a span costs to re-buy. Size-aware
+            // victim choice belongs in plan_reclaim, which has the prices.
             for (const Cand& cd : vs->g) {
                 claim_idle_granule_locked_(cd.gi, cd.va, out);
                 ++taken;

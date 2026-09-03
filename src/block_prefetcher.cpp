@@ -62,17 +62,32 @@ BlockPrefetcher::~BlockPrefetcher() {
     // error) an unbounded sync here wedges that thread with it, which is
     // the 8-of-9-lanes shape. Event + 2000 ms poll, the same bound every
     // other wait in the tree uses. Outcomes:
-    //   fired    — copies landed; release the rings (the normal path).
-    //   error    — dying context; release anyway, matching the old sync's
-    //              error arm (release_ring's fence then degrades or the
-    //              sweep quarantines; abandon reclaims a dead device).
-    //   timeout  — an H2D write may still be IN FLIGHT and no fence covers
-    //              the copy stream (the vacate fence's events live on the
-    //              LANE streams), so releasing would re-open the
-    //              unmap-under-write death class. SKIP the release: the
-    //              rings stay carved and pinned; ensure_ring is idempotent,
-    //              so the next same-layout job adopts them, and on a card
-    //              this wedged the bytes were not coming back anyway.
+    //   fired       — copies landed; release the rings (the normal path).
+    //   query error — the DEVICE said the event errored: positive evidence
+    //                 of a dying context (the sweep's D52 shape). Release
+    //                 anyway, matching the old sync's error arm — queued
+    //                 work on a faulted context does not execute, and the
+    //                 fence/sweep/abandon chain owns what follows.
+    //   create/record failure — NO EVIDENCE either way: we never got to ask
+    //                 the stream. This is NOT proof of a dying context —
+    //                 event creation fails exactly in the driver-distress
+    //                 regime this dtor runs in (the reasoning that makes the
+    //                 reap arms keep the slot on ANY degraded vacate
+    //                 record), a failed cudaSetDevice above cascades here
+    //                 too, and a torch exists to SAVE the card, so the
+    //                 queued fills may well still execute. Releasing on no
+    //                 evidence is the same bet as releasing unfenced. Treat
+    //                 it exactly like the timeout arm: keep the rings. On a
+    //                 genuinely dying card the keep costs nothing — abandon
+    //                 writes the span off either way.
+    //   timeout     — an H2D write may still be IN FLIGHT and no fence
+    //                 covers the copy stream (the vacate fence's events
+    //                 live on the LANE streams), so releasing would re-open
+    //                 the unmap-under-write death class. SKIP the release:
+    //                 the rings stay carved and pinned; ensure_ring is
+    //                 idempotent, so the next same-layout job adopts them,
+    //                 and on a card this wedged the bytes were not coming
+    //                 back anyway.
     // RAW device guard, not c10's CUDAGuard: this is a destructor on a card
     // that may be in trouble, and CUDAGuard THROWS on a failed set-device —
     // a terminate() in unwind. Same swallow-and-restore shape as the
@@ -83,15 +98,18 @@ BlockPrefetcher::~BlockPrefetcher() {
         const int want = static_cast<int>(device_.index());
         if (prev != want && cudaSetDevice(want) != cudaSuccess)
             cudaGetLastError();
-        bool timed_out = false;
+        bool timed_out   = false;
+        bool no_evidence = false;   // create/record failed: could not measure
         cudaEvent_t e = nullptr;
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming)
             != cudaSuccess) {
             cudaGetLastError();
-            e = nullptr;   // create failed = dying context; release anyway
+            e = nullptr;
+            no_evidence = true;   // see the outcomes note: keep, don't bet
         } else if (cudaEventRecord(e, copy_stream_->stream())
                    != cudaSuccess) {
-            cudaGetLastError();   // record failed = same dying-context arm
+            cudaGetLastError();
+            no_evidence = true;   // same no-evidence arm
         } else {
             const auto deadline = std::chrono::steady_clock::now()
                                 + std::chrono::milliseconds(2000);
@@ -111,12 +129,15 @@ BlockPrefetcher::~BlockPrefetcher() {
         if (e != nullptr) { (void)cudaEventDestroy(e); cudaGetLastError(); }
         if (prev >= 0 && prev != want && cudaSetDevice(prev) != cudaSuccess)
             cudaGetLastError();
-        if (timed_out) {
-            spdlog::warn("BlockPrefetcher[{}]: copy stream still busy after "
-                         "the 2000 ms drain deadline — rings NOT released "
-                         "(an in-flight H2D write has no fence; the next "
-                         "same-layout job re-adopts them via ensure_ring)",
-                         device_.str());
+        if (timed_out || no_evidence) {
+            spdlog::warn("BlockPrefetcher[{}]: copy-stream drain {} — rings "
+                         "NOT released (an in-flight H2D write has no fence; "
+                         "the next same-layout job re-adopts them via "
+                         "ensure_ring)",
+                         device_.str(),
+                         timed_out ? "hit the 2000 ms deadline"
+                                   : "could not be measured (event "
+                                     "create/record failed)");
             return;
         }
     }

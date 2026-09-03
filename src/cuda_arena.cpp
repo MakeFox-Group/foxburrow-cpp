@@ -1533,6 +1533,18 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
     return 0;
 }
 
+// ZERO CALLERS, DELIBERATELY (r6 unmap-path audit) — and the fence inside
+// does NOT make calling this safe. make_room's note (cuda_allocator.cpp)
+// records the measured black-frame incident: "nobody is filling it" is not
+// "nobody is using it" — a CACHED module's tensors point into ring memory
+// between jobs. Two further holes the vacate fence cannot close for a ring
+// whose OWNER IS ALIVE: (1) queued H2D fills run on the owner prefetcher's
+// private copy stream, which the lane-stream fence never covers (only
+// ~BlockPrefetcher's own drain does, and it has not run here); (2) the
+// owner's NEXT wait_for_next/forward enqueues reads AFTER the fence events
+// are recorded, so they land past the lift. Do not wire this back without a
+// ring→tenant back-reference proving the owner is gone AND a copy-stream
+// drain — at which point it is ~BlockPrefetcher's path, which exists.
 std::size_t Arena::release_unused_rings() noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);

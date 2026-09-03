@@ -2577,6 +2577,20 @@ int main(int argc, char** argv) {
                     spdlog::info("[scheduler] cold_claim_refuse={} (reloaded)",
                                  new_ini.scheduler.cold_claim_refuse);
                 }
+                // The loader gate's permit count IS runtime-safe: set_permits takes the
+                // gate's own mutex and wakes waiters when the cap grows; a shrink only
+                // stops NEW acquires until in-flight loads drain. It matters live because
+                // a single-permit host never runs a map prefetch or a hint read (a
+                // forecast never takes the last permit), so raising it is how the bot's
+                // cache map reaches such a host without a restart and its cold storm.
+                // The welcome.features advert (hint/cold_model need >= 2) is re-read at
+                // the bot's next connect, not here.
+                if (new_ini.caches.max_parallel_loads != foxburrow::model_loader_gate().permits()) {
+                    foxburrow::model_loader_gate().set_permits(new_ini.caches.max_parallel_loads);
+                    applied.push_back("caches.max_parallel_loads");
+                    spdlog::info("model loader gate: max {} concurrent disk loads (reloaded)",
+                                 foxburrow::model_loader_gate().permits());
+                }
                 spdlog::info("config reload from '{}': {} key(s) applied",
                              ini_path, applied.size());
             } catch (const std::exception& e) {

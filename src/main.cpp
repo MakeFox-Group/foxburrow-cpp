@@ -315,17 +315,55 @@ int main(int argc, char** argv) {
                             // can reach both rungs and each rung twice, so the
                             // ceiling is 4 per allocation. (trim and
                             // yield_to_driver visit both bands by design and are
-                            // deliberately not counted at all.) The gate is
-                            // still "~flat in steady state" and a climbing one
-                            // still means the frontier is mis-placed rather than
-                            // that the rule should loosen — but it is not a
-                            // per-allocation rate and must not be read as one.
+                            // deliberately not counted at all.)
+                            //
+                            // "IT MUST BE ~FLAT IN STEADY STATE, AND A CLIMBING
+                            // ONE MEANS THE FRONTIER IS MIS-PLACED" IS WRONG ON
+                            // A VIDEO CARD, and that reading would send the next
+                            // operator to move a frontier that has nothing to do
+                            // with it. MEASURED on glucose (one 5090, 3 lanes,
+                            // h3 and ltx cycling, 2026-09-02 21:54-21:57 on the
+                            // first boot of this stack): xband 0 -> 34 -> 37 ->
+                            // 73 across three census intervals while committed
+                            // durable swung 19540 -> 13352 -> 8218 -> 11582 MiB
+                            // and workspace swung inversely, total pinned at the
+                            // budget. frontier moved 233 -> 295 and then STOPPED
+                            // while xband kept climbing.
+                            //
+                            // That is structural, not a misplacement. The
+                            // frontier moves for VA pressure, and workspace has
+                            // 81 GiB of unassigned gap to extend into, so it
+                            // never has to ask durable for VA. The physical
+                            // rebalancing a model swap demands — an evicted
+                            // 12 GiB DiT's granules going to the band that now
+                            // needs them — has no other mechanism, because
+                            // physical is ONE shared ledger while bands
+                            // partition VA and granule ownership. The escape is
+                            // what performs it, exactly as designed: Tier A
+                            // takes granules that back nothing, Tier B takes
+                            // vacancies whole, and no live span's backing moves.
+                            //
+                            // So read xband against MODEL SWAP RATE, not as a
+                            // fault counter. What would be a real signal is
+                            // xband climbing on a card that is NOT swapping
+                            // models — there the frontier genuinely is in the
+                            // wrong place.
                             //
                             // dur_ns = durable-band allocations that got NO ring
-                            // entry and NO slot bump: traffic living in the
-                            // weights band that is not a weight slot. See
-                            // Arena::durable_unslotted() for why it is here and
-                            // what it is watching on the video path. CUMULATIVE.
+                            // entry and NO slot bump. MEASURED in the same
+                            // window: 0 -> 1756 -> 3512 -> 5989 allocations,
+                            // 0 -> 542 MiB cumulative, i.e. ~2,400 allocations
+                            // and ~180 MiB a minute of non-slot traffic living
+                            // in the weights band. Note the ~93 KiB average: it
+                            // is NOT dominated by the two big video-path sites
+                            // Arena::durable_unslotted() names (fbcache's ~535
+                            // MiB per-step clones, h3's ~1.1 GiB setup), so this
+                            // is an UPPER BOUND on them that also includes
+                            // legitimate component loads whose Weights scope
+                            // never reached a slot fill. Splitting it by call
+                            // site is the next step if the retag decision needs
+                            // it. CUMULATIVE.
+                            //
                             "dur={}({})MiB ws={}({})MiB gap={}({})MiB "
                             "gap_va={}MiB frontier={} xband={} "
                             "dur_ns={}x{}MiB "

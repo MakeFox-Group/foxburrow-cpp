@@ -132,22 +132,55 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect) const {
     // four slices), then count an evictable entry's allocation only if no
     // unevictable entry also holds it. An idle UNet master carved from a held
     // bag frees nothing when evicted, so it must not be counted.
-    auto unevictable = [&](const ContentKey& k, const std::shared_ptr<ModelBase>& m) {
-        return m.use_count() > 1 || (protect && protect(k));
+    //
+    // IN USE ON A CARD IS UNEVICTABLE TOO. evict_to_fit_ asks every card that
+    // holds a copy of its victim to unload it BEFORE erasing the master, and a
+    // card DECLINES while the copy's row is pinned (a stage between its load
+    // pin and its forward) or a pipeline still holds the module (mid-forward:
+    // holders_on() > 0, the unload hook's own test). A declined master survives
+    // the pass and its host bytes stay. use_count does not see that state: the
+    // pipeline adopts the INNER torch holder, so the pool's outer pointer stays
+    // unique. The held bag pins its own four slices, but a master whose
+    // allocation is NOT one of them was counted evictable while it could not
+    // be evicted: the fp8 UNet form (the bf16 slice leaves the UNet master at
+    // promotion), a content-shared CLIP whose slice came from an earlier
+    // checkpoint's bag, a baked UNet whose bag lives in the Bake pool. Same
+    // probes and the same lock order as evict_to_fit_ (pool mu_ -> the model's
+    // copies mutex / the card's residency lock; both are leaves). Idle copies
+    // grant — SDXLPipeline::HandleScope releases every stage's handles on exit
+    // — so this pins only what a running stage is reading, while it reads.
+    std::vector<Gpu*> cards;
+    if (Gpus::initialised()) cards = Gpus::instance().all();
+    auto in_use_on_device = [&](const ModelBase& m) {
+        for (Gpu* g : cards) {
+            if (!g) continue;
+            const auto tok = m.device_token_on(*g);
+            if (!tok) continue;
+            if (g->model_pinned(tok) || m.holders_on(*g) > 0) return true;
+        }
+        return false;
     };
+    auto unevictable = [&](const ContentKey& k, const std::shared_ptr<ModelBase>& m) {
+        return m.use_count() > 1 || (protect && protect(k)) || in_use_on_device(*m);
+    };
+    // One pass per entry: the device probe costs two locks per resident card,
+    // so each entry is classified once and its allocations sorted by that.
     std::unordered_set<const void*> pinned;
+    std::vector<const ModelBase*> evictable_entries;
     for (const auto& [k, e] : map_) {
-        if (!e.model || !unevictable(k, e.model)) continue;
-        e.model->for_each_host_alloc([&](const void* p, std::size_t) {
-            if (p) pinned.insert(p);
-        });
+        if (!e.model) continue;
+        if (unevictable(k, e.model)) {
+            e.model->for_each_host_alloc([&](const void* p, std::size_t) {
+                if (p) pinned.insert(p);
+            });
+        } else if (e.model->host_bytes() != 0) {   // a zero-byte entry frees nothing (evict_to_fit_ skips it too)
+            evictable_entries.push_back(e.model.get());
+        }
     }
     std::size_t evictable = 0;
     std::unordered_set<const void*> seen;
-    for (const auto& [k, e] : map_) {
-        if (!e.model || unevictable(k, e.model)) continue;
-        if (e.model->host_bytes() == 0) continue;   // frees nothing (evict_to_fit_ skips it too)
-        e.model->for_each_host_alloc([&](const void* p, std::size_t b) {
+    for (const ModelBase* m : evictable_entries) {
+        m->for_each_host_alloc([&](const void* p, std::size_t b) {
             if (p && !pinned.count(p) && seen.insert(p).second) evictable += b;
         });
     }

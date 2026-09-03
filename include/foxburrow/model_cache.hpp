@@ -83,7 +83,9 @@ public:
 
     // HOST ADMISSION TERM (deep-audit HP-2, now wired): can `bytes` be admitted
     // beside everything this pool cannot evict? Unevictable = entries a job
-    // holds (use_count()>1), entries `protect` names, and pending_ promises.
+    // holds (use_count()>1), entries `protect` names, entries a running stage
+    // is reading on a card (a pinned row or a held module — exactly the states
+    // in which evict_to_fit_'s device release declines), and pending_ promises.
     //
     // Evictable bytes are DEDUPED BY ALLOCATION IDENTITY, and an allocation
     // reachable from ANY unevictable entry is not evictable even when an idle

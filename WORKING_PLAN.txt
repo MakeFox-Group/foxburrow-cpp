@@ -152,10 +152,18 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
        territory returns to the unassigned gap ON THE PEER'S DEMAND (a band
        whose tail goes free keeps it until the other band asks), so "no fixed
        values, nothing reserved" still holds. The one permitted crossing (peer
-       granules backing nothing, peer vacancies taken whole where the caller
-       KEEPS the surplus) is counted in [alloc-outcomes] as xband; trims and
-       driver yields visit both bands by design and are deliberately not
-       counted, so xband stays a frontier-placement signal.
+       granules backing nothing per-granule; peer vacancies — whole where the
+       caller KEEPS the surplus, stop-at-ask where it releases to the driver)
+       is counted in [alloc-outcomes] as xband; trims and driver yields visit
+       both bands by design and are deliberately not counted. The rungs
+       consult peer Tier A BEFORE their own vacancies (Tier A card-wide, then
+       Tier B card-wide), so a reclaimable slot is never condemned while dead
+       granules remain anywhere. READING xband: NOT "must be ~zero, else the
+       frontier is mis-placed" — that was measured wrong on glucose 2026-09-02
+       (evictions burst it by ~1,400/interval BY DESIGN: a swapped model's
+       granules reaching the band that needs them). The fault signal is xband
+       climbing on a card that is NOT swapping models; the measurement lives
+       at main.cpp's [alloc-outcomes] comment.
 
 2.4 Granule lifecycle.
     a) States: POOLED (created, unmapped), COMMITTING, MAPPED, QUARANTINED.
@@ -841,3 +849,37 @@ Evidence bundle for the wedge: ~/dev/tmp/wedge-2026-08-31/.
 OPEN (tracked in memory): anima cosmos_dit.cpp:392 fp16 weight cast (needs
 own audit + seed-replay); original transient decode-NaN class (31823940);
 C7: thread pin base through Gpu::pin_model + policy=true for policy rows.
+
+=== 2026-09-02 session record: r1 audit fixes (appended by the audit chief) ===
+FIXED (deb1935, 270d5ce; suite NOT run — needs the card, daemon must stay up
+this round; run vmm_check before any deploy):
+- Rung harvest order: Tier A card-wide before ANY vacancy (own-A -> peer-A ->
+  own-B -> peer-B via TierMask); Tier B orders condemned -> intact ->
+  filtered (the single `partial` bit split; intact-first serially condemned
+  a fresh slot per trim cycle).
+- contract_band cross-chunk covering-block leak (dormant, multi-chunk only);
+  StashDrain under-count window; peer-nap cap terminal now poisoned-typed;
+  drop_kept abandon race + unclamped subtraction.
+- empty-ModuleHolder crash: single-encoder release in the CLIP pin-miss
+  retries (release_clip_l_handle / release_clip_g_handle).
+- vram-wait meter now fed by peer-commit naps, the capture-gate wait, and
+  the arena's pending-free event waits; ComponentLoadScope overlays net of
+  nested rows; checkpoint miss-meter covers the probe-to-gate producer;
+  pool-window empty-filter fallback answers from the counter under the lock.
+- Comment truth: xband doctrine (here + hpp + cpp + main.cpp), harvest_peer
+  "whole/never-partial", admissible_* band-scope notes, /vram fragmented
+  derivation, vram-wait feeder notes, budget-raid sum-invariance proof.
+
+OPEN — OWNER DECISIONS, deliberately not taken by the audit (both measured,
+both documented in code, neither is a silent gap):
+1) dur_ns retag: fbcache residual clones (~535 MiB/computed step) and the h3
+   sampling setup scope (~1.1+ GiB/job) carry Lifetime::Weights and churn
+   the DURABLE band (25.5 GiB in one 60 s interval, glucose 082e8b5 — the
+   measurement the decision was waiting on). Retagging them Workspace is a
+   video-path behaviour change (placement + eviction semantics) and needs
+   its own run: decide, then measure dur_ns collapsing.
+2) Pool pin-at-promotion: Lifetime::Pool routing buys VA locality only —
+   a Pool span whose DataPtr dies while its graph still replays is ref==0
+   durable and Tier A-harvestable (pre-existing exposure, honestly stated
+   at VmmSpace::PinBits / band_for). The real fix is a pin taken at the
+   promotion site WITH a release at graph destruction; unwritten.

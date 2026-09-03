@@ -731,15 +731,17 @@ bool case10(int dev) {
 //
 // "WHOLE" NOW MEANS THE SPAN, not "every granule that survived the filters",
 // and that is what makes this dichotomy a legitimate gate rather than an
-// over-strict one. harvest_idle_locked_ marks a vacancy `partial` the moment
-// ANY of its granules fails a filter — a boundary granule shared with a live
-// neighbour, or an overlap with the caller's exclusion window — and a partial
-// vacancy is never taken atomically, so the middle state this case rejects
-// cannot be produced by a legal path. Before that, a filtered edge granule
-// could leave a legal-but-partial vacancy here and the gate would have called
-// it a segregation failure. This case cannot reach that either way (its
-// vacancy is granule-aligned with no live neighbour and sits in the band the
-// storm is NOT allocating from), but the invariant the assertion names is now
+// over-strict one. harvest_idle_locked_ marks a vacancy the moment ANY of its
+// granules fails a filter — `condemned` when the granule would fail
+// reclaim_span regardless (not mapped / quarantined), `filtered` when it is
+// merely protected (a live neighbour's refs on a shared boundary granule,
+// pins, or the caller's exclusion window) — and a marked vacancy is never
+// taken atomically, so the middle state this case rejects cannot be produced
+// by a legal ATOMIC path (a non-atomic caller's stop-at-ask take is case 14's
+// subject, and this case's saturating storm re-enters the rung until the
+// vacancy is gone anyway). This case cannot reach the marked state either way
+// (its vacancy is granule-aligned with no live neighbour and sits in the band
+// the storm is NOT allocating from), but the invariant the assertion names is
 // the invariant the code enforces.
 //
 // THE STORM MUST ACTUALLY REACH THE RUNG, and the first cut of this case did
@@ -908,6 +910,286 @@ bool case11(int dev) {
     return g_failures.load() == 0;
 }
 
+// case 12: FRONTIER SIZING + THE ADVERTISE==TAKE CONTRACT + CENSUS IDENTITY +
+// COLD-TAIL HARVEST DIRECTION. Four r1-audit fix classes had no failing-
+// capable case (the suite stayed green with any of them reverted):
+//   a) extend_band sizing the claim from the ASK instead of the shortfall
+//      past the frontier-adjacent block (va_exhausted on a servable run);
+//   b) the advertiser (band_largest_va) diverging from the take path;
+//   c) the committed = dur + ws + gap census identity;
+//   d) the harvest's ascending-distance (cold tail first) ordering — the
+//      descending form is the exact bug that shipped first.
+// va_multiple=1 makes the unassigned gap SCARCE by construction, so the
+// shortfall-vs-ask distinction actually decides outcomes here.
+bool case12(int dev) {
+    std::printf("case 12: frontier sizing — advertise==take, contraction "
+                "hand-over, census identity, cold-tail order\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    const std::size_t MiB = std::size_t(1) << 20;
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(1) << 30, /*va_multiple=*/1);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+    if (sp.granule() > 32 * MiB || (32 * MiB) % sp.granule() != 0) {
+        std::printf("  SKIP: granularity %zu MiB does not divide the case's "
+                    "32 MiB units\n", sp.granule() >> 20);
+        return true;
+    }
+    const auto census_ok = [&](const char* where) {
+        const auto st = sp.stats();
+        check(st.committed_durable + st.committed_workspace +
+                  st.committed_gap == st.committed,
+              std::string("band census sums to committed (") + where + "): " +
+                  std::to_string(st.committed_durable >> 20) + "+" +
+                  std::to_string(st.committed_workspace >> 20) + "+" +
+                  std::to_string(st.committed_gap >> 20) + " vs " +
+                  std::to_string(st.committed >> 20) + " MiB");
+    };
+
+    // Geometry: durable 640 live, workspace 320 live, 64 MiB gap, 1 GiB VA.
+    auto rA = sp.alloc(640 * MiB, fb::VmmSpace::Band::durable);
+    auto rB = sp.alloc(320 * MiB, fb::VmmSpace::Band::workspace);
+    if (rA.fail != fb::VmmSpace::Fail::ok || rB.fail != fb::VmmSpace::Fail::ok) {
+        check(false, "carve allocs failed"); return false;
+    }
+    census_ok("after carve");
+
+    // Free the durable span: a 640 MiB frontier-adjacent block, 64 MiB gap.
+    sp.release_span(*rA.span);
+    const auto st1 = sp.stats();
+    check(st1.va_largest_durable >= 704 * MiB,
+          "advertiser includes gap + frontier-adjacent block (" +
+              std::to_string(st1.va_largest_durable >> 20) + " of 704 MiB)");
+    // THE CONTRACT: what servable advertises, the take must serve. With the
+    // ask-not-shortfall regression, extend refuses (want 704 > gap 64) and
+    // this alloc dies va_exhausted with 704 MiB genuinely claimable.
+    auto rC = sp.alloc(st1.va_largest_durable, fb::VmmSpace::Band::durable);
+    check(rC.fail == fb::VmmSpace::Fail::ok,
+          "the advertised durable run is takeable (advertise == take)");
+    census_ok("after the advertised take");
+    if (rC.fail == fb::VmmSpace::Fail::ok) sp.release_span(*rC.span);
+    sp.release_span(*rB.span);
+
+    // PEER CONTRACTION HANDS MAPPINGS OVER: an 800 MiB durable ask needs
+    // 96 MiB past its own (fully free) 704 MiB territory; the gap is empty,
+    // so workspace's free tail must contract — and the handed-over granules
+    // stay MAPPED, so the whole ask serves with ZERO driver calls.
+    const std::uint64_t calls_c = sp.driver_va_calls();
+    const auto st_c0 = sp.stats();
+    auto rD = sp.alloc(800 * MiB, fb::VmmSpace::Band::durable);
+    check(rD.fail == fb::VmmSpace::Fail::ok,
+          "an ask past the gap is served by contracting the peer's free tail");
+    check(sp.driver_va_calls() == calls_c,
+          "contraction handed granules over still mapped (zero driver calls)");
+    const auto st_c1 = sp.stats();
+    check(st_c1.allocs_zero_call > st_c0.allocs_zero_call,
+          "the contraction-funded ask took the zero-commit fast path");
+    census_ok("after contraction");
+    if (rD.fail != fb::VmmSpace::Fail::ok) { sp.empty_cache(); return false; }
+    sp.release_span(*rD.span);
+
+    // COLD-TAIL DIRECTION. All 1024 MiB idle: durable [0,800), ws [800,1024).
+    // A 288 MiB trim drains workspace (224) then takes 64 MiB of durable from
+    // the FRONTIER side ([736,800)) — so the packed low end stays mapped and
+    // a fresh 64 MiB durable ask is pure reuse. The descending regression
+    // takes [0,64) instead and the probe pays a commit.
+    (void)sp.trim(0, 288 * MiB, 0);
+    const std::uint64_t calls_d = sp.driver_va_calls();
+    const auto st_d0 = sp.stats();
+    auto rE = sp.alloc(64 * MiB, fb::VmmSpace::Band::durable);
+    check(rE.fail == fb::VmmSpace::Fail::ok, "post-trim probe alloc");
+    check(sp.driver_va_calls() == calls_d,
+          "harvest took the cold tail (frontier side): the packed end stayed "
+          "mapped and the probe cost ZERO driver calls");
+    const auto st_d1 = sp.stats();
+    check(st_d1.allocs_zero_call > st_d0.allocs_zero_call,
+          "probe was a zero-commit reuse hit");
+    census_ok("after the direction probe");
+    if (rE.fail == fb::VmmSpace::Fail::ok) sp.release_span(*rE.span);
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
+// case 13: TIER A CARD-WIDE BEFORE ANY VACANCY — the r1 design finding as an
+// assertion. A durable ask whose own Tier A is empty must fund itself from
+// the PEER band's dead granules before condemning its own band's vacated
+// slot. The pre-fix order (own-A -> own-B -> peer-A -> peer-B) takes the
+// vacancy WHOLE here and reclaim_span answers false — on a video card that
+// is a reclaimable DiT slot destroyed for the sake of disposable scratch.
+bool case13(int dev) {
+    std::printf("case 13: rung tier order — peer Tier A funds the ask, the "
+                "vacancy survives\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    const std::size_t MiB = std::size_t(1) << 20;
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    // A vacated durable slot: its backing is durable Tier B, and it is the
+    // ONLY durable idle (so durable Tier A is empty at the probe).
+    auto rV = sp.alloc(256 * MiB, fb::VmmSpace::Band::durable);
+    if (rV.fail != fb::VmmSpace::Fail::ok) { check(false, "slot carve"); return false; }
+    check(sp.idle_span(*rV.span), "slot vacated");
+    // Workspace Tier A material: idle granules backing nothing.
+    auto rW = sp.alloc(256 * MiB, fb::VmmSpace::Band::workspace);
+    if (rW.fail != fb::VmmSpace::Fail::ok) { check(false, "ws carve"); return false; }
+    sp.release_span(*rW.span);
+    // Fill the remaining budget with HELD durable spans so the probe is
+    // budget-short (computed, not looped-to-refusal: a refusal loop would
+    // enter the rung early and eat the geometry this case is about).
+    std::vector<fb::Span> held;
+    const std::size_t to_fill = sp.budget() - sp.stats().committed;
+    for (std::size_t f = 0; f < to_fill / (128 * MiB); ++f) {
+        auto r = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
+        if (r.fail != fb::VmmSpace::Fail::ok) { check(false, "fill alloc"); return false; }
+        held.push_back(*r.span);
+    }
+    const auto st0 = sp.stats();
+
+    // The probe: budget-short durable ask. Its own Tier A is empty; the fix
+    // routes it to workspace's dead granules; the regression takes the
+    // vacancy whole.
+    auto probe = sp.alloc(64 * MiB, fb::VmmSpace::Band::durable);
+    check(probe.fail == fb::VmmSpace::Fail::ok, "budget-short probe served");
+    const auto st1 = sp.stats();
+    check(st1.rung_entries > st0.rung_entries,
+          "the probe actually drove the budget rung");
+    check(st1.cross_band_takes > st0.cross_band_takes,
+          "the peer Tier A crossing was counted in xband");
+    const std::uint64_t calls_r = sp.driver_va_calls();
+    check(sp.reclaim_span(*rV.span),
+          "the vacancy SURVIVED: peer Tier A funded the ask before any "
+          "vacancy was condemned");
+    check(sp.driver_va_calls() == calls_r,
+          "the surviving vacancy reclaimed for zero driver calls");
+
+    sp.release_span(*rV.span);
+    if (probe.fail == fb::VmmSpace::Fail::ok) sp.release_span(*probe.span);
+    for (auto& h : held) sp.release_span(h);
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
+// case 14: A FILTERED VACANCY (shared live edge) IS NEVER TAKEN ATOMICALLY.
+// A vacancy whose edge granule is shared with a LIVE neighbour cannot leave
+// as a unit; the span-atomic budget rung must stop at its ask on it (and
+// never touch the live granule). Deleting the filtered/condemned marking
+// makes the "atomic" take grab every surviving granule — the confetti this
+// case pins down with an exact byte count. (case 3d cannot see this: its
+// vacancy is granule-aligned with no neighbour, so it is never partial.)
+bool case14(int dev) {
+    std::printf("case 14: shared-edge vacancy — atomic caller stops at the "
+                "ask, the live edge survives\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    const std::size_t MiB = std::size_t(1) << 20;
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+    const std::size_t gsz = sp.granule();
+    if (gsz > 16 * MiB || (16 * MiB) % gsz != 0 || gsz < 1024) {
+        std::printf("  SKIP: granularity %zu KiB outside the case's "
+                    "16 MiB-unit geometry\n", gsz >> 10);
+        return true;
+    }
+
+    // S1 covers granules [0, 32); its last HALF-granule neighbours S2, so
+    // granule 31 is shared: S1 vacated leaves it ref'd by the live S2.
+    auto s1 = sp.alloc(32 * gsz - gsz / 2, fb::VmmSpace::Band::durable);
+    auto s2 = sp.alloc(gsz / 2, fb::VmmSpace::Band::durable);
+    if (s1.fail != fb::VmmSpace::Fail::ok || s2.fail != fb::VmmSpace::Fail::ok) {
+        check(false, "shared-edge carve failed"); return false;
+    }
+    check(sp.idle_span(*s1.span), "S1 vacated (S2 keeps the edge granule live)");
+    const std::size_t vac_backing = sp.stats().committed_durable;
+    check(vac_backing == 32 * gsz,
+          "durable backing is exactly the shared-edge slot (" +
+              std::to_string(vac_backing >> 20) + "MiB)");
+
+    // Fill the budget with held workspace spans (computed, no early rung).
+    std::vector<fb::Span> held;
+    const std::size_t fill_n = (sp.budget() - vac_backing) / (16 * MiB);
+    for (std::size_t f = 0; f < fill_n; ++f) {
+        auto r = sp.alloc(16 * MiB, fb::VmmSpace::Band::workspace);
+        if (r.fail != fb::VmmSpace::Fail::ok) { check(false, "fill alloc"); return false; }
+        held.push_back(*r.span);
+    }
+    const auto st0 = sp.stats();
+
+    // ONE budget-short workspace ask. Workspace Tier A is empty (everything
+    // held), durable Tier A is empty (all durable idle is under the
+    // vacancy), so the rung's span-atomic crossing reaches the FILTERED
+    // vacancy — and must stop at the ask.
+    auto probe = sp.alloc(16 * MiB, fb::VmmSpace::Band::workspace);
+    check(probe.fail == fb::VmmSpace::Fail::ok, "budget-short probe served");
+    const auto st1 = sp.stats();
+    check(st1.rung_entries > st0.rung_entries, "the probe drove the rung");
+    check(st1.committed_durable == vac_backing - 16 * MiB,
+          "the atomic caller STOPPED AT THE ASK on the filtered vacancy (" +
+              std::to_string(st1.committed_durable >> 20) + " of " +
+              std::to_string(vac_backing >> 20) +
+              "MiB left; a whole-surviving-set take leaves only the shared "
+              "granule)");
+    check(!sp.reclaim_span(*s1.span),
+          "the nibbled vacancy reports itself unreclaimable");
+    check(st1.vacant_backed == 0,
+          "vacant_backed drops the nibbled vacancy (no phantom credit)");
+
+    sp.release_span(*s2.span);   // the live edge was never touched
+    sp.release_span(*s1.span);
+    if (probe.fail == fb::VmmSpace::Fail::ok) sp.release_span(*probe.span);
+    for (auto& h : held) sp.release_span(h);
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
+// case 15: CONDEMNED VACANCIES DRAIN FIRST. Once a non-atomic take has
+// broken vacancy V1, the NEXT trim must keep draining V1 before condemning
+// the intact V2 — the r1 audit's serial-condemnation finding: the old
+// intact-first sort destroyed one fresh slot per trim cycle while the
+// already-lost one sat there (N cold reloads where one would have done).
+bool case15(int dev) {
+    std::printf("case 15: Tier B drain order — condemned before intact\n");
+    RT(cudaSetDevice(dev));
+    RT(cudaFree(nullptr));
+    const std::size_t MiB = std::size_t(1) << 20;
+    fb::VmmSpace sp;
+    auto ir = sp.init(dev, std::size_t(1) << 30, 4);
+    if (!ir.ok) { check(false, "init: " + ir.error); return false; }
+
+    auto v1 = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
+    auto v2 = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
+    if (v1.fail != fb::VmmSpace::Fail::ok || v2.fail != fb::VmmSpace::Fail::ok) {
+        check(false, "slot carves failed"); return false;
+    }
+    check(sp.idle_span(*v1.span), "V1 vacated (older idle stamp)");
+    check(sp.idle_span(*v2.span), "V2 vacated");
+
+    // Trim 1: both intact; the lru tiebreak picks V1 (idled first) and the
+    // non-atomic take stops at the 32 MiB ask — V1 is now condemned.
+    (void)sp.trim(0, 32 * MiB, 0);
+    check(!sp.reclaim_span(*v1.span), "trim 1 condemned V1");
+    check(sp.reclaim_span(*v2.span), "trim 1 left V2 whole");
+    // reclaim_span re-refs V2; vacate it again so it stays Tier B fodder.
+    check(sp.idle_span(*v2.span), "V2 re-vacated");
+
+    // Trim 2: V1 condemned, V2 intact. Condemned-first keeps draining V1;
+    // the old intact-first sort ate V2 here and doubled the condemned slots.
+    (void)sp.trim(0, 32 * MiB, 0);
+    check(sp.reclaim_span(*v2.span),
+          "trim 2 kept draining the condemned V1 — V2 SURVIVED");
+    const auto st = sp.stats();
+    check(st.committed_durable <= 256 * MiB - 64 * MiB,
+          "the two trims took their asks from V1 (" +
+              std::to_string(st.committed_durable >> 20) + "MiB durable left)");
+
+    sp.release_span(*v2.span);
+    sp.release_span(*v1.span);
+    sp.empty_cache();
+    return g_failures.load() == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -954,6 +1236,10 @@ int main(int argc, char** argv) {
         ok &= case6v(dev);
         ok &= case10(dev);
         ok &= case11(dev);
+        ok &= case12(dev);
+        ok &= case13(dev);
+        ok &= case14(dev);
+        ok &= case15(dev);
     }
     if (!ok || g_failures.load() != 0) {
         std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures.load());

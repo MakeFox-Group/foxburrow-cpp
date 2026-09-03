@@ -718,9 +718,14 @@ bool case10(int dev) {
 // churn harvested granules out from under a vacated weight slot for hours; the
 // 4898 MiB re-carve then found 3811 MiB contiguous beside 5202 MiB of idle,
 // and paid ~5.2 GiB of unmap/remap to be served. Case 3v asserts the OPPOSITE
-// outcome deliberately (pressure steals the backing) because before bands
-// there was no lifetime to respect — the storm there is the same band. Here
-// the storm is the other band, so the vacancy must survive it.
+// outcome deliberately (pressure steals the backing) — and its storm is
+// CROSS-BAND too (workspace pressure against a durable vacancy; its own
+// comment says so — this header's first cut claimed "the storm there is the
+// same band", which was false when written). The real difference is
+// saturation: 3v holds everything until refusal, so its escape MUST take the
+// vacancy, and 3v asserts that take happens, lands WHOLE, and is counted.
+// Here the card keeps room, so the assertion inverts: the vacancy must
+// survive the storm, or leave entire — never in part.
 //
 // What the storm may NOT do is take part of the slot. The cross-band escape
 // exists and is allowed to take a vacancy WHOLE when nothing else is left —

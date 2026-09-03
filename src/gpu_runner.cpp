@@ -825,8 +825,10 @@ void GpuRunner::loop() {
                 // COMPUTE = WALL − LOAD, and nothing else. The old arithmetic
                 // also subtracted a "contention/vram-wait" term, and the
                 // 2026-08-26 audit showed both halves of that label were
-                // wrong: stage_vram_wait_ms() is a dead meter (zero callers
-                // feed it), and the contention half is Gpu::contended_ms — a
+                // wrong AT THE TIME: stage_vram_wait_ms() was then a dead
+                // meter (zero callers fed it — R1 re-fed it; the live feeder
+                // list is at the vram-wait overlay below, where the meter now
+                // reports), and the contention half is Gpu::contended_ms — a
                 // CARD-WIDE co-residency clock that runs whenever two lanes
                 // share the card. On a 3-lane card under normal load that
                 // clock overlaps essentially every stage's entire wall, so

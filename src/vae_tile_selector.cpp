@@ -350,6 +350,17 @@ VAETileChoice pick_generic(
 
             // Find minimum eviction bytes needed to make this fit.
             // Walk the cheapest-first eviction list.
+            //
+            // KNOWN BLIND SPOT (pre-band shape, unchanged by the split):
+            // free_vram arrives as arena_max_contiguous =
+            // min(workspace-band VA run, obtainable physical), and eviction
+            // credit can only ever raise the PHYSICAL term — evicting
+            // durable tenants returns not one byte of workspace-band VA. If
+            // the min() was VA-bound (gap drained + fragmented territory:
+            // the va_alarm arm-2 state), a tile admitted here can still
+            // refuse va_exhausted mid-decode. Mitigations: the 4x VA reserve
+            // makes VA-bound rare, and the decode's step-down OOM fallback
+            // re-consults arena_max_contiguous at failure time.
             std::size_t cum_freed = 0;
             std::vector<TenantId> cum_evict;
             double      cum_reload_ms = 0.0;

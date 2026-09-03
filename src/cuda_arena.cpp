@@ -1626,9 +1626,15 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
                     //
                     // It holds now, and the guard is TWO mechanisms, not one.
                     // A concurrent transient can no longer see this span's
-                    // granules at all (the band filter), and where a harvest
-                    // still may reach them — Tier B, on the cross-band escape —
-                    // they leave as a unit. DO NOT LAND THIS SENTENCE AHEAD OF
+                    // granules at all (the band filter), and the one harvest
+                    // that takes vacancies for its OWN retention — the
+                    // span_atomic budget rung, via the cross-band escape —
+                    // takes the span as a unit. That "as a unit" is the
+                    // ATOMIC crossing's property only: the non-atomic
+                    // consumers (trim, the DRIVER rung's crossing, yield)
+                    // stop at their ask and so take a vacancy IN PART — the
+                    // closing paragraph below is why that is not a phantom
+                    // credit either. DO NOT LAND THIS SENTENCE AHEAD OF
                     // THOSE — on its own it would only make the rungs believe a
                     // lie more firmly.
                     //

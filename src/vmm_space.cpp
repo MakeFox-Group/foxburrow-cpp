@@ -1007,9 +1007,14 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 return res;
             }
             // Bounded nap for the peer's publish — with NOTHING of ours
-            // held: no refs, no VA, no COMMITTING claims. The predicate is
-            // coarse (any publish wakes us) and that is fine; the retry
-            // re-classifies from scratch.
+            // held: no refs, no VA, no COMMITTING claims. A FIXED 100 ms nap,
+            // not a wakeable wait: the predicate below is deliberately
+            // `false`, so a notify only re-arms the wait and the timeout
+            // alone ends it. (This comment's first cut claimed "any publish
+            // wakes us" — wrong: wait_for re-waits while its predicate is
+            // false, so a publish never shortens the nap.) That is fine; the
+            // retry re-classifies from scratch, and the cap above bounds the
+            // total at 32 naps.
             // R1 NOTE: this wait is on an IN-FLIGHT DRIVER CALL landing (a
             // peer's MemCreate/MemMap publish), not on another lane freeing
             // memory — the ruling outlaws waiting for frees, and this is not
@@ -1105,13 +1110,21 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
         // the margin papered over the PEER case as well as the self case, and
         // only the self case was measured before it went.
         //
-        // So: growth in need_commit between two rung entries is theft, and an
-        // attempt spent on theft is refunded. Growth cannot mean anything else
-        // — the window is pinned VA in live_spans_ so nothing carves over it,
-        // our own unwind puts its committing granules back exactly as it found
-        // them, and a quarantine would have exited via Fail::poisoned in
-        // classify. Bounded by its own counter, like reclaim_now()'s refund,
-        // so a peer starving us in a tight loop still terminates.
+        // So: growth in need_commit between two rung entries is a harvest
+        // taking granules out of the window, and an attempt spent on that is
+        // refunded. USUALLY A PEER'S, but not provably — the window is pinned
+        // VA in live_spans_ so nothing carves over it, our own unwind puts its
+        // committing granules back exactly as it found them, and a quarantine
+        // would have exited via Fail::poisoned in classify, yet one
+        // SELF-INFLICTED route remains: the DRIVER rung below harvests with
+        // NO exclusion window, deliberately ("our own window's included"), so
+        // budget rung -> Phase B MemCreate refusal -> driver rung -> budget
+        // rung on ONE thread re-classifies granules this thread itself just
+        // unmapped. Reachable wherever a driver shortfall is — a single-lane
+        // card with zero peers included, so do not chase "peer theft" there.
+        // The refund is the right response either way, and conservatively
+        // bounded (<= 4), like reclaim_now()'s refund, so a peer starving us
+        // in a tight loop still terminates — and so does the self-route.
         if (have_prev_need && need_commit.size() > prev_rung_need_g &&
             trim_attempts > 0 && theft_refunds < 4) {
             --trim_attempts;
@@ -1120,9 +1133,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 8 || (k & 0xFFu) == 0)
                 spdlog::info("[vmm] dev={} budget rung: retry window lost {} "
-                             "granule(s) to a peer harvest ({} -> {}); "
-                             "refunding the self-trim (refund {} of 4, "
-                             "occurrence {})",
+                             "granule(s) to a concurrent harvest — usually a "
+                             "peer's, or our own driver rung's no-exclusion "
+                             "pass ({} -> {}); refunding the self-trim "
+                             "(refund {} of 4, occurrence {})",
                              device_, need_commit.size() - prev_rung_need_g,
                              prev_rung_need_g, need_commit.size(),
                              theft_refunds, k + 1);
@@ -2264,6 +2278,12 @@ std::size_t VmmSpace::harvest_idle_locked_(
             // policy everywhere else in this system, and VmmSpace deliberately
             // knows nothing about what a span costs to re-buy. Size-aware
             // victim choice belongs in plan_reclaim, which has the prices.
+            // ("Coldest-first inside each group" is the SPAN ordering —
+            // vs->lru above. A non-atomic take then consumes a span's
+            // granules in ADDRESS order, low end first, because vs->g is
+            // built by the ascending granule scan. No capacity effect: any
+            // partial take condemns the span whatever the intra-span order,
+            // the remainder stays harvestable, and the VA stays one unit.)
             // A PARTIAL VACANCY (condemned OR filtered) IS NEVER ATOMIC,
             // whatever the caller asked for. span_atomic buys one thing — a
             // condemned span leaves as a unit, so the surplus is remap fuel

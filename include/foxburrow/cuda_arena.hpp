@@ -709,10 +709,13 @@ public:
     [[nodiscard]] std::size_t pending_free_bytes() const noexcept;
 
     // DURABLE-BAND TRAFFIC THAT IS NOT A RESIDENT. Count and bytes of
-    // allocations that routed to the durable band (Weights/Ring/Pool) and were
-    // served by the SPACE — no ring entry, no slot bump — i.e. they became
-    // ordinary spans inside the weight neighbourhood. CUMULATIVE, like every
-    // other census term; delta two [alloc-outcomes] lines for a rate.
+    // allocations that routed to the durable band (Weights/Ring/Pool) and fell
+    // through to the SPACE — no ring entry, no slot bump — i.e. they were
+    // about to become ordinary spans inside the weight neighbourhood. Counted
+    // at the fall-through, BEFORE the space answers, so a refused ask counts
+    // too: a census-only overcount bounded by the refusal rate. CUMULATIVE,
+    // like every other census term; delta two [alloc-outcomes] lines for a
+    // rate.
     //
     // WHY THIS EXISTS. band_for() classifies on the allocation's Lifetime tag,
     // and Lifetime is set by LifetimeScope, so any site may put anything in the

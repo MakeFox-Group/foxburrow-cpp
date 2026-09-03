@@ -468,8 +468,14 @@ public:
     // Release physical memory back to the driver until it has
     // `driver_free_target` bytes free, given the caller's fresh
     // cudaMemGetInfo reading. POOLED handles first (free to give back), then
-    // ref==0 unpinned granules in LRU order. min_retain: never trim below
-    // this many committed bytes (the committed-demand high-water guard).
+    // ref==0 unpinned granules — selection is harvest_idle_locked_'s, NOT an
+    // LRU: lifetime-first (all of workspace before any of durable), then
+    // gap-first + cold-tail-positional within a band (distance from the
+    // frontier ASCENDING; gr.lru only tiebreaks equal offsets in different
+    // chunks — dormant on a 1-chunk fleet), vacant spans last and stop-at-ask.
+    // A freshly-idled frontier-tail granule therefore goes FIRST; age does
+    // not protect it. min_retain: never trim below this many committed bytes
+    // (the committed-demand high-water guard).
     // Driver calls run outside the mutex. No-op while the capture gate is up.
     TrimReport trim(std::size_t driver_free_now,
                     std::size_t driver_free_target,
@@ -616,7 +622,9 @@ public:
     // internal cudaMallocs, first-use cubin loads, foreign processes.
     // Removing them without a replacement starves all of those (10 confirmed
     // HIGH findings). This is the bounded replacement: decommit ONLY enough
-    // LRU idle granules (pins/quarantine/refs excluded — harvest's rules) to
+    // idle granules (pins/quarantine/refs excluded — harvest's rules; the
+    // selection is lifetime-first + cold-tail-positional, NOT an LRU — see
+    // trim()'s note) to
     // yield `bytes` back to the driver, on THIS device only. Ignores the
     // periodic trim's high-water retention by design — this is demand-driven
     // rescue, not housekeeping. Returns bytes actually yielded.

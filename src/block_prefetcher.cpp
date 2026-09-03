@@ -355,7 +355,18 @@ void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested
     std::string best_reason = "D=1 baseline";
 
     for (int D = 1; D <= max_d; ++D) {
-        const std::size_t needed = static_cast<std::size_t>(D) * largest_block_bytes_;
+        // Price the CLAIM, not the depth (audit r5 F1): an admitted D
+        // carves a ring of (D+1) slot-aligned entries — depth is
+        // lookahead+1 (block k+D in flight while block k is read) and
+        // ensure_ring aligns each entry up to kSlotAlign — so pricing
+        // D*raw under-asked by one block plus alignment. On a packed card
+        // the shortfall walked ensure_ring's alloc into the immediate-
+        // reclaim hook and market-evicted warm residents for a locality
+        // optimisation, the displacement this scan exists to rule out.
+        // D=1 stays exempt below: streaming needs one block in flight to
+        // run at all, so its 2-entry claim is the one unpriced ask.
+        const std::size_t needed = static_cast<std::size_t>(D + 1)
+            * fb::align_up(largest_block_bytes_, fb::kSlotAlign);
         if (D > 1 && needed > headroom) break;   // deeper only costs more
 
         const double gain = estimated_pipeline_gain_ms(D, largest_block_bytes_);

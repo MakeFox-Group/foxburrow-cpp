@@ -2560,14 +2560,6 @@ constexpr int kMinGenEdge = 64;
 // 32 is far past any real stack (the canonical heavy repro uses 8).
 constexpr std::size_t kMaxLoras = 32;
 
-// Ceiling on RAW prompt text, in bytes, per field. The caps added in round 3
-// bound what a prompt expands INTO (nesting depth, regions, composable
-// subprompts, 75-token chunks); this bounds the string those parsers walk in the
-// first place, which they all do before any of those caps can reject anything.
-// Without it the only limit was the 64 MiB body cap. 64 KiB is ~1000x a real
-// prompt and still clears the adversarial 40 KB case round 3 verified.
-constexpr std::size_t kMaxPromptChars = 65536;
-
 // Smallest ACCEPTED explicit tile edge, in pixels. 0 stays "auto" (the selector
 // picks from free VRAM); anything positive but tiny is the hazard. The ESRGAN
 // tiler treats `tile_size <= 0` as untiled and otherwise walks a
@@ -2969,24 +2961,8 @@ GenerateParams parse_generate_query(
     //   ?vae_dtype=fp16|bf16|fp32   (empty = use [vae] config default)
     g.vae_dtype = get_or<std::string>(q, "vae_dtype", "");
 
-    // BOUND THE RAW TEXT before anything walks it. Round 3 capped the things a
-    // prompt EXPANDS into -- nesting depth, regions, composable subprompts,
-    // chunks -- but never its length, and the body cap is 64 MiB. Everything
-    // upstream of those caps is O(n) over the raw string and runs first: the
-    // schedule/alternation parser, extract_loras, then BPE tokenization, which
-    // allocates per token before the chunk cap can reject anything.
-    //
-    // 64 KiB is ~1000x any real prompt (A1111 prompts run to hundreds of bytes)
-    // and still leaves the deliberately adversarial 40 KB case from round 3
-    // working, so this rejects abuse without narrowing legitimate use.
-    for (const char* field : {"prompt", "negative"}) {
-        const auto raw = get_or<std::string>(q, field, "");
-        if (raw.size() > kMaxPromptChars) {
-            throw BadParamError(field,
-                std::string(field) + " is " + std::to_string(raw.size()) +
-                " bytes, limit is " + std::to_string(kMaxPromptChars), 0);
-        }
-    }
+    // No prompt-length ceiling here by owner ruling (2026-09-03): the bot owns
+    // the limit (image jobs only, FoxGenerate); the burrow accepts any length.
     auto [stripped_pos, prompt_loras] =
         extract_loras(get_or<std::string>(q, "prompt", "a photo of a cat"));
     g.positive_prompt = std::move(stripped_pos);

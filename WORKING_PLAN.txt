@@ -1108,3 +1108,59 @@ Three parallel audit rounds spot-checked; every confirmed finding fixed:
 STILL OWED BEFORE DEPLOY: vmm_check gate + full mode on a free card (case
 17 legs a-f), per the acceptance-suite procedure — not runnable while the
 daemon holds the cards; plus a fresh audit round over these fixes.
+
+2026-09-03 (later still) — r5 chief audit: partial-fence HIGH closed; claim
+corrections
+----------------------------------------------------------------------------
+Three parallel r5 agents (correctness lens, fence-invariant lens,
+claims-vs-code) + chief spot-checks. Fixed this round:
+- HIGH: BOTH reap arms now keep the slot on ANY degraded vacate record,
+  partial included (was: only degraded-and-empty). A partial event set
+  armed a fence missing at least one live lane stream — it lifts when the
+  recorded subset fires and the harvest unmaps under the un-evented
+  stream's queued kernels: the five-deaths class with the fence nominally
+  armed, in its own target regime (take_event_locked_ creates only when
+  the pool is dry = concurrent-vacate burst = driver memory shortest).
+  Partial events are pooled (the idle_span-false arm's precedent). Trade
+  accepted: persistent create failure wedges slots un-vacated per reap
+  cycle — bounded, visible via the DEGRADED warn — versus context death.
+  The earlier "partial narrows the fence (accepted best-effort)" residual
+  in the record above is SUPERSEDED for slots; rings keep it (partial
+  fence armed; total failure releases unfenced, warned — nothing retries
+  a ring release, its owner is gone).
+- Ring-chain races (r5 lens agent, commits 9b26a10/c88b636): ensure_ring's
+  double-carve loser arm now applies the same shallow-refusal as the first
+  loop and never touches a rings_ reference across the release gap;
+  begin_ring_block takes min_depth (lookahead+1) and refuses a shallower
+  ring at the bracket under its own mu_ hold (refusal = bracket unset =
+  band path, the mid-fill refusal's no-op pairing). Chief hardening:
+  ensure_ring refuses key 0 at the mint (t_ring_filling==0 is the
+  not-filling sentinel end_ring_block matches by key).
+- Prefetcher depth feasibility now prices the actual claim: (D+1)
+  slot-aligned entries, not D*raw bytes. The under-ask exceeded the
+  512 MiB reserve for H3-class blocks, walking ensure_ring's alloc into
+  the immediate-reclaim hook — market-evicting warm residents for a
+  locality optimisation, the displacement 9b59de9 claimed impossible.
+  D=1 stays the sole unpriced exemption; sum-across-shapes stays unpriced
+  (shapes configure incrementally).
+- torched=true no longer claimed after a cooldown-DENIED torch (words
+  only; ledger cancel already handled).
+- torch_card's drain event destroys clear the sticky error (the fourth,
+  missed site of the 9aec8d7 hygiene).
+CLAIM CORRECTIONS (for future triage, code unchanged by design):
+- 3518707's "the ONE reclaim path that could displace a hot tenant"
+  overclaims: make_room's plan_reclaim FALLBACK is heat-blind (deliberate
+  lock-order reason, see reclaim_order's header note added this round);
+  the hot VETO covers evict_unpinned_for only. Fenced => reload cost, not
+  crash. Heat pricing there = Ledger P3 scorer, owner call.
+VERIFIED SOUND this round (fence-invariant lens): exactly one prod
+cuMemUnmap (unmap_or_restore_), all five callers harvest-gated or
+structurally fence-safe; no cuMemAddressFree anywhere; guard geometry
+probe bound proven complete; reclaim-while-fenced is tear-not-crash by
+driver-effect exhaustion; case 17 legs a-g statically fail-capable.
+STILL OWED BEFORE DEPLOY: vmm_check gate + full mode incl. case 17 on a
+free card + live per-leg mutation proof; an audit pass over THIS round's
+commits (a35b6e5, 2c74656, 57ec3a0, and the WORKING_PLAN/comment commit);
+owner calls: ring_bytes_ per-block retry retention (decay after N
+refusals?), heat term for make_room's fallback, wiring the errored-fence
+quarantine arm into the D51 announcement.

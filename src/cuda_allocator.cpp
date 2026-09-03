@@ -194,6 +194,20 @@ std::size_t FbCudaAllocator::workspace_grant(int device) const noexcept {
 // SLOT that covered it; the SDXL components were pinned) and then, credited
 // zero bytes, a 1.3 GiB CLIP as well -- 13.3 GiB re-bought for 864 MiB, and
 // the next H3 job reloaded the DiT. Under this order the CLIP alone goes.
+//
+// HEAT-BLIND BY DESIGN, for the triage record (audit r5 F3): the hot
+// (idle<5s) VETO lives in evict_unpinned_for only — 3518707's "the ONE
+// reclaim path that could still displace a hot tenant" overclaimed. The
+// list_evictable lister skips idle<5s rows, but make_room's plan_reclaim
+// FALLBACK names slot tenants with no heat test (deliberate: residency's
+// lock orders before the arena's on the pin path, so plan_reclaim cannot
+// consult idle times under mu_ — see its header); it excludes only
+// pinned/mid-fill/fresh slots, and the evict hook declines only rows a
+// live module still holds. Heat is tested nowhere on that path, so a hot
+// unpinned tenant the lister skipped can still be displaced through the
+// fallback: fenced, a reload cost at worst, never a context death.
+// Pricing heat here is the Ledger's P3 scorer, an owner call — do not
+// bolt it onto this order.
 static std::vector<std::pair<std::string, std::size_t>>
 reclaim_order(std::vector<std::pair<std::string, std::size_t>> all, std::size_t need) {
     std::vector<std::pair<std::string, std::size_t>> singles, rest;

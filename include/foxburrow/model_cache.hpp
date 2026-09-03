@@ -78,7 +78,48 @@ public:
     // what "a forever pool that fills is a hard error" actually calls -- a pool
     // that never evicts has no safe behaviour on overflow, so it must fail the
     // load loudly and by name rather than silently pin past its budget.
+    // Answered by can_admit(bytes, {}) — one implementation, see below.
     [[nodiscard]] bool would_overflow(std::size_t bytes) const;
+
+    // HOST ADMISSION TERM (deep-audit HP-2, now wired): can `bytes` be admitted
+    // beside everything this pool cannot evict? Unevictable = entries a job
+    // holds (use_count()>1), entries `protect` names, and pending_ promises.
+    //
+    // Evictable bytes are DEDUPED BY ALLOCATION IDENTITY, and an allocation
+    // reachable from ANY unevictable entry is not evictable even when an idle
+    // entry also names it: the CLIP/UNet masters carved out of a checkpoint bag
+    // share the bag's slices, so "evict the idle UNet entry" frees nothing while
+    // the bag is held. Counting that slice as evictable is how a pool admits a
+    // load it cannot hold and sits over budget until the box OOMs.
+    //
+    // Two callers, two protect sets: a claim protects only in-use masters (the
+    // bot's wanted list ORDERS victims, it never blocks accepted work); a
+    // forecast read additionally protects the wanted masters, so a prefetch can
+    // never evict something the bot values more than the thing it prefetches.
+    using Protect = std::function<bool(const ContentKey&)>;
+    [[nodiscard]] bool can_admit(std::size_t bytes, const Protect& protect = {}) const;
+
+    // Non-blocking "is a produce for this key in flight right now" probe. get()
+    // cannot tell absent from being-produced, and a claim-time probe must never
+    // park on the single-flight latch (that would hold the WS thread for the
+    // whole multi-GiB read).
+    [[nodiscard]] bool producing(const ContentKey&) const;
+
+    // Bot-authored retention PREFERENCE (the cache map). Returns 0 = not wanted,
+    // else the map rank (1 = most wanted). Consulted by evict_to_fit_: unwanted
+    // entries are victims first; wanted ones go least-wanted-first only when
+    // nothing else can free bytes — a preference with authority, never a veto.
+    // Called UNDER mu_ from the victim loop, so it must never re-enter the pool.
+    // Lock order: pool mu_ -> the lookup's own mutex, never the reverse.
+    void set_wanted_lookup(std::function<int(const ContentKey&)> f);
+
+    // Fired AFTER a produce publishes its latch (no pool lock held), on the
+    // producing thread. Twin of set_on_evict. Drives the status dirty wake so a
+    // landed host load is advertised within one frame instead of up to 5 s late
+    // at the heartbeat — an ETA-timed re-offer must not bounce off a stale
+    // "cold" advert.
+    using OnInsert = std::function<void(const ContentKey&)>;
+    void set_on_insert(OnInsert cb);
 
     // PRE-COMMIT against the budget for a master that is about to be built.
     //
@@ -169,6 +210,7 @@ public:
         std::size_t bytes = 0;
         double      idle_s = 0.0;
         std::size_t lru_position = 0;   // 0 = most recently used
+        bool        in_use = false;     // use_count()>1: a job holds it (unevictable)
     };
     [[nodiscard]] std::vector<EntryInfo> entries() const;
 
@@ -223,7 +265,9 @@ private:
     // has spent.
     std::size_t pending_  = 0;
     OnEvict     on_evict_;
+    OnInsert    on_insert_;
     std::function<double(ModelType)> priority_of_;
+    std::function<int(const ContentKey&)> wanted_of_;
 
     // Per-key produce latch. Deliberately NOT the pool mutex: a slow cold
     // produce must not block hits on unrelated keys.

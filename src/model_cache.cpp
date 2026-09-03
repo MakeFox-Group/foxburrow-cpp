@@ -30,6 +30,21 @@ void ModelPool::set_priority_lookup(std::function<double(ModelType)> f) {
     priority_of_ = std::move(f);
 }
 
+void ModelPool::set_wanted_lookup(std::function<int(const ContentKey&)> f) {
+    std::lock_guard lk(mu_);
+    wanted_of_ = std::move(f);
+}
+
+void ModelPool::set_on_insert(OnInsert cb) {
+    std::lock_guard lk(mu_);
+    on_insert_ = std::move(cb);
+}
+
+bool ModelPool::producing(const ContentKey& k) const {
+    std::lock_guard lk(mu_);
+    return inflight_.count(k) > 0;
+}
+
 std::shared_ptr<ModelBase> ModelPool::get(const ContentKey& k) const {
     std::lock_guard lk(mu_);
     auto it = map_.find(k);
@@ -84,31 +99,59 @@ std::size_t ModelPool::entry_count() const {
 }
 
 bool ModelPool::would_overflow(std::size_t bytes) const {
+    return !can_admit(bytes, {});
+}
+
+bool ModelPool::can_admit(std::size_t bytes, const Protect& protect) const {
     std::lock_guard lk(mu_);
-    if (max_bytes_ == 0) return false;
+    if (max_bytes_ == 0) return true;
     // pending_: bytes promised to producers still building. A forever pool that
     // "fits" only because two in-flight masters have not inserted yet is a pool
     // that is about to fail its own guarantee.
-    if (resident_bytes_locked_() + pending_ + bytes <= max_bytes_) return false;
-    if (forever_) return true;          // nothing is evictable, by definition
+    const std::size_t resident = resident_bytes_locked_();
+    if (resident + pending_ + bytes <= max_bytes_) return true;
+    if (forever_) return false;         // nothing is evictable, by definition
     // WHAT IS ACTUALLY EVICTABLE, not "everything".
     //
-    // This used to answer `bytes > max_bytes_` -- i.e. "would it fit on an empty
-    // pool" -- which is true only in a world where every resident master can be
-    // dropped. Masters a RUNNING JOB still holds cannot: the pool's own
-    // reference is one, so a use_count above 1 means someone outside is using
-    // it, and evict_to_fit_ now (correctly) refuses to touch those.
+    // The old would_overflow answered `bytes > max_bytes_` -- "would it fit on
+    // an empty pool" -- which is true only in a world where every resident
+    // master can be dropped. Masters a RUNNING JOB still holds cannot: the
+    // pool's own reference is one, so a use_count above 1 means someone outside
+    // is using it, and evict_to_fit_ refuses to touch those. Entries the caller
+    // protects (the bot's wanted set, for a forecast read) are unevictable for
+    // the same purpose.
     //
     // Answering the wrong question here is how a burrow accepts work it cannot
     // hold. Prod, sucrose (125 GiB RAM, 16 GiB available): a job was admitted,
     // then re-read its 6.5 GiB checkpoint at EVERY stage because the pool could
-    // not keep it -- 15.8 s of a 17.5 s job. Refusing at admission would have
-    // sent that job to a burrow with room, which is what capacity classes are
-    // for.
-    std::size_t live = 0;
-    for (const auto& [k, e] : map_)
-        if (e.model && e.model.use_count() > 1) live += e.model->host_bytes();
-    return bytes + live + pending_ > max_bytes_;
+    // not keep it -- 15.8 s of a 17.5 s job. Refusing at admission sends that
+    // job to a burrow with room, which is what capacity classes are for.
+    //
+    // DEDUP BY ALLOCATION, in the SAME direction resident_bytes_locked_ dedups:
+    // first pin every allocation an unevictable entry reaches (the held bag's
+    // four slices), then count an evictable entry's allocation only if no
+    // unevictable entry also holds it. An idle UNet master carved from a held
+    // bag frees nothing when evicted, so it must not be counted.
+    auto unevictable = [&](const ContentKey& k, const std::shared_ptr<ModelBase>& m) {
+        return m.use_count() > 1 || (protect && protect(k));
+    };
+    std::unordered_set<const void*> pinned;
+    for (const auto& [k, e] : map_) {
+        if (!e.model || !unevictable(k, e.model)) continue;
+        e.model->for_each_host_alloc([&](const void* p, std::size_t) {
+            if (p) pinned.insert(p);
+        });
+    }
+    std::size_t evictable = 0;
+    std::unordered_set<const void*> seen;
+    for (const auto& [k, e] : map_) {
+        if (!e.model || unevictable(k, e.model)) continue;
+        if (e.model->host_bytes() == 0) continue;   // frees nothing (evict_to_fit_ skips it too)
+        e.model->for_each_host_alloc([&](const void* p, std::size_t b) {
+            if (p && !pinned.count(p) && seen.insert(p).second) evictable += b;
+        });
+    }
+    return resident + pending_ + bytes <= max_bytes_ + evictable;
 }
 
 void ModelPool::touch_lru_(const ContentKey& k) {
@@ -141,6 +184,19 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     while (resident_bytes_locked_() + pending_ + incoming > max_bytes_ && !lru_.empty()) {
         auto victim = lru_.end();
         double worst = 1e18;
+        int    worst_rank = 0;   // pass 2 only: the least-wanted rank seen so far
+        in_use_skipped = 0;
+        declined_skipped = 0;
+        // TWO-PASS VICTIM SELECTION under the bot's cache map. Pass 1 scores only
+        // entries the map does NOT want (rank 0), by today's prio x age x restore
+        // rule. Pass 2 runs only when pass 1 found nothing that can free bytes,
+        // and then takes wanted entries LEAST-WANTED FIRST (highest rank number),
+        // ties by today's score. No multiplier, no constant: a wanted master is
+        // still evictable when nothing else can move the loop toward its goal —
+        // a preference with authority over ORDER, never a veto on accepted work.
+        // With no map (or a lapsed lease) wanted_of_ answers 0 for everything and
+        // pass 1 is exactly the old single scan.
+        auto scan = [&](bool wanted_pass) {
         in_use_skipped = 0;
         declined_skipped = 0;
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
@@ -185,15 +241,18 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // memory. The scoring loop had no way to see the job.
             //
             // A pool under real pressure now evicts only genuinely idle
-            // masters. NOTE (deep-audit HP-2): would_overflow() has ZERO
-            // callers — no admission term refuses on host-pool grounds
-            // today, and comments claiming otherwise steered a full
-            // investigation wrong. Wiring it in (with a deduped `live`
-            // term) is the filed structural fix.
+            // masters. The job-lifetime hold (Job::add_hold on the pool's
+            // ModelBase) is what makes this rule TRUE for SDXL bags: before it,
+            // the bag's outer use_count was 1 at every moment (the pipeline held
+            // only the inner Checkpoint pointer), so this skip never fired for
+            // the very entries it was written about. can_admit() is the
+            // admission term the HP-2 note asked for.
             if (m->second.model.use_count() > 1) {
                 ++in_use_skipped;
                 continue;
             }
+            const int rank = wanted_of_ ? wanted_of_(*it) : 0;
+            if (wanted_pass ? (rank <= 0) : (rank > 0)) continue;
             const double prio = priority_of_ ? priority_of_(m->second.model->type()) : 1.0;
             // Position from the back is the recency term; priority scales it, so
             // a low-priority entry needs far less idleness to be chosen.
@@ -212,8 +271,15 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
                 1.0 + static_cast<double>(m->second.model->host_bytes()) /
                           double(64ull << 20));
             const double score = prio * age_rank * restore_weight;
-            if (score < worst) { worst = score; victim = it; }
+            if (!wanted_pass) {
+                if (score < worst) { worst = score; victim = it; }
+            } else if (rank > worst_rank || (rank == worst_rank && score < worst)) {
+                worst_rank = rank; worst = score; victim = it;
+            }
         }
+        };
+        scan(/*wanted_pass=*/false);
+        if (victim == lru_.end()) scan(/*wanted_pass=*/true);
         // Nothing left that can free host bytes — stop rather than spin.
         if (victim == lru_.end()) {
             // SAY WHY, when the reason is that everything left is live. Silence
@@ -224,8 +290,9 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
                 spdlog::warn("[host-pool] cannot free host bytes: {} master(s) skipped "
                              "because running jobs still hold them ({} more declined a "
                              "device release). The pool is oversubscribed by concurrent "
-                             "jobs; note there is NO host-pool admission term today — "
-                             "nothing refuses on host grounds.",
+                             "jobs — the claim-time can_admit() term refuses this when "
+                             "[scheduler] host_full_refuse is on; a reactive (accepted) "
+                             "load still overshoots here.",
                              in_use_skipped, declined_skipped);
             else if (declined_skipped > 0)
                 spdlog::warn("[host-pool] cannot free host bytes: all {} remaining "
@@ -293,6 +360,12 @@ std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
                 auto m = map_.find(*it);
                 if (m == map_.end() || !m->second.model) continue;
                 if (m->second.model->host_bytes() == 0) continue;
+                // A master a job HOLDS frees nothing when erased (the holder
+                // keeps the bytes alive) and guarantees that job a second
+                // cold read of the same file beside the copy still in RAM.
+                // Skip it; the rescue wants bytes, and this entry has none
+                // to give.
+                if (m->second.model.use_count() > 1) continue;
                 victim_it = std::next(it).base();
                 break;
             }
@@ -473,6 +546,7 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
 
     std::shared_ptr<ModelBase> made;
     std::exception_ptr err;
+    bool inserted = false;
     try {
         made = produce();
         if (!made) throw std::runtime_error("model pool '" + id_ + "': producer returned null");
@@ -511,6 +585,7 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
                 lru_.push_front(key);
                 map_.emplace(key, Entry{made, lru_.begin()});
                 made->touch();
+                inserted = true;
             }
         }
     } catch (...) {
@@ -529,6 +604,15 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
     }
     latch->cv.notify_all();
     if (err) std::rethrow_exception(err);
+    // INSERT HOOK — after the latch publish, with NO pool lock held (the hook
+    // wakes the status broadcaster and re-pumps the host warmer, both of which
+    // may take their own locks; pool mu_ -> theirs is the only allowed order,
+    // and here we hold neither).
+    if (inserted) {
+        OnInsert cb;
+        { std::lock_guard lk(mu_); cb = on_insert_; }
+        if (cb) cb(key);
+    }
     // Sweep dead masters on the COLD path only. A cold produce is the one moment
     // new masters appear, it already costs a disk load (which dwarfs an
     // O(entries) scan), and putting the sweep here keeps it off every warm get().
@@ -562,7 +646,8 @@ std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
         if (it == map_.end()) continue;
         out.push_back(EntryInfo{k, it->second.model->type().name(),
                                 it->second.model->host_bytes(),
-                                it->second.model->idle_s(), pos++});
+                                it->second.model->idle_s(), pos++,
+                                it->second.model.use_count() > 1});
     }
     return out;
 }

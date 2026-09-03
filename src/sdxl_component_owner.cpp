@@ -552,14 +552,39 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
         // race rather than four reads of the same thing.
         const DeviceCopy copy = model->copy_on(card);
         clip_l_fresh   = copy.freshly_materialised();
+        // PIN BEFORE VERIFY/PUBLISH — the UNet's load-handoff fix (get_unet's
+        // 'PIN BEFORE PUBLISH' block), applied to the encoder it was still
+        // missing from. The pin used to land only at the tail of this
+        // function, AFTER the checksum walk and the life_->m publish, so a
+        // freshly-registered CLIP-L sat pins=0 for that whole span — and
+        // Episode 5 measured a backstop eviction taking one 20 ms after a
+        // peer lane loaded it, encode kernels already enqueued. Pinning off
+        // the copy's own token here shrinks the unpinned gap to the copy_on
+        // return itself; the miss path is the same pin-or-retry ladder as
+        // everywhere else in this file.
+        load_pin_clip_l_ = Gpus::instance().card(device_.index()).pin(
+            std::vector<TenantId>{copy.token()});
+        if (copy.token() && load_pin_clip_l_.count() == 0) {
+            spdlog::warn("[{}] CLIP-L load pin did NOT land on token {} — the "
+                         "row was already retiring at copy_on return ({} of 3)",
+                         device_.str(), copy.token(), attempt + 1);
+            if (attempt >= 2)
+                throw std::runtime_error(
+                    "CLIP_L weights displaced during load (slot refilled by a "
+                    "concurrent load) — retriable, reload on retry");
+            await_retire(device_.index(), copy.token());
+            continue;
+        }
         // WEIGHT-TEAR CHECKSUM: stamp a fresh materialisation, verify a warm
         // reattach. The 31823940 tear survived two warm encodes because
         // nothing compared the resident bytes against anything; this does,
         // and converts the next incident from failed jobs into one cold
-        // reload. See verify_or_stamp_weights.
+        // reload. See verify_or_stamp_weights. Runs with the load pin
+        // already held, so the bytes cannot be refilled mid-sample.
         if (!verify_or_stamp_weights("CLIP-L", device_,
                                      *copy.as<CLIPLEncoder>(), copy,
                                      copy.mutation_mu_ptr(), clip_l_fresh)) {
+            load_pin_clip_l_ = TenancyPins{};   // release before the drop
             if (attempt >= 2)
                 throw std::runtime_error(
                     "CLIP_L resident weights torn (checksum mismatch with no "
@@ -586,7 +611,10 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
     if (!tok_clip_l_) return clip_l_;
     card().touch_model(tok_clip_l_);
     // Pin handoff (see load_pin_unet_): outside life_->m, released when
-    // a stage pin covering CLIP_L lands.
+    // a stage pin covering CLIP_L lands. On the fresh path this RE-pins the
+    // token the copy_on-time pin above already holds (move-assign lands the
+    // new pin before releasing the old — no unpinned instant); on the warm
+    // path it is the only pin, guarding the inter-job gap.
     load_pin_clip_l_ = Gpus::instance().card(device_.index()).pin(
         std::vector<TenantId>{tok_clip_l_});
     if (load_pin_clip_l_.count() > 0) return clip_l_;
@@ -628,10 +656,27 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
         // ONE owning snapshot — see get_unet.
         const DeviceCopy copy = model->copy_on(card);
         clip_g_fresh   = copy.freshly_materialised();
-        // WEIGHT-TEAR CHECKSUM — see get_clip_l.
+        // PIN BEFORE VERIFY/PUBLISH — see get_clip_l: the load pin lands at
+        // the copy_on return, not after the checksum + publish, closing the
+        // pins=0 span the backstop's hot-eviction incident rode.
+        load_pin_clip_g_ = Gpus::instance().card(device_.index()).pin(
+            std::vector<TenantId>{copy.token()});
+        if (copy.token() && load_pin_clip_g_.count() == 0) {
+            spdlog::warn("[{}] CLIP-G load pin did NOT land on token {} — the "
+                         "row was already retiring at copy_on return ({} of 3)",
+                         device_.str(), copy.token(), attempt + 1);
+            if (attempt >= 2)
+                throw std::runtime_error(
+                    "CLIP_G weights displaced during load (slot refilled by a "
+                    "concurrent load) — retriable, reload on retry");
+            await_retire(device_.index(), copy.token());
+            continue;
+        }
+        // WEIGHT-TEAR CHECKSUM — see get_clip_l. Runs with the load pin held.
         if (!verify_or_stamp_weights("CLIP-G", device_,
                                      *copy.as<CLIPGEncoder>(), copy,
                                      copy.mutation_mu_ptr(), clip_g_fresh)) {
+            load_pin_clip_g_ = TenancyPins{};   // release before the drop
             if (attempt >= 2)
                 throw std::runtime_error(
                     "CLIP_G resident weights torn (checksum mismatch with no "

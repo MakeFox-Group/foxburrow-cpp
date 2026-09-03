@@ -943,10 +943,16 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
 
     if (idx < 0) {
         const std::size_t want = align_up(bytes, kSlotAlign);
-        // A NEW SLOT, while the budget can give the span. Large-handle
-        // backing: a slot's eviction unit is its whole span, and the fewer,
-        // larger driver mappings are the TLB shape the weight reads want
-        // (WORKING_PLAN 2.1.c, acceptance case 13).
+        // A NEW SLOT, while the budget can give the span. It goes in the
+        // DURABLE band: a slot is the archetypal resident, kept mapped
+        // whenever it fits because re-buying it costs a PCIe transfer.
+        //
+        // The Backing::large intent marker is gone with the enum — it never
+        // changed the mapping strategy, and the property it was reaching for
+        // (a slot's eviction unit is its whole span) is now enforced where it
+        // belongs: the harvest treats a vacated slot's span as atomic, so
+        // nothing can take 2 MiB out of a 4898 MiB vacancy and condemn the
+        // rest.
         //
         // The commit runs driver calls, so the arena lock is DROPPED around
         // it (the same no-unbounded-work-under-mu_ rule the event waits
@@ -955,7 +961,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         // is LRU fodder — but each span is exclusively its taker's.
         auto got = VmmSpace::AllocResult{};
         lk.unlock();
-        got = space_.alloc(want, VmmSpace::End::low, VmmSpace::Backing::large);
+        got = space_.alloc(want, VmmSpace::Band::durable);
         lk.lock();
         if (got.fail != VmmSpace::Fail::ok) {
             // Budget pressure: return empty slots' spans to the space and
@@ -964,8 +970,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // stays for zero-call reclaim.
             if (reap_free_slots_locked_() > 0) {
                 lk.unlock();
-                got = space_.alloc(want, VmmSpace::End::low,
-                                   VmmSpace::Backing::large);
+                got = space_.alloc(want, VmmSpace::Band::durable);
                 lk.lock();
             }
         }
@@ -974,8 +979,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // them (hard reap = the pre-vacancy release).
             if (reap_free_slots_locked_(/*hard=*/true) > 0) {
                 lk.unlock();
-                got = space_.alloc(want, VmmSpace::End::low,
-                                   VmmSpace::Backing::large);
+                got = space_.alloc(want, VmmSpace::Band::durable);
                 lk.lock();
             }
         }
@@ -1218,18 +1222,23 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
     }
 
     const std::size_t want = align_up(entry_bytes, kSlotAlign) * depth;
-    // Ring spans are persistent VA with large-handle backing, like slots
-    // (2.1.c). The commit runs driver calls — drop mu_ around it; ensure_ring
-    // is idempotent, so a racing double-carve of one key resolves by the
-    // re-check below and the loser returns its span.
+    // Ring spans are persistent VA and go in the DURABLE band, like slots.
+    // Before the split, ring teardown freed VA in the same list weight slots
+    // were carving from, so a ring's death could hole the weights run. It
+    // cannot now: the hole lands in durable's list, which only durable asks
+    // search — and rings ARE durable, so the reuse is exact rather than
+    // accidental.
+    //
+    // The commit runs driver calls — drop mu_ around it; ensure_ring is
+    // idempotent, so a racing double-carve of one key resolves by the re-check
+    // below and the loser returns its span.
     lk.unlock();
-    auto got = space_.alloc(want, VmmSpace::End::low, VmmSpace::Backing::large);
+    auto got = space_.alloc(want, VmmSpace::Band::durable);
     lk.lock();
     if (got.fail != VmmSpace::Fail::ok) {
         if (reap_free_slots_locked_() > 0) {
             lk.unlock();
-            got = space_.alloc(want, VmmSpace::End::low,
-                               VmmSpace::Backing::large);
+            got = space_.alloc(want, VmmSpace::Band::durable);
             lk.lock();
         }
     }
@@ -1237,8 +1246,7 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
         // Vacant spans hold VA; only VA pressure justifies destroying them.
         if (reap_free_slots_locked_(/*hard=*/true) > 0) {
             lk.unlock();
-            got = space_.alloc(want, VmmSpace::End::low,
-                               VmmSpace::Backing::large);
+            got = space_.alloc(want, VmmSpace::Band::durable);
             lk.lock();
         }
     }
@@ -2317,18 +2325,59 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         }
     }
 
-    // Placement bias (2.3.b): persistent lifetimes grow from LOW VA,
-    // transient churn from HIGH, so weeks of churn cannot checkerboard
-    // committed granules around long-lived spans. A bias at VA level only —
-    // there are no fences and no per-lifetime capacity.
-    const bool low_end = (lt == Lifetime::Weights || lt == Lifetime::Ring ||
-                          lt == Lifetime::Pool    || lt == Lifetime::Job);
-    const auto end = low_end ? VmmSpace::End::low : VmmSpace::End::high;
+    // GRANULE-LEVEL SEGREGATION, ROUTED BY LIFETIME. This was a placement
+    // BIAS — "there are no fences and no per-lifetime capacity" — and a bias
+    // is what the 2026-09-02 incident walked through. It is now a fence at
+    // granule level: the two bands never share a granule, and the boundary
+    // between them is a frontier that moves on demand (VmmSpace::Band).
+    //
+    // ROUTED BY LIFETIME, NEVER BY WHETHER A SLOT WAS OBTAINED. Several sites
+    // above refuse a slot for correctness reasons — an unnamed tenant, a
+    // second filler, a ring mid-write — each backed by a measured NaN or
+    // black-frame incident, and each falls through to here with a multi-GiB
+    // WEIGHTS allocation. Because the band comes from `lt` and not from the
+    // slot outcome, those weights still land in durable memory. Not one of
+    // those refusals had to be touched to get that.
+    //
+    //   durable   Weights, Ring, Pool. Pool is durable because a replayed
+    //             graph reads those addresses long after the capturing stage
+    //             ended (D37) — it is the one "transient-looking" lifetime
+    //             that genuinely is not.
+    //   workspace everything else.
+    //
+    // Job is gone from the predicate: NOTHING IS EVER TAGGED Job (see the
+    // enum), so it was a branch on a value that cannot occur.
+    //
+    // Bootstrap is NOT routed durable, and that is deliberate against the
+    // obvious reading of "Bootstrap must not land in a lane band that gets
+    // reset underneath it". t_lifetime DEFAULTS to Bootstrap, so it is the
+    // ambient tag of every allocation on every thread that never entered a
+    // LifetimeScope — not a pre-carve marker. Routing it durable would make
+    // every unscoped allocation in the process a permanent resident. The
+    // hazard that comment names needs a workspace RESET to exist, and there
+    // is none. The counter below is here to measure what actually arrives
+    // this way before anybody acts on it.
+    if (lt == Lifetime::Bootstrap && carved()) {
+        static std::atomic<std::uint64_t> boot_after_carve{0};
+        const auto k = boot_after_carve.fetch_add(1, std::memory_order_relaxed);
+        if (k < 8 || (k & 0xFFFFu) == 0)
+            spdlog::info("[fb-arena] dev={} Bootstrap-tagged allocation of {} "
+                         "MiB AFTER carve (occurrence {}) — this is the ambient "
+                         "default lifetime, so it means an allocation path with "
+                         "no LifetimeScope. It is served from the WORKSPACE "
+                         "band; routing it durable would make every unscoped "
+                         "allocation a resident.",
+                         device_, bytes >> 20, k + 1);
+    }
+    const bool durable = (lt == Lifetime::Weights || lt == Lifetime::Ring ||
+                          lt == Lifetime::Pool);
+    const auto band = durable ? VmmSpace::Band::durable
+                              : VmmSpace::Band::workspace;
 
     const auto serve = [&]() -> VmmSpace::AllocResult {
         // Driver calls possible inside: never under mu_.
         lk.unlock();
-        auto r = space_.alloc(bytes, end, VmmSpace::Backing::per_granule);
+        auto r = space_.alloc(bytes, band);
         lk.lock();
         return r;
     };

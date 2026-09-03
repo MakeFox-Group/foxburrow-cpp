@@ -6,11 +6,21 @@
 // pressure. The properties the old design predicted (and mispredicted, in
 // four prod incident classes) become structural here:
 //
-//   - An allocation that fits the physical budget CANNOT fail on contiguity:
-//     VA is reserved at 4x physical, so a contiguous VA run for any single
-//     ask always exists while the 80 percent alarm is quiet, and ANY free
+//   - An allocation that fits the physical budget cannot fail on VIRTUAL
+//     contiguity: VA is reserved at 4x physical, so a contiguous VA run for
+//     any single ask exists while the 80 percent alarm is quiet, and ANY free
 //     physical granule can back it. Incident class 1 (367 MiB refused beside
 //     3 GiB of shattered free) has no mechanism.
+//
+//     READ THAT SENTENCE'S SCOPE. It is about VA, and it was for a long time
+//     written as though it covered physical backing too — which is false, and
+//     the falsehood cost a production incident. On maltose 2026-09-02 a
+//     4898 MiB weights carve got its contiguous VA immediately and then found
+//     only 3811 MiB of that run already MAPPED while 5202 MiB of idle granules
+//     sat elsewhere on the card. The ask fitted the budget, the VA was
+//     contiguous, and it still had to unmap and remap ~5.2 GiB of backing to
+//     be served. Contiguity of VA is structural here; contiguity of BACKING is
+//     not, and Band (below) is what makes it so.
 //   - The budget is a DEBITED LEDGER against a boot-measured constant, never
 //     a persisted prediction. Incident class 2 (poisoned hints shrinking the
 //     carve under the hires cost) has no mechanism.
@@ -24,7 +34,10 @@
 //
 // LAYERING. This class knows the driver API, spans and granules. It does NOT
 // know streams, events, tensors, tenants, slots, rings or lanes — those stay
-// in Arena, which calls down: alloc()/release_span() (the latter at event-
+// in Arena, which calls down. Band is the ONE bit of lifetime information that
+// crosses this boundary, and it is exactly one bit: two allocation populations
+// must not share granules. The space still cannot name a tenant, a slot or a
+// lane, and must not learn to.  alloc()/release_span() (the latter at event-
 // settle time, never at DataPtr death), pin()/unpin() for the trim exclusion
 // set, trim() from the watchdog, quarantine()/abandon() from the poison
 // path. Thread-safe throughout; the mutex guards the tables only.
@@ -94,24 +107,51 @@ public:
     // fails loudly; refused is a caller bug (zero bytes, not initialised).
     enum class Fail : std::uint8_t { ok, commit_oom, poisoned, va_exhausted, refused };
 
-    // Placement bias inside the reservation (WORKING_PLAN 2.3.b). A bias,
-    // never a fence: persistent spans (slots, rings, pools, job-lived) grow
-    // from low addresses, transient churn from high, so weeks of churn do
-    // not checkerboard committed granules around long-lived spans.
-    enum class End : std::uint8_t { low, high };
+    // GRANULE-LEVEL LIFETIME SEGREGATION. This replaces `End`, which was
+    // documented as "a bias, never a fence" — and a bias is exactly what the
+    // 2026-09-02 maltose incident walked through: a 4898 MiB weights carve
+    // found 3811 MiB contiguous while 5202 MiB of granules sat idle on the
+    // card, because transient churn had been taking backing from under the
+    // weight neighbourhood for hours. A bias discourages that; it cannot make
+    // it impossible.
+    //
+    // Two populations, and they never share a granule:
+    //
+    //   durable   — weight slots, block-streaming rings, graph-capture pools.
+    //               THE RESIDENTS: kept mapped whenever they fit, because
+    //               re-buying them costs a PCIe transfer.
+    //   workspace — per-job transient churn and library scratch. DISPOSABLE by
+    //               definition: nothing here is needed once the job ends, so
+    //               nothing here may ever cost a durable resident its backing.
+    //
+    // The boundary is a FRONTIER, not a split constant. Each chunk carries two
+    // granule-aligned water marks; the span between them is unassigned and
+    // belongs to neither band. A band claims from that gap on demand and gives
+    // back to it when its own frontier tail goes free. Nothing is reserved,
+    // nothing is persisted, nothing ratchets, and no percentage appears
+    // anywhere — which is what the no-fixed-values/no-reservations rule
+    // requires and what `End` could not express.
+    //
+    // WHY THE FRONTIERS ARE GRANULE-ALIGNED AND THE SPANS ARE NOT. Alignment
+    // of the frontier is what makes "one granule, one band" true: a span is
+    // always taken from inside one band's territory, and territory edges land
+    // on granule boundaries, so no granule can be half durable and half
+    // workspace. Aligning every SPAN would additionally retire the shared-edge
+    // class inside a band — but this space serves ~25,000 allocations/second,
+    // most of them far below 2 MiB, and rounding each to a granule would
+    // consume the reservation in one denoise step. Segregation is had for
+    // free; the intra-band shared edge stays, with its existing guards.
+    enum class Band : std::uint8_t { durable, workspace };
 
-    // Physical backing shape (2.1.c). PerGranule = one handle per MINIMUM
-    // granule; unmap alignment is correct by construction, so any granule of
-    // the span can be decommitted independently — the TRANSIENT backing.
-    // Large = RECOMMENDED-multiple handles up to whole-span; fewer, larger
-    // driver mappings for bandwidth-bound weight reads — the SLOT and RING
-    // backing, whose eviction unit is the whole span anyway.
-    // BOTH VALUES BEHAVE IDENTICALLY TODAY. `large` is accepted and served
-    // per-granule; there is no large-handle path and no granule is ever tagged
-    // as belonging to one. Kept as a caller-side intent marker only. Do not
-    // write code that assumes `large` changes the mapping strategy — it does
-    // not, and the flags that used to imply it were dead and are gone.
-    enum class Backing : std::uint8_t { per_granule, large };
+    // `Backing` (per_granule/large) lived here. Both values behaved
+    // identically — `large` was accepted and served per-granule, no granule
+    // was ever tagged as belonging to a large handle, and the flags that
+    // implied one were already dead — so the signature carried a dead enum
+    // beside a live one. Removed with the introduction of Band. If large
+    // handles are ever implemented, reintroduce the enum WITH the mapping
+    // path that honours it; note that multi-granule handles and a
+    // granule-level frontier are hostile to each other (a large handle cannot
+    // be split at a frontier), so durable-only is the only shape that fits.
 
     // Trim/eviction exclusion flags (2.6.c). A granule with any pin bit set
     // is never trimmed and never remapped, whatever its refcount.
@@ -287,7 +327,7 @@ public:
     // from already-MAPPED space succeeds; one that would need a driver
     // commit fails with commit_oom immediately (no cuMem call is legal
     // during global-mode capture, on any thread).
-    AllocResult alloc(std::size_t bytes, End end, Backing backing) noexcept;
+    AllocResult alloc(std::size_t bytes, Band band) noexcept;
 
     // Return a span's bytes to the VA free list and drop each overlapped
     // granule's refcount. CALLED AT EVENT-SETTLE TIME by the arena's parked-
@@ -434,7 +474,22 @@ public:
         std::size_t budget            = 0;
         std::size_t va_reserved       = 0;
         std::size_t va_live           = 0;   // bytes in handed-out spans
+        // The larger of the two bands' claimable runs — see
+        // band_largest_va_locked_. It can only be <= what a single global free
+        // list would have reported, never more, so every consumer of this term
+        // gets a more conservative answer than before, never a looser one.
         std::size_t va_largest_free   = 0;
+        // Per band, so a tile sizer can ask about the band it will actually
+        // allocate from instead of a number contaminated by the other one.
+        std::size_t va_largest_durable   = 0;
+        std::size_t va_largest_workspace = 0;
+        std::size_t va_territory_durable   = 0;  // bytes inside dur_hw
+        std::size_t va_territory_workspace = 0;  // bytes inside ws_lw
+        std::size_t va_unassigned          = 0;  // the gap: claimable by either
+        std::size_t committed_durable      = 0;  // MAPPED, durable territory
+        std::size_t committed_workspace    = 0;  // MAPPED, workspace territory
+        std::size_t idle_durable           = 0;  // MAPPED ref==0, durable
+        std::size_t idle_workspace         = 0;  // MAPPED ref==0, workspace
         std::size_t committed         = 0;   // MAPPED granule bytes
         std::size_t committed_idle    = 0;   // MAPPED, ref==0 (lazy-decommit LRU)
         // Bytes under VACATED spans that reclaim_span would still accept:
@@ -478,6 +533,13 @@ public:
         // operator auditing reuse should not have to discover that the
         // headline reuse counter never counts. Reintroduce it WITH its writer.
         std::uint64_t rung_entries     = 0;  // budget self-trim rung entries
+        // Times a band could not be served from its own idle and took the
+        // peer band's — vacant-span-atomic, never granule-scattered. MUST BE
+        // ZERO IN STEADY STATE. A rising count is not a reason to loosen the
+        // rule; it is the signal that the frontier is in the wrong place, and
+        // it is surfaced so that is visible rather than inferred.
+        std::uint64_t cross_band_takes = 0;
+        std::uint64_t frontier_moves   = 0;  // extends + contracts, both bands
         bool        va_alarm          = false;  // >= 80 percent of reservation consumed
     };
     [[nodiscard]] Stats stats() const noexcept;
@@ -533,6 +595,20 @@ private:
     struct Chunk {                 // one VA reservation
         std::uintptr_t base  = 0;
         std::size_t    bytes = 0;
+        // THE FRONTIER. Both are GRANULE-ALIGNED at all times, and that is
+        // the invariant the whole segregation rests on:
+        //
+        //   [base,   dur_hw)          durable territory
+        //   [dur_hw, ws_lw)           UNASSIGNED — belongs to neither band
+        //   [ws_lw,  base + bytes)    workspace territory
+        //
+        // Both start collapsed (dur_hw == base, ws_lw == base + bytes), so at
+        // boot everything is unassigned and neither band has claimed a byte.
+        // Nothing here is a reservation: a claim is table work that commits no
+        // physical memory, and territory returns to the gap the moment a
+        // band's own frontier tail is free.
+        std::uintptr_t dur_hw = 0;
+        std::uintptr_t ws_lw  = 0;
     };
     // draining (owner order, 2026-08-30: close the VA-reuse window): a harvest
     // or trim has CLAIMED this granule under mu_ — ledger debited, handle
@@ -568,9 +644,55 @@ private:
     };
 
     // -- helpers, all called with mu_ held unless noted --
-    std::optional<Span> va_take_locked_(std::size_t bytes, End end) noexcept;
+    std::optional<Span> va_take_locked_(std::size_t bytes, Band band) noexcept;
     void                va_give_locked_(Span s) noexcept;
     long                gindex_(std::uintptr_t p) const noexcept;   // -1 if not ours
+
+    // THE BAND OF AN ADDRESS, DERIVED — never stored. A per-granule tag would
+    // need a writer at every transition, and a writer that is forgotten once
+    // puts the tag permanently out of step with the address it describes; the
+    // `large`/`large_id` fields removed from Granule are this file's own
+    // record of what a state field with no reliable writer is worth. Two
+    // comparisons against the chunk's own water marks cannot drift.
+    //
+    // nullopt = the address is in the UNASSIGNED gap (or not ours at all).
+    [[nodiscard]] std::optional<Band> band_of_locked_(std::uintptr_t va) const noexcept;
+    static constexpr Band peer_band_(Band b) noexcept {
+        return b == Band::durable ? Band::workspace : Band::durable;
+    }
+
+    // Move `band`'s frontier out to claim at least `bytes` of the unassigned
+    // gap, pushing the claimed run onto that band's free list. Claiming is
+    // PURE TABLE WORK: no driver call, no physical commit, and no change to
+    // committed_bytes_ + pool_ — so it adds no third site to the two that can
+    // raise that sum (see the proof at Phase C). Contracts the peer first if
+    // the gap alone cannot cover. Returns false if neither can give.
+    bool extend_band_locked_(Band band, std::size_t bytes) noexcept;
+
+    // Retreat `band`'s frontier back into the gap OF ONE CHUNK, over granules
+    // that are (a) wholly inside that band's own free list, so no live or
+    // vacant span covers them, and (b) unmapped, or mapped with no refs, no
+    // pins and no quarantine. Returns bytes returned to the gap.
+    //
+    // Chunk-scoped on purpose: a global contraction can satisfy a byte count
+    // by taking a little from each of several chunks and leave no single chunk
+    // able to serve a contiguous run, so the bytes leave the peer and the ask
+    // still fails. Dormant while every host reserves one chunk, armed by any
+    // memory-pressured boot that makes init() fall back to halving.
+    //
+    // A MAPPED granule may be handed over and this is deliberate: the mapping
+    // is not torn down, it changes hands. The peer's next take finds it
+    // already mapped and pays ZERO driver calls, which is strictly better than
+    // unmapping it here and re-committing it there. It is not a doctrine
+    // violation either — the granule backs nothing, and the band is giving it
+    // up explicitly, atomically, at its own frontier, which is the opposite of
+    // transient churn reaching in and taking backing from under a resident.
+    //
+    // Without this, a band could be VA-starved while its peer held gigabytes
+    // of mapped-idle territory it was never going to use — the incident one
+    // level up, in the frontier instead of the free list.
+    std::size_t contract_band_locked_in_chunk_(Band band, std::size_t chunk_index,
+                                               std::size_t want) noexcept;
     // Harvest up to `granules` of the OLDEST idle (mapped, ref==0, unpinned,
     // unquarantined, per-granule) granules: mark them unmapped and hand back
     // their (va, handle) pairs for the CALLER to cuMemUnmap outside mu_.
@@ -597,11 +719,64 @@ private:
     // makes need_commit stable across the retry, which makes need_new
     // provably 0 whenever the stash covered, which is what makes trim ->
     // stash -> retry a ONE-round operation.
+    //
+    // BAND-SCOPED (the doctrine, enforced on the reclaim side). Candidates come
+    // from `band` only, so a transient commit can no longer fund itself out of
+    // the backing under a vacated weight slot — which is the 2026-09-02
+    // incident in one sentence. `cross_band` opens the ONE permitted exception;
+    // see harvest_peer_locked_.
+    //
+    // ORDERED BY LOCALITY, THEN AGE. Global LRU alone took victims from the
+    // MIDDLE of the working set, which is precisely what turns a contiguous
+    // mapped run into confetti: the coldest granule on the card is as likely to
+    // sit between two live spans as anywhere else, and unmapping it mints a
+    // hole that only a later commit can fill. Distance from the band's own
+    // frontier, descending, takes from the cold tail where removal creates the
+    // least new fragmentation; gr.lru breaks ties, so age still decides between
+    // equally-placed candidates.
+    //
+    // VACANT SPANS ARE ATOMIC. A granule under a vacated weight slot is
+    // harvested only after every granule backing nothing at all has been taken,
+    // and then its WHOLE span goes at once. Taking 2 MiB out of a 4898 MiB
+    // vacant slot returns 2 MiB and condemns 4898 MiB to a cold PCIe reload,
+    // and it is what makes reclaim_span's all-or-nothing Pass 1 fail
+    // spuriously — turning the zero-driver-call vacant-reclaim fast path into a
+    // coin flip.
     std::size_t harvest_idle_locked_(
-        std::size_t granules,
+        std::size_t granules, Band band,
         std::uintptr_t ex_lo, std::uintptr_t ex_hi,
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
+
+    // THE ONE PERMITTED CROSSING, and it is counted. When a band's own idle is
+    // exhausted, refusing an accepted job while gigabytes of idle granules sit
+    // on the card would be worse than the doctrine's letter — that is the exact
+    // failure the self-trim rung exists to prevent ("without this rung the
+    // space refused a 1739 MiB ask while holding 24 GiB idle"), and confining
+    // the escape to the driver-shortfall rung would reintroduce it on the
+    // budget rung for the tiled-VAE decode this work exists to fix.
+    //
+    // What the crossing may take is narrow, and the narrowness is the point:
+    // peer granules that back NOTHING (free-list backing), and peer VACANT
+    // spans taken WHOLE. Never a live span's backing, never a partial vacancy,
+    // never granule-scattered. So a transient can still never scatter durable
+    // memory or take backing from under a resident model — it can only be
+    // handed a clean, contiguous, already-dead unit.
+    std::size_t harvest_peer_locked_(
+        std::size_t granules, Band asking,
+        std::vector<std::pair<std::uintptr_t,
+                              CUmemGenericAllocationHandle>>& out) noexcept;
+
+    // One selected idle granule -> draining, handle captured, ledger moved.
+    // Shared by the in-band harvest, the peer escape and trim's pass 2 so the
+    // three cannot drift in what "claiming a victim" means.
+    void claim_idle_granule_locked_(
+        std::size_t gi, std::uintptr_t va,
+        std::vector<std::pair<std::uintptr_t,
+                              CUmemGenericAllocationHandle>>& out) noexcept;
+    // granule index -> covering VACANT span base (0 = none), for span-atomic
+    // harvesting. Empty vector when there are no vacancies at all.
+    [[nodiscard]] std::vector<std::uintptr_t> vacant_cover_locked_() const noexcept;
 
     // Flip the first n_done harvested victims draining -> unmapped, under mu_.
     // Called by every harvest consumer AFTER its cuMemUnmaps have landed —
@@ -738,9 +913,39 @@ private:
 
     // VA free list: address-ordered, coalescing, with an 8-bucket size index
     // in front (the measured run200 rationale).
-    std::map<std::uintptr_t, FreeBlock>          free_by_addr_;
-    static constexpr int                         kBuckets = 8;
-    std::vector<std::map<std::uintptr_t, std::size_t>> buckets_;   // size-class -> addr -> bytes
+    //
+    // ONE PER BAND. This is the change that makes cross-lifetime interleave
+    // INEXPRESSIBLE rather than discouraged: va_take_locked_ searches only the
+    // asking band's list, so a transient's cheap-mapped-span search cannot see
+    // a durable address to score in the first place. Previously pass 1 scored
+    // candidates purely by how many granules were already mapped, with the
+    // End bias as nothing but an iteration direction — so a cheap span in the
+    // weight neighbourhood beat a correctly-placed one, by design.
+    //
+    // Coalescing is unchanged and stays strictly within a band. Two free
+    // blocks either side of a frontier do not merge; the frontier absorbs the
+    // territory instead, which is the same bytes reaching the same asks
+    // through a path that keeps the segregation true.
+    static constexpr int kBuckets = 8;
+    struct BandState {
+        std::map<std::uintptr_t, FreeBlock>                free_by_addr;
+        std::vector<std::map<std::uintptr_t, std::size_t>> buckets;   // size-class -> addr -> bytes
+    };
+    BandState bands_[2];   // indexed by Band
+    [[nodiscard]] BandState& band_(Band b) noexcept {
+        return bands_[static_cast<std::size_t>(b)];
+    }
+    [[nodiscard]] const BandState& band_(Band b) const noexcept {
+        return bands_[static_cast<std::size_t>(b)];
+    }
+    // Largest VA run this band could actually hand to a single ask: its
+    // biggest free block, or a frontier-adjacent block extended through the
+    // unassigned gap. Contraction of the peer can beat this; it is deliberately
+    // NOT modelled, so the number errs low and never advertises a run the take
+    // would have to work for.
+    [[nodiscard]] std::size_t band_largest_va_locked_(Band b) const noexcept;
+    [[nodiscard]] std::size_t territory_bytes_locked_(Band b) const noexcept;
+    [[nodiscard]] std::size_t unassigned_bytes_locked_() const noexcept;
 
     // Live spans, by base — release_span/owns resolve exact extents here.
     std::map<std::uintptr_t, std::size_t>        live_spans_;
@@ -793,6 +998,8 @@ private:
     std::atomic<std::uint64_t> allocs_{0};
     std::atomic<std::uint64_t> allocs_zero_call_{0};
     std::atomic<std::uint64_t> rung_entries_{0};
+    std::atomic<std::uint64_t> cross_band_takes_{0};
+    std::atomic<std::uint64_t> frontier_moves_{0};
 
     static std::atomic<int>  g_capture_gate;      // process-wide depth
     static std::atomic<int>  g_cumem_active;      // live DriverClaims, process-wide

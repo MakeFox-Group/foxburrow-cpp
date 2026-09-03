@@ -385,8 +385,8 @@ bool case1(int dev) {
                 }
                 const std::size_t len = ((rnd() % 96) + 1) * ((rnd() & 3) ? 4096 : (1u << 20));
                 auto r = sp.alloc(len,
-                                  (rnd() & 1) ? fb::VmmSpace::End::high : fb::VmmSpace::End::low,
-                                  fb::VmmSpace::Backing::per_granule);
+                                  (rnd() & 1) ? fb::VmmSpace::Band::workspace
+                                              : fb::VmmSpace::Band::durable);
                 if (r.fail == fb::VmmSpace::Fail::ok) live.push_back(*r.span);
                 else if (r.fail != fb::VmmSpace::Fail::commit_oom) { failed.store(true); break; }
                 else if (!live.empty()) {   // budget full: drain one and go on
@@ -430,8 +430,7 @@ bool case2(int dev) {
     // mapped: lazy decommit is the whole point).
     std::vector<fb::Span> warm;
     for (int i = 0; i < 6; ++i) {
-        auto r = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::high,
-                          fb::VmmSpace::Backing::per_granule);
+        auto r = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::Band::workspace);
         if (r.fail != fb::VmmSpace::Fail::ok) { check(false, "warmup alloc failed"); return false; }
         warm.push_back(*r.span);
     }
@@ -446,8 +445,7 @@ bool case2(int dev) {
             sp.release_span(live.back()); live.pop_back();
         } else {
             const std::size_t len = ((rnd() % 512) + 1) * 4096;   // 4 KiB - 2 MiB
-            auto r = sp.alloc(len, fb::VmmSpace::End::high,
-                              fb::VmmSpace::Backing::per_granule);
+            auto r = sp.alloc(len, fb::VmmSpace::Band::workspace);
             if (r.fail == fb::VmmSpace::Fail::ok) live.push_back(*r.span);
         }
     }
@@ -478,8 +476,7 @@ bool case3v(int dev) {
     if (!ir.ok) { check(false, "init: " + ir.error); return false; }
 
     // Take the "slot" span.
-    auto r1 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::low,
-                       fb::VmmSpace::Backing::large);
+    auto r1 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::Band::durable);
     if (r1.fail != fb::VmmSpace::Fail::ok) { check(false, "alloc #1"); return false; }
     const fb::Span span = *r1.span;
     sp.pin(span, fb::VmmSpace::kPinSpan);
@@ -507,10 +504,12 @@ bool case3v(int dev) {
     // Pressure leg: consume the whole remaining budget so the vacant span's
     // granules are the only source — the alloc must SUCCEED by harvesting
     // them, and reclaim_span must then answer FALSE (backing stolen).
+    // WORKSPACE pressure against a DURABLE vacancy: this is exactly the
+    // crossing the cross-band escape permits (a vacant span, taken whole),
+    // so the case still exercises a real harvest of the vacancy.
     std::vector<fb::Span> hogs;
     for (;;) {
-        auto r = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::high,
-                          fb::VmmSpace::Backing::per_granule);
+        auto r = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::Band::workspace);
         if (r.fail != fb::VmmSpace::Fail::ok) break;
         hogs.push_back(*r.span);
     }
@@ -548,8 +547,7 @@ bool caseR1(int dev) {
     if (!ir.ok) { check(false, "init: " + ir.error); return false; }
     std::vector<fb::Span> held;
     for (;;) {
-        auto r = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::End::low,
-                          fb::VmmSpace::Backing::per_granule);
+        auto r = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::Band::durable);
         if (r.fail != fb::VmmSpace::Fail::ok) break;
         held.push_back(*r.span);
     }
@@ -558,8 +556,7 @@ bool caseR1(int dev) {
     // Leg 1: hook frees a span -> the starved ask must SUCCEED.
     g_r1_space = &sp; g_r1_pool = &held;
     fb::set_reclaim_hook(&r1_mock_reclaim);
-    auto r1 = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::End::low,
-                       fb::VmmSpace::Backing::per_granule);
+    auto r1 = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::Band::durable);
     check(r1.fail == fb::VmmSpace::Fail::ok,
           "starved ask succeeded via the reclaim hook");
     if (r1.fail == fb::VmmSpace::Fail::ok) held.push_back(*r1.span);
@@ -569,8 +566,7 @@ bool caseR1(int dev) {
     const auto t0 = clk::now();
     // Refill any slack leg 1 left, then push one past the wall.
     for (;;) {
-        auto r = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::End::low,
-                          fb::VmmSpace::Backing::per_granule);
+        auto r = sp.alloc(std::size_t(128) << 20, fb::VmmSpace::Band::durable);
         if (r.fail != fb::VmmSpace::Fail::ok) {
             check(r.fail == fb::VmmSpace::Fail::commit_oom,
                   "hookless starvation exits typed commit_oom");
@@ -596,10 +592,10 @@ bool case6(int dev) {
     auto ir = sp.init(dev, std::size_t(1) << 30, 4);
     if (!ir.ok) { check(false, "init: " + ir.error); return false; }
 
-    auto r1 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::low,
-                       fb::VmmSpace::Backing::per_granule);
-    auto r2 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::End::high,
-                       fb::VmmSpace::Backing::per_granule);
+    // One span per band, so the trim's workspace-first ordering is exercised
+    // as well as its pool-first ordering.
+    auto r1 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::Band::durable);
+    auto r2 = sp.alloc(std::size_t(256) << 20, fb::VmmSpace::Band::workspace);
     if (r1.fail != fb::VmmSpace::Fail::ok || r2.fail != fb::VmmSpace::Fail::ok) {
         check(false, "setup allocs failed"); return false;
     }
@@ -630,8 +626,7 @@ bool case10(int dev) {
     fb::VmmSpace sp;
     auto ir = sp.init(dev, std::size_t(512) << 20, 4);
     if (!ir.ok) { check(false, "init: " + ir.error); return false; }
-    auto r = sp.alloc(std::size_t(64) << 20, fb::VmmSpace::End::high,
-                      fb::VmmSpace::Backing::per_granule);
+    auto r = sp.alloc(std::size_t(64) << 20, fb::VmmSpace::Band::workspace);
     if (r.fail != fb::VmmSpace::Fail::ok) { check(false, "alloc failed"); return false; }
     sp.quarantine(*r.span);
     sp.release_span(*r.span);
@@ -641,10 +636,9 @@ bool case10(int dev) {
     check(st.quarantined >= (std::size_t(64) << 20),
           "quarantined bytes stayed frozen through empty_cache");
     // An alloc landing on quarantined VA must answer poisoned, not reuse it.
-    // (The VA was returned to the free list; a High alloc of the same size
-    // lands on the same granules.)
-    auto r2 = sp.alloc(std::size_t(64) << 20, fb::VmmSpace::End::high,
-                       fb::VmmSpace::Backing::per_granule);
+    // (The VA was returned to the workspace free list; a workspace alloc of
+    // the same size lands on the same granules.)
+    auto r2 = sp.alloc(std::size_t(64) << 20, fb::VmmSpace::Band::workspace);
     check(r2.fail == fb::VmmSpace::Fail::poisoned ||
               (r2.fail == fb::VmmSpace::Fail::ok &&
                r2.span->base != r.span->base),
@@ -654,8 +648,7 @@ bool case10(int dev) {
     sp.abandon();
     check(sp.driver_va_calls() == calls_before,
           "abandon issued ZERO driver calls");
-    auto r3 = sp.alloc(4096, fb::VmmSpace::End::low,
-                       fb::VmmSpace::Backing::per_granule);
+    auto r3 = sp.alloc(4096, fb::VmmSpace::Band::durable);
     check(r3.fail == fb::VmmSpace::Fail::refused, "alloc refused after abandon");
     check(sp.release_span(*r.span) || true, "free after abandon answers handled-dead");
     return true;

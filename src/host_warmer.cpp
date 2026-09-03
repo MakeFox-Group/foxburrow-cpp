@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <thread>
+#include <unordered_set>
 
 namespace foxburrow {
 
@@ -174,7 +175,7 @@ HostWarmer::HintAck HostWarmer::set_hint(const std::string& hint_id, const std::
         ack.state = "unsupported";
         return ack;
     }
-    const auto pr = probe_sdxl(*entry, /*kick=*/true);
+    const auto pr = probe_sdxl(*entry, /*kick=*/true, "hint");
     switch (pr.kind) {
         case ProbeKind::Warm:           ack.state = "warm";      break;
         case ProbeKind::Loading:        ack.state = "loading";   ack.eta_ms = pr.eta_ms; break;
@@ -223,7 +224,8 @@ bool HostWarmer::hinted(std::string_view stem) const {
     return false;
 }
 
-HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick) {
+HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
+                                         std::string_view reason) {
     Probe pr;
     if (entry.status != HashStatus::Ready || family_of(entry.kind) != ModelFamily::SDXL) {
         pr.kind = ProbeKind::Unsupported;
@@ -270,7 +272,7 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick) {
     {
         std::lock_guard lk(mu_);
         pr.eta_ms = eta_ms_locked_(bytes, pending_.size() + inflight_.size());
-        if (kick) queue_front_(entry.name, "claim");
+        if (kick) queue_front_(entry.name, std::string(reason));
     }
     if (kick) pump();
     return pr;
@@ -279,6 +281,16 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick) {
 void HostWarmer::pump() {
     auto* drv = scheduler_driver_instance();
     if (!drv || !ModelCache::initialised()) return;
+    // What the SDXL checkpoint pool already holds, by label — one O(entries)
+    // snapshot per pump so a fully-warm map costs no per-stem stat() on every
+    // scheduler tick (the key probe below needs content_tag = two stats).
+    std::unordered_set<std::string> warm_labels;
+    {
+        auto& pool = ModelCache::system().pool_for(ModelType{ModelFamily::SDXL, ModelRole::Checkpoint});
+        for (const auto& ei : pool.entries())
+            if (ei.bytes > 0 && ei.key.ref.subkind != ModelSubkind::Bake)
+                warm_labels.insert(ei.key.ref.label);
+    }
     // Bounded: each iteration either starts one read or returns.
     for (int guard = 0; guard < 64; ++guard) {
         std::vector<Pending> cands;
@@ -289,7 +301,7 @@ void HostWarmer::pump() {
                 if (!inflight_.count(p.stem)) cands.push_back(p);
             if (map_fresh_locked_()) {
                 for (const auto& s : map_order_) {
-                    if (inflight_.count(s) || failed_recently_locked_(s)) continue;
+                    if (warm_labels.count(s) || inflight_.count(s) || failed_recently_locked_(s)) continue;
                     bool queued = false;
                     for (const auto& p : pending_) if (p.stem == s) { queued = true; break; }
                     if (queued) continue;
@@ -347,6 +359,7 @@ void HostWarmer::pump() {
             std::thread([this, e = std::move(e), reason = std::move(reason)]() mutable {
                 run_warm_(std::move(e), std::move(reason));
             }).detach();
+            warm_labels.insert(c.stem);   // do not re-consider it in the next iteration
             started = true;
             break;
         }

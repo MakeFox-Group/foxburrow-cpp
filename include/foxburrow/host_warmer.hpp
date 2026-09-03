@@ -87,8 +87,10 @@ public:
         std::shared_ptr<ModelBase> master;     // Warm: the pool handle to hold
     };
     // O(1) pool lookup + two stats; never parks on the produce latch. `kick`:
-    // on Cold, queue a claim-origin read (front of the FIFO) and pump.
-    Probe probe_sdxl(const ModelEntry& entry, bool kick);
+    // on Cold, queue a read at the front of the FIFO under `reason` ("claim"
+    // for a refused claim, "hint" for a readiness hint — a cancelled hint drops
+    // only its own unstarted read) and pump.
+    Probe probe_sdxl(const ModelEntry& entry, bool kick, std::string_view reason = "claim");
 
     // Start background reads while the driver grants warm permits. Safe from
     // any thread; re-entrant-safe (never holds mu_ across a pool or registry

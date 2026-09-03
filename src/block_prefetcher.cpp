@@ -16,7 +16,9 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <thread>
 
 namespace foxburrow {
 
@@ -52,10 +54,26 @@ BlockPrefetcher::~BlockPrefetcher() {
     // vacate fence covers the LANE streams' readers, but the H2D writes into
     // ring entries run on this prefetcher's private copy stream — a torched
     // job can die with a prefetch mid-flight, and an unmapped granule under
-    // that copy is the same context-death class. Bounded: the stream holds
-    // only our copies and dtype-conversion kernels, which retire on their
-    // own; on a dying context the sync returns an error immediately. RAW
-    // device guard, not c10's CUDAGuard: this is a destructor on a card
+    // that copy is the same context-death class. DEADLINE-BOUNDED, never a
+    // bare cudaStreamSynchronize (r-dc Q1c / bounded_event_wait doctrine):
+    // this destructor runs on the evicting or unwinding thread of exactly
+    // the cards that get into trouble, and on a wedged-but-not-errored
+    // device (driver starvation — kernels queued for minutes, no sticky
+    // error) an unbounded sync here wedges that thread with it, which is
+    // the 8-of-9-lanes shape. Event + 2000 ms poll, the same bound every
+    // other wait in the tree uses. Outcomes:
+    //   fired    — copies landed; release the rings (the normal path).
+    //   error    — dying context; release anyway, matching the old sync's
+    //              error arm (release_ring's fence then degrades or the
+    //              sweep quarantines; abandon reclaims a dead device).
+    //   timeout  — an H2D write may still be IN FLIGHT and no fence covers
+    //              the copy stream (the vacate fence's events live on the
+    //              LANE streams), so releasing would re-open the
+    //              unmap-under-write death class. SKIP the release: the
+    //              rings stay carved and pinned; ensure_ring is idempotent,
+    //              so the next same-layout job adopts them, and on a card
+    //              this wedged the bytes were not coming back anyway.
+    // RAW device guard, not c10's CUDAGuard: this is a destructor on a card
     // that may be in trouble, and CUDAGuard THROWS on a failed set-device —
     // a terminate() in unwind. Same swallow-and-restore shape as the
     // arena's record_vacate_events_locked_.
@@ -65,10 +83,40 @@ BlockPrefetcher::~BlockPrefetcher() {
         const int want = static_cast<int>(device_.index());
         if (prev != want && cudaSetDevice(want) != cudaSuccess)
             cudaGetLastError();
-        if (cudaStreamSynchronize(copy_stream_->stream()) != cudaSuccess)
+        bool timed_out = false;
+        cudaEvent_t e = nullptr;
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming)
+            != cudaSuccess) {
             cudaGetLastError();
+            e = nullptr;   // create failed = dying context; release anyway
+        } else if (cudaEventRecord(e, copy_stream_->stream())
+                   != cudaSuccess) {
+            cudaGetLastError();   // record failed = same dying-context arm
+        } else {
+            const auto deadline = std::chrono::steady_clock::now()
+                                + std::chrono::milliseconds(2000);
+            for (;;) {
+                const cudaError_t st = cudaEventQuery(e);
+                if (st == cudaSuccess) break;
+                if (st != cudaErrorNotReady) { cudaGetLastError(); break; }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    timed_out = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
+        if (e != nullptr) (void)cudaEventDestroy(e);
         if (prev >= 0 && prev != want && cudaSetDevice(prev) != cudaSuccess)
             cudaGetLastError();
+        if (timed_out) {
+            spdlog::warn("BlockPrefetcher[{}]: copy stream still busy after "
+                         "the 2000 ms drain deadline — rings NOT released "
+                         "(an in-flight H2D write has no fence; the next "
+                         "same-layout job re-adopts them via ensure_ring)",
+                         device_.str());
+            return;
+        }
     }
     std::size_t freed = 0;
     for (const auto& [key, bytes] : ring_bytes_) {

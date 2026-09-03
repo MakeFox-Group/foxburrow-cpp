@@ -729,6 +729,19 @@ bool case10(int dev) {
 // and reclaims for zero driver calls, or it was taken entire. A partially
 // harvested vacancy is the failure.
 //
+// "WHOLE" NOW MEANS THE SPAN, not "every granule that survived the filters",
+// and that is what makes this dichotomy a legitimate gate rather than an
+// over-strict one. harvest_idle_locked_ marks a vacancy `partial` the moment
+// ANY of its granules fails a filter — a boundary granule shared with a live
+// neighbour, or an overlap with the caller's exclusion window — and a partial
+// vacancy is never taken atomically, so the middle state this case rejects
+// cannot be produced by a legal path. Before that, a filtered edge granule
+// could leave a legal-but-partial vacancy here and the gate would have called
+// it a segregation failure. This case cannot reach that either way (its
+// vacancy is granule-aligned with no live neighbour and sits in the band the
+// storm is NOT allocating from), but the invariant the assertion names is now
+// the invariant the code enforces.
+//
 // THE STORM MUST ACTUALLY REACH THE RUNG, and the first cut of this case did
 // not. It was a 50/50 alloc/release random walk of <=1 MiB spans against a 2 GiB
 // budget, deliberately leaving the card room "so the storm never has to reach

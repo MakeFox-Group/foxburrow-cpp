@@ -155,10 +155,27 @@ public:
 
     // Trim/eviction exclusion flags (2.6.c). A granule with any pin bit set
     // is never trimmed and never remapped, whatever its refcount.
+    //
+    // kPinCapture ("between markCaptureBegin/End, or graph static") and
+    // kPinPool ("MemPool-tagged span — replayed graphs read it") are GONE.
+    // Neither was ever set by anything: kPinPool's only would-be writers were
+    // Arena::pin_span/unpin_span, which had no callers, and kPinCapture had no
+    // writer at all. They read as protection and provided none, which is the
+    // same defect this change set deleted `large`, `large_id` and
+    // `interior_takes` for.
+    //
+    // THE CONSEQUENCE, STATED PLAINLY BECAUSE cuda_arena.cpp's band routing
+    // used to lean on it: Lifetime::Pool is routed to the DURABLE band on the
+    // argument that "a replayed graph reads those addresses long after the
+    // capturing stage ended". Band membership does not protect a granule from
+    // harvest — only refs != 0 or pins != 0 do — so that routing buys VA
+    // locality and nothing else. A Pool span whose DataPtr dies while its
+    // graph still replays was harvestable before this deletion and is
+    // harvestable after it; what changed is that the comment no longer claims
+    // otherwise. If that exposure needs closing, the fix is a real pin taken at
+    // the promotion site with a real release, added WITH its writer.
     enum PinBits : std::uint8_t {
-        kPinCapture = 1u << 0,   // between markCaptureBegin/End, or graph static
-        kPinPool    = 1u << 1,   // MemPool-tagged span (replayed graphs read it)
-        kPinSpan    = 1u << 2,   // slot/ring persistent span
+        kPinSpan = 1u << 2,   // slot/ring persistent span
     };
 
     VmmSpace() = default;
@@ -524,6 +541,22 @@ public:
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
         std::size_t stash             = 0;   // ALL callers' private trim stashes
+        // Bytes a harvest or a trim has DEBITED from committed_bytes_ but not
+        // yet handed to the driver — claimed under mu_, disposed of in an
+        // unlocked loop that runs one cuMemUnmap per granule.
+        //
+        // EXPORTED BECAUSE THE ARENA'S MIRRORS SPEND AGAINST IT AND COULD NOT
+        // SEE IT. servable_now() reads the member directly, being inside the
+        // class; every arena-side sum structurally could not, because there was
+        // no field. That was survivable while the largest transient hole was
+        // one harvest's want_g — hundreds of MiB — and stopped being so when
+        // the budget rung went span_atomic: Tier B can now claim a whole
+        // vacated slot (4898 MiB, ~50 ms of unmap loop) in one go, during which
+        // committed has already fallen and pool/stash have not yet risen.
+        // plan_fill's refill-in-place test reads `held` short by that much,
+        // decides a fresh carve is affordable, and turns a zero-copy refill
+        // into carve -> refuse -> hard reap -> LRU evict.
+        std::size_t harvest_inflight  = 0;
         // Driver-held physical, from the ONE place it can be true: +gran on
         // every successful MemCreate, -gran on every MemRelease. Includes
         // committed, pool, stash, mid-Phase-B and mid-trim victims — the
@@ -834,15 +867,31 @@ private:
     //
     // What the crossing may take is narrow, and the narrowness is the point:
     // peer granules that back NOTHING (free-list backing), and peer VACANT
-    // spans taken WHOLE. Never a live span's backing, never a partial vacancy,
-    // never granule-scattered. So a transient can still never scatter durable
-    // memory or take backing from under a resident model — it can only be
-    // handed a clean, contiguous, already-dead unit.
+    // spans taken WHOLE — never a live span's backing and never a partial
+    // vacancy. So a transient can still never take backing from under a
+    // resident model; it can only be handed already-dead units.
+    //
+    // TIER A TAKES ARE PER-GRANULE, and saying otherwise ("never
+    // granule-scattered") named a guarantee no guard here provides. What
+    // bounds them is the same distance ordering the in-band harvest uses: they
+    // come off the PEER's cold tail, ascending from its frontier, and they back
+    // nothing at all. The whole-or-nothing rule is Tier B's, about vacancies.
     //
     // `span_atomic` carries the caller's disposition through unchanged; see
     // harvest_idle_locked_. It is NOT a strictness knob.
+    //
+    // [ex_lo, ex_hi) is the caller's own pinned retry window, forwarded so the
+    // crossing honours it too. It is provably dormant today — a kept span stays
+    // in live_spans_, so its VA never reaches a free list, so
+    // contract_band_locked_in_chunk_'s whole-granule-inside-a-free-block test
+    // can never retreat a frontier across it, so band_of_locked_ still answers
+    // the ASKING band and neither the peer's in_band nor its in_gap arm can
+    // select it. That is three steps of reasoning standing between the "DO NOT
+    // WEAKEN IT" contract above and a `0, 0` at the call site; forwarding the
+    // range costs one range test per candidate and removes all three.
     std::size_t harvest_peer_locked_(
-        std::size_t granules, Band asking, bool span_atomic,
+        std::size_t granules, Band asking,
+        std::uintptr_t ex_lo, std::uintptr_t ex_hi, bool span_atomic,
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
 

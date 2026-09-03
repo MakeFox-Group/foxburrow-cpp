@@ -672,9 +672,20 @@ bool case10(int dev) {
 // legal outcomes and rejects the illegal one: either the vacancy is untouched
 // and reclaims for zero driver calls, or it was taken entire. A partially
 // harvested vacancy is the failure.
+//
+// THE STORM MUST ACTUALLY REACH THE RUNG, and the first cut of this case did
+// not. It was a 50/50 alloc/release random walk of <=1 MiB spans against a 2 GiB
+// budget, deliberately leaving the card room "so the storm never has to reach
+// across the bands" — so its live set peaked in the low hundreds of MiB, alloc()
+// never entered the budget rung, harvest_idle_locked_ was never called, and both
+// assertions held because NOTHING EVER TRIED TO TAKE ANYTHING. It would have
+// passed with the band filter deleted outright, and it would have passed on the
+// pre-change binary. A gate that cannot fail is not a gate. Two phases now: a
+// churn phase to build a realistic fragmented workspace mosaic, then a
+// SATURATION phase that allocates until refusal, which is what forces the rung.
 bool case3d(int dev) {
     std::printf("case 3d: band segregation — a durable vacancy survives a "
-                "workspace storm\n");
+                "saturating workspace storm\n");
     RT(cudaSetDevice(dev));
     RT(cudaFree(nullptr));
     fb::VmmSpace sp;
@@ -687,8 +698,16 @@ bool case3d(int dev) {
     const fb::Span slot = *r1.span;
     check(sp.idle_span(slot), "slot vacated");
 
-    // Leave the card room, so the storm never has to reach across the bands:
-    // it must be able to satisfy itself entirely from workspace.
+    // The BASELINE the outcome is judged against. Nothing else in this case is
+    // durable, so committed_durable is exactly the vacancy's backing.
+    const auto st0 = sp.stats();
+    check(st0.committed_durable >= (std::size_t(512) << 20) &&
+              st0.idle_durable == st0.committed_durable,
+          "the vacancy is fully backed and wholly idle before the storm (" +
+              std::to_string(st0.committed_durable >> 20) + "MiB)");
+    const std::size_t vac_backing = st0.committed_durable;
+
+    // Phase 1: fragment the workspace band.
     std::vector<fb::Span> churn;
     std::uint64_t seed = 99991;
     auto rnd = [&] {
@@ -705,18 +724,55 @@ bool case3d(int dev) {
             if (r.fail == fb::VmmSpace::Fail::ok) churn.push_back(*r.span);
         }
     }
+    // Phase 2: SATURATE. Hold everything, so workspace's own idle set runs dry
+    // and the budget rung has to decide whether to reach across the bands.
+    for (;;) {
+        auto r = sp.alloc(std::size_t(16) << 20, fb::VmmSpace::Band::workspace);
+        if (r.fail != fb::VmmSpace::Fail::ok) break;
+        churn.push_back(*r.span);
+    }
+
     const auto st_mid = sp.stats();
-    check(st_mid.cross_band_takes == 0,
-          "workspace storm never crossed into durable (xband=" +
+    // (a) A HARVEST ACTUALLY RAN. Without this the two outcome assertions below
+    //     are satisfied by an idle allocator and prove nothing.
+    check(st_mid.rung_entries > st0.rung_entries,
+          "the storm drove the budget rung (" +
+              std::to_string(st_mid.rung_entries - st0.rung_entries) +
+              " entries) — the band filter was actually consulted");
+    // (b) THE TWO LEGAL OUTCOMES, AND ONLY THOSE. Untouched, or taken entire.
+    //     Anything between is the 2026-09-02 incident: a vacancy whose backing
+    //     is confetti while its bytes are still advertised as a contiguous run.
+    const bool untouched   = (st_mid.committed_durable == vac_backing);
+    const bool taken_whole = (st_mid.committed_durable == 0);
+    check(untouched || taken_whole,
+          "the vacancy was left alone or taken WHOLE, never in part (" +
+              std::to_string(st_mid.committed_durable >> 20) + " of " +
+              std::to_string(vac_backing >> 20) + "MiB still backed, xband=" +
               std::to_string(st_mid.cross_band_takes) + ")");
+    // (c) The frontier never walked over the vacancy either — a live span's
+    //     band must not change under it.
+    check(st_mid.va_territory_durable >= st0.va_territory_durable,
+          "durable territory did not retreat across the live vacancy");
 
     const std::uint64_t calls_before = sp.driver_va_calls();
     const bool reclaimed = sp.reclaim_span(slot);
-    check(reclaimed,
-          "the durable vacancy survived 40k workspace ops and reclaimed");
-    if (reclaimed)
+    if (untouched) {
+        check(reclaimed,
+              "an untouched vacancy reclaims after the storm");
         check(sp.driver_va_calls() == calls_before,
               "reclaim after the storm cost ZERO driver calls");
+    } else {
+        // The counted exception fired. reclaim MUST fail — a vacancy whose
+        // backing is gone must never report itself reclaimable, which is the
+        // phantom credit root-cause D1 in its newest spelling.
+        check(!reclaimed,
+              "a vacancy taken by the escape reports itself UNRECLAIMABLE");
+        check(st_mid.cross_band_takes > 0,
+              "a take of durable backing is counted in xband");
+        check(st_mid.vacant_backed == 0,
+              "vacant_backed drops a vacancy the escape took (no phantom "
+              "credit)");
+    }
 
     for (auto& s : churn) sp.release_span(s);
     if (reclaimed) sp.release_span(slot);
@@ -816,7 +872,9 @@ int main(int argc, char** argv) {
     ok &= case3d(dev);
     if (!ok || g_failures.load() != 0) {
         std::printf("\nGATE RESULT: FAIL — case 3d (band segregation) did not "
-                    "hold; a workspace storm reached durable backing.\n");
+                    "hold. Read the FAIL lines: a workspace storm took a durable\n"
+                    "vacancy IN PART, or it never reached the rung at all (the "
+                    "rung_entries line), in which case the gate proved nothing.\n");
         return 1;
     }
     if (!gate_only) {

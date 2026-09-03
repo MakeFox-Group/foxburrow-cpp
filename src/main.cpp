@@ -295,7 +295,13 @@ int main(int argc, char** argv) {
                         spdlog::info(
                             "[alloc-outcomes] dev={} stock_falls=+{} "
                             "arena_oom=+{} stock_bytes=+{}MiB "
-                            "servable_now={}MiB committed={}MiB (idle {}MiB) "
+                            // servable_WS, not servable_now: max_contiguous_bytes()
+                            // with no lifetime answers for the WORKSPACE band
+                            // (its tile-sizer callers), and this line has no
+                            // lifetime to scope it by. Labelling it generically
+                            // invited reading it as a card-wide figure on the
+                            // one census line an operator watches.
+                            "servable_ws={}MiB committed={}MiB (idle {}MiB) "
                             "pool={}MiB squeeze={}MiB (granted {}MiB) "
                             "pending_free={}MiB "
                             // BAND CENSUS. dur/ws/gap are committed(idle) per

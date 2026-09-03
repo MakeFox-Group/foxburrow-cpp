@@ -309,14 +309,26 @@ int main(int argc, char** argv) {
                             // real third row, because a frontier contraction
                             // hands granules over still mapped. gap_va is the
                             // unassigned VA either band may still claim.
-                            // xband is the count of ALLOCATIONS that had to
-                            // reach into the peer band (trims and yields visit
-                            // both by design and are deliberately not counted):
-                            // it MUST be ~flat in steady state, and a climbing
-                            // one is the signal that the frontier is mis-placed,
-                            // not a reason to loosen the rule.
+                            // xband counts CROSSINGS THAT TOOK SOMETHING, not
+                            // allocations: harvest_peer_locked_ increments once
+                            // per call that returned a granule, and one alloc()
+                            // can reach both rungs and each rung twice, so the
+                            // ceiling is 4 per allocation. (trim and
+                            // yield_to_driver visit both bands by design and are
+                            // deliberately not counted at all.) The gate is
+                            // still "~flat in steady state" and a climbing one
+                            // still means the frontier is mis-placed rather than
+                            // that the rule should loosen — but it is not a
+                            // per-allocation rate and must not be read as one.
+                            //
+                            // dur_ns = durable-band allocations that got NO ring
+                            // entry and NO slot bump: traffic living in the
+                            // weights band that is not a weight slot. See
+                            // Arena::durable_unslotted() for why it is here and
+                            // what it is watching on the video path. CUMULATIVE.
                             "dur={}({})MiB ws={}({})MiB gap={}({})MiB "
                             "gap_va={}MiB frontier={} xband={} "
+                            "dur_ns={}x{}MiB "
                             "drv_calls={} allocs={} zero_call={} "
                             "rung={} rings={}x{}MiB",
                             d, ss.falls - prev_falls[d],
@@ -338,6 +350,8 @@ int main(int argc, char** argv) {
                             st.committed_gap >> 20, st.idle_gap >> 20,
                             st.va_unassigned >> 20,
                             st.frontier_moves, st.cross_band_takes,
+                            a->durable_unslotted().first,
+                            a->durable_unslotted().second >> 20,
                             // CUMULATIVE, like drv_calls — delta two lines to
                             // get rates. zero_call/allocs is the reuse hit
                             // rate; rung/interval is the self-trim churn the

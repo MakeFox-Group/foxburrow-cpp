@@ -1714,6 +1714,21 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // dit_sample's 4.7 GiB attention transient on a card with room. Weights
     // lifetime packs them at the band's low edge instead, so the middle's
     // centre stays one contiguous run for the per-step churn.
+    //
+    // WHAT THIS TAG NOW MEANS. When it was written, Lifetime was a placement
+    // BIAS inside one free list. Under granule segregation it is TENANCY:
+    // Weights routes to the DURABLE band, so these job-lived tensors — over a
+    // gigabyte of them at 44k tokens — are allocated and freed inside the band
+    // the weight carve draws from, once per job. That is not what the durable
+    // band is for; a resident is something kept because re-buying it costs a
+    // PCIe transfer, and none of these are.
+    //
+    // NOT retagged here, deliberately. The 04:02 incident above is measured and
+    // the obvious retag reproduces it one band over, so this is a video-path
+    // behaviour change that needs its own measurement rather than a rider on
+    // the segregation work. Arena::durable_unslotted() counts these bytes per
+    // device and reports them as dur_ns in [alloc-outcomes]; read that before
+    // changing this scope.
     std::optional<fb::LifetimeScope> _setup_w;
     if (device_.is_cuda()) _setup_w.emplace(fb::Lifetime::Weights);
     auto pack = MinimaxH3Pack::build(cfg, text_tags, text_len, geo.lat_t, geo.lat_h,

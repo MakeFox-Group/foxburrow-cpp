@@ -78,12 +78,26 @@ inline constexpr double kSdxlVaeEncodeTilePxBpp = 800.0;  // per tile px (encode
 //
 // The "plus transient output+clamp buffers for the final divide" this comment
 // also used to list is GONE at the source: the final divide is now
-// accum.div_(weights.clamp_min_(...)), so the peak holds accum + weights
-// (16 B/px) instead of accum + weights + clamp temp + quotient (32 B/px). That
-// peak coincided exactly with the decode's transient high-water, which is
-// where the tile selector's under-prediction was measured. This constant is
-// still only the accumulator; the point is that the residual it does not model
-// is now half what it was.
+// accum.div_(weights.clamp_min_(...)), so that moment holds accum + weights
+// (16 B/px) instead of accum + weights + clamp temp + quotient (32 B/px).
+//
+// THAT MOMENT IS NOT ESTABLISHED AS THE DECODE'S HIGH-WATER — an earlier
+// revision of this comment claimed it was, and the claim was not measured.
+// The in-loop live set is per_tile x tile_batch, which at the Anima
+// coefficient above is ~1.13 GiB for a single 768x768 tile against ~134 MiB
+// for the whole 32 B/px divide at 2048^2 output; the divide dominates only for
+// large outputs with small tiles. So the residual this constant does not model
+// is smaller than it was, at one point in the decode, and the 1250-vs-2899 MiB
+// gap the tile selector was measured to have remains unexplained by it.
+//
+// TWO KNOWN GAPS IN THIS TERM, recorded rather than guessed at (see
+// never-trust-benchmark-comments): the [1,1,H,W] fp32 WEIGHTS plane is live for
+// the WHOLE loop, not just the divide, and is still not in the 12; and
+// peak_decode_bytes takes no image-batch dimension while accum is [B,3,H,W], so
+// a batched decode under-predicts the accumulator by (B-1)x12 B/px. Neither is
+// corrected here: raising a coefficient against a per-tile term that already
+// carries a fudge factor double-counts, and the batch term needs a caller that
+// actually passes B.
 inline constexpr double kVaeAccumBytesPerPx     = 12.0;
 inline constexpr double kZImageDitSeedBpp     = 1200.0;  // pessimistic; gate uses 600
 inline constexpr double kFlux2DitSeedBpp      = 2200.0;  // pessimistic; gate uses 1100

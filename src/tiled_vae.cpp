@@ -155,12 +155,22 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
                  += feather_4d;
         }
     }
-    // IN PLACE, AT THE EXACT PEAK. `accum / weights.clamp_min(1e-6f)` holds
-    // FOUR full-output buffers live simultaneously — accum (12 B/px), weights
-    // (4), the clamp_min temporary (4) and the freshly allocated quotient (12)
-    // — 32 B/px, at the single moment of the decode when every tile's output
-    // has already been accumulated and the transient high-water is set. The
-    // in-place form holds 16.
+    // IN PLACE. `accum / weights.clamp_min(1e-6f)` holds FOUR full-output
+    // buffers live simultaneously — accum (12 B/px), weights (4), the
+    // clamp_min temporary (4) and the freshly allocated quotient (12) — 32
+    // B/px. The in-place form holds 16, so this removes 16 B/px of output.
+    //
+    // WHETHER THIS MOMENT IS THE DECODE'S TRANSIENT HIGH-WATER IS UNMEASURED,
+    // and the first version of this comment asserted it was ("at the exact
+    // peak"). It depends on geometry and is often false: the in-loop live set
+    // is per_tile x tile_batch, and at the shipped Anima coefficient (2048 B
+    // per tile pixel) one 768x768 tile is ~1.13 GiB against ~134 MiB for the
+    // whole 32 B/px divide at 2048^2 output. The divide only dominates when the
+    // output is large AND the tile is small. So: this is a real 16 B/px
+    // reduction at one point in the decode; it is NOT established as the fix
+    // for the 1250-predicted-vs-2899-observed tile-selector gap, and it should
+    // not be cited as one until a committed high-water is captured across a
+    // tiled decode beside choice.predicted_peak_bytes.
     //
     // Both operands are function-local, both are already mutated in place by
     // the scatter loop above (so neither is autograd-tracked, or that loop

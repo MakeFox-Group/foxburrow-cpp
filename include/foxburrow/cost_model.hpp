@@ -70,11 +70,20 @@ inline constexpr double kAnimaVaeDecodeTilePxBpp = 2048.0;
 inline constexpr double kSdxlVaeEncodeTilePxBpp = 800.0;  // per tile px (encode, ~30% lighter)
 // [B,3,H,W] fp32 blend accumulator = 12 B/px. NOT "exact" for the whole decode,
 // as this used to claim: tiled_vae_decode_impl allocates a [1,1,H,W] fp32
-// WEIGHTS plane beside it (a further 4 B/px) plus transient output+clamp buffers
-// for the final divide. 12 is the accumulator alone. Deliberately left at 12
-// rather than raised: it is one term in a sum whose per-tile coefficient already
-// carries a fudge factor, and inflating a second term to cover the first's
-// slack would double-count. The claim was the bug, not the number.
+// WEIGHTS plane beside it (a further 4 B/px). 12 is the accumulator alone.
+// Deliberately left at 12 rather than raised: it is one term in a sum whose
+// per-tile coefficient already carries a fudge factor, and inflating a second
+// term to cover the first's slack would double-count. The claim was the bug,
+// not the number.
+//
+// The "plus transient output+clamp buffers for the final divide" this comment
+// also used to list is GONE at the source: the final divide is now
+// accum.div_(weights.clamp_min_(...)), so the peak holds accum + weights
+// (16 B/px) instead of accum + weights + clamp temp + quotient (32 B/px). That
+// peak coincided exactly with the decode's transient high-water, which is
+// where the tile selector's under-prediction was measured. This constant is
+// still only the accumulator; the point is that the residual it does not model
+// is now half what it was.
 inline constexpr double kVaeAccumBytesPerPx     = 12.0;
 inline constexpr double kZImageDitSeedBpp     = 1200.0;  // pessimistic; gate uses 600
 inline constexpr double kFlux2DitSeedBpp      = 2200.0;  // pessimistic; gate uses 1100

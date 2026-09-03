@@ -155,7 +155,20 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
                  += feather_4d;
         }
     }
-    return accum / weights.clamp_min(1e-6f);
+    // IN PLACE, AT THE EXACT PEAK. `accum / weights.clamp_min(1e-6f)` holds
+    // FOUR full-output buffers live simultaneously — accum (12 B/px), weights
+    // (4), the clamp_min temporary (4) and the freshly allocated quotient (12)
+    // — 32 B/px, at the single moment of the decode when every tile's output
+    // has already been accumulated and the transient high-water is set. The
+    // in-place form holds 16.
+    //
+    // Both operands are function-local, both are already mutated in place by
+    // the scatter loop above (so neither is autograd-tracked, or that loop
+    // would already throw), and neither is read after this line. `weights` is
+    // [1,1,H,W] and broadcasts against accum's [B,3,H,W]: div_ broadcasts the
+    // OTHER operand, which does not change accum's shape, so this is a legal
+    // in-place op rather than the shape-changing kind torch rejects.
+    return accum.div_(weights.clamp_min_(1e-6f));
 }
 
 }  // namespace
@@ -302,7 +315,9 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
                  += feather_4d;
         }
     }
-    return accum / weights.clamp_min(1e-6f);
+    // In place, same reasoning as the decode core's final divide above: four
+    // full-size buffers live at the peak becomes two.
+    return accum.div_(weights.clamp_min_(1e-6f));
 }
 }  // namespace
 

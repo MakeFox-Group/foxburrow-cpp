@@ -131,9 +131,27 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
        drain_lane keeps wholesale stage-boundary reclaim AND the greater-
        than-16-MiB residual tripwire. shadow_note_lane_drain and the shadow
        DrainReport fields are deleted with the shadow ledger.
-    f) No bands, no LaneHeap, no elastic region, no hard two-ended fences,
-       no class regions. Lifetimes remain as tags for accounting, eviction,
-       and placement bias only.
+    f) No LaneHeap, no elastic region, no class regions. Lifetimes remain as
+       tags for accounting and eviction.
+       SUPERSEDED IN PART, 2026-09-02: "no bands ... no hard two-ended
+       fences ... placement bias only" was written against the geometric
+       bump-region bands this re-base deleted, and it is still correct about
+       those — nothing here resurrects Arena::Band, recarve() is still an
+       advisory no-op, and no live span is ever moved. But "placement bias
+       only" was ALSO the whole segregation mechanism, and a bias is what the
+       maltose 2026-09-02 incident walked through: a 4898 MiB weights carve
+       found 3811 MiB of its contiguous VA run mapped while 5202 MiB of idle
+       granules sat elsewhere on the card, because transient churn had been
+       taking backing out of the weight neighbourhood for hours.
+       VmmSpace now carries a TWO-BAND GRANULE FENCE (durable vs workspace)
+       with per-band free lists and a granule-aligned frontier that moves on
+       demand. It is a fence, not a bias: a band's search cannot see the peer's
+       addresses. It is not a fixed carve either — both frontiers start
+       collapsed, every claim is sized from the ask, and territory returns to
+       an unassigned gap when a band's own frontier tail goes free, so
+       "no fixed values, nothing reserved" still holds. The one permitted
+       crossing (peer granules backing nothing, peer vacancies taken whole) is
+       counted in [alloc-outcomes] as xband.
 
 2.4 Granule lifecycle.
     a) States: POOLED (created, unmapped), COMMITTING, MAPPED, QUARANTINED.
@@ -767,7 +785,16 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
 7.3 Granule internal fragmentation: committed can drift above live
     (scattered small long-lived blocks pin whole granules), tightest on the
     12 GiB cards. Visible as the committed-vs-live /vram metric with an
-    alarm; the placement bias bounds it; accepted.
+    alarm; accepted.
+    UPDATED 2026-09-02: "the placement bias bounds it" was too strong — a bias
+    bounds nothing, and the drift it was supposed to bound is what the
+    2026-09-02 incident was made of. The granule fence (2.3.f) bounds the
+    CROSS-LIFETIME part of it structurally: a transient can no longer pin a
+    granule in the durable neighbourhood. Within a band the drift is real and
+    still accepted, because spans are 512-aligned and share granules by design
+    — granule-aligning every span would retire that too, but only alongside a
+    workspace sub-allocator, since this space serves ~25k allocations/second
+    and rounding each to 2 MiB would consume the reservation in one step.
 7.4 TLB/PTE step-time regression for bandwidth-bound GEMMs may survive
     below the case 13 gate's noise floor. Accepted at that magnitude.
 7.5 Some accept-time refusals become mid-job commit OOMs: the debit ledger

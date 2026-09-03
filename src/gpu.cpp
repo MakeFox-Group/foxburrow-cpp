@@ -660,17 +660,23 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
             const auto tf = family_from_string(s.family);
             if (tf != ModelFamily::Unknown && !family_is_video(tf)) heat = 1e-3;
         }
-        // Idle floor as PRICE, not veto (r3 OR-4 → r4 C-1, corrected r5 B2):
-        // a tenant touched within the last beat is likely mid load-handoff,
-        // so the market must not QUOTE it — but the backstop's contract
-        // ("evicts best-effort, exactly like the pre-market code") is the
-        // last rung before a torch and must still reach it. A high heat
-        // alone does NOT keep it out of the quote: price_cover's single-
-        // cover branch compares only candidates that cover the ask alone,
-        // so a hot tenant big enough to cover would be quoted FIRST. It is
-        // therefore hidden from the market entirely (bytes=0 twin, which
-        // both price_cover branches skip) and priced merely high — and
-        // finite, so Σ bytes×heat stays out of inf — for the backstop sort.
+        // Idle floor as VETO (supersedes r5 B2's price-only reading). A
+        // tenant touched within the last beat is in — or seconds past — its
+        // load->pin window: kernels against its weights are enqueued or
+        // about to be, and its pin has not landed yet. r5 B2 let the
+        // BACKSTOP still reach it ("last rung before a torch"), and that
+        // rung is exactly what evicted a CLIP-L 20 ms after a peer lane
+        // loaded it, with encode kernels queued — the vacate went
+        // host-immediate and the eventual cuMemUnmap under the in-flight
+        // read killed the CUDA context (one of the five prod context
+        // deaths). So hot tenants are hidden from the market (bytes=0 twin,
+        // which both price_cover branches skip) AND skipped by the backstop
+        // walk below. When only hot tenants remain, this path fails short
+        // and the caller's ladder escalates to the torch — which kills the
+        // jobs those kernels belong to and drains their lane streams
+        // (torch_card) before residency is reclaimed, the one sequencing
+        // that makes displacing a hot tenant safe. heat=1e9 survives as the
+        // marker the skip keys on (and keeps Σ bytes×heat finite).
         const bool hot = s.idle_s < 5.0;
         if (hot) heat = 1e9;
         elig.push_back(&s);
@@ -707,7 +713,13 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     // live forward still reads it) and an unload's measured frees can
     // undershoot the snapshot's bytes. Walk the remaining pool cheapest-heat
     // first until the need is met; an empty quote (structural) lands here too
-    // and evicts best-effort, exactly like the pre-market code did.
+    // and evicts best-effort.
+    //
+    // HOT IS A VETO HERE TOO (the heat=1e9 class, idle < 5 s): see the veto
+    // comment at the heat computation above. Displacing a tenant whose
+    // kernels are enqueued is only safe on the torch path, where the streams
+    // are drained first; this path never does that, so it spares them and
+    // lets the caller escalate.
     std::vector<std::size_t> rest;
     for (std::size_t i = 0; i < cands.size(); ++i)
         if (quoted[i] == 0) rest.push_back(i);
@@ -716,6 +728,14 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
     });
     for (const std::size_t i : rest) {
         if (card.available_bytes() >= need) break;
+        if (cands[i].heat >= 1e9) {
+            spdlog::info("[{}] reserve evict (BACKSTOP, hot): sparing {} "
+                         "({:.0f} MiB, idle {:.1f}s < 5s — load->pin window); "
+                         "shortfall escalates instead of evicting it",
+                         card.device().str(), elig[i]->tenant,
+                         elig[i]->bytes / (1024.0 * 1024.0), elig[i]->idle_s);
+            continue;
+        }
         try_unload(*elig[i], cands[i].heat);
     }
     return freed;

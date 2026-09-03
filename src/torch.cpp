@@ -10,12 +10,16 @@
 
 #include <spdlog/spdlog.h>
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <limits>
 #include <set>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <chrono>
+#include <vector>
 
 namespace foxburrow {
 
@@ -142,15 +146,61 @@ std::size_t torch_card(int dev, const JobId& own_job,
         }
         ++killed;
     }
-    // NO DEVICE SYNC HERE (r-dc audit Q1c): an unbounded CUDA wait on the
-    // dispatcher thread violates the bounded_event_wait doctrine
-    // (cuda_arena.cpp — 8 of 9 lane threads once wedged on exactly that),
-    // and the 05:58 incident this was written for turned out to be driver
-    // starvation, not a kill-mid-kernel tear (the killed peer never ran a
-    // stage). The torn-resident class keeps its own defenses (stream-fence
-    // deferred frees, weight-tear checksums); if a kill-tear is ever
-    // EVIDENCED, the fix is a deadline-bounded event ladder, never a bare
-    // cudaDeviceSynchronize.
+    // DEADLINE-BOUNDED LANE-STREAM DRAIN before the residency strip — the
+    // exact fix the old "NO DEVICE SYNC HERE" note prescribed for the day a
+    // kill-tear was EVIDENCED, and it now is: a destroyed job's lane stream
+    // carries up to ~10 s of already-enqueued kernels, and stripping its
+    // residency host-immediately put still-being-read weights on the
+    // vacate→harvest→cuMemUnmap path (one of the five prod context deaths).
+    // Still NEVER a bare cudaDeviceSynchronize (r-dc Q1c stands — 8 of 9
+    // lane threads once wedged on an unbounded wait): one event per lane
+    // stream of THIS device, device-guarded, polled to a 2000 ms deadline —
+    // the same bound every other event wait in the tree uses. On timeout the
+    // strip proceeds; the arena's vacate fence (the durable guarantee) still
+    // keeps any not-yet-retired granules off the unmap path.
+    {
+        int prev = -1;
+        if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
+        if (prev != dev && cudaSetDevice(dev) != cudaSuccess) cudaGetLastError();
+        std::vector<cudaEvent_t> evs;
+        auto& gpus = Gpus::instance();
+        for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
+            auto& lane = gpus.lane(static_cast<int>(i));
+            if (lane.card().cuda_index() != dev) continue;
+            cudaEvent_t e = nullptr;
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming)
+                != cudaSuccess) { cudaGetLastError(); continue; }
+            if (cudaEventRecord(e, lane.stream().stream()) != cudaSuccess) {
+                cudaGetLastError();
+                (void)cudaEventDestroy(e);
+                continue;
+            }
+            evs.push_back(e);
+        }
+        const auto deadline = std::chrono::steady_clock::now()
+                            + std::chrono::milliseconds(2000);
+        bool all = true;
+        for (cudaEvent_t e : evs) {
+            for (;;) {
+                const cudaError_t st = cudaEventQuery(e);
+                if (st == cudaSuccess) break;
+                if (st != cudaErrorNotReady) { cudaGetLastError(); break; }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    all = false;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+            if (!all) break;
+        }
+        for (cudaEvent_t e : evs) (void)cudaEventDestroy(e);
+        if (prev >= 0 && prev != dev && cudaSetDevice(prev) != cudaSuccess)
+            cudaGetLastError();
+        if (!all)
+            spdlog::warn("[torch] dev={} lane-stream drain hit the 2000 ms "
+                         "deadline — killed work still in flight; the strip "
+                         "proceeds under the vacate fence", dev);
+    }
     // Strip residency, POLICY PINS INCLUDED (R2: "evict every resident incl.
     // policy pins"). Stage pins of just-killed peers lift as their stages
     // unwind; the caller's retry ladder sweeps those the moment they free —

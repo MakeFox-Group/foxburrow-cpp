@@ -318,51 +318,71 @@ int main(int argc, char** argv) {
                             // deliberately not counted at all.)
                             //
                             // "IT MUST BE ~FLAT IN STEADY STATE, AND A CLIMBING
-                            // ONE MEANS THE FRONTIER IS MIS-PLACED" IS WRONG ON
-                            // A VIDEO CARD, and that reading would send the next
-                            // operator to move a frontier that has nothing to do
-                            // with it. MEASURED on glucose (one 5090, 3 lanes,
-                            // h3 and ltx cycling, 2026-09-02 21:54-21:57 on the
-                            // first boot of this stack): xband 0 -> 34 -> 37 ->
-                            // 73 across three census intervals while committed
-                            // durable swung 19540 -> 13352 -> 8218 -> 11582 MiB
-                            // and workspace swung inversely, total pinned at the
-                            // budget. frontier moved 233 -> 295 and then STOPPED
-                            // while xband kept climbing.
+                            // ONE MEANS THE FRONTIER IS MIS-PLACED" IS THE WRONG
+                            // READING ON A VIDEO CARD, and acting on it would
+                            // send an operator to move a frontier that has
+                            // nothing to do with the number.
                             //
-                            // That is structural, not a misplacement. The
-                            // frontier moves for VA pressure, and workspace has
-                            // 81 GiB of unassigned gap to extend into, so it
-                            // never has to ask durable for VA. The physical
-                            // rebalancing a model swap demands — an evicted
-                            // 12 GiB DiT's granules going to the band that now
-                            // needs them — has no other mechanism, because
-                            // physical is ONE shared ledger while bands
-                            // partition VA and granule ownership. The escape is
-                            // what performs it, exactly as designed: Tier A
-                            // takes granules that back nothing, Tier B takes
-                            // vacancies whole, and no live span's backing moves.
+                            // MEASURED, glucose (one 5090, 3 lanes, h3 + ltx +
+                            // sdxl, 2026-09-02 22:04-22:08), per 60 s interval:
                             //
-                            // So read xband against MODEL SWAP RATE, not as a
-                            // fault counter. What would be a real signal is
-                            // xband climbing on a card that is NOT swapping
-                            // models — there the frontier genuinely is in the
-                            // wrong place.
+                            //   xband      106 -> 1549 -> 1550 -> 1583
+                            //   frontier   261 ->  611 ->  611 ->  611
+                            //   committed 30546 -> 12982 -> 30546 -> 30546 MiB
+                            //
+                            // It is BURSTY, not flat, and the burst is an
+                            // eviction: the interval where committed collapsed
+                            // to 12982 MiB is the interval that took 1,443 of
+                            // the 1,477 crossings and 350 of the 350 frontier
+                            // moves. Between bursts it is genuinely flat (1549
+                            // -> 1550 across a whole quiet minute).
+                            //
+                            // That is the design working, not failing. Physical
+                            // is ONE shared ledger while bands partition VA and
+                            // granule OWNERSHIP, so when a 12 GiB DiT is evicted
+                            // its granules must reach the band that now needs
+                            // them, and the escape is the only mechanism that
+                            // moves them — the frontier moves for VA pressure,
+                            // and workspace has ~60-90 GiB of unassigned gap to
+                            // extend into, so it rarely has to ask durable for
+                            // VA at all. Nothing live is touched on the way:
+                            // Tier A takes granules that back nothing, Tier B
+                            // takes vacancies whole.
+                            //
+                            // So read xband against the EVICTION/SWAP rate. The
+                            // real signal is xband climbing on a card that is
+                            // NOT swapping models; there the frontier genuinely
+                            // is in the wrong place.
                             //
                             // dur_ns = durable-band allocations that got NO ring
-                            // entry and NO slot bump. MEASURED in the same
-                            // window: 0 -> 1756 -> 3512 -> 5989 allocations,
-                            // 0 -> 542 MiB cumulative, i.e. ~2,400 allocations
-                            // and ~180 MiB a minute of non-slot traffic living
-                            // in the weights band. Note the ~93 KiB average: it
-                            // is NOT dominated by the two big video-path sites
-                            // Arena::durable_unslotted() names (fbcache's ~535
-                            // MiB per-step clones, h3's ~1.1 GiB setup), so this
-                            // is an UPPER BOUND on them that also includes
-                            // legitimate component loads whose Weights scope
-                            // never reached a slot fill. Splitting it by call
-                            // site is the next step if the retag decision needs
-                            // it. CUMULATIVE.
+                            // entry and NO slot bump — traffic living in the
+                            // weights band that is not a weight slot. Same
+                            // window, same intervals:
+                            //
+                            //   dur_ns  23217x3395 -> 27901x28987 ->
+                            //           27901x28987 -> 29657x29146 (MiB)
+                            //
+                            // ONE 60 s INTERVAL PUT 25.5 GiB THROUGH THE DURABLE
+                            // BAND that never touched a slot, then two quiet
+                            // intervals added 159 MiB between them. That burst
+                            // shape and that magnitude are the video sampling
+                            // run: fbcache's per-step residual clones (~535 MiB
+                            // a step at H3 shapes, rotating depth 3) and h3's
+                            // per-job setup scope (rope tables ~1.1 GiB at 44k
+                            // tokens). See Arena::durable_unslotted() for why
+                            // they carry a Weights tag and why retagging them is
+                            // a video-path behaviour change rather than a
+                            // rider. This is the measurement that decision was
+                            // waiting on.
+                            //
+                            // A FIRST, COLDER SAMPLE (21:54-21:57, ~180 MiB a
+                            // minute at a ~93 KiB average) was committed here
+                            // and read as "NOT dominated by the two big
+                            // video-path sites". It was a cold-start window
+                            // before any h3 sampling run and it undersold the
+                            // steady figure by ~50x. Corrected rather than
+                            // quietly replaced, because that comment was already
+                            // being cited. CUMULATIVE — delta two lines.
                             //
                             "dur={}({})MiB ws={}({})MiB gap={}({})MiB "
                             "gap_va={}MiB frontier={} xband={} "

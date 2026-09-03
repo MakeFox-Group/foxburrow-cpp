@@ -488,6 +488,14 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
 // null-by-design at dit_sample time (the store keeps the DeviceCopy warm; the
 // handles were dropped at each stage's end). A missing tenant simply does not
 // resolve: the set names only what is actually resident right now.
+//
+// KNOWN AMBIGUITY, inherited not new: token_for_tenant returns the FIRST
+// live, non-retiring row for the name, and two live rows can briefly share
+// one tenant (a declined retirement + a reload — the same ambiguity
+// forget_label documents). Resolving the stale twin here is harmless-by-
+// construction: unload_model retires BY ROW with exact slot identity, so the
+// worst case is sacrificing the doomed copy (a no-op grant) while the live
+// one survives — the reserve then simply stays short and escalates.
 std::unordered_set<TenantId> ltx_sacrificial_for_dit_sample(int cuda_index) {
     static constexpr std::pair<const char*, const char*> kOwn[] = {
         {"LTX-Gemma3",         "ltx_gemma"},

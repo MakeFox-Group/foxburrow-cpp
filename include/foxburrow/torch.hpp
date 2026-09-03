@@ -20,10 +20,13 @@ namespace foxburrow {
 // cudaDeviceSynchronize (r-dc Q1c: 8 of 9 lane threads once wedged on an
 // unbounded wait): one event per DISTINCT lane stream, device-guarded,
 // polled to the deadline. Returns false when the deadline was hit or an
-// event errored (callers proceed under the arena's vacate fence, the
-// durable guarantee, exactly as torch_card does). `who` names the caller in
-// the log lines. Extracted from torch_card so the self-sacrifice rung
-// (reserve_stage_run) and the torch cannot drift.
+// event errored. What a caller does with false is the caller's contract:
+// torch_card proceeds regardless (its peer kills already stopped the
+// enqueuers, and the arena's vacate fence is the durable guarantee), while
+// the self-sacrifice rung in reserve_stage_run ABORTS on false (its peers
+// are alive, so an unclean drain voids its safety argument). `who` names
+// the caller in the log lines. Extracted from torch_card so the two
+// sequencings cannot drift.
 bool drain_lane_streams(int dev, std::chrono::milliseconds deadline,
                         const char* who);
 

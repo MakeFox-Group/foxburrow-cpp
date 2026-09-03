@@ -1048,22 +1048,43 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
             // NOT a veto exemption at the market/backstop (that stays
             // rejected — see the veto comment in evict_unpinned_for: idle_s
             // is label-level and "no peer lane is mid load->pin" is
-            // unprovable there). It is the torch's OWN sequencing minus the
-            // peer kills, in the torch's own order:
+            // unprovable there). Four interlocking guards, each honest
+            // about what it covers:
             //   1. drain_lane_streams — the torch's deadline-bounded
-            //      per-lane-stream event drain (one implementation, shared).
+            //      per-lane-stream event drain (one implementation, shared;
+            //      torch_card runs it after its peer kills, this rung runs
+            //      it with peers alive, which is why guards 2-4 exist).
             //      After a clean drain no already-enqueued kernel, on ANY
-            //      lane, can still be reading the victims' bytes.
+            //      lane, can still be reading the victims' bytes. A drain
+            //      that TIMES OUT or ERRORS aborts the sacrifice outright —
+            //      unlike the torch, nothing here has killed the enqueuers,
+            //      so "proceed under the vacate fence" is not enough; the
+            //      ladder falls through to the torch, which re-drains after
+            //      its kills.
             //   2. Any use enqueued AFTER the drain must come from a stage
-            //      that holds the component's DeviceCopy — and then
-            //      unload_model's hook sees holders_on > 0 and DECLINES:
-            //      the bytes stay, the shortfall stands, and the ladder
-            //      escalates exactly as before. Pinned rows likewise
+            //      that holds the component's DeviceCopy — copy handles are
+            //      minted under the store's own lock, so a handed-out copy
+            //      is holder-visible before its holder can enqueue — and
+            //      then unload_model's hook sees holders_on > 0 and
+            //      DECLINES: the bytes stay, the shortfall stands, and the
+            //      ladder escalates exactly as before. Pinned rows likewise
             //      decline. Nothing is ripped from a reader.
-            //   3. A drain timeout/error is not a hole: the frees behind a
-            //      granted unload stay stream-ordered (pending-free events)
-            //      and vacates stay behind the arena's vacate fence — the
-            //      same durable guarantee torch_card's strip proceeds under.
+            //   3. The residue guard 2 cannot prove: a peer MID-MATERIALISE
+            //      — row adopted (residency-visible) but the constructing
+            //      thread not yet counted as a holder (the audit's one
+            //      MEDIUM). That window is milliseconds (the CLIP-L class
+            //      measured 20-38 ms), and adopt/touch stamp idle_s ≈ 0
+            //      for its whole duration — so the loop below refuses any
+            //      tenant idle under kSacrificeIdleFloor (1 s: ~25x the
+            //      measured window, and far under the 5 s hot veto, so the
+            //      rung stays effective — every measured episode had gemma
+            //      alone, idle 1.0-4.2 s, covering the ~1 GiB shortfall).
+            //      This is a race-window bound, NOT a warmth preference.
+            //   4. Even past all that, the frees behind a granted unload
+            //      stay stream-ordered (pending-free events) and vacates
+            //      stay behind the arena's vacate fence — the durable
+            //      guarantee, belt and braces here rather than the whole
+            //      argument.
             // No lock is held across the drain or the unloads (mu_-under-
             // s.mu cannot arise: nothing here takes either).
             //
@@ -1072,17 +1093,28 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
             // job's reserve still hot-vetoes these tenants, and this job's
             // own routine path (cold eviction met the need, or fence-settle
             // covered it) never reaches here.
-            if (torch_reachable < room_ask && !sacrificial.empty()) {
-                (void)drain_lane_streams(dev.index(),
-                                         std::chrono::milliseconds(2000),
-                                         "self-sacrifice");
+            if (torch_reachable < room_ask && !sacrificial.empty()
+                && drain_lane_streams(dev.index(),
+                                      std::chrono::milliseconds(2000),
+                                      "self-sacrifice")) {
+                constexpr double kSacrificeIdleFloor = 1.0;   // guard 3
                 std::size_t sac_freed = 0;
                 std::size_t sac_rows  = 0;
+                const auto sac_snap = card.residency_snapshot();
                 for (const TenantId t : sacrificial) {
                     if (t == kNoTenant || keep.count(t) != 0) continue;
+                    bool inside_floor = false;
+                    for (const auto& s : sac_snap)
+                        if (s.token == t && s.idle_s < kSacrificeIdleFloor) {
+                            inside_floor = true;
+                            break;
+                        }
+                    if (inside_floor) continue;   // possibly mid-materialise
                     bool fg = false;
-                    sac_freed += card.unload_model(t, &fg);
-                    if (fg) ++sac_rows;
+                    const std::size_t got = card.unload_model(t, &fg);
+                    sac_freed += got;
+                    if (got > 0) ++sac_rows;   // rows that FREED, not
+                                               // already-gone grants
                 }
                 if (sac_freed > 0) {
                     if (fb::Arena* arw = card.arena(); arw != nullptr) {

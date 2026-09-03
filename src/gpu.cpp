@@ -28,6 +28,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <thread>   // bounded fence-settle sleep on the torch rung
 #include <cstdio>
 #include <exception>
 #include <cstdlib>
@@ -687,6 +688,21 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         // (torch_card) before residency is reclaimed, the one sequencing
         // that makes displacing a hot tenant safe. heat=1e9 survives as the
         // marker the skip keys on (and keeps Σ bytes×heat finite).
+        //
+        // CONSIDERED AND REJECTED: exempting the requesting job's OWN
+        // just-used components from this veto (the h3 incident's shape — its
+        // 25.9 GiB text encoder, idle 0.3 s, hot-vetoed against its own
+        // dit_sample). The safety argument would need "no other lane can be
+        // in this tenant's load->pin window", and nothing here can prove
+        // that: the snapshot's idle_s is LABEL-level, not lane-level, this
+        // function does not know which lane last touched the tenant, and
+        // co-residency caps (video:1) are config, not structure — a config
+        // edit would silently turn the exemption unsound into exactly the
+        // context-death class the veto exists for. The real fix lives where
+        // the knowledge lives: the pipeline releases its own finished
+        // components BEFORE the stage reserve (MinimaxH3Pipeline::
+        // release_for_dit_sample, called from the decomposer), so its own
+        // tenants are gone rather than exempted.
         const bool hot = s.idle_s < 5.0;
         if (hot) heat = 1e9;
         if (hot && hot_spared_bytes != nullptr) *hot_spared_bytes += s.bytes;
@@ -924,9 +940,83 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
             // The REFUSAL below stays on the plain structural test: hot is a
             // <=5 s transient, and refusing on transients bounces jobs — the
             // same doctrine that keeps va_live contamination out of it.
-            const std::size_t torch_reachable =
+            std::size_t torch_reachable =
                 structural > hot_spared ? structural - hot_spared : 0;
             bool torched = false;
+            // FENCE-SETTLE BEFORE THE TORCH RUNG (glucose 04:27:01, 0f0d005).
+            // Since 892754e, slot vacates and ring releases gate their
+            // granules behind lane-stream events, so bytes a release just
+            // freed are HARVEST-INVISIBLE for the events' lifetime —
+            // typically milliseconds. This gate read that transient
+            // shortfall as permanent and went terminal: the h3 incident's
+            // second torch fired (into TORCH COOLDOWN, job bounced) while
+            // the 25,884 MiB the ask needed was already released and merely
+            // fenced — it settled 5 ms after the decision. So: when the
+            // fenced-but-unfired bytes could cover the shortfall, sweep the
+            // fences (arena slot fences lift the space-side vacate guards)
+            // and the pending frees in a bounded event-query loop and
+            // re-measure before deciding to torch. Bounded at 500 ms total;
+            // NO lock is held across any wait (the arena/space methods take
+            // and drop their own mu_ internally); a settle that times out
+            // proceeds to the torch exactly as before. A ~half-second
+            // bounded settle on the last rung before torching a card is the
+            // cheap side of that trade: the torch itself kills peers and
+            // re-buys their residency over PCIe.
+            if (torch_reachable < room_ask) {
+                if (fb::Arena* arw = card.arena(); arw != nullptr) {
+                    const std::size_t fenced0 =
+                        arw->fenced_slot_bytes() + arw->pending_free_bytes();
+                    if (fenced0 > 0 && torch_reachable + fenced0 >= room_ask) {
+                        using clock = std::chrono::steady_clock;
+                        const auto t0 = clock::now();
+                        constexpr auto kSettleBudget =
+                            std::chrono::milliseconds(500);
+                        for (;;) {
+                            arw->sweep_slot_fences();
+                            (void)arw->settle_pending();
+                            const auto fits = ar->can_fit(room_ask);
+                            structural =
+                                fits.ceiling > fits.stage_pinned_bytes
+                                    ? fits.ceiling - fits.stage_pinned_bytes
+                                    : 0;
+                            torch_reachable = structural > hot_spared
+                                                  ? structural - hot_spared
+                                                  : 0;
+                            if (torch_reachable >= room_ask) {
+                                spdlog::info(
+                                    "[{}] stage reserve ({}/{}) fence-settle "
+                                    "covered the shortfall in {} ms "
+                                    "(need={} MiB, torch-reachable now {} "
+                                    "MiB) — torch averted",
+                                    dev.str(), family ? family : "?",
+                                    stage ? stage : "?",
+                                    std::chrono::duration_cast<
+                                        std::chrono::milliseconds>(
+                                        clock::now() - t0).count(),
+                                    room_ask >> 20, torch_reachable >> 20);
+                                break;
+                            }
+                            if (clock::now() - t0 >= kSettleBudget) {
+                                spdlog::warn(
+                                    "[{}] stage reserve ({}/{}) fence-settle "
+                                    "timed out after {} ms ({} MiB still "
+                                    "fenced/pending) — proceeding to the "
+                                    "torch rung",
+                                    dev.str(), family ? family : "?",
+                                    stage ? stage : "?",
+                                    std::chrono::duration_cast<
+                                        std::chrono::milliseconds>(
+                                        clock::now() - t0).count(),
+                                    (arw->fenced_slot_bytes()
+                                     + arw->pending_free_bytes()) >> 20);
+                                break;
+                            }
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(20));
+                        }
+                    }
+                }
+            }
             // NO torch_can_help GATE (D4 reverted per its own audit): the
             // gate assumed a torch cannot move stage_pinned_bytes, but
             // torch_card KILLS peer jobs and their stage pins lift as their

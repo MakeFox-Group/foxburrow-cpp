@@ -3148,6 +3148,17 @@ std::size_t Arena::pending_free_bytes() const noexcept {
     return pending_bytes_;
 }
 
+std::size_t Arena::fenced_slot_bytes() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    std::size_t total = 0;
+    for (const auto& [base, f] : slot_fences_) {
+        (void)base;
+        total += f.span.bytes;
+    }
+    return total;
+}
+
 // preferred_band_span / owning_band_span are DELETED with the shadow A/B.
 
 std::size_t Arena::poisoned_bytes() const noexcept {

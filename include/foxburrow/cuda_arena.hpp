@@ -724,6 +724,14 @@ public:
     // looks exactly like a leak otherwise.
     [[nodiscard]] std::size_t pending_free_bytes() const noexcept;
 
+    // Bytes released behind still-armed vacate/ring fences (slot vacates and
+    // ring releases gate their granules behind lane-stream events — 892754e).
+    // Harvest-invisible until the events fire, which is typically
+    // milliseconds; the reserve path's torch gate reads this to tell a
+    // TRANSIENT shortfall (settle and re-measure) from a permanent one
+    // (torch). Sum of the armed SlotFence spans, under mu_.
+    [[nodiscard]] std::size_t fenced_slot_bytes() const noexcept;
+
     // DURABLE-BAND TRAFFIC THAT IS NOT A RESIDENT. Count and bytes of
     // allocations that routed to the durable band (Weights/Ring/Pool) and fell
     // through to the SPACE — no ring entry, no slot bump — i.e. they were

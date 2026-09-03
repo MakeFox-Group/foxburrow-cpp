@@ -1057,7 +1057,12 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<double>(*s, "sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
         c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);
         c.caches.staging_buffer_mib = get_or<int>(*s, "staging_buffer_mib", c.caches.staging_buffer_mib);
-        c.caches.max_parallel_loads = get_or<int>(*s, "max_parallel_loads", c.caches.max_parallel_loads);
+        // Clamped HERE to the gate's own contract [1, 64] so Config is never in an invalid
+        // state whichever consumer reads it, and so the reload handler's "changed?" test
+        // compares like with like (an out-of-range INI value otherwise reported the key
+        // as applied on every reload while the effective permit count never moved).
+        c.caches.max_parallel_loads = std::clamp(
+            get_or<int>(*s, "max_parallel_loads", c.caches.max_parallel_loads), 1, 64);
         c.caches.materialise_threads = get_or<int>(*s, "materialise_threads", c.caches.materialise_threads);
         // Finding E: every *_gib / *_mib here is later multiplied by 1024^n and
         // cast to size_t. A negative value would wrap to an enormous unsigned

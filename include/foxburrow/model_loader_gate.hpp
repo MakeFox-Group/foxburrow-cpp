@@ -126,7 +126,7 @@ public:
         if (n > 64) n = 64;
         std::lock_guard lg(mu_);
         permits_ = n;
-        cv_.notify_all();   // wake waiters if cap grew
+        cv_.notify_all();   // waiters re-check the predicate: a grow admits them, a shrink is a harmless spurious wakeup
     }
 
     int permits() const {

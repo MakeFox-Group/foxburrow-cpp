@@ -144,6 +144,11 @@ private:
     struct Pending { std::string stem; std::string reason; };
 
     int  eta_ms_locked_(std::size_t bytes, std::size_t ahead) const;
+    // Remaining ms of a read in flight: its quoted total (else the ring's
+    // estimate for `bytes`) less the time already spent, floored at 500 ms
+    // once past its estimate; 0 = unknown. One definition for the probe, the
+    // hint ack and the status advert, so no two of them can quote differently.
+    int  remaining_eta_locked_(const Inflight& inf, std::size_t bytes) const;
     bool failed_recently_locked_(const std::string& stem) const;
     bool map_fresh_locked_() const;
     void prune_hints_locked_();

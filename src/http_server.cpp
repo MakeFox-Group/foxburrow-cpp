@@ -1683,12 +1683,18 @@ void ws_handle_claim(WSSession& session,
                      std::vector<std::uint8_t>&& image_bytes)
 {
     auto err = [&](const std::string& code, const std::string& msg,
-                   int retry_after_ms = 0) {
+                   int retry_after_ms = 0, const std::string& state = {}) {
         nlohmann::json e;
         e["type"]    = "claim_error";
         e["req_id"]  = req_id;
         e["code"]    = code;
         e["message"] = msg;
+        // cold_model only: the state of the read the refusal registered under
+        // the job — "loading" = started, "queued" = behind the lane's accepted
+        // preps, the hint ack's own vocabulary — so the refusal is an ANSWER
+        // the bot's cold hold records at once, not an ask it must wait a frame
+        // for. Additive; bots that predate the field ignore it.
+        if (!state.empty()) e["state"] = state;
         // The refusal ETA (plan §5.6): when present, the bot sizes its backoff
         // and per-burrow cooldown from it instead of a flat default. Bots that
         // predate the field ignore it.
@@ -1912,7 +1918,7 @@ void ws_handle_claim(WSSession& session,
                                     "checkpoint '" + p.model + "' is not in host RAM on this burrow ("
                                     + (pr.kind == PK::Loading ? "read in flight" : "read " + hk.state)
                                     + "); re-offer when warm",
-                                    eta);
+                                    eta, hk.state);
                             }
                             break;
                         case PK::HostFull:

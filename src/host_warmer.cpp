@@ -106,6 +106,13 @@ int HostWarmer::eta_ms_locked_(std::size_t bytes, std::size_t ahead) const {
     return static_cast<int>(std::ceil(base_ms * waves));
 }
 
+int HostWarmer::remaining_eta_locked_(const Inflight& inf, std::size_t bytes) const {
+    const double elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - inf.started).count();
+    const int total = inf.eta_ms > 0 ? inf.eta_ms : eta_ms_locked_(bytes, 0);
+    return total > 0 ? std::max(500, static_cast<int>(total - elapsed)) : 0;
+}
+
 void HostWarmer::queue_front_(const std::string& stem, const std::string& reason) {
     // Claim/hint-origin reads go ahead of map reads: a real job is waiting on
     // them. Deduped: one entry per stem, the earliest reason wins.
@@ -195,7 +202,25 @@ HostWarmer::HintAck HostWarmer::set_hint(const std::string& hint_id, const std::
     switch (pr.kind) {
         case ProbeKind::Warm:           ack.state = "warm";      break;
         case ProbeKind::Loading:        ack.state = "loading";   ack.eta_ms = pr.eta_ms; break;
-        case ProbeKind::Cold:           ack.state = "queued";    ack.eta_ms = pr.eta_ms; break;
+        case ProbeKind::Cold: {
+            // The probe answered Cold BEFORE its own kick pumped, and that pump
+            // usually starts the read on the spot. "queued" for a read already
+            // moving bytes told the bot's idle-burrow rule that nobody was
+            // reading, and it asked a second, idle burrow for the same file;
+            // the frame pump_once_ fires corrected that, but only after the
+            // bot's next pass. Answer what is true now: loading, with the
+            // running read's own remaining ETA.
+            std::lock_guard lk(mu_);
+            if (auto it = inflight_.find(entry->name); it != inflight_.end()) {
+                ack.state  = "loading";
+                ack.eta_ms = remaining_eta_locked_(it->second,
+                                                   static_cast<std::size_t>(entry->size_bytes));
+            } else {
+                ack.state  = "queued";
+                ack.eta_ms = pr.eta_ms;
+            }
+            break;
+        }
         case ProbeKind::FailedRecently: ack.state = "failed";    will_get_ready = false; break;
         case ProbeKind::HostFull:       ack.state = "host_full"; will_get_ready = false; break;
         default:                        ack.state = "unsupported"; will_get_ready = false; break;
@@ -269,11 +294,8 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
     {
         std::lock_guard lk(mu_);
         if (auto it = inflight_.find(entry.name); it != inflight_.end()) {
-            pr.kind = ProbeKind::Loading;
-            const double elapsed = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - it->second.started).count();
-            const int total = it->second.eta_ms > 0 ? it->second.eta_ms : eta_ms_locked_(bytes, 0);
-            pr.eta_ms = total > 0 ? std::max(500, static_cast<int>(total - elapsed)) : 0;
+            pr.kind   = ProbeKind::Loading;
+            pr.eta_ms = remaining_eta_locked_(it->second, bytes);
             return pr;
         }
         if (failed_recently_locked_(entry.name)) { pr.kind = ProbeKind::FailedRecently; return pr; }
@@ -310,11 +332,8 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
         // checked against it). The honest answer now is Loading, with the
         // running read's own ETA.
         if (auto it = inflight_.find(entry.name); it != inflight_.end()) {
-            pr.kind = ProbeKind::Loading;
-            const double elapsed = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - it->second.started).count();
-            const int total = it->second.eta_ms > 0 ? it->second.eta_ms : eta_ms_locked_(bytes, 0);
-            pr.eta_ms = total > 0 ? std::max(500, static_cast<int>(total - elapsed)) : 0;
+            pr.kind   = ProbeKind::Loading;
+            pr.eta_ms = remaining_eta_locked_(it->second, bytes);
             return pr;
         }
         pr.kind   = ProbeKind::Cold;
@@ -670,9 +689,7 @@ nlohmann::json HostWarmer::snapshot_json() const {
             nlohmann::json e;
             e["model"]  = stem;
             e["reason"] = inf.reason;
-            const double elapsed = std::chrono::duration<double, std::milli>(now - inf.started).count();
-            const int total = inf.eta_ms > 0 ? inf.eta_ms : eta_ms_locked_(inf.bytes, 0);
-            e["eta_ms"] = total > 0 ? std::max(500, static_cast<int>(total - elapsed)) : 0;
+            e["eta_ms"] = remaining_eta_locked_(inf, inf.bytes);
             loading.push_back(std::move(e));
         }
         for (const auto& p : producing) {

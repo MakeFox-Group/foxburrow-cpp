@@ -70,15 +70,33 @@ std::vector<PoolWindow>          g_pool_filters[kMaxDevices];
 
 // Called ONLY with g_pool_window[dev] > 0 already observed.
 bool pool_window_claims_stream(int dev, cudaStream_t s) noexcept {
-    std::lock_guard<std::mutex> lk(g_pool_filter_mu);
-    if (g_pool_filters[dev].empty()) {
-        // The counter is up but no filter was recorded: a begin/end pair
-        // racing our read. Fall back to the pre-D37-scoping behaviour rather
-        // than under-promoting a genuinely graph-private allocation.
+    // COPY OUT UNDER THE LOCK, EVALUATE OUTSIDE IT. `filter` is a
+    // std::function handed to us by torch; we do not own its body and cannot
+    // promise it never allocates. One that did would re-enter
+    // FbCudaAllocator::allocate, reach this function again (the counter is
+    // still up), and self-deadlock on a non-recursive mutex — a hang with no
+    // log line, inside a graph capture. Copying is a handful of shared_ptr
+    // bumps on a path only reached during a capture.
+    std::vector<std::function<bool(cudaStream_t)>> fns;
+    try {
+        std::lock_guard<std::mutex> lk(g_pool_filter_mu);
+        if (g_pool_filters[dev].empty()) {
+            // The counter is up but no filter was recorded: a begin/end pair
+            // racing our read. Fall back to the pre-D37-scoping behaviour
+            // rather than under-promoting a genuinely graph-private
+            // allocation.
+            return true;
+        }
+        fns.reserve(g_pool_filters[dev].size());
+        for (const auto& w : g_pool_filters[dev]) fns.push_back(w.filter);
+    } catch (...) {
+        // noexcept, and the copy is the only thing here that can throw. Host
+        // allocation failure takes the same conservative answer as an empty
+        // list rather than terminating the process.
         return true;
     }
-    for (const auto& w : g_pool_filters[dev])
-        if (!w.filter || w.filter(s)) return true;
+    for (const auto& f : fns)
+        if (!f || f(s)) return true;
     return false;
 }
 }  // namespace
@@ -447,15 +465,45 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                             "reroute, device is going offline");
             }
             if (out.fail == VmmSpace::Fail::va_exhausted) {
-                spdlog::error("[fb-alloc] dev={} VA EXHAUSTED serving {} MiB "
-                              "— the 4x reservation is consumed; restart "
-                              "required. {}",
-                              dev, n >> 20, a->occupancy());
-                TORCH_CHECK(false, "fb: device ", dev,
-                            " VA reservation exhausted (restart required)");
+                // LOUD, THEN INTO THE LADDER — no longer terminal here.
+                //
+                // This branch was written when va_exhausted meant "the whole
+                // 4x reservation is consumed", which no ladder rung can
+                // undo, so bailing out before eviction was correct and the
+                // "restart required" wording was true. The band split changed
+                // what the code returns without changing this: a band can
+                // exhaust its OWN territory — its free list fragmented, the
+                // unassigned gap drained, the peer's frontier tail not free to
+                // surrender — while the card is most of the way empty.
+                //
+                // In that shape the ladder below is exactly the right answer.
+                // Evicting a tenant releases its span, which returns VA to the
+                // band's free list; Arena::allocate now escalates to the HARD
+                // reap on this code for the same reason. Short-circuiting past
+                // both meant a transient or a cuDNN workspace that hit it
+                // killed the job with ZERO reclamation attempted — and because
+                // "VA reservation exhausted (restart required)" matches none of
+                // gpu_runner's is_oom keys, the runner did not retry it either.
+                // Two independent recovery mechanisms, both skipped, for a
+                // condition that is now routine rather than terminal.
+                static std::atomic<std::uint64_t> nva{0};
+                const auto kva = nva.fetch_add(1, std::memory_order_relaxed);
+                if (kva < 16 || (kva & 0x3Fu) == 0)
+                    spdlog::error("[fb-alloc] dev={} VA EXHAUSTED serving {} "
+                                  "MiB ({} band) — the band's own territory has "
+                                  "no fitting run and the gap could not cover "
+                                  "it. Entering the eviction ladder; a released "
+                                  "span is the only thing that returns VA. {} "
+                                  "(occurrence {})",
+                                  dev, n >> 20,
+                                  Arena::band_for(lt) == VmmSpace::Band::durable
+                                      ? "durable" : "workspace",
+                                  a->occupancy(), kva + 1);
+                // falls through
             }
 
-            // commit_oom: the budget is genuinely short. Refusal ladder
+            // commit_oom (and va_exhausted): the budget or the band's VA is
+            // genuinely short. Refusal ladder
             // (2.5.d): the space already tried pooled handles and fresh
             // commits; what remains is EVICTION — make_room's shape, kept.
             static thread_local bool in_reclaim = false;
@@ -620,8 +668,22 @@ void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream)
             // slots, where nothing ever resets it.
             //
             // "Lifetime is a property of the ALLOCATION, never inherited from
-            // the enclosing scope" (cuda_arena.hpp) — this site was the last
-            // one in the tree still inheriting it.
+            // the enclosing scope" (cuda_arena.hpp). This is the last NON-TORCH
+            // door still inheriting it — FbCudaAllocator::allocate(), the main
+            // torch door and the overwhelming majority of traffic, reads
+            // LifetimeScope::current() at :417 BY DESIGN, which is why
+            // band_for() classifies on a tag any scope can set. Saying "the
+            // last one in the tree" was wrong in a load-bearing way: it is the
+            // sentence a future reader would cite when deleting LifetimeScope
+            // handling outright.
+            //
+            // A SIDE EFFECT WORTH KNOWING ABOUT: Arena::allocate feeds the
+            // per-lane watermark that becomes the planner's workspace admission
+            // profile, and it used to populate that only for Transient. Moving
+            // this door off the ambient tag would have moved library scratch
+            // out of the measurement — silently, in the under-measure
+            // direction. The counter now takes Workspace as well; see the note
+            // at that site.
             const Lifetime lt = Lifetime::Workspace;
             auto out = a->allocate(nbytes, lt, current_lane());
             if (out.fail == VmmSpace::Fail::ok) {
@@ -833,13 +895,18 @@ void FbCudaAllocator::beginAllocateToPool(c10::DeviceIndex device, c10::MempoolI
     // after the stage that captured them ended). allocate() promotes
     // Transient→Pool while the counter is nonzero.
     if (device >= 0 && device < kMaxDevices) {
-        // Record the filter BEFORE raising the counter: the counter is the
-        // fast-path gate, so a promotion that observes it must be able to find
-        // the filter that scopes it.
-        {
-            std::lock_guard<std::mutex> lk(g_pool_filter_mu);
-            g_pool_filters[device].push_back({id, filter});
-        }
+        // THE FILTER AND THE COUNTER MOVE UNDER ONE LOCK. Recording the filter
+        // first and raising the counter after keeps "counter up ⇒ filter
+        // present", but it does not keep the converse: between the push_back
+        // and the fetch_add the new filter is already visible, so a promotion
+        // running inside an OUTER window (counter already non-zero, so the
+        // fast-path gate lets it through to the filter list) can match a window
+        // that has not opened yet. Taking the mutex across both makes the pair
+        // atomic to every reader. It costs nothing: pool_window_claims_stream
+        // is only reached once the counter is already non-zero, i.e. during a
+        // capture, which is rare and short.
+        std::lock_guard<std::mutex> lk(g_pool_filter_mu);
+        g_pool_filters[device].push_back({id, filter});
         if (g_pool_window[device].fetch_add(1, std::memory_order_acq_rel) == 0)
             spdlog::info("[fb-alloc] dev={} graph-capture pool window OPEN — "
                          "transients on the CAPTURING stream(s) promoted to "
@@ -850,10 +917,16 @@ void FbCudaAllocator::beginAllocateToPool(c10::DeviceIndex device, c10::MempoolI
 }
 void FbCudaAllocator::endAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t id) {
     if (device >= 0 && device < kMaxDevices) {
-        // Drop the counter FIRST, then the filter, mirroring begin's order so
-        // the window is never observable without its filter.
-        g_pool_window[device].fetch_sub(1, std::memory_order_acq_rel);
+        // THE FILTER AND THE COUNTER MOVE UNDER ONE LOCK, as in begin.
+        // Dropping the counter first and erasing after leaves a window where a
+        // NESTED close (depth >= 2, so the counter is still non-zero) has
+        // retired its window but its filter is still in the list — a peer
+        // lane's ordinary scratch matches the just-closed window and is
+        // promoted to Pool. Under band segregation that is not a mis-tag any
+        // more: Pool routes to the durable band, so the block becomes a
+        // permanent resident among the weights. Same lock, both mutations.
         std::lock_guard<std::mutex> lk(g_pool_filter_mu);
+        g_pool_window[device].fetch_sub(1, std::memory_order_acq_rel);
         auto& v = g_pool_filters[device];
         // The LAST entry with this id: nested begins on one id must unwind in
         // reverse, and erasing the first would retire the outer window early.

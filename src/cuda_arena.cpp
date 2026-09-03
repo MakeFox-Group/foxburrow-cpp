@@ -664,7 +664,15 @@ Arena::LayoutView Arena::layout_view() const {
     bv.peak         = st.committed;          // committed high-water proxy
     bv.virgin       = st.budget > st.committed + st.pool_held
                         ? st.budget - st.committed - st.pool_held : 0;
-    bv.largest_free = st.va_largest_free;
+    // THE WORKSPACE BAND, in lockstep with v.max_contiguous above. This row
+    // used to carry st.va_largest_free — the MAX of the two bands — while
+    // max_contiguous beside it was workspace-scoped, so /vram/map answered the
+    // same question with a two-band figure and a one-band figure on the same
+    // card, and http_server derives `fragmented` from THIS one. The row
+    // describes what a fresh transient can get, which is the workspace band's
+    // claimable run; the per-band breakdown an operator needs is in the granule
+    // map's first three lines (VmmSpace::layout_lines).
+    bv.largest_free = st.va_largest_workspace;
     bv.blocks       = std::move(space_lines);
     v.bands.push_back(std::move(bv));
 
@@ -705,18 +713,27 @@ std::vector<std::string> Arena::transient_map_lines() const {
     // stage's working tensors with frees waiting on stream events, which is
     // exactly the conflation the logical/physical split removed from the
     // watermark — the inventory says which is which now.
-    struct LaneAgg { std::uint64_t count = 0, held = 0, pending = 0, largest = 0; };
+    // Library scratch is split out rather than folded into "transient": it is
+    // in lane_live_ now (it is part of the lane's working set, see
+    // Arena::allocate), it behaves differently — held for the life of a
+    // (handle, stream) — and an operator reading a 2 GiB "transient held" that
+    // is really four lanes' cuBLAS workspaces would chase the wrong leak.
+    struct LaneAgg {
+        std::uint64_t count = 0, held = 0, pending = 0, largest = 0, ws = 0;
+    };
     std::map<std::uint32_t, LaneAgg> per_lane;
     for (const auto& [base, info] : lane_live_) {
         (void)base;
         auto& la = per_lane[info.lane];
         la.count += 1;
+        if (info.workspace) la.ws += info.bytes;
         (info.logical_freed ? la.pending : la.held) += info.bytes;
         la.largest = std::max<std::uint64_t>(la.largest, info.bytes);
     }
     for (const auto& [lane, la] : per_lane)
         out.push_back("  lane" + std::to_string(lane) + " transient held="
                       + fmt(la.held) + " pending-free=" + fmt(la.pending)
+                      + " (of which lib-scratch " + fmt(la.ws) + ")"
                       + " (" + std::to_string(la.count) + " blk, largest "
                       + fmt(la.largest) + ")");
     return out;
@@ -953,8 +970,19 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // sites fixed — a peer's mid-commit is driver-held NOW, and
             // pretending otherwise picks a fresh carve that the space's
             // own (in_flight-aware) budget check then thrashes against.
+            //
+            // + harvest_inflight: THE SAME UNDERCOUNT, ONE TERM LATER, and the
+            // span-atomic budget rung made it the biggest of the two. A harvest
+            // debits committed_bytes_ under mu_ and only credits pool/stash in
+            // an unlocked disposition loop; between those, a whole vacated slot
+            // can be missing from every other term in this sum. Reading `held`
+            // short by 4898 MiB is exactly how a cheap refill-in-place becomes
+            // the ~10k-driver-calls-per-model-switch regime this test exists to
+            // prevent. alloc()'s own budget check has counted it since the
+            // stash retrofit; this mirror could not, until the term was
+            // exported.
             if (sst.committed + sst.pool_held + sst.in_flight + sst.stash +
-                    want > eff)
+                    sst.harvest_inflight + want > eff)
                 idx = slot_index_at_(key, lru_base);
         }
     }
@@ -2422,6 +2450,15 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     //             that genuinely is not.
     //   workspace everything else.
     //
+    // WHAT THE POOL ROUTING BUYS, EXACTLY: VA locality, and nothing more. It
+    // does NOT keep a replayed graph's granules out of a harvest — band
+    // membership is not an exclusion, only refs != 0 and pins != 0 are, and the
+    // kPinPool bit that was supposed to carry this had no writer anywhere in
+    // the tree and is deleted (see VmmSpace::PinBits). So a Pool span whose
+    // DataPtr dies while the graph still replays is a ref==0 durable granule
+    // and Tier A can take it — same as before, now merely said out loud rather
+    // than warded off by a flag that never fired.
+    //
     // Job is gone from the predicate: NOTHING IS EVER TAGGED Job (see the
     // enum), so it was a branch on a value that cannot occur.
     //
@@ -2447,6 +2484,18 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                          device_, bytes >> 20, k + 1);
     }
     const auto band = band_for(lt);
+    // DURABLE TRAFFIC THAT IS NOT A RESIDENT — the counter, and the whole
+    // argument for it, is at Arena::durable_unslotted(). Reaching this line
+    // with a durable band means the ring and slot fast paths above both
+    // declined, so this allocation is about to become an ordinary span inside
+    // the weight neighbourhood. For a real weight fill that is normal (the
+    // first fill of a layout carves before it bumps); for the two video-path
+    // sites named there it is per-step and per-job churn, and nothing else in
+    // the process can currently see it.
+    if (band == VmmSpace::Band::durable) {
+        durable_unslotted_.fetch_add(1, std::memory_order_relaxed);
+        durable_unslotted_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
 
     const auto serve = [&]() -> VmmSpace::AllocResult {
         // Driver calls possible inside: never under mu_.
@@ -2462,6 +2511,27 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // and retry — the same rung the banded ladder had, minus the geometry.
     if (got.fail != VmmSpace::Fail::ok && got.fail != VmmSpace::Fail::poisoned) {
         if (reap_free_slots_locked_() > 0) got = serve();
+    }
+
+    // VA EXHAUSTION NEEDS THE HARD REAP, AND ONLY THE HARD REAP.
+    //
+    // The soft reap above VACATES a free slot: refs drop, the granules go
+    // idle-harvestable, and the VA STAYS so reclaim_span can re-take it for
+    // zero driver calls. That is the right trade for budget pressure and it
+    // returns not one byte of address space — so against va_exhausted it is a
+    // no-op that looks like a rung. The hard reap releases the span, which is
+    // the only path in this file that gives VA back to a band's free list.
+    //
+    // plan_fill and ensure_ring have had this escalation since the split
+    // (:998, :1274). Arena::allocate — the door every transient and every
+    // library workspace comes through — did not, because va_exhausted was
+    // structurally unreachable before the bands: one global free list over a
+    // 4x reservation only ran out when the process genuinely had. A band can
+    // now exhaust its OWN territory while the card is most of the way free, so
+    // the condition is reachable on the busiest path in the allocator and the
+    // ladder it lands in has to be able to answer it.
+    if (got.fail == VmmSpace::Fail::va_exhausted) {
+        if (reap_free_slots_locked_(/*hard=*/true) > 0) got = serve();
     }
 
     // WAIT for the deferred blocks rather than concede: these bytes are ours
@@ -2500,8 +2570,34 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     }
 
     const Span s = *got.span;
-    if (lt == Lifetime::Transient && lane < kMaxLanes) {
-        lane_live_[s.base] = LaneLive{lane, s.bytes};
+    // THE LANE'S MEASURED WORKING SET — Transient AND Workspace.
+    //
+    // This counter is the ONLY input to lane_watermark(), which is the only
+    // input to planner_note_stage_watermark(): it IS the per-family workspace
+    // admission profile. What belongs in it is "what this lane concurrently
+    // needed", and cuBLAS/cuBLASLt/cuDNN scratch is that by any reading.
+    //
+    // It used to arrive here tagged Transient, because raw_alloc_with_stream
+    // inherited the ambient scope and the ambient scope during compute is
+    // Transient. Forcing Lifetime::Workspace at that door was right and fixes
+    // something worse than placement — see the note there — but it also, and
+    // silently, moved a live term OUT of this measurement. The error runs in
+    // the UNDER-measure direction, which is the dangerous one: a smaller
+    // learned working set admits more co-resident work and the card runs short
+    // mid-stage. Two standing rules say not to let that ship unremarked
+    // (admission-ws-contamination, no-guessed-sizes-in-admission).
+    //
+    // So the predicate follows the MEASUREMENT, not the band label. Weights,
+    // Ring and Pool stay out for the reason the ws-profile contamination fix
+    // put them out: a whole-model weight load billed against the loading lane
+    // is what inflated the sdxl ws p95 to 16.5 GiB. Library scratch is not that
+    // — it is disposable per-stage working set, which is the thing being
+    // profiled.
+    if ((lt == Lifetime::Transient || lt == Lifetime::Workspace) &&
+        lane < kMaxLanes) {
+        lane_live_[s.base] =
+            LaneLive{lane, s.bytes, /*logical_freed=*/false,
+                     /*workspace=*/lt == Lifetime::Workspace};
         lane_logical_bytes_[lane] += s.bytes;
         // Peak of the LOGICAL series: true concurrent demand, not
         // allocation turnover under settle latency (see lane_watermark).
@@ -2848,6 +2944,10 @@ DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
         // Residual = blocks whose FREE was never issued — an upstream leak.
         // A freed-but-unsettled block is on its way out and is not one.
         if (info.logical_freed) continue;
+        // Library scratch is not a residual either — see LaneLive::workspace.
+        // cuBLAS holds its workspace for the life of the (handle, stream), so
+        // it is present at every boundary by design, not by leak.
+        if (info.workspace) continue;
         r.residual_bytes += info.bytes;
         r.residual_blocks += 1;
     }

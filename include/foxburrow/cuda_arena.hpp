@@ -707,6 +707,44 @@ public:
     // the occupancy line: memory that is free in intent but not yet reusable
     // looks exactly like a leak otherwise.
     [[nodiscard]] std::size_t pending_free_bytes() const noexcept;
+
+    // DURABLE-BAND TRAFFIC THAT IS NOT A RESIDENT. Count and bytes of
+    // allocations that routed to the durable band (Weights/Ring/Pool) and were
+    // served by the SPACE — no ring entry, no slot bump — i.e. they became
+    // ordinary spans inside the weight neighbourhood. CUMULATIVE, like every
+    // other census term; delta two [alloc-outcomes] lines for a rate.
+    //
+    // WHY THIS EXISTS. band_for() classifies on the allocation's Lifetime tag,
+    // and Lifetime is set by LifetimeScope, so any site may put anything in the
+    // durable band by opening a scope. Two do it on the VIDEO path for
+    // deliberately non-durable objects, and both predate the fence:
+    //
+    //   include/foxburrow/fbcache.hpp  — the FBCache residual history clones
+    //     each computed residual under LifetimeScope(Weights). Per STEP,
+    //     rotating depth 3; 4*S*H*E bytes, which at H3's 13044 tokens / 5376
+    //     hidden / 2 B is ~535 MiB allocated and freed every computed step.
+    //   src/minimax_h3_pipeline.cpp    — the sampling setup scope (pack
+    //     position ids, rope tables "~1.1 GiB at 44k tokens", refined text
+    //     states, initial latents). Per JOB, freed at job end.
+    //
+    // Both chose Weights as a PLACEMENT BIAS, against a measured incident (the
+    // 04:02 refusal map, 10.3 GiB of middle shredded into <2.9 GiB runs), at a
+    // time when the tag moved an allocation to a band's low edge and nothing
+    // more. The fence turned that bias into tenancy: they now churn inside the
+    // band the weight carve draws from, which is the fragmentation this design
+    // exists to remove, and xband cannot see it because it never crosses.
+    //
+    // RETAGGING THEM IS A BEHAVIOUR CHANGE ON THE VIDEO PATH and needs its own
+    // measurement — the incident their comments cite is real, and the H3 job
+    // that reproduces it runs on exactly one host. This counter is what makes
+    // the decision measurable instead of argued: it says how much per-step and
+    // per-job churn the durable band is actually absorbing, per device, in the
+    // one census line an operator watches.
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t>
+    durable_unslotted() const noexcept {
+        return {durable_unslotted_.load(std::memory_order_relaxed),
+                durable_unslotted_bytes_.load(std::memory_order_relaxed)};
+    }
     // D52 quarantine: bytes withheld from reuse because their deferred-free
     // event errored (poisoned context). Nonzero = this device is dying.
     [[nodiscard]] std::size_t poisoned_bytes() const noexcept;
@@ -1075,10 +1113,16 @@ public:
     // emptyCache contract (2.9.f): settle what events allow, reap free
     // slots, then release pooled handles and decommit idle granules.
     VmmSpace::TrimReport empty_cache() noexcept;
-    // MemPool span tagging (2.8): the shim pins spans allocated inside a
-    // pool window so trim and eviction never touch replay-read granules.
-    void pin_span(Span s) noexcept   { space_.pin(s, VmmSpace::kPinPool); }
-    void unpin_span(Span s) noexcept { space_.unpin(s, VmmSpace::kPinPool); }
+    // pin_span/unpin_span lived here — "the shim pins spans allocated inside a
+    // pool window so trim and eviction never touch replay-read granules" — and
+    // had ZERO callers for their entire life, alongside kPinPool and
+    // kPinCapture, which nothing ever set. Deleted, on this change's own
+    // precedent: it removed `large`, `large_id` and `interior_takes` for
+    // exactly this (a flag with no writer is a guarantee that never fires and
+    // an operator reading it reads a constant), and then leaned the Pool
+    // routing on a fourth. What actually protects a granule from harvest is
+    // refs != 0 or pins != 0, and kPinSpan — which IS written, at the slot and
+    // ring carve sites — is the whole of the pin machinery in service.
     // resetPeakStats passthrough.
     void reset_space_peaks() noexcept { space_.reset_peaks(); }
     // Fence reconciliation (2.2.e): the watchdog posts the measured foreign
@@ -1458,6 +1502,19 @@ private:
         // against double-decrementing, and covers release_immediate callers
         // that never went through deallocate (rollbacks).
         bool          logical_freed = false;
+        // Lifetime::Workspace — library scratch (cuBLAS/cuBLASLt/cuDNN).
+        //
+        // IT COUNTS TOWARD THE WATERMARK AND NOT TOWARD THE RESIDUAL, and the
+        // two are different questions. The watermark asks what the lane
+        // concurrently needed, and scratch is part of that. drain_lane's
+        // residual asks what a stage LEFT BEHIND that it should have freed —
+        // and cuBLAS keeps its workspace for the life of the (handle, stream)
+        // BY DESIGN (gpu_runner's warm-up mints 2 GiB of it across a video
+        // card's four lanes, before any stage runs). Counting that as residual
+        // would fire the >16 MiB tripwire at every stage boundary on every
+        // lane, for memory that is behaving exactly as intended, and a
+        // tripwire that always fires is a tripwire nobody reads.
+        bool          workspace     = false;
     };
     std::unordered_map<std::uintptr_t, LaneLive> lane_live_;
     // There is deliberately NO settle-time byte counter beside these: the
@@ -1466,6 +1523,10 @@ private:
     // written twice and read nowhere.
     std::size_t        lane_logical_bytes_[kMaxLanes]{};  // free-issued (watermark feed)
     std::size_t        lane_peak_[kMaxLanes]{};           // peak of LOGICAL
+    // See durable_unslotted(). Atomics, not mu_-guarded members: they are
+    // written on the allocate fast path and read from the census thread.
+    std::atomic<std::uint64_t> durable_unslotted_{0};
+    std::atomic<std::uint64_t> durable_unslotted_bytes_{0};
     // Issue-time logical release for the watermark; idempotent per block.
     void logical_release_locked_(std::uintptr_t base) noexcept;
     // Logical release + drop the lane index entry (bookkeeping only — never

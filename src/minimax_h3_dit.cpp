@@ -403,13 +403,23 @@ void H3DiTBlockImpl::reset() {
 }
 
 std::size_t H3DiTBlockImpl::vram_bytes() const {
+    // DEVICE tensors only. This is asked right after load_block(0) to size
+    // the prefetch depth, and it MUST answer 'what does one streamed block
+    // hold in VRAM'. The quantised load paths (use_w4a8/use_nvfp4/
+    // use_int8_convrot/use_prequantized_fp8) adopt their packed device
+    // tensors WITHOUT emptying the dense host-side `weight` placeholder the
+    // constructor registered, so an is_cuda-blind sum counted those full-
+    // shape host tensors as VRAM: measured ~1680 MiB for a block whose real
+    // streamed footprint is ~240 MiB (12031 MiB / 50 blocks) — a ~7x
+    // overcount that priced every depth as if the card were being asked for
+    // seven times the memory it was.
     std::size_t total = 0;
     auto* self = const_cast<H3DiTBlockImpl*>(this);
     for (const auto& kv : self->named_parameters(/*recurse=*/true))
-        if (kv.value().defined())
+        if (kv.value().defined() && kv.value().is_cuda())
             total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
     for (const auto& kv : self->named_buffers(/*recurse=*/true))
-        if (kv.value().defined())
+        if (kv.value().defined() && kv.value().is_cuda())
             total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
     return total;
 }
@@ -1317,11 +1327,14 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             else              prefetch_->configure(stream_path_, /*mapper=*/{});
             // SIZE THE LOOKAHEAD FROM A REAL BLOCK, once per pipeline. Load
             // block 0 synchronously and ask it how big it is: vram_bytes()
-            // measures its own tensors at their own dtypes, so a packed NVFP4
-            // block reports its packed bytes. Sizing from an UNLOADED block
-            // measured full-shape dense weights that the loader replaces --
-            // 734 MiB against a real ~205 MiB -- and picked the depth against a
-            // footprint 3.6x too large.
+            // measures the DEVICE tensors actually loaded, so a packed
+            // NVFP4/W4A8 block reports its packed streamed bytes. Sizing from
+            // an UNLOADED block measured full-shape dense weights that the
+            // loader replaces -- 734 MiB against a real ~205 MiB -- and even a
+            // LOADED block used to over-report ~7x (the dense host-side
+            // `weight` placeholders the quantised paths never empty; see
+            // vram_bytes), which fed the depth scan a footprint that made
+            // lookahead=6 read as GiBs it never was.
             //
             // The schedule below still prefetches from j=0, so block 0 is loaded
             // once more and the one-event-per-block invariant that

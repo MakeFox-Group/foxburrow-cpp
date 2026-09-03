@@ -75,32 +75,25 @@ void BlockPrefetcher::configure_host(const Weights* host, KeyMapper mapper) {
 }
 
 // ---------------------------------------------------------------------------
-// Eviction-aware depth selection.
+// Headroom-capped depth selection.
 //
-// We pick depth D in [1..6] that maximizes the net benefit of prefetching:
-//
-//   net(D) = pipeline_gain(D) - eviction_cost(D)
+// We pick the depth D in [1..6] with the best bench-derived pipeline gain
+// AMONG THE DEPTHS THAT FIT IN MEASURED FREE BYTES. Depth never buys the
+// right to displace residents — that was the old eviction-cost formula
+// (net(D) = gain − would_need()-as-ms), and it was wrong in the dangerous
+// direction: would_need() counts everything reclaimable-without-eviction as
+// already 'have', so it answered 0 at job start, every over-headroom depth
+// priced as free, and lookahead=6 burst-allocated GiBs in ~100-400 ms. The
+// bursts were the trigger amplifier for the backstop's hot-tenant evictions
+// (the vacate→unmap context-death class). Genuine shortage is the per-block
+// reserve path's job, one block at a time.
 //
 // pipeline_gain(D) — bench-derived, this fleet (z_image_turbo_bf16 / 1024²
 //   / 10-step / PCIe Gen3):
 //     • D=1: 0 (no overlap — sequential load + forward)
 //     • D=2: ~6 s (full 2-way PCIe/compute overlap, saturates the bus)
-//     • D=3+: 0 incremental (CUDA caching allocator overhead beats variance
-//       smoothing; bench showed D=3 .. D=4 a slight LOSS vs D=2)
-//
-// eviction_cost(D) — uses GpuLedger::estimate_eviction to predict the
-//   reload-ms cost of any models we'd have to displace from this GPU to
-//   make room for `(D-1) × block_bytes` of extra resident scratch beyond
-//   what's currently free. Honors pinned components (registry excludes
-//   them from the eviction set) — so a misconfigured INI value can't
-//   force eviction of JTP-3, sd-vae-fp16-fix, or any operator-pinned
-//   model. If even evicting everything evictable still can't satisfy
-//   the depth, that D is infeasible and skipped.
-//
-// The formula reserves vram_prefetch_reserve_bytes() for activations — 512 MiB
-// by default, settable as `[defaults] vram_prefetch_reserve_mib` (it was a
-// hardcoded 1.5 GiB when this paragraph was written). Larger image sizes see a
-// smaller free pool and (correctly) pick smaller depths.
+//     • D=3+: 0 incremental at bench-sized blocks; scales up for larger
+//       blocks (see estimated_pipeline_gain_ms).
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -149,18 +142,37 @@ double estimated_pipeline_gain_ms(int D, std::size_t block_bytes) {
 
 void BlockPrefetcher::configure_lookahead(torch::nn::Module& loaded_block, int requested)
 {
-    // EXACT bytes, measured from the tensors that are actually there: every
-    // parameter and buffer at ITS OWN dtype and numel. Correct for any format
-    // without knowing the format -- a packed NVFP4 linear contributes its U8
-    // weight + e4m3 scales + fp32 global scale, and its dense `weight`, emptied
-    // to [0] by the loader, contributes nothing.
+    // EXACT bytes, measured from the DEVICE tensors when the block is
+    // actually loaded: every CUDA parameter and buffer at ITS OWN dtype and
+    // numel. Correct for any format without knowing the format -- a packed
+    // NVFP4 linear contributes its U8 weight + e4m3 scales + fp32 global
+    // scale. The is_cuda preference is load-bearing, not belt-and-braces:
+    // 'its dense weight, emptied to [0] by the loader, contributes nothing'
+    // is only true of loaders that set_data the dense param — the quantised
+    // adopt paths leave the full-shape HOST placeholder defined, and
+    // counting it measured H3's ~240 MiB streamed block as ~1680 MiB (~7x):
+    // a depth decision made against a fiction. When NOTHING is on the device
+    // yet (S3/Qwen3/LTX configure before block 0 has ever streamed), fall
+    // back to the old all-defined sum — an over-estimate, but the ring claim
+    // below must not be skipped for want of a measurement, and the first
+    // real measurement this family gets is the streamed load itself.
     std::size_t total = 0;
+    std::size_t any_defined = 0;
     for (auto& kv : loaded_block.named_parameters(/*recurse=*/true))
-        if (kv.value().defined())
-            total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
+        if (kv.value().defined()) {
+            const auto b = static_cast<std::size_t>(kv.value().numel())
+                         * kv.value().element_size();
+            any_defined += b;
+            if (kv.value().is_cuda()) total += b;
+        }
     for (auto& kv : loaded_block.named_buffers(/*recurse=*/true))
-        if (kv.value().defined())
-            total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
+        if (kv.value().defined()) {
+            const auto b = static_cast<std::size_t>(kv.value().numel())
+                         * kv.value().element_size();
+            any_defined += b;
+            if (kv.value().is_cuda()) total += b;
+        }
+    if (total == 0) total = any_defined;
     configure_lookahead(total, requested);
 
     // CLAIM THE RING (plan section 1.13). Keyed by the block's LAYOUT, so it is
@@ -253,54 +265,32 @@ void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested
     // Operator's requested upper bound. 0 = no ceiling (let formula pick freely).
     const int max_d = (requested > 0) ? std::min(requested, 6) : 6;
 
-    // Net-benefit scan. Pick the D that maximizes (gain - cost). Walk in
+    // Net-benefit scan over the depths that FIT IN REAL FREE BYTES. Walk in
     // increasing order; the first D that exceeds the running max is kept.
+    //
+    // A depth that does not fit the measured headroom is INFEASIBLE, not
+    // merely priced. The old eviction-cost pricing (would_need()-as-ms)
+    // answered 0 at job start — would_need counts reclaimable-without-
+    // eviction bytes as 'have' — so an over-headroom depth read as free, and
+    // lookahead=6 burst-allocated GiBs in ~100-400 ms into a card with no
+    // room. Those bursts are what drove the backstop's hot-tenant evictions
+    // (the vacate->unmap context-death amplifier). A prefetch depth is a
+    // locality optimisation; it never gets to displace residents — the
+    // per-block reserve path handles genuine shortage one block at a time.
+    // (D=1 is exempt: streaming needs one block in flight to run at all.)
     int best_d = 1;
     double best_net = 0.0;
     std::string best_reason = "D=1 baseline";
 
     for (int D = 1; D <= max_d; ++D) {
         const std::size_t needed = static_cast<std::size_t>(D) * largest_block_bytes_;
-        std::size_t deficit = (needed > headroom) ? (needed - headroom) : 0;
-        double eviction_ms = 0.0;
-        bool feasible = true;
-        if (deficit > 0) {
-            if (!reg) {
-                // No registry available — fall back to a flat "1 ms per MiB
-                // to reload" cost estimate (matches the registry's default
-                // formula). Conservative: discourages eviction without
-                // knowing what's actually evictable.
-                eviction_ms = (deficit / (1024.0 * 1024.0));
-            } else {
-                // ASK THE ARENA what this depth would cost.
-                //
-                // Was Gpu::estimate_eviction, which returned {feasible,
-                // reload_bytes} out of a planner that searched for a byte-
-                // optimal victim SUBSET. There is no subset now -- a slot has
-                // exactly one occupant -- so the two halves collapse into one
-                // number. would_need() is the bytes reclaim must displace,
-                // already capped at what it can physically reach; can_ever_fit
-                // answers the structural half. Two figures from one accounting
-                // instead of two accountings free to disagree, which is what
-                // let a card look unclearable while being clearable.
-                if (!card.can_ever_fit(needed)) {
-                    feasible = false;
-                } else {
-                    eviction_ms = static_cast<double>(card.would_need(needed) >> 20);
-                }
-            }
-        }
-        if (!feasible) continue;
+        if (D > 1 && needed > headroom) break;   // deeper only costs more
 
         const double gain = estimated_pipeline_gain_ms(D, largest_block_bytes_);
-        const double net  = gain - eviction_ms;
-        if (net > best_net + 1e-3) {   // small epsilon so we DON'T flip on ties
-            best_net = net;
+        if (gain > best_net + 1e-3) {   // small epsilon so we DON'T flip on ties
+            best_net = gain;
             best_d   = D;
-            best_reason = (deficit == 0)
-                ? "fits in headroom"
-                : "evict-cost " + std::to_string(static_cast<int>(eviction_ms)) +
-                  " ms < gain " + std::to_string(static_cast<int>(gain)) + " ms";
+            best_reason = "fits in headroom";
         }
     }
 

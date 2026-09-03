@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <thread>
 #include <unordered_set>
@@ -24,6 +25,17 @@ namespace {
 std::mutex g_ring_mu;
 std::deque<std::pair<std::size_t, double>> g_ring;   // (file bytes, wall ms)
 constexpr std::size_t kRingMax = 16;
+
+// Stem identity is CASE-INSENSITIVE everywhere else it is joined (ModelRegistry
+// lowercases in find_checkpoint; the bot compares OrdinalIgnoreCase). rank_of_ is
+// the one join that was not, and video is the one family whose pool label is the
+// raw claim string rather than the on-disk stem, so a settings row that differs in
+// case only made the whole map inert behind a successful ack.
+std::string lower_stem(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
 
 // A read that failed recently is not re-kicked for this long; the next CLAIM
 // for it is accepted instead, so the job fails through its prep with the real
@@ -125,6 +137,8 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
     MapAck ack;
     std::vector<std::string> order, prefetch;
     std::unordered_map<std::string, int> rank, weight;
+    // RANK IS A BUCKET, NOT A POSITION. See the assignment below.
+    int cur_rank = 0, last_weight = 0;
     order.reserve(ranked.size());
     prefetch.reserve(ranked.size());
     // Resolve outside mu_: the registry has its own lock and must never be
@@ -141,9 +155,22 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
             ++ack.ignored;
             continue;
         }
-        if (rank.count(entry->name)) { ++ack.ignored; continue; }   // duplicate stem
-        rank[entry->name]   = static_cast<int>(order.size()) + 1;
-        weight[entry->name] = e.weight;
+        const std::string key = lower_stem(entry->name);
+        if (rank.count(key)) { ++ack.ignored; continue; }           // duplicate stem
+        // RANK IS A BUCKET, NOT A POSITION. Consecutive entries the bot gave the SAME
+        // weight are EQUALLY wanted and share a rank, so evict_to_fit_'s pass 2 falls
+        // back to its own score (recency x priority x restore bytes) between them —
+        // i.e. LRU, which is the right answer when the bot expressed no preference.
+        // Position alone turned the ORDER the bot happened to emit into eviction
+        // authority: the video head is four entries all at weight 0, and ranking them
+        // 1..4 pinned the idle variant and evicted the hot 13.5 GiB DiT on every insert
+        // (FoxVideoEngine.Allowed x {FAST,HIGH} is a MENU order, not a demand order).
+        // It also replaced recency with the bot's alphabetical tiebreak among image
+        // checkpoints that scored the same rate.
+        if (order.empty() || e.weight != last_weight) ++cur_rank;
+        last_weight = e.weight;
+        rank[key]   = cur_rank;
+        weight[key] = e.weight;
         order.push_back(entry->name);
         // PREFETCH IS SDXL-ONLY. Every other family's masters are built in-lane
         // (set_hint answers "unsupported" for exactly this reason), so a non-SDXL
@@ -173,7 +200,7 @@ int HostWarmer::wanted_rank(const ContentKey& k) const {
     // Baked variants keep their own (0.10) evict priority: the map names clean
     // checkpoints, and a bake of a wanted base is still the first thing out.
     if (k.ref.subkind == ModelSubkind::Bake) return 0;
-    auto it = rank_of_.find(k.ref.label);
+    auto it = rank_of_.find(lower_stem(k.ref.label));
     return it == rank_of_.end() ? 0 : it->second;
 }
 
@@ -492,7 +519,7 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
             int my_rank = 0;
             if (!job_origin) {
                 std::lock_guard lk(mu_);
-                if (auto rit = rank_of_.find(c.stem); rit != rank_of_.end()) my_rank = rit->second;
+                if (auto rit = rank_of_.find(lower_stem(c.stem)); rit != rank_of_.end()) my_rank = rit->second;
                 // The map was replaced (or lapsed) under this round and no
                 // longer names the stem: a forecast for it would protect nothing
                 // of the NEW map. The re-pump the replacement flagged re-walks.
@@ -503,7 +530,14 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
                 : pool.can_admit(static_cast<std::size_t>(entry->size_bytes),
                                  [this, my_rank](const ContentKey& k) {
                                      const int r = wanted_rank(k);
-                                     return r > 0 && r < my_rank;   // ranked above me: keep
+                                     // AT or above me: keep. Ranks tie now (equal weight =
+                                     // equally wanted), and a strict `<` would let a forecast
+                                     // read evict its own-bucket peer, which the next tick
+                                     // would then warm back over it — an oscillation the
+                                     // "never warm out of rank order" break was written to
+                                     // prevent. Identical behaviour under distinct ranks:
+                                     // the candidate itself is not resident.
+                                     return r > 0 && r <= my_rank;
                                  });
             if (!fits) {
                 // Never warm out of rank order: the map stops at the first

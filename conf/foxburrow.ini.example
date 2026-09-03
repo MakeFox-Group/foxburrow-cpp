@@ -515,12 +515,22 @@ fbcache_taylor_order = 1
 # is safe under any bot. false = always accept (legacy accept-then-prep).
 # cold_claim_refuse = true
 #
-# There is NO host-full refusal knob. A burrow ALWAYS accepts a claim it is
-# structurally capable of; a host pool that cannot admit the checkpoint evicts
-# in the bot's cache-map order (unwanted first, then least-wanted) and inserts
-# OVER budget by at most the accepted job's own bag. The pressure is logged
-# ([host-pool] cannot free host bytes ...) and the bot — which decides what is
-# resident here — is what relieves it.
+# There is NO host-full refusal knob (owner ruling 2026-09-03). A burrow ALWAYS
+# accepts a claim it is structurally capable of; a host pool that cannot admit the
+# checkpoint evicts in the bot's cache-map order (unwanted first, then
+# least-wanted) and each such insert goes OVER budget by at most that job's own bag.
+#
+# SIZE THE POOL FOR THE CUMULATIVE BOUND, NOT THE PER-INSERT ONE. A job holds its
+# checkpoint bag from claim to terminal and the pool never evicts a held bag (the
+# host-OOM rescue frees nothing from them either), so the steady-state overshoot is
+# the distinct bags live claims can hold at once — up to (SDXL lanes +
+# overprovision_slots) bags per burrow. A CPU-baked LoRA job drops its clean-bag hold
+# when the bake lands and keeps only the baked one. On a host whose pool holds fewer
+# bags than that (sucrose cache-2: ~3.7 bags) the pool WILL run over; give it the
+# headroom here rather than expecting a refusal, because there is no longer one.
+#
+# The pressure is logged ([host-pool] cannot free host bytes ...) and the bot — which
+# decides what is resident here — is what relieves it, with its map and its dispatch.
 
 # §S.3.1 use predicted_free_ms for busy-card pricing: price a busy GPU by its real remaining time
 # (expected op runtime − ms already run) instead of a flat 1500 ms guess. Foundation for the

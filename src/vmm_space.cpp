@@ -147,12 +147,24 @@ bool VmmSpace::extend_band_locked_(Band band, std::size_t bytes) noexcept {
     // territories contiguous and therefore keeps band_of_locked_ a pair of
     // comparisons instead of a set membership test.
     //
-    // Sized from the ask, not from a percentage, a high-water or a guess:
-    // arena-no-fixed-no-reserve applies to a frontier exactly as it applies to
-    // a carve. Adjacent claims coalesce inside the band's own list, so claiming
-    // exactly what is needed does not fragment the band.
-    const std::size_t want = align_up_(bytes, gran_);
-    if (want == 0) return false;
+    // Sized from the SHORTFALL, not from the ask, and not from a percentage, a
+    // high-water or a guess: arena-no-fixed-no-reserve applies to a frontier
+    // exactly as it applies to a carve.
+    //
+    // THE SHORTFALL, NOT THE ASK, and the difference is a refusal. The run this
+    // claim actually produces is `frontier-adjacent free block + claimed`,
+    // because va_give_locked_ coalesces the claim with the block that ends at
+    // dur_hw (starts at ws_lw). band_largest_va_locked_ models exactly that and
+    // advertises it through servable_now. Demanding the whole ask from the gap
+    // alone therefore refused asks the advertiser had promised — a 120 MiB ask
+    // against a 50 MiB gap and a 100 MiB adjacent block bailed out with 150 MiB
+    // claimable — and the refusal is Fail::va_exhausted, which the allocator
+    // turns into a plain c10::Error rather than an OutOfMemoryError, so no
+    // ladder and no runner retry absorbs it: the job dies. It also over-claimed
+    // territory by the size of the adjacent block on EVERY extension, draining
+    // the unassigned gap faster than demand, which made the bail-out more
+    // frequent the longer the process ran.
+    if (bytes == 0) return false;
 
     // PER CHUNK, AND CONTRACTION IS TARGETED AT THE SAME CHUNK. Contracting
     // globally and claiming per-chunk can strand territory: on a multi-chunk
@@ -164,6 +176,16 @@ bool VmmSpace::extend_band_locked_(Band band, std::size_t bytes) noexcept {
     // single reservation fails, so a memory-pressured boot arms it.
     for (std::size_t ci = 0; ci < chunks_.size(); ++ci) {
         Chunk& c = chunks_[ci];
+        // What the claim will coalesce with. Read BEFORE any contraction below
+        // — contraction only touches the PEER's free list and the peer's
+        // frontier, so this stays valid either way, but reading it first keeps
+        // that independence obvious.
+        const std::size_t adj = band_frontier_free_locked_(band, c);
+        // At least one granule: if adj already covered the ask, va_take_locked_'s
+        // pass 2 would have taken that block and never reached here. The clamp
+        // exists so `want` can never be 0 and the loop always makes progress.
+        const std::size_t want =
+            align_up_(bytes > adj ? bytes - adj : gran_, gran_);
         std::size_t gap = c.ws_lw > c.dur_hw ? c.ws_lw - c.dur_hw : 0;
         if (gap < want) {
             // The gap alone cannot cover it. Ask the peer for the tail of its
@@ -171,6 +193,15 @@ bool VmmSpace::extend_band_locked_(Band band, std::size_t bytes) noexcept {
             // only surrender granules that back nothing. One attempt: there is
             // no second thing to try, and a loop here would be a wait dressed
             // as progress.
+            //
+            // NOT ROLLED BACK when the attempt still comes up short, and that
+            // is deliberate rather than overlooked: surrendered granules land
+            // in the unassigned gap, which either band may claim by extending
+            // and either band may harvest (see the in_gap arm of
+            // harvest_idle_locked_). The peer's own reach is unchanged too —
+            // band_largest_va_locked_ reports gap + adjacent, and the bytes
+            // simply moved from the second term to the first. Nothing is lost,
+            // so a rollback would be code that can only introduce a bug.
             gap += contract_band_locked_in_chunk_(peer_band_(band), ci,
                                                   want - gap);
             if (gap < want) continue;
@@ -277,30 +308,40 @@ std::size_t VmmSpace::unassigned_bytes_locked_() const noexcept {
     return n;
 }
 
+std::size_t VmmSpace::band_frontier_free_locked_(Band b,
+                                                 const Chunk& c) const noexcept {
+    const auto& bs = band_(b);
+    if (b == Band::durable) {
+        if (c.dur_hw <= c.base) return 0;              // no territory here
+        auto it = bs.free_by_addr.upper_bound(c.dur_hw - 1);  // first >= dur_hw
+        if (it == bs.free_by_addr.begin()) return 0;
+        --it;                                          // last block below it
+        if (it->first + it->second.bytes != c.dur_hw) return 0;
+        // Clamped to this chunk's durable territory: two reservations can come
+        // back VA-adjacent, and va_give_locked_ coalesces by address without a
+        // chunk test, so a block ending at this dur_hw could in principle start
+        // inside the previous chunk. Counting bytes this chunk's frontier claim
+        // will not actually coalesce with would UNDER-size the claim, and an
+        // under-sized claim is a run shorter than the ask.
+        return std::min(it->second.bytes, c.dur_hw - c.base);
+    }
+    const auto it = bs.free_by_addr.find(c.ws_lw);
+    if (it == bs.free_by_addr.end()) return 0;
+    return std::min(it->second.bytes, c.base + c.bytes - c.ws_lw);
+}
+
 std::size_t VmmSpace::band_largest_va_locked_(Band b) const noexcept {
     const auto& bs = band_(b);
     std::size_t largest = 0;
     for (const auto& [addr, blk] : bs.free_by_addr)
         largest = std::max(largest, blk.bytes);
     // A frontier-adjacent block plus the gap is one contiguous run once the
-    // frontier moves, so the honest answer includes it.
+    // frontier moves, so the honest answer includes it — and extend_band_locked_
+    // sizes its claim from the SAME helper, which is what makes that honest
+    // rather than optimistic.
     for (const auto& c : chunks_) {
         const std::size_t gap = c.ws_lw > c.dur_hw ? c.ws_lw - c.dur_hw : 0;
-        std::size_t reach = gap;
-        if (b == Band::durable) {
-            if (c.dur_hw > c.base) {
-                auto it = bs.free_by_addr.upper_bound(c.dur_hw - 1);
-                if (it != bs.free_by_addr.begin()) {
-                    --it;
-                    if (it->first + it->second.bytes == c.dur_hw)
-                        reach += it->second.bytes;
-                }
-            }
-        } else {
-            const auto it = bs.free_by_addr.find(c.ws_lw);
-            if (it != bs.free_by_addr.end()) reach += it->second.bytes;
-        }
-        largest = std::max(largest, reach);
+        largest = std::max(largest, gap + band_frontier_free_locked_(b, c));
     }
     return largest;
 }
@@ -490,6 +531,15 @@ void VmmSpace::set_gstate_(Granule& gr, GState to, const char* site) noexcept {
 
 void VmmSpace::va_give_locked_(Span s) noexcept {
     if (s.bytes == 0) return;
+    // Post-abandon the tables are written off and BOTH FRONTIERS ARE COLLAPSED,
+    // so band_of_locked_ answers nullopt for every address in the reservation.
+    // Without this arm, an in-flight alloc unwinding on the poisoned-classify or
+    // wait-retry-cap path printed the "a frontier moved across a live span"
+    // alarm — a false report of the exact invariant an auditor would chase
+    // first, on the one path where the operator is already reading the log.
+    // drop_kept() has skipped repopulating a cleared free list for the same
+    // reason since 2.4.e; this is that check, at the site that needs it.
+    if (abandoned()) return;
     // THE BAND IS DERIVED FROM THE ADDRESS, so no caller has to remember which
     // band a span came from, and none can get it wrong. A live span never
     // changes band: it is taken from inside one band's territory, and
@@ -1157,14 +1207,18 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             const std::uintptr_t ex_hi =
                 have_kept ? align_up_(kept_span.end(), gran_) : 0;
             const std::size_t want_g = overshoot_g + need_g;
+            // span_atomic=TRUE: this rung's disposition loop below stashes the
+            // ask's own need and POOLS the rest, so a Tier B overshoot stays
+            // ours as remap fuel rather than going back to the driver. It is the
+            // one consumer for which the whole-span rule is the better trade.
             const std::size_t got =
-                harvest_idle_locked_(want_g, band, ex_lo, ex_hi, victims);
+                harvest_idle_locked_(want_g, band, ex_lo, ex_hi, true, victims);
             // THE CROSS-BAND ESCAPE, ARMED ON THIS RUNG TOO. Only after our
             // own band came up empty, and only for what it could not cover.
             // Confining it to the driver rung would refuse an accepted job
             // while the card held idle memory — see harvest_peer_locked_.
             if (got < want_g)
-                (void)harvest_peer_locked_(want_g - got, band, victims);
+                (void)harvest_peer_locked_(want_g - got, band, true, victims);
         }
         if (victims.empty()) {
             // RELEASE THE CLAIM BEFORE THE ESCAPES. Everything below this line
@@ -1573,13 +1627,20 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // included — exactly today's behaviour.
             const std::size_t want_g =
                 need_commit.size() + (std::size_t(256) << 20) / gran_;
+            // span_atomic=FALSE: everything past the ask's own need is
+            // MemRelease'd below. A Tier B overshoot here would hand the driver
+            // a whole 4898 MiB slot to satisfy a 256 MiB margin — ~4,900 driver
+            // calls under the shared lock at the exact moment the driver has
+            // just refused one, and ~4,900 more to re-buy the slot. The margin's
+            // give-back is deliberately bounded at 256 MiB; the overshoot made
+            // it unbounded.
             const std::size_t got =
-                harvest_idle_locked_(want_g, band, 0, 0, victims);
+                harvest_idle_locked_(want_g, band, 0, 0, false, victims);
             // A genuine driver shortfall is a physical fact about the card,
             // and the bytes it needs back are fungible: any idle granule
             // anywhere serves it equally. Cross the bands for the remainder.
             if (got < want_g)
-                (void)harvest_peer_locked_(want_g - got, band, victims);
+                (void)harvest_peer_locked_(want_g - got, band, false, victims);
         }
         if (victims.empty()) {
             // Release before the escapes — same reason as the budget rung.
@@ -1759,7 +1820,7 @@ std::vector<std::uintptr_t> VmmSpace::vacant_cover_locked_() const noexcept {
 
 std::size_t VmmSpace::harvest_idle_locked_(
     std::size_t granules, Band band,
-    std::uintptr_t ex_lo, std::uintptr_t ex_hi,
+    std::uintptr_t ex_lo, std::uintptr_t ex_hi, bool span_atomic,
     std::vector<std::pair<std::uintptr_t,
                           CUmemGenericAllocationHandle>>& out) noexcept {
     // Candidates are ref==0 MAPPED granules with no pins and no quarantine —
@@ -1779,22 +1840,51 @@ std::size_t VmmSpace::harvest_idle_locked_(
     //     oldest-first, which takes victims from wherever the coldest granule
     //     happens to sit — statistically the MIDDLE of the working set. Each
     //     such take mints a hole between two live runs. Distance from the
-    //     band's own frontier, descending, takes from the cold tail where a
-    //     hole costs nothing; lru still decides between equally-placed
-    //     candidates, so nothing about aging is lost.
+    //     band's own frontier, ASCENDING, takes from the cold tail where a hole
+    //     costs nothing.
     //
-    //  3. VACANT SPANS LAST, AND WHOLE. Tier A is every idle granule backing
-    //     nothing at all. Only when Tier A is exhausted does Tier B open, and
-    //     Tier B takes a vacated span's granules ALL AT ONCE, coldest span
-    //     first. Harvesting 2 MiB out of a 4898 MiB vacant slot used to return
-    //     2 MiB and condemn 4898 MiB to a cold PCIe reload — and it is what
-    //     made reclaim_span's all-or-nothing Pass 1 fail spuriously, turning
-    //     the zero-driver-call vacant-slot fast path into a coin flip.
+    //     WHICH END IS THE COLD TAIL FOLLOWS FROM va_take_locked_, and it is
+    //     the opposite of what "durable grows up" suggests. Durable takes the
+    //     LOW edge of the LOWEST fitting block (take_high=false), so it packs
+    //     against c.base while its frontier dur_hw runs away upward: the tail
+    //     is the HIGH end, AT the frontier. Workspace takes the HIGH edge of
+    //     the HIGHEST fitting block, so it packs against the chunk end while
+    //     ws_lw runs away downward: its tail is the LOW end, again AT the
+    //     frontier. Both bands pack AWAY from their frontier, so in both the
+    //     coldest region is the one NEAREST it — which is why this sorts
+    //     ascending and why the note at va_take_locked_'s split ("each band
+    //     packs against its own base and its frontier tail stays the coldest
+    //     region") is the statement to trust. Descending sent every harvest,
+    //     every trim and every foreign-pressure yield straight into the packed,
+    //     live-interleaved heart of the band — minting exactly the hole between
+    //     two live spans that this ordering exists to prevent.
+    //
+    //     AGE IS THE TIEBREAK AND IT IS NEARLY ALWAYS DORMANT: dist is a byte
+    //     offset, so within ONE chunk no two candidates tie and position alone
+    //     decides. Every host in this fleet reports "VA in 1 chunk(s)", so on
+    //     the fleet gr.lru only ever separates equal offsets in DIFFERENT
+    //     chunks. That is the intended trade — the mission is fragmentation,
+    //     and shrinking a band strictly inward from its cold edge is the
+    //     minimal-fragmentation choice — but do not read it as "age still
+    //     decides", which is what the first cut of this comment claimed.
+    //
+    //  3. VACANT SPANS LAST, coldest span first, and WHOLE only when the caller
+    //     KEEPS what it does not need (span_atomic — see the header). Tier A is
+    //     every idle granule backing nothing at all; only when Tier A is
+    //     exhausted does Tier B open. Harvesting 2 MiB out of a 4898 MiB vacant
+    //     slot returns 2 MiB and condemns 4898 MiB to a cold PCIe reload,
+    //     because it makes reclaim_span's all-or-nothing Pass 1 fail — so when
+    //     the surplus stays ours (pooled) taking the span whole is strictly
+    //     better. When the surplus goes back to the DRIVER it is strictly worse:
+    //     the slot is condemned either way and the whole-span take just pays 19x
+    //     the driver calls for it, under the shared driver lock, at the moment
+    //     the card is already in trouble.
     struct Cand {
         std::uint64_t  lru;
-        std::size_t    dist;      // from this band's frontier; larger = colder tail
+        std::size_t    dist;      // from this band's frontier; SMALLER = colder tail
         std::size_t    gi;
         std::uintptr_t va;
+        bool           in_gap;    // belongs to neither band: take before any of ours
     };
     std::vector<Cand>  tier_a;
     // Tier B, keyed by vacant span base so a span is taken whole or not at all.
@@ -1839,18 +1929,18 @@ std::size_t VmmSpace::harvest_idle_locked_(
             const bool in_gap  = (va >= c.dur_hw && va < c.ws_lw);
             if (!in_band && !in_gap) continue;
             if (ex_hi > ex_lo && va >= ex_lo && va < ex_hi) continue;
-            // Distance from this band's growth edge. Durable grows up, so its
-            // cold tail is the LOW end; workspace grows down, so its cold tail
-            // is the HIGH end. A gap granule belongs to nobody and is
-            // therefore the coldest thing on the card — take it first, and
-            // never compute a distance for it (the subtraction would run the
-            // wrong way and wrap).
+            // Distance from this band's growth edge, which is the band's COLD
+            // TAIL (see note 2 above: both bands pack away from their own
+            // frontier). Smaller = colder. A gap granule belongs to nobody, so
+            // it backs nothing for anybody and is the first thing to take;
+            // it sorts by its own flag rather than by a distance, because the
+            // subtraction would run the wrong way and wrap.
             const std::size_t dist =
-                in_gap ? ~std::size_t(0)
+                in_gap ? 0
                        : (band == Band::durable
                               ? static_cast<std::size_t>(c.dur_hw - va)
                               : static_cast<std::size_t>(va - c.ws_lw));
-            const Cand cd{gr.lru, dist, base + k, va};
+            const Cand cd{gr.lru, dist, base + k, va, in_gap};
             const std::uintptr_t vb =
                 cover.empty() ? 0 : cover[base + k];
             if (vb == 0) {
@@ -1870,7 +1960,13 @@ std::size_t VmmSpace::harvest_idle_locked_(
             tier_a.begin(), tier_a.begin() + static_cast<std::ptrdiff_t>(take),
             tier_a.end(),
             [](const Cand& x, const Cand& y) {
-                if (x.dist != y.dist) return x.dist > y.dist;   // cold tail first
+                // Gap granules first (they belong to no band), then the band's
+                // own frontier tail inward, then age. An explicit flag rather
+                // than a sentinel distance: a workspace granule sitting exactly
+                // at ws_lw has dist 0 too, and a sentinel would silently merge
+                // the two groups.
+                if (x.in_gap != y.in_gap) return x.in_gap;
+                if (x.dist != y.dist) return x.dist < y.dist;   // cold tail first
                 return x.lru < y.lru;                           // then oldest
             });
         for (std::size_t i = 0; i < take; ++i) {
@@ -1887,32 +1983,41 @@ std::size_t VmmSpace::harvest_idle_locked_(
                   [](const VacSpan* x, const VacSpan* y) { return x->lru < y->lru; });
         for (const VacSpan* vs : spans) {
             if (taken >= granules) break;
-            // WHOLE OR NOT AT ALL, and the overshoot is deliberate.
+            // WHOLE ONLY WHEN THE SURPLUS STAYS OURS, and the overshoot is
+            // deliberate where it happens.
             //
-            // A 3-granule ask can take a 2,449-granule vacancy here. That
-            // looks alarming and is the better of the two available outcomes:
-            // Tier B is reached ONLY when there is no idle granule on the card
-            // that backs nothing, so the vacancy is going to be destroyed
-            // either way. Taking 3 granules out of it returns 6 MiB and
-            // condemns 4898 MiB to a cold PCIe reload; taking it whole returns
-            // 4898 MiB, of which the ask keeps its own need and the rest
-            // becomes pooled remap fuel that lets the following asks skip the
-            // rung entirely — demand-driven, where the deleted 256 MiB margin
-            // was a constant.
+            // A 3-granule ask can take a 2,449-granule vacancy here. Tier B is
+            // reached ONLY when there is no idle granule on the card that backs
+            // nothing, so the vacancy is going to be destroyed either way —
+            // taking 3 granules out of it returns 6 MiB and still condemns
+            // 4898 MiB to a cold PCIe reload. So when the caller RETAINS what
+            // it does not need (span_atomic: the budget rung pools it), taking
+            // the whole 4898 MiB turns a condemned slot into remap fuel that
+            // lets following asks skip the rung entirely — demand-driven, where
+            // the deleted 256 MiB margin was a constant.
             //
-            // THE COST, stated so nobody has to rediscover it: harvest_inflight_
-            // carries the whole vacancy for the length of the caller's unmap
-            // loop (~50 ms for 2,449 granules), and peers' admission checks see
-            // it as spoken-for for that window. Unlike the phantom charge the
-            // per-victim decrement exists to prevent, this one is REAL — the
-            // driver does still hold those bytes — and it is bounded by one
-            // slot, which is the only unit a vacancy has.
+            // When the caller RELEASES the surplus to the driver — trim, the
+            // driver rung's margin, yield_to_driver — the trade inverts and the
+            // overshoot is pure amplification: ~4,900 driver calls now under the
+            // shared lock plus ~4,900 to re-buy, to satisfy a 256 MiB deficit,
+            // which is the storm this design exists to remove. It also lets a
+            // fence trim blow through min_retain by a whole slot. Those callers
+            // pass span_atomic=false and stop at their ask.
+            //
+            // THE COST OF THE ATOMIC CASE, stated so nobody has to rediscover
+            // it: harvest_inflight_ carries the whole vacancy for the length of
+            // the caller's unmap loop (~50 ms for 2,449 granules), and peers'
+            // admission checks see it as spoken-for for that window. Unlike the
+            // phantom charge the per-victim decrement exists to prevent, this
+            // one is REAL — the driver does still hold those bytes — and it is
+            // bounded by one slot, which is the only unit a vacancy has.
             //
             // Coldest-first, and no size preference: LRU is the eviction
             // policy everywhere else in this system, and VmmSpace deliberately
             // knows nothing about what a span costs to re-buy. Size-aware
             // victim choice belongs in plan_reclaim, which has the prices.
             for (const Cand& cd : vs->g) {
+                if (!span_atomic && taken >= granules) break;
                 claim_idle_granule_locked_(cd.gi, cd.va, out);
                 ++taken;
             }
@@ -1922,7 +2027,7 @@ std::size_t VmmSpace::harvest_idle_locked_(
 }
 
 std::size_t VmmSpace::harvest_peer_locked_(
-    std::size_t granules, Band asking,
+    std::size_t granules, Band asking, bool span_atomic,
     std::vector<std::pair<std::uintptr_t,
                           CUmemGenericAllocationHandle>>& out) noexcept {
     // THE CROSS-BAND ESCAPE. Reached only after the same-band harvest came up
@@ -1945,7 +2050,7 @@ std::size_t VmmSpace::harvest_peer_locked_(
     // frontier is where it should be. A non-zero count is the signal to move
     // the frontier, never a reason to loosen this rule.
     const std::size_t got =
-        harvest_idle_locked_(granules, peer_band_(asking), 0, 0, out);
+        harvest_idle_locked_(granules, peer_band_(asking), 0, 0, span_atomic, out);
     if (got > 0) cross_band_takes_.fetch_add(1, std::memory_order_relaxed);
     return got;
 }
@@ -2057,14 +2162,26 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
         // with no lifetime term at all, so a video encoder starting up could
         // decommit a warm DiT's granules — the only video-only exposure in the
         // set, and it cost nothing to close.
+        // span_atomic=FALSE: every victim is MemRelease'd below. A 32 MiB NVENC
+        // rescue must not decommit a 4898 MiB vacated slot whole and then log
+        // "4898 MiB decommitted (32 MiB asked)".
         const std::size_t want_g = (bytes + gran_ - 1) / gran_;
         const std::size_t got =
-            harvest_idle_locked_(want_g, Band::workspace, 0, 0, victims);
+            harvest_idle_locked_(want_g, Band::workspace, 0, 0, false, victims);
         // Then durable, because refusing a foreign consumer outright is worse
         // than giving up a dead weight slot's backing — this is the same
         // "10 confirmed HIGH findings if the give-back disappears" contract.
+        //
+        // NOT harvest_peer_locked_, for trim()'s reason exactly: cross_band_takes
+        // means "an ALLOCATION had to cross the bands", and it is the one signal
+        // the rollout watches to decide whether the frontier is mis-placed. A
+        // yield is not an allocation and visits both bands BY DESIGN (workspace
+        // first, durable as the rescue), so routing it through the counted path
+        // made every routine NVENC/cuBLAS first-use rescue on a video host read
+        // as a frontier fault. Same call, same tiering, without the count.
         if (got < want_g)
-            (void)harvest_peer_locked_(want_g - got, Band::workspace, victims);
+            (void)harvest_idle_locked_(want_g - got, Band::durable, 0, 0, false,
+                                       victims);
     }
     if (victims.empty()) return 0;
     // Unmap + release OUTSIDE mu_ (the MemRelease-under-lock audit rule).
@@ -2350,23 +2467,30 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
             const std::size_t want_g =
                 std::min(room_g, (deficit + gran_ - 1) / gran_);
             if (want_g == 0) break;
+            // span_atomic=FALSE at both: every victim below is MemRelease'd, so
+            // a Tier B overshoot is bytes handed to the driver that this trim
+            // was never asked for and that must be re-bought over PCIe. A
+            // 256 MiB fence deficit taking a 4898 MiB vacated slot whole is
+            // ~4,900 driver calls under the shared lock — the amplification this
+            // design exists to remove, arriving through the fix for it.
             const std::size_t got =
-                harvest_idle_locked_(want_g, Band::workspace, 0, 0, victims);
+                harvest_idle_locked_(want_g, Band::workspace, 0, 0, false,
+                                     victims);
             if (got < want_g)
                 (void)harvest_idle_locked_(want_g - got, Band::durable, 0, 0,
-                                           victims);
+                                           false, victims);
             // NOT harvest_peer_locked_: that counter means "an allocation had
             // to cross the bands", which is a frontier-placement signal. A
             // trim deliberately visits both and would drown it.
             //
-            // min_retain CAN BE OVERSHOT, by at most one vacant span, and only
-            // when nothing else on the card is idle. It is a retention HINT
-            // (the committed-demand high-water guard), not a ledger invariant,
-            // and the alternative — refusing to give a driver under genuine
-            // shortfall the one dead thing left — is worse. It is also checked
-            // per batch now rather than per granule, so a peer's concurrent
-            // commit can move committed_bytes_ underneath the batch; same
-            // reasoning applies.
+            // min_retain IS NOW RESPECTED, by want_g and by span_atomic=false
+            // together. want_g has always been clamped to (committed - min_retain)
+            // /gran_; what defeated it was Tier B overshooting want_g by a whole
+            // vacant span, so a 128-granule budget could take 2,449. With the
+            // overshoot off at this consumer, the clamp is the bound it reads
+            // like. It is still checked per batch rather than per granule, so a
+            // peer's concurrent commit can move committed_bytes_ underneath the
+            // batch — a hint, not a ledger invariant.
         }
         if (victims.empty()) break;
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> t_ok;
@@ -2526,13 +2650,20 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
             const std::uintptr_t va = c.base + k * gran_;
             const bool dur = va < c.dur_hw;
             const bool ws  = va >= c.ws_lw;
+            // The gap is the third row, not a hole in the census: a contracted
+            // granule keeps its mapping while it changes hands, so committed
+            // bytes really can live here. dur/ws/gap partition the chunk, so the
+            // three rows sum to `committed` exactly.
+            const bool gap = !dur && !ws;
             if (gr.state == GState::mapped) {
                 if (dur) st.committed_durable   += gran_;
                 if (ws)  st.committed_workspace += gran_;
+                if (gap) st.committed_gap       += gran_;
                 if (gr.refs == 0 && gr.pins == 0 && !gr.quarantined) {
                     idle += gran_;
                     if (dur) st.idle_durable   += gran_;
                     if (ws)  st.idle_workspace += gran_;
+                    if (gap) st.idle_gap       += gran_;
                 }
             }
             if (gr.pins != 0) pinned += gran_;
@@ -2674,8 +2805,13 @@ std::vector<std::string> VmmSpace::layout_lines() const {
                   "MiB committed=" + std::to_string(st.committed_workspace >> 20) +
                   "MiB (idle " + std::to_string(st.idle_workspace >> 20) +
                   "MiB) largest_free=" + std::to_string(st.va_largest_workspace >> 20) + "MiB");
-    out.push_back("  unassigned=" + std::to_string(st.va_unassigned >> 20) +
-                  "MiB frontier_moves=" + std::to_string(st.frontier_moves) +
+    // The gap row exists so the three committed figures reconcile against
+    // `committed` above. va_unassigned is VA; committed/idle here are backing
+    // that a contraction handed over still mapped.
+    out.push_back("  gap (unassigned) va=" + std::to_string(st.va_unassigned >> 20) +
+                  "MiB committed=" + std::to_string(st.committed_gap >> 20) +
+                  "MiB (idle " + std::to_string(st.idle_gap >> 20) + "MiB)");
+    out.push_back("  frontier_moves=" + std::to_string(st.frontier_moves) +
                   " cross_band_takes=" + std::to_string(st.cross_band_takes));
     // Commit-state runs, bounded.
     std::lock_guard<std::mutex> lk(mu_);

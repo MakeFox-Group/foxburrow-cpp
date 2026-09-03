@@ -363,7 +363,11 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  st.budget >> 20, st.va_live >> 20, st.committed >> 20,
                  st.committed_idle >> 20, st.pool_held >> 20,
                  a->pending_free_bytes() >> 20,
-                 a->max_contiguous_bytes() >> 20,
+                 // THE REFUSED LIFETIME'S OWN BAND. The no-arg form answers for
+                 // workspace (its tile-sizer callers), so a refused Weights
+                 // allocation used to be explained with the other band's
+                 // contiguity, on the one line anybody greps after an OOM.
+                 a->max_contiguous_bytes(lt) >> 20,
                  // ONE snapshot for idle + admissible (audit 8-1): the
                  // D1-signature grep is only sound when both terms are
                  // sampled together.

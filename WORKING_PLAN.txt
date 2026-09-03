@@ -147,11 +147,15 @@ Repo: /home/makefoxbot/dev/foxburrow-cpp (host glucose).
        with per-band free lists and a granule-aligned frontier that moves on
        demand. It is a fence, not a bias: a band's search cannot see the peer's
        addresses. It is not a fixed carve either — both frontiers start
-       collapsed, every claim is sized from the ask, and territory returns to
-       an unassigned gap when a band's own frontier tail goes free, so
-       "no fixed values, nothing reserved" still holds. The one permitted
-       crossing (peer granules backing nothing, peer vacancies taken whole) is
-       counted in [alloc-outcomes] as xband.
+       collapsed, every claim is sized from the SHORTFALL between the ask and
+       what the band's frontier-adjacent free block already covers, and
+       territory returns to the unassigned gap ON THE PEER'S DEMAND (a band
+       whose tail goes free keeps it until the other band asks), so "no fixed
+       values, nothing reserved" still holds. The one permitted crossing (peer
+       granules backing nothing, peer vacancies taken whole where the caller
+       KEEPS the surplus) is counted in [alloc-outcomes] as xband; trims and
+       driver yields visit both bands by design and are deliberately not
+       counted, so xband stays a frontier-placement signal.
 
 2.4 Granule lifecycle.
     a) States: POOLED (created, unmapped), COMMITTING, MAPPED, QUARANTINED.

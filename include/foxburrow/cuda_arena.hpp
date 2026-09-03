@@ -806,6 +806,24 @@ public:
     // shattered middle and then fail the allocation 32 times in a second.
     [[nodiscard]] std::size_t max_contiguous_bytes() const noexcept;
 
+    // THE BAND A LIFETIME IS SERVED FROM. One definition: Arena::allocate routes
+    // with it, and max_contiguous_bytes(Lifetime) reports with it, so a
+    // diagnostic can never describe the other band's contiguity.
+    [[nodiscard]] static constexpr VmmSpace::Band band_for(Lifetime lt) noexcept {
+        return (lt == Lifetime::Weights || lt == Lifetime::Ring ||
+                lt == Lifetime::Pool)
+                   ? VmmSpace::Band::durable
+                   : VmmSpace::Band::workspace;
+    }
+
+    // max_contiguous_bytes() for the band `lt` will actually land in. The no-arg
+    // form is hard-wired to the WORKSPACE band because every tile and batch
+    // sizer that calls it is sizing a transient — correct for them, and wrong
+    // for a refusal message about a Weights allocation, which is the one line an
+    // operator greps after an OOM. A diagnostic that disagrees with the gate it
+    // describes sends the next reader hunting the wrong bug.
+    [[nodiscard]] std::size_t max_contiguous_bytes(Lifetime lt) const noexcept;
+
     // WHAT THIS CARD CAN SEAT WITHOUT DISTURBING A RUNNING STAGE.
     //
     // Free bytes, plus everything resident that no live stage is reading. It is

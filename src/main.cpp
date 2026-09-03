@@ -298,15 +298,19 @@ int main(int argc, char** argv) {
                             "servable_now={}MiB committed={}MiB (idle {}MiB) "
                             "pool={}MiB squeeze={}MiB (granted {}MiB) "
                             "pending_free={}MiB "
-                            // BAND CENSUS. dur/ws are committed(idle) per
-                            // band; gap is unassigned VA either band may
-                            // still claim. xband is the count of allocations
-                            // that had to reach into the peer band — it MUST
-                            // be ~flat in steady state, and a climbing one is
-                            // the signal that the frontier is mis-placed, not
-                            // a reason to loosen the rule.
-                            "dur={}({})MiB ws={}({})MiB gap={}MiB "
-                            "frontier={} xband={} "
+                            // BAND CENSUS. dur/ws/gap are committed(idle) per
+                            // band, and they SUM TO committed — the gap is a
+                            // real third row, because a frontier contraction
+                            // hands granules over still mapped. gap_va is the
+                            // unassigned VA either band may still claim.
+                            // xband is the count of ALLOCATIONS that had to
+                            // reach into the peer band (trims and yields visit
+                            // both by design and are deliberately not counted):
+                            // it MUST be ~flat in steady state, and a climbing
+                            // one is the signal that the frontier is mis-placed,
+                            // not a reason to loosen the rule.
+                            "dur={}({})MiB ws={}({})MiB gap={}({})MiB "
+                            "gap_va={}MiB frontier={} xband={} "
                             "drv_calls={} allocs={} zero_call={} "
                             "rung={} rings={}x{}MiB",
                             d, ss.falls - prev_falls[d],
@@ -325,6 +329,7 @@ int main(int argc, char** argv) {
                             st.committed_durable >> 20, st.idle_durable >> 20,
                             st.committed_workspace >> 20,
                             st.idle_workspace >> 20,
+                            st.committed_gap >> 20, st.idle_gap >> 20,
                             st.va_unassigned >> 20,
                             st.frontier_moves, st.cross_band_takes,
                             // CUMULATIVE, like drv_calls — delta two lines to

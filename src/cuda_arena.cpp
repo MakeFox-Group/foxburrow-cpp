@@ -1596,12 +1596,30 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
                     // a 4898 MiB ask gets funded out of 5202 MiB of scattered
                     // idle and then finds 3811 MiB.
                     //
-                    // It is true by construction now: a vacated span's
-                    // granules leave together or not at all, so a vacancy that
-                    // is still backed is still a contiguous run of exactly
-                    // this many bytes. DO NOT LAND THIS SENTENCE AHEAD OF THAT
-                    // MECHANISM — on its own it would only make the rungs
-                    // believe a lie more firmly.
+                    // It holds now, and the guard is TWO mechanisms, not one.
+                    // A concurrent transient can no longer see this span's
+                    // granules at all (the band filter), and where a harvest
+                    // still may reach them — Tier B, on the cross-band escape —
+                    // they leave as a unit. DO NOT LAND THIS SENTENCE AHEAD OF
+                    // THOSE — on its own it would only make the rungs believe a
+                    // lie more firmly.
+                    //
+                    // THE EXACT RESIDUAL, so nobody mistakes it for the old
+                    // confetti: a granule this span SHARES with a live
+                    // neighbour (durable spans are kAlignVmm-split, not
+                    // granule-split) has refs != 0, so no harvest may take it —
+                    // it stays mapped while the rest of the vacancy goes, and
+                    // the span is then partially backed. That is not a phantom
+                    // credit: stats().vacant_backed applies reclaim_span's
+                    // all-or-nothing predicate, so such a span contributes ZERO
+                    // to vacant_credit the moment it happens. The credit here is
+                    // taken while the span is whole, which it is.
+                    //
+                    // Same for the disposition at the three release-side
+                    // consumers (trim, driver rung, yield): they stop at their
+                    // ask rather than taking a vacancy whole, so a vacancy they
+                    // touch is partial by design — and vacant_backed drops it
+                    // for exactly the same reason.
                     freed += sp.bytes;
                 } else {
                     // Space no longer recognises the span — keep the slot,
@@ -2428,10 +2446,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                          "allocation a resident.",
                          device_, bytes >> 20, k + 1);
     }
-    const bool durable = (lt == Lifetime::Weights || lt == Lifetime::Ring ||
-                          lt == Lifetime::Pool);
-    const auto band = durable ? VmmSpace::Band::durable
-                              : VmmSpace::Band::workspace;
+    const auto band = band_for(lt);
 
     const auto serve = [&]() -> VmmSpace::AllocResult {
         // Driver calls possible inside: never under mu_.
@@ -2940,6 +2955,11 @@ std::size_t Arena::max_contiguous_bytes() const noexcept {
     // would hand a tile sizer a contiguous run that lives in durable territory
     // and that its allocation structurally cannot be given.
     return space_.servable_now(VmmSpace::Band::workspace);
+}
+
+std::size_t Arena::max_contiguous_bytes(Lifetime lt) const noexcept {
+    if (!carved()) return 0;
+    return space_.servable_now(band_for(lt));
 }
 
 std::size_t Arena::max_admissible_bytes() const noexcept {

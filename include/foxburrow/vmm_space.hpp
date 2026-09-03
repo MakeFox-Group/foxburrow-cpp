@@ -490,8 +490,23 @@ public:
         std::size_t committed_workspace    = 0;  // MAPPED, workspace territory
         std::size_t idle_durable           = 0;  // MAPPED ref==0, durable
         std::size_t idle_workspace         = 0;  // MAPPED ref==0, workspace
+        // THE GAP ROW, so the three rows sum to `committed` and an operator
+        // reconciling a refusal never finds bytes that are nowhere.
+        // contract_band_locked_in_chunk_ hands over granules that are still
+        // MAPPED (the mapping changes hands rather than being torn down), so
+        // committed bytes genuinely can sit in the unassigned gap. Leaving them
+        // out of both band rows hid exactly the leak class the band filter's
+        // in_gap arm exists to prevent — and va_unassigned is a VA figure, so it
+        // could not stand in for this.
+        std::size_t committed_gap          = 0;  // MAPPED, unassigned gap
+        std::size_t idle_gap               = 0;  // MAPPED ref==0, gap
         std::size_t committed         = 0;   // MAPPED granule bytes
-        std::size_t committed_idle    = 0;   // MAPPED, ref==0 (lazy-decommit LRU)
+        // MAPPED, ref==0 — the lazy-decommit reuse set. NOT ordered by age:
+        // harvest_idle_locked_ evicts by position (frontier tail inward), with
+        // gr.lru only separating equal offsets in different chunks. Calling
+        // this an LRU set is what the comparator actually does only on a
+        // multi-chunk reservation.
+        std::size_t committed_idle    = 0;
         // Bytes under VACATED spans that reclaim_span would still accept:
         // every granule mapped and un-quarantined, whole-span, matching
         // reclaim_span's all-or-nothing Pass 1 exactly. A vacant span whose
@@ -610,8 +625,18 @@ private:
         // Both start collapsed (dur_hw == base, ws_lw == base + bytes), so at
         // boot everything is unassigned and neither band has claimed a byte.
         // Nothing here is a reservation: a claim is table work that commits no
-        // physical memory, and territory returns to the gap the moment a
-        // band's own frontier tail is free.
+        // physical memory.
+        //
+        // TERRITORY RETURNS ON THE PEER'S DEMAND, NOT EAGERLY. There is exactly
+        // one caller of contract_band_locked_in_chunk_ — extend_band_locked_,
+        // on the peer band — so a band whose frontier tail goes free keeps that
+        // territory until the other band actually needs it. va_territory_* is
+        // therefore monotone in practice and va_unassigned only shrinks, which
+        // reads like a reservation and is not one: the bytes are free VA in a
+        // band's own list, claimable by that band immediately and by the peer
+        // the moment it asks. Stated because the eager reading is the one an
+        // operator forms from the census fields, and arena-no-fixed-no-reserve
+        // is what makes the difference matter.
         std::uintptr_t dur_hw = 0;
         std::uintptr_t ws_lw  = 0;
     };
@@ -736,20 +761,54 @@ private:
     // mapped run into confetti: the coldest granule on the card is as likely to
     // sit between two live spans as anywhere else, and unmapping it mints a
     // hole that only a later commit can fill. Distance from the band's own
-    // frontier, descending, takes from the cold tail where removal creates the
-    // least new fragmentation; gr.lru breaks ties, so age still decides between
-    // equally-placed candidates.
+    // frontier, ASCENDING, takes from the cold tail where removal creates the
+    // least new fragmentation.
     //
-    // VACANT SPANS ARE ATOMIC. A granule under a vacated weight slot is
-    // harvested only after every granule backing nothing at all has been taken,
-    // and then its WHOLE span goes at once. Taking 2 MiB out of a 4898 MiB
-    // vacant slot returns 2 MiB and condemns 4898 MiB to a cold PCIe reload,
-    // and it is what makes reclaim_span's all-or-nothing Pass 1 fail
-    // spuriously — turning the zero-driver-call vacant-reclaim fast path into a
-    // coin flip.
+    // WHICH END IS THE TAIL IS DERIVED, not asserted: va_take_locked_ gives
+    // durable the LOW edge of the lowest fitting block and workspace the HIGH
+    // edge of the highest, so each band packs against its own base and its
+    // frontier runs away from the packed region. The cold tail is therefore the
+    // region NEAREST the frontier, in both bands. Ordering by distance
+    // DESCENDING — which is what shipped first — takes from the packed heart
+    // instead, i.e. it does the exact opposite of what this ordering is for.
+    //
+    // gr.lru breaks ties, and on this fleet it almost never runs: dist is a byte
+    // offset, so two candidates tie only across CHUNKS, and every host reports
+    // "VA in 1 chunk(s)". Position alone decides in practice. That is the
+    // intended trade (shrinking a band inward from its cold edge is the
+    // minimal-fragmentation choice), not an accident — but it is NOT "age still
+    // decides", and Stats::committed_idle is not an LRU set.
+    //
+    // VACANT SPANS LAST. A granule under a vacated weight slot is harvested only
+    // after every granule backing nothing at all has been taken. Taking 2 MiB
+    // out of a 4898 MiB vacant slot returns 2 MiB and condemns 4898 MiB to a
+    // cold PCIe reload, because it makes reclaim_span's all-or-nothing Pass 1
+    // fail — the zero-driver-call vacant-reclaim fast path becomes a coin flip.
+    //
+    // `span_atomic` DECIDES WHETHER TIER B MAY THEN OVERSHOOT `granules` TO TAKE
+    // THAT SPAN WHOLE, and the answer is a property of the CALLER'S DISPOSITION,
+    // not of the harvest:
+    //
+    //   true  — the surplus is RETAINED as reusable backing (the budget rung
+    //           pools it). The vacancy dies either way once a single granule
+    //           leaves, so harvesting all 4898 MiB instead of the 6 MiB asked
+    //           turns a condemned slot into remap fuel that lets following asks
+    //           skip the rung entirely. This is the case the whole-span rule was
+    //           written for.
+    //   false — the surplus is handed BACK TO THE DRIVER (MemRelease). Whole-span
+    //           taking is then a pure driver-call amplifier: a 256 MiB fence
+    //           deficit issues 2,449 MemUnmap + 2,449 MemRelease under the shared
+    //           driver lock and buys ~4,898 MemCreate+MemMap later to re-fill,
+    //           which is the amplification this design exists to remove. It also
+    //           blows through trim()'s min_retain by a whole slot. Condemning the
+    //           slot is unavoidable at this tier either way; paying 19x the
+    //           driver calls for it is not.
+    //
+    // Do NOT set it from "how strict this caller feels". Set it from whether the
+    // bytes past the ask stay ours.
     std::size_t harvest_idle_locked_(
         std::size_t granules, Band band,
-        std::uintptr_t ex_lo, std::uintptr_t ex_hi,
+        std::uintptr_t ex_lo, std::uintptr_t ex_hi, bool span_atomic,
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
 
@@ -767,8 +826,11 @@ private:
     // never granule-scattered. So a transient can still never scatter durable
     // memory or take backing from under a resident model — it can only be
     // handed a clean, contiguous, already-dead unit.
+    //
+    // `span_atomic` carries the caller's disposition through unchanged; see
+    // harvest_idle_locked_. It is NOT a strictness knob.
     std::size_t harvest_peer_locked_(
-        std::size_t granules, Band asking,
+        std::size_t granules, Band asking, bool span_atomic,
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
 
@@ -943,6 +1005,22 @@ private:
     [[nodiscard]] const BandState& band_(Band b) const noexcept {
         return bands_[static_cast<std::size_t>(b)];
     }
+    // Bytes of `b`'s own free list lying immediately against `b`'s frontier in
+    // THIS chunk — the block that a fresh frontier claim will coalesce with.
+    // Clamped to the band's territory in this chunk, so a block that coalesced
+    // across a chunk boundary (possible when two reservations come back
+    // VA-adjacent) can never be counted as reach this chunk does not have.
+    //
+    // ONE DEFINITION, TWO CALLERS, AND THAT IS THE POINT. band_largest_va_locked_
+    // advertises `gap + this`; extend_band_locked_ must therefore claim only
+    // `ask - this`. When the two computed it separately they disagreed, in the
+    // unsafe direction: the advertiser included the adjacent block, the claimer
+    // demanded the whole ask from the gap alone, so servable_now promised a run
+    // the take then refused with va_exhausted — which is NOT an OOM the ladder
+    // can absorb (cuda_allocator.cpp turns it into a plain c10::Error and the
+    // job dies). Keep them sharing this.
+    [[nodiscard]] std::size_t band_frontier_free_locked_(
+        Band b, const Chunk& c) const noexcept;
     // Largest VA run this band could actually hand to a single ask: its
     // biggest free block, or a frontier-adjacent block extended through the
     // unassigned gap. Contraction of the peer can beat this; it is deliberately

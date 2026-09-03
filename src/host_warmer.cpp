@@ -75,6 +75,19 @@ void HostWarmer::prune_hints_locked_() {
     const auto now = std::chrono::steady_clock::now();
     for (auto it = hints_.begin(); it != hints_.end(); )
         it = (it->second.deadline <= now) ? hints_.erase(it) : std::next(it);
+    // A LAPSED HINT TAKES ITS UNSTARTED READ WITH IT. Every pending_ entry is
+    // job-origin (a claim or hint kicked it; map reads are never queued here),
+    // so past its hint it is a read for a job nobody is holding any more: it
+    // would still start at prep-class priority, count in every quoted ETA
+    // (`ahead`), and sit in host_cache.pending as a phantom the bot skips this
+    // burrow for. A lost cancel — WS hiccup, bot restart while jobs were held —
+    // is exactly when this runs; cancel_hint does the same for a delivered one.
+    for (auto pit = pending_.begin(); pit != pending_.end(); ) {
+        bool live = false;
+        for (const auto& [id, h] : hints_)
+            if (h.stem == pit->stem) { live = true; break; }
+        pit = live ? std::next(pit) : pending_.erase(pit);
+    }
 }
 
 // ETA for a read of `bytes` with `ahead` reads queued/in flight before it.
@@ -178,13 +191,24 @@ HostWarmer::HintAck HostWarmer::set_hint(const std::string& hint_id, const std::
                 + std::chrono::milliseconds(std::clamp(ttl_ms, 1000, 600000))};
     }
     const auto pr = probe_sdxl(*entry, /*kick=*/true, "hint");
+    bool will_get_ready = true;
     switch (pr.kind) {
         case ProbeKind::Warm:           ack.state = "warm";      break;
         case ProbeKind::Loading:        ack.state = "loading";   ack.eta_ms = pr.eta_ms; break;
         case ProbeKind::Cold:           ack.state = "queued";    ack.eta_ms = pr.eta_ms; break;
-        case ProbeKind::FailedRecently: ack.state = "failed";    break;
-        case ProbeKind::HostFull:       ack.state = "host_full"; break;
-        default:                        ack.state = "unsupported"; break;
+        case ProbeKind::FailedRecently: ack.state = "failed";    will_get_ready = false; break;
+        case ProbeKind::HostFull:       ack.state = "host_full"; will_get_ready = false; break;
+        default:                        ack.state = "unsupported"; will_get_ready = false; break;
+    }
+    if (!will_get_ready) {
+        // The ack tells the bot this burrow will NOT get ready for the job on
+        // its own (it drops us from its asked set and asks elsewhere at once).
+        // A hint left registered anyway is drain demand for a read that cannot
+        // start here: an Image card would drain toward the family for nothing
+        // for the whole ttl. Withdraw it; the bot re-hints if it comes back.
+        std::lock_guard lk(mu_);
+        if (auto it = hints_.find(hint_id); it != hints_.end() && it->second.stem == entry->name)
+            hints_.erase(it);
     }
     return ack;
 }
@@ -288,21 +312,58 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
 void HostWarmer::pump() {
     auto* drv = scheduler_driver_instance();
     if (!drv || !ModelCache::initialised()) return;
-    // IDLE FAST PATH: this runs once per scheduler tick (~20 ms). With nothing
-    // queued and no live map there is nothing to start, so do not take the
-    // pool mutex for the entry snapshot below every tick.
     {
         std::lock_guard lk(mu_);
+        // IDLE FAST PATH: this runs once per scheduler tick (~20 ms). With
+        // nothing queued and no live map there is nothing to start, so do not
+        // take the pool mutex for the entry snapshot below every tick.
         if (pending_.empty() && !map_fresh_locked_()) return;
+        // ONE RUNNER. Four thread classes call this (scheduler tick, the WS
+        // thread's map/hint frames, producer threads via the insert hook, a
+        // refused claim's kick) and mu_ is released between the candidate
+        // snapshot and the inflight_ insert — a window holding a registry
+        // lookup, two stats, a pool probe and can_admit. Two pumps in that
+        // window both pick the same stem, both take a warm permit and both
+        // spawn run_warm_: two reserve_host pre-commits drive evict_to_fit_ for
+        // 2x one file (a spurious bag eviction under exactly the pressure this
+        // stack fights), the loser parks on the single-flight latch holding a
+        // permit for the whole read, and reads_done_ double-counts. A caller
+        // that finds a pump running flags a re-run and returns at once.
+        if (pumping_) { repump_ = true; return; }
+        pumping_ = true;
+        repump_  = false;
     }
-    // What the SDXL checkpoint pool already holds, by label — one O(entries)
-    // snapshot per pump so a fully-warm map costs no per-stem stat() on every
-    // scheduler tick (the key probe below needs content_tag = two stats).
+    struct Runner {   // clears the flag on every exit path, a throw included
+        HostWarmer& w;
+        ~Runner() { std::lock_guard lk(w.mu_); w.pumping_ = false; }
+    } runner{*this};
+    for (;;) {
+        pump_once_(drv);
+        std::lock_guard lk(mu_);
+        if (!repump_) break;
+        repump_ = false;
+    }
+}
+
+void HostWarmer::pump_once_(SchedulerDriver* drv) {
+    // CLEAN BAGS the SDXL checkpoint pool already holds, by stem — one
+    // O(entries) snapshot per pump so a fully-warm map costs no per-stem stat()
+    // on every scheduler tick (the key probe below needs content_tag = two
+    // stats). CLEAN BAGS ONLY — subkind Unknown, what sdxl_checkpoint_pool_key
+    // mints for a clean read. The same pool holds the UNet/CLIP masters carved
+    // out of a bag and the fp8 UNet master kept in RAM by design, every one
+    // labelled with the checkpoint's stem, and every one OUTLIVES the bag.
+    // Counting those as warm made the map skip each stem that had ever run
+    // here — the models the bot ranks highest — so their next job met the
+    // claim probe's exact-key Cold and the reactive path this map exists to
+    // pre-empt. Same rule as warm_models (http_server, rule 3); the exact-key
+    // pool probe per candidate below stays the authority.
     std::unordered_set<std::string> warm_labels;
     {
         auto& pool = ModelCache::system().pool_for(ModelType{ModelFamily::SDXL, ModelRole::Checkpoint});
         for (const auto& ei : pool.entries())
-            if (ei.bytes > 0 && ei.key.ref.subkind != ModelSubkind::Bake)
+            if (ei.bytes > 0 && ei.key.ref.family == ModelFamily::SDXL
+                && ei.key.ref.subkind == ModelSubkind::Unknown)
                 warm_labels.insert(ei.key.ref.label);
     }
     // Bounded: each iteration either starts one read or returns.
@@ -346,23 +407,43 @@ void HostWarmer::pump() {
             const ContentKey key = sdxl_checkpoint_pool_key(ModelFamily::SDXL, entry->path, "");
             auto& pool = ModelCache::system().pool_for(key.type());
             if (pool.get(key) || pool.producing(key)) { drop_pending(); continue; }   // already there
-            // ADMISSION. A MAP read (forecast) protects the wanted set: it must
-            // never evict what the bot values more than the thing it prefetches.
+            // ADMISSION. A MAP read (forecast) protects what the bot ranks
+            // ABOVE it: it must never evict something the bot values more than
+            // the thing it prefetches — and nothing else. Protecting the WHOLE
+            // wanted set turned every full pool of wanted bags into a wall: a
+            // model promoted to rank 1 never fit beside ranks 2..N, `break`
+            // below stopped the walk, and the map could only ever ORDER victims
+            // — never re-shape the pool before work arrived, which is directive
+            // 1. The protect set is exactly evict_to_fit_'s pass-2 order read
+            // from this candidate's rank: unwanted first, then least-wanted,
+            // stopping short of anything ranked above it.
             // A CLAIM/HINT read is on behalf of a real job and protects only the
             // masters live jobs hold (can_admit's own test) — the map still
-            // ORDERS its victims (unwanted first, then least-wanted), so a held
-            // job's read evicts a forecast, never the reverse. Protecting the
-            // wanted set for job-origin reads deferred them for as long as the
-            // pool stayed full of idle wanted masters — i.e. forever under a
-            // saturated map, which is exactly when the bot is holding jobs.
+            // ORDERS its victims, so a held job's read evicts a forecast, never
+            // the reverse. Protecting the wanted set for job-origin reads
+            // deferred them for as long as the pool stayed full of idle wanted
+            // masters — i.e. forever under a saturated map, which is exactly
+            // when the bot is holding jobs.
             const bool job_origin = c.reason != "map";
+            int my_rank = 0;
+            if (!job_origin) {
+                std::lock_guard lk(mu_);
+                if (auto rit = rank_of_.find(c.stem); rit != rank_of_.end()) my_rank = rit->second;
+                // The map was replaced (or lapsed) under this round and no
+                // longer names the stem: a forecast for it would protect nothing
+                // of the NEW map. The re-pump the replacement flagged re-walks.
+                if (my_rank <= 0 || !map_fresh_locked_()) continue;
+            }
             const bool fits = job_origin
                 ? pool.can_admit(static_cast<std::size_t>(entry->size_bytes), {})
                 : pool.can_admit(static_cast<std::size_t>(entry->size_bytes),
-                                 [this](const ContentKey& k) { return wanted_rank(k) > 0; });
+                                 [this, my_rank](const ContentKey& k) {
+                                     const int r = wanted_rank(k);
+                                     return r > 0 && r < my_rank;   // ranked above me: keep
+                                 });
             if (!fits) {
                 // Never warm out of rank order: the map stops at the first
-                // entry that does not fit beside the more-wanted ones. A
+                // entry that does not fit beside the ones ranked above it. A
                 // claim/hint-origin read waits for an eviction/insert to re-pump.
                 if (!job_origin) break;
                 continue;
@@ -454,6 +535,16 @@ void HostWarmer::on_pool_insert(const ContentKey& k) {
         failed_.erase(k.ref.label);
         for (auto it = pending_.begin(); it != pending_.end(); ++it)
             if (it->stem == k.ref.label) { pending_.erase(it); break; }
+        // A CLEAN BAG that has landed is no longer "loading" — from THIS
+        // moment, which precedes the status wake the insert hook fires next,
+        // not from run_warm_'s unwind. In between, one frame listed the stem in
+        // warm_models AND in host_cache.loading (eta clamped >= 500 ms), and
+        // the bot skips a burrow that is reading a model whatever its warm
+        // advert says — so the burrow the job had waited for was passed over
+        // until the next frame. run_warm_'s own erase is then a no-op; its
+        // bookkeeping (reads_done_, failed_) is untouched.
+        if (k.ref.family == ModelFamily::SDXL && k.ref.subkind == ModelSubkind::Unknown)
+            inflight_.erase(k.ref.label);
     }
     pump();
 }
@@ -528,15 +619,26 @@ nlohmann::json HostWarmer::snapshot_json() const {
         std::vector<std::size_t> sizes;
         for (const auto& ei : pool.entries()) {
             if (ei.bytes == 0) continue;
+            const bool bake = ei.key.ref.subkind == ModelSubkind::Bake;
+            const bool bag  = ei.key.ref.family == ModelFamily::SDXL
+                           && ei.key.ref.subkind == ModelSubkind::Unknown;
             nlohmann::json e;
             e["model"]  = ei.key.ref.label;
             e["bytes"]  = ei.bytes;
             e["in_use"] = ei.in_use;
             e["wanted"] = wanted_rank(ei.key);
-            e["bake"]   = (ei.key.ref.subkind == ModelSubkind::Bake);
+            e["bake"]   = bake;
+            // A UNet/CLIP master carved from a bag (shares its slices) or the
+            // fp8 UNet master kept beside it — labelled with the stem, but not
+            // a bag: neither makes the stem host-warm for a claim.
+            e["component"] = !bake && !bag;
             e["idle_s"] = ei.idle_s;
             entries.push_back(std::move(e));
-            if (ei.key.ref.subkind != ModelSubkind::Bake) sizes.push_back(ei.bytes);
+            // The median the bot sizes its map by is the median CLEAN BAG: that
+            // is what one map entry costs the pool. Component masters (a CLIP-L
+            // master is ~250 MiB) dragged it down and inflated K past what the
+            // pool holds — a map longer than the pool by construction.
+            if (bag) sizes.push_back(ei.bytes);
         }
         p["entries"] = std::move(entries);
         std::size_t median = 0;

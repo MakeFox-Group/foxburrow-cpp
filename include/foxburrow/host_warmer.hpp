@@ -20,10 +20,14 @@
 // is a preference with a lease — past the lease wanted_rank() answers 0 for
 // everything, unstarted map reads are dropped, and the pool is plain
 // priority x LRU again. Two classes of read (SchedulerDriver::try_begin_warm):
-// a MAP read is a forecast — it never takes the last cpu_load or loader-gate
-// permit and never evicts a wanted or in-use master; a CLAIM/HINT read serves
-// a job the bot is holding — it competes for permits like an accepted prep and
-// protects only in-use masters (the map orders its victims, it does not veto).
+// a MAP read is a forecast — it never takes the last cpu_load permit and never
+// evicts an in-use master or one the bot ranks ABOVE the one it prefetches (a
+// re-ranked map re-shapes a full pool least-wanted-first, it never evicts
+// upward); a CLAIM/HINT read serves a job the bot is holding — it may take the
+// last cpu_load permit and protects only in-use masters (the map orders its
+// victims, it does not veto). NEITHER class ever takes the loader gate's last
+// permit: that one is for accepted work, which never waits behind a read for
+// a job this burrow has not accepted.
 
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_family.hpp"
@@ -47,6 +51,7 @@ namespace foxburrow {
 
 class Dispatcher;
 class ModelBase;
+class SchedulerDriver;
 
 // One sample per REAL cold checkpoint read on this host: (file bytes, wall ms).
 // Fed by the clean-checkpoint producer in load_checkpoint_pooled_master, whoever
@@ -108,6 +113,12 @@ public:
     // scheduler tick — a finished warm wakes the driver, whose tick chains the
     // next read (the warm thread itself touches nothing after releasing its
     // permit, so shutdown's drain cannot pass it mid-call).
+    // ONE PUMP RUNS AT A TIME: a caller that finds one in progress marks it
+    // for a re-run and returns at once (never blocks a WS or producer thread).
+    // Without that, two pumps could snapshot the same stem before either had
+    // marked it in flight and start it TWICE — two warm permits, two host
+    // reservations (2x eviction for one file), one thread parked on the
+    // single-flight latch for the whole read.
     void pump();
     void on_pool_insert(const ContentKey& k);
     void on_pool_evict(const ContentKey& k);
@@ -133,6 +144,7 @@ private:
     bool failed_recently_locked_(const std::string& stem) const;
     bool map_fresh_locked_() const;
     void prune_hints_locked_();
+    void pump_once_(SchedulerDriver* drv);
     void run_warm_(ModelEntry entry, std::string reason);
     void queue_front_(const std::string& stem, const std::string& reason);
 
@@ -153,6 +165,10 @@ private:
     std::unordered_map<std::string, Hint>                hints_;
     std::size_t reads_done_ = 0;
     double      reads_ms_   = 0.0;
+    // pump() serialisation (under mu_): one runner, and a flag the runner
+    // re-checks after each round so a pump that arrived meanwhile is not lost.
+    bool pumping_ = false;
+    bool repump_  = false;
 };
 
 }  // namespace foxburrow

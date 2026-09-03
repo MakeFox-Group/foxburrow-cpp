@@ -701,17 +701,32 @@ bool SchedulerDriver::try_begin_warm(bool job_origin) {
         const std::size_t loads = load_in_flight_.load(std::memory_order_acquire);
         const int gate_permits  = std::max(1, gate.permits());
         const int gate_inflight = gate.inflight();
+        // NEVER THE GATE'S LAST PERMIT — for EITHER class. The loader gate is
+        // the disk cap every family's cold read shares, and an accepted prep
+        // (an old bot's cold claim, a forced job, a VIDEO family's DiT read)
+        // passes the Prep branch on the lane counter alone and then parks in
+        // model_loader_gate().acquire(). With the default two permits, two
+        // hint reads that took both parked every accepted prep behind a full
+        // multi-GiB read for jobs this burrow had NOT accepted — accepted work
+        // waiting, and for a video family a video-first inversion. One permit
+        // stays free for accepted work at all times; a hint read that cannot
+        // start is bounded by the bot's force backstop (cold dispatch, whose
+        // prep reads at accepted class). A single-permit gate therefore never
+        // runs a warm of either class, and such a burrow does not advertise
+        // hint/cold_model (http_server welcome.features), so the bot never
+        // holds a job for it.
+        const bool gate_ok = gate_inflight + 1 < gate_permits;
         bool ok;
         if (job_origin) {
-            // A held job's read: an accepted-prep-class permit (never past the
-            // lane limit) plus a gate permit free right now.
-            ok = loads + warms < load_lane_limit_ && gate_inflight < gate_permits;
+            // A held job's read: an accepted-prep-class LANE permit (may take
+            // the lane's last one, never past the limit) plus gate_ok.
+            ok = loads + warms < load_lane_limit_ && gate_ok;
         } else if (load_lane_limit_ >= 2) {
             ok = loads + warms + 1 < load_lane_limit_          // never the lane's last permit
-              && gate_inflight + 1 < gate_permits;             // never the gate's last permit
+              && gate_ok;
         } else {
             ok = loads == 0 && warms == 0 && !prep_pending_.load(std::memory_order_acquire)
-              && gate_inflight + 1 < gate_permits;
+              && gate_ok;
         }
         if (!ok) return false;
         if (warm_in_flight_.compare_exchange_weak(warms, warms + 1,

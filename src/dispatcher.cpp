@@ -1746,9 +1746,13 @@ void Dispatcher::wire_pool_eviction() {
         // A landed host load flips warm_models on the very next frame instead of
         // up to 5 s late — the ETA-timed re-offer must not bounce off a stale
         // "cold" advert. Fires with NO pool lock held (after the latch publish).
+        // WARMER FIRST, then the wake: on_pool_insert retires the landed read
+        // from the warmer's in-flight table, so the frame the wake produces
+        // cannot list the stem as both warm and still loading (the bot skips a
+        // burrow that is "reading" a model whatever its warm advert says).
         pool.set_on_insert([this](const ContentKey& k) {
-            fire_status_dirty();
             warmer_->on_pool_insert(k);
+            fire_status_dirty();
         });
     }
     // The bot's map orders the CLEAN checkpoint pool's victims; baked variants

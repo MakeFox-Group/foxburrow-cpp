@@ -89,11 +89,17 @@ public:
     //     accepted preps would do to each other. A forecast never occupies more
     //     than one permit and never one it was not allowed to take.
     //   job_origin=true — a CLAIM/HINT read: a real job the bot is holding waits
-    //     on it, so it competes for the lane like an accepted prep (may take
-    //     the last lane permit, never exceeds the limit) and needs a free gate
-    //     permit NOW. Without this a hint read only ever started on an idle
-    //     lane, and under cold-heavy load the read the held job depended on
-    //     never began.
+    //     on it, so it competes for the LANE like an accepted prep (may take
+    //     the last lane permit, never exceeds the limit). Without this a hint
+    //     read only ever started on an idle lane, and under cold-heavy load
+    //     the read the held job depended on never began.
+    //   BOTH classes: never the loader gate's LAST permit. The gate is what an
+    //     accepted prep parks in after passing the Prep branch, and it is
+    //     shared by every family's cold read — a video DiT included. The job a
+    //     hint read serves is NOT accepted here; accepted work never waits
+    //     behind it. (A single-permit gate runs no warms at all, and the
+    //     welcome frame then omits hint/cold_model so the bot never holds a
+    //     job for that burrow.)
     //
     // The Prep branch keeps reading load_in_flight_ alone, so an accepted
     // job's own sdxl_load is never DEFERRED behind a warm at the lane; the slot

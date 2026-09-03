@@ -1741,6 +1741,10 @@ void ws_handle_claim(WSSession& session,
     }
 
     std::shared_ptr<foxburrow::Job> job;
+    // Set by the SDXL claim-time host-cache gate: a readiness hint may be
+    // registered under this job id here, and it is withdrawn at the ACCEPT
+    // point (past every refusal), never at the probe.
+    bool hint_burrow_taking_job = false;
     try {
         if (kind_str == "upscale") {
             if (image_bytes.empty())
@@ -1833,22 +1837,40 @@ void ws_handle_claim(WSSession& session,
                 if (auto entry = dispatcher.registry().find_checkpoint(p.model);
                     entry && entry->status == foxburrow::HashStatus::Ready) {
                     const bool cold_ok = get_or<bool>(q, "cold_ok", true);
-                    const bool refuse_cold = !cold_ok && dispatcher.cold_claim_refuse();
+                    // A single-permit loader gate runs no hint reads at all
+                    // (SchedulerDriver::try_begin_warm: never the gate's last
+                    // permit), so refusing cold there would hold the job for a
+                    // read that never starts; such a burrow does not advertise
+                    // cold_model/hint either (welcome.features below).
+                    const bool refuse_cold = !cold_ok && dispatcher.cold_claim_refuse()
+                        && foxburrow::model_loader_gate().permits() >= 2;
                     auto& warmer = dispatcher.host_warmer();
                     auto pr = warmer.probe_sdxl(*entry, /*kick=*/false);
                     using PK = foxburrow::HostWarmer::ProbeKind;
-                    // The job is being taken HERE: a readiness hint registered for
-                    // it on this burrow (the bot's, or the one a refused claim below
-                    // registered) has done its work — drop it now rather than at its
-                    // ttl, so it stops counting as drain demand the moment the job is
-                    // accepted. Idempotent with the bot's own cancel on Won.
-                    auto accept_warm = [&](std::shared_ptr<foxburrow::ModelBase> m) {
-                        held_master = std::move(m);
-                        (void)warmer.cancel_hint(job_id);
+                    // The hint registered for this job on this burrow (the
+                    // bot's, or one a refused claim below registered) is
+                    // dropped at the ACCEPT point — after every gate below has
+                    // passed — not here: a claim that probes Warm can still be
+                    // refused by feasibility, the capacity backstop or the
+                    // per-family ceiling, and a hint cancelled ahead of such a
+                    // refusal left the bot believing it live (no drain demand
+                    // here until its lease/3 refresh re-registered it).
+                    hint_burrow_taking_job = true;
+                    auto host_full = [&]() -> bool {   // true = refused (reply sent)
+                        spdlog::warn("[claim] job {} host_full: pool cannot admit '{}' ({} MiB) "
+                                     "beside the masters live jobs hold{}", job_id, p.model,
+                                     entry->size_bytes >> 20,
+                                     dispatcher.host_full_refuse() ? " — refusing" : " — accepting (host_full_refuse=false)");
+                        if (!dispatcher.host_full_refuse()) return false;
+                        err("host_full",
+                            "host pool cannot hold '" + p.model + "' beside the checkpoints "
+                            "running jobs hold on this burrow",
+                            /*retry_after_ms=*/5000);
+                        return true;
                     };
                     switch (pr.kind) {
                         case PK::Warm:
-                            accept_warm(std::move(pr.master));
+                            held_master = std::move(pr.master);
                             break;
                         case PK::Cold:
                         case PK::Loading:
@@ -1865,11 +1887,27 @@ void ws_handle_claim(WSSession& session,
                                 if (hk.state == "warm") {
                                     // Landed between the probe and the hint: take it.
                                     auto pr2 = warmer.probe_sdxl(*entry, /*kick=*/false);
-                                    if (pr2.kind == PK::Warm) { accept_warm(std::move(pr2.master)); break; }
+                                    if (pr2.kind == PK::Warm) { held_master = std::move(pr2.master); break; }
                                 }
+                                // The hint's own probe can answer what the first one
+                                // did not (a peer's reservation landed in between): a
+                                // read that CANNOT start here. A cold_model refusal
+                                // would tell the bot to wait on it and cool the pair
+                                // for an ETA nothing will meet. host_full takes the
+                                // HostFull policy below; a recent failure is accepted
+                                // so the prep fails with the real error class.
+                                if (hk.state == "host_full") { if (host_full()) return; break; }
+                                if (hk.state == "failed") break;
                                 const int eta = hk.eta_ms > 0 ? hk.eta_ms : pr.eta_ms;
                                 spdlog::info("[claim] job {} refused cold_model: '{}' not in host RAM "
                                              "(hint {}, eta {} ms)", job_id, p.model, hk.state, eta);
+                                // The registered hint is drain demand (demand_for) and
+                                // its read is now loading/pending: advertise both in
+                                // the next frame, as the WS hint handler does, instead
+                                // of at the heartbeat — the bot skips a burrow whose
+                                // frame shows the read, and the drain rule runs per
+                                // frame.
+                                dispatcher.fire_status_dirty();
                                 return err("cold_model",
                                     "checkpoint '" + p.model + "' is not in host RAM on this burrow ("
                                     + (pr.kind == PK::Loading ? "read in flight" : "read " + hk.state)
@@ -1878,15 +1916,7 @@ void ws_handle_claim(WSSession& session,
                             }
                             break;
                         case PK::HostFull:
-                            spdlog::warn("[claim] job {} host_full: pool cannot admit '{}' ({} MiB) "
-                                         "beside the masters live jobs hold{}", job_id, p.model,
-                                         entry->size_bytes >> 20,
-                                         dispatcher.host_full_refuse() ? " — refusing" : " — accepting (host_full_refuse=false)");
-                            if (dispatcher.host_full_refuse())
-                                return err("host_full",
-                                    "host pool cannot hold '" + p.model + "' beside the checkpoints "
-                                    "running jobs hold on this burrow",
-                                    /*retry_after_ms=*/5000);
+                            if (host_full()) return;
                             break;
                         case PK::FailedRecently:
                         case PK::Unsupported:
@@ -2106,6 +2136,13 @@ void ws_handle_claim(WSSession& session,
         std::const_pointer_cast<WSSession>(session.shared_from_this()),
         req_id);
     foxburrow::WorkQueue::instance().submit(job);
+    // The job is taken HERE. A readiness hint registered for it on this burrow
+    // (the bot's, or the one a refused claim registered) has done its work —
+    // drop it now rather than at its ttl, so it stops counting as drain demand
+    // the moment the job is accepted, and its unstarted read (if any) goes
+    // with it: the accepted prep reads at accepted class. Idempotent with the
+    // bot's own cancel on Won. Placed past every refusal above by construction.
+    if (hint_burrow_taking_job) (void)dispatcher.host_warmer().cancel_hint(job_id);
 
     nlohmann::json ok;
     ok["type"]          = "claim_ok";
@@ -2563,6 +2600,24 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // last applied map seq. Old bots ignore the key. warm_models above is
     // UNCHANGED — it stays the residency tier's source.
     out["host_cache"] = dispatcher.host_warmer().snapshot_json();
+    // A read that has LANDED is not loading, whatever the warmer's in-flight
+    // table still says in the window between the pool insert and the warm
+    // thread's unwind (the insert hook retires it first, but a frame built off
+    // any other wake can land inside that window). The bot skips a burrow that
+    // is "reading" a model regardless of its warm advert, so one inconsistent
+    // frame costs it the very burrow the job waited for: warm_models — the
+    // clean bags collected above — is authoritative here.
+    if (auto lit = out["host_cache"].find("loading");
+        lit != out["host_cache"].end() && lit->is_array() && !sdxl_clean_stems.empty()) {
+        const std::unordered_set<std::string> clean(sdxl_clean_stems.begin(), sdxl_clean_stems.end());
+        nlohmann::json kept = nlohmann::json::array();
+        for (auto& e : *lit) {
+            const auto m = e.find("model");
+            if (m != e.end() && m->is_string() && clean.count(m->get<std::string>())) continue;
+            kept.push_back(std::move(e));
+        }
+        *lit = std::move(kept);
+    }
     // Per-(card, model) readiness — owner directive 5. See build_readiness_json.
     // Derived from the SAME openings evaluation slots_v2 used above.
     out["readiness"] = build_readiness_json(frame_openings, clean_unet_payload);
@@ -4384,9 +4439,24 @@ void handle_one_request(
                         // this set instead of provoking unknown_command. An
                         // older daemon has no `features`; the bot then sends
                         // no cache_map/hint and never sets cold_ok.
-                        welcome["features"] = nlohmann::json::array({
-                            "cache_map", "hint", "cold_model", "host_full",
-                            "host_cache", "readiness"});
+                        {
+                            nlohmann::json feats = nlohmann::json::array(
+                                {"cache_map", "host_full", "host_cache", "readiness"});
+                            // hint / cold_model only where a hint read can
+                            // actually START: a warm never takes the loader
+                            // gate's last permit (accepted work never waits
+                            // behind a read for a job this burrow has not
+                            // accepted), so a single-permit gate runs none —
+                            // and a bot holding a job for such a burrow would
+                            // wait out its whole force backstop for nothing.
+                            // The cache map is still honoured as an eviction
+                            // ORDER there; it just never prefetches.
+                            if (foxburrow::model_loader_gate().permits() >= 2) {
+                                feats.push_back("hint");
+                                feats.push_back("cold_model");
+                            }
+                            welcome["features"] = std::move(feats);
+                        }
                         // job_kinds / ops_available / models_available /
                         // pixel_limits — the bot's OnWelcomeFrame reads these
                         // to set its JobKind* flags + pixel ceilings. The

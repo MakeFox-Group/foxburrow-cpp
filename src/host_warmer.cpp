@@ -123,16 +123,16 @@ void HostWarmer::queue_front_(const std::string& stem, const std::string& reason
 HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
                                             const std::vector<MapEntry>& ranked) {
     MapAck ack;
-    std::vector<std::string> order;
+    std::vector<std::string> order, prefetch;
     std::unordered_map<std::string, int> rank, weight;
     order.reserve(ranked.size());
+    prefetch.reserve(ranked.size());
     // Resolve outside mu_: the registry has its own lock and must never be
     // taken under ours (pool mu_ -> warmer mu_ is the only order this class
     // participates in, and the registry is taken under neither).
     for (const auto& e : ranked) {
         auto entry = disp_.registry().find_checkpoint(e.stem);
-        if (!entry || entry->status != HashStatus::Ready
-            || family_of(entry->kind) != ModelFamily::SDXL) {
+        if (!entry || entry->status != HashStatus::Ready) {
             // Not hashed yet is not "ignored forever": ask the hasher to get
             // to it, and the bot's next map (lease/3 later) finds it Ready.
             if (entry && (entry->status == HashStatus::Pending
@@ -145,6 +145,11 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
         rank[entry->name]   = static_cast<int>(order.size()) + 1;
         weight[entry->name] = e.weight;
         order.push_back(entry->name);
+        // PREFETCH IS SDXL-ONLY. Every other family's masters are built in-lane
+        // (set_hint answers "unsupported" for exactly this reason), so a non-SDXL
+        // stem here is a retention RANK and nothing else: queued for a warm it
+        // would take the pump's not-SDXL arm, stamp failed_ and churn every tick.
+        if (family_of(entry->kind) == ModelFamily::SDXL) prefetch.push_back(entry->name);
         ++ack.accepted;
     }
     {
@@ -153,6 +158,7 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
         map_ttl_ms_ = ttl_ms;
         map_at_     = std::chrono::steady_clock::now();
         map_order_  = std::move(order);
+        prefetch_   = std::move(prefetch);
         rank_of_    = std::move(rank);
         weight_of_  = std::move(weight);
         map_unknown_.clear();   // a fresh map may name stems the registry has since learned
@@ -318,8 +324,10 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
     // wanted masters into a spurious HostFull for every unmapped model. Only
     // the MAP prefetch in pump() protects the wanted set (a forecast must not
     // evict what the bot values more than the thing it prefetches). A pool
-    // that cannot hold this beside live jobs' masters answers HostFull and the
-    // claim gate turns that into a routed-around refusal.
+    // that cannot hold this beside live jobs' masters answers HostFull, which
+    // means only "no read can START here". The claim gate ACCEPTS anyway
+    // (owner ruling 2026-09-03) and the job's own prep makes room for its bag;
+    // the hint ack still reports host_full as INFORMATION for the bot's policy.
     const bool fits = pool.can_admit(bytes, {});
     if (!fits) { pr.kind = ProbeKind::HostFull; return pr; }
     {
@@ -351,9 +359,11 @@ void HostWarmer::pump() {
     {
         std::lock_guard lk(mu_);
         // IDLE FAST PATH: this runs once per scheduler tick (~20 ms). With
-        // nothing queued and no live map there is nothing to start, so do not
-        // take the pool mutex for the entry snapshot below every tick.
-        if (pending_.empty() && !map_fresh_locked_()) return;
+        // nothing queued and no live PREFETCH list there is nothing to start,
+        // so do not take the pool mutex for the entry snapshot below every
+        // tick. A fresh map whose entries are all video stems (a video-only
+        // host) is a rank list, not a prefetch list: it starts nothing here.
+        if (pending_.empty() && (prefetch_.empty() || !map_fresh_locked_())) return;
         // ONE RUNNER. Four thread classes call this (scheduler tick, the WS
         // thread's map/hint frames, producer threads via the insert hook, a
         // refused claim's kick) and mu_ is released between the candidate
@@ -421,7 +431,7 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
             for (const auto& p : pending_)
                 if (!inflight_.count(p.stem)) cands.push_back(p);
             if (map_fresh_locked_()) {
-                for (const auto& s : map_order_) {
+                for (const auto& s : prefetch_) {
                     if (warm_labels.count(s) || inflight_.count(s) || failed_recently_locked_(s)
                         || map_unknown_.count(s)) continue;
                     bool queued = false;

@@ -70,8 +70,11 @@ public:
     // ---- cache map (bot -> burrow, leased) ----------------------------------
     struct MapEntry { std::string stem; int weight = 0; };
     struct MapAck   { int accepted = 0; int ignored = 0; };
-    // Replaces the previous map wholesale. Entries that are not a Ready SDXL
-    // checkpoint in this registry are counted `ignored`. Kicks pump().
+    // Replaces the previous map wholesale. Entries that are not a Ready checkpoint in
+    // this registry are counted `ignored`. A Ready entry of ANY family is accepted as an
+    // EVICTION RANK (wanted_rank, installed on every pool); only an SDXL entry joins the
+    // PREFETCH list, because no other family has a host-only load path to warm through.
+    // Kicks pump().
     MapAck set_cache_map(std::uint64_t seq, int ttl_ms, const std::vector<MapEntry>& ranked);
     // 0 = not wanted (or the lease lapsed); else the rank, 1 = most wanted.
     // Installed on the SDXL checkpoint pool. Takes only mu_ — never the pool's.
@@ -163,7 +166,8 @@ private:
     std::uint64_t map_seq_ = 0;
     int           map_ttl_ms_ = 0;
     std::chrono::steady_clock::time_point map_at_{};
-    std::vector<std::string>              map_order_;   // canonical stems, best first
+    std::vector<std::string>              map_order_;   // canonical stems, best first (ALL families)
+    std::vector<std::string>              prefetch_;    // the SDXL subset of map_order_, same order
     std::unordered_map<std::string, int>  rank_of_;     // stem -> rank (1 = best)
     std::unordered_map<std::string, int>  weight_of_;
 

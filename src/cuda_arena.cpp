@@ -1280,6 +1280,30 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
     std::unique_lock<std::mutex> lk(mu_);
     for (auto& r : rings_) {
         if (r.key() != key) continue;
+        // NEVER ADOPT A SHALLOWER RING (audit r5). Entry reuse distance is
+        // the ring's OWN depth (begin_block indexes block % depth) and the
+        // caller's in-flight window is the depth it asked for (lookahead+1):
+        // fewer entries than the window lets a fill overwrite an entry the
+        // forward pass is still reading — torn weights / NaN, no crash, the
+        // black-frame class. Reachable only through an ownerless leftover: a
+        // live owner always asks with the depth it carved, but the
+        // prefetcher dtor's timeout arm deliberately keeps rings a wedged
+        // copy stream may still be writing, and the successor's
+        // headroom-derived depth is LIKELY larger (the eviction that killed
+        // the owner freed bytes). Releasing the leftover here would re-open
+        // the unmap-under-write class the keep exists to close, so REFUSE
+        // instead: the caller streams from the bands (correct, slower), and
+        // the leftover stands until a depth<= successor adopts it or the
+        // process restarts. An oversized ENTRY ask needs no twin guard —
+        // bump() returns nullopt for a block that outgrows its entry and
+        // that region falls back to a band.
+        if (r.depth() < depth) {
+            spdlog::warn("[fb-ring] dev={} key=0x{:x} exists at depth {} < "
+                         "requested {} — NOT adopted (ownerless leftover); "
+                         "caller falls back to band streaming",
+                         device_, key, r.depth(), depth);
+            return false;
+        }
         // Idempotent, but adopt a tenant if this call supplies one and the ring
         // is still anonymous. The ring is claimed lazily on the first block,
         // which can happen before the owner has a name to give.
@@ -2845,7 +2869,12 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
             // future vacate fence into the total-failure keep-slot arm
             // (slots never vacate again for the process life). A healthy
             // event lost to a transient failure costs one cheap re-create.
+            // Clear the sticky error a failing destroy latches, like every
+            // other failure arm here — a later unrelated
+            // cudaGetLastError()-style check on this thread (torch's
+            // post-launch ones included) must not inherit it.
             (void)cudaEventDestroy(e);
+            cudaGetLastError();
             ++failed;
             continue;
         }
@@ -2882,6 +2911,17 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
 // slot cold-reloads if the device somehow survives), and only abandon()
 // reclaims them. Handles of an errored fence are dropped, never pooled —
 // they live on the dying context.
+//
+// ACCEPTED RESIDUAL (audit r5 LOW): this arm does not FEED abandon. The
+// D51 wire in main.cpp polls poisoned_bytes(), which only drain_pending's
+// errored deferred-free arm bumps — bumping it here would double-count
+// the same granules the space already reports as quarantined (the stats
+// view sums both), and go_offline deserves exactly one evidence class per
+// byte. A death whose ONLY errored events are vacate fences therefore
+// quarantines bytes that stay withheld until a lane fault or a
+// deferred-free error lands the announcement — safe meanwhile (nothing
+// can unmap them and the card is faulting anyway), just not
+// self-cleaning. Wiring this arm into the announcement is an owner call.
 void Arena::sweep_slot_fences_locked_() noexcept {
     if (slot_fences_.empty()) return;
     for (auto it = slot_fences_.begin(); it != slot_fences_.end(); ) {
@@ -2898,8 +2938,9 @@ void Arena::sweep_slot_fences_locked_() noexcept {
             cudaGetLastError();
             spdlog::error("[fb-slot] dev={} vacate-fence event errored ({}) "
                           "for span base {:#x} — span QUARANTINED: bytes "
-                          "withheld from reuse (context dying; abandon "
-                          "reclaims the state)",
+                          "withheld until an abandon that only a "
+                          "deferred-free error or restart triggers (this "
+                          "signal does not tear the device down itself)",
                           device_, cudaGetErrorName(st), it->first);
             errored = true;
             f.events.clear();   // handles die with the context; never pooled
@@ -3188,7 +3229,9 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
                 // for THIS path silently turns every deferred free into an
                 // immediate one (outstanding==0 → release_immediate) — the
                 // stream fence the torn-weights class is held shut by.
+                // Failing destroy latches the sticky error: clear it.
                 (void)cudaEventDestroy(e);
+                cudaGetLastError();
                 continue;
             }
             pending_events_[s].emplace_back(e, base);

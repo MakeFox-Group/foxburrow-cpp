@@ -106,7 +106,9 @@ BlockPrefetcher::~BlockPrefetcher() {
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
         }
-        if (e != nullptr) (void)cudaEventDestroy(e);
+        // A failing destroy latches the thread's sticky error — clear it,
+        // like every other failure arm in this dtor.
+        if (e != nullptr) { (void)cudaEventDestroy(e); cudaGetLastError(); }
         if (prev >= 0 && prev != want && cudaSetDevice(prev) != cudaSuccess)
             cudaGetLastError();
         if (timed_out) {
@@ -427,11 +429,20 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
                 // entitled to take it (plan section 0.3) -- so asking again is
                 // what makes that safe. ensure_ring is idempotent: when the ring
                 // is still there this is a lock and a scan over a few entries.
-                (void)arena->ensure_ring(lay.hash,
-                                         static_cast<std::uint32_t>(lookahead_ + 1),
-                                         it->second, tenant_);
-                arena->begin_ring_block(lay.hash, block_seq_);
-                _ring.a = arena;
+                //
+                // GATED on the result (audit r5): a refused ensure — no room
+                // to re-carve, or a shallower ownerless leftover holds the
+                // key — must not be followed by begin_ring_block, which finds
+                // rings by KEY alone and would happily start filling the
+                // mismatched leftover (entry reuse inside the in-flight
+                // window: torn weights). No ring scope sends this block to
+                // the bands, the documented safe direction.
+                if (arena->ensure_ring(lay.hash,
+                                       static_cast<std::uint32_t>(lookahead_ + 1),
+                                       it->second, tenant_)) {
+                    arena->begin_ring_block(lay.hash, block_seq_);
+                    _ring.a = arena;
+                }
             }
         }
     }

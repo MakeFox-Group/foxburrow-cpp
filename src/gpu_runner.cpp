@@ -1297,14 +1297,19 @@ void GpuRunner::loop() {
             // peer jobs, dropped 0 MiB, and the post-torch retry failed on
             // 5 MiB. Those go straight to the requeue/reassign exit below.
             if (!recovered && !cancelled_in_retry && cls_oom && cls_byte_gate) {
-                // The tag sits at the END of the message; print the tail so
-                // the line proves its own verdict.
-                const std::string m = e.what();
+                // HEAD plus the tag, never the tail: the arena's refusal is a
+                // c10::Error whose what() carries the full backtrace AFTER
+                // the tag, so "the last 220 chars" was 220 chars of frame
+                // lines and the one useful part (the head, with the reason)
+                // was dropped. The last failure's text, not the first's.
+                const std::string& m = cls_msg;
+                const auto tagp = m.find("[fb-class=");
                 spdlog::warn("[gpu-{}] OOM was a BYTE-GATE refusal (card had "
                              "the bytes) — torch terminal SKIPPED, "
-                             "re-queueing instead: ...{}",
-                             lane_.index(),
-                             m.size() > 220 ? m.substr(m.size() - 220) : m);
+                             "re-queueing instead: {}{} {}",
+                             lane_.index(), m.substr(0, 220),
+                             m.size() > 220 ? "..." : "",
+                             tagp != std::string::npos ? m.substr(tagp, 24) : "");
             }
             if (!recovered && !cancelled_in_retry && cls_oom && !cls_byte_gate) {
                 auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);

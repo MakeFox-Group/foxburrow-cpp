@@ -1266,7 +1266,13 @@ private:
     struct VacateGuard {
         std::uintptr_t lo = 0, hi = 0;   // granule-aligned cover
         bool           fenced = false;
-        std::int64_t   vacated_ms = 0;   // steady_ms_() at vacate
+        std::int64_t   vacated_ms = 0;   // steady_ms_() at vacate (refreshed on re-vacate)
+        // steady_ms_() when this guard FIRST became fenced. NOT refreshed by
+        // the union arm (a re-vacated base refreshes vacated_ms for the unmap
+        // audit), so a fence whose events never fire ages honestly and the
+        // fence_blocked classification's age ceiling cannot be kept "young"
+        // forever by churn at the same base (round-7 audit).
+        std::int64_t   first_fenced_ms = -1;
         std::string    label;            // opaque tag from the arena (tenant)
         std::uint64_t  audit_hits = 0;   // unmap-audit occurrences (rate limit)
     };
@@ -1293,6 +1299,11 @@ private:
     // steady-clock ms of that failure so its age is printed with it.
     std::atomic<std::uint64_t> last_drv_fail_packed_{0};
     std::atomic<std::int64_t>  last_drv_fail_ms_{-1};
+    // A REAL seqlock over the pair: the writer takes seq odd, stores both,
+    // takes it even; the reader accepts only an even, unchanged seq. The
+    // packed/ms/packed read could not see a writer that had stored ms but
+    // not yet packed (round-7 audit).
+    std::atomic<std::uint64_t> last_drv_fail_seq_{0};
     void note_drv_fail_(DrvCall call, CUresult rc, std::uintptr_t va,
                         std::size_t gi, const char* provenance) noexcept;
     static const char* drv_call_name_(DrvCall c) noexcept;
@@ -1314,8 +1325,12 @@ private:
     // excluded them too — and receives the steady-clock ms of the YOUNGEST
     // fenced guard that contributed, so a leaked fence that never lifts
     // cannot classify every refusal on the card as fence_blocked forever.
+    // max_age_ms < 0: no age filter (the census). Otherwise only guards
+    // whose first_fenced_ms is within max_age_ms of now contribute, PER
+    // GUARD — a max-over-all-guards ceiling let one fresh fence keep a
+    // leaked one's bytes classified fence_blocked forever (round-7 audit).
     std::size_t fenced_idle_locked_(std::uintptr_t ex_lo, std::uintptr_t ex_hi,
-                                    std::int64_t* youngest_ms) const noexcept;
+                                    std::int64_t max_age_ms) const noexcept;
     // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:
     // 0 guards ⇒ no mu_ taken per cuMemUnmap. Mirrors vacate_guards_.size().
     std::atomic<std::size_t> vacate_guard_count_{0};

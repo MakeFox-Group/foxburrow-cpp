@@ -151,6 +151,9 @@ inline ErrorClass classify_error(const std::string& s) {
     // job at the first small burrow before the big one ever saw it.)
     if (s.find("exceeds max_output_edge") != std::string::npos) return ErrorClass::OutOfMemoryHard;
     if (s.find("co-residency") != std::string::npos)      return ErrorClass::Capacity;
+    // A card whose CUDA context died mid-job: the burrow bounces the job as
+    // capacity with its true cause named, so the bot re-routes it whole.
+    if (s.find("context died") != std::string::npos)      return ErrorClass::Capacity;
     // Whole-DAG ACCEPT refusals ("accept: cold_infeasible" and friends) are
     // ROUTING information: this burrow cannot seat the family right now (or,
     // under load, ever) -- another burrow or a later moment can. Left

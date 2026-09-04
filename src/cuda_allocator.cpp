@@ -678,6 +678,16 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     out = a->allocate(n, lt, current_lane());
                     if (out.fail == VmmSpace::Fail::ok)
                         return wrap_serve(a, dev, lt, *out.span, n);
+                    // A card that died BETWEEN the first ask and this retry
+                    // returns poisoned here, and the single check above the
+                    // ladder never saw it: it was minted as "CUDA out of
+                    // memory" (byte-gate), the runner ran the whole recovery
+                    // block against a dead context, and cls_dead could not
+                    // match it (round-7 audit).
+                    if (out.fail == VmmSpace::Fail::poisoned)
+                        TORCH_CHECK(false, "fb: device ", dev,
+                                    " memory is poisoned (dying context) — job "
+                                    "must reroute, device is going offline");
                 }
                 // Deadline-bounded blocking settle for big asks: the last
                 // rung before failing a user's job. Arena::settle_wait/
@@ -687,6 +697,10 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     if (const std::size_t waited = a->settle_wait_all();
                         waited > 0) {
                         out = a->allocate(n, lt, current_lane());
+                        if (out.fail == VmmSpace::Fail::poisoned)   // same as above
+                            TORCH_CHECK(false, "fb: device ", dev,
+                                        " memory is poisoned (dying context) — job "
+                                        "must reroute, device is going offline");
                         if (out.fail == VmmSpace::Fail::ok) {
                             spdlog::info("[settle-rescue] dev={} lane={} {} "
                                          "MiB served after waiting out {} MiB "

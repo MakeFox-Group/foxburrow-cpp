@@ -2164,7 +2164,7 @@ void ws_handle_claim(WSSession& session,
             const auto kr = nr.fetch_add(1, std::memory_order_relaxed);
             if (kr < 32 || (kr & 0x3Fu) == 0)
                 spdlog::warn("[claim] REFUSED code=superseded-race job={} — "
-                             "a concurrent claim committed a higher epoch first "
+                             "a concurrent claim committed an equal-or-higher epoch first "
                              "(occurrence {})", job_id, kr + 1);
             nlohmann::json e;
             e["type"]    = "claim_error";

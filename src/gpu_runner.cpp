@@ -1059,12 +1059,21 @@ void GpuRunner::loop() {
             // "memory is poisoned (dying context)"). Not an OOM by text, so
             // it skipped the OOM recovery and the local re-queue and failed
             // the whole job as Retryable — a visible user error for a card
-            // that main.cpp is already taking offline, where the mid-ladder
-            // poisoned exits re-queued locally. Routed to the re-queue below.
+            // that main.cpp is already taking offline. (Every poisoned exit,
+            // entry guard and mid-ladder alike, reaches the same shim throw;
+            // none re-queued before this.) Routed to the CAPACITY BOUNCE
+            // below — never a local re-queue, see the branch there.
             auto is_dead_card = [](const std::string& m) {
                 return m.find("memory is poisoned (dying context)") != std::string::npos;
             };
             bool cls_dead = is_dead_card(cls_msg);
+            // Was the ORIGINAL failure an OOM? The re-queue below must not
+            // hinge on the LAST failure's class: a post-torch retry that dies
+            // with a device fault flips cls_oom false, and gating the re-queue
+            // on it alone terminalised a job that was one re-queue from
+            // succeeding on a sibling card (round-7 audit). The offline gate
+            // still reads cls_msg, so the bricked card is not re-picked.
+            const bool oom_origin = cls_oom;
             if (is_oom(e)) {
                 // THE INVENTORY (owner-requested): every OOM prints what is
                 // actually on the card — named components with sizes, the
@@ -1536,8 +1545,16 @@ void GpuRunner::loop() {
                 // the bot, exactly as before. Jobs (atomic) have no pool to return to.
                 bool requeued = false;
                 std::string fail_msg = cls_msg;
-                if (cls_oom || cls_dead) {
-                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                if (oom_origin || cls_oom || cls_dead) {
+                    // A DEAD CARD'S STAGE IS NEVER RE-QUEUED LOCALLY. Its
+                    // cached inputs are tensors on the dying device, and
+                    // take_or_cached on the next card synchronises that
+                    // device's stream to migrate them — a sticky fault on a
+                    // HEALTHY card, which the offline gate then bricks too
+                    // (round-7 audit). It bounces as capacity below, so the
+                    // bot re-routes the whole job with fresh inputs.
+                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
+                        sp && !cls_dead) {
                         // Every stage caches its consumed inputs (take_or_cached), so a
                         // re-queue to ANOTHER card is always safe — the cache migrates
                         // via a host round-trip (pageable; no P2P on the fleet, and
@@ -1563,9 +1580,15 @@ void GpuRunner::loop() {
                     // "reject, never lose the work" rule applied to the OOM path — the
                     // co-residency deaths (run228/230) become reassignments.
                     if (!requeued)
-                        fail_msg = "capacity: card could not seat this stage now "
-                                   "(transient co-residency/fragmentation) — reassign "
-                                   "to another burrow";
+                        fail_msg = cls_dead
+                            // Distinct wording, same Capacity class (events.hpp
+                            // matches "context died"): the bot re-routes, and
+                            // the operator reads the true cause, not fragmentation.
+                            ? "capacity: this card's CUDA context died (arena "
+                              "abandoned) — reassign to another burrow"
+                            : "capacity: card could not seat this stage now "
+                              "(transient co-residency/fragmentation) — reassign "
+                              "to another burrow";
                 }
                 if (!requeued) {
                     if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {

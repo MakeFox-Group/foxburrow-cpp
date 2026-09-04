@@ -6,8 +6,10 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
@@ -35,8 +37,12 @@ struct SharedModuleEvents {
     std::uint64_t write_epoch = 0;   // exclusive acquires — see writer_epoch()
 };
 std::unordered_map<void*, SharedModuleEvents>& shared_ev_map() {
-    static std::unordered_map<void*, SharedModuleEvents> m;
-    return m;
+    // LEAKED ON PURPOSE, like the quarantine below: a function-local static
+    // is destroyed at exit, and destroying a dead device's CUDAEvent there
+    // (CUDAGuard on a poisoned context) turns a clean shutdown into a
+    // terminate + core on every restart of a host that saw a card die.
+    static auto* m = new std::unordered_map<void*, SharedModuleEvents>();
+    return *m;
 }
 
 // The ONE way into the map (D56). The raw-pointer key alone had two
@@ -49,41 +55,74 @@ std::unordered_map<void*, SharedModuleEvents>& shared_ev_map() {
 // keeps the map proportional to LIVE components; active>0 slots are never
 // swept (a guard holds its mutex alive, so a live guard's owner cannot be
 // expired — the test is belt and braces). Caller holds shared_ev_mu().
-// ONCE A CONTEXT HAS BEEN SEEN DYING, EVENTS ARE QUARANTINED, NOT DESTROYED.
-// ~c10::cuda::CUDAEvent is noexcept and opens a CUDAGuard (exchangeDevice →
-// C10_CUDA_CHECK) before cudaEventDestroy; on a poisoned context that guard
-// can throw, and a throw inside a noexcept destructor is std::terminate no
-// matter what try/catch surrounds the caller. Every event-destroying site in
-// this file (the sweep, the ABA reset, writer_ev replacement, reader_evs
-// clear, the prune) therefore parks its events here instead once
-// g_ctx_poisoned is set, and they leak with the context by contract — the
-// abandon path owns what happens next. Guarded by shared_ev_mu().
-std::atomic<bool> g_ctx_poisoned{false};
+// ONCE A DEVICE'S CONTEXT HAS BEEN SEEN DYING, ITS EVENTS ARE QUARANTINED,
+// NOT DESTROYED. ~c10::cuda::CUDAEvent is noexcept and opens a CUDAGuard
+// (exchangeDevice → C10_CUDA_CHECK) before cudaEventDestroy; on a poisoned
+// context that guard can throw, and a throw inside a noexcept destructor is
+// std::terminate no matter what try/catch surrounds the caller. Every
+// event-destroying site in this file therefore parks an event whose device
+// is poisoned instead of destroying it, and parked events leak with the
+// context by contract — the abandon path owns what happens next.
+//
+// PER DEVICE, NOT PROCESS-WIDE (round-7 audit): a single global flag made
+// every HEALTHY card leak one event per module release for the rest of the
+// process once any card died, and a plain bad_alloc latched it with no CUDA
+// fault at all. The poison is keyed by the event's own device_index(), so a
+// dead card 1 changes nothing for card 0. LATCHED AT EVERY DETECTION SITE:
+// fence_release's record, fence_acquire's guard/block, publish_writer_
+// fence — the first form set it in fence_release only, and a context that
+// died at acquire had its events destroyed by the very next sweep.
+//
+// All quarantine access is under shared_ev_mu() — including the
+// record-failure path, which the first form ran unlocked.
+constexpr int kGuardMaxDevices = 64;
+std::array<std::atomic<bool>, kGuardMaxDevices> g_dev_poisoned{};
+bool dev_poisoned(int dev) noexcept {
+    return dev >= 0 && dev < kGuardMaxDevices &&
+           g_dev_poisoned[static_cast<std::size_t>(dev)].load(std::memory_order_acquire);
+}
+void poison_dev(int dev) noexcept {
+    if (dev >= 0 && dev < kGuardMaxDevices)
+        g_dev_poisoned[static_cast<std::size_t>(dev)].store(true, std::memory_order_release);
+}
+// Is this exception a sign of a dying context, or just a host allocation
+// failure? Only the former poisons; a bad_alloc on a healthy fleet must not
+// turn the process into a permanent event leaker.
+bool current_exception_is_bad_alloc() noexcept {
+    try { throw; }
+    catch (const std::bad_alloc&) { return true; }
+    catch (...) { return false; }
+}
 std::vector<std::shared_ptr<c10::cuda::CUDAEvent>>& quarantined_events() {
     static auto* q = new std::vector<std::shared_ptr<c10::cuda::CUDAEvent>>();
     return *q;
 }
+// Caller holds shared_ev_mu(). A non-poisoned event is left INTACT in the
+// caller's handle (no move happens), so the caller's ordinary destruction
+// runs exactly as before; a poisoned one is moved into the quarantine.
 void park_event(std::shared_ptr<c10::cuda::CUDAEvent>&& e) {
     if (!e) return;
-    if (g_ctx_poisoned.load(std::memory_order_acquire))
+    if (dev_poisoned(static_cast<int>(e->device_index())))
         quarantined_events().push_back(std::move(e));
-    // else: ordinary destruction on a healthy context
 }
 void park_events(std::vector<std::shared_ptr<c10::cuda::CUDAEvent>>& evs) {
-    if (g_ctx_poisoned.load(std::memory_order_acquire))
-        for (auto& e : evs) if (e) quarantined_events().push_back(std::move(e));
+    for (auto& e : evs) park_event(std::move(e));
     evs.clear();
 }
 
 SharedModuleEvents& slot_for(const std::shared_ptr<std::shared_mutex>& mu) {
     auto& m = shared_ev_map();
-    // No sweep once poisoned: the erase destroys events (see park_event).
-    if (m.size() > 64 && !g_ctx_poisoned.load(std::memory_order_acquire)) {
+    // The sweep PARKS before it erases, so it keeps running after a card
+    // dies (the first form disabled it, and the map grew without bound).
+    if (m.size() > 64) {
         for (auto it = m.begin(); it != m.end(); ) {
-            if (it->second.owner.expired() && it->second.active == 0)
+            if (it->second.owner.expired() && it->second.active == 0) {
+                park_event(std::move(it->second.writer_ev));
+                park_events(it->second.reader_evs);
                 it = m.erase(it);
-            else
+            } else {
                 ++it;
+            }
         }
     }
     auto& slot = m[mu.get()];
@@ -124,27 +163,49 @@ void fence_acquire(const std::shared_ptr<std::shared_mutex>& mu,
         }
     }
     if (!wait_on.empty()) {
-        c10::cuda::CUDAGuard g(dev);
-        auto s = c10::cuda::getCurrentCUDAStream(dev.index());
-        for (auto& e : wait_on) e->block(s);
+        // A DETECTION SITE. A context that dies here (the guard or a wait
+        // throws) must latch the poison before anything unwinds, or the
+        // next sweep destroys this device's events and terminates. The
+        // locals holding copies are parked under the lock before rethrow so
+        // no last reference dies on the way out.
+        try {
+            c10::cuda::CUDAGuard g(dev);
+            auto s = c10::cuda::getCurrentCUDAStream(dev.index());
+            for (auto& e : wait_on) if (e) e->block(s);
+        } catch (...) {
+            if (!current_exception_is_bad_alloc()) poison_dev(dev.index());
+            { std::lock_guard lk(shared_ev_mu());
+              park_events(wait_on); park_events(readers); }
+            throw;
+        }
     }
     if (exclusive) {
         std::lock_guard lk(shared_ev_mu());
         auto& slot = slot_for(mu);
-        // Drop exactly the readers we waited on; any that arrived meanwhile
-        // are a peer's problem under the lock the caller now holds exclusively
-        // (none can — the caller holds the shared_mutex exclusively).
+        // Drop exactly the readers we waited on (none can arrive meanwhile:
+        // the caller holds the shared_mutex exclusively). MOVED OUT and
+        // parked, never erased in place: the slot's reference is dropped
+        // here, and the locals below held the last one — on a device that
+        // died between block() and here, their destruction was the
+        // unguardable ~CUDAEvent (round-7 audit).
         auto& evs = slot.reader_evs;
-        evs.erase(std::remove_if(evs.begin(), evs.end(),
-                      [&](const std::shared_ptr<c10::cuda::CUDAEvent>& e) {
-                          for (const auto& r : readers) if (r == e) return true;
-                          return false;
-                      }),
-                  evs.end());
+        std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> matched, rest;
+        for (auto& e : evs) {
+            bool hit = false;
+            for (const auto& r : readers) if (r == e) { hit = true; break; }
+            (hit ? matched : rest).push_back(std::move(e));
+        }
+        evs.swap(rest);
+        park_events(matched);
         // Mutation intent: invalidate any weight-hash stamp taken before
         // this writer's changes. Bumped once the fence is HELD so an aborted
         // acquire cannot invalidate a stamp for a write that never happened.
         ++slot.write_epoch;
+        park_events(readers);
+        park_events(wait_on);
+    } else {
+        std::lock_guard lk(shared_ev_mu());
+        park_events(wait_on);
     }
 }
 
@@ -172,8 +233,14 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
         // (see park_event). The log is itself a throw site (fmt, sinks),
         // so it sits behind its own guard and is rate-limited — one dying
         // card produced one line per guard release, hundreds in a second.
-        g_ctx_poisoned.store(true, std::memory_order_release);
-        park_event(std::move(ev));   // half-constructed: park, never destroy
+        // Poison THIS device only, and only for a CUDA fault — a bad_alloc
+        // here is a host problem. The park is under the lock the
+        // quarantine is documented as guarded by (the first form ran it
+        // unlocked beside a locked parker on another lane: two push_backs
+        // on one vector).
+        if (!current_exception_is_bad_alloc()) poison_dev(dev.index());
+        { std::lock_guard lk(shared_ev_mu());
+          park_event(std::move(ev)); }   // half-constructed: park, never destroy
         static std::atomic<std::uint64_t> n{0};
         const auto k = n.fetch_add(1, std::memory_order_relaxed);
         if (k < 8 || (k & 0xFFu) == 0) {
@@ -191,6 +258,11 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
     // CUDAGuard on a possibly-dead context. One catch(...) over the whole
     // tail is what actually enforces MUST NOT THROW for the three noexcept
     // callers (~SharedModuleGuard, ~LoraScope, LoraScope::operator=).
+    // `keep` lives OUTSIDE the try so the catch can park what it holds: a
+    // push_back that threw mid-prune left the not-done events it already
+    // owned to die at scope exit, on a context the catch had just declared
+    // poisoned (round-7 audit).
+    std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> keep;
     try {
     std::lock_guard lk(shared_ev_mu());
     auto& slot = slot_for(mu);
@@ -222,7 +294,7 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
     // Finished (or unqueryable — a dying context) events leave the list;
     // on a poisoned context they are PARKED rather than destroyed, because
     // ~CUDAEvent's own CUDAGuard is the one throw no catch here can reach.
-    std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> keep;
+    keep.clear();
     keep.reserve(evs.size() + 1);
     for (auto& e : evs) {
         bool done = true;
@@ -236,8 +308,15 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
         // Nothing may escape a noexcept caller. The fence for this release
         // is lost, which on a healthy context costs a future writer one
         // missed wait (bounded by the stream ordering the caller already
-        // has) and on a dying context costs nothing.
-        g_ctx_poisoned.store(true, std::memory_order_release);
+        // has) and on a dying context costs nothing. Only a CUDA fault
+        // poisons; a bad_alloc is a host problem. `ev` and `keep` may still
+        // own created events — parked under the lock, never destroyed here.
+        if (!current_exception_is_bad_alloc()) poison_dev(dev.index());
+        try {
+            std::lock_guard lk(shared_ev_mu());
+            park_event(std::move(ev));
+            park_events(keep);
+        } catch (...) {}
     }
 }
 
@@ -285,10 +364,16 @@ SharedModuleGuard::~SharedModuleGuard() {
     // The WHOLE body is guarded: fence_release enforces its own contract,
     // but slot_for below can throw (map growth) and its sweep destroys
     // events. A destructor is noexcept; nothing may leave it.
+    // The count FIRST, in its own guard: a bad_alloc from slot_for's map
+    // growth after fence_release would otherwise skip the decrement and pin
+    // the slot against the sweep forever — the leak the constructor's
+    // catch was added to close, in the other direction.
     try {
-        fence_release(mu_, dev_, mode_ == Mode::Exclusive);
         std::lock_guard lk(shared_ev_mu());
         --slot_for(mu_).active;
+    } catch (...) {}
+    try {
+        fence_release(mu_, dev_, mode_ == Mode::Exclusive);
     } catch (...) {}
 }
 
@@ -311,29 +396,47 @@ void publish_writer_fence(const std::shared_ptr<std::shared_mutex>& mu,
     // re-record. Each retry strictly extends the chain, so no live fence is
     // ever dropped; convergence is immediate in practice (two publishers on
     // one module is already rare).
-    c10::cuda::CUDAGuard g(dev);
-    auto s = c10::cuda::getCurrentCUDAStream(dev.index());
+    // A DETECTION SITE (round-7 audit): a context that dies inside the
+    // query/record/block below must latch its device's poison BEFORE the
+    // unwinding destroys `ev` (created, so ~CUDAEvent would open a
+    // CUDAGuard on the dead context and terminate). The locals are parked
+    // under the lock, then the throw propagates as the job failure it is.
     std::shared_ptr<c10::cuda::CUDAEvent> prev;
-    {
-        std::lock_guard lk(shared_ev_mu());
-        prev = slot_for(mu).writer_ev;
-    }
-    auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
-    for (;;) {
-        if (prev && !prev->query()) prev->block(s);
-        ev->record(s);   // re-record after each extra chain is legal and cheap
-        std::lock_guard lk(shared_ev_mu());
-        auto& slot = slot_for(mu);
-        if (slot.writer_ev == prev) {
-            // Reader events are deliberately LEFT alone: get() also returns
-            // warm, where nothing was copied and a reader may still be in
-            // flight, and this cannot tell the two apart. Keeping a stale
-            // reader event costs a future writer one block() on an already-
-            // complete event; dropping a live one costs correctness.
-            slot.writer_ev = std::move(ev);
-            return;
+    std::shared_ptr<c10::cuda::CUDAEvent> ev;
+    try {
+        c10::cuda::CUDAGuard g(dev);
+        auto s = c10::cuda::getCurrentCUDAStream(dev.index());
+        {
+            std::lock_guard lk(shared_ev_mu());
+            prev = slot_for(mu).writer_ev;
         }
-        prev = slot.writer_ev;   // lost the race: chain on the winner too
+        ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
+        for (;;) {
+            if (prev && !prev->query()) prev->block(s);
+            ev->record(s);   // re-record after each extra chain is legal and cheap
+            std::lock_guard lk(shared_ev_mu());
+            auto& slot = slot_for(mu);
+            if (slot.writer_ev == prev) {
+                // Reader events are deliberately LEFT alone: get() also returns
+                // warm, where nothing was copied and a reader may still be in
+                // flight, and this cannot tell the two apart. Keeping a stale
+                // reader event costs a future writer one block() on an already-
+                // complete event; dropping a live one costs correctness.
+                park_event(std::move(slot.writer_ev));   // displaced: park if poisoned
+                slot.writer_ev = std::move(ev);
+                park_event(std::move(prev));             // our copy of the old one
+                return;
+            }
+            prev = slot.writer_ev;   // lost the race: chain on the winner too
+        }
+    } catch (...) {
+        if (!current_exception_is_bad_alloc()) poison_dev(dev.index());
+        try {
+            std::lock_guard lk(shared_ev_mu());
+            park_event(std::move(ev));
+            park_event(std::move(prev));
+        } catch (...) {}
+        throw;
     }
 }
 

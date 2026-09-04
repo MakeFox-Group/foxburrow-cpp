@@ -217,7 +217,10 @@ void SDXLPipeline::clear_loras_all() {
         // shed) is quoted by the lister at those bytes, grants on the next
         // shortfall having nothing to clear, and credits the ladder with
         // memory it did not free (round-6 audit, HIGH).
-        (void)card().set_model_bytes(tok_lora_, 0);
+        // Guarded on a live token: the no-LoRA path through here (every
+        // shed, ~9/min fleet-wide) must not take the residency lock or reach
+        // Gpus::card() — which throws on a bad ordinal — for nothing.
+        if (tok_lora_ != kNoTenant) (void)card().set_model_bytes(tok_lora_, 0);
         std::swap(victim, tok_lora_);
         lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
     }
@@ -251,7 +254,7 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
                 std::swap(victim, tok_lora_);
             } else {
                 // RESIZE IN PLACE — never forget+re-register a live entry here.
-                // ensure_vram_for_stage_adm pins the tok_lora_ it observes at
+                // ensure_vram_for_stage pins the tok_lora_ it observes at
                 // admission and transfers that exact token to the stage's
                 // TenancyPins, which unpins precisely that token on release.
                 // Swapping in a fresh (unpinned) token afterwards would leave the
@@ -263,6 +266,14 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
                 // remaining sampler step would silently run on a CLEAN UNet and the
                 // job would report success with the LoRA missing from the output.
                 if (card().set_model_bytes(tok_lora_, total)) return;
+                // Refused: the row is retiring (a forget is in flight) or
+                // gone. ZERO ITS BYTES before dropping the token — the
+                // in-flight forget's hook grants without clearing (stale
+                // generation) and retire_row_and_vacate_ would credit the
+                // ladder with the row's old bytes, which the successor row
+                // re-bills (round-7 audit, HIGH). set_bytes lands a zero on
+                // a retiring row even though it returns false.
+                (void)card().set_model_bytes(tok_lora_, 0);
                 tok_lora_ = kNoTenant;   // evicted under us → re-register
             }
         }
@@ -1139,8 +1150,13 @@ void SDXLPipeline::forget_lora_victim_(TenantId victim) {
     // A PIN AT DESTROY IS A LEAK, and the quiet pre-check must not hide the
     // one signal a leaked at-output pin has left (the 646,828-line class
     // this file's notes cite). No stage can legitimately hold the row once
-    // the pipeline is being destroyed, so say so — once per pipeline.
-    if (pinned && !life_->alive)
+    // the pipeline is being destroyed, so say so. Fires once per release
+    // path that finds the pin still held (a few lines per destroy, since
+    // each restore hands the token to the next release) — count leaks by
+    // tenant, not by line.
+    bool alive_now = true;
+    { std::lock_guard<std::mutex> lk(life_->m); alive_now = life_->alive; }
+    if (pinned && !alive_now)
         spdlog::warn("[cuda:{}] at-output row {} still PINNED at destroy — "
                      "leaked pin, row will not retire until the holder drops",
                      device_.index(), victim);

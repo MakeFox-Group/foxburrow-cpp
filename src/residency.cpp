@@ -139,7 +139,11 @@ std::size_t CardResidency::abandon_all() {
         row.live = false;
         row.e.unload = nullptr;
         // A hook-less dead row's pins can never be honoured or released by
-        // anyone; leaving them made is_pinned() answer true forever.
+        // anyone; leaving them made is_pinned() answer true forever. This
+        // makes a later unpin() short-circuit BEFORE its arena unpin — which
+        // is correct only because main.cpp calls abandon_device (arena and
+        // its pin counts gone) immediately before abandon_all. That ordering
+        // is a dependency of this line; keep it.
         row.pins = 0;
         ++dropped;
     }
@@ -306,7 +310,18 @@ bool CardResidency::set_bytes(TenantId t, std::size_t bytes) {
     // resize branch re-registers, the slot-drop branch drops the token, and
     // the zero-bytes-before-forget call ignores it because the forget that
     // follows reports the same fact.
-    if (it->second.retiring) return false;
+    // A ZEROING resize LANDS even on a retiring row (the return stays false:
+    // "this token is dead"). The retiring row's forget is about to run its
+    // hook, which grants without clearing (stale generation, or slots
+    // already zeroed), and retire_row_and_vacate_ then reports the row's
+    // e.bytes as FREED to the reclaim ladder — bytes that are still on the
+    // shared copy and re-billed by the successor row. Refusing the zero here
+    // left that phantom credit open through the one door the retiring
+    // refusal itself creates (round-7 audit, HIGH).
+    if (it->second.retiring) {
+        if (bytes == 0) it->second.e.bytes = 0;
+        return false;
+    }
     it->second.e.bytes = bytes;
     return true;
 }

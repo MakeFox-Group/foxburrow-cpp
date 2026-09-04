@@ -353,8 +353,42 @@ std::size_t VmmSpace::band_frontier_free_locked_(Band b,
 std::size_t VmmSpace::band_largest_va_locked_(Band b) const noexcept {
     const auto& bs = band_(b);
     std::size_t largest = 0;
-    for (const auto& [addr, blk] : bs.free_by_addr)
-        largest = std::max(largest, blk.bytes);
+    for (const auto& [addr, blk] : bs.free_by_addr) {
+        std::size_t usable = blk.bytes;
+        // A block covering a quarantined granule is takeable only in its
+        // clean runs (va_take_locked_ rejects and carves it); advertise the
+        // longest clean run, not the whole block, so the tile/batch sizers
+        // are not promised a run one refusal ahead of the carve. Zero cost
+        // on a card that has never quarantined a granule.
+        if (quarantined_bytes_ != 0) {
+            const std::uintptr_t lo = addr & ~(gran_ - 1);
+            const std::uintptr_t hi = align_up_(addr + blk.bytes, gran_);
+            std::size_t best = 0, run_lo = addr;
+            bool in_run = false;
+            for (std::uintptr_t g = lo; g < hi; g += gran_) {
+                const long gi = gindex_(g);
+                const bool bad = gi >= 0 &&
+                                 granules_[static_cast<std::size_t>(gi)].quarantined;
+                if (bad) {
+                    if (in_run) {
+                        const std::uintptr_t a = std::max(run_lo, addr);
+                        const std::uintptr_t b = std::min(g, addr + blk.bytes);
+                        if (b > a) best = std::max(best, static_cast<std::size_t>(b - a));
+                        in_run = false;
+                    }
+                    continue;
+                }
+                if (!in_run) { run_lo = g; in_run = true; }
+            }
+            if (in_run) {
+                const std::uintptr_t a = std::max(run_lo, addr);
+                const std::uintptr_t b = addr + blk.bytes;
+                if (b > a) best = std::max(best, static_cast<std::size_t>(b - a));
+            }
+            usable = best;
+        }
+        largest = std::max(largest, usable);
+    }
     // A frontier-adjacent block plus the gap is one contiguous run once the
     // frontier moves, so the honest answer includes it — and extend_band_locked_
     // sizes its claim from the SAME helper, which is what makes that honest
@@ -538,14 +572,20 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, Band band) noex
         // are now listed on their own and the quarantined granule's VA is
         // gone from the free list for good. Bounded: one quarantined granule
         // retired per carve, and a hard cap besides.
-        if (taint_addr != 0 && carves < 16) {
+        // ONLY AFTER PASS 1 came up empty: pass 0 can end empty on its own
+        // fresh-commit cost gate with a clean fitting block still listed for
+        // pass 1, and carving then split a block and leaked a granule for
+        // nothing (round-7 audit). Re-run from pass 0 so the freshly listed
+        // clean pieces get the mapped-reuse preference too.
+        if (pass == 1 && taint_addr != 0) {
+            if (carves >= 16) { taint_addr = 0; taint_sz = 0; break; }   // cap: stop recording
             const std::uintptr_t a = taint_addr;
             const std::size_t    n = taint_sz;
             taint_addr = 0; taint_sz = 0; ++carves;
             bs.buckets[static_cast<std::size_t>(bucket_for_(n))].erase(a);
             bs.free_by_addr.erase(a);
             va_give_clean_locked_(a, n);
-            --pass;          // re-run this pass
+            pass = -1;       // re-run both passes
             continue;
         }
     }
@@ -1592,8 +1632,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // fence older than 4x the audit window no longer classifies.
             // Computed BEFORE drop_kept so the window is still known, and
             // BEFORE the warn so the line carries the figure it argues from.
-            std::size_t  fenced_now  = 0;
-            std::int64_t youngest_ms = -1;
+            std::size_t fenced_now = 0;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (fenced_guard_count_ != 0) {
@@ -1601,15 +1640,21 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                         have_kept ? (kept_span.base & ~(gran_ - 1)) : 0;
                     const std::uintptr_t fx_hi =
                         have_kept ? align_up_(kept_span.end(), gran_) : 0;
-                    fenced_now = fenced_idle_locked_(fx_lo, fx_hi, &youngest_ms);
+                    // Fresh fences only (per guard, on first_fenced_ms): a
+                    // leaked fence ages out of the classification on its own.
+                    fenced_now = fenced_idle_locked_(fx_lo, fx_hi,
+                                                     4 * kVacateAuditWindowMs);
                 }
             }
             const std::size_t asked_bytes = (overshoot_g + need_g) * gran_;
-            const bool fence_fresh =
-                youngest_ms >= 0 &&
-                steady_ms_() - youngest_ms <= 4 * kVacateAuditWindowMs;
+            // THE BAR IS THE ASK'S OWN SHORTFALL. What makes a torch pointless
+            // is fresh-fenced idle at least the size of what THIS ask still
+            // needs; the harvest's larger `asked` (overshoot + need) is
+            // printed for the record but must not raise the bar — raising it
+            // three ways at once (round-6) made the terminal torch-eligible
+            // on a card with 6 GiB behind a fence beside a 512 MiB ask.
             const bool fence_blocked =
-                fence_fresh && asked_bytes > 0 && fenced_now >= asked_bytes;
+                need_new_bytes > 0 && fenced_now >= need_new_bytes;
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0)
@@ -2731,12 +2776,14 @@ void VmmSpace::note_drv_fail_(DrvCall call, CUresult rc, std::uintptr_t va,
     const std::uint64_t packed =
         (static_cast<std::uint64_t>(static_cast<int>(call)) << 32) |
         static_cast<std::uint32_t>(static_cast<int>(rc));
-    // ms FIRST, then the packed word: stats() reads packed, ms, packed again
-    // and retries on a change, so a reader never pairs failure N+1's call/rc
-    // with failure N's age (the pair was made consistent one field over;
-    // this closes the timestamp too).
-    last_drv_fail_ms_.store(steady_ms_(), std::memory_order_release);
-    last_drv_fail_packed_.store(packed, std::memory_order_release);
+    // Seqlock write: odd while the pair is torn, even when whole. Two
+    // concurrent writers can interleave, but each writer's own pair lands
+    // under its own odd window and a reader only accepts an even, unchanged
+    // seq — so it can never pair one failure's call/rc with another's age.
+    last_drv_fail_seq_.fetch_add(1, std::memory_order_acq_rel);        // odd
+    last_drv_fail_ms_.store(steady_ms_(), std::memory_order_relaxed);
+    last_drv_fail_packed_.store(packed, std::memory_order_relaxed);
+    last_drv_fail_seq_.fetch_add(1, std::memory_order_release);        // even
     static std::atomic<std::uint64_t> n{0};
     const auto k = n.fetch_add(1, std::memory_order_relaxed);
     if (k < 32 || (k & 0x3Fu) == 0) {
@@ -2773,18 +2820,21 @@ const char* VmmSpace::reason_name(Reason r) noexcept {
 // fence_blocked classification.
 std::size_t VmmSpace::fenced_idle_locked_(std::uintptr_t ex_lo,
                                           std::uintptr_t ex_hi,
-                                          std::int64_t* youngest_ms) const noexcept {
+                                          std::int64_t max_age_ms) const noexcept {
     std::size_t fenced_idle = 0;
-    if (youngest_ms) *youngest_ms = -1;
     auto& cov = fence_cov_scratch_;
     cov.clear();
+    const std::int64_t now = max_age_ms >= 0 ? steady_ms_() : 0;
     for (const auto& [gb, g] : vacate_guards_) {
         (void)gb;
-        if (g.fenced && g.hi > g.lo) {
-            cov.emplace_back(g.lo, g.hi);
-            if (youngest_ms && g.vacated_ms > *youngest_ms)
-                *youngest_ms = g.vacated_ms;
-        }
+        if (!g.fenced || g.hi <= g.lo) continue;
+        // Per-guard age filter on first_fenced_ms (never refreshed by the
+        // union arm): a leaked fence ages out of the classification on its
+        // own, whatever churn happens beside it.
+        if (max_age_ms >= 0 &&
+            (g.first_fenced_ms < 0 || now - g.first_fenced_ms > max_age_ms))
+            continue;
+        cov.emplace_back(g.lo, g.hi);
     }
     std::sort(cov.begin(), cov.end());
     const auto count_range = [&](std::uintptr_t lo, std::uintptr_t hi) noexcept {
@@ -2843,9 +2893,11 @@ void VmmSpace::va_give_clean_locked_(std::uintptr_t base,
                          granules_[static_cast<std::size_t>(gi)].quarantined;
         if (bad) {
             if (in_run) { give_run(run_lo, g); in_run = false; }
-            // Counted: the leaked extent inside this span, so va_alarm and
-            // the [fb-oom] line can see it (va_live already fell by the
-            // whole span at the caller).
+            // Counted: the leaked extent inside this span, printed on the
+            // [fb-oom] line. Two provenances sum here: a released/unwound
+            // span (va_live already fell by the whole span at the caller)
+            // and a carved FREE-LIST block (never in va_live). Diagnostic
+            // only; no decision reads va_leaked_.
             const std::uintptr_t a = std::max(g, s_lo);
             const std::uintptr_t b = std::min(g + gran_, s_hi);
             if (b > a) va_leaked_ += b - a;
@@ -3258,7 +3310,7 @@ void VmmSpace::register_vacate_guard_locked_(std::uintptr_t base,
     auto& g = vacate_guards_[base];
     // A re-vacate of a base whose old record lingers: fold, keeping the
     // fenced count honest (a still-fenced old record stays one fenced unit).
-    if (!g.fenced && fenced) ++fenced_guard_count_;
+    if (!g.fenced && fenced) { ++fenced_guard_count_; g.first_fenced_ms = now; }
     if (g.fenced) {
         // NEVER SHRINK A STILL-FENCED COVER (audit r4 HIGH). The old
         // record's arena events are unfired: a hard-reaped span's freed VA
@@ -3794,7 +3846,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     // line's reading depends on. The scratch vector is a member so this
     // takes no allocator round-trip under mu_ — stats() sits on make_room's
     // per-candidate path, and that is the lock every alloc contends.
-    if (fenced_guard_count_ != 0) fenced_idle = fenced_idle_locked_(0, 0, nullptr);
+    if (fenced_guard_count_ != 0) fenced_idle = fenced_idle_locked_(0, 0, -1);
     st.committed_idle = idle;
     st.idle_fenced    = fenced_idle;
     st.draining       = draining;
@@ -3804,9 +3856,12 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
         std::uint64_t p = 0; std::int64_t ms = -1;
         bool stable = false;
         for (int tries = 0; tries < 4 && !stable; ++tries) {
-            p  = last_drv_fail_packed_.load(std::memory_order_acquire);
-            ms = last_drv_fail_ms_.load(std::memory_order_acquire);
-            stable = last_drv_fail_packed_.load(std::memory_order_acquire) == p;
+            const std::uint64_t s0 = last_drv_fail_seq_.load(std::memory_order_acquire);
+            if (s0 & 1u) continue;                       // writer mid-store
+            p  = last_drv_fail_packed_.load(std::memory_order_relaxed);
+            ms = last_drv_fail_ms_.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            stable = last_drv_fail_seq_.load(std::memory_order_relaxed) == s0;
         }
         st.last_drv_fail_call = static_cast<int>(p >> 32);
         st.last_drv_fail_rc   = static_cast<int>(static_cast<std::uint32_t>(p));

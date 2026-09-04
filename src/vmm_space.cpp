@@ -2749,10 +2749,17 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
 // ---------------------------------------------------------------------------
 
 void VmmSpace::refresh_guard_bounds_locked_() noexcept {
+    // Explicit first-element flag. The previous `hi == 0` sentinel meant a
+    // guard with hi == 0 made the NEXT guard overwrite lo instead of min-ing
+    // it, silently narrowing the hull — unreachable today (hi is always
+    // align_up_(base + bytes) over a non-zero reservation) but the hull is
+    // what unmap_or_restore_'s audit tripwire gates on, and a narrowed hull
+    // is a skipped audit, not a crash. Cheap insurance.
     std::uintptr_t lo = 0, hi = 0;
+    bool first = true;
     for (const auto& [b, g] : vacate_guards_) {
         (void)b;
-        if (hi == 0) { lo = g.lo; hi = g.hi; }
+        if (first) { lo = g.lo; hi = g.hi; first = false; }
         else { lo = std::min(lo, g.lo); hi = std::max(hi, g.hi); }
     }
     guard_lo_.store(lo, std::memory_order_relaxed);
@@ -3445,34 +3452,40 @@ std::size_t VmmSpace::servable_now(Band band) const noexcept {
     // lockstep by scoping them — the divergence to avoid is between what
     // admission promises and what alloc() delivers, and alloc() spends the
     // same shared budget.
-    // FENCED IDLE IS NOT SERVABLE, and this is the one place the distinction
-    // bites without contradicting vacant_backed. reclaim_span legitimately
-    // SUCCEEDS on a fenced vacancy — it re-refs the granules and tears nothing
-    // down, so re-adopting the vacated tenant is safe and vacant_backed is
-    // right to count it. A NEW allocation has no such option: it must HARVEST
-    // those granules, and harvest_idle_locked_ skips every one under a live
-    // fence. Counting them here promised tile and batch sizers memory no ask
-    // could obtain — the refusal-with-gigabytes-idle shape on maltose.
+    // FENCE-BLOCKED IDLE IS DELIBERATELY *NOT* SUBTRACTED HERE. Stats::
+    // idle_fenced measures it, and the temptation to net it out of this term
+    // is obvious — a fenced granule is one no harvest can take, so promising
+    // it looks like the same over-report this function's own note warns
+    // about. Two reasons it is wrong HERE, and both have to hold before
+    // anyone re-adds it.
     //
-    // "ERRING LOW COSTS A SMALLER TILE" UNDERSTATES WHAT THIS COSTS, and the
-    // next reader should not repeat that reasoning from the note above.
-    // pick_vae_tile_* does not only size against this number: when the ask
-    // does not fit it walks the eviction list and returns components the
-    // caller then unloads immediately. A fence is transient — it lifts once
-    // the lane streams drain, typically well under a second — so a peer's
-    // model switch can make this term dip for a moment and fund a component
-    // eviction, and therefore a reload, that nothing needed. The subtraction
-    // is kept because the opposite error is worse and this file already says
-    // so (erring high costs an OOM mid-decode, and the fenced bytes genuinely
-    // are unobtainable at the instant they are asked for), but the trade is
-    // real. If it shows up as needless reloads, the fix is to hand the
-    // selector idle_fenced separately as "available shortly" rather than to
-    // stop subtracting it here.
-    const std::size_t idle_servable =
-        st.committed_idle > st.idle_fenced
-            ? st.committed_idle - st.idle_fenced : 0;
+    // 1. EVERY CONSUMER OF THIS NUMBER IS PREDICTIVE, NOT IMMEDIATE. The
+    //    callers are tile and batch sizers deciding what to run NEXT
+    //    (pick_vae_tile_*, the anima and sdxl step-downs). A vacate fence is
+    //    transient by construction: it lifts as soon as the lane streams
+    //    drain past the vacate, and half of them are gone inside ~700 ms.
+    //    The bytes a sizer is asking about are bytes it will spend after
+    //    that, so counting them is the ACCURATE answer for this question,
+    //    not a generous one.
+    //
+    // 2. UNDER-REPORTING HERE BUYS EVICTIONS, NOT SMALLER TILES. The note
+    //    above ("erring low costs a smaller tile") is incomplete and must
+    //    not be used to justify the subtraction. pick_vae_tile_* does not
+    //    only size against this number — when the ask does not fit it walks
+    //    the eviction list and returns components the caller unloads
+    //    immediately. So a peer's model switch, which fences several GiB for
+    //    a fraction of a second, would fund a component eviction and a cold
+    //    reload that nothing needed, every time it overlapped a decode.
+    //
+    // The place the distinction genuinely bites is an IMMEDIATE allocation,
+    // and that is the ladder in alloc() — which does not consult this
+    // function. Until there is evidence that fence-blocked idle is what
+    // refuses those asks (Stats::idle_fenced on the [fb-oom] line is the
+    // instrument for exactly that), this stays a measurement and changes no
+    // behaviour. Do not wire it into a policy term on the strength of the
+    // hypothesis alone.
     const std::size_t physical =
-        idle_servable + st.pool_held +
+        st.committed_idle + st.pool_held +
         (eff > spoken_for ? eff - spoken_for : 0);
     // THE VA TERM IS BAND-SCOPED, because that one is not fungible. A run in
     // durable's territory cannot serve a workspace ask at all — a band's

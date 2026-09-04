@@ -130,10 +130,23 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
     // decode forever — an unbounded leak, and a writer that eventually does come
     // along would block on thousands of them. Drop the ones the GPU has already
     // finished; query() does not synchronise.
+    //
+    // query() CAN THROW, and it is outside the try above. On a poisoned context
+    // the record above may still succeed while cudaEventQuery on an OLDER
+    // reader event raises c10::AcceleratorError — from ~SharedModuleGuard that
+    // is std::terminate, and it was: glucose 2026-09-03 00:34:03, "active
+    // exception type: c10::AcceleratorError", frame #3 fence_release, one
+    // dying card turned into a dead daemon 63 ms after the illegal address —
+    // the exact outcome the MUST-NOT-THROW note above was written to prevent,
+    // reached through the one call it did not guard. A throwing event is
+    // treated as finished (dropped): the context is dying, nothing will ever
+    // wait on it, and the abandon path owns what happens next.
     auto& evs = slot.reader_evs;
     evs.erase(std::remove_if(evs.begin(), evs.end(),
                              [](const std::shared_ptr<c10::cuda::CUDAEvent>& e) {
-                                 return !e || e->query();
+                                 if (!e) return true;
+                                 try { return e->query(); }
+                                 catch (...) { return true; }
                              }),
               evs.end());
     evs.push_back(std::move(ev));

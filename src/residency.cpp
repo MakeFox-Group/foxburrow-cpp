@@ -138,6 +138,9 @@ std::size_t CardResidency::abandon_all() {
         // own teardown; the bytes are gone with the carve either way.
         row.live = false;
         row.e.unload = nullptr;
+        // A hook-less dead row's pins can never be honoured or released by
+        // anyone; leaving them made is_pinned() answer true forever.
+        row.pins = 0;
         ++dropped;
     }
     if (dropped > 0)
@@ -299,7 +302,10 @@ bool CardResidency::set_bytes(TenantId t, std::size_t bytes) {
     // this lock, and is running the unload hook. Resizing it "succeeds" and
     // lets the caller keep a token whose row vanishes moments later — the
     // freshly applied LoRA factors would then run the stage with no row and
-    // no pin. Both callers treat false as "drop the token, re-register".
+    // no pin. Callers treat false as "this token is dead": the register
+    // resize branch re-registers, the slot-drop branch drops the token, and
+    // the zero-bytes-before-forget call ignores it because the forget that
+    // follows reports the same fact.
     if (it->second.retiring) return false;
     it->second.e.bytes = bytes;
     return true;
@@ -582,7 +588,11 @@ bool CardResidency::is_pinned(TenantId t) const {
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);
     auto it = s.rows.find(t);
-    return it != s.rows.end() && it->second.pins > 0;
+    // A dead (abandoned) row can never be honoured: reporting its stale pins
+    // as live made forget_lora_victim_'s pre-check restore a token onto a
+    // row that will never be reachable, and any_component_pinned() stick
+    // true so the shed loop skipped the pipeline.
+    return it != s.rows.end() && it->second.live && it->second.pins > 0;
 }
 
 std::vector<TenantId> CardResidency::pinned_tokens() const {

@@ -67,9 +67,14 @@ public:
     [[nodiscard]] int concurrent() const noexcept { return observed_; }
 
 private:
+    // mu_ FIRST, so it is destroyed LAST: members die in reverse order, and
+    // with the locks declared before it the strong reference was released
+    // before ~shared_lock called unlock_shared() — unlock on freed memory if
+    // this guard was the last owner. The slot's `owner` is deliberately a
+    // weak_ptr, so this member is the only thing keeping the key alive.
+    std::shared_ptr<std::shared_mutex> mu_;   // keeps the key alive while held
     std::unique_lock<std::shared_mutex> wlk_;
     std::shared_lock<std::shared_mutex> rlk_;
-    std::shared_ptr<std::shared_mutex> mu_;   // keeps the key alive while held
     torch::Device dev_{torch::kCPU};
     void* key_      = nullptr;   // the guarded mutex, identifying the module
     bool  armed_    = false;

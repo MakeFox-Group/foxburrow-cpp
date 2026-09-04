@@ -705,7 +705,13 @@ bool case10(int dev) {
     check(sp.driver_va_calls() == calls_before,
           "abandon issued ZERO driver calls");
     auto r3 = sp.alloc(4096, fb::VmmSpace::Band::durable);
-    check(r3.fail == fb::VmmSpace::Fail::refused, "alloc refused after abandon");
+    // 2.4.e acceptance contract, REVISED 2026-09-04: an ask against an
+    // abandoned space exits TYPED (poisoned), never refused — refused is the
+    // caller-bug code, and an untyped exit walked the shim's eviction ladder
+    // and torched the dead card. See VmmSpace::alloc's entry guard.
+    check(r3.fail == fb::VmmSpace::Fail::poisoned &&
+          r3.reason == fb::VmmSpace::Reason::poisoned,
+          "alloc poisoned (typed) after abandon");
     check(sp.release_span(*r.span) || true, "free after abandon answers handled-dead");
     return true;
 }

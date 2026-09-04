@@ -2157,6 +2157,15 @@ void ws_handle_claim(WSSession& session,
         // superseded denoise through. Re-verify under this hold and only ever advance:
         // whoever commits second and is not strictly greater loses and is refused.
         if (fenced != foxburrow::Epoch{} && !(attempt_epoch > fenced)) {
+            // The RARE exit — two concurrent claims for one job, and this one
+            // committed second. Logged like the pre-check exit; the distinct
+            // code makes the race countable apart from stale retransmits.
+            static std::atomic<std::uint64_t> nr{0};
+            const auto kr = nr.fetch_add(1, std::memory_order_relaxed);
+            if (kr < 32 || (kr & 0x3Fu) == 0)
+                spdlog::warn("[claim] REFUSED code=superseded-race job={} — "
+                             "a concurrent claim committed a higher epoch first "
+                             "(occurrence {})", job_id, kr + 1);
             nlohmann::json e;
             e["type"]    = "claim_error";
             e["req_id"]  = req_id;

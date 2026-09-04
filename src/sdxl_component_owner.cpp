@@ -158,8 +158,13 @@ bool SDXLPipeline::any_component_pinned() {
     auto p = [this](TenantId t) {
         return t != kNoTenant && card().model_pinned(t);
     };
+    // tok_lora_ is written under life_->m (the hook, forget_lora_victim_'s
+    // restore); read it under the same lock, and OUTSIDE any residency lock
+    // (p() takes s.mu), so the order life_->m -> s.mu is preserved.
+    TenantId lora;
+    { std::lock_guard<std::mutex> lk(life_->m); lora = tok_lora_; }
     return p(tok_clip_l_) || p(tok_clip_g_) || p(tok_unet_)
-        || p(tok_vae_)    || p(tok_lora_);
+        || p(tok_vae_)    || p(lora);
 }
 
 void SDXLPipeline::invalidate_components() {
@@ -206,6 +211,13 @@ void SDXLPipeline::clear_loras_all() {
         // that is all it touches. The factors themselves belong to the copy and are
         // governed by its sig: the next requester's LoraScope clears and re-applies
         // under an exclusive guard whenever the stack differs.
+        // ZERO THE ROW'S BYTES FIRST — the same rule as drop_lora_slot_locked_,
+        // applied at the hand-over site this path uses. A row handed over
+        // with stale bytes and then pinned-declined (terminal-OOM unwind,
+        // shed) is quoted by the lister at those bytes, grants on the next
+        // shortfall having nothing to clear, and credits the ladder with
+        // memory it did not free (round-6 audit, HIGH).
+        (void)card().set_model_bytes(tok_lora_, 0);
         std::swap(victim, tok_lora_);
         lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
     }
@@ -235,6 +247,7 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
 
         if (tok_lora_ != kNoTenant) {
             if (total == 0) {                // nothing attached anywhere
+                (void)card().set_model_bytes(tok_lora_, 0);   // no stale credit
                 std::swap(victim, tok_lora_);
             } else {
                 // RESIZE IN PLACE — never forget+re-register a live entry here.
@@ -254,6 +267,10 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
             }
         }
         if (total > 0) {
+            // A new registration: bump the generation the hook captures, so
+            // any hook still in flight for a previous row of this manager
+            // grants without touching the factors this one describes.
+            ++lora_reg_gen_;
             ComponentTenancy e;
             e.family         = "lora";
             // ONE ROW PER PIPELINE OBJECT, not per checkpoint label. The
@@ -262,7 +279,7 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
             // the same checkpoint on one card addressed ONE row: B's adopt()
             // took A's token and replaced A's unload hook with B's, and A's
             // deferred forget then ran B's hook and stripped B's live
-            // factors mid-stage (round-4 audit). The object address makes
+            // factors mid-stage (round-4 audit). The instance id makes
             // the row this manager's alone; it also makes adopt() unable to
             // hand a new pipeline a dead pipeline's orphan — because the id
             // is a process-monotonic counter, never an address: a 24-bit
@@ -281,9 +298,19 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
             // On eviction the registry calls this; drop the at-output factors so the
             // decorated components revert to clean base (no reload — the weights were
             // never mutated). Clears the token so a later clear_loras_all is a no-op.
-            e.unload = [this, life = life_]() -> bool {
+            e.unload = [this, life = life_, gen = lora_reg_gen_]() -> bool {
                 std::lock_guard<std::mutex> lk(life->m);
                 if (!life->alive) return true;   // SDXLPipeline destroyed — no-op, not UAF
+                // REGISTRATION IDENTITY. This hook can run for an OLD row after
+                // a NEWER registration on the same manager: forget() sets
+                // retiring, drops its lock, and blocks on life->m while our
+                // register (set_bytes refused the retiring row) mints a fresh
+                // row. Without this check the old row's hook read the NEW
+                // slot bytes and holders and could strip the factors just
+                // applied (the only thing preventing it was the caller's
+                // LoraScope, an invariant documented nowhere). A stale row
+                // describes nothing this manager tracks: grant, clear nothing.
+                if (gen != lora_reg_gen_) return true;
                 // Clear a component's factors and its applied-sig TOGETHER, or neither.
                 //
                 // Two things have to hold for a clear to be legitimate here:
@@ -1107,8 +1134,16 @@ void SDXLPipeline::forget_lora_victim_(TenantId victim) {
     // is advisory (it can drop right after), and a lost race only costs the
     // same warn we would have printed anyway.
     bool forgot = false;
-    if (!card().model_pinned(victim))
-        (void)card().unload_model(victim, &forgot);
+    const bool pinned = card().model_pinned(victim);
+    if (!pinned) (void)card().unload_model(victim, &forgot);
+    // A PIN AT DESTROY IS A LEAK, and the quiet pre-check must not hide the
+    // one signal a leaked at-output pin has left (the 646,828-line class
+    // this file's notes cite). No stage can legitimately hold the row once
+    // the pipeline is being destroyed, so say so — once per pipeline.
+    if (pinned && !life_->alive)
+        spdlog::warn("[cuda:{}] at-output row {} still PINNED at destroy — "
+                     "leaked pin, row will not retire until the holder drops",
+                     device_.index(), victim);
     if (forgot) return;                       // granted, or already gone
     std::lock_guard<std::mutex> _life_lk(life_->m);
     // Still ours. Restore only if a register did not land in the gap.
@@ -1643,7 +1678,13 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // (UNet/LoRA tokens start unpinned + one task per GPU, so the boolean pin is balanced.)
     std::vector<TenantId> stage_pins;
     for (auto t : hard_active) stage_pins.push_back(t);
-    if (tok_lora_ != kNoTenant) stage_pins.push_back(tok_lora_);
+    {
+        // Snapshot under life_->m: forget_lora_victim_'s restore writes it
+        // there, and an unlocked read could see the pre-restore kNoTenant
+        // and leave the at-output row unpinned for the whole stage.
+        std::lock_guard<std::mutex> lk(life_->m);
+        if (tok_lora_ != kNoTenant) stage_pins.push_back(tok_lora_);
+    }
 
     // Exception-safe pin window. Admission runs a wide CUDA path (reserve_for →
     // per-victim unload hooks → CUDACachingAllocator::emptyCache /

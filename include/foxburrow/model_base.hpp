@@ -555,7 +555,10 @@ public:
     // forced to re-apply. Worst case that costs one redundant re-apply.
     ~LoraScope() {
         if (needs_apply_ && applied_) applied_->assign("\xffunknown");
-        release_fence_();
+        // Destructor: nothing may leave it. fence_release enforces its own
+        // contract, but this is the last line of defence for a path that
+        // once turned one dying card into a dead daemon.
+        try { release_fence_(); } catch (...) {}
     }
 
     // Move must DISARM the source, or the moved-from husk poisons the sig its
@@ -575,7 +578,8 @@ public:
             // Release what we hold first, poisoning if our own apply never
             // completed — reassignment is a scope end for the old contents.
             if (needs_apply_ && applied_) applied_->assign("\xffunknown");
-            release_fence_();   // our own scope is ending; publish before we drop it
+            // noexcept move-assign: same guard as the destructor.
+            try { release_fence_(); } catch (...) {}   // our own scope is ending; publish before we drop it
             // Move-assigning an empty lock releases whichever we currently hold.
             ex_ = std::unique_lock<std::shared_mutex>{};
             sh_ = std::shared_lock<std::shared_mutex>{};

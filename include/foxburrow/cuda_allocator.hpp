@@ -78,8 +78,10 @@ public:
     // ledger's own asserts; its placement/occupancy authority reverted to
     // the slot table's own state, which derive-ab had measured identical.
     // Outcome metrics kept: cumulative stock fallthroughs (count, bytes) and
-    // stock OOMs — on a carved device any nonzero value is now a bug report,
-    // because the stock fall-through is deleted with the shadow.
+    // refusals thrown as OOM — every throw_oom, i.e. the ladder's end AND the
+    // arena's map_failed early exit — on a carved device any nonzero value is
+    // a bug report, because the stock fall-through is deleted with the shadow.
+    // (The field is still named `oom`; the census prints it as arena_oom.)
     struct StockStats {
         std::uint64_t falls = 0, bytes = 0, oom = 0;
     };

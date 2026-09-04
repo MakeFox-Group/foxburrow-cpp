@@ -823,7 +823,16 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
                 // (The fence sweep is NOT here. reap_free_slots sweeps before
                 // it reaps; the only sweep this hook adds is on the freed==0
                 // branch below, and the argument for it lives there.)
-                // ---- historical note, kept for the incident it records ----
+                // ---- HISTORICAL NOTE — DO NOT ACT ON IT. It argues for a
+                // post-reap sweep here; that sweep was tried and removed. A
+                // fence's readiness set is one event per LIVE LANE STREAM
+                // (record_vacate_events_locked_), so a sweep microseconds
+                // after the reap sees NotReady on any busy peer stream and
+                // lifts nothing. The refusal shape it cites (idle=8064 MiB
+                // beside a 576 MiB ask) is now answered where it belongs:
+                // the budget rung classifies it Reason::fence_blocked and the
+                // runner re-queues instead of torching. Kept for the incident
+                // record only. ----
                 // SWEEP AFTER THE REAP, NOT ONLY BEFORE IT. reap_free_slots
                 // lifts what EARLIER vacates already allow and then arms a
                 // FRESH fence over the slot it just vacated — the very
@@ -879,8 +888,8 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
                 // the span, which is a correctness-critical change to the
                 // context-death class and does not belong in this fix.
                 //
-                // (end historical note — the sweep this argued for was
-                // measured to lift nothing here; see the freed==0 branch.)
+                // (end historical note — see its header for why the sweep
+                // it argues for is not here and where that shape is answered.)
             }
         } catch (...) {}
     }

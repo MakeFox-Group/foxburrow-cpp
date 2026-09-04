@@ -417,14 +417,32 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, Band band) noex
     // Rejecting the candidate here costs one granule walk per candidate,
     // the same walk span_unmapped already does; the block stays listed and
     // is skipped by every later take the same way.
+    // A TAINTED BLOCK IS CARVED, NOT MERELY SKIPPED. Skipping alone sank the
+    // block for the process life: every workspace take lands at a block's
+    // HIGH edge, so one quarantined granule there made the band's largest
+    // free block un-takeable at every size, forever, and every later ask
+    // re-walked it. The first tainted candidate a pick meets is recorded;
+    // after the bucket scan comes up empty the block is pulled from its
+    // bucket and free_by_addr and its CLEAN runs are handed back through
+    // va_give_clean_locked_ (which leaks and counts the quarantined middle),
+    // then the pass is re-run. Each carve retires at least one quarantined
+    // granule from the free list permanently, so the retry is finite.
+    std::uintptr_t taint_addr = 0;
+    std::size_t    taint_sz   = 0;
+    int            carves     = 0;
     const auto span_tainted = [&](std::uintptr_t addr, std::size_t sz) -> bool {
+        // Zero-cost on every card that has never quarantined a granule —
+        // the fleet steady state. quarantined_bytes_ is monotonic.
+        if (quarantined_bytes_ == 0) return false;
         const std::uintptr_t base = take_high ? addr + sz - bytes : addr;
         const std::uintptr_t glo = base & ~(gran_ - 1);
         const std::uintptr_t ghi = align_up_(base + bytes, gran_);
         for (std::uintptr_t g = glo; g < ghi; g += gran_) {
             const long gi = gindex_(g);
-            if (gi >= 0 && granules_[static_cast<std::size_t>(gi)].quarantined)
+            if (gi >= 0 && granules_[static_cast<std::size_t>(gi)].quarantined) {
+                if (taint_addr == 0) { taint_addr = addr; taint_sz = sz; }
                 return true;
+            }
         }
         return false;
     };
@@ -514,6 +532,21 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, Band band) noex
             va_live_bytes_ += bytes;
             if (va_live_bytes_ > va_live_peak_) va_live_peak_ = va_live_bytes_;
             return Span{base, bytes};
+        }
+        // The pass found nothing. If it met a tainted block, carve it (see
+        // span_tainted) and run the SAME pass again: the block's clean runs
+        // are now listed on their own and the quarantined granule's VA is
+        // gone from the free list for good. Bounded: one quarantined granule
+        // retired per carve, and a hard cap besides.
+        if (taint_addr != 0 && carves < 16) {
+            const std::uintptr_t a = taint_addr;
+            const std::size_t    n = taint_sz;
+            taint_addr = 0; taint_sz = 0; ++carves;
+            bs.buckets[static_cast<std::size_t>(bucket_for_(n))].erase(a);
+            bs.free_by_addr.erase(a);
+            va_give_clean_locked_(a, n);
+            --pass;          // re-run this pass
+            continue;
         }
     }
     // Nothing in this band's territory fits. Grow it once from the gap (or
@@ -649,26 +682,21 @@ long VmmSpace::gindex_(std::uintptr_t p) const noexcept {
 
 VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
     AllocResult res;
-    // ABANDONED STAYS Fail::refused HERE, DELIBERATELY, AND IT IS A KNOWN WART.
+    // ABANDONED IS Fail::poisoned HERE, AND THE ACCEPTANCE CONTRACT CHANGED
+    // WITH IT (2026-09-04, owner order "fix until flawless", round-6 audit).
     //
-    // Fail::refused is documented as "a caller bug (zero bytes, not
-    // initialised)", so bundling device death into it is wrong on its face: the
-    // shim does not special-case refused either, so every allocation against an
-    // already-dead device walks the whole eviction ladder and ends in a generic
-    // c10::OutOfMemoryError carrying "CUDA out of memory" — the text the
-    // runner's is_oom classifier keys on.
-    //
-    // I changed this to Fail::poisoned and vmm_check case 10 caught it:
-    // "alloc refused after abandon" asserts Fail::refused verbatim. That
-    // assertion is the plan's ACCEPTANCE CONTRACT for 2.4.e, not an accident,
-    // and rewriting a contract to match a change is backwards. The genuinely
-    // dangerous case — the device dying MID-LADDER, where the ask exits through
-    // a rung terminal and gets RETRIED onto a dead card — is fixed at those four
-    // sites instead. This one only mis-labels an ask that was going to fail
-    // anyway on a card already known dead.
-    //
-    // Changing it means changing the acceptance test with it, which is an owner
-    // decision. Flagged, not smuggled.
+    // It was Fail::refused, documented as "a caller bug (zero bytes, not
+    // initialised)", with a note calling that a known wart: the shim did not
+    // special-case refused, so an ask against an already-dead device walked
+    // the whole eviction ladder and ended in "CUDA out of memory" — capacity
+    // class, torch-eligible, re-queued onto the dead card. The earlier note
+    // held the line because vmm_check case 10 asserted Fail::refused verbatim
+    // as the 2.4.e acceptance contract and rewriting a contract to match a
+    // change is backwards. The contract is now rewritten ON PURPOSE:
+    // tools/vmm_check.cpp asserts poisoned + Reason::poisoned, because the
+    // typed exit is what every other terminal in this function does on a dead
+    // device and the untyped one produced a torch of a card that was gone.
+    // Fail::refused keeps its documented meaning for the two caller bugs.
     if (!initialised() || bytes == 0) { res.fail = Fail::refused; return res; }
     if (abandoned()) {   // typed: see Arena::allocate's abandoned_ guard
         res.fail = Fail::poisoned; res.reason = Reason::poisoned; return res;
@@ -1009,9 +1037,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // between Phase C and this Phase A lands here. Untyped it would
             // mint "CUDA out of memory" (capacity, torch-eligible) for a
             // device that is gone.
-            res.fail   = abandoned() ? Fail::poisoned : Fail::va_exhausted;
-            res.reason = abandoned() ? Reason::poisoned : Reason::va_exhausted;
-            if (abandoned()) return res;
+            // ONE sample: three independent loads of a flag another thread
+            // sets could pair Fail::va_exhausted (capacity, torch-eligible)
+            // with Reason::poisoned, or suppress the log on a live device.
+            const bool dead = abandoned();
+            res.fail   = dead ? Fail::poisoned : Fail::va_exhausted;
+            res.reason = dead ? Reason::poisoned : Reason::va_exhausted;
+            if (dead) return res;
             spdlog::error("[vmm] dev={} VA EXHAUSTED for {} MiB {} ask "
                           "(reserved {} MiB, live {} MiB, durable territory "
                           "{} MiB, workspace territory {} MiB, unassigned "
@@ -1092,7 +1124,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 live_spans_.erase(kept_span.base);
                 va_live_bytes_ -= std::min(va_live_bytes_, kept_span.bytes);
                 have_kept = false;
-                res.reason = abandoned() ? Reason::poisoned : Reason::peer_busy;
+                const bool dead = abandoned();   // one sample for both fields
+                res.reason = dead ? Reason::poisoned : Reason::peer_busy;
                 // POISONED, NOT commit_oom, IF THE DEVICE DIED UNDER US —
                 // the same conversion the four rung terminals carry, which
                 // this fifth terminal was missed by. A device abandoned
@@ -1101,7 +1134,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 // threw "CUDA out of memory" -> the runner retried once onto
                 // the dead card. One wasted retry and a mislabelled log; the
                 // typed exit is the fix, same as its siblings.
-                res.fail = abandoned() ? Fail::poisoned : Fail::commit_oom;
+                res.fail = dead ? Fail::poisoned : Fail::commit_oom;
                 return res;
             }
             // Bounded nap for the peer's publish — with NOTHING of ours
@@ -1285,7 +1318,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                              capture_gate_up() ? " CAPTURE-GATED" : "", k + 1);
             }
             drop_kept();
-            res.reason = abandoned()        ? Reason::poisoned
+            const bool dead = abandoned();   // one sample for both fields
+            res.reason = dead               ? Reason::poisoned
                        : capture_gate_up()  ? Reason::capture_gated
                                             : Reason::budget;
             // POISONED, NOT commit_oom, IF THE DEVICE DIED UNDER US. The
@@ -1300,7 +1334,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // text "CUDA out of memory", which is what the runner's is_oom
             // classifier keys on — i.e. the ask gets RETRIED onto a dead
             // device, the one thing the poisoned exit exists to prevent.
-            res.fail = abandoned() ? Fail::poisoned
+            res.fail = dead ? Fail::poisoned
                                    : Fail::commit_oom;   // genuine, or capture
             return res;
         }
@@ -1539,35 +1573,61 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 if (raid_pool((need_new_bytes + gran_ - 1) / gran_)) { ++trim_attempts; continue; }
                 if (reclaim_now()) { trim_attempts = 0; continue; }   // waits do not consume trims
             }
+            // FENCE-BLOCKED IS NOT BUDGET. This terminal is reached with
+            // victims.empty(): the harvest found nothing it may take. If the
+            // card nonetheless holds idle memory at least the size of what
+            // the harvest ASKED FOR (overshoot + need, not need alone) under
+            // vacate fences — excluding the ask's own pinned window, which
+            // the harvest excluded too — the bytes exist and the fence
+            // refused; a torch would destroy peers to drain the very lanes
+            // whose events will lift it. Classified apart so the runner
+            // re-queues instead (the maltose 576 MiB / 8064 MiB idle /
+            // driver_free 47 shape this file's own comments record).
+            //
+            // AGE-CEILINGED. Fences lift only when the arena's events fire;
+            // a leaked event set leaves a fence armed for the process life.
+            // That used to inflate a diagnostic; here it would route every
+            // budget refusal on the card to byte-gate forever and disable
+            // the capacity terminal on a card genuinely out of memory. A
+            // fence older than 4x the audit window no longer classifies.
+            // Computed BEFORE drop_kept so the window is still known, and
+            // BEFORE the warn so the line carries the figure it argues from.
+            std::size_t  fenced_now  = 0;
+            std::int64_t youngest_ms = -1;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (fenced_guard_count_ != 0) {
+                    const std::uintptr_t fx_lo =
+                        have_kept ? (kept_span.base & ~(gran_ - 1)) : 0;
+                    const std::uintptr_t fx_hi =
+                        have_kept ? align_up_(kept_span.end(), gran_) : 0;
+                    fenced_now = fenced_idle_locked_(fx_lo, fx_hi, &youngest_ms);
+                }
+            }
+            const std::size_t asked_bytes = (overshoot_g + need_g) * gran_;
+            const bool fence_fresh =
+                youngest_ms >= 0 &&
+                steady_ms_() - youngest_ms <= 4 * kVacateAuditWindowMs;
+            const bool fence_blocked =
+                fence_fresh && asked_bytes > 0 && fenced_now >= asked_bytes;
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0)
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET and no idle "
-                             "granule to self-trim (all committed is live/"
-                             "pinned) after {} reclaim round(s) — need_new={} MiB "
-                             "squeeze={} MiB (occurrence {})",
-                             device_, bytes >> 20, reclaim_rounds,
-                             need_new_bytes >> 20,
+                             "granule to self-trim (live/pinned, or fenced: "
+                             "{} MiB{}) after {} reclaim round(s) — "
+                             "need_new={} MiB asked={} MiB squeeze={} MiB "
+                             "(occurrence {})",
+                             device_, bytes >> 20, fenced_now >> 20,
+                             fence_blocked ? " => FENCE-BLOCKED" : "",
+                             reclaim_rounds, need_new_bytes >> 20,
+                             asked_bytes >> 20,
                              squeeze_.load(std::memory_order_relaxed) >> 20,
                              k + 1);
             drop_kept();
-            // FENCE-BLOCKED IS NOT BUDGET. This terminal is reached with
-            // victims.empty(): the harvest found nothing it may take. If the
-            // card nonetheless holds idle memory at least the size of the
-            // shortfall under vacate fences, the bytes exist and the fence
-            // refused — a torch would destroy peers to drain the very lanes
-            // whose events will lift it. Classified apart so the runner
-            // re-queues instead (the maltose 576 MiB / 8064 MiB idle /
-            // driver_free 47 shape this file's own comments record).
-            std::size_t fenced_now = 0;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (fenced_guard_count_ != 0)
-                    fenced_now = fenced_idle_locked_();
-            }
-            const bool fence_blocked = fenced_now >= need_new_bytes && need_new_bytes > 0;
-            res.fail   = abandoned() ? Fail::poisoned : Fail::commit_oom;
-            res.reason = abandoned()   ? Reason::poisoned
+            const bool dead = abandoned();   // ONE sample for both fields
+            res.fail   = dead ? Fail::poisoned : Fail::commit_oom;
+            res.reason = dead          ? Reason::poisoned
                        : fence_blocked ? Reason::fence_blocked
                                        : Reason::budget;
             return res;
@@ -1660,8 +1720,11 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             in_flight_bytes_ -= std::min(in_flight_bytes_, inflight_charged);
             inflight_charged = 0;
             unwind_locked();
-            res.fail = Fail::commit_oom;
-            res.reason = Reason::capture_gated;
+            // Typed on a dead device like every other terminal (the entry
+            // guard ran before the wait; the device can die during it).
+            const bool dead = abandoned();
+            res.fail   = dead ? Fail::poisoned : Fail::commit_oom;
+            res.reason = dead ? Reason::poisoned : Reason::capture_gated;
             commit_cv_.notify_all();
             return res;
         }
@@ -1695,8 +1758,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
         // peer-nap rung uses.
         if (abandoned() || ++wait_retries > 32) {
             drop_kept();
-            res.fail   = abandoned() ? Fail::poisoned : Fail::commit_oom;
-            res.reason = abandoned() ? Reason::poisoned : Reason::claim_cap;
+            const bool dead = abandoned();   // one sample for both fields
+            res.fail   = dead ? Fail::poisoned : Fail::commit_oom;
+            res.reason = dead ? Reason::poisoned : Reason::claim_cap;
             commit_cv_.notify_all();
             return res;
         }
@@ -2006,8 +2070,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                              device_, bytes >> 20, trim_attempts, reclaim_rounds,
                              k + 1);
             drop_kept();
-            res.fail   = abandoned() ? Fail::poisoned : Fail::commit_oom;
-            res.reason = abandoned() ? Reason::poisoned : Reason::driver_shortfall;
+            const bool dead = abandoned();   // one sample for both fields
+            res.fail   = dead ? Fail::poisoned : Fail::commit_oom;
+            res.reason = dead ? Reason::poisoned : Reason::driver_shortfall;
             return res;
         }
         // Claim before the harvest — same reason as the budget rung above.
@@ -2106,8 +2171,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                              "(occurrence {})",
                              device_, bytes >> 20, reclaim_rounds, k2 + 1);
             drop_kept();
-            res.fail   = abandoned() ? Fail::poisoned : Fail::commit_oom;
-            res.reason = abandoned() ? Reason::poisoned : Reason::driver_shortfall;
+            const bool dead = abandoned();   // one sample for both fields
+            res.fail   = dead ? Fail::poisoned : Fail::commit_oom;
+            res.reason = dead ? Reason::poisoned : Reason::driver_shortfall;
             return res;
         }
         // STASH the ask's slice, release only the margin. This rung's old
@@ -2705,17 +2771,30 @@ const char* VmmSpace::reason_name(Reason r) noexcept {
 // Fenced-idle bytes, guard-driven (see Stats::idle_fenced for why not
 // granule-driven). Caller holds mu_. Shared by stats() and the budget rung's
 // fence_blocked classification.
-std::size_t VmmSpace::fenced_idle_locked_() const noexcept {
+std::size_t VmmSpace::fenced_idle_locked_(std::uintptr_t ex_lo,
+                                          std::uintptr_t ex_hi,
+                                          std::int64_t* youngest_ms) const noexcept {
     std::size_t fenced_idle = 0;
+    if (youngest_ms) *youngest_ms = -1;
     auto& cov = fence_cov_scratch_;
     cov.clear();
     for (const auto& [gb, g] : vacate_guards_) {
         (void)gb;
-        if (g.fenced && g.hi > g.lo) cov.emplace_back(g.lo, g.hi);
+        if (g.fenced && g.hi > g.lo) {
+            cov.emplace_back(g.lo, g.hi);
+            if (youngest_ms && g.vacated_ms > *youngest_ms)
+                *youngest_ms = g.vacated_ms;
+        }
     }
     std::sort(cov.begin(), cov.end());
     const auto count_range = [&](std::uintptr_t lo, std::uintptr_t hi) noexcept {
         for (std::uintptr_t g = lo; g < hi; g += gran_) {
+            // The caller's own retry window is excluded exactly as the
+            // harvest excludes it: those granules are idle only because the
+            // ask unwound to get here, and counting them credited the ask
+            // with its own footprint (fence_blocked from a stale fence over
+            // a 256 MiB window against a 64 MiB shortfall on a full card).
+            if (ex_hi > ex_lo && g >= ex_lo && g < ex_hi) continue;
             const long gi = gindex_(g);
             if (gi < 0) continue;
             const Granule& gr = granules_[static_cast<std::size_t>(gi)];
@@ -3715,7 +3794,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     // line's reading depends on. The scratch vector is a member so this
     // takes no allocator round-trip under mu_ — stats() sits on make_room's
     // per-candidate path, and that is the lock every alloc contends.
-    if (fenced_guard_count_ != 0) fenced_idle = fenced_idle_locked_();
+    if (fenced_guard_count_ != 0) fenced_idle = fenced_idle_locked_(0, 0, nullptr);
     st.committed_idle = idle;
     st.idle_fenced    = fenced_idle;
     st.draining       = draining;
@@ -3723,14 +3802,17 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
         // Consistent (call, rc, ms) triple: the writer stores ms then
         // packed; read packed, ms, packed and retry if packed moved.
         std::uint64_t p = 0; std::int64_t ms = -1;
-        for (int tries = 0; tries < 4; ++tries) {
+        bool stable = false;
+        for (int tries = 0; tries < 4 && !stable; ++tries) {
             p  = last_drv_fail_packed_.load(std::memory_order_acquire);
             ms = last_drv_fail_ms_.load(std::memory_order_acquire);
-            if (last_drv_fail_packed_.load(std::memory_order_acquire) == p) break;
+            stable = last_drv_fail_packed_.load(std::memory_order_acquire) == p;
         }
         st.last_drv_fail_call = static_cast<int>(p >> 32);
         st.last_drv_fail_rc   = static_cast<int>(static_cast<std::uint32_t>(p));
-        st.last_drv_fail_age_ms = ms < 0 ? -1 : steady_ms_() - ms;
+        // A torn read (four consecutive changes — a shortfall storm) reports
+        // "age unknown" rather than an age that belongs to another failure.
+        st.last_drv_fail_age_ms = (!stable || ms < 0) ? -1 : steady_ms_() - ms;
     }
     st.va_leaked      = va_leaked_;
     st.pinned         = pinned;

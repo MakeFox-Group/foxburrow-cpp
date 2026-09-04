@@ -1308,8 +1308,14 @@ private:
     // filter. Now one function does, and all four call it.
     void va_give_clean_locked_(std::uintptr_t base, std::size_t bytes) noexcept;
     // Fenced-idle bytes (guard-driven); caller holds mu_. Shared by stats()
-    // and the budget rung's fence_blocked classification.
-    std::size_t fenced_idle_locked_() const noexcept;
+    // (ex 0,0, nullptr) and the budget rung's fence_blocked classification,
+    // which EXCLUDES the ask's own pinned retry window [ex_lo, ex_hi) — those
+    // granules are idle only because the ask unwound, and the harvest
+    // excluded them too — and receives the steady-clock ms of the YOUNGEST
+    // fenced guard that contributed, so a leaked fence that never lifts
+    // cannot classify every refusal on the card as fence_blocked forever.
+    std::size_t fenced_idle_locked_(std::uintptr_t ex_lo, std::uintptr_t ex_hi,
+                                    std::int64_t* youngest_ms) const noexcept;
     // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:
     // 0 guards ⇒ no mu_ taken per cuMemUnmap. Mirrors vacate_guards_.size().
     std::atomic<std::size_t> vacate_guard_count_{0};

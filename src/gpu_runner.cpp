@@ -1055,6 +1055,16 @@ void GpuRunner::loop() {
             // with an illegal-address fault left the card Online because
             // the offline gate tested the first exception (round-5 audit).
             std::string cls_msg = e.what();
+            // A DEAD-CARD refusal (Arena::allocate's typed abandoned_ guard →
+            // "memory is poisoned (dying context)"). Not an OOM by text, so
+            // it skipped the OOM recovery and the local re-queue and failed
+            // the whole job as Retryable — a visible user error for a card
+            // that main.cpp is already taking offline, where the mid-ladder
+            // poisoned exits re-queued locally. Routed to the re-queue below.
+            auto is_dead_card = [](const std::string& m) {
+                return m.find("memory is poisoned (dying context)") != std::string::npos;
+            };
+            bool cls_dead = is_dead_card(cls_msg);
             if (is_oom(e)) {
                 // THE INVENTORY (owner-requested): every OOM prints what is
                 // actually on the card — named components with sizes, the
@@ -1239,6 +1249,7 @@ void GpuRunner::loop() {
                         cls_oom       = is_oom(e2);
                         cls_byte_gate = is_byte_gate(e2);
                         cls_msg       = e2.what();
+                        cls_dead      = is_dead_card(cls_msg);
                         spdlog::error("[gpu-{}] runner: work failed even after hard "
                                       "evict + retry: {}", lane_.index(), e2.what());
                     }
@@ -1266,6 +1277,7 @@ void GpuRunner::loop() {
                         cls_oom       = is_oom(e2);
                         cls_byte_gate = is_byte_gate(e2);
                         cls_msg       = e2.what();
+                        cls_dead      = is_dead_card(cls_msg);
                         spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
                                      "escalating (torch → re-queue → bounce)",
                                      lane_.index(), (*sp)->op_tag(),
@@ -1302,14 +1314,21 @@ void GpuRunner::loop() {
                 // the tag, so "the last 220 chars" was 220 chars of frame
                 // lines and the one useful part (the head, with the reason)
                 // was dropped. The last failure's text, not the first's.
+                // Cut at the END of the tag: the arena's text is ~186 chars
+                // and the tag is its last token, so a fixed 220-char head ran
+                // into the backtrace (which begins with a newline) and then
+                // printed the tag a second time. One record, one line.
                 const std::string& m = cls_msg;
                 const auto tagp = m.find("[fb-class=");
+                const auto tage = tagp != std::string::npos ? m.find(']', tagp)
+                                                           : std::string::npos;
+                const std::size_t cut = tage != std::string::npos
+                    ? tage + 1 : std::min<std::size_t>(m.size(), 220);
                 spdlog::warn("[gpu-{}] OOM was a BYTE-GATE refusal (card had "
                              "the bytes) — torch terminal SKIPPED, "
-                             "re-queueing instead: {}{} {}",
-                             lane_.index(), m.substr(0, 220),
-                             m.size() > 220 ? "..." : "",
-                             tagp != std::string::npos ? m.substr(tagp, 24) : "");
+                             "re-queueing instead: {}{}",
+                             lane_.index(), m.substr(0, cut),
+                             cut < m.size() ? " ..." : "");
             }
             if (!recovered && !cancelled_in_retry && cls_oom && !cls_byte_gate) {
                 auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
@@ -1369,6 +1388,16 @@ void GpuRunner::loop() {
                     } catch (const foxburrow::CancelledSignal&) {
                         cancelled_in_retry = true;
                     } catch (const std::exception& e3) {
+                        // THE THIRD ARM. The post-torch retry is the one most
+                        // likely to surface a device fault (the card was just
+                        // reset), and it was the one arm that did not update
+                        // the last-failure class — so a sticky fault after a
+                        // torch left cls_oom true, the offline gate silent,
+                        // and the stage re-queued onto a bricked card.
+                        cls_oom       = is_oom(e3);
+                        cls_byte_gate = is_byte_gate(e3);
+                        cls_msg       = e3.what();
+                        cls_dead      = is_dead_card(cls_msg);
                         // Truthful on denial (gate #5 B3): a cooldown-denied
                         // torch left the card exactly as the ladder found it,
                         // and logging it as TORCHED sent the last two
@@ -1507,7 +1536,7 @@ void GpuRunner::loop() {
                 // the bot, exactly as before. Jobs (atomic) have no pool to return to.
                 bool requeued = false;
                 std::string fail_msg = cls_msg;
-                if (cls_oom) {
+                if (cls_oom || cls_dead) {
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                         // Every stage caches its consumed inputs (take_or_cached), so a
                         // re-queue to ANOTHER card is always safe — the cache migrates

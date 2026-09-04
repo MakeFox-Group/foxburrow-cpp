@@ -8,6 +8,8 @@
 #include <torch/torch.h>
 #include <spdlog/spdlog.h>   // HandleScope's per-release failure reporting
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -512,6 +514,10 @@ private:
     TenancyPins load_pin_vae_;
     TenantId tok_vae_    = kNoTenant;
     TenantId tok_lora_   = kNoTenant;
+    // Bumped under life_->m on every fresh at-output registration and
+    // captured by that row's unload hook; a hook whose captured generation
+    // no longer matches is for a stale row and grants without clearing.
+    std::uint64_t lora_reg_gen_ = 0;
     // Process-monotonic id, keys this pipeline's at-output residency row so
     // two pipelines for one checkpoint on one card never share a row, and a
     // new pipeline can never adopt a dead one's orphan by name. A counter,

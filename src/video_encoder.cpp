@@ -478,7 +478,13 @@ public:
             // Report BOTH candidate causes with the actual free VRAM, so the next
             // person does not have to guess which one they are looking at.
             std::size_t free_b = 0, total_b = 0;
-            (void)cudaMemGetInfo(&free_b, &total_b);
+            // A failed query must not read as "0 MiB free" (capacity, torch-
+            // eligible) — a context sick enough to refuse cudaMemGetInfo is
+            // not a capacity problem a torch fixes. Cleared, like every
+            // other failed query in this tree, so the sticky error does not
+            // surface at an unrelated later check.
+            const bool mem_query_ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+            if (!mem_query_ok) { free_b = total_b = 0; (void)cudaGetLastError(); }
             spdlog::error("nvenc: OpenEncodeSessionEx failed ({}) with {:.0f} MiB free of {:.0f} MiB. "
                           "This is a RESOURCE failure, not a capability one: either the card lacks room "
                           "for the session's own surfaces (NVENC allocates OUTSIDE the torch caching "
@@ -490,11 +496,19 @@ public:
                 + "): " + std::to_string(free_b >> 20) + " MiB free of "
                 + std::to_string(total_b >> 20) + " MiB — out of VRAM headroom for the encode session, "
                   "or no free NVENC session on this system"
-                  // Byte-gate when the driver still has room for the surfaces:
-                  // the per-system NVENC session cap is not VRAM, and a torch
-                  // cannot free a session slot. Capacity only when the driver
-                  // is genuinely tight, where stripping residency helps.
-                + ((free_b >> 20) >= 512 ? " [fb-class=byte-gate]" : " [fb-class=capacity]"));
+                  // The class decides only whether the R2 torch may run; the
+                  // evict + emptyCache + yield backstop (the thing that actually
+                  // recovers NVENC surfaces) runs on both. Byte-gate when the
+                  // driver still holds a rescue quantum — a torch cannot free a
+                  // per-system NVENC session slot, and stripping residency for
+                  // one would destroy peers for nothing. Capacity only when the
+                  // driver is genuinely within that quantum of empty. Note the
+                  // file's own recorded incident (~2 GiB free, surfaces still
+                  // short) lands byte-gate: the backstop yields there; a torch
+                  // would not have helped it either. A failed query is
+                  // byte-gate: a sick context is not a capacity fault.
+                + ((!mem_query_ok || free_b >= fb::kDriverRescueBytes)
+                       ? " [fb-class=byte-gate]" : " [fb-class=capacity]"));
         }
         nv_check(nullptr, st, "NvEncOpenEncodeSessionEx");
     }

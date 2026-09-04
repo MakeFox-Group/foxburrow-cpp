@@ -1397,11 +1397,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             //  (1) RAID THE POOL. Pooled handles are unmapped physical
             //      memory we are holding for reuse; releasing them both
             //      lowers the budget sum and hands the driver real bytes.
-            //  (2) WAIT OUT THE STAGE BOUNDARY, bounded: release_span
-            //      bumps idle_epoch_ and notifies idle_cv_, so the wait
-            //      wakes on a REAL free burst; 3x100 ms costs less than
-            //      killing a stage whose inputs are consumed (not
-            //      retriable in place).
+            //  (2) IMMEDIATE RECLAIM (reclaim_now). This used to be a
+            //      bounded 3x100 ms wait on idle_cv_ for the stage boundary;
+            //      owner ruling R1 (no waiting after acceptance) replaced it
+            //      with eviction. idle_cv_/idle_epoch_ still exist and are
+            //      still notified, but NOTHING waits on them today — see the
+            //      note at their declaration.
             if (!capture_gate_up()) {
                 // Sized by the NET shortfall (need_new_bytes: need minus what
                 // the stash and pool already cover — audit HIGH on 62f41b1:
@@ -2824,9 +2825,11 @@ void VmmSpace::lift_vacate_fence(std::uintptr_t base) noexcept {
     if (was_fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
     it->second.fenced = false;   // record stays for the audit window
     prune_vacate_guards_locked_(steady_ms_());
-    // The granules this fence was withholding are harvestable NOW — wake the
-    // rungs parked in their bounded idle waits, or a retry sleeps out its
-    // full 3x100 ms against bytes that just became cashable (audit r4 LOW).
+    // The granules this fence was withholding are harvestable NOW. This
+    // bump-and-notify was written to wake rungs parked in bounded idle waits
+    // (audit r4 LOW); those waits were deleted under owner ruling R1 and
+    // NOTHING waits on idle_cv_ today, so this is a no-op with a constant
+    // cost, kept only so a future waiter sees the lift. See the declaration.
     if (was_fenced) {
         ++idle_epoch_;
         idle_cv_.notify_all();
@@ -3300,15 +3303,18 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     // alloc and release_span contends. It is the profile-parse outage shape,
     // O(N) work under a dispatch-path lock.
     //
-    // Inverted, it is O(fenced bytes / gran_): there are a handful of guards,
-    // and only their covers can contribute. Covers are merged first because
-    // register_vacate_guard_locked_'s union arm and overlapping hard-reap
-    // guards can cover the same granule twice, and double-counting here would
-    // over-subtract in servable_now — the exact over-reporting this term
-    // exists to end, with the sign flipped.
+    // Inverted, it is O(guards + fenced bytes / gran_) — the guard scan
+    // includes UN-fenced records, which linger 30 s for the unmap audit, plus
+    // an O(k log k) sort of the k fenced covers. Covers are merged first
+    // because register_vacate_guard_locked_'s union arm and overlapping
+    // hard-reap guards can cover the same granule twice, and double-counting
+    // would break the idle_fenced <= committed_idle invariant the [fb-oom]
+    // line's reading depends on. The scratch vector is a member so this
+    // takes no allocator round-trip under mu_ — stats() sits on make_room's
+    // per-candidate path, and that is the lock every alloc contends.
     if (fenced_guard_count_ != 0) {
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> cov;
-        cov.reserve(vacate_guards_.size());
+        auto& cov = fence_cov_scratch_;
+        cov.clear();
         for (const auto& [gb, g] : vacate_guards_) {
             (void)gb;
             if (g.fenced && g.hi > g.lo) cov.emplace_back(g.lo, g.hi);
@@ -3322,16 +3328,16 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
                 const Granule& gr = granules_[static_cast<std::size_t>(gi)];
                 // The census predicate above, VERBATIM, plus nothing: a
                 // granule counts as fenced-idle only if it was counted as
-                // idle, which is what makes idle_fenced a strict subset of
-                // committed_idle and the subtraction in servable_now safe.
+                // idle, so idle_fenced <= committed_idle holds unconditionally
+                // and any future subtraction of it cannot underflow.
                 if (gr.state == GState::mapped && gr.refs == 0 &&
                     gr.pins == 0 && !gr.quarantined)
                     fenced_idle += gran_;
             }
         };
         // Explicit first-element flag, never a zero sentinel on the bound:
-        // refresh_guard_bounds_locked_ uses `hi == 0` for this and it is a
-        // latent narrowing bug there; do not copy the pattern.
+        // refresh_guard_bounds_locked_ used a `hi == 0` sentinel and it was
+        // a latent narrowing bug; both now use an explicit flag.
         bool have = false;
         std::uintptr_t clo = 0, chi = 0;
         for (const auto& [lo, hi] : cov) {
@@ -3459,23 +3465,38 @@ std::size_t VmmSpace::servable_now(Band band) const noexcept {
     // about. Two reasons it is wrong HERE, and both have to hold before
     // anyone re-adds it.
     //
-    // 1. EVERY CONSUMER OF THIS NUMBER IS PREDICTIVE, NOT IMMEDIATE. The
-    //    callers are tile and batch sizers deciding what to run NEXT
-    //    (pick_vae_tile_*, the anima and sdxl step-downs). A vacate fence is
+    // 1. EVERY POLICY CONSUMER OF THIS NUMBER IS PREDICTIVE, NOT IMMEDIATE
+    //    (the other two readers are telemetry: the [fb-oom] line and the
+    //    /vram/map dashboard). The policy callers are tile and batch sizers
+    //    deciding what to run NEXT — pick_vae_tile_* via arena_max_contiguous
+    //    in sdxl_helpers and anima_pipeline, and their step-downs. A fence is
     //    transient by construction: it lifts as soon as the lane streams
     //    drain past the vacate, and half of them are gone inside ~700 ms.
     //    The bytes a sizer is asking about are bytes it will spend after
     //    that, so counting them is the ACCURATE answer for this question,
     //    not a generous one.
     //
+    //    ONE READER IS IMMEDIATE, and "every" would be false without naming
+    //    it: sdxl_helpers' reduce_config re-reads this number inside the
+    //    VAE-decode OOM retry loop, stepping the config down until the
+    //    formula peak fits the CURRENT run. Over-reporting there costs extra
+    //    throws (a config that would have fit is stepped past while the
+    //    fence stands), never a wrong final answer: the ladder is finite and
+    //    rethrows the original OOM at the smallest config. Acceptable, and
+    //    the same status quo it had before this term existed.
+    //
     // 2. UNDER-REPORTING HERE BUYS EVICTIONS, NOT SMALLER TILES. The note
     //    above ("erring low costs a smaller tile") is incomplete and must
     //    not be used to justify the subtraction. pick_vae_tile_* does not
     //    only size against this number — when the ask does not fit it walks
-    //    the eviction list and returns components the caller unloads
-    //    immediately. So a peer's model switch, which fences several GiB for
-    //    a fraction of a second, would fund a component eviction and a cold
-    //    reload that nothing needed, every time it overlapped a decode.
+    //    the eviction list and returns components_to_evict, which the SDXL
+    //    callers unload immediately (pre_evict_tokens in sdxl_helpers). The
+    //    anima callers read only tile_size/tile_batch and drop that field —
+    //    itself a suspect worth its own look, since the selector's contract
+    //    sizes the tile against memory those evictions would free. So a
+    //    peer's model switch, which fences several GiB for a fraction of a
+    //    second, would fund an SDXL component eviction and a cold reload
+    //    that nothing needed, every time it overlapped a decode.
     //
     // The place the distinction genuinely bites is an IMMEDIATE allocation,
     // and that is the ladder in alloc() — which does not consult this

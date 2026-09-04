@@ -1885,6 +1885,14 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
 
 std::size_t Arena::reap_free_slots(bool hard) noexcept {
     if (!carved()) return 0;
+    // abandon() does not clear carved_, so the allocator keeps handing out
+    // this arena after the device is dead. Without this guard a post-abandon
+    // reap ran record_vacate_events_locked_ — event create/record/setDevice —
+    // against the dead context. It degraded gracefully (every record fails,
+    // the slot is kept and re-pinned, a DEGRADED warn) but it was driver
+    // traffic on a device the abandon contract says must see none, and its
+    // sibling sweep_slot_fences already had this exact check.
+    if (abandoned_.load(std::memory_order_acquire)) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     // Lift what earlier vacates' events already allow, so this reap's freed
     // credit is spent against granules a harvest can actually take.
@@ -3434,7 +3442,7 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // looking fix and it is catastrophic.
     //
     // A vacate fence makes bytes unharvestable by a NEW ask, so it is tempting
-    // to net them out of this credit the way servable_now does. But this
+    // to net them out of this credit (Stats::idle_fenced measures them). This
     // function is also the break test of make_room's two eviction loops
     // (cuda_allocator.cpp, `if (a->admissible_bytes() >= bytes) break;`), and
     // for a slot-backed tenant the ONLY way an eviction's bytes reach this
@@ -3449,8 +3457,13 @@ std::size_t Arena::admissible_bytes() const noexcept {
     //
     // The eviction loops and alloc()'s own gate genuinely want different
     // numbers — "bytes eviction can create" vs "bytes a harvest can take
-    // right now" — and this one answers the former. servable_now answers the
-    // latter and IS fence-corrected. Do not unify them.
+    // right now" — and this one answers the former. NOTHING in the tree
+    // answers the latter today: servable_now measures the fenced subset and
+    // deliberately does not subtract it either (its note: every policy
+    // reader is a predictive sizer and the fence is transient). If the
+    // [fb-oom] instrument shows fence-blocked idle is what refuses asks, the
+    // correction belongs in alloc()'s ladder, which consults neither of
+    // these. Never here.
     return base + std::min(vacant_bytes_, st.vacant_backed);
 }
 

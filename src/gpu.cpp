@@ -834,11 +834,15 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
                 //
                 // NOT A WAIT (owner ruling R1, no waiting after acceptance):
                 // sweep_slot_fences is a cudaEventQuery per parked event, so
-                // there is no GPU wait. It does re-take the arena mu_ (the
-                // second acquisition in this hook — reap_free_slots took and
-                // released it on the line above), so it can block on a peer's
-                // alloc under contention. "Nothing blocks" would be too
-                // strong; nothing sleeps and nothing waits on the device.
+                // there is no GPU wait. It does re-take the arena mu_, so it
+                // can block on a peer's alloc under contention — one more
+                // acquisition on a hook that has already taken that lock once
+                // per eviction candidate above (evict_unpinned_for re-reads
+                // available_bytes() -> admissible_bytes() on every pick, and
+                // each unload's evict_tenant takes it again) plus once in
+                // reap_free_slots. This is the cheapest of them. "Nothing
+                // blocks" would be too strong; nothing sleeps and nothing
+                // waits on the device.
                 //
                 // AND IT OFTEN LIFTS NOTHING. Read this before believing the
                 // sweep is what recovers the bytes. A fence's readiness set is
@@ -851,8 +855,15 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
                 // stands. The first draft of this comment claimed the opposite
                 // and was wrong.
                 //
-                // It is kept because it is nearly free and strictly monotone:
-                // when the peers HAVE drained (a stage boundary, an idle
+                // It is kept because it is nearly free and monotone on every
+                // branch but one: it lifts or leaves a fence, never arms one.
+                // The exception is sweep_slot_fences_locked_'s errored branch
+                // — an event query returning anything other than success or
+                // not-ready — which QUARANTINES the span instead of lifting
+                // it. That branch means a dying context, and this site is
+                // capture-gated via reclaim_now, so it is no more reachable
+                // here than at the sweep's other callers. When the peers HAVE
+                // drained (a stage boundary, an idle
                 // neighbour, a single-lane card) it lifts the fence in the
                 // same call and the retry this hook exists to fund gets its
                 // own product instead of refusing beside it. It is an

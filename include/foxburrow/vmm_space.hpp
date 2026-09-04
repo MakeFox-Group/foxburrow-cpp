@@ -595,9 +595,14 @@ public:
         // carrying vacant_backed=4898 MiB of freshly-fenced backing.
         //
         // committed_idle KEEPS its old meaning (it is the census row, and the
-        // band rows must still sum to `committed`); the credit-granting
-        // consumers subtract this instead. Zero whenever no fence is armed,
-        // which is the steady state on an idle card.
+        // band rows must still sum to `committed`). NO CONSUMER SUBTRACTS
+        // THIS TODAY — it is a measurement, printed on the [fb-oom] line.
+        // admissible_bytes must never subtract it (its note says why: it is
+        // make_room's break test, and the fence covers exactly what each
+        // eviction frees). servable_now deliberately does not either (its
+        // note: every policy reader is a predictive sizer, and the fence is
+        // transient). Zero whenever no fence is armed, the steady state on
+        // an idle card.
         std::size_t idle_fenced       = 0;
         // Bytes under VACATED spans that reclaim_span would still accept:
         // every granule mapped and un-quarantined, whole-span, matching
@@ -1051,11 +1056,17 @@ private:
 
     mutable std::mutex        mu_;
     std::condition_variable   commit_cv_;   // waiters on COMMITTING granules / capture gate
-    // Idle-wait channel, SEPARATE from commit_cv_ on purpose: release_span
-    // bumps idle_epoch_ and notifies idle_cv_ ONLY when a granule truly went
-    // ref-free, so the ladder's bounded idle-wait cannot be burned down by
-    // commit/unwind notify traffic, and commit_cv_'s peer-nappers are not
-    // herd-woken by every span free. Both guarded by mu_.
+    // Idle-wait channel, SEPARATE from commit_cv_ on purpose: release_span,
+    // idle_span and lift_vacate_fence bump idle_epoch_ and notify idle_cv_
+    // ONLY when a granule truly went ref-free or harvestable, so a waiter
+    // cannot be burned down by commit/unwind notify traffic.
+    //
+    // NO WAITER EXISTS TODAY. The ladder's bounded idle-wait that consumed
+    // this channel was deleted under owner ruling R1 (no waiting after
+    // acceptance) in favour of reclaim_now; nothing calls wait/wait_for on
+    // idle_cv_ and nothing reads idle_epoch_. The three notify sites are
+    // no-ops with a constant cost, kept so a future waiter (if R1 is ever
+    // relaxed) sees every lift. Both guarded by mu_.
     std::condition_variable   idle_cv_;
     std::uint64_t             idle_epoch_ = 0;
     // Total bytes currently held in ALL in-flight callers' private stashes.
@@ -1219,6 +1230,12 @@ private:
     static constexpr std::int64_t kVacateAuditWindowMs = 30'000;
     std::map<std::uintptr_t, VacateGuard> vacate_guards_;   // guarded by mu_
     std::size_t fenced_guard_count_ = 0;                    // guarded by mu_
+    // Scratch for stats()'s fenced-cover merge (see the idle_fenced pass).
+    // A member, not a local, so the merge takes no allocator round-trip
+    // under mu_: stats() runs once per candidate on make_room's eviction
+    // path. mutable because stats() is const; guarded by mu_ like the rest.
+    mutable std::vector<std::pair<std::uintptr_t, std::uintptr_t>>
+        fence_cov_scratch_;
     // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:
     // 0 guards ⇒ no mu_ taken per cuMemUnmap. Mirrors vacate_guards_.size().
     std::atomic<std::size_t> vacate_guard_count_{0};

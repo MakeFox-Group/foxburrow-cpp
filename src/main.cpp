@@ -1947,15 +1947,18 @@ int main(int argc, char** argv) {
         if (ini.defaults.fb_arena_mib > 0) {
             arena_bytes = static_cast<std::size_t>(ini.defaults.fb_arena_mib) << 20;
         } else {
-            std::size_t smallest_free = SIZE_MAX;
+            std::size_t smallest_free = SIZE_MAX, smallest_total = SIZE_MAX;
             for (const int d : devs) {
                 std::size_t fr = 0, tot = 0;
                 c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(d));
-                if (cudaMemGetInfo(&fr, &tot) == cudaSuccess)
+                if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
                     smallest_free = std::min(smallest_free, fr);
+                    smallest_total = std::min(smallest_total, tot);
+                }
                 cudaGetLastError();
             }
             if (smallest_free == SIZE_MAX) smallest_free = std::size_t(4) << 30;
+            if (smallest_total == SIZE_MAX) smallest_total = smallest_free;
             // What we leave behind depends on WHAT we serve.
             //
             // Serving scratch only, stock still has to hold every checkpoint's
@@ -1984,12 +1987,18 @@ int main(int argc, char** argv) {
                 // Kept ONLY to size the bands, which are fleet-wide by nature
                 // (a band is sized for a typical stage). The arena itself is
                 // carved per card inside carve_all -- see auto_reserve.
-                arena_bytes = smallest_free > reserve ? smallest_free - reserve : 0;
+                // TOTAL-based, matching the per-card carve below: the bands must be sized from
+                // the arena the card will ACTUALLY get, and that is now (total - reserve). Sizing
+                // them from FREE meant a card sharing its GPU with another process got bands
+                // scaled to whatever that process happened to be holding at boot.
+                arena_bytes = smallest_total > reserve ? smallest_total - reserve : 0;
+                if (arena_bytes > smallest_free) arena_bytes = smallest_free;
                 arena_bytes &= ~((std::size_t(256) << 20) - 1);
                 auto_reserve_bytes = reserve;
-                spdlog::info("[fb-carve] auto-size: PER CARD (own free - {} MiB "
-                             "reserve); bands sized from the fleet minimum {} MiB",
-                             reserve >> 20, smallest_free >> 20);
+                spdlog::info("[fb-carve] auto-size: PER CARD (own total - {} MiB reserve, capped "
+                             "by own free); bands sized from the fleet minimum total {} MiB "
+                             "(free {} MiB)",
+                             reserve >> 20, smallest_total >> 20, smallest_free >> 20);
             } else {
                 const int pct = 30;
                 arena_bytes = (smallest_free / 100) * static_cast<std::size_t>(pct);

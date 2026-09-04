@@ -603,10 +603,14 @@ struct DefaultsConfig {
     // handful of allocations.
     int fb_arena_pct = 85;
 
-    // [defaults] fb_arena_reserve_mib — absolute bytes left OUTSIDE the arena.
+    // [defaults] fb_arena_reserve_mib — absolute bytes of the CARD left OUTSIDE the arena.
     //
-    // arena = free-at-carve - reserve. An amount, not a fraction, because the
-    // thing being reserved for does not scale with the card.
+    // arena = TOTAL - reserve, capped by what is actually free. An amount, not a fraction,
+    // because the thing being reserved for does not scale with the card. Against TOTAL and
+    // not against free, because the reserve has to cover every non-arena holder of this GPU —
+    // the boot context, stock, NVENC, and any OTHER PROCESS. Measured against free it floated
+    // with whoever booted first: on a 12 GiB card shared with Plex and ardensrv (~3.6 GiB), a
+    // 7424 MiB reserve produced an 802 MiB arena instead of the intended 4.4 GiB.
     //
     // 256, because that is what the fleet has always run: it is
     // vram_safety_margin_mib, the margin the ledger held back from free_post,
@@ -624,7 +628,12 @@ struct DefaultsConfig {
     // system divides, so raising it "for safety" silently withdraws capability
     // somewhere else; it is only safe to raise one alongside the ceiling it
     // feeds.
-    int fb_arena_reserve_mib = 256;
+    // 512 with the TOTAL-based meaning (2026-09-03), which is the same real margin the fleet
+    // has always run: it used to be measured against FREE, so the boot context (~200 MiB) sat
+    // outside it and the true gap was ~455 MiB. Measured against total, 512 keeps that gap and
+    // makes the number mean what an operator reads it to mean — "leave this many MiB of the
+    // card to everything that is not the arena", including another process on the same GPU.
+    int fb_arena_reserve_mib = 512;
 
     // [defaults] fb_arena_weights — let the arena serve WEIGHTS, not just
     // scratch. OFF by default, and the measurement is why.

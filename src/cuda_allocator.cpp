@@ -1154,9 +1154,16 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         const std::size_t measured_ctx = tot - fr;   // boot context, measured
         const std::size_t fence_floor =
             std::max<std::size_t>(per_device.auto_reserve, kDriverFenceFloor);
-        // fr already excludes the boot context (the driver subtracted it),
-        // so B = fr - fence_floor — no double count (the lactose lesson).
-        std::size_t budget = fr > fence_floor ? fr - fence_floor : 0;
+        // THE RESERVE IS AGAINST THE WHOLE CARD, not against what happens to be free
+        // (owner ruling 2026-09-03). What must stay outside the arena is the boot context,
+        // stock, NVENC — and ANY OTHER PROCESS sharing this GPU. Measured against `fr` the
+        // reserve floated with whoever booted first: on carbohydrate, where Plex and ardensrv
+        // hold ~3.6 GiB, asking to leave 7424 MiB free left the arena 802 MiB instead of the
+        // intended 4.4 GiB, and the tagger could not load its own 48 MiB. Against `tot` an
+        // operator can say "leave 6 GiB of this card alone" and have it mean that, whatever
+        // else is resident. Still capped by `fr`: we cannot carve bytes someone else holds.
+        std::size_t budget = tot > fence_floor ? tot - fence_floor : 0;
+        if (budget > fr) budget = fr;
         // An explicit capacity is an OPERATOR CEILING, not a target: the
         // scratch-only mode (fb_arena_weights=off) must leave stock most of
         // the card, and an explicit fb_arena_mib keeps meaning what it says.
@@ -1169,10 +1176,11 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             req.lanes = std::max<std::uint32_t>(1, it->second);
         req.capacity = budget;
 
-        spdlog::info("[fb-carve] dev={} budget: total {} MiB - boot ctx {} "
-                     "MiB - fence {} MiB => B = {} MiB",
-                     dev, tot >> 20, measured_ctx >> 20, fence_floor >> 20,
-                     budget >> 20);
+        spdlog::info("[fb-carve] dev={} budget: total {} MiB - reserve {} MiB "
+                     "=> B = {} MiB (free {} MiB, of which {} MiB is already held by the "
+                     "boot context and any other process on this GPU)",
+                     dev, tot >> 20, fence_floor >> 20, budget >> 20,
+                     fr >> 20, measured_ctx >> 20);
 
         // Boot check (2.2.d): a 12 GB card MUST clear the max-dims hires
         // single-stage cost with margin, or it refuses structurally and

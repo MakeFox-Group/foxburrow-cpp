@@ -260,8 +260,11 @@ public:
     // before the checkpoint/UNet they decorate, and switching LoRA sets needs
     // no checkpoint reload.
 
-    // Drop all at-output LoRA factors from the loaded components and release
-    // the LoRA residency entry. Call before applying a new (or empty) set.
+    // Release this manager's at-output LoRA residency row and zero its slot
+    // accounting. Deliberately does NOT touch the factors on the shared
+    // component copies (see the definition: the sig is the source of truth
+    // and every apply site acts on needs_apply()). Call before applying a
+    // new (or empty) set, and from destroy.
     void clear_loras_all();
 
     // Which group of components a batch of at-output factors was applied to.
@@ -509,6 +512,12 @@ private:
     TenancyPins load_pin_vae_;
     TenantId tok_vae_    = kNoTenant;
     TenantId tok_lora_   = kNoTenant;
+    // Process-monotonic id, keys this pipeline's at-output residency row so
+    // two pipelines for one checkpoint on one card never share a row, and a
+    // new pipeline can never adopt a dead one's orphan by name. A counter,
+    // not the object address: addresses recur.
+    static inline std::atomic<std::uint64_t> next_instance_id_{1};
+    const std::uint64_t instance_id_ = next_instance_id_.fetch_add(1);
     // At-output LoRA factor bytes currently attached, per LoraSlot. The
     // registry entry is sized at the sum (see register_lora_residency).
     std::size_t         lora_slot_bytes_[2] = {0, 0};

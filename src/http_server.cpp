@@ -1758,6 +1758,14 @@ void ws_handle_claim(WSSession& session,
         std::lock_guard<std::mutex> lk(g_claim_fence_mu);
         auto it = g_claim_fence.find(job_id);
         if (it != g_claim_fence.end() && !(attempt_epoch > it->second)) {
+            // Logged like every other claim refusal (this one bypasses err()
+            // because it runs under g_claim_fence_mu and carries job_id).
+            static std::atomic<std::uint64_t> ns{0};
+            const auto ks = ns.fetch_add(1, std::memory_order_relaxed);
+            if (ks < 32 || (ks & 0x3Fu) == 0)
+                spdlog::warn("[claim] REFUSED code=superseded job={} — "
+                             "attempt_epoch not above the accepted epoch "
+                             "(occurrence {})", job_id, ks + 1);
             nlohmann::json e;
             e["type"]    = "claim_error";
             e["req_id"]  = req_id;

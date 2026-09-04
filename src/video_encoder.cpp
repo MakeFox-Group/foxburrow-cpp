@@ -489,7 +489,12 @@ public:
                 "video_encoder: could not open an NVENC session (" + std::to_string(static_cast<int>(st))
                 + "): " + std::to_string(free_b >> 20) + " MiB free of "
                 + std::to_string(total_b >> 20) + " MiB — out of VRAM headroom for the encode session, "
-                  "or no free NVENC session on this system");
+                  "or no free NVENC session on this system"
+                  // Byte-gate when the driver still has room for the surfaces:
+                  // the per-system NVENC session cap is not VRAM, and a torch
+                  // cannot free a session slot. Capacity only when the driver
+                  // is genuinely tight, where stripping residency helps.
+                + ((free_b >> 20) >= 512 ? " [fb-class=byte-gate]" : " [fb-class=capacity]"));
         }
         nv_check(nullptr, st, "NvEncOpenEncodeSessionEx");
     }

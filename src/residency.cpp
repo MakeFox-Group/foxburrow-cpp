@@ -295,6 +295,12 @@ bool CardResidency::set_bytes(TenantId t, std::size_t bytes) {
     std::lock_guard<std::mutex> lk(s.mu);
     auto it = s.rows.find(t);
     if (it == s.rows.end() || !it->second.live) return false;
+    // A RETIRING row is about to be erased: forget() set the flag, dropped
+    // this lock, and is running the unload hook. Resizing it "succeeds" and
+    // lets the caller keep a token whose row vanishes moments later — the
+    // freshly applied LoRA factors would then run the stage with no row and
+    // no pin. Both callers treat false as "drop the token, re-register".
+    if (it->second.retiring) return false;
     it->second.e.bytes = bytes;
     return true;
 }

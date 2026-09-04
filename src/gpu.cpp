@@ -820,6 +820,10 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
         try {
             if (auto* ar = fb::FbCudaAllocator::instance().arena(cuda_dev)) {
                 (void)ar->reap_free_slots();   // soft: vacate, keep VA
+                // (The fence sweep is NOT here. reap_free_slots sweeps before
+                // it reaps; the only sweep this hook adds is on the freed==0
+                // branch below, and the argument for it lives there.)
+                // ---- historical note, kept for the incident it records ----
                 // SWEEP AFTER THE REAP, NOT ONLY BEFORE IT. reap_free_slots
                 // lifts what EARLIER vacates already allow and then arms a
                 // FRESH fence over the slot it just vacated — the very
@@ -875,13 +879,8 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
                 // the span, which is a correctness-critical change to the
                 // context-death class and does not belong in this fix.
                 //
-                // NOT GATED ON freed > 0 — the sweep runs below, outside this
-                // block. The refusal this hook serves does not require the
-                // eviction to have freed anything: with every resident pinned
-                // or hot-vetoed, evict_unpinned_for returns 0, and a fence an
-                // EARLIER vacate armed may still be the only thing between
-                // the ask and gigabytes of idle. One extra mu_ acquisition
-                // per reclaim round buys the lift in that case too.
+                // (end historical note — the sweep this argued for was
+                // measured to lift nothing here; see the freed==0 branch.)
             }
         } catch (...) {}
     }

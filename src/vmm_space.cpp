@@ -406,6 +406,28 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, Band band) noex
         }
         return n;
     };
+    // Does the WOULD-BE take-span cover a QUARANTINED granule? The give-back
+    // filter (va_give_clean_locked_) withholds such VA when a span is
+    // released, but a granule can be quarantined AFTER its VA is already on
+    // the free list — unmap_or_restore_ on an idle granule (lazy decommit:
+    // the span was released, the granule stayed mapped) and quarantine_idle
+    // on an errored vacate fence over a hard-reaped span. Neither carves the
+    // free list. Without this test the next same-size ask took that block,
+    // classify returned Fail::poisoned, and a healthy card went "offline".
+    // Rejecting the candidate here costs one granule walk per candidate,
+    // the same walk span_unmapped already does; the block stays listed and
+    // is skipped by every later take the same way.
+    const auto span_tainted = [&](std::uintptr_t addr, std::size_t sz) -> bool {
+        const std::uintptr_t base = take_high ? addr + sz - bytes : addr;
+        const std::uintptr_t glo = base & ~(gran_ - 1);
+        const std::uintptr_t ghi = align_up_(base + bytes, gran_);
+        for (std::uintptr_t g = glo; g < ghi; g += gran_) {
+            const long gi = gindex_(g);
+            if (gi >= 0 && granules_[static_cast<std::size_t>(gi)].quarantined)
+                return true;
+        }
+        return false;
+    };
 
     // THREE ROUNDS, not two passes: the mapped-only and take-anything passes
     // run against the band's current territory, and if neither fits, the
@@ -433,6 +455,7 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, Band band) noex
                 std::size_t best_cost = ~std::size_t(0);
                 int scored = 0;
                 const auto consider = [&](std::uintptr_t addr, std::size_t sz) {
+                    if (span_tainted(addr, sz)) { ++scored; return; }
                     const std::size_t c = span_unmapped(addr, sz);
                     if (c < best_cost) { best_cost = c; chosen = addr; chosen_bytes = sz; }
                     ++scored;
@@ -460,10 +483,15 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, Band band) noex
             } else {
                 if (!take_high) {
                     for (const auto& [addr, sz] : bk)
-                        if (sz >= bytes) { chosen = addr; chosen_bytes = sz; break; }
+                        if (sz >= bytes && !span_tainted(addr, sz)) {
+                            chosen = addr; chosen_bytes = sz; break;
+                        }
                 } else {
                     for (auto it = bk.rbegin(); it != bk.rend(); ++it)
-                        if (it->second >= bytes) { chosen = it->first; chosen_bytes = it->second; break; }
+                        if (it->second >= bytes &&
+                            !span_tainted(it->first, it->second)) {
+                            chosen = it->first; chosen_bytes = it->second; break;
+                        }
                 }
             }
             if (chosen == 0 && chosen_bytes == 0) continue;
@@ -641,7 +669,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
     //
     // Changing it means changing the acceptance test with it, which is an owner
     // decision. Flagged, not smuggled.
-    if (!initialised() || abandoned() || bytes == 0) { res.fail = Fail::refused; return res; }
+    if (!initialised() || bytes == 0) { res.fail = Fail::refused; return res; }
+    if (abandoned()) {   // typed: see Arena::allocate's abandoned_ guard
+        res.fail = Fail::poisoned; res.reason = Reason::poisoned; return res;
+    }
     // kAlignVmm (512 B) still aligns the SPAN. It no longer has anything to do
     // with placement: it was the reason segregation was inexpressible, because
     // a 512-aligned span can share a granule with its neighbour and a shared
@@ -681,7 +712,6 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
     // resident) -> trim_attempts = 0 -> map-fail ... until the card had no
     // evictable resident left. One retry, counted here and nowhere else.
     int         map_retries      = 0;
-    bool        did_map_retry    = false;
     // Set by the map-failure rung: Phase A must take NEW VA even though a
     // span is kept. Giving the kept span back and re-taking returned the
     // identical block (address-ordered pick from the same bucket), so the
@@ -973,8 +1003,15 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // frontier tail is not free enough to give. Extension and
             // contraction are both tried inside va_take_locked_, so by here
             // there is genuinely no VA path.
-            res.fail   = Fail::va_exhausted;
-            res.reason = Reason::va_exhausted;
+            // TYPED ON A DEAD DEVICE, like every other terminal: the
+            // force_fresh_va retry made this exit reachable mid-ladder, and
+            // abandon() collapses both free lists, so a card that died
+            // between Phase C and this Phase A lands here. Untyped it would
+            // mint "CUDA out of memory" (capacity, torch-eligible) for a
+            // device that is gone.
+            res.fail   = abandoned() ? Fail::poisoned : Fail::va_exhausted;
+            res.reason = abandoned() ? Reason::poisoned : Reason::va_exhausted;
+            if (abandoned()) return res;
             spdlog::error("[vmm] dev={} VA EXHAUSTED for {} MiB {} ask "
                           "(reserved {} MiB, live {} MiB, durable territory "
                           "{} MiB, workspace territory {} MiB, unassigned "
@@ -998,7 +1035,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             Granule& gr = granules_[static_cast<std::size_t>(gi)];
             if (gr.quarantined) {
                 unwind_locked();
-                res.fail = Fail::poisoned;
+                res.fail   = Fail::poisoned;
+                res.reason = Reason::poisoned;
                 return res;
             }
             switch (gr.state) {
@@ -1054,7 +1092,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 live_spans_.erase(kept_span.base);
                 va_live_bytes_ -= std::min(va_live_bytes_, kept_span.bytes);
                 have_kept = false;
-                res.reason = Reason::peer_busy;
+                res.reason = abandoned() ? Reason::poisoned : Reason::peer_busy;
                 // POISONED, NOT commit_oom, IF THE DEVICE DIED UNDER US —
                 // the same conversion the four rung terminals carry, which
                 // this fifth terminal was missed by. A device abandoned
@@ -1247,7 +1285,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                              capture_gate_up() ? " CAPTURE-GATED" : "", k + 1);
             }
             drop_kept();
-            res.reason = capture_gate_up() ? Reason::capture_gated : Reason::budget;
+            res.reason = abandoned()        ? Reason::poisoned
+                       : capture_gate_up()  ? Reason::capture_gated
+                                            : Reason::budget;
             // POISONED, NOT commit_oom, IF THE DEVICE DIED UNDER US. The
             // Fail::poisoned exit added after Phase C only covers asks that
             // reach Phase B; these four rung-terminal refusals sit EARLIER in
@@ -1511,8 +1551,25 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                              squeeze_.load(std::memory_order_relaxed) >> 20,
                              k + 1);
             drop_kept();
+            // FENCE-BLOCKED IS NOT BUDGET. This terminal is reached with
+            // victims.empty(): the harvest found nothing it may take. If the
+            // card nonetheless holds idle memory at least the size of the
+            // shortfall under vacate fences, the bytes exist and the fence
+            // refused — a torch would destroy peers to drain the very lanes
+            // whose events will lift it. Classified apart so the runner
+            // re-queues instead (the maltose 576 MiB / 8064 MiB idle /
+            // driver_free 47 shape this file's own comments record).
+            std::size_t fenced_now = 0;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (fenced_guard_count_ != 0)
+                    fenced_now = fenced_idle_locked_();
+            }
+            const bool fence_blocked = fenced_now >= need_new_bytes && need_new_bytes > 0;
             res.fail   = abandoned() ? Fail::poisoned : Fail::commit_oom;
-            res.reason = abandoned() ? Reason::poisoned : Reason::budget;
+            res.reason = abandoned()   ? Reason::poisoned
+                       : fence_blocked ? Reason::fence_blocked
+                                       : Reason::budget;
             return res;
         }
         // The overshoot slice — the ledger's GENUINE excess only, normally
@@ -1907,7 +1964,6 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // refund comparison is invalidated: it assumes the retry
             // classifies the same window, and this retry does not.
             ++map_retries;
-            did_map_retry  = true;
             force_fresh_va = true;
             have_prev_need = false;
             prev_rung_need_g = 0;
@@ -1916,14 +1972,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
         static std::atomic<std::uint64_t> nm{0};
         const auto km = nm.fetch_add(1, std::memory_order_relaxed);
         if (km < 32 || (km & 0x3Fu) == 0)
+            // Reached only with map_retries >= 1, i.e. the fresh-VA retry
+            // ran and failed too — the message states exactly that.
             spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER {} failed rc={} "
-                         "with the bytes in hand — not a shortfall; {} "
-                         "(occurrence {})",
+                         "with the bytes in hand — not a shortfall; retried "
+                         "on fresh VA and failed again (occurrence {})",
                          device_, bytes >> 20, drv_call_name_(fail_call),
-                         static_cast<int>(fail_rc),
-                         did_map_retry ? "retried on fresh VA and failed again"
-                                       : "no retry left",
-                         km + 1);
+                         static_cast<int>(fail_rc), km + 1);
         drop_kept();
         // A DISTINCT Fail, not commit_oom: the arena's eviction ladder is
         // the same wrong medicine one layer up, and throw_oom classifies
@@ -2610,8 +2665,12 @@ void VmmSpace::note_drv_fail_(DrvCall call, CUresult rc, std::uintptr_t va,
     const std::uint64_t packed =
         (static_cast<std::uint64_t>(static_cast<int>(call)) << 32) |
         static_cast<std::uint32_t>(static_cast<int>(rc));
-    last_drv_fail_packed_.store(packed, std::memory_order_relaxed);
-    last_drv_fail_ms_.store(steady_ms_(), std::memory_order_relaxed);
+    // ms FIRST, then the packed word: stats() reads packed, ms, packed again
+    // and retries on a change, so a reader never pairs failure N+1's call/rc
+    // with failure N's age (the pair was made consistent one field over;
+    // this closes the timestamp too).
+    last_drv_fail_ms_.store(steady_ms_(), std::memory_order_release);
+    last_drv_fail_packed_.store(packed, std::memory_order_release);
     static std::atomic<std::uint64_t> n{0};
     const auto k = n.fetch_add(1, std::memory_order_relaxed);
     if (k < 32 || (k & 0x3Fu) == 0) {
@@ -2638,12 +2697,57 @@ const char* VmmSpace::reason_name(Reason r) noexcept {
         case Reason::claim_cap:       return "claim_cap";
         case Reason::va_exhausted:    return "va_exhausted";
         case Reason::poisoned:        return "poisoned";
+        case Reason::fence_blocked:   return "fence_blocked";
     }
     return "?";
 }
 
+// Fenced-idle bytes, guard-driven (see Stats::idle_fenced for why not
+// granule-driven). Caller holds mu_. Shared by stats() and the budget rung's
+// fence_blocked classification.
+std::size_t VmmSpace::fenced_idle_locked_() const noexcept {
+    std::size_t fenced_idle = 0;
+    auto& cov = fence_cov_scratch_;
+    cov.clear();
+    for (const auto& [gb, g] : vacate_guards_) {
+        (void)gb;
+        if (g.fenced && g.hi > g.lo) cov.emplace_back(g.lo, g.hi);
+    }
+    std::sort(cov.begin(), cov.end());
+    const auto count_range = [&](std::uintptr_t lo, std::uintptr_t hi) noexcept {
+        for (std::uintptr_t g = lo; g < hi; g += gran_) {
+            const long gi = gindex_(g);
+            if (gi < 0) continue;
+            const Granule& gr = granules_[static_cast<std::size_t>(gi)];
+            // The census predicate, VERBATIM, plus nothing: a granule counts
+            // as fenced-idle only if it counts as idle, so
+            // idle_fenced <= committed_idle holds unconditionally.
+            if (gr.state == GState::mapped && gr.refs == 0 &&
+                gr.pins == 0 && !gr.quarantined)
+                fenced_idle += gran_;
+        }
+    };
+    // Explicit first-element flag, never a zero sentinel on the bound:
+    // refresh_guard_bounds_locked_ used a `hi == 0` sentinel and it was
+    // a latent narrowing bug; both now use an explicit flag.
+    bool have = false;
+    std::uintptr_t clo = 0, chi = 0;
+    for (const auto& [lo, hi] : cov) {
+        if (!have) { clo = lo; chi = hi; have = true; continue; }
+        if (lo <= chi) { chi = std::max(chi, hi); continue; }
+        count_range(clo, chi);
+        clo = lo; chi = hi;
+    }
+    if (have) count_range(clo, chi);
+    return fenced_idle;
+}
+
 void VmmSpace::va_give_clean_locked_(std::uintptr_t base,
                                      std::size_t bytes) noexcept {
+    // Post-abandon the free lists are cleared and va_give_locked_ no-ops;
+    // walking granules_ (whose quarantine flags survive abandon) would only
+    // count leaks and log for a dead device.
+    if (abandoned()) return;
     const std::uintptr_t lo   = base & ~(gran_ - 1);
     const std::uintptr_t hi   = align_up_(base + bytes, gran_);
     const std::uintptr_t s_lo = base, s_hi = base + bytes;
@@ -2668,11 +2772,15 @@ void VmmSpace::va_give_clean_locked_(std::uintptr_t base,
             if (b > a) va_leaked_ += b - a;
             static std::atomic<std::uint64_t> nq{0};
             const auto kq = nq.fetch_add(1, std::memory_order_relaxed);
-            if (kq < 16 || (kq & 0xFFu) == 0)
-                spdlog::warn("[vmm] dev={} VA over quarantined granule gi={} "
-                             "va={:#x} LEAKED (not returned to the free list; "
-                             "leaked total {} MiB) (occurrence {})",
-                             device_, gi, g, va_leaked_ >> 20, kq + 1);
+            if (kq < 16 || (kq & 0xFFu) == 0) {
+                try {   // noexcept function; the logger allocates
+                    spdlog::warn("[vmm] dev={} VA over quarantined granule "
+                                 "gi={} va={:#x} LEAKED (not returned to the "
+                                 "free list; leaked total {} MiB) "
+                                 "(occurrence {})",
+                                 device_, gi, g, va_leaked_ >> 20, kq + 1);
+                } catch (...) {}
+            }
             continue;
         }
         if (!in_run) { run_lo = g; in_run = true; }
@@ -3607,51 +3715,21 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     // line's reading depends on. The scratch vector is a member so this
     // takes no allocator round-trip under mu_ — stats() sits on make_room's
     // per-candidate path, and that is the lock every alloc contends.
-    if (fenced_guard_count_ != 0) {
-        auto& cov = fence_cov_scratch_;
-        cov.clear();
-        for (const auto& [gb, g] : vacate_guards_) {
-            (void)gb;
-            if (g.fenced && g.hi > g.lo) cov.emplace_back(g.lo, g.hi);
-        }
-        std::sort(cov.begin(), cov.end());
-        const auto count_range = [&](std::uintptr_t lo,
-                                     std::uintptr_t hi) noexcept {
-            for (std::uintptr_t g = lo; g < hi; g += gran_) {
-                const long gi = gindex_(g);
-                if (gi < 0) continue;
-                const Granule& gr = granules_[static_cast<std::size_t>(gi)];
-                // The census predicate above, VERBATIM, plus nothing: a
-                // granule counts as fenced-idle only if it was counted as
-                // idle, so idle_fenced <= committed_idle holds unconditionally
-                // and any future subtraction of it cannot underflow.
-                if (gr.state == GState::mapped && gr.refs == 0 &&
-                    gr.pins == 0 && !gr.quarantined)
-                    fenced_idle += gran_;
-            }
-        };
-        // Explicit first-element flag, never a zero sentinel on the bound:
-        // refresh_guard_bounds_locked_ used a `hi == 0` sentinel and it was
-        // a latent narrowing bug; both now use an explicit flag.
-        bool have = false;
-        std::uintptr_t clo = 0, chi = 0;
-        for (const auto& [lo, hi] : cov) {
-            if (!have) { clo = lo; chi = hi; have = true; continue; }
-            if (lo <= chi) { chi = std::max(chi, hi); continue; }
-            count_range(clo, chi);
-            clo = lo; chi = hi;
-        }
-        if (have) count_range(clo, chi);
-    }
+    if (fenced_guard_count_ != 0) fenced_idle = fenced_idle_locked_();
     st.committed_idle = idle;
     st.idle_fenced    = fenced_idle;
     st.draining       = draining;
     {
-        const std::uint64_t p =
-            last_drv_fail_packed_.load(std::memory_order_relaxed);
+        // Consistent (call, rc, ms) triple: the writer stores ms then
+        // packed; read packed, ms, packed and retry if packed moved.
+        std::uint64_t p = 0; std::int64_t ms = -1;
+        for (int tries = 0; tries < 4; ++tries) {
+            p  = last_drv_fail_packed_.load(std::memory_order_acquire);
+            ms = last_drv_fail_ms_.load(std::memory_order_acquire);
+            if (last_drv_fail_packed_.load(std::memory_order_acquire) == p) break;
+        }
         st.last_drv_fail_call = static_cast<int>(p >> 32);
         st.last_drv_fail_rc   = static_cast<int>(static_cast<std::uint32_t>(p));
-        const std::int64_t ms = last_drv_fail_ms_.load(std::memory_order_relaxed);
         st.last_drv_fail_age_ms = ms < 0 ? -1 : steady_ms_() - ms;
     }
     st.va_leaked      = va_leaked_;

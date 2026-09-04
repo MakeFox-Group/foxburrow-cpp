@@ -214,7 +214,7 @@ void SDXLPipeline::clear_loras_all() {
     // the thread against itself and wedged the lane (glucose 2026-08-26 02:24).
     // The token and bytes are already cleared, so the hook sees no factors of
     // ours and retires the row without touching the modules.
-    if (victim != kNoTenant) card().forget_model(victim);
+    forget_lora_victim_(victim);   // restores the token on a pinned decline
 }
 
 void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
@@ -264,9 +264,12 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
             // deferred forget then ran B's hook and stripped B's live
             // factors mid-stage (round-4 audit). The object address makes
             // the row this manager's alone; it also makes adopt() unable to
-            // hand a new pipeline a dead pipeline's orphan.
-            e.subkind        = "at_output#" + std::to_string(
-                reinterpret_cast<std::uintptr_t>(this) & 0xffffffu);
+            // hand a new pipeline a dead pipeline's orphan — because the id
+            // is a process-monotonic counter, never an address: a 24-bit
+            // address slice collided mod 16 MiB and, worse, RECURRED, since
+            // make_unique on the same size class routinely returns the block
+            // the previous pipeline just freed (round-5 audit).
+            e.subkind        = "at_output#" + std::to_string(instance_id_);
             e.label          = label_;     // the checkpoint these LoRAs decorate
             e.bytes          = total;
             // loaded_at / last_used / access_count / pinned are no longer declared by
@@ -367,7 +370,7 @@ void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
     }   // life_->m scope
     // OUTSIDE life_->m — see the header comment: forget_model runs the unload
     // hook synchronously and the hook takes life_->m.
-    if (victim != kNoTenant) card().forget_model(victim);
+    forget_lora_victim_(victim);   // restores the token on a pinned decline
 }
 
 // SDXLPipeline::register_load is DELETED — it was dead, and it did not
@@ -1096,8 +1099,16 @@ void SDXLPipeline::release_load_pins() {
 // never releases again. Called OUTSIDE life_->m (the hook takes it).
 void SDXLPipeline::forget_lora_victim_(TenantId victim) {
     if (victim == kNoTenant) return;
+    // PINNED = EXPECTED, NOT A WEDGE. release_clip_handles runs mid-stage
+    // while the stage's TenancyPins still holds the row, so the forget
+    // would decline every time and gpu.cpp would print "DECLINED
+    // retirement" — the very line that exists to make real wedges visible —
+    // once or twice per LoRA job. Check first and restore quietly; the pin
+    // is advisory (it can drop right after), and a lost race only costs the
+    // same warn we would have printed anyway.
     bool forgot = false;
-    (void)card().unload_model(victim, &forgot);
+    if (!card().model_pinned(victim))
+        (void)card().unload_model(victim, &forgot);
     if (forgot) return;                       // granted, or already gone
     std::lock_guard<std::mutex> _life_lk(life_->m);
     // Still ours. Restore only if a register did not land in the gap.
@@ -1109,6 +1120,15 @@ TenantId SDXLPipeline::drop_lora_slot_locked_(LoraSlot slot) {
     const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
     if (tok_lora_ == kNoTenant) return kNoTenant;
     if (total == 0) {
+        // ZERO THE ROW'S BYTES BEFORE HANDING IT OVER. The hook grants
+        // without clearing anything (both slots zero), and the retire then
+        // returned the row's STALE bytes as "freed" into every reclaim
+        // ladder's tally — the "0 MiB freed" pathology inverted: a market
+        // that believed it had freed 125 MiB it had not, and passed over a
+        // genuinely evictable component (round-5 audit). Result ignored:
+        // a false here means the row is gone or retiring, and the forget
+        // below reports that itself.
+        (void)card().set_model_bytes(tok_lora_, 0);
         TenantId victim = kNoTenant;
         std::swap(victim, tok_lora_);
         return victim;

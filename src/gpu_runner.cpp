@@ -1049,6 +1049,12 @@ void GpuRunner::loop() {
             // retry handlers) — the torch gate reads these, never `e`.
             bool cls_oom       = is_oom(e);
             bool cls_byte_gate = is_byte_gate(e);
+            // And the LAST failure's text, for every decision below that
+            // used to read `e`: the sticky-fault offline gate, fail_msg, and
+            // the non-OOM log. A first OOM followed by a retry that died
+            // with an illegal-address fault left the card Online because
+            // the offline gate tested the first exception (round-5 audit).
+            std::string cls_msg = e.what();
             if (is_oom(e)) {
                 // THE INVENTORY (owner-requested): every OOM prints what is
                 // actually on the card — named components with sizes, the
@@ -1232,6 +1238,7 @@ void GpuRunner::loop() {
                     } catch (const std::exception& e2) {
                         cls_oom       = is_oom(e2);
                         cls_byte_gate = is_byte_gate(e2);
+                        cls_msg       = e2.what();
                         spdlog::error("[gpu-{}] runner: work failed even after hard "
                                       "evict + retry: {}", lane_.index(), e2.what());
                     }
@@ -1258,6 +1265,7 @@ void GpuRunner::loop() {
                     } catch (const std::exception& e2) {
                         cls_oom       = is_oom(e2);
                         cls_byte_gate = is_byte_gate(e2);
+                        cls_msg       = e2.what();
                         spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
                                      "escalating (torch → re-queue → bounce)",
                                      lane_.index(), (*sp)->op_tag(),
@@ -1378,9 +1386,9 @@ void GpuRunner::loop() {
             // work Cancelled, so terminalising it here would overwrite that with
             // an error the user did not cause.
             if (!recovered && !cancelled_in_retry) {
-                if (!is_oom(e)) {
+                if (!cls_oom) {
                     spdlog::error("[gpu-{}] runner: work failed: {}",
-                                  lane_.index(), e.what());
+                                  lane_.index(), cls_msg);
                     // CUDA-CLASS FAILURES ONLY. The first cut fired on every
                     // non-OOM exception and printed cudaMalloc advice under a
                     // plain user-input validation error ("invalid sampler
@@ -1399,7 +1407,7 @@ void GpuRunner::loop() {
                     // misleading-forensics failure the narrowing was added to
                     // stop, just one level further in. Name the signatures a
                     // real CUDA/cuBLAS/cuDNN fault actually carries.
-                    const std::string_view what{e.what()};
+                    const std::string_view what{cls_msg};
                     const auto has = [&](std::string_view needle) {
                         return what.find(needle) != std::string_view::npos;
                     };
@@ -1493,8 +1501,8 @@ void GpuRunner::loop() {
                 // producer. Only when the requeue budget is spent does the job fail out to
                 // the bot, exactly as before. Jobs (atomic) have no pool to return to.
                 bool requeued = false;
-                std::string fail_msg = e.what();
-                if (is_oom(e)) {
+                std::string fail_msg = cls_msg;
+                if (cls_oom) {
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                         // Every stage caches its consumed inputs (take_or_cached), so a
                         // re-queue to ANOTHER card is always safe — the cache migrates
@@ -1543,7 +1551,7 @@ void GpuRunner::loop() {
                 // is pinned while its stage runs and unpinned the moment the
                 // stage ends, so by the time this handler is reached nothing is
                 // protecting it any more and the ordinary path can displace it.
-                if (is_oom(e)) {
+                if (cls_oom) {
                     // No "ALLOCATOR failure" verdict here any more: this
                     // handler cannot see whether reserve actually observed
                     // room (reserve_stage_run now refuses when it does not),
@@ -1576,16 +1584,20 @@ void GpuRunner::loop() {
                 // worker-recycle is the noted follow-on), so probing is futile; a rare false-positive sticky
                 // offline simply recovers on the next daemon restart. Never on OOM (its own evict-retry path
                 // above) or an unclassified error.
-                if (!is_oom(e)
-                    && (foxburrow::classify_error(e.what()) == foxburrow::ErrorClass::GpuFault
-                        || foxburrow::is_sticky_gpu_fault(e.what()))) {
+                // ON THE LAST FAILURE (cls_msg), never the first `e`: a first
+                // OOM whose hard-evict retry died with an illegal-address
+                // fault left the card Online and idle-preferred, because this
+                // gate tested the OOM and never saw the fault.
+                if (!cls_oom
+                    && (foxburrow::classify_error(cls_msg) == foxburrow::ErrorClass::GpuFault
+                        || foxburrow::is_sticky_gpu_fault(cls_msg))) {
                     const bool hardware =
-                        (foxburrow::classify_error(e.what()) == foxburrow::ErrorClass::GpuFault);
+                        (foxburrow::classify_error(cls_msg) == foxburrow::ErrorClass::GpuFault);
                     spdlog::error("[gpu-{}] {} fault — taking GPU offline{}: {}",
                                   lane_.index(), hardware ? "HARDWARE" : "sticky-context",
                                   hardware ? " (announced + recovery probe)" : " (local-only, no broadcast)",
-                                  e.what());
-                    lane_.card().go_offline(std::string("lane_fault: ") + e.what(), /*announce=*/hardware);
+                                  cls_msg);
+                    lane_.card().go_offline(std::string("lane_fault: ") + cls_msg, /*announce=*/hardware);
                     if (hardware) {
                         lane_.card().start_recovery_probe(/*probe_interval_s=*/30);
                     } else {

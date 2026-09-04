@@ -471,20 +471,13 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                static_cast<int64_t>(st.committed));
         } catch (...) { /* an observer must never mask the OOM */ }
     }
-    // SQUEEZE-ADJUSTED, like Arena::admissible_bytes(). This string is the
-    // first thing anyone reads after an OOM, and answering from the raw budget
-    // is what made the last incident look impossible: it printed "1187 MiB
-    // admissible" beside "driver free 215 MiB" on a card whose squeeze was
-    // 1183 MiB, so the honest figure was 5 MiB. A diagnostic that disagrees
-    // with the gate it is describing sends the next reader hunting the wrong
-    // bug — see the alloc paths in vmm_space.cpp, which spend budget-squeeze.
-    const auto eff_budget =
-        st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    // The old va_live-based "observed" figure is gone from the message: it
-    // and the tag's basis were two different numbers on one line. The text
-    // now prints admissible_now, the same sample the tag and the [fb-oom]
-    // line use.
-    (void)eff_budget;
+    // The message prints admissible_now — squeeze-adjusted via
+    // admissible_from, the same sample the [fb-oom] line and the class tag
+    // use. An earlier form printed a raw-budget figure here ("1187 MiB
+    // admissible" beside "driver free 215 MiB" on a card squeezed by 1183
+    // MiB, honest figure 5 MiB) and a later one printed a va_live-derived
+    // figure that disagreed with the tag's basis on the same line. One
+    // number, one sample.
     c10::reportOutOfMemoryToProfiler(
         static_cast<int64_t>(n), st.va_live, st.committed,
         c10::Device(c10::DeviceType::CUDA, static_cast<c10::DeviceIndex>(dev)));
@@ -580,7 +573,10 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // the same wrong medicine one layer up, at the price of cold
                 // reloads of warm residents. Straight to the throw; the
                 // reason classifies it byte-gate, so the runner re-queues
-                // instead of torching.
+                // instead of torching. Counted like every other refusal, or
+                // the per-minute census reads oom=0 on a card failing every
+                // allocation.
+                stock_oom_[dev].fetch_add(1, std::memory_order_relaxed);
                 throw_oom(a, dev, lt, n, fallback_, out.reason);
             }
             if (out.fail == VmmSpace::Fail::va_exhausted) {

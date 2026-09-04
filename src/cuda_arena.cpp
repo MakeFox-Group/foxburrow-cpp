@@ -2590,7 +2590,15 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                 std::uint32_t lane) noexcept {
     AllocOut out;
     if (!carved()) return out;                       // refused
-    if (abandoned_.load(std::memory_order_acquire)) return out;
+    if (abandoned_.load(std::memory_order_acquire)) {
+        // TYPED. A default `refused` here skipped the shim's poisoned
+        // reroute, ran the full eviction ladder against a dead arena, and
+        // reached throw_oom with Reason::none — a requeue onto a card that is
+        // going offline (and, before the class gate, a torch of it).
+        out.fail   = VmmSpace::Fail::poisoned;
+        out.reason = VmmSpace::Reason::poisoned;
+        return out;
+    }
     if (bytes == 0) return out;
     std::unique_lock<std::mutex> lk(mu_);
 
@@ -2726,7 +2734,17 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
 
     // On refusal, reap free slots (their spans are va_live but tenantless)
     // and retry — the same rung the banded ladder had, minus the geometry.
-    if (got.fail != VmmSpace::Fail::ok && got.fail != VmmSpace::Fail::poisoned) {
+    //
+    // map_failed is excluded like poisoned: a cuMemMap that refused with
+    // the bytes in hand, already retried once on fresh VA inside the space.
+    // The reap and the event waits below free bytes the card already has —
+    // up to two more map attempts and 4 s of lane stall for a fault that is
+    // neither capacity nor time-dependent. Straight back to the shim.
+    const auto retriable = [](VmmSpace::Fail f) {
+        return f != VmmSpace::Fail::ok && f != VmmSpace::Fail::poisoned &&
+               f != VmmSpace::Fail::map_failed;
+    };
+    if (retriable(got.fail)) {
         if (reap_free_slots_locked_() > 0) got = serve();
     }
 
@@ -2756,8 +2774,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // and reusing them. BUT NOT WHILE HOLDING mu_, and DEADLINE-BOUNDED
     // (2.7.c): on timeout this one allocation fails to the runner ladder
     // instead of wedging the lane thread (the 8/9-cards-wedged class).
-    if (got.fail != VmmSpace::Fail::ok && got.fail != VmmSpace::Fail::poisoned
-        && !pending_blocks_.empty()) {
+    if (retriable(got.fail) && !pending_blocks_.empty()) {
         for (int pass = 0; pass < 2; ++pass) {
             std::vector<cudaEvent_t> waits;
             if (pass == 0) {

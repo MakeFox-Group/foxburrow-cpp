@@ -124,9 +124,13 @@ public:
     // or a capture window closed the driver — and the torch decision was
     // being re-derived from a post-unwind snapshot instead. This is the
     // authoritative signal; throw_oom prints it and classifies from it.
+    // fence_blocked: the budget rung found no harvestable granule while the
+    // card held idle memory at least the size of the shortfall under vacate
+    // fences. Bytes exist; the fence, not capacity, refused — a torch would
+    // destroy peers to drain the very lanes whose events will lift it.
     enum class Reason : std::uint8_t { none, budget, driver_shortfall, map_failed,
                                        peer_busy, capture_gated, claim_cap,
-                                       va_exhausted, poisoned };
+                                       va_exhausted, poisoned, fence_blocked };
     static const char* reason_name(Reason r) noexcept;
 
     // GRANULE-LEVEL LIFETIME SEGREGATION. This replaces `End`, which was
@@ -636,9 +640,12 @@ public:
         // from hours ago is not read as this refusal's cause. -1 = never.
         std::int64_t last_drv_fail_age_ms = -1;
         // VA over quarantined granules that release_span_ / unwind / drop
-        // deliberately did NOT return to the free list. Counted, because an
-        // uncounted leak is invisible to the va_alarm (va_live falls by the
-        // whole span while the free list gains less than that).
+        // deliberately did NOT return to the free list. Counted and printed
+        // on the [fb-oom] line so the leak is auditable; NOT (yet) an input
+        // to va_alarm, which still reads va_live / va_reserved / the band
+        // runs — va_live falls by the whole span while the free list gains
+        // less, so a slow quarantine leak moves the alarm away from firing.
+        // Wiring it into arm 2 is a follow-up, not a claim made here.
         std::size_t va_leaked         = 0;
         // Bytes under VACATED spans that reclaim_span would still accept:
         // every granule mapped and un-quarantined, whole-span, matching
@@ -1300,6 +1307,9 @@ private:
     // ask after that did it again. Four sites gave VA back; one had the
     // filter. Now one function does, and all four call it.
     void va_give_clean_locked_(std::uintptr_t base, std::size_t bytes) noexcept;
+    // Fenced-idle bytes (guard-driven); caller holds mu_. Shared by stats()
+    // and the budget rung's fence_blocked classification.
+    std::size_t fenced_idle_locked_() const noexcept;
     // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:
     // 0 guards ⇒ no mu_ taken per cuMemUnmap. Mirrors vacate_guards_.size().
     std::atomic<std::size_t> vacate_guard_count_{0};

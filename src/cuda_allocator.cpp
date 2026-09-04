@@ -394,10 +394,15 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
 // attached OutOfMemoryObserver fires first (the reactive OOM strategy
 // depends on that). The loud stock-oom-style inventory line survives here.
 [[noreturn]] void throw_oom(Arena* a, int dev, Lifetime lt, size_t n,
-                            tc::CUDAAllocator* fb_alloc) {
+                            tc::CUDAAllocator* fb_alloc,
+                            VmmSpace::Reason reason) {
     std::size_t fr = 0, tot = 0;
     if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { fr = 0; cudaGetLastError(); }
     const auto st = a->space_stats();
+    // ONE admissible sample for the log line, the exception text and the
+    // class tag — sampled twice with mu_ released between, the line's
+    // admissible= and the tag's basis could disagree (round-4 audit).
+    const std::size_t admissible_now = a->admissible_from(st);
     // admissible/vacant_backed named on every refusal (fix 8a): four of the
     // six gate terms were invisible during the canary storm, and the phantom
     // credit could not be seen from any single line. idle=0 with
@@ -420,7 +425,8 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  // before — a cuMemMap failing with 16 GiB free wore the same
                  // "CUDA out of memory" as a real shortfall.
                  "in_flight={} MiB harvest_inflight={} MiB quarantined={} MiB "
-                 "draining={} MiB drv_fail={}:{}. {}",
+                 "draining={} MiB va_leaked={} MiB reason={} "
+                 "drv_fail={}:{} age={}ms. {}",
                  dev, current_lane(), lifetime_name(lt), n >> 20,
                  st.budget >> 20, st.va_live >> 20, st.committed >> 20,
                  st.committed_idle >> 20,
@@ -440,12 +446,18 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  // ONE snapshot for idle + admissible (audit 8-1): the
                  // D1-signature grep is only sound when both terms are
                  // sampled together.
-                 a->admissible_from(st) >> 20, st.vacant_backed >> 20,
+                 admissible_now >> 20, st.vacant_backed >> 20,
                  st.stash >> 20, st.budget_squeeze >> 20,
                  fr >> 20,
                  st.in_flight >> 20, st.harvest_inflight >> 20,
                  st.quarantined >> 20, st.draining >> 20,
-                 st.last_drv_fail_call, st.last_drv_fail_rc,
+                 st.va_leaked >> 20, VmmSpace::reason_name(reason),
+                 // Named, with its age: a Phase-B failure recorded hours ago
+                 // must not read as this refusal's cause.
+                 st.last_drv_fail_call == 1 ? "cuMemCreate"
+                 : st.last_drv_fail_call == 2 ? "cuMemMap"
+                 : st.last_drv_fail_call == 3 ? "cuMemSetAccess" : "none",
+                 st.last_drv_fail_rc, st.last_drv_fail_age_ms,
                  a->occupancy());
     (void)fb_alloc;
     // Fire every attached observer BEFORE the throw (2.5.e): the reactive
@@ -468,8 +480,11 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     // bug — see the alloc paths in vmm_space.cpp, which spend budget-squeeze.
     const auto eff_budget =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    const auto observed =
-        eff_budget > st.va_live ? eff_budget - st.va_live : 0;
+    // The old va_live-based "observed" figure is gone from the message: it
+    // and the tag's basis were two different numbers on one line. The text
+    // now prints admissible_now, the same sample the tag and the [fb-oom]
+    // line use.
+    (void)eff_budget;
     c10::reportOutOfMemoryToProfiler(
         static_cast<int64_t>(n), st.va_live, st.committed,
         c10::Device(c10::DeviceType::CUDA, static_cast<c10::DeviceIndex>(dev)));
@@ -487,14 +502,35 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     // empty. Anything else is a BYTE-GATE refusal: the bytes exist and the
     // ladder could not reach them, which no torch can fix. The runner reads
     // the tag with is_byte_gate() and routes those to requeue instead.
-    const std::size_t admissible_now = a->admissible_from(st);
-    const bool capacity =
-        admissible_now < n || fr < n + fb::kDriverRescueBytes;
+    //
+    // CLASSIFIED FROM THE TERMINAL THAT REFUSED, NOT RE-MEASURED. The first
+    // form of this tag was `admissible < n || driver_free < n + rescue`, and
+    // the second term re-armed the torch on every committed card: driver-
+    // free is small BY DESIGN once the arena owns the card (the budget is
+    // most of it), so `fr < n + 512 MiB` was true for essentially every ask
+    // and the byte-gate class was unreachable exactly where torches happen.
+    // It would have torched the maltose case recorded in gpu.cpp (576 MiB
+    // ask, 8064 MiB idle, driver_free 47). The space now says WHICH rung
+    // refused, and that is the whole answer:
+    //   capacity  — the budget was short, the driver refused a cuMemCreate
+    //               (genuine or foreign pressure: stripping residency returns
+    //               bytes to the driver, so a torch CAN help), or the band's
+    //               VA is gone.
+    //   byte-gate — a cuMemMap/SetAccess failed with the bytes in hand, a
+    //               peer held the span, a capture window or the driver-claim
+    //               cap refused, or the terminal is unknown. No torch can
+    //               reach any of those.
+    // Unknown (Reason::none) is byte-gate: the destructive default was the
+    // old bug; the non-destructive default costs one requeue.
+    using R = VmmSpace::Reason;
+    const bool capacity = reason == R::budget || reason == R::driver_shortfall ||
+                          reason == R::va_exhausted;
     TORCH_CHECK_WITH(OutOfMemoryError, false,
         "CUDA out of memory. Tried to allocate ", n >> 20,
         " MiB on device ", dev, " (fb arena: budget ", st.budget >> 20,
-        " MiB, live ", st.va_live >> 20, " MiB, ", observed >> 20,
-        " MiB admissible, driver free ", fr >> 20, " MiB) [fb-class=",
+        " MiB, live ", st.va_live >> 20, " MiB, ", admissible_now >> 20,
+        " MiB admissible, driver free ", fr >> 20, " MiB, reason ",
+        VmmSpace::reason_name(reason), ") [fb-class=",
         capacity ? "capacity" : "byte-gate", "]");
 }
 }  // namespace
@@ -536,6 +572,16 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 TORCH_CHECK(false, "fb: device ", dev,
                             " memory is poisoned (dying context) — job must "
                             "reroute, device is going offline");
+            }
+            if (out.fail == VmmSpace::Fail::map_failed) {
+                // A cuMemMap/SetAccess that failed with the bytes in hand,
+                // already retried once on fresh VA inside the space. The
+                // eviction ladder below frees bytes the card already has —
+                // the same wrong medicine one layer up, at the price of cold
+                // reloads of warm residents. Straight to the throw; the
+                // reason classifies it byte-gate, so the runner re-queues
+                // instead of torching.
+                throw_oom(a, dev, lt, n, fallback_, out.reason);
             }
             if (out.fail == VmmSpace::Fail::va_exhausted) {
                 // LOUD, THEN INTO THE LADDER — no longer terminal here.
@@ -660,7 +706,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
             // Out of ladder. A genuine OOM, thrown as one (2.5.e) — never
             // a silent stock fall-through on a carved device.
             stock_oom_[dev].fetch_add(1, std::memory_order_relaxed);
-            throw_oom(a, dev, lt, n, fallback_);
+            throw_oom(a, dev, lt, n, fallback_, out.reason);
         }
     }
 

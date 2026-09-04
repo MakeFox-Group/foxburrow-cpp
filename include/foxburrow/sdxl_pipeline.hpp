@@ -270,10 +270,14 @@ public:
     // that can be independently replaced.
     enum class LoraSlot { Clip = 0, Unet = 1 };
     // Zero one at-output LoRA slot under life_->m when its handle is
-    // released; returns the tenant the caller must forget OUTSIDE the lock
-    // (kNoTenant if the other slot still carries factors, or no row). See
-    // the definition for why the row must follow the handle.
-    TenantId drop_lora_slot_locked_(LoraSlot slot) noexcept;
+    // released; returns the tenant the caller must hand to
+    // forget_lora_victim_ OUTSIDE the lock (kNoTenant if the other slot
+    // still carries factors, or no row). See the definition for why the row
+    // must follow the handle. Not noexcept: card() can throw.
+    TenantId drop_lora_slot_locked_(LoraSlot slot);
+    // The deferred forget; restores tok_lora_ when the row declined (pinned
+    // by a running stage) so the next release retries. Call with NO locks.
+    void forget_lora_victim_(TenantId victim);
 
     // Record that `bytes` of at-output factors are now attached to `slot`,
     // REPLACING whatever that slot held before, and re-register the LoRA

@@ -1045,6 +1045,10 @@ void GpuRunner::loop() {
             // hard evict + retry" and terminalised as a FAILURE, turning a user
             // pressing cancel into a spurious job error.
             bool cancelled_in_retry = false;
+            // Refusal class of the LAST failure (re-assigned from e2 in the
+            // retry handlers) — the torch gate reads these, never `e`.
+            bool cls_oom       = is_oom(e);
+            bool cls_byte_gate = is_byte_gate(e);
             if (is_oom(e)) {
                 // THE INVENTORY (owner-requested): every OOM prints what is
                 // actually on the card — named components with sizes, the
@@ -1204,6 +1208,15 @@ void GpuRunner::loop() {
                 // Retriability is universal (owner ruling: no job can be
                 // non-retryable); only the attempt budget bounds it.
                 constexpr int kStageOomRetryCap = 2;
+                // THE TORCH DECISION IS MADE ON THE LAST FAILURE, NOT THE
+                // FIRST. The retries below catch their failures as e2 and
+                // used to discard them, so the torch gate classified the
+                // ORIGINAL exception: a first refusal tagged capacity under a
+                // transient foreign peak, then a retry refused for a byte-
+                // gate reason after the peak passed, still torched (round-4
+                // audit, HIGH). cls_oom / cls_byte_gate are declared beside
+                // cancelled_in_retry (the scope the torch gate shares) and
+                // re-assigned from e2 in both retry handlers below.
                 std::shared_ptr<Stage>* sp = std::get_if<std::shared_ptr<Stage>>(&w);
                 if (std::get_if<std::shared_ptr<Job>>(&w) != nullptr) {
                     spdlog::warn("[gpu-{}] OOM — hard-evicted everything except the "
@@ -1217,6 +1230,8 @@ void GpuRunner::loop() {
                         spdlog::info("[gpu-{}] cancelled during OOM retry — unwinding",
                                      lane_.index());
                     } catch (const std::exception& e2) {
+                        cls_oom       = is_oom(e2);
+                        cls_byte_gate = is_byte_gate(e2);
                         spdlog::error("[gpu-{}] runner: work failed even after hard "
                                       "evict + retry: {}", lane_.index(), e2.what());
                     }
@@ -1241,6 +1256,8 @@ void GpuRunner::loop() {
                         spdlog::info("[gpu-{}] stage {} cancelled during OOM retry — "
                                      "unwinding", lane_.index(), (*sp)->op_tag());
                     } catch (const std::exception& e2) {
+                        cls_oom       = is_oom(e2);
+                        cls_byte_gate = is_byte_gate(e2);
                         spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
                                      "escalating (torch → re-queue → bounce)",
                                      lane_.index(), (*sp)->op_tag(),
@@ -1271,13 +1288,17 @@ void GpuRunner::loop() {
             // peers for a fault that is not capacity — maltose dev=8 killed 4
             // peer jobs, dropped 0 MiB, and the post-torch retry failed on
             // 5 MiB. Those go straight to the requeue/reassign exit below.
-            if (!recovered && !cancelled_in_retry && is_oom(e) && is_byte_gate(e)) {
+            if (!recovered && !cancelled_in_retry && cls_oom && cls_byte_gate) {
+                // The tag sits at the END of the message; print the tail so
+                // the line proves its own verdict.
+                const std::string m = e.what();
                 spdlog::warn("[gpu-{}] OOM was a BYTE-GATE refusal (card had "
                              "the bytes) — torch terminal SKIPPED, "
-                             "re-queueing instead: {}",
-                             lane_.index(), std::string(e.what()).substr(0, 200));
+                             "re-queueing instead: ...{}",
+                             lane_.index(),
+                             m.size() > 220 ? m.substr(m.size() - 220) : m);
             }
-            if (!recovered && !cancelled_in_retry && is_oom(e) && !is_byte_gate(e)) {
+            if (!recovered && !cancelled_in_retry && cls_oom && !cls_byte_gate) {
                 auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
                 auto* jp = std::get_if<std::shared_ptr<Job>>(&w);
                 // Universal R2: a Stage torches with its own progress stamp; an

@@ -2790,7 +2790,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     }
 
     if (got.fail != VmmSpace::Fail::ok) {
-        out.fail = got.fail;
+        out.fail   = got.fail;
+        out.reason = got.reason;
         return out;
     }
 

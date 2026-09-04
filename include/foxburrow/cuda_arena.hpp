@@ -693,6 +693,7 @@ public:
     // never the retry ladder; va_exhausted fails loudly with the alarm state.
     struct AllocOut {
         VmmSpace::Fail      fail = VmmSpace::Fail::refused;
+        VmmSpace::Reason    reason = VmmSpace::Reason::none;   // which terminal
         std::optional<Span> span;   // set iff fail == ok
     };
     [[nodiscard]] AllocOut allocate(std::size_t bytes, Lifetime lt,

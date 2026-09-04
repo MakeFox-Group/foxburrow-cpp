@@ -1392,6 +1392,17 @@ void ws_handle_submit(WSSession& session,
                       std::vector<std::uint8_t>&& image_bytes)
 {
     auto err = [&](const std::string& code, const std::string& msg) {
+        // Same reason-logging as the claim path's err(): a submit refusal
+        // left no trace in the daemon log at all.
+        {
+            static std::mutex lim_mu;
+            static std::unordered_map<std::string, std::uint64_t> lim_n;
+            std::uint64_t k = 0;
+            { std::lock_guard<std::mutex> lk(lim_mu); k = lim_n[code]++; }
+            if (k < 32 || (k & 0x3Fu) == 0)
+                spdlog::warn("[submit] REFUSED code={} — {} (occurrence {})",
+                             code, msg, k + 1);
+        }
         nlohmann::json e;
         e["type"]    = "submit_error";
         e["req_id"]  = req_id;
@@ -1684,6 +1695,24 @@ void ws_handle_claim(WSSession& session,
 {
     auto err = [&](const std::string& code, const std::string& msg,
                    int retry_after_ms = 0, const std::string& state = {}) {
+        // THE REASON, IN THE LOG. This lambda pushed the code and message to
+        // the bot and wrote nothing here, so a wont_fit refusal appeared in
+        // the daemon's own log ONLY as the 9-card inventory dump below —
+        // 360 lines that never say which of the three wont_fit gates fired
+        // (broker px-fit, flat burrow cap, per-family cap) or the numbers it
+        // fired on. maltose logged 2,970 such refusals in three days, up to
+        // one every nine seconds, and not one carried its reason. Rate-
+        // limited per code so a refusal storm cannot become a log storm.
+        {
+            static std::mutex lim_mu;
+            static std::unordered_map<std::string, std::uint64_t> lim_n;
+            std::uint64_t k = 0;
+            { std::lock_guard<std::mutex> lk(lim_mu); k = lim_n[code]++; }
+            if (k < 32 || (k & 0x3Fu) == 0)
+                spdlog::warn("[claim] REFUSED code={} retry_after_ms={} — {} "
+                             "(occurrence {})",
+                             code, retry_after_ms, msg, k + 1);
+        }
         nlohmann::json e;
         e["type"]    = "claim_error";
         e["req_id"]  = req_id;

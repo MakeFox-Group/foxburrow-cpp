@@ -479,7 +479,9 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
             + ": ceiling is " + std::to_string(card.max_available_bytes() >> 20)
             + " MiB available. Making room is the arena's entire job, so reaching "
-              "here means it did not do it.");
+              "here means it did not do it."
+              // Pre-flight admission: no torch can shrink a working set.
+              " [fb-class=byte-gate]");
 }
 
 // See the header comment. Lives HERE, beside the ltx_*_cache().get calls that

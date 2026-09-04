@@ -63,10 +63,10 @@
 #include <map>
 #include <mutex>
 #include <set>
-#include <utility>
 #include <shared_mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fb {
@@ -113,7 +113,21 @@ public:
     // carrying the exact text "CUDA out of memory"; poisoned maps to the
     // non-OOM device-failure path; va_exhausted logs the alarm state and
     // fails loudly; refused is a caller bug (zero bytes, not initialised).
-    enum class Fail : std::uint8_t { ok, commit_oom, poisoned, va_exhausted, refused };
+    // map_failed: cuMemMap / cuMemSetAccess refused with the bytes already
+    // in hand — NOT a capacity fault. Distinct so the arena skips its
+    // eviction ladder (the same wrong medicine one layer up) and throw_oom
+    // classifies it byte-gate by construction rather than by re-measuring.
+    enum class Fail : std::uint8_t { ok, commit_oom, poisoned, va_exhausted, refused,
+                                     map_failed };
+    // WHICH terminal refused. commit_oom alone could not say whether the
+    // budget was short, the driver refused a create, a peer held the span,
+    // or a capture window closed the driver — and the torch decision was
+    // being re-derived from a post-unwind snapshot instead. This is the
+    // authoritative signal; throw_oom prints it and classifies from it.
+    enum class Reason : std::uint8_t { none, budget, driver_shortfall, map_failed,
+                                       peer_busy, capture_gated, claim_cap,
+                                       va_exhausted, poisoned };
+    static const char* reason_name(Reason r) noexcept;
 
     // GRANULE-LEVEL LIFETIME SEGREGATION. This replaces `End`, which was
     // documented as "a bias, never a fence" — and a bias is exactly what the
@@ -340,6 +354,7 @@ public:
 
     struct AllocResult {
         Fail                fail = Fail::refused;
+        Reason              reason = Reason::none;   // which terminal, on !ok
         std::optional<Span> span;   // set iff fail == ok
     };
     // Take a VA span and ensure every overlapped granule is MAPPED,
@@ -617,6 +632,14 @@ public:
         // log could not tell them apart.
         int         last_drv_fail_call = 0;
         int         last_drv_fail_rc   = 0;
+        // Milliseconds since that failure (steady clock), so a stale entry
+        // from hours ago is not read as this refusal's cause. -1 = never.
+        std::int64_t last_drv_fail_age_ms = -1;
+        // VA over quarantined granules that release_span_ / unwind / drop
+        // deliberately did NOT return to the free list. Counted, because an
+        // uncounted leak is invisible to the va_alarm (va_live falls by the
+        // whole span while the free list gains less than that).
+        std::size_t va_leaked         = 0;
         // Bytes under VACATED spans that reclaim_span would still accept:
         // every granule mapped and un-quarantined, whole-span, matching
         // reclaim_span's all-or-nothing Pass 1 exactly. A vacant span whose
@@ -1258,11 +1281,25 @@ private:
     // line via Stats::last_drv_fail_*, so a map failure is separable from a
     // real shortfall in one grep. 0 = none since boot.
     enum class DrvCall : int { none = 0, create = 1, map = 2, set_access = 3 };
-    std::atomic<int> last_drv_fail_call_{0};
-    std::atomic<int> last_drv_fail_rc_{0};
+    // ONE packed word (call << 32 | rc as u32) so the [fb-oom] line cannot
+    // print a call from one failure beside the rc of another, plus the
+    // steady-clock ms of that failure so its age is printed with it.
+    std::atomic<std::uint64_t> last_drv_fail_packed_{0};
+    std::atomic<std::int64_t>  last_drv_fail_ms_{-1};
     void note_drv_fail_(DrvCall call, CUresult rc, std::uintptr_t va,
                         std::size_t gi, const char* provenance) noexcept;
     static const char* drv_call_name_(DrvCall c) noexcept;
+    // VA over quarantined granules deliberately withheld from the free list
+    // (see va_give_clean_locked_). Guarded by mu_.
+    std::size_t va_leaked_ = 0;
+    // The ONLY way a span's VA returns to the free list from alloc()/release:
+    // gives back the clean runs and LEAKS (counts) the VA over quarantined
+    // granules, clipped to [base, base+bytes). A quarantined granule handed
+    // back to the free list was retaken by the next same-size ask, hit
+    // Fail::poisoned in classify, and took the device "offline" — and the
+    // ask after that did it again. Four sites gave VA back; one had the
+    // filter. Now one function does, and all four call it.
+    void va_give_clean_locked_(std::uintptr_t base, std::size_t bytes) noexcept;
     // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:
     // 0 guards ⇒ no mu_ taken per cuMemUnmap. Mirrors vacate_guards_.size().
     std::atomic<std::size_t> vacate_guard_count_{0};

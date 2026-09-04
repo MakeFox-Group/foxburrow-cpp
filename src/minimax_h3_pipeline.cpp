@@ -227,7 +227,9 @@ void h3_ensure_vram(torch::Device dev, std::size_t need,
             + ": ceiling is " + std::to_string(card.max_available_bytes() >> 20)
             + " MiB available. This message is an INDICTMENT of the allocator, "
               "not a resource report: the arena's entire job is to make room "
-              "when a request needs it, so reaching here means it did not.");
+              "when a request needs it, so reaching here means it did not."
+              // Pre-flight admission: no torch can shrink a working set.
+              " [fb-class=byte-gate]");
 }
 
 

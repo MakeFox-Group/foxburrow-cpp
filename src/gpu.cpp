@@ -885,10 +885,26 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
             }
         } catch (...) {}
     }
-    try {
-        if (auto* ar = fb::FbCudaAllocator::instance().arena(cuda_dev))
-            ar->sweep_slot_fences();
-    } catch (...) {}
+    // THE POST-REAP FENCE SWEEP, and when it runs. A fence's readiness set
+    // is one event per distinct live lane stream (record_vacate_events_
+    // locked_), so a sweep microseconds after the reap that armed it lifts
+    // nothing in the common case — the first draft of this comment claimed
+    // the opposite and was wrong. Its value is on the freed == 0 branch:
+    // with every resident pinned or hot-vetoed, evict_unpinned_for returned
+    // nothing, NO reap ran, and so NO sweep ran either — a fence an EARLIER
+    // vacate armed may then be the only thing between this ask and
+    // gigabytes of idle, and this is the only call that lifts it. On the
+    // freed > 0 branch reap_free_slots already swept (before reaping), so a
+    // second sweep would be one more mu_ acquisition and a cudaEventQuery
+    // per parked event under it, on every reclaim round, for the lift the
+    // pre-reap sweep just made. Not a wait: no GPU sync, no sleep; it does
+    // take the arena mu_ once.
+    if (freed == 0) {
+        try {
+            if (auto* ar = fb::FbCudaAllocator::instance().arena(cuda_dev))
+                ar->sweep_slot_fences();
+        } catch (...) {}
+    }
     // Stock flush ONLY when eviction produced nothing (audit C10): torch's
     // stock emptyCache is process-wide across all cards, and calling it per
     // starved rung on a nine-card host is the 2c78656 stall shape. On a
@@ -1335,7 +1351,12 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                         std::to_string(room_ask >> 20) + " MiB, card has " +
                         std::to_string(structural_now >> 20) +
                         " MiB structurally after reclaim" +
-                        (torched ? " and a full torch" : ""));
+                        (torched ? " and a full torch" : "") +
+                        // Tagged byte-gate: this is minted AFTER reclaim and
+                        // (possibly) a torch already ran. Untagged, the
+                        // runner's default class was the destructive one and
+                        // it requested a SECOND torch for it.
+                        " [fb-class=byte-gate]");
                 }
             }
         }

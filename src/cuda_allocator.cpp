@@ -408,7 +408,19 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  "fenced {} MiB) "
                  "pool={} MiB pending={} MiB servable_now={} MiB "
                  "admissible={} MiB vacant_backed={} MiB stash={} MiB "
-                 "squeeze={} MiB driver_free={} MiB. {}",
+                 "squeeze={} MiB driver_free={} MiB "
+                 // THE THREE GATE TERMS THIS LINE NEVER PRINTED, plus the
+                 // two states that explain a refusal with room. in_flight /
+                 // harvest_inflight / quarantined are terms of the very sum
+                 // alloc() refuses on and were invisible here; draining is
+                 // the one granule state no census counted (a granule stuck
+                 // draining is unreachable by every rung and by every idle
+                 // figure); drv_fail names the last Phase-B driver call that
+                 // failed on this device and its rc, which nothing recorded
+                 // before — a cuMemMap failing with 16 GiB free wore the same
+                 // "CUDA out of memory" as a real shortfall.
+                 "in_flight={} MiB harvest_inflight={} MiB quarantined={} MiB "
+                 "draining={} MiB drv_fail={}:{}. {}",
                  dev, current_lane(), lifetime_name(lt), n >> 20,
                  st.budget >> 20, st.va_live >> 20, st.committed >> 20,
                  st.committed_idle >> 20,
@@ -430,7 +442,11 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  // sampled together.
                  a->admissible_from(st) >> 20, st.vacant_backed >> 20,
                  st.stash >> 20, st.budget_squeeze >> 20,
-                 fr >> 20, a->occupancy());
+                 fr >> 20,
+                 st.in_flight >> 20, st.harvest_inflight >> 20,
+                 st.quarantined >> 20, st.draining >> 20,
+                 st.last_drv_fail_call, st.last_drv_fail_rc,
+                 a->occupancy());
     (void)fb_alloc;
     // Fire every attached observer BEFORE the throw (2.5.e): the reactive
     // OOM strategy hangs off this callback. attachOutOfMemoryObserver keeps
@@ -457,11 +473,29 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     c10::reportOutOfMemoryToProfiler(
         static_cast<int64_t>(n), st.va_live, st.committed,
         c10::Device(c10::DeviceType::CUDA, static_cast<c10::DeviceIndex>(dev)));
+    // REFUSAL CLASS, MACHINE-READABLE, ON THE EXCEPTION. The runner's torch
+    // terminal decides on is_oom(e), a substring test on this very text, and
+    // this function mints "CUDA out of memory" for EVERY refusal class —
+    // budget, driver shortfall, a cuMemMap that failed with the bytes in
+    // hand, a peer-busy wait. So a refusal carrying driver_free=16 GiB and
+    // admissible=13 GiB was fully eligible to torch the card (maltose dev=8,
+    // 4 peer jobs destroyed, 0 MiB recovered, the retry failed on 5 MiB).
+    // The owner rule from the torch-cascade canary — byte-gate refusals must
+    // NEVER torch — had no implementation on that path. This is it: a
+    // refusal is CAPACITY only if the card demonstrably lacked the bytes —
+    // admissible below the ask, or the driver within a rescue quantum of
+    // empty. Anything else is a BYTE-GATE refusal: the bytes exist and the
+    // ladder could not reach them, which no torch can fix. The runner reads
+    // the tag with is_byte_gate() and routes those to requeue instead.
+    const std::size_t admissible_now = a->admissible_from(st);
+    const bool capacity =
+        admissible_now < n || fr < n + fb::kDriverRescueBytes;
     TORCH_CHECK_WITH(OutOfMemoryError, false,
         "CUDA out of memory. Tried to allocate ", n >> 20,
         " MiB on device ", dev, " (fb arena: budget ", st.budget >> 20,
         " MiB, live ", st.va_live >> 20, " MiB, ", observed >> 20,
-        " MiB admissible, driver free ", fr >> 20, " MiB)");
+        " MiB admissible, driver free ", fr >> 20, " MiB) [fb-class=",
+        capacity ? "capacity" : "byte-gate", "]");
 }
 }  // namespace
 

@@ -917,6 +917,20 @@ void GpuRunner::loop() {
 
         // Is a thrown error a CUDA out-of-memory? (c10::OutOfMemoryError, or any
         // c10::Error whose message carries the allocator's OOM text.)
+        // A BYTE-GATE refusal: the arena's throw_oom tags every refusal with
+        // its class, and "byte-gate" means the card demonstrably had the
+        // bytes (admissible >= ask, driver free beyond the rescue quantum)
+        // and the ladder still could not reach them — a cuMemMap that failed
+        // with the memory in hand, a peer-busy wait, a fence. No eviction and
+        // no torch can fix that; the owner rule from the torch-cascade canary
+        // (byte-gate refusals must NEVER torch) had no implementation on this
+        // path until this tag. Such a refusal still takes the ordinary
+        // evict+retry (cheap, and it may clear a peer window) but is barred
+        // from the R2 torch terminal below and goes to requeue instead.
+        auto is_byte_gate = [](const std::exception& e) {
+            const std::string m = e.what();
+            return m.find("[fb-class=byte-gate]") != std::string::npos;
+        };
         auto is_oom = [](const std::exception& e) {
             const std::string m = e.what();
             return m.find("out of memory") != std::string::npos
@@ -1252,7 +1266,18 @@ void GpuRunner::loop() {
             // once more on the cleared card. Only a denied grant or a failed
             // post-torch retry reaches the requeue/reassign below, which is
             // now the honest "physics" exit, not the first resort.
-            if (!recovered && !cancelled_in_retry && is_oom(e)) {
+            // BYTE-GATE REFUSALS DO NOT TORCH. See is_byte_gate: the card had
+            // the bytes and the ladder could not reach them. Torching strips
+            // peers for a fault that is not capacity — maltose dev=8 killed 4
+            // peer jobs, dropped 0 MiB, and the post-torch retry failed on
+            // 5 MiB. Those go straight to the requeue/reassign exit below.
+            if (!recovered && !cancelled_in_retry && is_oom(e) && is_byte_gate(e)) {
+                spdlog::warn("[gpu-{}] OOM was a BYTE-GATE refusal (card had "
+                             "the bytes) — torch terminal SKIPPED, "
+                             "re-queueing instead: {}",
+                             lane_.index(), std::string(e.what()).substr(0, 200));
+            }
+            if (!recovered && !cancelled_in_retry && is_oom(e) && !is_byte_gate(e)) {
                 auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
                 auto* jp = std::get_if<std::shared_ptr<Job>>(&w);
                 // Universal R2: a Stage torches with its own progress stamp; an

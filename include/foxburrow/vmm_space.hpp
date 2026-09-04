@@ -63,6 +63,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <utility>
 #include <shared_mutex>
 #include <optional>
 #include <string>
@@ -604,6 +605,18 @@ public:
         // transient). Zero whenever no fence is armed, the steady state on
         // an idle card.
         std::size_t idle_fenced       = 0;
+        // Bytes in GState::draining — claimed by a harvest whose disposition
+        // loop has not finalized them. No rung can take them, no idle figure
+        // counts them, and a granule left draining by a loop that broke out
+        // early is a leak no census could see. Printed on [fb-oom].
+        std::size_t draining          = 0;
+        // Last Phase-B driver failure on this device: which call (see
+        // DrvCall: 0 none, 1 cuMemCreate, 2 cuMemMap, 3 cuMemSetAccess) and
+        // its CUresult. A map failure with the bytes in hand and a genuine
+        // create shortfall are opposite faults; before these two ints the
+        // log could not tell them apart.
+        int         last_drv_fail_call = 0;
+        int         last_drv_fail_rc   = 0;
         // Bytes under VACATED spans that reclaim_span would still accept:
         // every granule mapped and un-quarantined, whole-span, matching
         // reclaim_span's all-or-nothing Pass 1 exactly. A vacant span whose
@@ -1236,6 +1249,20 @@ private:
     // path. mutable because stats() is const; guarded by mu_ like the rest.
     mutable std::vector<std::pair<std::uintptr_t, std::uintptr_t>>
         fence_cov_scratch_;
+    // WHICH Phase-B driver call last failed on this device, and its rc.
+    // Phase B knew only `failed` and the ladder treated every failure as a
+    // MemCreate shortfall; a MemMap / MemSetAccess failure with the bytes in
+    // hand is a different fault with the opposite cure. Recorded (not fed
+    // into policy — see the MemCreate note about d4b73ac's ratchet), logged
+    // rate-limited with va/granule/provenance, and surfaced on the [fb-oom]
+    // line via Stats::last_drv_fail_*, so a map failure is separable from a
+    // real shortfall in one grep. 0 = none since boot.
+    enum class DrvCall : int { none = 0, create = 1, map = 2, set_access = 3 };
+    std::atomic<int> last_drv_fail_call_{0};
+    std::atomic<int> last_drv_fail_rc_{0};
+    void note_drv_fail_(DrvCall call, CUresult rc, std::uintptr_t va,
+                        std::size_t gi, const char* provenance) noexcept;
+    static const char* drv_call_name_(DrvCall c) noexcept;
     // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:
     // 0 guards ⇒ no mu_ taken per cuMemUnmap. Mirrors vacate_guards_.size().
     std::atomic<std::size_t> vacate_guard_count_{0};

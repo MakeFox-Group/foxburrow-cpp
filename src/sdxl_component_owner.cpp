@@ -1037,12 +1037,64 @@ void SDXLPipeline::release_load_pins() {
     load_pin_vae_    = TenancyPins{};
 }
 
+// THE AT-OUTPUT ROW FOLLOWS THE HANDLE. Called under life_->m by every
+// release_*_handle; returns the tenant the CALLER must forget OUTSIDE the
+// lock (forget_model runs the unload hook synchronously and the hook takes
+// life_->m — the same deferral register_lora_residency documents).
+//
+// Why the row must go when the handle goes, against the argument the
+// release functions used to make ("the factors really are resident on the
+// shared copy, so reporting them freed under-counts the card"):
+//
+//   The unload hook (register_lora_residency's `clear_one`) can only clear
+//   the factors through the handle. Once the handle is released it declines
+//   — and it is PINNED for exactly the window in which the handle is held.
+//   So the row is never simultaneously unpinned and clearable: it declines
+//   on every eviction attempt for the rest of the pipeline's life. That is
+//   not a theory. maltose dev=8, 2026-09-04: 17 pipelines, 17 "*.at_output"
+//   rows, 3481 MiB claimed, every one DECLINED on every sweep for up to 12
+//   hours, 646,828 decline lines in three days on that card alone — while
+//   the arena reported 34 MiB live. The bytes were long gone (the shared
+//   copies had been evicted, and their factors with them); the rows were
+//   phantoms, quoted FIRST by the eviction market because a small single
+//   cover is the cheapest quote, declining every time, and making every
+//   reclaim on the card read "0 MiB freed".
+//
+//   The under-count the old argument feared is real but bounded and
+//   self-correcting: while the shared copy stays resident its factors are
+//   unbilled (tens to a few hundred MiB per model), and the moment the copy
+//   is evicted — which its own row permits, normally — the factors go with
+//   it. A permanent phantom row is neither bounded nor self-correcting.
+//
+// A forget that fails because a stage's TenancyPins still holds the token
+// (release_clip_handles runs mid-stage, before get_unet) leaves tok_lora_
+// set, so the next release retries; the last release of a stage runs after
+// its pins drop (HandleScope is declared before the pins), and
+// destroy_components covers a pipeline that never releases again.
+TenantId SDXLPipeline::drop_lora_slot_locked_(LoraSlot slot) noexcept {
+    lora_slot_bytes_[static_cast<int>(slot)] = 0;
+    const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
+    if (tok_lora_ == kNoTenant) return kNoTenant;
+    if (total == 0) {
+        TenantId victim = kNoTenant;
+        std::swap(victim, tok_lora_);
+        return victim;
+    }
+    // The other slot still carries factors behind a held handle: resize in
+    // place, never forget+re-register (the pin-transfer argument at
+    // register_lora_residency).
+    if (!card().set_model_bytes(tok_lora_, total)) tok_lora_ = kNoTenant;
+    return kNoTenant;
+}
+
 void SDXLPipeline::release_unet_handle() {
     // Pin handoff: the handle is going away, so the load-time hold goes
     // first — released BEFORE life_->m for the same lock-order reason it
     // was taken outside it (unpin takes the residency lock an evictor may
     // hold while waiting on life_->m).
     load_pin_unet_ = TenancyPins{};
+    TenantId lora_victim = kNoTenant;
+    {
     // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
     // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
     // lane's hard_teardown) and reads these exact fields — the holders, their
@@ -1074,9 +1126,17 @@ void SDXLPipeline::release_unet_handle() {
     // (Baked LoRAs were never touched here: they are part of the variant's identity.)
     unet_        = SDXLUNet(nullptr);
     unet_loaded_ = false;
+    // The at-output row's UNet slot goes with the handle — see
+    // drop_lora_slot_locked_. The factors themselves stay on the shared copy
+    // (the sig argument above is unchanged); only this manager's CLAIM on
+    // them ends, because it can no longer clear or verify them.
+    lora_victim = drop_lora_slot_locked_(LoraSlot::Unet);
     // tok_unet_ and unet_baked_sig_ are deliberately KEPT, exactly as the CLIP
     // release keeps its tokens: any_component_pinned() reads the token, and the
     // sig records which variant this manager last resolved.
+    }   // life_->m
+    // OUTSIDE life_->m — forget_model runs the unload hook, which takes it.
+    if (lora_victim != kNoTenant) card().forget_model(lora_victim);
 }
 
 void SDXLPipeline::release_clip_handles() {
@@ -1084,6 +1144,8 @@ void SDXLPipeline::release_clip_handles() {
     // release_unet_handle).
     load_pin_clip_l_ = TenancyPins{};
     load_pin_clip_g_ = TenancyPins{};
+    TenantId lora_victim = kNoTenant;
+    {
     // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
     // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
     // lane's hard_teardown) and reads these exact fields — the holders, their
@@ -1126,6 +1188,14 @@ void SDXLPipeline::release_clip_handles() {
     clip_g_        = CLIPGEncoder(nullptr);
     clip_l_loaded_ = false;
     clip_g_loaded_ = false;
+    // Both encoder handles are gone, so this manager's claim on the CLIP
+    // at-output slot ends with them — see drop_lora_slot_locked_. The old
+    // reasoning ("zeroing the slot reported ~125 MiB gone while still
+    // resident") traded a bounded, self-correcting under-count for a row
+    // that could never retire again; the measurement chose.
+    lora_victim = drop_lora_slot_locked_(LoraSlot::Clip);
+    }   // life_->m
+    if (lora_victim != kNoTenant) card().forget_model(lora_victim);
 }
 
 // Single-encoder variants for the pin-miss retry paths — see the header:
@@ -1137,16 +1207,28 @@ void SDXLPipeline::release_clip_handles() {
 // left alone.
 void SDXLPipeline::release_clip_l_handle() {
     load_pin_clip_l_ = TenancyPins{};
-    std::lock_guard<std::mutex> _life_lk(life_->m);
-    clip_l_        = CLIPLEncoder(nullptr);
-    clip_l_loaded_ = false;
+    TenantId lora_victim = kNoTenant;
+    {
+        std::lock_guard<std::mutex> _life_lk(life_->m);
+        clip_l_        = CLIPLEncoder(nullptr);
+        clip_l_loaded_ = false;
+        // CLIP-L and CLIP-G share ONE at-output slot; the claim ends only
+        // when the LAST encoder handle goes (see drop_lora_slot_locked_).
+        if (!clip_g_loaded_) lora_victim = drop_lora_slot_locked_(LoraSlot::Clip);
+    }
+    if (lora_victim != kNoTenant) card().forget_model(lora_victim);
 }
 
 void SDXLPipeline::release_clip_g_handle() {
     load_pin_clip_g_ = TenancyPins{};
-    std::lock_guard<std::mutex> _life_lk(life_->m);
-    clip_g_        = CLIPGEncoder(nullptr);
-    clip_g_loaded_ = false;
+    TenantId lora_victim = kNoTenant;
+    {
+        std::lock_guard<std::mutex> _life_lk(life_->m);
+        clip_g_        = CLIPGEncoder(nullptr);
+        clip_g_loaded_ = false;
+        if (!clip_l_loaded_) lora_victim = drop_lora_slot_locked_(LoraSlot::Clip);
+    }
+    if (lora_victim != kNoTenant) card().forget_model(lora_victim);
 }
 
 void SDXLPipeline::unload_clip_l() {

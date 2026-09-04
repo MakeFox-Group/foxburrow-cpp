@@ -839,8 +839,9 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
                 // acquisition on a hook that has already taken that lock once
                 // per eviction candidate above (evict_unpinned_for re-reads
                 // available_bytes() -> admissible_bytes() on every pick, and
-                // each unload's evict_tenant takes it again) plus once in
-                // reap_free_slots. This is the cheapest of them. "Nothing
+                // each unload's retire_row_and_vacate_ takes it twice more,
+                // via tenant_slot_identity and evict_tenant_exact) plus once
+                // in reap_free_slots. This is the cheapest of them. "Nothing
                 // blocks" would be too strong; nothing sleeps and nothing
                 // waits on the device.
                 //
@@ -859,8 +860,10 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
                 // branch but one: it lifts or leaves a fence, never arms one.
                 // The exception is sweep_slot_fences_locked_'s errored branch
                 // — an event query returning anything other than success or
-                // not-ready — which QUARANTINES the span instead of lifting
-                // it. That branch means a dying context, and this site is
+                // not-ready — which QUARANTINES the span's idle granules and
+                // THEN lifts the now-redundant fence, so the bytes leave the
+                // idle census instead of returning to it. That branch means a
+                // dying context, and this site is
                 // capture-gated via reclaim_now, so it is no more reachable
                 // here than at the sweep's other callers. When the peers HAVE
                 // drained (a stage boundary, an idle
@@ -871,10 +874,21 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
                 // the readiness set to streams that could actually have read
                 // the span, which is a correctness-critical change to the
                 // context-death class and does not belong in this fix.
-                ar->sweep_slot_fences();
+                //
+                // NOT GATED ON freed > 0 — the sweep runs below, outside this
+                // block. The refusal this hook serves does not require the
+                // eviction to have freed anything: with every resident pinned
+                // or hot-vetoed, evict_unpinned_for returns 0, and a fence an
+                // EARLIER vacate armed may still be the only thing between
+                // the ask and gigabytes of idle. One extra mu_ acquisition
+                // per reclaim round buys the lift in that case too.
             }
         } catch (...) {}
     }
+    try {
+        if (auto* ar = fb::FbCudaAllocator::instance().arena(cuda_dev))
+            ar->sweep_slot_fences();
+    } catch (...) {}
     // Stock flush ONLY when eviction produced nothing (audit C10): torch's
     // stock emptyCache is process-wide across all cards, and calling it per
     // starved rung on a nine-card host is the 2c78656 stall shape. On a

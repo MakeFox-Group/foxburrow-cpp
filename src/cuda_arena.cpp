@@ -1894,6 +1894,12 @@ std::size_t Arena::reap_free_slots(bool hard) noexcept {
     // sibling sweep_slot_fences already had this exact check.
     if (abandoned_.load(std::memory_order_acquire)) return 0;
     std::lock_guard<std::mutex> lk(mu_);
+    // RE-TESTED UNDER THE LOCK. abandon() takes mu_ first and stores
+    // abandoned_ inside it, so a load before the lock can read false, lose
+    // the race to abandon() on the lock, and then run the reap on the dead
+    // context anyway — record_vacate_events_locked_ has no check of its own.
+    // The pre-lock load is the cheap fast path; this one is the guarantee.
+    if (abandoned_.load(std::memory_order_relaxed)) return 0;
     // Lift what earlier vacates' events already allow, so this reap's freed
     // credit is spent against granules a harvest can actually take.
     if (!slot_fences_.empty()) sweep_slot_fences_locked_();
@@ -3026,6 +3032,11 @@ void Arena::sweep_slot_fences() noexcept {
     if (!carved()) return;
     if (abandoned_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(mu_);
+    // Re-tested under mu_ for the same reason as reap_free_slots: abandon()
+    // stores abandoned_ inside the lock, so the pre-lock load can lose the
+    // race. Harmless here (abandon() already cleared slot_fences_, so the
+    // locked sweep would no-op) but the pattern must be the same in both.
+    if (abandoned_.load(std::memory_order_relaxed)) return;
     sweep_slot_fences_locked_();
 }
 

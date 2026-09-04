@@ -108,6 +108,12 @@ VmmSpace::InitReport VmmSpace::init(int device, std::size_t physical_budget,
                                static_cast<std::uintptr_t>(p) + chunk});
             granule_base_.push_back(granules_.size());
             granules_.resize(granules_.size() + chunk / gran_);
+            // stats() is noexcept and merges fenced covers into this scratch
+            // under mu_; an emplace_back that had to grow there would turn a
+            // host bad_alloc into std::terminate. Sized here, at init, for
+            // more fenced guards than a card ever holds at once, so the
+            // steady-state merge never allocates. Idempotent per chunk.
+            fence_cov_scratch_.reserve(256);
             va_reserved_ += chunk;
         } else {
             chunk = align_up_(chunk / 2, gran_);
@@ -838,6 +844,27 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
     std::vector<std::size_t> reffed;
     std::size_t need_new_bytes = 0;
     bool budget_short = false;
+    // EXACTLY what Phase A charged to in_flight_bytes_ this iteration, so
+    // Phase C subtracts the same number. It was need_commit.size()*gran_ on
+    // both sides, which double-charged every stash- and pool-covered granule
+    // for the whole of Phase B: those bytes were still in stash_outstanding_
+    // / pool_.size() until the pop, AND in in_flight. A 1326 MiB slot fill
+    // served from a stash was a 1.3 GiB phantom against every peer's budget
+    // check on the card — invisible, because in_flight is off the [fb-oom]
+    // line and Phase C had already released it by the time throw_oom
+    // sampled. Now fresh bytes are charged in Phase A and covered bytes move
+    // from their term to in_flight at the pop, one granule at a time.
+    std::size_t inflight_charged = 0;
+    // WHICH driver call failed in Phase B, and with what rc. The ladder used
+    // to know only `failed`, and treated every Phase-B failure as a
+    // MemCreate shortfall: raise the squeeze, raid the pool, harvest and
+    // release idle. A MemMap or MemSetAccess failure is not a shortfall —
+    // the driver has the bytes (maltose dev=8: 16 GiB free, 25 MiB refused
+    // twice identically) — and that medicine makes it worse: the raid
+    // empties the only pool the retry could have used, and the failing
+    // handle went back INTO that pool to poison the next ask.
+    DrvCall  fail_call = DrvCall::none;
+    CUresult fail_rc   = CUDA_SUCCESS;
     bool retry_attempt = false;
     // Peer-nap wall time this attempt, billed to the vram-wait meter AFTER
     // mu_ is released (the notify target is a foreign function; calling it
@@ -1076,7 +1103,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 commit_cv_.notify_all();
                 budget_short = true;   // fall to the self-trim rung below
             } else {
-                in_flight_bytes_ += need_commit.size() * gran_;
+                // FRESH bytes only. Stash- and pool-covered granules stay in
+                // their own terms until Phase B pops them, where each pop
+                // moves exactly one granule into in_flight (see the loop-top
+                // note on inflight_charged).
+                in_flight_bytes_ += need_new_bytes;
+                inflight_charged  = need_new_bytes;
             }
         }
     }
@@ -1583,13 +1615,26 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
         if (!stash.empty()) {
             h = stash_take();
             from_stash = true;
+            // The take just left stash_outstanding_; charge in_flight so the
+            // granule is in exactly one admission term across the map. One
+            // short mu_ hold per stash granule — the pool branch below has
+            // always paid the same lock for its pop.
+            std::lock_guard<std::mutex> lk(mu_);
+            in_flight_bytes_ += gran_;
+            inflight_charged += gran_;
         } else {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!pool_.empty()) { h = pool_.front(); pool_.pop_front(); from_pool = true; }
+            if (!pool_.empty()) {
+                h = pool_.front(); pool_.pop_front(); from_pool = true;
+                // Left pool_.size(): moves into in_flight, same as above.
+                in_flight_bytes_ += gran_;
+                inflight_charged += gran_;
+            }
         }
         if (!from_pool && !from_stash) {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
-            if (a.MemCreate(&h, gran_, &prop, 0) != CUDA_SUCCESS) {
+            if (const CUresult rc = a.MemCreate(&h, gran_, &prop, 0);
+                rc != CUDA_SUCCESS) {
                 // NOTHING IS LEARNED HERE, deliberately. This site fires on the
                 // ladder's ordinary driver rung — 4,097 times in 5.9 h on
                 // maltose against 16 refusals the ladder could not ultimately
@@ -1597,6 +1642,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 // the ledger, and therefore the floor itself, has already
                 // fenced. Feeding that back was d4b73ac's ratchet; see the note
                 // on note_mem_create_grant in vmm_space.hpp.
+                //
+                // "Learned" means fed into policy. RECORDED is different, and
+                // it was not: no site in Phase B named the call that failed
+                // or its rc, so a map failure and a real shortfall wore the
+                // same "DRIVER refused" label and got the same medicine.
+                fail_call = DrvCall::create; fail_rc = rc;
+                note_drv_fail_(DrvCall::create, rc, n.va, n.gi, "fresh");
                 failed = true; break;
             }
             physical_bytes_.fetch_add(gran_, std::memory_order_relaxed);
@@ -1604,11 +1656,26 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             note_mem_create_grant();
         }
         va_calls_.fetch_add(1, std::memory_order_relaxed);
-        if (a.MemMap(n.va, gran_, 0, h, 0) != CUDA_SUCCESS) {
-            if (from_stash) { stash_put(h); }
-            else if (from_pool) { std::lock_guard<std::mutex> lk(mu_); pool_.push_back(h); }
-            else { va_calls_.fetch_add(1, std::memory_order_relaxed); (void)a.MemRelease(h);
-            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed); }
+        if (const CUresult rc = a.MemMap(n.va, gran_, 0, h, 0);
+            rc != CUDA_SUCCESS) {
+            fail_call = DrvCall::map; fail_rc = rc;
+            note_drv_fail_(DrvCall::map, rc, n.va, n.gi,
+                           from_stash ? "stash" : from_pool ? "pool" : "fresh");
+            // THE HANDLE THAT FAILED TO MAP IS RELEASED, WHATEVER ITS
+            // PROVENANCE. It used to go back where it came from — stash or
+            // pool — and both drain to the shared pool, so if the failure was
+            // a property of the handle it circulated forever and poisoned
+            // every later ask that popped it; and if the failure was a
+            // property of the VA, recycling the handle still bought nothing.
+            // The ledger is consistent either way: a stash take already
+            // debited stash_outstanding_, a pool pop already shrank
+            // pool_.size(), and this granule's in_flight charge is released
+            // in Phase C with the rest. cuMemRelease on an unmapped handle is
+            // the ordinary path. physical_bytes_ falls by one granule for all
+            // three provenances — every handle here was counted at create.
+            va_calls_.fetch_add(1, std::memory_order_relaxed);
+            (void)a.MemRelease(h);
+            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
             failed = true; break;
         }
         done.push_back({n.gi, n.va, h, from_pool, from_stash});
@@ -1628,7 +1695,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 const std::uintptr_t rb = done[run_start].va;
                 const std::size_t    rn = (done[i - 1].va + gran_) - rb;
                 va_calls_.fetch_add(1, std::memory_order_relaxed);
-                if (a.MemSetAccess(rb, rn, &acc, 1) != CUDA_SUCCESS) { failed = true; break; }
+                if (const CUresult rc = a.MemSetAccess(rb, rn, &acc, 1);
+                    rc != CUDA_SUCCESS) {
+                    fail_call = DrvCall::set_access; fail_rc = rc;
+                    note_drv_fail_(DrvCall::set_access, rc, rb,
+                                   done[run_start].gi, "run");
+                    failed = true; break;
+                }
                 run_start = i;
             }
         }
@@ -1658,7 +1731,10 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
     // Phase C (locked): publish or unwind, exactly.
     {
         std::lock_guard<std::mutex> lk(mu_);
-        in_flight_bytes_ -= need_commit.size() * gran_;
+        // Exactly what this iteration charged (Phase A fresh bytes plus one
+        // granule per stash/pool pop in Phase B) — never need_commit's full
+        // size, which over-released whenever Phase B stopped early.
+        in_flight_bytes_ -= std::min(in_flight_bytes_, inflight_charged);
         if (!failed) {
             for (const auto& d : done) {
                 Granule& gr = granules_[d.gi];
@@ -1743,8 +1819,39 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
         return res;
     }
 
+    if (failed && fail_call != DrvCall::create) {
+        // NOT A SHORTFALL. MemMap or MemSetAccess refused with the bytes
+        // already in hand — the driver has the memory; something about THIS
+        // mapping is wrong (a VA the ledger calls unmapped that the driver
+        // still holds a mapping for, or a bad handle — the handle case is
+        // now closed at the MemMap site, which releases it). The shortfall
+        // rung below would raise the squeeze, raid the pool and release idle
+        // granules, none of which touches the cause, and on maltose dev=8 it
+        // did exactly that twice, identically, and then the card was torched
+        // for nothing. Instead: drop the pinned VA window so the retry takes
+        // fresh addresses, and retry ONCE. Bounded by trim_attempts like every
+        // other rung; the refusal names the call and the rc, which no line in
+        // this file did before.
+        if (trim_attempts < 2 && !abandoned()) {
+            drop_kept();
+            ++trim_attempts;
+            continue;
+        }
+        static std::atomic<std::uint64_t> nm{0};
+        const auto km = nm.fetch_add(1, std::memory_order_relaxed);
+        if (km < 32 || (km & 0x3Fu) == 0)
+            spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER {} failed rc={} "
+                         "with the bytes in hand — not a shortfall; retried on "
+                         "fresh VA and failed again (occurrence {})",
+                         device_, bytes >> 20, drv_call_name_(fail_call),
+                         static_cast<int>(fail_rc), km + 1);
+        drop_kept();
+        res.fail = abandoned() ? Fail::poisoned : Fail::commit_oom;
+        return res;
+    }
+
     if (failed) {
-        // The DRIVER refused (MemCreate/Map under foreign pressure). Idle
+        // The DRIVER refused MemCreate under foreign pressure. Idle
         // granules fund this — and they must be RELEASED, not pooled: a
         // pooled handle still holds its physical allocation, so pooling
         // would return zero bytes to the driver that just said no.
@@ -1912,7 +2019,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // per 250 ms attack — and, now, learn its squeeze floor.
             const auto now_ms = steady_ms_();
             auto prev = last_attack_ms_.load(std::memory_order_relaxed);
-            if (now_ms - prev >= 250 &&
+            // ONLY A MemCreate FAILURE IS A SHORTFALL MEASUREMENT. A map or
+            // set-access failure says nothing about how much the card can
+            // hold — the driver had 16 GiB free on maltose dev=8 while the
+            // squeeze climbed 128 MiB per refusal — so it must not attack.
+            if (fail_call == DrvCall::create &&
+                now_ms - prev >= 250 &&
                 last_attack_ms_.compare_exchange_strong(
                     prev, now_ms, std::memory_order_relaxed)) {
                 set_budget_squeeze(
@@ -2391,6 +2503,39 @@ void VmmSpace::finalize_drained_(
     }
 }
 
+const char* VmmSpace::drv_call_name_(DrvCall c) noexcept {
+    switch (c) {
+        case DrvCall::create:     return "cuMemCreate";
+        case DrvCall::map:        return "cuMemMap";
+        case DrvCall::set_access: return "cuMemSetAccess";
+        case DrvCall::none:       break;
+    }
+    return "none";
+}
+
+// The ONE place a Phase-B driver failure is named. Before this, the three
+// sites set `failed = true` and nothing else: no call, no rc, no address. A
+// cuMemMap refusing a VA the ledger calls unmapped (16 GiB driver-free,
+// 25 MiB refused twice identically, then a torch — maltose dev=8) was
+// indistinguishable from a genuine cuMemCreate shortfall in the log, in the
+// refusal reason, and in the ladder's response. Rate-limited like every
+// other line here; the atomics keep the LAST failure for the [fb-oom] line.
+void VmmSpace::note_drv_fail_(DrvCall call, CUresult rc, std::uintptr_t va,
+                              std::size_t gi, const char* provenance) noexcept {
+    last_drv_fail_call_.store(static_cast<int>(call), std::memory_order_relaxed);
+    last_drv_fail_rc_.store(static_cast<int>(rc), std::memory_order_relaxed);
+    static std::atomic<std::uint64_t> n{0};
+    const auto k = n.fetch_add(1, std::memory_order_relaxed);
+    if (k < 32 || (k & 0x3Fu) == 0) {
+        // Through the dlopen'd table, never a direct cu* symbol: this TU is
+        // also linked into vmm_check, which carries no libcuda.
+        spdlog::warn("[vmm] dev={} PHASE-B {} FAILED rc={} ({}) va={:#x} "
+                     "gi={} handle={} (occurrence {})",
+                     device_, drv_call_name_(call), static_cast<int>(rc),
+                     vmm::error_string(rc), va, gi, provenance, k + 1);
+    }
+}
+
 bool VmmSpace::unmap_or_restore_(std::uintptr_t va,
                                  CUmemGenericAllocationHandle h,
                                  const char* site) noexcept {
@@ -2598,7 +2743,47 @@ bool VmmSpace::release_span_(Span s, bool vacate_fence,
             // Lazy decommit: the granule STAYS mapped (2.4.c).
         }
     }
-    va_give_locked_({s.base, bytes});
+    // GIVE BACK ONLY THE VA OVER CLEAN GRANULES. A quarantined granule
+    // (unmap_or_restore_: a cuMemUnmap that failed, handle restored, parked
+    // mapped until restart) used to have its VA returned here with the rest
+    // of the span. va_take_locked_ has no quarantine test, so the next ask
+    // whose size class landed on this block took it, classify hit the
+    // quarantined granule, returned Fail::poisoned, and the arena declared
+    // the device "going offline" — and the ask after that took the identical
+    // block and did it again. One failed 2 MiB unmap turned into a size
+    // class that took the card offline on every allocation, forever. The VA
+    // over a quarantined granule is deliberately LEAKED, exactly as its
+    // physical page already is by contract; the clean runs on either side go
+    // back to the free list, clipped to the span's own extent.
+    {
+        std::uintptr_t run_lo = 0;
+        bool in_run = false;
+        const std::uintptr_t s_lo = s.base, s_hi = s.base + bytes;
+        const auto give_run = [&](std::uintptr_t rlo, std::uintptr_t rhi) {
+            const std::uintptr_t a = std::max(rlo, s_lo);
+            const std::uintptr_t b = std::min(rhi, s_hi);
+            if (b > a) va_give_locked_({a, b - a});
+        };
+        for (std::uintptr_t g = lo; g < hi; g += gran_) {
+            const long gi = gindex_(g);
+            const bool bad = gi >= 0 &&
+                             granules_[static_cast<std::size_t>(gi)].quarantined;
+            if (bad) {
+                if (in_run) { give_run(run_lo, g); in_run = false; }
+                static std::atomic<std::uint64_t> nq{0};
+                const auto kq = nq.fetch_add(1, std::memory_order_relaxed);
+                if (kq < 16 || (kq & 0xFFu) == 0)
+                    spdlog::warn("[vmm] dev={} release_span: VA over "
+                                 "quarantined granule gi={} va={:#x} LEAKED "
+                                 "(not returned to the free list) "
+                                 "(occurrence {})",
+                                 device_, gi, g, kq + 1);
+                continue;
+            }
+            if (!in_run) { run_lo = g; in_run = true; }
+        }
+        if (in_run) give_run(run_lo, hi);
+    }
     // The fenced variant (hard reap of a not-yet-vacant slot): the guard is
     // registered under the SAME mu_ hold that dropped the refs, so no
     // harvest can see these granules unfenced. A hard reap of an
@@ -3251,7 +3436,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.rung_entries     = rung_entries_.load(std::memory_order_relaxed);
     st.cross_band_takes = cross_band_takes_.load(std::memory_order_relaxed);
     st.frontier_moves   = frontier_moves_.load(std::memory_order_relaxed);
-    std::size_t idle = 0, pinned = 0, fenced_idle = 0;
+    std::size_t idle = 0, pinned = 0, fenced_idle = 0, draining = 0;
     // Per-band sums come from the same single walk, keyed off the frontier —
     // no second pass and no tag.
     for (std::size_t ci = 0; ci < chunks_.size(); ++ci) {
@@ -3282,6 +3467,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
                     // per-granule probe was the wrong shape.
                 }
             }
+            if (gr.state == GState::draining) draining += gran_;
             if (gr.pins != 0) pinned += gran_;
         }
     }
@@ -3303,7 +3489,8 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     // alloc and release_span contends. It is the profile-parse outage shape,
     // O(N) work under a dispatch-path lock.
     //
-    // Inverted, it is O(guards + fenced bytes / gran_) — the guard scan
+    // Inverted, it is O(guards + fenced bytes / gran_), each fenced granule
+    // paying gindex_'s linear scan of chunks_ (one to a handful) — the guard scan
     // includes UN-fenced records, which linger 30 s for the unmap audit, plus
     // an O(k log k) sort of the k fenced covers. Covers are merged first
     // because register_vacate_guard_locked_'s union arm and overlapping
@@ -3350,6 +3537,9 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     }
     st.committed_idle = idle;
     st.idle_fenced    = fenced_idle;
+    st.draining       = draining;
+    st.last_drv_fail_call = last_drv_fail_call_.load(std::memory_order_relaxed);
+    st.last_drv_fail_rc   = last_drv_fail_rc_.load(std::memory_order_relaxed);
     st.pinned         = pinned;
     st.va_territory_durable   = territory_bytes_locked_(Band::durable);
     st.va_territory_workspace = territory_bytes_locked_(Band::workspace);
@@ -3466,8 +3656,9 @@ std::size_t VmmSpace::servable_now(Band band) const noexcept {
     // anyone re-adds it.
     //
     // 1. EVERY POLICY CONSUMER OF THIS NUMBER IS PREDICTIVE, NOT IMMEDIATE
-    //    (the other two readers are telemetry: the [fb-oom] line and the
-    //    /vram/map dashboard). The policy callers are tile and batch sizers
+    //    (the other three readers are telemetry: the [fb-oom] line, the
+    //    [alloc-outcomes] census's servable_ws, and the /vram/map
+    //    dashboard). The policy callers are tile and batch sizers
     //    deciding what to run NEXT — pick_vae_tile_* via arena_max_contiguous
     //    in sdxl_helpers and anima_pipeline, and their step-downs. A fence is
     //    transient by construction: it lifts as soon as the lane streams
@@ -3480,10 +3671,11 @@ std::size_t VmmSpace::servable_now(Band band) const noexcept {
     //    it: sdxl_helpers' reduce_config re-reads this number inside the
     //    VAE-decode OOM retry loop, stepping the config down until the
     //    formula peak fits the CURRENT run. Over-reporting there costs extra
-    //    throws (a config that would have fit is stepped past while the
-    //    fence stands), never a wrong final answer: the ladder is finite and
-    //    rethrows the original OOM at the smallest config. Acceptable, and
-    //    the same status quo it had before this term existed.
+    //    throws (a config too large for the moment passes the check, is
+    //    retried, and throws again), never a wrong final answer: the ladder
+    //    is finite and rethrows the original OOM at the smallest config.
+    //    Acceptable, and the same status quo it had before this term
+    //    existed.
     //
     // 2. UNDER-REPORTING HERE BUYS EVICTIONS, NOT SMALLER TILES. The note
     //    above ("erring low costs a smaller tile") is incomplete and must

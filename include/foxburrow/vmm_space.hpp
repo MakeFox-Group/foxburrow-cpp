@@ -582,6 +582,23 @@ public:
         // this an LRU set is what the comparator actually does only on a
         // multi-chunk reservation.
         std::size_t committed_idle    = 0;
+        // THE FENCED SUBSET OF committed_idle, AND WHY IT IS A SEPARATE FIELD.
+        //
+        // committed_idle's predicate (mapped, refs==0, pins==0, un-quarantined)
+        // is NOT harvest_idle_locked_'s: the harvest additionally skips any
+        // granule under a live VACATE FENCE, i.e. one whose evicted tenant's
+        // kernels have not signalled yet. Those bytes are idle by every
+        // census test and obtainable by nobody, so counting them as credit is
+        // the D1 phantom credit in a new spelling — measured on maltose
+        // 2026-09-04: refusals of a 576 MiB ask printing idle=8064 MiB and
+        // admissible=6445 MiB with driver_free=47 MiB, every one of them
+        // carrying vacant_backed=4898 MiB of freshly-fenced backing.
+        //
+        // committed_idle KEEPS its old meaning (it is the census row, and the
+        // band rows must still sum to `committed`); the credit-granting
+        // consumers subtract this instead. Zero whenever no fence is armed,
+        // which is the steady state on an idle card.
+        std::size_t idle_fenced       = 0;
         // Bytes under VACATED spans that reclaim_span would still accept:
         // every granule mapped and un-quarantined, whole-span, matching
         // reclaim_span's all-or-nothing Pass 1 exactly. A vacant span whose

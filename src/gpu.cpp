@@ -818,8 +818,50 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
     // exists to fund could still miss.
     if (freed > 0) {
         try {
-            if (auto* ar = fb::FbCudaAllocator::instance().arena(cuda_dev))
+            if (auto* ar = fb::FbCudaAllocator::instance().arena(cuda_dev)) {
                 (void)ar->reap_free_slots();   // soft: vacate, keep VA
+                // SWEEP AFTER THE REAP, NOT ONLY BEFORE IT. reap_free_slots
+                // lifts what EARLIER vacates already allow and then arms a
+                // FRESH fence over the slot it just vacated — the very
+                // granules this reclaim exists to hand the caller. Without a
+                // second sweep those granules are fence-blocked for the whole
+                // retry: harvest_idle_locked_ skips them, the rung finds "no
+                // idle granule to self-trim", and the ask is refused while the
+                // census reports gigabytes idle (maltose 2026-09-04, refusals
+                // carrying idle=8064 MiB / vacant_backed=4898 MiB beside a
+                // 576 MiB ask and driver_free=47 MiB). The half-fix is what
+                // the comment above meant by "could still miss".
+                //
+                // NOT A WAIT (owner ruling R1, no waiting after acceptance):
+                // sweep_slot_fences is a cudaEventQuery per parked event, so
+                // there is no GPU wait. It does re-take the arena mu_ (the
+                // second acquisition in this hook — reap_free_slots took and
+                // released it on the line above), so it can block on a peer's
+                // alloc under contention. "Nothing blocks" would be too
+                // strong; nothing sleeps and nothing waits on the device.
+                //
+                // AND IT OFTEN LIFTS NOTHING. Read this before believing the
+                // sweep is what recovers the bytes. A fence's readiness set is
+                // NOT the evicted tenant's own kernels — record_vacate_events_
+                // locked_ records one event per DISTINCT LIVE LANE STREAM on
+                // the device, so the fence lifts only when every lane has
+                // drained past the vacate. Called microseconds after the reap,
+                // from an allocating lane thread while peer lanes are mid-
+                // forward, most queries return cudaErrorNotReady and the fence
+                // stands. The first draft of this comment claimed the opposite
+                // and was wrong.
+                //
+                // It is kept because it is nearly free and strictly monotone:
+                // when the peers HAVE drained (a stage boundary, an idle
+                // neighbour, a single-lane card) it lifts the fence in the
+                // same call and the retry this hook exists to fund gets its
+                // own product instead of refusing beside it. It is an
+                // opportunistic recovery, not the cure. The cure is narrowing
+                // the readiness set to streams that could actually have read
+                // the span, which is a correctness-critical change to the
+                // context-death class and does not belong in this fix.
+                ar->sweep_slot_fences();
+            }
         } catch (...) {}
     }
     // Stock flush ONLY when eviction produced nothing (audit C10): torch's

@@ -3241,7 +3241,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.rung_entries     = rung_entries_.load(std::memory_order_relaxed);
     st.cross_band_takes = cross_band_takes_.load(std::memory_order_relaxed);
     st.frontier_moves   = frontier_moves_.load(std::memory_order_relaxed);
-    std::size_t idle = 0, pinned = 0;
+    std::size_t idle = 0, pinned = 0, fenced_idle = 0;
     // Per-band sums come from the same single walk, keyed off the frontier —
     // no second pass and no tag.
     for (std::size_t ci = 0; ci < chunks_.size(); ++ci) {
@@ -3267,12 +3267,76 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
                     if (dur) st.idle_durable   += gran_;
                     if (ws)  st.idle_workspace += gran_;
                     if (gap) st.idle_gap       += gran_;
+                    // idle_fenced is NOT measured here — see the guard-driven
+                    // pass after this walk, and the note there for why a
+                    // per-granule probe was the wrong shape.
                 }
             }
             if (gr.pins != 0) pinned += gran_;
         }
     }
+    // FENCED IDLE, DRIVEN FROM THE GUARDS RATHER THAN FROM THE GRANULES.
+    //
+    // The obvious shape — test each idle granule with
+    // vacate_fence_blocks_locked_ inside the walk above — is O(idle granules x
+    // guards) and cannot be rescued by a bounding-interval gate. That probe
+    // walks vacate_guards_ descending with no early exit unless it finds a
+    // covering fence, so every NON-blocked granule (the common case) pays the
+    // full walk; and guard_lo_/guard_hi_ is a single union hull, so two guards
+    // at opposite ends of the carve make it span the whole reservation and
+    // reject nothing. A model-switch storm — precisely when this term matters
+    // — scatters guards across the durable band and degenerates the hull.
+    //
+    // That cost lands in the worst possible place: stats() is called by
+    // admissible_bytes(), which make_room and evict_unpinned_for call ONCE PER
+    // EVICTION CANDIDATE, and the whole walk runs under mu_, the lock every
+    // alloc and release_span contends. It is the profile-parse outage shape,
+    // O(N) work under a dispatch-path lock.
+    //
+    // Inverted, it is O(fenced bytes / gran_): there are a handful of guards,
+    // and only their covers can contribute. Covers are merged first because
+    // register_vacate_guard_locked_'s union arm and overlapping hard-reap
+    // guards can cover the same granule twice, and double-counting here would
+    // over-subtract in servable_now — the exact over-reporting this term
+    // exists to end, with the sign flipped.
+    if (fenced_guard_count_ != 0) {
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> cov;
+        cov.reserve(vacate_guards_.size());
+        for (const auto& [gb, g] : vacate_guards_) {
+            (void)gb;
+            if (g.fenced && g.hi > g.lo) cov.emplace_back(g.lo, g.hi);
+        }
+        std::sort(cov.begin(), cov.end());
+        const auto count_range = [&](std::uintptr_t lo,
+                                     std::uintptr_t hi) noexcept {
+            for (std::uintptr_t g = lo; g < hi; g += gran_) {
+                const long gi = gindex_(g);
+                if (gi < 0) continue;
+                const Granule& gr = granules_[static_cast<std::size_t>(gi)];
+                // The census predicate above, VERBATIM, plus nothing: a
+                // granule counts as fenced-idle only if it was counted as
+                // idle, which is what makes idle_fenced a strict subset of
+                // committed_idle and the subtraction in servable_now safe.
+                if (gr.state == GState::mapped && gr.refs == 0 &&
+                    gr.pins == 0 && !gr.quarantined)
+                    fenced_idle += gran_;
+            }
+        };
+        // Explicit first-element flag, never a zero sentinel on the bound:
+        // refresh_guard_bounds_locked_ uses `hi == 0` for this and it is a
+        // latent narrowing bug there; do not copy the pattern.
+        bool have = false;
+        std::uintptr_t clo = 0, chi = 0;
+        for (const auto& [lo, hi] : cov) {
+            if (!have) { clo = lo; chi = hi; have = true; continue; }
+            if (lo <= chi) { chi = std::max(chi, hi); continue; }
+            count_range(clo, chi);
+            clo = lo; chi = hi;
+        }
+        if (have) count_range(clo, chi);
+    }
     st.committed_idle = idle;
+    st.idle_fenced    = fenced_idle;
     st.pinned         = pinned;
     st.va_territory_durable   = territory_bytes_locked_(Band::durable);
     st.va_territory_workspace = territory_bytes_locked_(Band::workspace);
@@ -3381,8 +3445,34 @@ std::size_t VmmSpace::servable_now(Band band) const noexcept {
     // lockstep by scoping them — the divergence to avoid is between what
     // admission promises and what alloc() delivers, and alloc() spends the
     // same shared budget.
+    // FENCED IDLE IS NOT SERVABLE, and this is the one place the distinction
+    // bites without contradicting vacant_backed. reclaim_span legitimately
+    // SUCCEEDS on a fenced vacancy — it re-refs the granules and tears nothing
+    // down, so re-adopting the vacated tenant is safe and vacant_backed is
+    // right to count it. A NEW allocation has no such option: it must HARVEST
+    // those granules, and harvest_idle_locked_ skips every one under a live
+    // fence. Counting them here promised tile and batch sizers memory no ask
+    // could obtain — the refusal-with-gigabytes-idle shape on maltose.
+    //
+    // "ERRING LOW COSTS A SMALLER TILE" UNDERSTATES WHAT THIS COSTS, and the
+    // next reader should not repeat that reasoning from the note above.
+    // pick_vae_tile_* does not only size against this number: when the ask
+    // does not fit it walks the eviction list and returns components the
+    // caller then unloads immediately. A fence is transient — it lifts once
+    // the lane streams drain, typically well under a second — so a peer's
+    // model switch can make this term dip for a moment and fund a component
+    // eviction, and therefore a reload, that nothing needed. The subtraction
+    // is kept because the opposite error is worse and this file already says
+    // so (erring high costs an OOM mid-decode, and the fenced bytes genuinely
+    // are unobtainable at the instant they are asked for), but the trade is
+    // real. If it shows up as needless reloads, the fix is to hand the
+    // selector idle_fenced separately as "available shortly" rather than to
+    // stop subtracting it here.
+    const std::size_t idle_servable =
+        st.committed_idle > st.idle_fenced
+            ? st.committed_idle - st.idle_fenced : 0;
     const std::size_t physical =
-        st.committed_idle + st.pool_held +
+        idle_servable + st.pool_held +
         (eff > spoken_for ? eff - spoken_for : 0);
     // THE VA TERM IS BAND-SCOPED, because that one is not fungible. A run in
     // durable's territory cannot serve a workspace ask at all — a band's

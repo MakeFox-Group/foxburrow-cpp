@@ -404,13 +404,21 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     // admissible>0 on the same line is the D1 signature — it must never
     // appear again, and if it does this line proves it in one grep.
     spdlog::warn("[fb-oom] dev={} lane={} lifetime={} ask={} MiB REFUSED — "
-                 "budget={} MiB live={} MiB committed={} MiB (idle {} MiB) "
+                 "budget={} MiB live={} MiB committed={} MiB (idle {} MiB, "
+                 "fenced {} MiB) "
                  "pool={} MiB pending={} MiB servable_now={} MiB "
                  "admissible={} MiB vacant_backed={} MiB stash={} MiB "
                  "squeeze={} MiB driver_free={} MiB. {}",
                  dev, current_lane(), lifetime_name(lt), n >> 20,
                  st.budget >> 20, st.va_live >> 20, st.committed >> 20,
-                 st.committed_idle >> 20, st.pool_held >> 20,
+                 st.committed_idle >> 20,
+                 // THE HARVEST-BLOCKED SUBSET. "idle N MiB" with a refusal on
+                 // the same line was ambiguous between two very different
+                 // faults: phantom credit for backing a harvester already took
+                 // (D1), and idle that is real but fence-blocked. This term
+                 // separates them in one grep.
+                 st.idle_fenced >> 20,
+                 st.pool_held >> 20,
                  a->pending_free_bytes() >> 20,
                  // THE REFUSED LIFETIME'S OWN BAND. The no-arg form answers for
                  // workspace (its tile-sizer callers), so a refused Weights

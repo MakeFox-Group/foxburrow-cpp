@@ -3428,6 +3428,29 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // a 46x over-report gating make_room, the eviction market, and the
     // dispatcher shed all at once. Credit only what the space says is
     // STILL RECLAIMABLE; min() keeps the arena's own bound.
+    //
+    // FENCE-BLOCKED BYTES ARE DELIBERATELY *NOT* SUBTRACTED HERE, and the
+    // reasoning is worth keeping because subtracting them is the obvious-
+    // looking fix and it is catastrophic.
+    //
+    // A vacate fence makes bytes unharvestable by a NEW ask, so it is tempting
+    // to net them out of this credit the way servable_now does. But this
+    // function is also the break test of make_room's two eviction loops
+    // (cuda_allocator.cpp, `if (a->admissible_bytes() >= bytes) break;`), and
+    // for a slot-backed tenant the ONLY way an eviction's bytes reach this
+    // number is the vacant credit below: the soft reap keeps the VA, so
+    // va_live and therefore `base` do not move. That same reap arms a fresh
+    // fence over exactly the span it vacated. Subtract the fenced part and
+    // each eviction moves this number by ZERO — the break can never fire and
+    // the ladder evicts every victim it can find. That is the measured
+    // 5090 eight-evictions bug (25851 MiB across 9 models wiped to 4924 MiB
+    // across 2) re-armed, and it is strictly worse than the refusal it was
+    // meant to cure: the card gets wiped AND the ask still fails.
+    //
+    // The eviction loops and alloc()'s own gate genuinely want different
+    // numbers — "bytes eviction can create" vs "bytes a harvest can take
+    // right now" — and this one answers the former. servable_now answers the
+    // latter and IS fence-corrected. Do not unify them.
     return base + std::min(vacant_bytes_, st.vacant_backed);
 }
 

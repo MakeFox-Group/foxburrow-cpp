@@ -395,7 +395,8 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
 // depends on that). The loud stock-oom-style inventory line survives here.
 [[noreturn]] void throw_oom(Arena* a, int dev, Lifetime lt, size_t n,
                             tc::CUDAAllocator* fb_alloc,
-                            VmmSpace::Reason reason) {
+                            VmmSpace::Reason reason,
+                            std::atomic<std::uint64_t>& oom_counter) {
     // A DEAD CARD IS NOT AN OOM. The abandon path can flip the arena while
     // the ladder is running; the two re-checks after the ladder's own
     // re-allocates catch most of it, but a ladder that ends in throw_oom
@@ -405,6 +406,11 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     if (a->abandoned())
         TORCH_CHECK(false, "fb: device ", dev, " memory is poisoned (dying "
                     "context) — job must reroute, device is going offline");
+    // ONE sample governs both the text above and the census count: the
+    // callers used to increment before calling, so a dead-card refusal
+    // ticked arena_oom ("any nonzero is a bug report") for a card that was
+    // never short of memory (round-9 audit).
+    oom_counter.fetch_add(1, std::memory_order_relaxed);
     std::size_t fr = 0, tot = 0;
     if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { fr = 0; cudaGetLastError(); }
     const auto st = a->space_stats();
@@ -586,9 +592,9 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 // reason classifies it byte-gate, so the runner re-queues
                 // instead of torching. Counted like every other refusal, or
                 // the per-minute census reads oom=0 on a card failing every
-                // allocation.
-                stock_oom_[dev].fetch_add(1, std::memory_order_relaxed);
-                throw_oom(a, dev, lt, n, fallback_, out.reason);
+                // allocation (counted inside throw_oom, after its dead-card
+                // check).
+                throw_oom(a, dev, lt, n, fallback_, out.reason, stock_oom_[dev]);
             }
             if (out.fail == VmmSpace::Fail::va_exhausted) {
                 // LOUD, THEN INTO THE LADDER — no longer terminal here.
@@ -726,8 +732,7 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
 
             // Out of ladder. A genuine OOM, thrown as one (2.5.e) — never
             // a silent stock fall-through on a carved device.
-            stock_oom_[dev].fetch_add(1, std::memory_order_relaxed);
-            throw_oom(a, dev, lt, n, fallback_, out.reason);
+            throw_oom(a, dev, lt, n, fallback_, out.reason, stock_oom_[dev]);
         }
     }
 

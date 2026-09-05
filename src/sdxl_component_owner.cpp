@@ -1187,7 +1187,13 @@ TenantId SDXLPipeline::drop_lora_slot_locked_(LoraSlot slot) {
     // The other slot still carries factors behind a held handle: resize in
     // place, never forget+re-register (the pin-transfer argument at
     // register_lora_residency).
-    if (!card().set_model_bytes(tok_lora_, total)) tok_lora_ = kNoTenant;
+    // A REFUSED resize (the row is retiring — the write of `total` still
+    // landed — or already gone) KEEPS the token: dropping it here orphaned a
+    // live, current-gen row billed at `total` that the next eviction pass
+    // credited without clearing (round-9 audit). With the token kept, the
+    // next total==0 release hands it over through forget_lora_victim_, and a
+    // dead row's later unload_model reports "already gone" (granted, 0).
+    (void)card().set_model_bytes(tok_lora_, total);
     return kNoTenant;
 }
 

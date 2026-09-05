@@ -1993,6 +1993,22 @@ void Gpu::go_offline(std::string reason, bool announce) {
 }
 
 void Gpu::go_online() {
+    // AN ABANDONED (OR STILL-DYING) ARENA IS STILL CARVED: FbCudaAllocator::
+    // arena() returns it and has_residency() answers true, but every allocate
+    // on it throws the dead-device text. Online with it is a blackhole — each
+    // job placed here bounces once and the scheduler re-picks the idle card.
+    // poisoned_bytes()>0 covers the 120 s quiesce BEFORE abandon lands, when
+    // a passing 16 MiB probe would otherwise flap the card Online mid-death.
+    // Nothing recovers an abandoned carve in-process, so the card stays
+    // Offline until restart (round-9 audit).
+    if (const auto* a = arena(); a != nullptr && (a->abandoned() || a->poisoned_bytes() > 0)) {
+        std::string why;
+        { std::lock_guard<std::mutex> lk(state_mu_); why = offline_reason_; }
+        spdlog::error("[cuda:{}] go_online REFUSED: the VMM arena is {} (context "
+                      "death: {}); the card stays Offline until foxburrowd restarts",
+                      cuda_index_, a->abandoned() ? "abandoned" : "poisoned", why);
+        return;
+    }
     Power prev = power_.exchange(Power::Online, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -2111,6 +2127,16 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
                 recovery_probe_running_.store(false, std::memory_order_release);
                 spdlog::info("[cuda:{}] recovery probe: already online; exiting",
                              idx);
+                return;
+            }
+            // Probing an abandoned or dying carve is futile (go_online would
+            // refuse anyway) and each tick pays a process-wide emptyCache;
+            // exit and leave the card Offline until restart (round-9 audit).
+            if (const auto* a = arena(); a != nullptr && (a->abandoned() || a->poisoned_bytes() > 0)) {
+                recovery_probe_running_.store(false, std::memory_order_release);
+                spdlog::error("[cuda:{}] recovery probe: arena {} — exiting; card "
+                              "stays Offline until restart",
+                              idx, a->abandoned() ? "abandoned" : "poisoned");
                 return;
             }
             // Small allocation test on the device. Drain PyTorch's

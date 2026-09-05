@@ -4,6 +4,7 @@
 
 #include "foxburrow/numa.hpp"
 #include "foxburrow/events.hpp"    // is_sticky_gpu_fault
+#include "foxburrow/shared_module_guard.hpp"   // poison_device on a sticky H2D fault
 #include "foxburrow/gpus.hpp"      // local sticky-fault exclusion
 #include "foxburrow/stage_bus.hpp" // add_component_h2d_bytes — per-component H2D tally
 
@@ -47,6 +48,11 @@ void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) 
         first = poisoned.insert(device_index).second;
     }
     if (!first) return;   // already excluded — do not spam
+    // A sticky fault surfacing in an H2D copy during a load unwinds through
+    // no fence (publish_writer_fence runs only after a successful load), so
+    // the guard's event quarantine would never learn of this death; latch
+    // it here like the other two detectors (round-9 audit).
+    foxburrow::poison_device(device_index);
     spdlog::error("PinnedStagingRing[dev {}]: {}: {} — STICKY CUDA FAULT: this device's "
                   "context is poisoned and every later operation on it will fail. Taking "
                   "cuda:{} OUT OF ROTATION locally (the burrow keeps serving its other "

@@ -70,9 +70,13 @@ std::unordered_map<void*, SharedModuleEvents>& shared_ev_map() {
 // process once any card died, and a plain bad_alloc latched it with no CUDA
 // fault at all. The poison is keyed by the event's own device_index(), so a
 // dead card 1 changes nothing for card 0. LATCHED AT EVERY DETECTION SITE:
-// fence_release's record, fence_acquire's guard/block, publish_writer_
-// fence — the first form set it in fence_release only, and a context that
-// died at acquire had its events destroyed by the very next sweep.
+// fence_release's record and prune, fence_acquire's guard/block, publish_
+// writer_fence, the parker's own query() probe (park_event), AND the three
+// detectors outside this file that see a death before any fence does —
+// main.cpp's D52 reaper, the runner's sticky offline gate and the pinned
+// staging ring's H2D error path — via poison_device(). The first form set it
+// in fence_release only, and a context that died at acquire had its events
+// destroyed by the very next sweep.
 //
 // All quarantine access is under shared_ev_mu() — including the
 // record-failure path, which the first form ran unlocked.
@@ -135,7 +139,24 @@ void unpoison_device_impl(int dev) noexcept {
 // runs exactly as before; a poisoned one is moved into the quarantine.
 void park_event(std::shared_ptr<c10::cuda::CUDAEvent>&& e) {
     if (!e) return;
-    if (dev_poisoned(static_cast<int>(e->device_index())))
+    const int d = static_cast<int>(e->device_index());
+    // THE PARKER IS THE LAST GATE BEFORE ~CUDAEvent, AND THE FLAG CAN BE
+    // STALE (round-9 audit): the callers that reach here from slot_for's
+    // sweep/ABA reset, the guard's active-count bookkeeping and
+    // writer_epoch have made NO CUDA call on this device since the flag
+    // was last latched — a context that died in between was destroyed
+    // unparked, and ~CUDAEvent's CUDAGuard (ExchangeDevice's checked
+    // cudaSetDevice) is the one throw no catch here can reach. query() is
+    // C10_CUDA_CHECKed and non-blocking (already run under this lock by
+    // fence_release's prune): a sticky context throws HERE, inside a
+    // catch, and latches the poison before the destructor can run. The
+    // fleet's own measurement says this matters: the arena's reaper saw
+    // the glucose 09-03 death 49 ms before the first guard site did.
+    if (!dev_poisoned(d) && e->isCreated()) {
+        try { (void)e->query(); }
+        catch (...) { poison_if_sticky(d); }
+    }
+    if (dev_poisoned(d))
         quarantined_events().push_back(std::move(e));
 }
 void park_events(std::vector<std::shared_ptr<c10::cuda::CUDAEvent>>& evs) {
@@ -418,6 +439,7 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
 }
 
 void unpoison_device(int dev) noexcept { unpoison_device_impl(dev); }
+void poison_device(int dev) noexcept { poison_dev(dev); }
 
 std::uint64_t writer_epoch(const std::shared_ptr<std::shared_mutex>& mu) {
     if (!mu) return 0;

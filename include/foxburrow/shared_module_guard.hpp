@@ -130,6 +130,16 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
 // destroyed context.
 void unpoison_device(int dev) noexcept;
 
+// The mirror of unpoison_device, for the detectors that see a death BEFORE
+// any fence does: the arena's deferred-free reaper (D52), the runner's
+// sticky/hardware offline gate and the pinned-staging H2D error path. The
+// events at risk are slots whose mutex expired BEFORE the death (shed or
+// evicted components, kept while the map is small) and are destroyed by
+// slot_for's ABA branch or its sweep from ANY thread, with no CUDA call in
+// front to latch the flag. Latching here makes every later park on this
+// device deterministic. Idempotent; never clears.
+void poison_device(int dev) noexcept;
+
 // The device the calling stage is running on, or CPU when there is no CUDA
 // context. Stages run under CUDAStreamGuard(lane.stream()), which also sets the
 // current device, so this is the lane's device without threading it through.

@@ -140,12 +140,14 @@ std::size_t CardResidency::abandon_all() {
         row.e.unload = nullptr;
         // A hook-less dead row's pins can never be honoured or released by
         // anyone; leaving them made is_pinned() answer true forever. This
-        // makes a later unpin() short-circuit BEFORE its arena unpin — which
-        // is correct only because main.cpp calls abandon_device immediately
-        // before abandon_all: the arena's abandoned_ flag is never cleared,
-        // so every later pin/unpin on it is inert (its slot pin counts are
-        // not "gone", they are unreachable). That ordering is a dependency
-        // of this line; keep it.
+        // makes a later unpin() short-circuit BEFORE its arena unpin. That is
+        // correct only because main.cpp calls abandon_device immediately
+        // before abandon_all and an abandoned arena is NEVER re-carved in
+        // process (carve() refuses "arena already carved"): Arena::pin_tenant
+        // and unpin_* still mutate the dead slot table (they gate on
+        // carved(), not abandoned_), so a stranded slot pin is harmless only
+        // by the arena's death. That ordering is a dependency of this line;
+        // keep it.
         row.pins = 0;
         ++dropped;
     }
@@ -503,6 +505,11 @@ bool CardResidency::pin(TenantId t, std::uintptr_t* slot_base, bool policy) {
         std::lock_guard<std::mutex> lk(s.mu);
         auto it = s.rows.find(t);
         if (it == s.rows.end()) return false;
+        // A dead (abandoned) row protects nothing and is_pinned()/forget()
+        // already treat it as gone; landing a pin here made pins>0 disagree
+        // with every other view of the row (round-9 audit). The caller sees
+        // "no pin landed", exactly as for an absent row.
+        if (!it->second.live) return false;
         // A RETIRING row cannot be pinned. Its unload hook is already running
         // outside this lock, so a pin taken now protects nothing -- the module
         // is being dropped regardless -- and the pin itself is what got stuck:

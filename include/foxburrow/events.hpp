@@ -106,7 +106,19 @@ inline bool is_sticky_gpu_fault(const std::string& s) {
         || s.find("misaligned address")        != std::string::npos
         || s.find("unspecified launch failure") != std::string::npos
         || s.find("launch timed out")          != std::string::npos
-        || s.find("the launch timed out")      != std::string::npos;
+        || s.find("the launch timed out")      != std::string::npos
+        // The remaining device-exception classes cudart documents with the
+        // same "process must be terminated and relaunched" contract as 700
+        // (driver_types.h: 714 hardware stack error, 715 illegal
+        // instruction, 717 invalid address space, 718 invalid PC). Strings
+        // verified against libcudart.so (CUDA 13.3). 709 "context is
+        // destroyed" is deliberately NOT here: it also means "primary
+        // context not yet initialised" and can surface on a healthy card
+        // from a driver-API call (round-9 audit).
+        || s.find("hardware stack error")      != std::string::npos
+        || s.find("an illegal instruction was encountered") != std::string::npos
+        || s.find("global/shared address space") != std::string::npos
+        || s.find("invalid program counter")   != std::string::npos;
 }
 
 inline ErrorClass classify_error(const std::string& s) {

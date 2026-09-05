@@ -124,10 +124,11 @@ public:
     // or a capture window closed the driver — and the torch decision was
     // being re-derived from a post-unwind snapshot instead. This is the
     // authoritative signal; throw_oom prints it and classifies from it.
-    // fence_blocked: the budget rung found no harvestable granule while the
-    // card held idle memory at least the size of the shortfall under vacate
-    // fences. Bytes exist; the fence, not capacity, refused — a torch would
-    // destroy peers to drain the very lanes whose events will lift it.
+    // fence_blocked: a budget-rung OR driver-rung terminal refused while the
+    // card held fresh-fenced idle memory at least the size of the ask's live
+    // shortfall. Bytes exist; the fence, not capacity, refused — a torch
+    // would destroy peers to drain the very lanes whose events will lift it.
+    // All four terminals use fenced_idle_now_ (round-9 audit).
     enum class Reason : std::uint8_t { none, budget, driver_shortfall, map_failed,
                                        peer_busy, capture_gated, claim_cap,
                                        va_exhausted, poisoned, fence_blocked };
@@ -1339,6 +1340,11 @@ private:
     // EXTENDS a record's cover (register_vacate_guard_locked_).
     std::size_t fenced_idle_locked_(std::uintptr_t ex_lo, std::uintptr_t ex_hi,
                                     std::int64_t max_age_ms) const noexcept;
+    // The refusal-terminal form: takes mu_, excludes the ask's kept retry
+    // window (when it has one) and applies the 4x-audit-window age ceiling.
+    // ONE definition for all four terminals (two budget, two driver) so the
+    // fence_blocked classification cannot drift between them (round-9).
+    std::size_t fenced_idle_now_(bool have_kept, const Span& kept) noexcept;
     // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:
     // 0 guards ⇒ no mu_ taken per cuMemUnmap. Mirrors vacate_guards_.size().
     std::atomic<std::size_t> vacate_guard_count_{0};

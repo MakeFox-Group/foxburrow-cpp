@@ -767,7 +767,21 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
                 host.copy_(t, /*non_blocking=*/false);
                 t = host.to(want_device, /*non_blocking=*/true);
             } else {
-                t = t.to(want_device, /*non_blocking=*/true);
+                // A CPU DESTINATION IS COPIED BLOCKING ON PURPOSE. ATen
+                // allocates the destination of a non_blocking accelerator->
+                // CPU copy in PINNED memory and records the source stream on
+                // the host block; that block's deleter
+                // (at::CachingHostAllocatorImpl::free) records a CUDA event
+                // on a sticky context = throw inside ~TensorImpl = process
+                // terminate (glucose 2026-09-03 00:34:03, crash-log block
+                // :27724: Stage::clear_input_cache <- WorkQueue::cancel <-
+                // GpuOffline). Blocking gives a pageable destination with a
+                // plain free() deleter and no event; the source-stream
+                // synchronize below already made this path synchronous, so
+                // nothing is lost. This was the only route by which a
+                // pinned tensor entered a stage's input cache (round-9
+                // audit, R9-2).
+                t = t.to(want_device, /*non_blocking=*/!want_device.is_cpu());
             }
             if (want_device.is_cuda()) {
                 c10::cuda::CUDAGuard g(want_device);

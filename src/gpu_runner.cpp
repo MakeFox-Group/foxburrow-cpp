@@ -9,6 +9,7 @@
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
+#include "foxburrow/shared_module_guard.hpp"   // poison_device at the offline gate
 #include "foxburrow/gpus.hpp"              // lane->ordinal mapping (audit F3)
 #include "foxburrow/torch.hpp"             // R2 terminal: torch_card
 #include "foxburrow/torch_ledger.hpp"      // R2 terminal: progress-stamped grants
@@ -582,7 +583,7 @@ void GpuRunner::loop() {
                         fb::set_lane_activity(d, l, tag);
                         fb::Tracer::instance().stage_begin(d, l, tag);
                     }
-                    ~TraceBracket() {
+                    ~TraceBracket() { try {
                         // The stage watermark comes from the ARENA's own
                         // lane-transient accounting now (transients only —
                         // the shadow's lane watermark counted whole-model
@@ -665,9 +666,46 @@ void GpuRunner::loop() {
                         // component_model.hpp already learned this ("CURRENT
                         // STREAM, NOT THE DEVICE" -- a 15x H2D gap that was peer
                         // waiting, not bandwidth). The runner never did.
+                        // NEVER THROW FROM THIS DESTRUCTOR. It runs while the
+                        // stage's own exception is unwinding, and on a
+                        // sticky-faulted context cudaStreamSynchronize returns
+                        // that fault again: C10_CUDA_CHECK turned it into a
+                        // throw from a noexcept destructor, i.e.
+                        // __cxa_call_terminate for the whole daemon
+                        // (foxburrowd.crash.log block at :27458 —
+                        // AcceleratorError "illegal memory access",
+                        // GpuRunner::loop+0x12df, sdxl_denoise_base in flight;
+                        // ZERO "fault — taking GPU offline" lines fleet-wide
+                        // in 3 days because the process died first). Raw
+                        // runtime calls, rc logged; cudaGetLastError cannot
+                        // clear a sticky error and is not expected to. The
+                        // arena's vacate fences keep the drain below correct
+                        // when the sync is skipped. The libtorch DataPtr
+                        // deleters reachable from Stage::clear_input_cache
+                        // are the other noexcept free class (round-9 R9-2,
+                        // fixed at StageBus::take).
                         if (dev >= 0) {
-                            c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
-                            at::cuda::getCurrentCUDAStream(dev).synchronize();
+                            int prev = -1;
+                            if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; (void)cudaGetLastError(); }
+                            if (cudaSetDevice(dev) == cudaSuccess) {
+                                const cudaError_t rc = cudaStreamSynchronize(
+                                    at::cuda::getCurrentCUDAStream(dev).stream());
+                                if (rc != cudaSuccess) {
+                                    (void)cudaGetLastError();
+                                    spdlog::error("[gpu] dev={} lane={} stage-boundary stream "
+                                                  "sync failed ({}) — context dying; boundary "
+                                                  "teardown continues without it",
+                                                  dev, lane, cudaGetErrorName(rc));
+                                }
+                            } else {
+                                const cudaError_t rc = cudaGetLastError();
+                                spdlog::error("[gpu] dev={} lane={} stage-boundary "
+                                              "cudaSetDevice failed ({}) — boundary sync "
+                                              "SKIPPED; context dying",
+                                              dev, lane, cudaGetErrorName(rc));
+                            }
+                            if (prev >= 0 && prev != dev && cudaSetDevice(prev) != cudaSuccess)
+                                (void)cudaGetLastError();
                         }
                         // The lane's stage boundary. READ THE drain_lane NOTE
                         // BELOW BEFORE REASONING ABOUT THIS SITE — a comment
@@ -716,7 +754,18 @@ void GpuRunner::loop() {
                                              r.residual_blocks, r.peak_bytes >> 20);
                             }
                         }
-                    }
+                    } catch (const std::exception& e) {
+                        // Belt for everything else in this destructor
+                        // (arena watermark, profiler, planner, tracer,
+                        // drain_lane, spdlog): a throw here is a process
+                        // terminate, never a recoverable error.
+                        spdlog::error("[gpu] dev={} lane={} stage-boundary teardown threw — "
+                                      "swallowed (a throw here is a process terminate): {}",
+                                      dev, lane, e.what());
+                    } catch (...) {
+                        spdlog::error("[gpu] dev={} lane={} stage-boundary teardown threw a "
+                                      "non-std exception — swallowed", dev, lane);
+                    } }
                 } _fb_trace(lane_.card().device().index(),
                             static_cast<std::uint32_t>(lane_.split_slot()),
                             // Job id rides the lane's stage tag so anything
@@ -1069,6 +1118,49 @@ void GpuRunner::loop() {
                 return m.find("memory is poisoned (dying context)") != std::string::npos;
             };
             bool cls_dead = is_dead_card(cls_msg);
+            // A CARD THAT WAS ALREADY OFFLINE WHEN THIS FAILURE ARRIVED is a
+            // dead card for this work, whatever the text says: a peer lane's
+            // sticky fault, the D52 reaper or a hardware fault took it down
+            // and this lane's stage merely died on the poisoned context
+            // after that. The text test above cannot see it (the failure may
+            // read as an OOM, a byte-gate refusal, "unknown error" or the
+            // PEER's sticky text) and every branch below then misfires: the
+            // evict+retry ladder and the R2 torch run against a dead card, a
+            // non-fault last failure re-queues the stage LOCALLY with cached
+            // inputs on the poisoned context (the round-7 hazard through a
+            // door the text cannot close), and a peer's sticky text is kept
+            // as this job's own fault — ParamInvalid on the wire, a terminal
+            // error at a user whose job did nothing wrong. Only CUDA-class
+            // or refusal-class failures are overridden: a validation error
+            // thrown before any CUDA op still fails once, as itself.
+            // ATTRIBUTION IS BEST-EFFORT on multi-lane cards: a sticky error
+            // is context-wide and whichever lane's next runtime call lands
+            // first reaches this handler first, so the true offender can
+            // arrive second and be bounced as capacity — one extra hop,
+            // bounded by the bot's capacity-retry ceiling (round-9 audit).
+            auto cuda_text = [](const std::string& m) {
+                return m.find("CUDA error") != std::string::npos
+                    || m.find("CUDA_ERROR") != std::string::npos
+                    || m.find("cudaError") != std::string::npos
+                    || m.find("cudaMalloc") != std::string::npos
+                    || m.find("CUBLAS_STATUS") != std::string::npos
+                    || m.find("cuBLAS") != std::string::npos
+                    || m.find("cuDNN") != std::string::npos
+                    || m.find("CUDNN_STATUS") != std::string::npos
+                    || m.find("unknown error") != std::string::npos
+                    || foxburrow::is_sticky_gpu_fault(m);
+            };
+            const bool card_was_offline =
+                lane_.card().power_status() == Gpu::Power::Offline;
+            if (card_was_offline && !cls_dead &&
+                (cls_oom || cls_byte_gate || cuda_text(cls_msg))) {
+                spdlog::warn("[gpu-{}] work failed on a card that was ALREADY offline "
+                             "({}) — treated as a dead-card bounce, not as this "
+                             "job's own fault: {}",
+                             lane_.index(), lane_.card().offline_reason(),
+                             cls_msg.substr(0, std::min<std::size_t>(cls_msg.size(), 200)));
+                cls_dead = true;
+            }
             // Was the ORIGINAL failure an OOM? The re-queue below must not
             // hinge on the LAST failure's class: a post-torch retry that dies
             // with a device fault flips cls_oom false, and gating the re-queue
@@ -1076,7 +1168,7 @@ void GpuRunner::loop() {
             // succeeding on a sibling card (round-7 audit). The offline gate
             // still reads cls_msg, so the bricked card is not re-picked.
             const bool oom_origin = cls_oom;
-            if (is_oom(e)) {
+            if (is_oom(e) && !card_was_offline) {
                 // THE INVENTORY (owner-requested): every OOM prints what is
                 // actually on the card — named components with sizes, the
                 // unnamed rollup, arena bands, stock, driver — so "that VAE
@@ -1319,7 +1411,7 @@ void GpuRunner::loop() {
             // peers for a fault that is not capacity — maltose dev=8 killed 4
             // peer jobs, dropped 0 MiB, and the post-torch retry failed on
             // 5 MiB. Those go straight to the requeue/reassign exit below.
-            if (!recovered && !cancelled_in_retry && cls_oom && cls_byte_gate) {
+            if (!recovered && !cancelled_in_retry && cls_oom && cls_byte_gate && !card_was_offline) {
                 // HEAD plus the tag, never the tail: the arena's refusal is a
                 // c10::Error whose what() carries the full backtrace AFTER
                 // the tag, so "the last 220 chars" was 220 chars of frame
@@ -1341,7 +1433,7 @@ void GpuRunner::loop() {
                              lane_.index(), m.substr(0, cut),
                              cut < m.size() ? " ..." : "");
             }
-            if (!recovered && !cancelled_in_retry && cls_oom && !cls_byte_gate) {
+            if (!recovered && !cancelled_in_retry && cls_oom && !cls_byte_gate && !card_was_offline) {
                 auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
                 auto* jp = std::get_if<std::shared_ptr<Job>>(&w);
                 // Universal R2: a Stage torches with its own progress stamp; an
@@ -1546,6 +1638,20 @@ void GpuRunner::loop() {
                 // producer. Only when the requeue budget is spent does the job fail out to
                 // the bot, exactly as before. Jobs (atomic) have no pool to return to.
                 bool requeued = false;
+                // RE-SAMPLED HERE, after the retry ladder: a card that flipped
+                // Offline DURING this lane's retries (a peer's sticky fault
+                // landing mid-ladder) would otherwise keep the peer's text as
+                // this job's own fault. The solo offender is unaffected — its
+                // own offline gate runs below this point (round-9 audit).
+                if (!cls_dead &&
+                    lane_.card().power_status() == Gpu::Power::Offline &&
+                    (cls_oom || cls_byte_gate || cuda_text(cls_msg))) {
+                    spdlog::warn("[gpu-{}] card went offline during this work's "
+                                 "retries ({}) — treated as a dead-card bounce: {}",
+                                 lane_.index(), lane_.card().offline_reason(),
+                                 cls_msg.substr(0, std::min<std::size_t>(cls_msg.size(), 200)));
+                    cls_dead = true;
+                }
                 std::string fail_msg = cls_msg;
                 // A stage whose LAST failure was a device fault is in the
                 // same position as a dead-card stage: its cached inputs sit
@@ -1676,6 +1782,14 @@ void GpuRunner::loop() {
                                   lane_.index(), hardware ? "HARDWARE" : "sticky-context",
                                   hardware ? " (announced + recovery probe)" : " (local-only, no broadcast)",
                                   cls_msg);
+                    // Same latch the fences set themselves, taken here
+                    // because this lane may have thrown from outside any
+                    // guard: expired slots (shed/evicted components) holding
+                    // this card's events would otherwise be destroyed
+                    // unparked by the guard's sweep from any thread. The
+                    // recovery probe's go_online clears it on the hardware
+                    // path (round-9 audit).
+                    foxburrow::poison_device(lane_.card().cuda_index());
                     lane_.card().go_offline(std::string("lane_fault: ") + cls_msg, /*announce=*/hardware);
                     if (hardware) {
                         lane_.card().start_recovery_probe(/*probe_interval_s=*/30);

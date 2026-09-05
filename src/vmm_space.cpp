@@ -1356,6 +1356,23 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // budget (audit HIGH on e1d6a9f — two partial harvests used to
             // starve the wait entirely and refuse with reclaim_rounds still 0).
             if (reclaim_now()) { trim_attempts = 0; continue; }
+            // FENCE-BLOCKED TEST, THE SAME ONE THE victims.empty() TERMINAL
+            // BELOW RUNS. Two rungs that each harvested a Tier-A trickle
+            // while the bulk of idle sat under fresh vacate fences reach THIS
+            // terminal, and an unconditional Reason::budget here is capacity
+            // => torch-eligible: a torch kills peers to drain the very lanes
+            // whose events will lift the fence (round-9 audit; the second-
+            // most-common budget exit fleet-wide). Computed BEFORE drop_kept
+            // so the ask's own pinned window is excluded, as the harvest
+            // did, and AFTER reclaim_now — whose freed==0 branch has just
+            // swept the fences — so the figure cannot be stale-high. The bar
+            // is the LIVE net shortfall (need minus stash), never Phase A's
+            // need_new_bytes, which can be 0 after a peer raided the pool.
+            const std::size_t fenced_now = fenced_idle_now_(have_kept, kept_span);
+            const std::size_t short_now =
+                (need_commit.size() > stash.size()
+                     ? need_commit.size() - stash.size() : 0) * gran_;
+            const bool fence_blocked = short_now > 0 && fenced_now >= short_now;
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0) {
@@ -1363,22 +1380,25 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET after {} "
                              "self-trims and {} reclaim round(s) — committed={} "
                              "MiB inflight={} MiB pool={} MiB stash={} MiB "
-                             "(all {} MiB) need_new={} MiB squeeze={} MiB "
-                             "budget={} MiB{} (occurrence {})",
+                             "(all {} MiB) need_new={} MiB short_now={} MiB "
+                             "squeeze={} MiB budget={} MiB fenced={} MiB{}{} "
+                             "(occurrence {})",
                              device_, bytes >> 20, trim_attempts, reclaim_rounds,
                              committed_bytes_ >> 20, in_flight_bytes_ >> 20,
                              (pool_.size() * gran_) >> 20,
                              (stash.size() * gran_) >> 20,
                              stash_outstanding_.load(std::memory_order_relaxed) >> 20,
-                             need_new_bytes >> 20,
+                             need_new_bytes >> 20, short_now >> 20,
                              squeeze_.load(std::memory_order_relaxed) >> 20,
-                             budget_ >> 20,
+                             budget_ >> 20, fenced_now >> 20,
+                             fence_blocked ? " => FENCE-BLOCKED" : "",
                              capture_gate_up() ? " CAPTURE-GATED" : "", k + 1);
             }
             drop_kept();
             const bool dead = abandoned();   // one sample for both fields
             res.reason = dead               ? Reason::poisoned
                        : capture_gate_up()  ? Reason::capture_gated
+                       : fence_blocked      ? Reason::fence_blocked
                                             : Reason::budget;
             // POISONED, NOT commit_oom, IF THE DEVICE DIED UNDER US. The
             // Fail::poisoned exit added after Phase C only covers asks that
@@ -1650,20 +1670,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // fence older than 4x the audit window no longer classifies.
             // Computed BEFORE drop_kept so the window is still known, and
             // BEFORE the warn so the line carries the figure it argues from.
-            std::size_t fenced_now = 0;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (fenced_guard_count_ != 0) {
-                    const std::uintptr_t fx_lo =
-                        have_kept ? (kept_span.base & ~(gran_ - 1)) : 0;
-                    const std::uintptr_t fx_hi =
-                        have_kept ? align_up_(kept_span.end(), gran_) : 0;
-                    // Fresh fences only (per guard, on first_fenced_ms): a
-                    // leaked fence ages out of the classification on its own.
-                    fenced_now = fenced_idle_locked_(fx_lo, fx_hi,
-                                                     4 * kVacateAuditWindowMs);
-                }
-            }
+            const std::size_t fenced_now = fenced_idle_now_(have_kept, kept_span);
             const std::size_t asked_bytes = (overshoot_g + need_g) * gran_;
             // THE BAR IS THE ASK'S OWN SHORTFALL. What makes a torch pointless
             // is fresh-fenced idle at least the size of what THIS ask still
@@ -1972,8 +1979,20 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             va_calls_.fetch_add(1, std::memory_order_relaxed);
             // Failure parks the granule mapped+quarantined with the handle
             // restored; the rollback below must then leave it alone.
-            if (!unmap_or_restore_(done[i].va, done[i].h, "commit-rollback"))
+            if (!unmap_or_restore_(done[i].va, done[i].h, "commit-rollback")) {
                 unmap_failed[i] = 1;
+                // The kept window now holds a QUARANTINED granule. Re-
+                // classifying that window on the next iteration exits
+                // Fail::poisoned ("device is going offline") for a healthy
+                // card. Take fresh VA on the retry, exactly as the map-
+                // failure rung does for the same hazard; the theft-refund
+                // comparison assumes the same window and is invalidated
+                // (round-9 audit; the create-failure path is the one that
+                // actually coincides with driver distress).
+                force_fresh_va   = true;
+                have_prev_need   = false;
+                prev_rung_need_g = 0;
+            }
         }
     }
 
@@ -2126,16 +2145,32 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             if (reclaim_now()) { trim_attempts = 0; continue; }
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            // FENCE-BLOCKED applies to the driver rung too (round-9 audit):
+            // when the only idle on the card sits under fresh vacate fences,
+            // the bytes the driver needs back ARE those granules, and the
+            // fence lifts within ~1 s of its own accord. A capacity
+            // classification here torches peers to drain the streams whose
+            // events would have lifted it. Same census, same age ceiling,
+            // same live-shortfall bar as the budget rung; a leaked fence
+            // still ages out into driver_shortfall.
+            const std::size_t fenced_now = fenced_idle_now_(have_kept, kept_span);
+            const std::size_t short_now =
+                (need_commit.size() > stash.size()
+                     ? need_commit.size() - stash.size() : 0) * gran_;
+            const bool fence_blocked = short_now > 0 && fenced_now >= short_now;
             if (k < 16 || (k & 0x3Fu) == 0)
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER refused the "
                              "commit after {} self-trims and {} reclaim round(s) "
-                             "(occurrence {})",
+                             "short_now={} MiB fenced={} MiB{} (occurrence {})",
                              device_, bytes >> 20, trim_attempts, reclaim_rounds,
-                             k + 1);
+                             short_now >> 20, fenced_now >> 20,
+                             fence_blocked ? " => FENCE-BLOCKED" : "", k + 1);
             drop_kept();
             const bool dead = abandoned();   // one sample for both fields
             res.fail   = dead ? Fail::poisoned : Fail::commit_oom;
-            res.reason = dead ? Reason::poisoned : Reason::driver_shortfall;
+            res.reason = dead          ? Reason::poisoned
+                       : fence_blocked ? Reason::fence_blocked
+                                       : Reason::driver_shortfall;
             return res;
         }
         // Claim before the harvest — same reason as the budget rung above.
@@ -2226,17 +2261,29 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                                   : 0)) { ++trim_attempts; continue; }
                 if (reclaim_now()) { trim_attempts = 0; continue; }
             }
+            // Fence-blocked test, same as the other driver-rung terminal
+            // (round-9 audit): "no idle granule" is exactly the shape a
+            // fresh fence produces, since harvest skips fenced vacancies.
+            const std::size_t fenced_now = fenced_idle_now_(have_kept, kept_span);
+            const std::size_t short_now =
+                (need_commit.size() > stash.size()
+                     ? need_commit.size() - stash.size() : 0) * gran_;
+            const bool fence_blocked = short_now > 0 && fenced_now >= short_now;
             static std::atomic<std::uint64_t> n2{0};
             const auto k2 = n2.fetch_add(1, std::memory_order_relaxed);
             if (k2 < 16 || (k2 & 0x3Fu) == 0)
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER refused and "
                              "no idle granule to release after {} reclaim round(s) "
-                             "(occurrence {})",
-                             device_, bytes >> 20, reclaim_rounds, k2 + 1);
+                             "short_now={} MiB fenced={} MiB{} (occurrence {})",
+                             device_, bytes >> 20, reclaim_rounds,
+                             short_now >> 20, fenced_now >> 20,
+                             fence_blocked ? " => FENCE-BLOCKED" : "", k2 + 1);
             drop_kept();
             const bool dead = abandoned();   // one sample for both fields
             res.fail   = dead ? Fail::poisoned : Fail::commit_oom;
-            res.reason = dead ? Reason::poisoned : Reason::driver_shortfall;
+            res.reason = dead          ? Reason::poisoned
+                       : fence_blocked ? Reason::fence_blocked
+                                       : Reason::driver_shortfall;
             return res;
         }
         // STASH the ask's slice, release only the margin. This rung's old
@@ -2839,6 +2886,16 @@ const char* VmmSpace::reason_name(Reason r) noexcept {
 // Fenced-idle bytes, guard-driven (see Stats::idle_fenced for why not
 // granule-driven). Caller holds mu_. Shared by stats() and the budget rung's
 // fence_blocked classification.
+std::size_t VmmSpace::fenced_idle_now_(bool have_kept, const Span& kept) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (fenced_guard_count_ == 0) return 0;
+    const std::uintptr_t fx_lo = have_kept ? (kept.base & ~(gran_ - 1)) : 0;
+    const std::uintptr_t fx_hi = have_kept ? align_up_(kept.end(), gran_) : 0;
+    // Fresh fences only (per guard, on first_fenced_ms): a leaked fence ages
+    // out of the classification on its own.
+    return fenced_idle_locked_(fx_lo, fx_hi, 4 * kVacateAuditWindowMs);
+}
+
 std::size_t VmmSpace::fenced_idle_locked_(std::uintptr_t ex_lo,
                                           std::uintptr_t ex_hi,
                                           std::int64_t max_age_ms) const noexcept {

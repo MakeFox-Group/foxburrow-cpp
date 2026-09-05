@@ -16,6 +16,7 @@
 // in the background. Requests that hit a still-hashing model block until
 // it's done.
 
+#include "foxburrow/shared_module_guard.hpp"   // poison_device from the D52 reaper
 #include "foxburrow/ltx_tae.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_upsampler.hpp"
@@ -475,6 +476,19 @@ int main(int argc, char** argv) {
                     if (a->poisoned_bytes() > 0) {
                         auto& card = foxburrow::Gpus::instance().card(d);
                         if (card.power_status() == foxburrow::Gpu::Power::Online) {
+                            // Tell the shared-module guard FIRST: its event
+                            // quarantine is keyed on this flag, this reaper
+                            // is the observer that measurably sees a death
+                            // before any fence does (49 ms on glucose
+                            // 09-03), and no fence may ever run on this
+                            // card again to latch it itself. The events at
+                            // risk are slots that expired BEFORE the death
+                            // (shed/evicted components) and get destroyed
+                            // by the guard's sweep from any thread. Note
+                            // the fb_simulate_poison_device test hook now
+                            // also quarantines that card's events for the
+                            // process life — expected in a test config.
+                            foxburrow::poison_device(d);
                             card.go_offline(
                                 "poisoned context: deferred-free event errored, " +
                                     std::to_string(a->poisoned_bytes() >> 20) +

@@ -358,6 +358,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     Gpu& vlm_card = Gpus::instance().card(device.index());
     const bool reg = vlm_card.has_residency();
     TenancyPins cap_resv;
+    bool pre_pinned = false;   // did the pre-load pin hold any VLM token
     if (reg) {
         // PIN the VLM for the caption, rather than reserving 9 GiB against it.
         // The reserve was holding bytes so the caption's own allocations could
@@ -367,6 +368,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
         for (const auto& e : vlm_card.residency_snapshot())
             if (e.family == "vlm") keep.push_back(e.token);
         cap_resv = vlm_card.pin(keep);
+        pre_pinned = !keep.empty();
     }
 
     // Resolve through the [cache-3] forever pool. The shared_ptr<const VLMModel>
@@ -392,10 +394,11 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
         std::unordered_set<TenantId> keep;   // VLM now resident → protect it
         for (const auto& e : card.residency_snapshot())
             if (e.family == "vlm") keep.insert(e.token);
-        // APPLY the post-load set: on a cold load the pin taken above was
-        // empty (nothing VLM was resident yet), so without this the forward
-        // ran with the just-loaded weights unpinned.
-        if (!keep.empty()) cap_resv = card.pin(keep);
+        // APPLY the post-load set when the pre-load pin had nothing to hold
+        // (cold load: nothing VLM was resident yet), so the forward does not
+        // run with the just-loaded weights unpinned. A warm load pinned the
+        // same tokens above already.
+        if (!keep.empty() && !pre_pinned) cap_resv = card.pin(keep);
         caption = (run)();
     } else {
         caption = run();

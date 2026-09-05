@@ -782,8 +782,22 @@ public:
         hwc = foxburrow::to_rgb_hwc(hwc);
         // The DAG below (generate_hires_pre) requires the request grid; an
         // upload of another size failed the job mid-DAG. Resize as img2img does.
-        if (hwc.size(0) != req.height || hwc.size(1) != req.width)
+        if (hwc.size(0) != req.height || hwc.size(1) != req.width) {
+            // Centre-crop to the target aspect FIRST (comfy common_upscale "center",
+            // as the H3 image path does), then resize: a bare resize squashed a
+            // 16:9 upload onto a square grid.
+            const int64_t H = hwc.size(0), W = hwc.size(1);
+            const double want = static_cast<double>(req.width) / static_cast<double>(req.height);
+            const double have = static_cast<double>(W) / static_cast<double>(H);
+            if (have > want) {          // too wide: trim columns
+                const int64_t nw = std::max<int64_t>(1, static_cast<int64_t>(std::llround(H * want)));
+                hwc = hwc.narrow(1, (W - nw) / 2, nw).contiguous();
+            } else if (have < want) {   // too tall: trim rows
+                const int64_t nh = std::max<int64_t>(1, static_cast<int64_t>(std::llround(W / want)));
+                hwc = hwc.narrow(0, (H - nh) / 2, nh).contiguous();
+            }
             hwc = foxburrow::lanczos_resize_u8(hwc, req.height, req.width);
+        }
         foxburrow::GeneratedImage img;
         img.height = static_cast<int>(hwc.size(0));
         img.width  = static_cast<int>(hwc.size(1));

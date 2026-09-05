@@ -322,8 +322,11 @@ int load_resident(torch::nn::Module& m, SafetensorsFile& file,
     // and so the per-thread H2D tally the ring feeds. Accrue what actually moved so the enclosing
     // ComponentLoadScope's fill-end line reports this component's H2D bytes like everyone else's.
     if (device.is_cuda()) add_component_h2d_bytes(h2d_bytes);
-    if (miss)   // publishing a partially-loaded module into the ComponentStore poisons every later job
-        throw std::runtime_error("[anima] " + std::to_string(miss) + " missing params under '" + prefix + "' — refusing a partial load");
+    // A partial load IS published (flux2 / zimage do the same); an error-level
+    // line names it. Turning this into a throw needs the installed checkpoints'
+    // key sets verified against the module first, or one optional tensor fails
+    // every Anima job on the bundle.
+    if (miss) spdlog::error("[anima] {} missing params under '{}' — module published PARTIAL", miss, prefix);
     return n;
 }
 

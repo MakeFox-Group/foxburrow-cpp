@@ -1,5 +1,5 @@
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>   // getCurrentCUDAStream — see the launch below
+#include <ATen/cuda/CUDAContext.h>    // getCurrentCUDAStream — see the launch below
+#include <c10/cuda/CUDAException.h>   // C10_CUDA_CHECK / C10_CUDA_KERNEL_LAUNCH_CHECK
 
 #include "attn_cuda_sm89.h"
 #include "qk_int_sv_f8_cuda_sm89.cuh"

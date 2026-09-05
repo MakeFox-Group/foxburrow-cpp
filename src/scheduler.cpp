@@ -675,9 +675,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     for (const auto& p : kGateProfiles) {
         if (p.fam != ModelFamily::Unknown && p.fam == sch.model_ref.family) { prof = &p; break; }
     }
-    const char*       keep_family   = prof->family;
-    const char*       keep_subkind  = prof->subkind;
-    const std::size_t keep_fallback = prof->fallback;
+    const std::size_t keep_fallback = prof->fallback;   // (family/subkind no longer read: host_pixels takes no keep-reserve)
     const double      gate_bpp      = prof->bpp;
     // `assume_idle` = ignore OTHER jobs' transient stage pins, answering "could this
     // card ever host this stage" rather than "is it free this instant".

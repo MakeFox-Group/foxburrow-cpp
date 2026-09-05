@@ -248,7 +248,13 @@ int main(int argc, char** argv) {
     // retires: multi-GiB pending pools sitting "free in every sense except
     // the event has retired" while requests fell through to stock.
     static std::atomic<bool> g_reaper_stop{false};
-    std::thread event_reaper([] {
+    // RAII: main() has many early returns (--help, bad INI, no CUDA...); a
+    // joinable std::thread destroyed on any of them is std::terminate.
+    struct ReaperGuard {
+        std::thread t;
+        ~ReaperGuard() { g_reaper_stop.store(true, std::memory_order_relaxed); if (t.joinable()) t.join(); }
+    } event_reaper_guard;
+    event_reaper_guard.t = std::thread([] {
         unsigned tick = 0;
         while (!g_reaper_stop.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -2688,9 +2694,11 @@ int main(int argc, char** argv) {
     // here, with the other bus detaches.
     if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
     // The event reaper dereferences Gpus / the arena / spdlog every 250 ms; a
-    // detached copy kept doing so through static destruction.
+    // detached copy kept doing so through static destruction. Stop and join
+    // it HERE, before the objects it reads go away (the guard's destructor
+    // would otherwise do it at scope exit, later).
     g_reaper_stop.store(true, std::memory_order_relaxed);
-    if (event_reaper.joinable()) event_reaper.join();
+    if (event_reaper_guard.t.joinable()) event_reaper_guard.t.join();
     foxburrow::CpuMeter::instance().stop();
     foxburrow::DemandTracker::instance().detach();
     foxburrow::set_residency_event_bus(nullptr);

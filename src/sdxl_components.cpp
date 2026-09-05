@@ -70,7 +70,12 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
 
     auto model = std::make_shared<Encoder>();
     const auto before = allocated_bytes_on(dev);
-    load_module_from_weights(*model, weights, dev, dtype_, kName);
+    // A baked checkpoint's CLIP is a VARIANT of the clean master's bytes: fill
+    // under this variant's own tenant (component_tenant(label_, subkind_), the
+    // name the residency row and alloc_owner_name() use), or the slot carries
+    // the clean name while the bytes are baked -- the mismatch UnetModel's
+    // fill_tenant closes.
+    load_module_from_weights(*model, weights, dev, dtype_, kName, component_tenant(label_, subkind_));
     const auto after = allocated_bytes_on(dev);
 
     const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
@@ -106,10 +111,6 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
         re.bytes          = measured;   // the floor contract, as above
         re.payload        = this->key().hash;
         re.evict_priority = evict_priority_;
-        // The ARENA slot was filled under the master's label (a baked checkpoint
-        // registers under baked_label); the residency row must carry the same
-        // name or the two disagree about the same bytes (UnetModel's arena_tenant).
-        re.tenant         = weights.label();
         // DECLINE on the INNER module's refcount, exactly as the
         // ComponentModuleCache hook did: callers adopt the encoder holder out
         // of the copy, so the outer shared_ptr stays unique and the generic

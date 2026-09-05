@@ -3265,7 +3265,10 @@ Span Arena::abandon() noexcept {
         return {};
     // Events are dropped, never queried, destroyed or pooled: on a poisoned
     // context a query can hang or lie, and the handles die with the context.
-    for (cudaEvent_t e : dead_events_) { (void)cudaEventDestroy(e); }   // no waiter survives the drain
+    // dead_events_ are dropped like the pool below: abandon() performs no
+    // drain, so a waiter may still hold one, and on a poisoned context the
+    // handles die with it. (On a healthy arena they are never destroyed --
+    // a leak bounded by the number of failed records, i.e. driver distress.)
     dead_events_.clear();
     std::size_t events = event_pool_.size();
     for (const auto& [s, q] : pending_events_) events += q.size();

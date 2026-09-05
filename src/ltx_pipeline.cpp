@@ -1938,7 +1938,13 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                                        (1.0 - kGuideStrength) * s_i).to(torch::kFloat32);
                 if (do_cfg) {
                     auto v_c = v0.narrow(0, 0, 1), v_u = v0.narrow(0, 1, 1);
-                    v0 = v_u + (v_c - v_u) * cfg_scale;
+                    auto pred0 = v_u + (v_c - v_u) * cfg_scale;
+                    if (kGuideRescale != 0.0) {   // the same std-matching rescale the AV branch applies
+                        const double f0 = (pred0.std().item<double>() > 0.0)
+                            ? v_c.std().item<double>() / pred0.std().item<double>() : 1.0;
+                        pred0 = pred0 * (kGuideRescale * f0 + (1.0 - kGuideRescale));
+                    }
+                    v0 = pred0;
                 }
                 auto den0 = x_in - v0 * s_i;
                 if (g_base.defined())

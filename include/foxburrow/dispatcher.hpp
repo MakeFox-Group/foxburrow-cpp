@@ -606,8 +606,10 @@ public:
 
     // Per-capability total capable workers (same semantics as
     // max_concurrent_for_capability but ignoring busy/queued state).
+    // Default is the GROSS ceiling (every wire consumer subtracts in-flight
+    // itself); pass true only for the accept gate's remaining-slots question.
     std::size_t total_for_capability(const std::string& cap,
-                                     bool subtract_running = true) const;
+                                     bool subtract_running = false) const;
 
     // ── Honest Slots (wire v2) ──────────────────────────────────────────
     // One physical admission promise the burrow can back RIGHT NOW. Each

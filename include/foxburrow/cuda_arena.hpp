@@ -1526,7 +1526,8 @@ private:
     // drain_pending_locked_ / the fence sweep pushed back, and settle_wait /
     // the pending-wait rung copy such handles out and poll them with mu_
     // released -- destroying one under that poll is a driver-handle UAF.
-    // Destroyed in abandon(). Grows only on record failures (driver distress).
+    // Never destroyed (abandon() drops them with the context). Grows only on
+    // record failures, i.e. driver distress: a bounded handle leak, accepted.
     std::vector<cudaEvent_t> dead_events_;
     [[nodiscard]] cudaEvent_t take_event_locked_() noexcept;
     void        release_immediate_locked_(std::uintptr_t base) noexcept;

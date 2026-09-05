@@ -1053,6 +1053,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
             std::chrono::steady_clock::time_point newest_stage_start{};
             std::chrono::steady_clock::time_point last_transition{};
             std::string  running_op;
+            bool any_stage_ran = false, have_running = false;
             if (auto sit = stages_by_job_.find(id); sit != stages_by_job_.end()) {
                 for (const auto& sid : sit->second) {
                     auto s = stages_.find(sid);
@@ -1061,9 +1062,11 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                         last_transition = s->second.finished_at;
                     if (s->second.started_at > last_transition)
                         last_transition = s->second.started_at;
+                    if (s->second.started_at != std::chrono::steady_clock::time_point{}) any_stage_ran = true;
                     if (s->second.stage->state() == StageState::Running
                         && s->second.started_at != std::chrono::steady_clock::time_point{}
-                        && (running_op.empty() || s->second.started_at < newest_stage_start)) {
+                        && (!have_running || s->second.started_at < newest_stage_start)) {
+                        have_running = true;
                         newest_stage_start = s->second.started_at;   // (name kept: the running stage's start)
                         running_op = s->second.op_tag;
                     }
@@ -1097,7 +1100,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                 // At least one stage has run: measure from the most recent
                 // transition — a finish counts as progress just as a start does.
                 start = last_transition;
-                if (!running_op.empty()) {
+                if (have_running) {
                     // A stage IS executing: measure from ITS start, not from the
                     // last transition (which is that same start anyway), and use
                     // the running bound below.
@@ -1133,10 +1136,8 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
             // so reporting "no stage ever started" off that flag alone stamped
             // it on jobs whose stages had plainly run, sending an operator to
             // look for an admission bug that is not there.
-            const bool any_stage_ran =
-                newest_stage_start != std::chrono::steady_clock::time_point{};
             r.error = "stall watchdog: "
-                    + (running_op.empty()
+                    + (!have_running
                          ? (any_stage_ran
                               ? "no stage started for > " + std::to_string(effective.count())
                                 + "s since the last one finished (job stuck between stages)"

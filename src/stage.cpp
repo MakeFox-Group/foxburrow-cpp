@@ -647,15 +647,13 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
     // RESTORE-ON-THROW, like the cross-device branch: the slot is already
     // consumed above and take_or_cached caches only what this returns, so a
     // C10_CUDA_CHECK throw here (sticky context) lost the only copy.
-    auto restore_slot = [&]() {
-        lk.lock();
+    auto restore_slot = [&]() {   // lk is HELD at both sites that call this (only the cross-device branch drops it)
         auto it_r = slots_.find({stage_id, slot});
         if (it_r != slots_.end()) {
             if (!it_r->second.tensor.defined()) it_r->second.tensor = t;
             if (!it_r->second.ready_event) it_r->second.ready_event = ready;
             ++it_r->second.refcount;
         }
-        lk.unlock();
     };
     if (ready && t.defined() && !t.device().is_cuda()) {
         try {

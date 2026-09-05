@@ -348,7 +348,7 @@ int main(int argc, char** argv) {
                 time("dense sage_attn_fp8 (S=31630)", [&] { auto r = sage_attn_fp8(qT, qT, qT); });
                 time("window kernel (F=105)", [&] {
                     SageWindowSpec spec{1600, 286, 105, 5, 1};
-                    auto r = sage_attn_fp8_vdn_window(qT, qT, qT, spec); });
+                    auto r = sage_attn_fp8_vdn_window(qs, qs, qs, spec); });
             }
             auto ref = torch::linalg_inv(A + torch::eye(d, f32));
             std::printf("inverse err vs linalg_inv: max %.2e mean %.2e\n",

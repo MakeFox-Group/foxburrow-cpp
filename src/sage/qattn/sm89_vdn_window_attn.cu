@@ -8,7 +8,7 @@
 void qk_int8_sv_f8_vdn_window_attn(torch::Tensor query, torch::Tensor key, torch::Tensor value,
                                    torch::Tensor output, torch::Tensor query_scale,
                                    torch::Tensor key_scale, torch::Tensor value_scale,
-                                   const VdnWindowParams& w, float sm_scale)
+                                   const VdnWindowParams& w, float sm_scale, int tensor_layout)
 {
   CHECK_CUDA(query); CHECK_CUDA(key); CHECK_CUDA(value); CHECK_CUDA(output);
   CHECK_CUDA(query_scale); CHECK_CUDA(key_scale); CHECK_CUDA(value_scale);
@@ -24,19 +24,26 @@ void qk_int8_sv_f8_vdn_window_attn(torch::Tensor query, torch::Tensor key, torch
   const int batch_size = query.size(0);
   TORCH_CHECK(batch_size == 1, "vdn window attention: batch must be 1");
   const int head_dim = query.size(3);
-  const int num_heads = query.size(1);
-  const int qo_len = query.size(2);
-  const int kv_len = key.size(2);
+  // tensor_layout 1 (HND): q/k/o [1,H,S,D], v [1,H,D,padded]
+  // tensor_layout 0 (NHD): q/k/o [1,S,H,D], v [1,D,H,padded]   (the sage quantisers' layout 0)
+  const bool hnd = tensor_layout == 1;
+  const int num_heads = hnd ? query.size(1) : query.size(2);
+  const int qo_len    = hnd ? query.size(2) : query.size(1);
+  const int kv_len    = hnd ? key.size(2)   : key.size(1);
   TORCH_CHECK(qo_len == kv_len, "vdn window attention: q and k must share the sequence");
-  TORCH_CHECK(key.size(1) == num_heads, "vdn window attention: no GQA");
-  CHECK_SHAPE(key, batch_size, num_heads, kv_len, head_dim);
-  CHECK_SHAPE(output, batch_size, num_heads, qo_len, head_dim);
-  TORCH_CHECK(value.size(2) == head_dim && value.size(1) == num_heads);
-
-  const int stride_seq_q = query.stride(2), stride_h_q = query.stride(1);
-  const int stride_seq_k = key.stride(2),   stride_h_k = key.stride(1);
-  const int stride_h_v = value.stride(1),   stride_d_v = value.stride(2);
-  const int stride_seq_o = output.stride(2), stride_h_o = output.stride(1);
+  if (hnd) {
+    CHECK_SHAPE(key, batch_size, num_heads, kv_len, head_dim);
+    CHECK_SHAPE(output, batch_size, num_heads, qo_len, head_dim);
+    TORCH_CHECK(value.size(1) == num_heads && value.size(2) == head_dim, "vdn window attention: v [1,H,D,padded]");
+  } else {
+    CHECK_SHAPE(key, batch_size, kv_len, num_heads, head_dim);
+    CHECK_SHAPE(output, batch_size, qo_len, num_heads, head_dim);
+    TORCH_CHECK(value.size(1) == head_dim && value.size(2) == num_heads, "vdn window attention: v [1,D,H,padded]");
+  }
+  const int stride_seq_q = hnd ? query.stride(2) : query.stride(1), stride_h_q = hnd ? query.stride(1) : query.stride(2);
+  const int stride_seq_k = hnd ? key.stride(2)   : key.stride(1),   stride_h_k = hnd ? key.stride(1)   : key.stride(2);
+  const int stride_h_v   = hnd ? value.stride(1) : value.stride(2), stride_d_v = hnd ? value.stride(2) : value.stride(1);
+  const int stride_seq_o = hnd ? output.stride(2) : output.stride(1), stride_h_o = hnd ? output.stride(1) : output.stride(2);
 
   const auto output_dtype = output.scalar_type();
 

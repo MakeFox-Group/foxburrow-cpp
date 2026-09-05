@@ -62,7 +62,8 @@ sage_attn_fp8_lse(const torch::Tensor& q, const torch::Tensor& k, const torch::T
                   bool is_causal = false, double sm_scale = 0.0);
 
 // Block-sparse SageAttention2++ for the VDN windowed softmax (h3_vdn.hpp):
-// q, k, v [1, H, S, D] over the WHOLE packed sequence, quantised once. Row i's
+// q, k, v [S, H, D] (token-major) over the WHOLE packed sequence, quantised
+// once; returns [S, H, D]. Row i's
 // key set is: everything, if i is a global row (outside the video), in frame 0
 // or in frame F-1; otherwise the globals + frame 0 + frame F-1 + the rows of
 // its chunk window [(c-R)K, (c+R+1)K-1] frames, c = chunk of i's frame. One

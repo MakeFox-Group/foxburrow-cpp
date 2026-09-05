@@ -15,10 +15,10 @@ struct VdnWindowParams {
   uint32_t radius;            // chunks each side (R)
 };
 
-// query [1, H, S, D] int8, key [1, H, S, D] int8, value [1, H, D, padded] fp8,
-// output [1, H, S, D] half/bf16; scales as produced by sage_attention.cu's
-// per-warp / per-block / per-channel quantisers. HND layout only.
+// tensor_layout 1 (HND): query/key [1,H,S,D] int8, value [1,H,D,padded] fp8, output [1,H,S,D]
+// tensor_layout 0 (NHD): query/key [1,S,H,D] int8, value [1,D,H,padded] fp8, output [1,S,H,D]
+// Scales [1,H,*] as produced by sage_attention.cu's quantisers in the same layout.
 void qk_int8_sv_f8_vdn_window_attn(torch::Tensor query, torch::Tensor key, torch::Tensor value,
                                    torch::Tensor output, torch::Tensor query_scale,
                                    torch::Tensor key_scale, torch::Tensor value_scale,
-                                   const VdnWindowParams& w, float sm_scale);
+                                   const VdnWindowParams& w, float sm_scale, int tensor_layout);

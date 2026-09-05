@@ -163,11 +163,6 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
     const int64_t K = std::max(1, ctx.chunk), R = ctx.radius;
     const int64_t Hh = heads_, d_ = head_dim_;
     (void)bounds;   // the chunk arithmetic below IS window_bounds() for chunk mode
-    // [S,H,d] -> [1,H,S,d], CONTIGUOUS once: every slice below is a narrow or an
-    // as_strided view along S of these.
-    auto qT = q.transpose(0, 1).unsqueeze(0).contiguous();
-    auto kT = k.transpose(0, 1).unsqueeze(0).contiguous();
-    auto vT = v.transpose(0, 1).unsqueeze(0).contiguous();
     SectionClock wclk(ctx);   // sub-attribution; the caller's clock still counts the whole
     // The same kernel choice as the dense path: SageAttention2++ where the card
     // and dtype allow it (the whole-sequence baseline runs on it, so the window
@@ -184,10 +179,15 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
     // every chunk (~30 ms of the 73 ms hybrid block at 15 s).
     if (sage && runtime_tuning().h3_vdn_fused_window) {
         SageWindowSpec spec{vs, L, F, K, R};
-        auto o = sage_attn_fp8_vdn_window(qT, kT, vT, spec);
+        auto o = sage_attn_fp8_vdn_window(q, k, v, spec);   // [S,H,d] in, [S,H,d] out
         wclk.mark(H3VdnCtx::kWinDense);
-        return o.squeeze(0).transpose(0, 1);   // [S,H,d]
+        return o;
     }
+    // [S,H,d] -> [1,H,S,d], CONTIGUOUS once: every slice below is a narrow or an
+    // as_strided view along S of these.
+    auto qT = q.transpose(0, 1).unsqueeze(0).contiguous();
+    auto kT = k.transpose(0, 1).unsqueeze(0).contiguous();
+    auto vT = v.transpose(0, 1).unsqueeze(0).contiguous();
     auto out = torch::empty_like(qT);
     auto attn = [&](const torch::Tensor& qq, const torch::Tensor& kk, const torch::Tensor& vv) {
         return sage ? sage_attn_fp8(qq, kk, vv, /*is_causal=*/false)

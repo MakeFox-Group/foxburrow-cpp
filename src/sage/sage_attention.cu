@@ -188,11 +188,15 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
     TORCH_CHECK(sage_fp8_supported(v_in.device()),
                 "sage_attn_fp8_vdn_window: FP8 unsupported on this card (caller must check)");
     const c10::cuda::CUDAGuard guard(v_in.device());
-    constexpr int kTensorLayout = 1;   // HND
-    auto q = q_in.contiguous(), k = k_in.contiguous(), v = v_in.contiguous();
-    TORCH_CHECK(q.dim() == 4 && q.size(0) == 1, "sage_attn_fp8_vdn_window: [1,H,S,D] only");
-    const int64_t head_dim = q.size(-1), h = q.size(1), S = q.size(2);
-    TORCH_CHECK(k.size(2) == S && v.size(2) == S, "sage_attn_fp8_vdn_window: q/k/v share S");
+    // Token-major in and out: [S,H,D] IS the quantisers' NHD layout with B=1
+    // (unsqueeze, no copy), and the attention kernel reads by stride, so the
+    // three [S,H,D] -> [H,S,D] transposes the HND form needed (1.8 ms at 15 s)
+    // and the transpose back of the output are gone.
+    constexpr int kTensorLayout = 0;   // NHD
+    TORCH_CHECK(q_in.dim() == 3, "sage_attn_fp8_vdn_window: [S,H,D] only");
+    auto q = q_in.contiguous().unsqueeze(0), k = k_in.contiguous().unsqueeze(0), v = v_in.contiguous().unsqueeze(0);
+    const int64_t S = q.size(1), h = q.size(2), head_dim = q.size(3);
+    TORCH_CHECK(k.size(1) == S && v.size(1) == S, "sage_attn_fp8_vdn_window: q/k/v share S");
     const float sm_scale = (sm_scale_in > 0.0)
         ? static_cast<float>(sm_scale_in)
         : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
@@ -203,7 +207,7 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
     // single-pass softmax inside the kernel is exactly invariant to it (no LSE
     // leaves this kernel, so nothing to correct).
     constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
-    auto km = k.mean(2, false);
+    auto km = k.mean(1, false);                                   // [1,H,D]
     auto q_int8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
     auto k_int8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
     auto q_scale = torch::empty({1, h, ((S + BLKQ - 1) / BLKQ) * (BLKQ / WARPQ)}, f32);
@@ -212,7 +216,7 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
     quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
     constexpr float kVScaleMax = 2.25f;
     const int64_t padded_len = ((S + 63) / 64) * 64;
-    auto v_tpp = torch::empty({1, h, head_dim, padded_len}, v.options());
+    auto v_tpp = torch::empty({1, head_dim, h, padded_len}, v.options());   // NHD target [1,D,H,padded]
     transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);
     auto v_fp8 = torch::empty(v_tpp.sizes(), v.options().dtype(torch::kFloat8_e4m3fn));
     auto v_scale = torch::empty({1, h, head_dim}, f32);
@@ -228,8 +232,8 @@ torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::T
     TORCH_CHECK(w.video_end <= static_cast<uint32_t>(S), "sage_attn_fp8_vdn_window: video past S");
 
     auto o = torch::empty(q.sizes(), q.options());
-    qk_int8_sv_f8_vdn_window_attn(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, w, sm_scale);
-    return o;
+    qk_int8_sv_f8_vdn_window_attn(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, w, sm_scale, kTensorLayout);
+    return o.squeeze(0);   // [S,H,D]
 }
 
 torch::Tensor merge_attention_partials(const torch::Tensor& o1, const torch::Tensor& l1,

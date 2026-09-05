@@ -535,9 +535,9 @@ Qwen3Model& AnimaPipeline::load_qwen() {
         impl_->qwen_token  = loaded.token;
         impl_->qwen_mu     = loaded.mu;    // shared-copy mutation guard (GPU-split)
         impl_->qwen_sig    = loaded.sig;
-        // F6 follow-up: this get() never published a writer fence, so a peer
-        // lane's shared acquire found an empty slot and walked into the H2D.
-        if (loaded.fresh) publish_writer_fence(impl_->qwen_mu, impl_->device);
+        // The writer fence is recorded inside ComponentModel::materialise,
+        // before the copy is published to waiters (round-6).
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         impl_->qwen_loaded = true;
     }
     return impl_->qwen;
@@ -688,7 +688,7 @@ AnimaDiT& AnimaPipeline::load_dit(
         impl_->dit_token = loaded.token;
         impl_->dit_mu    = loaded.mu;
     }
-    if (loaded.fresh) publish_writer_fence(impl_->dit_mu, impl_->device);
+    // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
     impl_->dit_lora_sig = lora_sig;
     impl_->dit_loaded   = true;
     return impl_->dit;
@@ -756,7 +756,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
         impl_->vae        = loaded.model;
         impl_->vae_token  = loaded.token;
         impl_->vae_mu     = loaded.mu;
-        if (loaded.fresh) publish_writer_fence(impl_->vae_mu, impl_->device);
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         impl_->vae_loaded = true;
     }
     return impl_->vae;

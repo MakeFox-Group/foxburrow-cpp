@@ -589,9 +589,9 @@ void CardResidency::unpin(TenantId t, std::uintptr_t slot_base, bool policy) {
         // arena pin we had not yet dropped — an occupied, row-less,
         // module-less slot that plan_fill refuses to reuse for the same
         // tenant (double footprint on reload) and is_resident calls warm.
+        tenant = it->second.e.tenant;   // the one allocation, BEFORE the counters move
         --it->second.pins;
         ++it->second.unpinning;
-        tenant = it->second.e.tenant;
     }
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
         // SLOT IDENTITY, captured when the pin landed. The row's name at

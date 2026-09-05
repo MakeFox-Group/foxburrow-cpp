@@ -104,6 +104,10 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     // contract is "callers take max(...) so the registry never under-counts",
     // which UnetModel and ComponentModel already follow.
     DeviceCopy copy(model, measured);
+    // Writer fence recorded here, BEFORE register_model (round-6 + re-audit):
+    // see the block comment in ComponentModel::materialise. A throw after
+    // registration would strand a live, undroppable residency row.
+    publish_writer_fence(copy.mutation_mu_ptr(), g.device());
     if (g.has_residency()) {
         ComponentTenancy re;
         re.family         = "sdxl";
@@ -138,15 +142,6 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
         };
         copy.set_token(g.register_model(std::move(re)));
     }
-    // THE WRITER FENCE, RECORDED HERE — where the write happened (round-6
-    // audit). Model::ensure_locked_ publishes this copy and wakes waiters
-    // BEFORE copy_on returns to the loading lane, so a fence recorded by the
-    // getter afterwards (past a host-syncing checksum) came after peers had
-    // already passed fence_acquire and ordered nothing; torn-read safety
-    // rested on every load path happening to host-sync. Recorded on the
-    // CURRENT stream (the loading lane's) on the copy's own mutation mutex,
-    // the very shared_ptr every later handout carries. No locks held here.
-    publish_writer_fence(copy.mutation_mu_ptr(), g.device());
     return copy;
 }
 
@@ -914,6 +909,10 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                  dev.str(), label_, ms, measured / (1024.0 * 1024.0));
 
     DeviceCopy copy(model, measured);
+    // Writer fence recorded here, BEFORE register_model (round-6 + re-audit):
+    // see the block comment in ComponentModel::materialise. A throw after
+    // registration would strand a live, undroppable residency row.
+    publish_writer_fence(copy.mutation_mu_ptr(), g.device());
     if (g.has_residency()) {
         ComponentTenancy re;
         re.family         = "sdxl";
@@ -955,15 +954,6 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         };
         copy.set_token(g.register_model(std::move(re)));
     }
-    // THE WRITER FENCE, RECORDED HERE — where the write happened (round-6
-    // audit). Model::ensure_locked_ publishes this copy and wakes waiters
-    // BEFORE copy_on returns to the loading lane, so a fence recorded by the
-    // getter afterwards (past a host-syncing checksum) came after peers had
-    // already passed fence_acquire and ordered nothing; torn-read safety
-    // rested on every load path happening to host-sync. Recorded on the
-    // CURRENT stream (the loading lane's) on the copy's own mutation mutex,
-    // the very shared_ptr every later handout carries. No locks held here.
-    publish_writer_fence(copy.mutation_mu_ptr(), g.device());
     return copy;
 }
 

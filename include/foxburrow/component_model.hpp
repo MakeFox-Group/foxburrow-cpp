@@ -649,6 +649,17 @@ protected:
                         is_streamed ? DeviceCopy::Form::Streamed
                                     : DeviceCopy::Form::Full,
                         stream_total_bytes_);
+        // THE WRITER FENCE, RECORDED WHERE THE WRITE HAPPENED (round-6 re-audit;
+        // same reasoning as UnetModel::materialise). Model::ensure_locked_
+        // publishes this copy and wakes latch waiters BEFORE copy_on returns
+        // to the loading lane, so the getters' `if (loaded.fresh)
+        // publish_writer_fence(...)` ran after peers had already passed
+        // fence_acquire and ordered nothing. Recorded on the CURRENT stream
+        // (the loading lane's) on the copy's own mutation mutex; no locks
+        // held here. BEFORE register_model: the publish can throw (event
+        // create on a starved driver), and a throw after registration would
+        // leave a live row whose hook finds no copy and declines forever.
+        publish_writer_fence(copy.mutation_mu_ptr(), g.device());
         if (g.has_residency()) {
             ComponentTenancy re;
             re.family         = family_;
@@ -705,15 +716,6 @@ protected:
             };
             copy.set_token(g.register_model(std::move(re)));
         }
-        // THE WRITER FENCE, RECORDED WHERE THE WRITE HAPPENED (round-6 re-audit;
-        // same reasoning as UnetModel::materialise). Model::ensure_locked_
-        // publishes this copy and wakes latch waiters BEFORE copy_on returns
-        // to the loading lane, so the getters' `if (loaded.fresh)
-        // publish_writer_fence(...)` ran after peers had already passed
-        // fence_acquire and ordered nothing. Recorded on the CURRENT stream
-        // (the loading lane's) on the copy's own mutation mutex; no locks
-        // held here.
-        publish_writer_fence(copy.mutation_mu_ptr(), g.device());
         return copy;
     }
 

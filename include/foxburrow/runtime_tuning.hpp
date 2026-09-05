@@ -173,6 +173,12 @@ struct RuntimeTuning {
     bool h3_sage = true;
     // [minimax_h3] sage3 -- FP4 attention on non-edge steps (hybrid recipe).
     bool h3_sage3 = false;
+    // [minimax_h3] vdn -- Video DeltaNet hybrid attention (h3_vdn.hpp). Loads
+    // the branch weights + default LoRA from <models>/minimax_h3/<vdn_dir> at
+    // DiT load and runs every DiT block's attention as windowed softmax + the
+    // linear far branch. Default OFF: a different model, frame-validated first.
+    bool        h3_vdn     = false;
+    std::string h3_vdn_dir = "vdn/stage-b-step-2000";
     // [ltx] sage — SageAttention2++ for the LTX DiT's video self-attention only.
     bool ltx_sage = true;
     // [ltx] LTXVScheduler ladder parameters — distilled and dev checkpoints want

@@ -47,6 +47,7 @@
 #include "foxburrow/weight_source.hpp"
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/h3_vdn.hpp"
 
 #include <torch/torch.h>
 
@@ -182,6 +183,10 @@ struct H3AttentionImpl : torch::nn::Cloneable<H3AttentionImpl> {
 
     nn::Linear qkv_proj{nullptr}, out_proj{nullptr};
     torch::Tensor q_norm_w, k_norm_w;
+    // VDN hybrid attention (see h3_vdn.hpp). Null unless load_h3_vdn equipped
+    // this block; consulted only when the per-forward H3VdnCtx says enabled and
+    // the call carries rope (DiT blocks — the token refiner has no frame axis).
+    H3VdnBranch vdn{nullptr};
     int64_t hidden_, head_dim_;
     int     heads_;
     double  eps_;
@@ -351,7 +356,23 @@ public:
 
     // Drop every attached LoRA. Cheap, and REQUIRED before reusing a cached DiT
     // for a job with a different LoRA stack -- otherwise the deltas accumulate.
+    // The VDN default adapter (vdn_loras_) is NOT a stack entry: it is part of
+    // the hybrid architecture and is re-attached here after the clear.
     void clear_loras();
+
+    // VDN (h3_vdn.hpp). Set by load_h3_vdn; the adapter records it attached are
+    // remembered so clear_loras() can restore them. Raw Linear pointers into
+    // blocks_/refiner_, which this module owns for its whole life.
+    std::vector<std::pair<nn::Linear*, nn::LinearImpl::LoraRec>> vdn_loras_;
+    bool has_vdn() const {
+        return !blocks_.empty() && blocks_[0]->attn->vdn;
+    }
+    // Device bytes of the branch parameters across all blocks (0 without VDN).
+    std::size_t vdn_vram_bytes() const {
+        std::size_t n = 0;
+        for (const auto& b : blocks_) if (b->attn->vdn) n += b->attn->vdn->vram_bytes();
+        return n;
+    }
 
     const MinimaxH3Config& config() const { return cfg_; }
 

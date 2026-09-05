@@ -14,6 +14,7 @@
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] always_stream (INI, never env)
 #include "foxburrow/fbcache.hpp"          // First-Block-Cache step skipping
 #include "foxburrow/h3_attn_profile.hpp"  // sparse-attention feasibility probe
+#include "foxburrow/h3_vdn.hpp"           // VDN hybrid attention: load + per-denoise geometry
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/video_encoder.hpp"
@@ -1249,10 +1250,16 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // only the PATH as the fallback.
                 if (host_w) m->set_stream_host(host_w);
                 m->load(src, ds.path(), dev, dt);
-                // NO LORA HERE, deliberately. The build must produce the plain
-                // weights and nothing else, so this entry is valid for every job
-                // regardless of stack; the stack is applied to the loaded module
-                // by the caller.
+                // VDN hybrid attention: the branch weights and the checkpoint's
+                // own default LoRA are part of the MODEL this entry holds (the
+                // branch was trained with the adapted projections), so unlike a
+                // user stack they load here and live with the module.
+                if (runtime_tuning().h3_vdn)
+                    foxburrow::load_h3_vdn(*m, g_h3_dir / runtime_tuning().h3_vdn_dir, dev, dt);
+                // NO USER LORA HERE, deliberately. The build must produce the
+                // plain weights and nothing else, so this entry is valid for
+                // every job regardless of stack; the stack is applied to the
+                // loaded module by the caller.
             },
             /*family=*/"h3", /*min_bytes=*/nullptr,
             /*builder=*/{}, /*finish=*/{},
@@ -1906,6 +1913,25 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                      "frames. Exact but SLOWER than dense; this measures quality, "
                      "not speed.", apf.sim_window);
     foxburrow::H3AttnProfileScope _apfscope(&apf);
+
+    // VDN hybrid attention geometry (h3_vdn.hpp). Armed only when the INI
+    // switch is on AND this DiT was equipped at load; the two disagreeing (a
+    // cached module built before the switch flipped) runs dense, and says so.
+    foxburrow::H3VdnCtx vdn;
+    vdn.enabled          = runtime_tuning().h3_vdn && dit && dit->has_vdn();
+    vdn.text_len         = pack.text_len;
+    vdn.video_start      = pack.video_start;
+    vdn.num_frames       = geo.lat_t;
+    vdn.tokens_per_frame = apf.frame_rows;
+    vdn.grid_h           = geo.lat_h / cfg.patch_h;
+    vdn.grid_w           = geo.lat_w / cfg.patch_w;
+    if (runtime_tuning().h3_vdn && !vdn.enabled)
+        spdlog::warn("[minimax-h3] vdn requested but this DiT carries no branch weights — dense attention");
+    if (vdn.enabled)
+        spdlog::info("[minimax-h3] VDN hybrid attention ON: F={} L={} grid={}x{} window chunk={} radius={} text_rows={}",
+                     vdn.num_frames, vdn.tokens_per_frame, vdn.grid_h, vdn.grid_w,
+                     vdn.chunk, vdn.radius, vdn.text_len);
+    foxburrow::H3VdnScope _vdnscope(&vdn);
     if (fb.active)
         spdlog::info("[minimax-h3] fbcache ON (thr={:.3f} warmup={} maxskip={} taylor={}) [{}]",
                      fb.threshold, fb.warmup_steps, fb.max_consec_skips, fb.taylor_order,

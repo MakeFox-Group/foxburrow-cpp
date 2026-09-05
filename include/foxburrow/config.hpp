@@ -747,6 +747,18 @@ struct MinimaxH3Config_ {
     // the authors' lossless-hybrid recipe. Default off until frame-validated.
     bool sage3 = false;
 
+    // [minimax_h3] vdn -- Video DeltaNet hybrid attention (OpenVDN/vdn-minimax-h3,
+    // see h3_vdn.hpp). Every DiT block's softmax attention is restricted to a
+    // chunk-aligned frame window (text/cond/audio and the two anchor frames stay
+    // dense) and a frame-wise linear-attention branch summarises everything
+    // outside it. The released 50-step checkpoint's branch weights (4.3 GB bf16)
+    // and its rank-64 default LoRA load from <models>/minimax_h3/<vdn_dir>/
+    // {linear_branch, adapters/default}. The gain grows with clip length:
+    // softmax cost per video query stops scaling with frames. Default OFF; this
+    // is a different model, not a kernel swap, and must be frame-validated.
+    bool        vdn     = false;
+    std::string vdn_dir = "vdn/stage-b-step-2000";
+
     // [minimax_h3] fbcache — First-Block-Cache step skipping for the DiT.
     //
     // Worth more here than anywhere else because of the SHAPE of H3's ladder.

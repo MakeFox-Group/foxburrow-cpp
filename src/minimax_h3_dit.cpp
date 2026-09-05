@@ -168,6 +168,19 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     auto k = qkv.narrow(-1, inner, inner);
     auto v = qkv.narrow(-1, 2 * inner, inner);
 
+    // VDN hybrid attention (h3_vdn.hpp): armed per forward by the pipeline and
+    // only for the DiT blocks (rope present). Its linear branch reads the RAW
+    // projections -- before QK-norm and RoPE -- so those are kept here; the
+    // softmax branch reads the normed+roped q/k below like the dense path.
+    auto* vctx = foxburrow::current_h3_vdn();
+    const bool use_vdn = vdn && vctx && vctx->enabled && rope.size() == 2 && rope[0].defined();
+    torch::Tensor q_raw, k_raw, v_raw;
+    if (use_vdn) {
+        q_raw = q.view({s, heads_, head_dim_});
+        k_raw = k.view({s, heads_, head_dim_});
+        v_raw = v.view({s, heads_, head_dim_});
+    }
+
     // q/k RMSNorm is PER HEAD (over head_dim), not over the full inner width.
     q = rms_norm_w(q.view({s, heads_, head_dim_}), q_norm_w, eps_);
     k = rms_norm_w(k.view({s, heads_, head_dim_}), k_norm_w, eps_);
@@ -209,6 +222,17 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
         };
         q = apply(q);
         k = apply(k);
+    }
+
+    if (use_vdn) {
+        // Both branches, then out_proj (carrying the VDN default LoRA and any
+        // user stack) on the gated softmax output; the linear branch's own
+        // to_out_linear readout is added into the inner video rows after it.
+        auto r = vdn->forward(x, q, k, v, q_raw, k_raw, v_raw, *vctx);
+        auto out = out_proj->forward(r.softmax_flat);
+        if (r.linear_rows.defined())
+            out.narrow(0, r.linear_row0, r.linear_rows.size(0)).add_(r.linear_rows);
+        return out;
     }
 
     // [S,H,D] -> [1,H,S,D]
@@ -1666,6 +1690,8 @@ void MinimaxH3DiTImpl::clear_loras() {
         b->mlp->fc1->loras.clear();
         b->mlp->fc2->loras.clear();
     }
+    // The VDN default adapter is architecture, not stack: put it back.
+    for (auto& [lin, rec] : vdn_loras_) (*lin)->loras.push_back(rec);
 }
 
 int MinimaxH3DiTImpl::apply_lora(const WeightSource& f, float scale, torch::Device device,

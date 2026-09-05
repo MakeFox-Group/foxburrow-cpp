@@ -1031,6 +1031,8 @@ int main(int argc, char** argv) {
             rt.h3_dit                       = ini.minimax_h3.dit;
             rt.h3_sage                      = ini.minimax_h3.sage;
             rt.h3_sage3                     = ini.minimax_h3.sage3;
+            rt.h3_vdn                       = ini.minimax_h3.vdn;
+            rt.h3_vdn_dir                   = ini.minimax_h3.vdn_dir;
             rt.ltx_sage                     = ini.ltx.sage;
             rt.ltx_eta                      = ini.ltx.eta;
             rt.ltx_fbcache                  = ini.ltx.fbcache;

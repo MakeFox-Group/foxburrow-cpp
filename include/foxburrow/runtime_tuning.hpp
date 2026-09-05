@@ -186,6 +186,12 @@ struct RuntimeTuning {
     // renders; defaults are the fast forms.
     bool h3_vdn_fp8_out      = true;
     bool h3_vdn_split_window = true;
+    // [minimax_h3] vdn_min_frames — run the hybrid only for clips with at least
+    // this many LATENT frames (lat_t); shorter clips take the dense path. The
+    // branch's cost is linear in frames while dense attention is quadratic, so
+    // there is a clip length below which the hybrid loses (measured on the
+    // 5090 at 704x416: slower at 5 s and 15 s, break-even ~20-25 s). 0 = always.
+    int  h3_vdn_min_frames   = 0;
     // [ltx] sage — SageAttention2++ for the LTX DiT's video self-attention only.
     bool ltx_sage = true;
     // [ltx] LTXVScheduler ladder parameters — distilled and dev checkpoints want

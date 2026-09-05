@@ -761,6 +761,9 @@ struct MinimaxH3Config_ {
     // [minimax_h3] vdn_fp8_out / vdn_split_window — see runtime_tuning.hpp.
     bool vdn_fp8_out      = true;
     bool vdn_split_window = true;
+    // [minimax_h3] vdn_min_frames — latent-frame threshold below which the
+    // dense path runs even with vdn = true (0 = always hybrid).
+    int  vdn_min_frames   = 0;
 
     // [minimax_h3] fbcache — First-Block-Cache step skipping for the DiT.
     //

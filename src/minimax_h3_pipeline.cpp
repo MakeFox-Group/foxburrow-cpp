@@ -1919,7 +1919,8 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // switch is on AND this DiT was equipped at load; the two disagreeing (a
     // cached module built before the switch flipped) runs dense, and says so.
     foxburrow::H3VdnCtx vdn;
-    vdn.enabled          = runtime_tuning().h3_vdn && dit && dit->has_vdn();
+    vdn.enabled          = runtime_tuning().h3_vdn && dit && dit->has_vdn()
+                         && geo.lat_t >= runtime_tuning().h3_vdn_min_frames;
     vdn.text_len         = pack.text_len;
     vdn.video_start      = pack.video_start;
     vdn.num_frames       = geo.lat_t;

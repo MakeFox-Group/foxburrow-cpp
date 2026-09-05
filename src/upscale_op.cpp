@@ -114,7 +114,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
             budget = ceiling == SIZE_MAX
                 ? SIZE_MAX                                    // unconfigured → no tiling cap
                 : static_cast<std::size_t>(double(ceiling) * 0.90);
-        } else if (device.is_cuda()) {
+        } else {   // (CUDA is implied by the enclosing block)
             // No registry (shouldn't happen on a configured worker) — last
             // resort: a conservative live read so we still pick *some* tiling.
             c10::cuda::CUDAGuard guard(device);
@@ -169,13 +169,14 @@ UpscaleResult run_upscale(const UpscaleParams& params,
         // before pinning (gpu.cpp: "make_room runs BEFORE card.pin so the
         // eviction planner is free"). Ask for the canvas plus the resident
         // input up front, so by the time the forward starts the room is real.
-        if (device.is_cuda())
-            (void)fb::FbCudaAllocator::make_room(device.index(), canvas_b + input_b);
-        tile_size = pick_rrdbnet_tile_size(
-            out.model_scale, out.input_h, out.input_w,
-            eff_tile_batch, budget, params.tile_pad, net->num_feat_,
-            /*img_batch=*/1, /*img_channels=*/3);
+        (void)fb::FbCudaAllocator::make_room(device.index(), canvas_b + input_b);
     }
+    // Tile sizing for EVERY device (a CPU upscale needs it too; it lived inside
+    // the CUDA block for one revision and CPU got the raw override).
+    tile_size = pick_rrdbnet_tile_size(
+        out.model_scale, out.input_h, out.input_w,
+        eff_tile_batch, budget, params.tile_pad, net->num_feat_,
+        /*img_batch=*/1, /*img_channels=*/3);
     out.tile_size = tile_size;
 
 

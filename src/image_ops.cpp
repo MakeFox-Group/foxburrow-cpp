@@ -125,9 +125,9 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
         }
         std::lock_guard<std::mutex> tag_lock(ds->fwd_mu);
 
-        // Mark this forward as foreign-in-flight so a concurrent full-card defrag
-        // teardown declines while it runs (the WS tagger runs on the asio pool,
-        // not the GpuRunner thread that drives teardown).
+        // Foreign-in-flight marker. TELEMETRY ONLY: no teardown path reads the
+        // counter, so this forward (asio pool, not the GpuRunner thread) is NOT
+        // protected against a concurrent full-card teardown by it.
         Gpu::ForeignScope aux_scope(Gpus::instance().card(device.index()));
 
         const bool want_measure = !ds->ws_set.load(std::memory_order_relaxed);

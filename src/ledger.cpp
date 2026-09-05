@@ -190,6 +190,7 @@ std::optional<Offset> Ledger::peek_alloc_window(Bytes bytes, Offset lo,
                                                 Offset hi, bool low) const {
     if (bytes == 0 || hi <= lo) return std::nullopt;
     bytes = align_up(bytes, align_);
+    hi -= hi % align_;
     lo = align_up(lo, align_);   // an unaligned lo would hand claim() an offset that breaks alloc()'s aligned-by-construction invariant
     std::optional<Offset> best;
     for (const auto& [off, r] : extents_) {

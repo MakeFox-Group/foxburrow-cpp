@@ -245,6 +245,7 @@ struct SlabPacker {
         host.resize(off + n);
         if (host.data() == nullptr) {   // ensure() failed (pinned AND malloc): take the direct path, don't memcpy into null
             host.clear();
+            ents.clear();   // nothing packed can be in a slab that has no buffer
             return false;
         }
         std::memcpy(host.data() + off, src.data_ptr(), n);
@@ -264,6 +265,10 @@ struct SlabPacker {
                                       static_cast<c10::DeviceIndex>(device))));
         PinnedStagingRing::instance().copy_h2d(
             scratch.data_ptr(), host.data(), host.size(), stream, device);
+        // Hold the scratch NOW: the H2D above is in flight into it, and the
+        // scatter below can throw -- unwinding before the push freed the block
+        // under the DMA.
+        keep_alive.push_back(scratch);
         auto* base = static_cast<std::uint8_t*>(scratch.data_ptr());
         for (const auto& e : ents) {
             const auto rc = cudaMemcpyAsync(e.dst, base + e.off, e.n,
@@ -279,7 +284,6 @@ struct SlabPacker {
             (void)cudaEventRecord(slab_done, stream);
             slab_pending = true;
         }
-        keep_alive.push_back(std::move(scratch));
         ++slabs;
         host.clear();
         ents.clear();

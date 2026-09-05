@@ -459,9 +459,9 @@ public:
     // Rate-limit on defrag teardowns; false means one ran too recently.
 
     // RAII marker for an OFF-LEDGER forward on this card (tagger, VLM,
-    // cross-GPU ESRGAN): bumps foreign_aux_inflight for its lifetime, which a
-    // defrag controller checks before tearing the card down. It takes no lock
-    // and is not ledger-conditional (an earlier comment claimed both).
+    // cross-GPU ESRGAN): bumps foreign_aux_inflight for its lifetime. TELEMETRY
+    // ONLY today -- nothing in the tree reads the counter, so it protects
+    // nothing; it takes no lock and is not ledger-conditional.
     class ForeignScope {
     public:
         explicit ForeignScope(Gpu& g);

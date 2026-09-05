@@ -2244,6 +2244,8 @@ void Gpu::start_nvml_probe() {
         // serving; today stock legitimately grows and shrinks with arena
         // misses, so only the floor is armed.
         auto last_fence_warn = std::chrono::steady_clock::time_point{};
+        auto last_fence_rescue = std::chrono::steady_clock::time_point{};   // see rescue_now
+        std::size_t last_fence_free = SIZE_MAX;
         auto last_drift_warn = std::chrono::steady_clock::time_point{};
         // Ctx-reserve ratchet state (see the drift branch): consecutive
         // shortfall cycles, the per-boot raise ceiling, and the NVML-self
@@ -2762,6 +2764,19 @@ void Gpu::start_nvml_probe() {
                             last_fence_warn.time_since_epoch().count() == 0 ||
                             tnow - last_fence_warn >= std::chrono::seconds(60);
                         if (warn_now) last_fence_warn = tnow;
+                        // The rescue fires on the first breach, then every 30 s
+                        // while the card stays under the floor, or sooner if
+                        // free keeps FALLING -- not every 5 s probe: on a card
+                        // permanently under the floor (a resident foreign
+                        // consumer) that was a process-wide stock flush plus a
+                        // decommit/recommit cycle twelve times a minute.
+                        const bool rescue_now = warn_now
+                            || last_fence_rescue.time_since_epoch().count() == 0
+                            || tnow - last_fence_rescue >= std::chrono::seconds(30)
+                            || free_now < last_fence_free;
+                        last_fence_free = free_now;
+                        if (rescue_now) {   // (closes before the watchdog below; a `continue` here skipped it)
+                        last_fence_rescue = tnow;
                         if (warn_now) spdlog::warn("[cuda:{}] FOREIGN FENCE PRESSURE: {} MiB free "
                                      "outside managed memory (total {} MiB) even "
                                      "after trim. The next driver-side allocation — "
@@ -2892,6 +2907,7 @@ void Gpu::start_nvml_probe() {
                         // ratchet is DELETED with the reserve model (plan
                         // 2.11.c). Nothing persists, nothing can poison the
                         // next boot — the budget is re-measured fresh there.
+                        }   // rescue_now
                     }
                 }
                 // Foreign-fence WATCHDOG (reconcile, not just floor). Under

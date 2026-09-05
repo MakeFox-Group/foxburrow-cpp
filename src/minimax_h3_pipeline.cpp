@@ -626,7 +626,7 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores, std::size_t card_bytes) {
         // fp4 makes it BIGGER, not smaller.
         auto dit = SafetensorsFile::open_header(dit_path);
         const std::size_t packed = dit->sum_bytes_with_prefix("");
-        const std::size_t resident_dit = fp4_cores ? packed : packed * 4;
+        const std::size_t resident_dit = packed;   // as stored: NVFP4 without fp4 cores is refused at load, not dequantised
         // A DiT THIS CLASS OF CARD CANNOT HOLD WILL STREAM, and a streamed DiT
         // keeps the residue plus a small block window -- not the checkpoint.
         // Reserving the whole file for it is how a card that can run the work
@@ -634,11 +634,8 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores, std::size_t card_bytes) {
         const std::size_t blocks_b  = dit->sum_bytes_with_prefix("blocks.");
         const int         n_layers  = MinimaxH3DiTImpl::config_from_file(*dit).num_layers;
         const std::size_t per_block = blocks_b / static_cast<std::size_t>(std::max(1, n_layers));
-        // x4 without fp4 cores, like resident_dit: the loader gates the packed
-        // nvfp4 GEMM on the tensor cores, so a streamed window dequantises too
-        // (stage_decomposers' expected_vram_cost applies the same factor).
         const std::size_t streamed_dit =
-            ((packed > blocks_b ? packed - blocks_b : 0) + per_block * 2) * (fp4_cores ? 1 : 4);
+            (packed > blocks_b ? packed - blocks_b : 0) + per_block * 2;
         const std::size_t dit_term =
             (card_bytes > 0 && resident_dit >= card_bytes) ? streamed_dit : resident_dit;
         // The encoder term depends on the CARD (h3_stream_text_for reads its
@@ -969,8 +966,12 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // Charged only when the branch will actually run for THIS job (the same
     // predicate the denoise uses): the switch alone over-declared short clips
     // and streamed their DiT for a branch that never executed.
-    const bool vdn_runs = runtime_tuning().h3_vdn && geo_for_fit.lat_t > 2
-        && geo_for_fit.lat_t >= runtime_tuning().h3_vdn_min_frames;
+    // The denoise enables the branch when h3_vdn && the DiT has branch weights
+    // && lat_t >= vdn_min_frames; the fit cannot see the loaded DiT, so the
+    // branch file's presence stands in for has_vdn().
+    const bool vdn_runs = runtime_tuning().h3_vdn
+        && geo_for_fit.lat_t >= runtime_tuning().h3_vdn_min_frames
+        && std::filesystem::exists(g_h3_dir / runtime_tuning().h3_vdn_dir / "linear_branch" / "model.safetensors");
     const std::size_t act_vdn_extra = vdn_runs
         ? cfg_for_fit.activation_bytes(static_cast<std::int64_t>(act_rows), elem_b,
                                        runtime_tuning().h3_sage, /*vdn=*/true, geo_for_fit.lat_t) - act_seed
@@ -1064,13 +1065,14 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         // The resident remainder is the file minus the streamed span, plus the
         // prefetch window. Estimated rather than measured because the module
         // does not exist yet; it only has to be closer than "all of it".
-        // THE SAME x4 THE OTHER TWO AUTHORITIES APPLY (h3_measured_keep_bytes,
-        // H3DitSampleStage::expected_vram_cost): without fp4 tensor cores the
-        // packed checkpoint dequantises to bf16 on load, resident and streamed.
-        const std::size_t dq_mul = foxburrow::nvfp4::has_nvfp4_tensorcores(device_) ? 1 : 4;
-        const std::size_t file_bytes = ds->sum_bytes_with_prefix("") * dq_mul;
+        // FILE bytes, no dequantisation factor: an NVFP4 checkpoint on a card
+        // without fp4 tensor cores is REFUSED by the loader (minimax_h3_dit.cpp
+        // put_lin/put_one), never dequantised, and bf16/fp8/w4a8 builds load as
+        // stored on any card. The same rule holds in h3_measured_keep_bytes and
+        // H3DitSampleStage::expected_vram_cost.
+        const std::size_t file_bytes = ds->sum_bytes_with_prefix("");
         dit_weight_bytes_ = file_bytes;
-        const std::size_t blocks_bytes = ds->sum_bytes_with_prefix("blocks.") * dq_mul;
+        const std::size_t blocks_bytes = ds->sum_bytes_with_prefix("blocks.");
         // VDN branch weights are resident alongside the DiT whether or not the
         // blocks stream (h3_vdn_resident_bytes: sized from the files' headers).
         const std::size_t vdn_w = runtime_tuning().h3_vdn

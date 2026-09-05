@@ -521,11 +521,9 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
             // dtype, so the copy is RAM->VRAM with no file touch and no convert.
             const torch::Tensor* ht = host_->get(*mapped);
             if (!ht || !ht->defined()) continue;
-            if (ht->nbytes() != dst.nbytes()) {   // master/module mismatch: a device-side overrun otherwise
-                spdlog::warn("[prefetch] {}: host master {} B vs module {} B — skipped",
-                             *mapped, ht->nbytes(), dst.nbytes());
-                continue;
-            }
+            if (ht->nbytes() != dst.nbytes())   // master/module mismatch: a device-side overrun otherwise, and a skip leaves the parameter uninitialised
+                throw std::runtime_error("prefetch: " + *mapped + ": host master " + std::to_string(ht->nbytes())
+                                         + " B vs module " + std::to_string(dst.nbytes()) + " B");
             const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
             PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ht->data_ptr(),
                                                    ht->nbytes(), stream.stream(),
@@ -548,6 +546,9 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
         // copy completes into pinned staging before copy_h2d returns, so the
         // file can be dropped at the end of this call.
         const torch::Tensor& ready = fallback->materialize_ready(*mapped, dst.scalar_type());
+        if (ready.nbytes() != dst.nbytes())
+            throw std::runtime_error("prefetch: " + *mapped + ": file tensor " + std::to_string(ready.nbytes())
+                                     + " B vs module " + std::to_string(dst.nbytes()) + " B");
         PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ready.data_ptr(),
                                                ready.nbytes(), stream.stream(),
                                                device_.index());

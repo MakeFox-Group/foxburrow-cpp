@@ -3203,7 +3203,7 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     // safety is enforced at run time by the ledger reservation + eviction).
     constexpr double bytes_per_pixel = vram_coeff::kSdxlUnetGateBpp;   // 1280
 
-    if (!card_for_device(w.device).has_residency()) return 0;
+    if (!w.device.is_cuda() || !card_for_device(w.device).has_residency()) return 0;
     if (!gpu_allows_op(w.gpu, op_tag)) return 0;
 
     // STATIC capability ceiling derived from TOTAL VRAM (not live free VRAM):
@@ -3242,6 +3242,7 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
 std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
     const Worker& w, const FamilyTraits& t, const char* op_tag) {
     if (t.gate_bpp <= 0.0) return 0;   // family advertises no pixel ceiling
+    if (!w.device.is_cuda()) return 0;   // card_for_device throws on a non-CUDA worker
     auto& card = card_for_device(w.device);
     if (!card.has_residency()) return 0;
     if (!gpu_allows_op(w.gpu, op_tag)) return 0;

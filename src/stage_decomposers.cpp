@@ -3048,10 +3048,10 @@ public:
             resident_w = fp4 ? vram_coeff::kH3DitBytesNvfp4
                              : vram_coeff::kH3DitBytesDequant;
             streamed_w = resident_w;
-        } else if (!fp4) {
-            resident_w *= 4;   // no fp4 cores: it dequantises on load
-            streamed_w *= 4;   // ... and the streamed window dequantises the same way
         }
+        // No dequantisation factor: an NVFP4 checkpoint on a card without fp4
+        // cores is refused by the loader, so the bytes that load are the bytes
+        // in the file (same rule as h3_measured_keep_bytes and load_dit).
         std::size_t weights = resident_w;
         // Attention over the packed sequence dominates, and the pack is one
         // sequence: text + 2*audio_t + video_tokens rows at hidden 5376.

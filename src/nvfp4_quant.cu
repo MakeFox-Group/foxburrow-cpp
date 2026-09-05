@@ -108,8 +108,8 @@ __global__ void global_scale_kernel(const int* __restrict__ gmax_bits,
     // Clamp BOTH ways (fp8's scale_from_amax_kernel lesson): an inf/NaN amax
     // made the scale inf/NaN and poisoned the whole tensor from one element.
     float g = __int_as_float(*gmax_bits);
-    if (!isfinite(g) || g <= 0.0f) g = 1.0f;
-    g = fmaxf(g, 1e-12f);
+    if (!isfinite(g)) g = 1.0f;      // inf/NaN: saturate like fp8 does
+    g = fmaxf(g, 1e-12f);            // all-zero tensor keeps its previous 1e-12 floor
     *global_scale = g / kGlobalDen;
 }
 

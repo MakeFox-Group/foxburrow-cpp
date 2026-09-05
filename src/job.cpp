@@ -140,7 +140,11 @@ bool Job::set_state(JobState s) {
                 release_holds_();
             return true;
         }
-        if (stamp) *stamp = prev_stamp;   // CAS lost: undo the speculative stamp before re-checking
+        // CAS lost: undo the speculative stamp -- but ONLY if it is still ours.
+        // The winner (a cancel / reaper writing the same completed_at) may have
+        // stamped after us; writing prev_stamp (epoch) over its value is the
+        // reaper's huge-age misfire this function documents.
+        if (stamp && *stamp == now) *stamp = prev_stamp;
     }
 }
 

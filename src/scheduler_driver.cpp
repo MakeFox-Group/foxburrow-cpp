@@ -1986,7 +1986,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     wake();
                     (is_load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
                 }).detach();
-                } catch (const std::system_error& te) {
+                } catch (const std::exception& te) {   // system_error from the thread, bad_alloc from the closure copy
                     in_flight.fetch_sub(1, std::memory_order_acq_rel);
                     s->set_state(StageState::Ready);   // back into ready_stages() for the next tick
                     prep_pending_.store(true, std::memory_order_release);

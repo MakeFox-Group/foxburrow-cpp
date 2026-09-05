@@ -17,6 +17,16 @@
 #include <limits>
 
 namespace foxburrow {
+namespace {
+// Erase an index row only if it still points at THIS entry: two files can
+// share a lowered name or a hash (copy, rename mid-scan), and a blind erase
+// un-indexed a different, still-live model.
+template <class Index>
+void erase_index_if(Index& index, const std::string& key,
+                    const std::shared_ptr<ModelEntry>& e) {
+    if (auto jt = index.find(key); jt != index.end() && jt->second == e) index.erase(jt);
+}
+}  // namespace
 
 namespace {
 
@@ -912,13 +922,10 @@ void ModelRegistry::watch_loop() {
             // IDENTITY-CHECKED erases: two files can share a name or a hash
             // (a copy, a rename mid-scan), and dropping the index row for a
             // different, still-live entry un-indexed a model that was there.
-            auto erase_if_this = [&](auto& index, const std::string& key) {
-                if (auto jt = index.find(key); jt != index.end() && jt->second == e) index.erase(jt);
-            };
-            if (e->kind == ModelKind::LoRA) erase_if_this(lora_by_lname_, to_lower(e->name));
-            else                            erase_if_this(ckpt_by_lname_, to_lower(e->name));
-            if (!e->sha256.empty())      erase_if_this(by_sha256_, e->sha256);
-            if (!e->sha256_data.empty()) erase_if_this(by_sha256_data_, e->sha256_data);
+            if (e->kind == ModelKind::LoRA) erase_index_if(lora_by_lname_, to_lower(e->name), e);
+            else                            erase_index_if(ckpt_by_lname_, to_lower(e->name), e);
+            if (!e->sha256.empty())      erase_index_if(by_sha256_, e->sha256, e);
+            if (!e->sha256_data.empty()) erase_index_if(by_sha256_data_, e->sha256_data, e);
         }
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
             bus->publish(ModelRemoved{std::string{}, std::string{}, e->name});
@@ -941,9 +948,9 @@ void ModelRegistry::watch_loop() {
                 // Already tracked. Retry ONLY if a prior attempt FAILED.
                 if (kit->second->status != HashStatus::Failed) return;
                 if (kit->second->kind == ModelKind::LoRA)
-                    lora_by_lname_.erase(to_lower(kit->second->name));
+                    erase_index_if(lora_by_lname_, to_lower(kit->second->name), kit->second);
                 else
-                    ckpt_by_lname_.erase(to_lower(kit->second->name));
+                    erase_index_if(ckpt_by_lname_, to_lower(kit->second->name), kit->second);
                 by_path_.erase(kit);
                 spdlog::info("registry: '{}' changed after a failed hash — "
                              "will retry once it settles", full.stem().string());
@@ -1649,7 +1656,7 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
         // Re-key in place. Content unchanged → sha maps + hash fields untouched,
         // and NOTHING is enqueued for hashing.
         by_path_.erase(old_path.string());
-        lora_by_lname_.erase(lold);
+        erase_index_if(lora_by_lname_, lold, e);   // only if it is still THIS entry's row
         e->path = new_path;
         e->name = new_path.stem().string();
         by_path_[new_path.string()] = e;

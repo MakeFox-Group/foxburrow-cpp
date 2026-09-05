@@ -396,11 +396,13 @@ private:
         if (!node->has_midway) {
             if (ta == node->start) {
                 split(node, tb);
+                if (!node->has_midway) { out.push_back(node); return; }   // split declined (degenerate): this node IS the interval
                 loc(node->left.get(), ta, tb, out);
             } else {
                 // ta > start: force ta to be a boundary, then the rest of
                 // the range lives in the right child (which may itself split).
                 split(node, ta);
+                if (!node->has_midway) { out.push_back(node); return; }
                 loc(node->right.get(), ta, tb, out);
             }
             return;
@@ -428,7 +430,7 @@ private:
     // (round6 quantises so this happens in finite steps).
     void split(Interval* node, double midway) {
         if (!node->has_midway) {
-            split_exact(node, 0.5 * (node->start + node->end));
+            if (!split_exact(node, 0.5 * (node->start + node->end))) return;   // degenerate: leaf, nothing to descend into
         }
         if (midway > node->midway) {
             split(node->right.get(), midway);
@@ -442,13 +444,15 @@ private:
     // create the two children at the supplied midway. Derives THIS node's
     // _W_seed (used by the bridge formula when computing the children's W)
     // via SeedSequence(entropy, (spawn_key, depth), pool_size).
-    void split_exact(Interval* node, double midway_raw) {
+    // Returns false when the split is declined (degenerate interval); the
+    // node is then a LEAF and callers must not descend into children.
+    bool split_exact(Interval* node, double midway_raw) {
         // Defensive: if rounding collapses the midpoint to the boundary
         // (degenerate sub-1e-6 interval), don't split -- and decide that
         // BEFORE mutating the node: setting has_midway with no children left
         // a node split()/loc() then dereferenced as if it had them.
         const double m = round6(midway_raw);
-        if (m <= node->start || m >= node->end) return;
+        if (m <= node->start || m >= node->end) return false;
         node->midway = m;
         node->has_midway = true;
 
@@ -483,6 +487,7 @@ private:
         node->right->spawn_key = 2u * node->spawn_key + 1u;
         node->right->depth = node->depth + 1;
         node->right->parent = node;
+        return true;
     }
 
     // Return W of a node, computing from parent via the Brownian-bridge

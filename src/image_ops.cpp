@@ -252,11 +252,9 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
     {
         torch::NoGradGuard ng;
         // BiRefNet runs full-resolution (no tiling); on a full GPU it OOMs.
-        // Same recovery as generation/tagger/upscale: on OOM, drain the cache
-        // + evict NON-pinned residents (the co-resident generation models) and
-        // retry. Empty active set is safe — recovery evicts lowest-score
-        // (stale generation weights) first; the just-loaded BiRefNet is
-        // highest-score and won't be reached before the alloc fits.
+        // No in-op OOM recovery here (an earlier comment described drain +
+        // evict + retry machinery that never existed): an OOM propagates to the
+        // runner's ladder like every other stage.
         auto run = [&]() -> torch::Tensor {
             auto outs = loaded.model->forward(inp);
             if (device.is_cuda()) {
@@ -265,9 +263,6 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
             }
             return outs.back().squeeze(0).squeeze(0);
         };
-        // No in-op OOM recovery here (an earlier comment described drain +
-        // evict + retry machinery that never existed): an OOM propagates to the
-        // runner's ladder like every other stage.
         logit = run();
     }
     auto alpha = birefnet_postprocess_alpha(logit, H, W);

@@ -940,13 +940,11 @@ TenancyPins Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
     // Only the component list is per-family; the arithmetic, hard/soft sort and
     // pin window are shared with Z-Image in reserve_for_stage().
     //
-    // The DiT's expected bytes matter: stage_dit_sample reserves and only THEN
-    // calls load_dit(), so admission has to cover the streamed-resident DiT peak
-    // too -- without it the stage was admitted on activation bytes alone and
-    // then loaded 3.4 GiB the ledger never reserved, which is how a card passes
-    // admission and OOMs on the load right after. The VAE and Qwen3 paths
-    // reserve while already resident, so their zero is correct TODAY; if that
-    // ordering ever changes they need measured constants rather than a silent 0.
+    // stage_dit_sample now loads the DiT and THEN reserves (so the pin names
+    // the live token), like the VAE and Qwen3 paths; the DiT's expected bytes
+    // therefore only matter when the reserve runs before a load (a component
+    // not yet resident), which is no stage today. Kept as the measured figure
+    // for that case rather than a silent 0.
     const std::vector<StageComponent> comps{
         {impl_->tok_qwen, impl_->qwen_loaded, 0,                                keep.count(Component::Qwen3) > 0},
         {impl_->tok_dit,  impl_->dit_loaded,  vram_coeff::kFlux2DitReserveBytes, keep.count(Component::DiT)   > 0},

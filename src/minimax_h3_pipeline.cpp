@@ -634,8 +634,11 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores, std::size_t card_bytes) {
         const std::size_t blocks_b  = dit->sum_bytes_with_prefix("blocks.");
         const int         n_layers  = MinimaxH3DiTImpl::config_from_file(*dit).num_layers;
         const std::size_t per_block = blocks_b / static_cast<std::size_t>(std::max(1, n_layers));
+        // x4 without fp4 cores, like resident_dit: the loader gates the packed
+        // nvfp4 GEMM on the tensor cores, so a streamed window dequantises too
+        // (stage_decomposers' expected_vram_cost applies the same factor).
         const std::size_t streamed_dit =
-            (packed > blocks_b ? packed - blocks_b : 0) + per_block * 2;
+            ((packed > blocks_b ? packed - blocks_b : 0) + per_block * 2) * (fp4_cores ? 1 : 4);
         const std::size_t dit_term =
             (card_bytes > 0 && resident_dit >= card_bytes) ? streamed_dit : resident_dit;
         // The encoder term depends on the CARD (h3_stream_text_for reads its

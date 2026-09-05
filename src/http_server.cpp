@@ -3147,7 +3147,7 @@ http::response<http::string_body> make_error_response(
     nlohmann::json body;
     body["error"] = std::move(message);
     if (!code.empty()) body["code"] = std::move(code);
-    res.body() = body.dump();
+    res.body() = json_dump(body);   // error text often embeds a path: never let one bad byte throw here
     res.prepare_payload();
     return res;
 }
@@ -5010,7 +5010,7 @@ void handle_one_request(
                                         foxburrow::classify_error(j->error_message()));
                                     e["error_class"] = std::string(ec_str);
                                 }
-                                r.body() = e.dump();
+                                r.body() = json_dump(e);
                                 r.prepare_payload();
                                 http::write(socket, r, ec);
                                 return;

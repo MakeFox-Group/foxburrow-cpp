@@ -245,6 +245,7 @@ torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn)
     auto h2d = hc.view({-1, 2 * ffn});
     const long long rows = h2d.size(0);
     auto out = at::empty({rows, ffn}, h.options());
+    if (rows == 0) return out;   // zero blocks is an invalid launch, not an empty result
     auto stream = at::cuda::getCurrentCUDAStream(h.device().index());
     const long long total = rows * ffn;
     const int blocks = static_cast<int>(std::min<long long>(

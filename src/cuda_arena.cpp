@@ -355,10 +355,11 @@ void Tracer::on_free_range(int device, std::uintptr_t lo,
             LaneTrace& L = s.t.lane[b.lane];
             L.live_bytes -= std::min(L.live_bytes, b.bytes);
             ++L.frees;
-            // The same three decrements on_free makes: without them every
-            // wholesale span retirement left by_lifetime_live and lane_extent
-            // charged forever, so report()'s still_live / extent ratcheted.
-            s.lane_extent[b.lane] -= std::min(s.lane_extent[b.lane], b.bytes);
+            // by_lifetime_live, as on_free does: without it every wholesale
+            // span retirement left it charged forever and report()'s
+            // still_live ratcheted. lane_extent is NOT touched here: on_free
+            // only lowers it on an edge free (top_seq), and doing it
+            // unconditionally would make the lane's next real free misclassify.
             const auto li = static_cast<int>(b.lt);
             s.t.by_lifetime_live[li] -= std::min(s.t.by_lifetime_live[li], b.bytes);
             it = s.live.erase(it);
@@ -1507,6 +1508,11 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
         // the owner: the walk that is filling this entry is still running.
         if (r.filling()) return 0;
         const Span sp = r.span();
+        // Tracer rows go BEFORE the release: once release_span returns the VA a
+        // concurrent alloc can be handed it and register new rows we would
+        // then erase. (On a rolled-back release the rows are simply gone from
+        // the trace -- an under-report, diagnostics only.)
+        Tracer::instance().on_free_range(device_, sp.base, sp.end());
         space_.unpin(sp, VmmSpace::kPinSpan);
         bool degraded = false;
         std::vector<cudaEvent_t> evs = record_vacate_events_locked_(&degraded);
@@ -1519,12 +1525,9 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
             space_.pin(sp, VmmSpace::kPinSpan);
             return 0;
         }
-        // Announce retirement only now that the span is actually given up
-        // (the slot-reap arms' rule): the settle used to fire before a release
-        // that can roll back, and the tracer was never told at all, leaving
-        // ring blocks in its live map.
+        // The settle (shadow admission) only now that the span is actually
+        // given up: it used to fire before a release that can roll back.
         if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
-        Tracer::instance().on_free_range(device_, sp.base, sp.end());
         if (!evs.empty()) {
             auto& f = slot_fences_[sp.base];
             if (f.span.bytes == 0) f.span = sp;

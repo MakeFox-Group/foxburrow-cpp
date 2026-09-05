@@ -415,17 +415,25 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     }
 
     // --- 3. factor + scans ---------------------------------------------------
-    auto inv = inv_i_plus_a(A);                                     // [Fi,H,d,d]
+    // (I + A)^{-1}: one CTA per matrix (vdnk::spd_inverse_i_plus); cuSOLVER's
+    // batched Cholesky + potri was 10.7 ms of the block at 15 s for the same.
+    auto inv = (d == 128) ? vdnk::spd_inverse_i_plus(A) : inv_i_plus_a(A);   // [Fi,H,d,d]
     auto trans = alpha.unsqueeze(-1) * inv;                         // row-scaled
     auto inj   = torch::matmul(B, inv);                             // [Fi,H,dv,dk]
     clk.mark(H3VdnCtx::kFactor);
     // prefix[t] = frames 0..t, suffix[t] = frames t..Fi-1, both seeded with the
-    // text state. The reverse scan is the forward scan on the flipped sequence.
-    auto prefix = torch::empty({Fi, H, d, d}, f32);
-    auto suffix_r = torch::empty({Fi, H, d, d}, f32);
-    affine_prefix_scan(trans, inj, text_state, prefix);
-    affine_prefix_scan(trans.flip(0), inj.flip(0), text_state, suffix_r);
-    auto suffix = suffix_r.flip(0).contiguous();
+    // text state. One launch, one CTA per (head, direction), state in smem;
+    // the eager form was 2*Fi cuBLAS launches (launch-bound, 5 ms at 15 s).
+    torch::Tensor prefix, suffix;
+    if (d == 128) {
+        std::tie(prefix, suffix) = vdnk::affine_scan_both(trans, inj, text_state.contiguous());
+    } else {
+        prefix = torch::empty({Fi, H, d, d}, f32);
+        auto suffix_r = torch::empty({Fi, H, d, d}, f32);
+        affine_prefix_scan(trans, inj, text_state, prefix);
+        affine_prefix_scan(trans.flip(0), inj.flip(0), text_state, suffix_r);
+        suffix = suffix_r.flip(0).contiguous();
+    }
     clk.mark(H3VdnCtx::kScan);
 
     // --- 4. boundary gather, decayed through the window ("alpha" bridge) ----

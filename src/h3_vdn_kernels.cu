@@ -178,6 +178,196 @@ __global__ void gather_kernel(const float* __restrict__ prefix,  // [F,H,dv,dk]
     }
 }
 
+// ---------------------------------------------------------------------------
+// (I + A)^{-1} for a batch of SPD d x d fp32 matrices, one CTA per matrix,
+// in-place Gauss-Jordan in shared memory. No pivoting: A + I is SPD with every
+// pivot >= 1 (A is a Gram matrix, PSD), so elimination is stable in fp32 --
+// condition number <= 1 + lambda_max(A) <= 1 + rows-per-frame. cuSOLVER's
+// batched Cholesky + potri did the same 6k matrices in 10.7 ms at 15 s; this is
+// 128 steps of 64 FMAs per thread and one 64 KB tile per CTA.
+constexpr int kInvD = 128, kInvThreads = 512, kInvB = 4;
+// Blocked Gauss-Jordan, pivot blocks of B = 4 (32 steps of 3 barriers instead
+// of 128 steps: the barriers, not the FMAs, bound a 1-CTA-per-SM kernel).
+// Per step, with P the pivot block, C = M[:,P], R = M[P,:], Pinv = M[P,P]^-1:
+//   M[P,P] = Pinv;  M[P,j] = Pinv R;  M[i,P] = -C Pinv;  M[i,j] -= C Pinv R.
+__global__ void __launch_bounds__(kInvThreads)
+spd_inverse_kernel(const float* __restrict__ A, float* __restrict__ out) {
+    constexpr int D = kInvD, B = kInvB, PER = D * D / kInvThreads;   // 32 elements per thread
+    extern __shared__ __align__(16) float inv_sm[];
+    float* M  = inv_sm;                 // [D*D]
+    float* C  = M + D * D;              // [D][B]   column block
+    float* R  = C + D * B;              // [B][D]   row block
+    float* W  = R + B * D;              // [D][B]   C @ Pinv
+    float* RP = W + D * B;              // [B][D]   Pinv @ R
+    const size_t base = (size_t)blockIdx.x * D * D;
+    const int tid = threadIdx.x;
+#pragma unroll
+    for (int t = 0; t < PER; ++t) {
+        const int e = tid + kInvThreads * t, i = e >> 7, j = e & (D - 1);
+        M[e] = A[base + e] + (i == j ? 1.f : 0.f);
+    }
+    __syncthreads();
+    for (int p = 0; p < D; p += B) {
+        // 1. gather the pivot column block and row block (512 threads: one element each)
+        if (tid < D * B) { const int i = tid >> 2, a = tid & 3; C[tid] = M[i * D + p + a]; }
+        { const int c = tid >> 7, j = tid & (D - 1); R[c * D + j] = M[(p + c) * D + j]; }
+        __syncthreads();
+        // 2. Pinv (4x4, every thread redundantly, GJ without pivoting: SPD block)
+        float P[B][B];
+#pragma unroll
+        for (int r = 0; r < B; ++r)
+#pragma unroll
+            for (int c = 0; c < B; ++c) P[r][c] = R[r * D + p + c];
+#pragma unroll
+        for (int k = 0; k < B; ++k) {
+            const float inv = 1.f / P[k][k];
+#pragma unroll
+            for (int r = 0; r < B; ++r) {
+                if (r == k) continue;
+                const float f = P[r][k] * inv;
+#pragma unroll
+                for (int c = 0; c < B; ++c) P[r][c] = (c == k) ? -f : P[r][c] - f * P[k][c];
+            }
+#pragma unroll
+            for (int c = 0; c < B; ++c) P[k][c] = (c == k) ? inv : P[k][c] * inv;
+        }
+        //    W = C @ Pinv  [D][B]  (128 threads, 4 outputs each);  RP = Pinv @ R  [B][D]  (512 threads, 1 each)
+        if (tid < D) {
+            float cr[B];
+#pragma unroll
+            for (int a = 0; a < B; ++a) cr[a] = C[tid * B + a];
+#pragma unroll
+            for (int c = 0; c < B; ++c) {
+                float acc = 0.f;
+#pragma unroll
+                for (int a = 0; a < B; ++a) acc = fmaf(cr[a], P[a][c], acc);
+                W[tid * B + c] = acc;
+            }
+        }
+        {
+            const int c = tid >> 7, j = tid & (D - 1);
+            float acc = 0.f;
+#pragma unroll
+            for (int a = 0; a < B; ++a) acc = fmaf(P[c][a], R[a * D + j], acc);
+            RP[c * D + j] = acc;
+        }
+        __syncthreads();
+        // 3. update every element; each thread owns a 4 x 8 tile so W (per
+        //    row) and R (per column) are loaded once per tile, not per element.
+        {
+            const int i0 = (tid >> 4) * 4, j0 = (tid & 15) * 8;
+            float r[B][8];
+#pragma unroll
+            for (int c = 0; c < B; ++c) {
+                const float4 x0 = *reinterpret_cast<const float4*>(R + c * D + j0);
+                const float4 x1 = *reinterpret_cast<const float4*>(R + c * D + j0 + 4);
+                r[c][0] = x0.x; r[c][1] = x0.y; r[c][2] = x0.z; r[c][3] = x0.w;
+                r[c][4] = x1.x; r[c][5] = x1.y; r[c][6] = x1.z; r[c][7] = x1.w;
+            }
+#pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const int i = i0 + rr;
+                const bool ip = (i - p) >= 0 && (i - p) < B;
+                const float4 w4 = *reinterpret_cast<const float4*>(W + i * B);
+                const float w[B] = {w4.x, w4.y, w4.z, w4.w};
+                float4 m0 = *reinterpret_cast<const float4*>(M + i * D + j0);
+                float4 m1 = *reinterpret_cast<const float4*>(M + i * D + j0 + 4);
+                float v[8] = {m0.x, m0.y, m0.z, m0.w, m1.x, m1.y, m1.z, m1.w};
+#pragma unroll
+                for (int cc = 0; cc < 8; ++cc) {
+                    const int j = j0 + cc;
+                    const bool jp = (j - p) >= 0 && (j - p) < B;
+                    float x;
+                    if (ip)      x = jp ? P[i - p][j - p] : RP[(i - p) * D + j];
+                    else if (jp) x = -w[j - p];
+                    else {
+                        x = v[cc];
+#pragma unroll
+                        for (int c = 0; c < B; ++c) x = fmaf(-w[c], r[c][cc], x);
+                    }
+                    v[cc] = x;
+                }
+                *reinterpret_cast<float4*>(M + i * D + j0)     = make_float4(v[0], v[1], v[2], v[3]);
+                *reinterpret_cast<float4*>(M + i * D + j0 + 4) = make_float4(v[4], v[5], v[6], v[7]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < PER; ++t) { const int e = tid + kInvThreads * t; out[base + e] = M[e]; }
+}
+
+// ---------------------------------------------------------------------------
+// Serial affine scan per head: S_f = S_{f-1} @ T_f + I_f (forward, blockIdx.y
+// = 0, f = 0..F-1) or S_f = S_{f+1} @ T_f + I_f (reverse, blockIdx.y = 1, f =
+// F-1..0), S_start = start[h]; every S_f is written to bank[f]. One CTA per
+// (head, direction): the state and T_f live in shared memory, each thread
+// owns a 4 x 8 output tile (4 state loads + 2 float4 T loads per 32 FMAs).
+// The eager form was 2F cuBLAS launches of ~20 us each (5 ms at 15 s).
+constexpr int kScanD = 128, kScanThreads = 512, kScanKT = 32;
+__global__ void __launch_bounds__(kScanThreads)
+affine_scan_kernel(const float* __restrict__ T,     // [F,H,dk,dk]
+                   const float* __restrict__ I,     // [F,H,dv,dk]
+                   const float* __restrict__ start, // [H,dv,dk]
+                   float* __restrict__ bank_fwd,    // [F,H,dv,dk]
+                   float* __restrict__ bank_rev,    // [F,H,dv,dk]
+                   int F, int H) {
+    constexpr int D = kScanD, KT = kScanKT;
+    extern __shared__ __align__(16) float scan_sm[];   // S [D*D], Tt [KT*D]
+    float* S = scan_sm; float* Tt = scan_sm + D * D;
+    const int h = blockIdx.x; const bool rev = blockIdx.y == 1;
+    float* bank = rev ? bank_rev : bank_fwd;
+    const int tid = threadIdx.x;
+    const int i0 = (tid / 16) * 4, j0 = (tid % 16) * 8;    // 32 x 16 tiles of 4 x 8
+    for (int e = tid; e < D * D; e += kScanThreads) S[e] = start[(size_t)h * D * D + e];
+    for (int step = 0; step < F; ++step) {
+        const int f = rev ? (F - 1 - step) : step;
+        const float* Tf = T + ((size_t)f * H + h) * D * D;
+        const float* If = I + ((size_t)f * H + h) * D * D;
+        float* Bf = bank + ((size_t)f * H + h) * D * D;
+        float acc[4][8];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int c = 0; c < 8; ++c) acc[r][c] = If[(size_t)(i0 + r) * D + j0 + c];
+        // T_f in KT-row slices: the 5090 allows ~99 KB dynamic smem per block,
+        // so S (64 KB) + a whole T (64 KB) does not fit; S + 32 rows does.
+        for (int kb = 0; kb < D; kb += KT) {
+            __syncthreads();   // previous slice consumed
+            for (int e = tid * 4; e < KT * D; e += kScanThreads * 4)
+                *reinterpret_cast<float4*>(Tt + e) = *reinterpret_cast<const float4*>(Tf + (size_t)kb * D + e);
+            __syncthreads();
+#pragma unroll 8
+            for (int kk = 0; kk < KT; ++kk) {
+                const int k = kb + kk;
+                const float4 t0 = *reinterpret_cast<const float4*>(Tt + kk * D + j0);
+                const float4 t1 = *reinterpret_cast<const float4*>(Tt + kk * D + j0 + 4);
+                const float tv[8] = {t0.x, t0.y, t0.z, t0.w, t1.x, t1.y, t1.z, t1.w};
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const float sv = S[(i0 + r) * D + k];
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) acc[r][c] = fmaf(sv, tv[c], acc[r][c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float* dst = Bf + (size_t)(i0 + r) * D + j0;
+            *reinterpret_cast<float4*>(dst)     = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[r][4], acc[r][5], acc[r][6], acc[r][7]);
+        }
+        __syncthreads();   // everyone done reading S before it is replaced
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float* dst = S + (i0 + r) * D + j0;
+            *reinterpret_cast<float4*>(dst)     = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[r][4], acc[r][5], acc[r][6], acc[r][7]);
+        }
+        __syncthreads();
+    }
+}
+
 void check_cublas(cublasStatus_t st, const char* what) {
     if (st != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error(std::string("h3-vdn cublas: ") + what + " failed (" +
@@ -279,6 +469,55 @@ torch::Tensor gather_bridge(const torch::Tensor& prefix, const torch::Tensor& su
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
+}
+
+torch::Tensor spd_inverse_i_plus(const torch::Tensor& A) {
+    TORCH_CHECK(A.dim() >= 2 && A.scalar_type() == torch::kFloat32 && A.size(-1) == A.size(-2),
+                "spd_inverse_i_plus: [..., d, d] fp32");
+    const int d = (int)A.size(-1);
+    TORCH_CHECK(d == kInvD, "spd_inverse_i_plus: d must be 128");
+    auto Ac = A.contiguous();
+    const int64_t N = Ac.numel() / ((int64_t)d * d);
+    auto out = torch::empty_like(Ac);
+    if (N == 0) return out;
+    const c10::cuda::CUDAGuard g(Ac.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    constexpr size_t kSmem = (size_t)(kInvD * kInvD + 4 * kInvD * kInvB) * sizeof(float);   // 72 KB
+    static bool attr_set = false;   // > 48 KB dynamic smem needs the opt-in, once per kernel
+    if (!attr_set) {
+        cudaFuncSetAttribute(spd_inverse_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem);
+        attr_set = true;
+    }
+    spd_inverse_kernel<<<(unsigned)N, kInvThreads, kSmem, stream>>>(Ac.data_ptr<float>(), out.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+std::pair<torch::Tensor, torch::Tensor>
+affine_scan_both(const torch::Tensor& T, const torch::Tensor& I, const torch::Tensor& start) {
+    TORCH_CHECK(T.dim() == 4 && I.dim() == 4 && start.dim() == 3, "affine_scan_both: T [F,H,dk,dk], I [F,H,dv,dk], start [H,dv,dk]");
+    TORCH_CHECK(T.scalar_type() == torch::kFloat32 && I.scalar_type() == torch::kFloat32 && start.scalar_type() == torch::kFloat32, "fp32");
+    const int F = (int)T.size(0), H = (int)T.size(1);
+    TORCH_CHECK(T.size(2) == kScanD && T.size(3) == kScanD && I.size(2) == kScanD && I.size(3) == kScanD
+                && start.size(0) == H && start.size(1) == kScanD && start.size(2) == kScanD,
+                "affine_scan_both: d must be 128");
+    auto Tc = T.contiguous(), Ic = I.contiguous(), Sc = start.contiguous();
+    auto fwd = torch::empty_like(Ic), rev = torch::empty_like(Ic);
+    if (F == 0) return {fwd, rev};
+    const c10::cuda::CUDAGuard g(Tc.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid((unsigned)H, 2);
+    constexpr size_t kScanSmem = (size_t)(kScanD * kScanD + kScanKT * kScanD) * sizeof(float);   // 80 KB
+    static bool attr_set = false;
+    if (!attr_set) {
+        cudaFuncSetAttribute(affine_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kScanSmem);
+        attr_set = true;
+    }
+    affine_scan_kernel<<<grid, kScanThreads, kScanSmem, stream>>>(
+        Tc.data_ptr<float>(), Ic.data_ptr<float>(), Sc.data_ptr<float>(),
+        fwd.data_ptr<float>(), rev.data_ptr<float>(), F, H);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {fwd, rev};
 }
 
 torch::Tensor bf16_gemm_tn_f32(const torch::Tensor& ys, const torch::Tensor& xs) {

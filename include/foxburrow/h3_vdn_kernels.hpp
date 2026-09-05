@@ -9,6 +9,7 @@
 
 #include <torch/torch.h>
 #include <cstdint>
+#include <utility>
 
 namespace foxburrow::vdnk {
 
@@ -43,6 +44,18 @@ torch::Tensor gather_bridge(const torch::Tensor& prefix, const torch::Tensor& su
                             const torch::Tensor& text_state, const torch::Tensor& lo,
                             const torch::Tensor& hi, const torch::Tensor& lap,
                             c10::ScalarType out_dtype);
+
+// (I + A)^{-1} for a batch of SPD fp32 matrices [..., d, d], d == 128: one CTA
+// per matrix, in-place Gauss-Jordan in shared memory (no pivoting; every pivot
+// of I + PSD is >= 1).
+torch::Tensor spd_inverse_i_plus(const torch::Tensor& A);
+
+// Both affine scans of the delta-rule recurrence in ONE launch (one CTA per
+// head and direction):  fwd[f] = fwd[f-1] @ T[f] + I[f],  fwd[-1] = start
+//                        rev[f] = rev[f+1] @ T[f] + I[f],  rev[F]  = start
+//   T [F,H,dk,dk], I [F,H,dv,dk], start [H,dv,dk], all fp32, d = 128.
+std::pair<torch::Tensor, torch::Tensor>
+affine_scan_both(const torch::Tensor& T, const torch::Tensor& I, const torch::Tensor& start);
 
 // Batched Gram / cross product with bf16 inputs and fp32 accumulation AND
 // output (cublasGemmStridedBatchedEx, CUDA_R_16BF -> CUDA_R_32F):

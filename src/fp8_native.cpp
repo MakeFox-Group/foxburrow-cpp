@@ -1,6 +1,7 @@
 #include "foxburrow/fp8_native.hpp"
 
 #include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/fp8_quant.hpp"
 
 #include <ATen/BlasBackend.h>
 #include <ATen/ops/_scaled_mm_v2.h>
@@ -56,23 +57,15 @@ bool has_fp8_tensorcores(torch::Device device) {
 }
 
 QuantizedInput dynamic_quant_bf16_to_fp8(const at::Tensor& x_bf16) {
-    // Per-tensor activation quant. The libtorch _scaled_mm wants
-    // scale_a as either a scalar or a 1-D tensor matching M; per-tensor
-    // (single value) is the simplest path and works on every backend.
-    // Per-row would give slightly better accuracy on outlier rows but
-    // some libtorch backends only accept (1,) here — start with the
-    // universal path.
+    // Per-tensor activation quant on the FUSED device kernels (fp8_quant.cu:
+    // one abs-max reduction, one quantise pass, scale on device, no host
+    // sync). The eager spelling this replaced -- to(fp32), abs().amax(),
+    // divide, clamp, cast -- walked an fp32 copy of the activation five times:
+    // 5.5 ms for a [30k, 7168] bf16 input against the GEMM's own 3 ms.
     const int64_t K = x_bf16.size(-1);
-    auto x_flat = x_bf16.reshape({-1, K});             // (M, K) bf16
-    auto x_fp32 = x_flat.to(torch::kFloat32);           // (M, K) fp32
-
-    auto amax = x_fp32.abs().amax().clamp_min(1e-12);   // scalar
-    auto x_scale = (amax / kE4M3Max).reshape({1});      // (1,) fp32
-
-    auto x_normed = (x_fp32 / x_scale).clamp(-kE4M3Max, kE4M3Max);
-    auto x_fp8 = x_normed.to(c10::kFloat8_e4m3fn);      // (M, K) fp8
-
-    return { x_fp8, x_scale };
+    auto x_flat = x_bf16.reshape({-1, K}).contiguous();     // (M, K) bf16
+    auto q = quantize_dynamic(x_flat);
+    return { q.x_fp8, q.scale };
 }
 
 at::Tensor fp8_scaled_linear(const at::Tensor& x_bf16,

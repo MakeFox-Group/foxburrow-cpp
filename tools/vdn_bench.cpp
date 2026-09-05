@@ -15,6 +15,7 @@
 #include "foxburrow/h3_vdn.hpp"
 #include "foxburrow/sage_attention.hpp"
 #include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/h3_vdn_kernels.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/weight_source.hpp"
@@ -25,6 +26,7 @@
 #include <spdlog/spdlog.h>
 
 #include <cstdio>
+#include <chrono>
 #include <cstring>
 #include <string>
 
@@ -289,6 +291,70 @@ int main(int argc, char** argv) {
     bool sage = true;
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--check")) { run_checks(true); run_checks(false); return 0; }
+    for (int i = 1; i < argc; ++i)
+        if (!std::strcmp(argv[i], "--micro")) {
+            // Piece timings of the factor / scan stage at the 15 s geometry.
+            const int64_t Fi = 105, H = 56, d = 128;
+            auto dev = torch::Device(torch::kCUDA, 0);
+            auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+            auto X = torch::randn({Fi * H, 1144, d}, f32.dtype(torch::kBFloat16));
+            auto A = vdnk::bf16_gemm_tn_f32(X, X).view({Fi, H, d, d});
+            auto B = torch::randn({Fi, H, d, d}, f32);
+            auto alpha = torch::rand({Fi, H, d}, f32);
+            auto start = torch::zeros({H, d, d}, f32);
+            auto time = [&](const char* name, auto&& fn) {
+                for (int r = 0; r < 2; ++r) fn();
+                torch::cuda::synchronize();
+                auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < 10; ++r) fn();
+                torch::cuda::synchronize();
+                std::printf("%-28s %.3f ms\n", name,
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 10);
+            };
+            torch::Tensor inv;
+            time("spd_inverse_i_plus", [&] { inv = vdnk::spd_inverse_i_plus(A); });
+            time("cholesky+cholesky_inverse", [&] {
+                auto eye = torch::eye(d, f32).expand_as(A);
+                auto ch = torch::linalg_cholesky(A + eye); auto r = torch::cholesky_inverse(ch); });
+            torch::Tensor trans, inj;
+            time("trans = alpha*inv", [&] { trans = alpha.unsqueeze(-1) * inv; });
+            time("inj = B@inv (f32 bmm)", [&] { inj = torch::matmul(B, inv); });
+            time("affine_scan_both", [&] { auto r = vdnk::affine_scan_both(trans, inj, start); });
+            time("gram bf16_gemm_tn_f32", [&] { auto r = vdnk::bf16_gemm_tn_f32(X, X); });
+            // to_out_linear variants at 15 s: [30030, 7168] x [7168 -> 5376]
+            {
+                const int64_t M = 30030, K = 7168, N = 5376;
+                auto bf = f32.dtype(torch::kBFloat16);
+                auto x = torch::randn({M, K}, bf), w = torch::randn({N, K}, bf) * 0.02;
+                auto amax = w.to(torch::kFloat32).abs().max().clamp_min(1e-12);
+                auto w_scale = (amax / fp8::kE4M3Max).to(torch::kFloat32);
+                auto w_fp8 = (w.to(torch::kFloat32) / w_scale).to(torch::kFloat8_e4m3fn).contiguous();
+                time("to_out bf16 matmul", [&] { auto r = torch::matmul(x, w.t()); });
+                time("to_out fp8_scaled_linear", [&] { auto r = fp8::fp8_scaled_linear(x, w_fp8, w_scale, {}); });
+                time("  x dynamic quant only", [&] { auto q = fp8::dynamic_quant_bf16_to_fp8(x); });
+                auto q = fp8::dynamic_quant_bf16_to_fp8(x);
+                auto ws1 = w_scale.reshape({1});
+                time("  _scaled_mm fast_accum", [&] {
+                    auto r = at::_scaled_mm(q.x_fp8, w_fp8.t(), q.x_scale, ws1, std::nullopt, std::nullopt, torch::kBFloat16, true); });
+                time("  _scaled_mm slow_accum", [&] {
+                    auto r = at::_scaled_mm(q.x_fp8, w_fp8.t(), q.x_scale, ws1, std::nullopt, std::nullopt, torch::kBFloat16, false); });
+                // window kernel feed: [S,H,d] -> [1,H,S,d] transposes x3 + output back
+                auto qs = torch::randn({M + 1600, H, d}, bf);
+                time("3x [S,H,d]->[1,H,S,d] copy", [&] {
+                    auto a1 = qs.transpose(0, 1).unsqueeze(0).contiguous();
+                    auto a2 = qs.transpose(0, 1).unsqueeze(0).contiguous();
+                    auto a3 = qs.transpose(0, 1).unsqueeze(0).contiguous(); });
+                auto qT = qs.transpose(0, 1).unsqueeze(0).contiguous();
+                time("dense sage_attn_fp8 (S=31630)", [&] { auto r = sage_attn_fp8(qT, qT, qT); });
+                time("window kernel (F=105)", [&] {
+                    SageWindowSpec spec{1600, 286, 105, 5, 1};
+                    auto r = sage_attn_fp8_vdn_window(qT, qT, qT, spec); });
+            }
+            auto ref = torch::linalg_inv(A + torch::eye(d, f32));
+            std::printf("inverse err vs linalg_inv: max %.2e mean %.2e\n",
+                        (inv - ref).abs().max().item<double>(), (inv - ref).abs().mean().item<double>());
+            return 0;
+        }
     for (int i = 1; i + 1 < argc; ++i)
         if (!std::strcmp(argv[i], "--fp8check")) {
             // Real-weight fp8 quantisation error of to_out_linear, per block:

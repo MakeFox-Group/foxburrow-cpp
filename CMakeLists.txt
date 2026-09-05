@@ -546,6 +546,12 @@ target_compile_options(vmm_check PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
+# vdn_bench — micro-benchmark for the VDN hybrid attention branch (h3_vdn.hpp):
+# per-section CUDA-event timing of one block against the dense attention it
+# replaces, on synthetic tensors. Needs a GPU; not part of `all`.
+add_executable(vdn_bench EXCLUDE_FROM_ALL tools/vdn_bench.cpp)
+target_link_libraries(vdn_bench PRIVATE foxburrow_core spdlog::spdlog_header_only Threads::Threads)
+
 # st_roundtrip — acceptance for the safetensors writer, read back through the
 # tree's own reader. HOST-ONLY, default target, same reasoning as layout_check.
 add_executable(st_roundtrip tools/st_roundtrip.cpp)

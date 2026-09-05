@@ -56,11 +56,11 @@ bool sage_fp8_supported(const torch::Device& device)
     return cc >= 89;
 }
 
-torch::Tensor sage_attn_fp8(const torch::Tensor& q_in,
-                            const torch::Tensor& k_in,
-                            const torch::Tensor& v_in,
-                            bool   is_causal,
-                            double sm_scale_in)
+namespace {
+std::pair<torch::Tensor, torch::Tensor>
+sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
+               const torch::Tensor& v_in, bool is_causal, double sm_scale_in,
+               bool want_lse)
 {
     // HARDWARE GATE — must come before any kernel launch. See the header: an FP8
     // launch on a pre-Ada card is a sticky context fault that costs the whole GPU
@@ -72,8 +72,16 @@ torch::Tensor sage_attn_fp8(const torch::Tensor& q_in,
             spdlog::info("[cuda:{}] sage-attn: FP8 unsupported on this card "
                          "(needs sm_89+) — using bf16/fp16 SDPA instead", idx);
         }
-        return at::scaled_dot_product_attention(
-            q_in, k_in, v_in, /*attn_mask=*/{}, /*dropout_p=*/0.0, is_causal);
+        if (!want_lse)
+            return {at::scaled_dot_product_attention(
+                        q_in, k_in, v_in, /*attn_mask=*/{}, /*dropout_p=*/0.0, is_causal),
+                    torch::Tensor{}};
+        // The flash kernel exposes its logsumexp (natural log, [B,H,L] fp32).
+        auto r = at::_scaled_dot_product_flash_attention(
+            q_in.contiguous(), k_in.contiguous(), v_in.contiguous(),
+            /*dropout_p=*/0.0, is_causal, /*return_debug_mask=*/false,
+            sm_scale_in > 0.0 ? std::optional<double>(sm_scale_in) : std::nullopt);
+        return {std::get<0>(r), std::get<1>(r).to(torch::kFloat32)};
     }
 
     // The kernels require the calling thread's current CUDA device to be the tensors'
@@ -84,7 +92,7 @@ torch::Tensor sage_attn_fp8(const torch::Tensor& q_in,
     // HND layout: [B, H, L, D]. seq_dim=2, nh_dim=1.
     constexpr int kTensorLayout  = 1;   // HND
     constexpr int kQkQuantGran   = 2;   // per_warp
-    constexpr int kReturnLse     = 0;
+    const int     kReturnLse     = want_lse ? 1 : 0;
     const int     is_causal_i    = is_causal ? 1 : 0;
 
     // Kernels want a contiguous last dim; be defensive (RoPE/RMSNorm upstream may leave strides).
@@ -132,10 +140,42 @@ torch::Tensor sage_attn_fp8(const torch::Tensor& q_in,
 
     // ── Fused INT8-QK / FP8-PV attention (fp32+fp16 "++" accumulate) ─────────────
     auto o = torch::empty(q.sizes(), q.options());
-    qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf(
+    auto lse2 = qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf(
         q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale,
         kTensorLayout, is_causal_i, kQkQuantGran, sm_scale, kReturnLse);
-    return o;
+    // The kernel keeps its running max and sum in the LOG2 domain (it folds
+    // log2(e) into sm_scale and writes log2(d) + m); convert to natural log so
+    // callers can merge partials from any backend the same way.
+    torch::Tensor lse;
+    if (want_lse) lse = lse2 * static_cast<float>(M_LN2);
+    return {o, lse};
+}
+}  // namespace
+
+torch::Tensor sage_attn_fp8(const torch::Tensor& q, const torch::Tensor& k,
+                            const torch::Tensor& v, bool is_causal, double sm_scale)
+{
+    return sage_attn_impl(q, k, v, is_causal, sm_scale, /*want_lse=*/false).first;
+}
+
+std::pair<torch::Tensor, torch::Tensor>
+sage_attn_fp8_lse(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                  bool is_causal, double sm_scale)
+{
+    return sage_attn_impl(q, k, v, is_causal, sm_scale, /*want_lse=*/true);
+}
+
+torch::Tensor merge_attention_partials(const torch::Tensor& o1, const torch::Tensor& l1,
+                                       const torch::Tensor& o2, const torch::Tensor& l2)
+{
+    // o = o2 + (o1 - o2) * t, t = w1 / (w1 + w2) = sigmoid(l1 - l2): the blend
+    // weight is computed in fp32 on the small [B,H,L] tensors and the blend
+    // itself is ONE fused lerp over the big outputs in their own dtype. The
+    // rounding is one bf16 ulp of the result, the same class as the kernel's
+    // own output rounding; the fp32-promote-and-divide spelling walked the two
+    // ~0.9 GB outputs six times.
+    auto t = torch::sigmoid(l1 - l2).unsqueeze(-1).to(o1.scalar_type());   // [B,H,L,1]
+    return torch::lerp(o2, o1, t);
 }
 
 }  // namespace foxburrow

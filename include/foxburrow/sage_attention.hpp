@@ -49,4 +49,22 @@ torch::Tensor sage_attn_fp8(const torch::Tensor& q,
                             bool   is_causal = false,
                             double sm_scale  = 0.0);
 
+// The same attention, ALSO returning each query row's log-sum-exp of the scaled
+// scores in NATURAL-log units, [B, H, L] fp32. Two partial attentions of one
+// query over disjoint key sets (o1, l1) and (o2, l2) combine exactly as
+//   m = max(l1, l2);  w_i = exp(l_i - m);  o = (o1 w1 + o2 w2) / (w1 + w2)
+// which is what lets a windowed attention attend its global keys once for all
+// queries and its window keys per chunk (h3_vdn.cpp) instead of re-quantising
+// the globals with every chunk. Falls back to the flash SDPA on cards without
+// FP8, whose logsumexp is natural-log already.
+std::pair<torch::Tensor, torch::Tensor>
+sage_attn_fp8_lse(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                  bool is_causal = false, double sm_scale = 0.0);
+
+// Merge two partial attentions over disjoint key sets (see sage_attn_fp8_lse).
+// o1, o2 [B,H,L,D] (same dtype); l1, l2 [B,H,L] fp32 natural-log. Returns
+// [B,H,L,D] in o1's dtype.
+torch::Tensor merge_attention_partials(const torch::Tensor& o1, const torch::Tensor& l1,
+                                       const torch::Tensor& o2, const torch::Tensor& l2);
+
 }  // namespace foxburrow

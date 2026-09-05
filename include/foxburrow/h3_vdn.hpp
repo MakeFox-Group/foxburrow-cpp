@@ -77,6 +77,28 @@ struct H3VdnCtx {
     // in both directions. In our pack those are text, keyframe-conditioning and
     // audio, all before video_start.
     int64_t video_end() const { return video_start + num_frames * tokens_per_frame; }
+
+    // Section profiling ([minimax_h3] attn_profile). When on, the branch
+    // synchronises the device around each section and accumulates wall time
+    // here across every block and step; the pipeline logs the totals once per
+    // denoise. Synchronising distorts absolute time (no overlap), so read the
+    // numbers as attribution, not as a speed measurement.
+    bool   profile = false;
+    enum Section : int { kWindow = 0, kGate, kConvSp, kConvTm, kFeatures, kStats, kFactor, kScan,
+                         kGather, kReadout, kOutLinear,
+                         // window_softmax sub-sections (also counted in kWindow)
+                         kWinDense, kWinGlobal, kWinBatchPrep, kWinBatchAttn, kWinMerge, kWinEdge,
+                         kSections };
+    mutable double section_ms[kSections] = {};
+    static const char* section_name(int s) {
+        static const char* n[kSections] = {"window_softmax", "softmax_gate", "conv_spatial",
+                                           "conv_temporal", "features", "frame_stats",
+                                           "factor(chol)", "scans", "gather",
+                                           "readout+norm+gate", "to_out_linear",
+                                           " win:dense_rows", " win:global_pass", " win:batch_prep",
+                                           " win:batch_attn", " win:merge", " win:edge_chunks"};
+        return (s >= 0 && s < kSections) ? n[s] : "?";
+    }
 };
 
 H3VdnCtx* current_h3_vdn();

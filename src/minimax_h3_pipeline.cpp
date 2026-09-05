@@ -1925,6 +1925,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     vdn.tokens_per_frame = apf.frame_rows;
     vdn.grid_h           = geo.lat_h / cfg.patch_h;
     vdn.grid_w           = geo.lat_w / cfg.patch_w;
+    vdn.profile          = runtime_tuning().h3_attn_profile;   // section attribution
     if (runtime_tuning().h3_vdn && !vdn.enabled)
         spdlog::warn("[minimax-h3] vdn requested but this DiT carries no branch weights — dense attention");
     if (vdn.enabled)
@@ -2081,6 +2082,17 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         spdlog::info("[minimax-h3] fbcache: skipped {}/{} steps ({:.0f}% of the stack avoided)",
                      fb.skipped, fb.total_steps,
                      100.0 * fb.skipped / std::max(1, fb.total_steps));
+    if (vdn.enabled && vdn.profile) {
+        std::string parts;
+        double total = 0.0;
+        for (int s = 0; s < foxburrow::H3VdnCtx::kSections; ++s) {
+            if (s < foxburrow::H3VdnCtx::kWinDense) total += vdn.section_ms[s];   // sub-sections excluded
+            parts += fmt::format("{}{}={:.0f}ms", s ? " " : "",
+                                 foxburrow::H3VdnCtx::section_name(s), vdn.section_ms[s]);
+        }
+        spdlog::info("[minimax-h3] VDN profile (synchronised, all blocks x steps): total {:.0f}ms | {}",
+                     total, parts);
+    }
     // Sampling is the DiT's last use this job — release the handle on this
     // lane (see release_dit: the applied-LoRA record rides the copy, so
     // nothing is lost). The decode/encode tail and the whole inter-job window

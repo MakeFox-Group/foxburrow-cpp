@@ -26,6 +26,15 @@ void erase_index_if(Index& index, const std::string& key,
                     const std::shared_ptr<ModelEntry>& e) {
     if (auto jt = index.find(key); jt != index.end() && jt->second == e) index.erase(jt);
 }
+// Cross-map cleanup on a kind change: drop the OTHER map's row for this
+// lowered name only if it belongs to THIS PATH (a same-stem row for a
+// different live file must survive).
+template <class Index>
+void erase_same_path(Index& index, const std::string& key,
+                     const std::shared_ptr<ModelEntry>& e) {
+    if (auto jt = index.find(key); jt != index.end() && jt->second && jt->second->path == e->path)
+        index.erase(jt);
+}
 }  // namespace
 
 namespace {
@@ -1534,13 +1543,13 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             e->kind == ModelKind::LtxDiT ||
             e->kind == ModelKind::H3DiT) {
             ckpt_by_lname_[lname] = e;
-            lora_by_lname_.erase(lname);
+            erase_same_path(lora_by_lname_, lname, e);
         } else if (e->kind == ModelKind::LoRA) {
             lora_by_lname_[lname] = e;
-            ckpt_by_lname_.erase(lname);
+            erase_same_path(ckpt_by_lname_, lname, e);
         } else {
-            ckpt_by_lname_.erase(lname);
-            lora_by_lname_.erase(lname);
+            erase_same_path(ckpt_by_lname_, lname, e);
+            erase_same_path(lora_by_lname_, lname, e);
         }
         // Index by content fingerprint now that both hashes are known (used by
         // the on-demand metadata detail endpoint). All kinds indexed.

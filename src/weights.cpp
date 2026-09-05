@@ -243,6 +243,10 @@ struct SlabPacker {
         await_slab_();
         const std::size_t off = host.size();
         host.resize(off + n);
+        if (host.data() == nullptr) {   // ensure() failed (pinned AND malloc): take the direct path, don't memcpy into null
+            host.clear();
+            return false;
+        }
         std::memcpy(host.data() + off, src.data_ptr(), n);
         ents.push_back({dst.data_ptr(), off, n});
         stats.bytes_copied += n;
@@ -261,9 +265,12 @@ struct SlabPacker {
         PinnedStagingRing::instance().copy_h2d(
             scratch.data_ptr(), host.data(), host.size(), stream, device);
         auto* base = static_cast<std::uint8_t*>(scratch.data_ptr());
-        for (const auto& e : ents)
-            cudaMemcpyAsync(e.dst, base + e.off, e.n,
-                            cudaMemcpyDeviceToDevice, stream);
+        for (const auto& e : ents) {
+            const auto rc = cudaMemcpyAsync(e.dst, base + e.off, e.n,
+                                            cudaMemcpyDeviceToDevice, stream);
+            if (rc != cudaSuccess)   // a failed upload must fail the load, not report success
+                throw std::runtime_error(std::string("weights: slab scatter failed: ") + cudaGetErrorString(rc));
+        }
         // Mark when this slab's reads are over so the next reuse can wait for
         // exactly that, instead of racing the DMA (see slab_done above).
         if (!slab_done)

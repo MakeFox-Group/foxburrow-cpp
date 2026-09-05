@@ -973,6 +973,10 @@ struct VideoEncoderSession::Impl {
     bool initialized = false;
     bool eos_sent = false;
     bool finished = false;
+    // Whole-clip degenerate-output tripwire accumulators (evaluated in finish():
+    // per-submit() evaluation judged each 16-frame chunk on its own and failed a
+    // legitimately still chunk into a deterministic retry loop).
+    double tw_sum = 0.0, tw_sumsq = 0.0; double tw_n = 0.0; bool tw_nan = false; float tw_range = 1.0f;
 
     Impl(const VideoEncodeParams& params, int dev);
     ~Impl();
@@ -1381,25 +1385,18 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     // reduction over the frames tensor, on-GPU, ~ms.
     {
         const auto stats = src.to(torch::kFloat32);
-        const float f_mean = stats.mean().item<float>();
-        const float f_std  = stats.std().item<float>();
+        const double c_sum   = stats.sum().item<double>();
+        const double c_sumsq = (stats * stats).sum().item<double>();
+        const double c_n     = static_cast<double>(stats.numel());
         // Constant-clip threshold is RANGE-RELATIVE: uint8 frames span
         // 0-255, float frames 0-1 — a fixed cutoff would be 255x wrong on
         // one of them.
-        const float range = src.dtype() == torch::kUInt8 ? 255.0f : 1.0f;
-        spdlog::info("[video-stats] frames={} mean={:.4f} std={:.4f} "
-                     "range={}", count, f_mean, f_std, range);
-        if (std::isnan(f_mean) || f_std < 0.002f * range) {
-            spdlog::error("[tripwire] DEGENERATE VIDEO OUTPUT on cuda:{} — "
-                          "{} frames, mean={:.4f} std={:.6f}. NaN or constant "
-                          "clip; failing the encode so the job re-runs "
-                          "instead of shipping it.",
-                          device_index, count, f_mean, f_std);
-            throw std::runtime_error(
-                "degenerate video output (NaN or constant frames) — failing "
-                "the stage so the job re-runs instead of shipping a broken "
-                "clip");
-        }
+        tw_range = src.dtype() == torch::kUInt8 ? 255.0f : 1.0f;
+        if (std::isnan(c_sum)) tw_nan = true;
+        tw_sum += c_sum; tw_sumsq += c_sumsq; tw_n += c_n;
+        spdlog::info("[video-stats] chunk frames={} mean={:.4f} (clip so far {} samples)",
+                     count, c_n > 0 ? c_sum / c_n : 0.0, static_cast<long long>(tw_n));
+        // Evaluated over the WHOLE clip in finish(); see tw_* above.
     }
 
     const std::size_t elem_size = src.element_size();
@@ -1518,6 +1515,26 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
     if (finished) throw std::runtime_error("video_encoder: finish() called twice on the same session");
     if (!encoder || !muxer) throw std::runtime_error("video_encoder: finish() on a torn-down session");
     if (frame_index == 0) throw std::runtime_error("video_encoder: finish() with no frames submitted");
+
+    // OUTPUT TRIPWIRE, WITH TEETH (owner incident 2026-08-11: an all-green
+    // clip shipped to a real user at HTTP 200). A NaN mean is never a
+    // legitimate render; neither is a CONSTANT clip. Judged over the whole
+    // clip's accumulated moments, once, here.
+    if (tw_n > 0) {
+        const double mean = tw_sum / tw_n;
+        const double var  = std::max(0.0, tw_sumsq / tw_n - mean * mean);
+        const double sd   = std::sqrt(var);
+        spdlog::info("[video-stats] clip samples={} mean={:.4f} std={:.4f} range={}",
+                     static_cast<long long>(tw_n), mean, sd, tw_range);
+        if (tw_nan || std::isnan(mean) || sd < 0.002 * tw_range) {
+            spdlog::error("[tripwire] DEGENERATE VIDEO OUTPUT on cuda:{} — mean={:.4f} std={:.6f}. "
+                          "NaN or constant clip; failing the encode so the job re-runs instead of shipping it.",
+                          device_index, mean, sd);
+            throw std::runtime_error(
+                "degenerate video output (NaN or constant frames) — failing "
+                "the stage so the job re-runs instead of shipping a broken clip");
+        }
+    }
 
     std::vector<std::uint8_t> mp4;
     {

@@ -2754,11 +2754,15 @@ void Gpu::start_nvml_probe() {
                     }
                     free_cur = free_now;
                     const auto tnow = std::chrono::steady_clock::now();
-                    if (free_now < fb::kDriverFenceFloor &&
-                        (last_fence_warn.time_since_epoch().count() == 0 ||
-                         tnow - last_fence_warn >= std::chrono::seconds(60))) {
-                        last_fence_warn = tnow;
-                        spdlog::warn("[cuda:{}] FOREIGN FENCE PRESSURE: {} MiB free "
+                    if (free_now < fb::kDriverFenceFloor) {
+                        // The WARN is rate-limited; the rescue below is NOT --
+                        // nesting it inside the limiter made the emergency
+                        // give-back fire once a minute instead of every probe.
+                        const bool warn_now =
+                            last_fence_warn.time_since_epoch().count() == 0 ||
+                            tnow - last_fence_warn >= std::chrono::seconds(60);
+                        if (warn_now) last_fence_warn = tnow;
+                        if (warn_now) spdlog::warn("[cuda:{}] FOREIGN FENCE PRESSURE: {} MiB free "
                                      "outside managed memory (total {} MiB) even "
                                      "after trim. The next driver-side allocation — "
                                      "an NVENC session, context growth — will fail "

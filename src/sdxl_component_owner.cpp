@@ -1698,6 +1698,17 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
                                                 out_pixels,
                                                 /*allow_wait=*/false);
     }
+    // GRANT-SAFE SPAN, armed HERE -- the grant exists from this point, and the
+    // make_room below can throw. Constructed later (after make_room) it did
+    // not cover the exact throw its own comment said it closed.
+    struct GrantUnwind {
+        int device;
+        std::uint64_t id;
+        bool armed = true;
+        ~GrantUnwind() {
+            if (armed && id != 0) planner_shadow_release(device, id);
+        }
+    } grant_unwind{device_.index(), shadow_verdict.id};
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
     // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and
@@ -1772,21 +1783,10 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
         (void)fb::FbCudaAllocator::make_room(device_.index(), room);
 
     (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
-    // GRANT-SAFE SPAN. The book granted at planner_shadow_observe above; the
-    // grant is only releasable once stage_guard ADOPTS it below. Any throw
-    // between — the displaced-weights guard, an admission CUDA error — used
-    // to LEAK the grant, and the displaced guard made that frequent enough
-    // to fill the book: measured as the 21:00 stall, 28,437 MiB granted
-    // against a 30,208 MiB card with idle GPUs and every stage timing out
-    // its 120 s wait onto the legacy net. Release-on-unwind closes it.
-    struct GrantUnwind {
-        int device;
-        std::uint64_t id;
-        bool armed = true;
-        ~GrantUnwind() {
-            if (armed && id != 0) planner_shadow_release(device, id);
-        }
-    } grant_unwind{device_.index(), shadow_verdict.id};
+    // (grant_unwind, armed above right after the grant, covers everything from
+    // the shadow verdict to the adoption below: the book used to fill with
+    // leaked grants -- 28,437 MiB granted against a 30,208 MiB card -- when a
+    // throw landed between the two.)
     auto stage_guard = Gpus::instance().card(device_.index()).pin(stage_pins);
     // THE COLD-LOAD TWIN of the pin-by-name fix (run121 black render,
     // 2026-08-10 14:49:47): a freshly-loaded UNet's slot was REFILLED by a

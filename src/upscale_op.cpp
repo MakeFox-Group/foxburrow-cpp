@@ -87,9 +87,9 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     TenancyPins aux_resv;
     std::size_t budget = SIZE_MAX;
     int tile_size = params.tile_size_override;
-    {
-        Gpu& card = Gpus::instance().card(device.index());
-        const bool reg = device.is_cuda() && card.has_residency();
+    if (device.is_cuda()) {
+        Gpu& card = Gpus::instance().card(device.index());   // only for a CUDA device: card(-1) throws
+        const bool reg = card.has_residency();
         // SIZE AGAINST THE CEILING, DON'T EVICT AHEAD OF IT.
         //
         // The old shape summed the evictable tenants by hand, then called
@@ -105,8 +105,11 @@ UpscaleResult run_upscale(const UpscaleParams& params,
         // forward: pinning it makes its slot refuse refill, which the byte
         // reservation only ever approximated.
         if (reg) {
-            if (slot.registry_token != kNoTenant)
+            if (slot.registry_token != kNoTenant) {
                 aux_resv.adopt(card.cuda_index(), slot.registry_token);
+                if (!aux_resv.holds(slot.registry_token))   // the slot was displaced between get_slot and here
+                    throw std::runtime_error("CUDA out of memory: upscaler slot displaced before it could be pinned — retry [fb-class=byte-gate]");
+            }
             const std::size_t ceiling = card.max_available_bytes();
             budget = ceiling == SIZE_MAX
                 ? SIZE_MAX                                    // unconfigured → no tiling cap

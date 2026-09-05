@@ -1087,10 +1087,9 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // A stale dit_token_ is the same bug in the ledger: the pin taken before
         // sampling names a token that no longer exists, so the sampler believes
         // it is protected and is not.
-        if (dit_ && warm_dit.valid()) {
-            dit_token_ = warm_dit_token;
-            dit_mu_    = warm_dit.mutation_mu_ptr();
-        }
+        // (A re-adopt block for `dit_ && warm_dit.valid()` lived here inside
+        // `if (!dit_)`: unreachable by construction. The get()/publish path
+        // below adopts the live token and mutex.)
         const bool cached_resident =
             warm_dit.valid() && !warm_dit.as<LtxDiT>()->config().stream_blocks;
         const std::size_t dit_need =

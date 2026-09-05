@@ -218,7 +218,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             const auto adt = as.empty() ? l.A.scalar_type() : as[0].scalar_type();
             const auto bdt = bs.empty() ? l.B.scalar_type() : bs[0].scalar_type();
             as.push_back(l.A.to(adt));
-            bs.push_back(l.B.to(torch::kFloat32).mul_(l.scale).to(bdt));
+            bs.push_back(at::mul(l.B.to(torch::kFloat32), l.scale).to(bdt));   // never mul_ the caller's B in place
             if (l.bias_delta.defined()) {
                 LoraRec bias_only;
                 bias_only.bias_delta = std::move(l.bias_delta);
@@ -293,7 +293,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             // tensor-core path.
             out = foxburrow::nvfp4::nvfp4_w4a16_linear(
                 input, weight_fp4, weight_scale_plain,
-                weight_scale_2.to(torch::kFloat32).item<float>(), bias);
+                weight_scale_2_host_, bias);   // cached at adoption: .item() here was a device sync per layer per step
         } else if (nvfp4_gemm_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
             // Native NVFP4 GEMM. Weights stay PACKED at 4 bits, so a 12B encoder
             // is ~6 GiB resident rather than the ~24 GiB it would be dequantised
@@ -1477,6 +1477,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             adopt(weight_scale_plain, plain_scale);
             adopt(weight_scale_2,     global_scale);
         }
+        weight_scale_2_host_ = global_scale.to(torch::kFloat32).item<float>();   // once, here
         nvfp4_w4a16_ = true;
     }
 
@@ -1568,6 +1569,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     torch::Tensor weight_scale_plain;      // [N, K/16] e4m3, unswizzled
     bool nvfp4_w4a16_registered_ = false;
     bool nvfp4_w4a16_ = false;             // weight-only path (use_nvfp4_weight_only)
+    float weight_scale_2_host_ = 1.0f;     // global scale, host copy (forward must not sync)
 
     bool  nvfp4_registered_ = false;  // buffers registered once; reloads set_data
     bool  fp8_registered_   = false;  // same, for the fp8 path

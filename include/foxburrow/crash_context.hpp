@@ -236,8 +236,8 @@ inline void install_fatal_signal_handlers() {
     // and still die, which is strictly worse.
     //
     // SIGINT/SIGTERM are included so an operator-initiated stop is recorded with
-    // its sender pid — main() installs its own fast-exit handler for those AFTER
-    // this, so normal ctrl-c keeps the immediate-shutdown path.
+    // its sender pid; the handler then re-raises with the default disposition.
+    // (There is no separate fast-exit handler in main() any more.)
     for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGHUP, SIGQUIT,
                     SIGTERM, SIGINT, SIGXCPU, SIGXFSZ, SIGALRM,
                     SIGUSR1, SIGUSR2, SIGTRAP, SIGSYS})

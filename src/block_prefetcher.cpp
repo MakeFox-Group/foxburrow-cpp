@@ -521,6 +521,11 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
             // dtype, so the copy is RAM->VRAM with no file touch and no convert.
             const torch::Tensor* ht = host_->get(*mapped);
             if (!ht || !ht->defined()) continue;
+            if (ht->nbytes() != dst.nbytes()) {   // master/module mismatch: a device-side overrun otherwise
+                spdlog::warn("[prefetch] {}: host master {} B vs module {} B — skipped",
+                             *mapped, ht->nbytes(), dst.nbytes());
+                continue;
+            }
             const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
             PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ht->data_ptr(),
                                                    ht->nbytes(), stream.stream(),

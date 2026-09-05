@@ -34,8 +34,12 @@ public:
 
     // Get (loading on first use) the model for `name` on `device`.
     // Throws std::runtime_error if not found.
-    LoadedBiRefNet get(const std::string& name, torch::Device device,
-                       c10::ScalarType dtype = c10::kHalf);
+    // Returns the OWNING handle (the DeviceCopy's module pointer): the caller
+    // holds it across its forward so the ledger's unload hook sees a holder
+    // and DECLINES. Copying the struct out of a temporary DeviceCopy left the
+    // weights evictable for the whole bgremove forward.
+    std::shared_ptr<LoadedBiRefNet> get(const std::string& name, torch::Device device,
+                                        c10::ScalarType dtype = c10::kHalf);
 
     void pin_model(const std::string& name, torch::Device device);
     bool is_pinned(const std::string& name, torch::Device device) const;

@@ -974,6 +974,9 @@ void MinimaxH3DiTImpl::load(const WeightSource& f, const std::filesystem::path& 
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;
         } else if (we) {
+            if (we->dtype == "U8")   // same guard as the streamed loader's put_one
+                throw std::runtime_error("minimax-h3: " + wk + " is NVFP4-packed and this card has no "
+                                         "fp4 tensor cores; loading it as bf16 would render noise");
             put(l->weight, wk, force);
         } else {
             ++missing;
@@ -1625,6 +1628,12 @@ void MinimaxH3DiTImpl::load_block(int i) {
             l->weight_scale_host = sc8;
             l->use_prequantized_fp8();
         } else if (we) {
+            // Packed NVFP4 (U8) on a card without fp4 tensor cores: the plain
+            // path would reinterpret nibble pairs as bf16 -- loads clean,
+            // renders noise. Refuse loudly instead (h3 policy: fp4 cards only).
+            if (we->dtype == "U8")
+                throw std::runtime_error("minimax-h3: " + base + " is NVFP4-packed and this card has no "
+                                         "fp4 tensor cores; dequantised H3 streaming is not supported");
             l->weight.set_data(f.materialize(base + ".weight").to(dtype_).to(device_));
         }
     };

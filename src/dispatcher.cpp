@@ -1031,9 +1031,9 @@ Pipeline* ensure_pipeline(WorkerT* w,
                                         : 6ull * 1024 * 1024 * 1024;   // unknown → assume big
 
         auto room = [&]() -> std::size_t {
-            return card_for_device(w->device).available_bytes();
+            return w->device.is_cuda() ? card_for_device(w->device).available_bytes() : std::size_t{0};
         };
-        auto have_room = [&]() { return card_for_device(w->device).has_residency() && room() >= need; };
+        auto have_room = [&]() { return w->device.is_cuda() && card_for_device(w->device).has_residency() && room() >= need; };
 
         // Candidates: every OTHER family's pipeline plus, as one unit, the SDXL
         // map (only when switching away from SDXL). Coldest first.
@@ -1206,8 +1206,8 @@ Pipeline* ensure_pipeline(WorkerT* w,
                                   w->index, cold.size(), checkpoint_label);
                     break;
                 }
-                const std::size_t avail = card_for_device(w->device).available_bytes();
-                if (card_for_device(w->device).has_residency() && avail >= kSetBytes) {
+                const std::size_t avail = w->device.is_cuda() ? card_for_device(w->device).available_bytes() : 0;
+                if (w->device.is_cuda() && card_for_device(w->device).has_residency() && avail >= kSetBytes) {
                     spdlog::debug("worker[{}]: keeping idle SDXL pipeline '{}' — "
                                   "{:.0f} MiB available covers the incoming {:.0f} MiB set",
                                   w->index, stem, avail / (1024.0 * 1024.0),
@@ -3157,7 +3157,7 @@ Dispatcher::residency_of(const std::string& model_id) const
     out.reserve(workers_.size());
     for (std::size_t i = 0; i < workers_.size(); ++i) {
         const auto& w = workers_[i];
-        if (!card_for_device(w->device).has_residency()) continue;
+        if (!w->device.is_cuda() || !card_for_device(w->device).has_residency()) continue;
         std::size_t total_bytes = 0;
         double      best_idle   = std::numeric_limits<double>::infinity();
         bool        any_pinned  = false;

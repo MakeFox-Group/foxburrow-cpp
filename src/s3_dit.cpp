@@ -96,8 +96,12 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
         }
     } _lora_timer;
     // Build a name -> tensor lookup on the block once.
+    // named_parameters() returns a TEMPORARY OrderedDict; pointers into it
+    // dangle the moment the range-for's temporary dies (use-after-free on
+    // every Z-Image LoRA apply). Hold the dict for the function's life.
+    auto block_param_dict = block.named_parameters(/*recurse=*/true);
     std::unordered_map<std::string, torch::Tensor*> block_params;
-    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
+    for (auto& kv : block_param_dict) {
         if (kv.value().defined() && kv.value().numel() > 0) {
             block_params.emplace(kv.key(), &kv.value());
         }

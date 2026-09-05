@@ -1070,8 +1070,8 @@ static bool bake_module_into(
     const std::int64_t numel = running.numel();
     bool touched = false;
     for (const auto& [lf, ls] : stack) {
+                    if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
                     const WeightSource lsrc(*lf);
-        if (!lf) continue;
         if (is_wt) {
             for (int ci = 0; ci < nc; ++ci) {
                 // Plain-lora fast path (no full-delta alloc); else generic delta.
@@ -1582,8 +1582,8 @@ static Weights bake_clip_g_component(
                     const std::string infix = clip_g_te2_infix(mod, qkv[qi]);
                     if (infix.empty()) break;
                     for (const auto& [lf, ls] : stack) {
+                    if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
                     const WeightSource lsrc(*lf);
-                        if (!lf) continue;
                         for (const auto& c : clip_g_te2_cands(infix)) {
                             foxburrow::nn::LinearImpl::LoraRec rec;
                             auto slice = (running.defined() ? running : t0)
@@ -1603,8 +1603,8 @@ static Weights bake_clip_g_component(
                 const std::string infix = clip_g_te2_infix(mod, nullptr);
                 if (!infix.empty())
                     for (const auto& [lf, ls] : stack) {
+                    if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
                     const WeightSource lsrc(*lf);
-                        if (!lf) continue;
                         for (const auto& c : clip_g_te2_cands(infix)) {
                             foxburrow::nn::LinearImpl::LoraRec rec;
                             if (reconstruct_lora(lsrc, c, running.defined() ? running : t0, ls,
@@ -1619,8 +1619,8 @@ static Weights bake_clip_g_component(
                 const std::string infix = clip_g_te2_infix(mod, nullptr);
                 if (!infix.empty())
                     for (const auto& [lf, ls] : stack) {
+                    if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
                     const WeightSource lsrc(*lf);
-                        if (!lf) continue;
                         for (const auto& c : clip_g_te2_cands(infix)) {
                             if (lsrc.get(c + ".w_norm")) {
                                 auto D = lsrc.materialize(c + ".w_norm").to(torch::kFloat32);
@@ -1634,8 +1634,8 @@ static Weights bake_clip_g_component(
                 const std::string infix = clip_g_te2_infix(mod, nullptr);
                 if (!infix.empty())
                     for (const auto& [lf, ls] : stack) {
+                    if (!lf) continue;   // BEFORE the deref (the guard was inert one line below it)
                     const WeightSource lsrc(*lf);
-                        if (!lf) continue;
                         for (const auto& c : clip_g_te2_cands(infix)) {
                             if (lsrc.get(c + ".b_norm")) {
                                 auto b = lsrc.materialize(c + ".b_norm").to(torch::kFloat32).flatten();

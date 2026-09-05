@@ -855,10 +855,11 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         spdlog::info("sdxl: using upstream-encoded prompts (pos_chunks={}, neg_chunks={})",
                      pre->pos_chunks, pre->neg_chunks);
     }
-    // Convenience refs for the regional path (forbidden when can_use_pre
-    // is true, so dereferencing the null ptrs is unreachable there).
-    CLIPLEncoder& clip_l = *clip_l_ptr;
-    CLIPGEncoder& clip_g = *clip_g_ptr;
+    // Accessors for the regional path (forbidden when can_use_pre is true):
+    // binding references through the null pointers on the fast path was UB
+    // executed on the common path, so dereference lazily instead.
+    // (uses below dereference clip_l_ptr / clip_g_ptr directly, inside the
+    // branches that already require !can_use_pre)
 
     // Regional prompting (sd-webui-regional-prompter syntax: ADDCOMM /
     // ADDCOL / ADDROW / ADDBASE). If the positive prompt contains any of
@@ -916,7 +917,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // Encode every distinct text once (base + hires share the cache).
         std::unordered_map<std::string, EncodedSide> cache;
         auto touch = [&](const std::string& t) {
-            if (!cache.count(t)) cache.emplace(t, encode_prompt(clip_l, clip_g, bpe, t, device));
+            if (!cache.count(t)) cache.emplace(t, encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, t, device));
         };
         for (auto& e : neg_sched0) touch(e.text);
         for (auto& ps : pos_sched0) for (auto& e : ps) touch(e.text);
@@ -926,7 +927,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         // Pad all to a common chunk count BEFORE wiring (so copies are padded).
         int target = 0;
         for (auto& kv : cache) target = std::max(target, kv.second.num_chunks);
-        for (auto& kv : cache) pad_encoded_to(kv.second, target, clip_l, clip_g, bpe, device);
+        for (auto& kv : cache) pad_encoded_to(kv.second, target, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
 
         // EVERY cache entry can be swapped in by the step schedule (build_neg /
         // build_pos below wire them into adv_neg/adv_pos), so checking only the
@@ -981,9 +982,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             neg.pooled     = pre->neg_pooled.to(device, dtype);
             neg.num_chunks = pre->neg_chunks;
         } else {
-            pos = encode_prompt(clip_l, clip_g, bpe, req.positive_prompt, device);
-            neg = encode_prompt(clip_l, clip_g, bpe, req.negative_prompt, device);
-            align_chunk_counts(pos, neg, clip_l, clip_g, bpe, device);
+            pos = encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, req.positive_prompt, device);
+            neg = encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, req.negative_prompt, device);
+            align_chunk_counts(pos, neg, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
         }
     }
     // Don't unload here — keep CLIPs warm for the next request. ensure_vram_for
@@ -1002,7 +1003,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         region_pos_sides.reserve(rp_parsed.regions.size());
         for (const auto& r : rp_parsed.regions) {
             region_pos_sides.push_back(
-                encode_prompt(clip_l, clip_g, bpe, r.prompt, device));
+                encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, r.prompt, device));
         }
         // ADDBASE: parse_regional_prompt strips the text before ADDBASE out of
         // the body and parks it in base_prompt. Nothing here used to read it,
@@ -1013,7 +1014,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         EncodedSide base_side;
         const bool have_base = !rp_parsed.base_prompt.empty();
         if (have_base)
-            base_side = encode_prompt(clip_l, clip_g, bpe,
+            base_side = encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe,
                                       rp_parsed.base_prompt, device);
 
         // Align all positive regions to the same chunk count. The base layer
@@ -1025,9 +1026,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         if (have_base)
             max_pos_chunks = std::max(max_pos_chunks, base_side.num_chunks);
         for (auto& s : region_pos_sides)
-            pad_encoded_to(s, max_pos_chunks, clip_l, clip_g, bpe, device);
+            pad_encoded_to(s, max_pos_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
         if (have_base) {
-            pad_encoded_to(base_side, max_pos_chunks, clip_l, clip_g, bpe, device);
+            pad_encoded_to(base_side, max_pos_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
             base_embeds_stack = base_side.sequence.to(dtype);   // [1, 77*chunks, 2048]
         }
         std::vector<torch::Tensor> seq_pieces;
@@ -1038,13 +1039,13 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             region_neg_sides.reserve(rp_parsed.regions.size());
             for (const auto& r : rp_parsed.regions) {
                 region_neg_sides.push_back(
-                    encode_prompt(clip_l, clip_g, bpe, r.negative, device));
+                    encode_prompt((*clip_l_ptr), (*clip_g_ptr), bpe, r.negative, device));
             }
             int max_neg_chunks = 0;
             for (const auto& s : region_neg_sides)
                 max_neg_chunks = std::max(max_neg_chunks, s.num_chunks);
             for (auto& s : region_neg_sides)
-                pad_encoded_to(s, max_neg_chunks, clip_l, clip_g, bpe, device);
+                pad_encoded_to(s, max_neg_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
             std::vector<torch::Tensor> neg_pieces;
             for (auto& s : region_neg_sides) neg_pieces.push_back(s.sequence);
             uncond_region_embeds_stack = torch::cat(neg_pieces, /*dim=*/0).to(dtype);
@@ -1107,9 +1108,9 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         int target_chunks = neg.num_chunks;
         for (auto& s : region_pos_sides) target_chunks = std::max(target_chunks, s.num_chunks);
         for (auto& s : region_neg_sides) target_chunks = std::max(target_chunks, s.num_chunks);
-        pad_encoded_to(neg, target_chunks, clip_l, clip_g, bpe, device);
-        for (auto& s : region_pos_sides) pad_encoded_to(s, target_chunks, clip_l, clip_g, bpe, device);
-        for (auto& s : region_neg_sides) pad_encoded_to(s, target_chunks, clip_l, clip_g, bpe, device);
+        pad_encoded_to(neg, target_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
+        for (auto& s : region_pos_sides) pad_encoded_to(s, target_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
+        for (auto& s : region_neg_sides) pad_encoded_to(s, target_chunks, (*clip_l_ptr), (*clip_g_ptr), bpe, device);
 
         latent_context_batches.reserve(rp_parsed.regions.size());
         latent_added_cond_batches.reserve(rp_parsed.regions.size());

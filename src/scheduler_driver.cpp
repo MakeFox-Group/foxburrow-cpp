@@ -1785,7 +1785,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             }
             // R2 TERMINAL for the accept path: every card refused. If ANY
             // refusal was CAPACITY-shaped (an exclusion — occupancy a torch
-            // can free), torch the cheapest such card and re-accept. Pure
+            // can free), torch the cheapest such card and re-accept. NOTE:
+            // co_resident_admit never classifies a refusal as `capacity`
+            // today (headroom / max_parallel only), so this block is INERT
+            // until it does; every all-card refusal currently reassigns. Pure
             // max_parallel refusals are the operator's own INI concurrency
             // policy and keep the reassign (carve-out pending the owner's
             // ruling; extending the terminal to caps is a three-line change).

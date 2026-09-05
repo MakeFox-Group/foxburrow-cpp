@@ -125,12 +125,9 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
         }
         std::lock_guard<std::mutex> tag_lock(ds->fwd_mu);
 
-        // Block a concurrent full-card defrag teardown for the duration of this
-        // forward. The WS tagger runs on the asio pool — foreign to the GpuRunner
-        // thread that drives teardown — so without this the controller could free
-        // modules under a live forward (cross-thread UAF). Shared-locks the
-        // registry's frag_quiesce_mu + bumps foreign_aux_inflight; the controller
-        // takes the exclusive lock and checks the counter before tearing down.
+        // Mark this forward as foreign-in-flight so a concurrent full-card defrag
+        // teardown declines while it runs (the WS tagger runs on the asio pool,
+        // not the GpuRunner thread that drives teardown).
         Gpu::ForeignScope aux_scope(Gpus::instance().card(device.index()));
 
         const bool want_measure = !ds->ws_set.load(std::memory_order_relaxed);
@@ -256,7 +253,7 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
         // evict + retry machinery that never existed): an OOM propagates to the
         // runner's ladder like every other stage.
         auto run = [&]() -> torch::Tensor {
-            auto outs = loaded.model->forward(inp);
+            auto outs = loaded->model->forward(inp);
             if (device.is_cuda()) {
                 c10::cuda::CUDAGuard g(device);
                 at::cuda::getCurrentCUDAStream(device.index()).synchronize();

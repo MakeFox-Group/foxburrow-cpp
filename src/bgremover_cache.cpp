@@ -209,7 +209,7 @@ std::vector<std::string> BgremoverCache::available_names() const {
     return {uniq.begin(), uniq.end()};
 }
 
-LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device,
+std::shared_ptr<LoadedBiRefNet> BgremoverCache::get(const std::string& name, torch::Device device,
                                    c10::ScalarType dtype)
 {
     // Snapshot the discovery dirs for this load (the producer runs out of our
@@ -256,7 +256,7 @@ LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device
     // into the master's map, and an eviction can erase that node the instant on()
     // releases its lock. Taking the DeviceCopy first keeps the module alive across
     // the read.
-    return master->copy_on(gpu).as<LoadedBiRefNet>();
+    return master->copy_on(gpu).ptr_as<LoadedBiRefNet>();   // owning: see the header
 }
 
 // ---------- Residency + pinning ----------

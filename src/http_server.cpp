@@ -1617,10 +1617,14 @@ void ws_handle_submit(WSSession& session,
     // "wont_fit" so the bot re-routes to a burrow with a bigger GPU.
     if (admit_kind == "generate") {
         const auto pl = dispatcher.pixel_limits();
-        const double up = std::max(1.0, static_cast<double>(
-            get_or<float>(q, "hires_upscale", 1.0f)));
-        const long w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
-        const long h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
+        double up = 1.0; long w = 0, h = 0;
+        try {   // a malformed numeric here was swallowed by the frame catch-all: no reply at all
+            up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
+            w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
+            h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
+        } catch (const std::exception& e) {
+            return err("bad_params", e.what());
+        }
         const std::size_t want_px = (w > 0 && h > 0)
             ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
         const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels
@@ -1994,10 +1998,14 @@ void ws_handle_claim(WSSession& session,
     // false-rejects, while the feasibility predicate stays authoritative.
     if (kind_str == "generate" || kind_str == "img2img") {
         const auto pl = dispatcher.pixel_limits();
-        const double up = std::max(1.0, static_cast<double>(
-            get_or<float>(q, "hires_upscale", 1.0f)));
-        const long w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
-        const long h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
+        double up = 1.0; long w = 0, h = 0;
+        try {   // a malformed numeric here was swallowed by the frame catch-all: no reply at all
+            up = std::max(1.0, static_cast<double>(get_or<float>(q, "hires_upscale", 1.0f)));
+            w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
+            h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
+        } catch (const std::exception& e) {
+            return err("bad_params", e.what());
+        }
         const double want_px = (w > 0 && h > 0)
             ? static_cast<double>(w) * static_cast<double>(h) : 0.0;
         const double limit = (up > 1.0) ? static_cast<double>(pl.generate_hires_pixels)
@@ -5116,9 +5124,9 @@ void handle_one_request(
                                 http::response<http::string_body> r{
                                     http::status::bad_request, req.version()};
                                 r.set(http::field::content_type, "application/json");
-                                r.body() = nlohmann::json{
+                                r.body() = json_dump(nlohmann::json{
                                     {"error", *why},
-                                    {"code", "model_not_ready"}}.dump();
+                                    {"code", "model_not_ready"}});   // *why embeds the model/LoRA name
                                 r.prepare_payload();
                                 http::write(socket, r, ec);
                                 if (ec || !req.keep_alive()) break;

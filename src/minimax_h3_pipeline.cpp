@@ -966,7 +966,12 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // which exists for the dense attention workspace. Scaling it too declared
     // 16832 MiB for a 15 s clip (5343 MiB of branch x 1.315) and streamed the
     // DiT, paying the branch's whole speed win back in weight traffic.
-    const std::size_t act_vdn_extra = runtime_tuning().h3_vdn
+    // Charged only when the branch will actually run for THIS job (the same
+    // predicate the denoise uses): the switch alone over-declared short clips
+    // and streamed their DiT for a branch that never executed.
+    const bool vdn_runs = runtime_tuning().h3_vdn && geo_for_fit.lat_t > 2
+        && geo_for_fit.lat_t >= runtime_tuning().h3_vdn_min_frames;
+    const std::size_t act_vdn_extra = vdn_runs
         ? cfg_for_fit.activation_bytes(static_cast<std::int64_t>(act_rows), elem_b,
                                        runtime_tuning().h3_sage, /*vdn=*/true, geo_for_fit.lat_t) - act_seed
         : 0;
@@ -1059,9 +1064,13 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         // The resident remainder is the file minus the streamed span, plus the
         // prefetch window. Estimated rather than measured because the module
         // does not exist yet; it only has to be closer than "all of it".
-        const std::size_t file_bytes = ds->sum_bytes_with_prefix("");
+        // THE SAME x4 THE OTHER TWO AUTHORITIES APPLY (h3_measured_keep_bytes,
+        // H3DitSampleStage::expected_vram_cost): without fp4 tensor cores the
+        // packed checkpoint dequantises to bf16 on load, resident and streamed.
+        const std::size_t dq_mul = foxburrow::nvfp4::has_nvfp4_tensorcores(device_) ? 1 : 4;
+        const std::size_t file_bytes = ds->sum_bytes_with_prefix("") * dq_mul;
         dit_weight_bytes_ = file_bytes;
-        const std::size_t blocks_bytes = ds->sum_bytes_with_prefix("blocks.");
+        const std::size_t blocks_bytes = ds->sum_bytes_with_prefix("blocks.") * dq_mul;
         // VDN branch weights are resident alongside the DiT whether or not the
         // blocks stream (h3_vdn_resident_bytes: sized from the files' headers).
         const std::size_t vdn_w = runtime_tuning().h3_vdn

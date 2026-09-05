@@ -3300,8 +3300,12 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     // died with the context. Answer HANDLED so the caller never routes the
     // address to a band or double-frees it via cudaFree. Non-arena addresses
     // keep their normal answer (false → the caller's stock path decides).
+    // Ownership is the SPACE's (all VA chunks, the whole va_multiple x budget
+    // reservation), not span_ — span_ is only the first window's budget-
+    // sized prefix, so the old range test answered "not ours" for ~3/4 of
+    // the reservation (round-6 audit). VmmSpace::abandon keeps chunks_.
     if (abandoned_.load(std::memory_order_acquire))
-        return base >= span_.base && base < span_.end();
+        return space_.owns(base);
     // P6 binding v2: heap-served addresses take the SAME path as band
     // blocks from here — the cross-stream defer decision below parks them
     // behind stream events exactly like everything else, and both the

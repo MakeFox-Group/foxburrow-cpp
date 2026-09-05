@@ -883,8 +883,28 @@ void MinimaxH3Pipeline::unload_text() {
     if (runtime_tuning().h3_stream_text_encoder
         || runtime_tuning().stream_always("h3_dit"))
         return;
-    if (text_payload_ != ComponentPayloadHash{})
-        h3_text_cache().drop(text_payload_, device_, dtype_);
+    // DROP THE BUNDLE'S ENTRY, NOT ONLY THE LANE'S MEMORY (round-6 audit).
+    // Pipelines are per LANE and the H3 DAG hops lanes: text_payload_ is set
+    // only by load_text() on the lane that ran text_encode, so when
+    // dit_sample lands on a sibling lane its release_for_dit_sample() found
+    // an empty (or stale — the TE is a per-request override, bf16 vs
+    // int8_convrot) payload and dropped nothing. The 15-26 GiB encoder then
+    // sat resident through the DiT reserve: hot-vetoed (idle < 5 s), the
+    // torch gate read the shortfall as unreachable, and the job bounced —
+    // the 04:27:01 sequence release_for_dit_sample's header describes.
+    // bundle_ is set on every stage by prepare_pipeline_for_generate with
+    // the same override resolution load_text uses, so derive the payload
+    // exactly as the loader does; drop() is idempotent (an absent entry is
+    // a no-op) and holder-safe (declines while a lane still holds it).
+    {
+        const ModelSource ts = bundle_.text_encoder ? bundle_.text_encoder
+                                                    : ModelSource(h3_text_path());
+        const auto want = payload_hash_of(content_tag(ts.path()) + ":h3_text");
+        h3_text_cache().drop(want, device_, dtype_);
+        if (text_payload_ != ComponentPayloadHash{} && text_payload_ != want)
+            h3_text_cache().drop(text_payload_, device_, dtype_);   // stale lane memory
+        text_payload_ = ComponentPayloadHash{};
+    }
 
     // PROVE IT CAME BACK -- but ask the ARENA, not the driver.
     //
@@ -1417,8 +1437,15 @@ void MinimaxH3Pipeline::unload_dit() {
     dit_token_ = kNoTenant;
     dit_ = MinimaxH3DiT{nullptr};
     dit_sig_.reset();
-    if (dit_payload_ != ComponentPayloadHash{})
-        h3_dit_cache().drop(dit_payload_, device_, dtype_);
+    // Bundle-derived payload, not only this lane's memory — see unload_text.
+    {
+        const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(h3_dit_path());
+        const auto want = payload_hash_of(content_tag(ds.path()) + ":h3_dit");
+        h3_dit_cache().drop(want, device_, dtype_);
+        if (dit_payload_ != ComponentPayloadHash{} && dit_payload_ != want)
+            h3_dit_cache().drop(dit_payload_, device_, dtype_);
+        dit_payload_ = ComponentPayloadHash{};
+    }
 }
 
 void MinimaxH3Pipeline::release_dit() {
@@ -1510,8 +1537,15 @@ void MinimaxH3Pipeline::unload_vvae() {
     // evicted while the driver still holds every byte.
     vvae_token_ = kNoTenant;
     vvae_ = MinimaxH3VideoVAE{nullptr};
-    if (vvae_payload_ != ComponentPayloadHash{})
-        h3_vvae_cache().drop(vvae_payload_, device_, dtype_);
+    // Bundle-derived payload, not only this lane's memory — see unload_text.
+    {
+        const ModelSource vs = bundle_.vae ? bundle_.vae : ModelSource(h3_video_vae_path());
+        const auto want = payload_hash_of(content_tag(vs.path()) + ":h3_vvae");
+        h3_vvae_cache().drop(want, device_, dtype_);
+        if (vvae_payload_ != ComponentPayloadHash{} && vvae_payload_ != want)
+            h3_vvae_cache().drop(vvae_payload_, device_, dtype_);
+        vvae_payload_ = ComponentPayloadHash{};
+    }
 }
 
 MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
@@ -1565,8 +1599,16 @@ void MinimaxH3Pipeline::unload_avae() {
     // evicted while the driver still holds every byte.
     avae_token_ = kNoTenant;
     avae_ = MinimaxH3AudioVAE{nullptr};
-    if (avae_payload_ != ComponentPayloadHash{})
-        h3_avae_cache().drop(avae_payload_, device_, dtype_);
+    // Bundle-derived payload, not only this lane's memory — see unload_text.
+    {
+        const ModelSource as = bundle_.audio_vae ? bundle_.audio_vae
+                                                 : ModelSource(h3_audio_vae_path());
+        const auto want = payload_hash_of(content_tag(as.path()) + ":h3_avae");
+        h3_avae_cache().drop(want, device_, dtype_);
+        if (avae_payload_ != ComponentPayloadHash{} && avae_payload_ != want)
+            h3_avae_cache().drop(avae_payload_, device_, dtype_);
+        avae_payload_ = ComponentPayloadHash{};
+    }
 }
 
 // ---- stages ---------------------------------------------------------------

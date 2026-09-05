@@ -623,8 +623,20 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         // target — it has been masked out of capacity for a reason (audit MED).
         if (w->health.load(std::memory_order_relaxed)
                 == Worker::Health::Quarantined) continue;
-        if (!required_capability.empty() &&
-            !gpu_has_capability(w->gpu, required_capability)) continue;
+        // capabilities_derived is rewritten (std::set copy-assign) by the
+        // registry-settle writer under unique_lock(gpu_mu) — every other
+        // reader in this file takes the shared lock, and this one, reached
+        // from the GPU runner thread mid-generate (VAE handoff / hires
+        // upscaler aux finders), was missed (round-6). Scoped to the test
+        // only: never held across free_on()/arena reads (lock order).
+        if (!required_capability.empty()) {
+            bool ok;
+            {
+                std::shared_lock lk(w->gpu_mu);
+                ok = gpu_has_capability(w->gpu, required_capability);
+            }
+            if (!ok) continue;
+        }
 
         // Guard the index: a stale/out-of-range worker must not throw on the
         // dispatch path — skip the candidate (audit LOW). A cpu-lane worker

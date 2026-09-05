@@ -208,6 +208,20 @@ private:
     std::uint64_t      block_seq_ = 0;
     std::optional<at::cuda::CUDAStream> copy_stream_;  // lazy: needs a CUDA context
     std::deque<at::cuda::CUDAEvent> events_;  // FIFO of in-flight loads
+    // COMPUTE -> COPY FENCE (round-6 audit). The ring has D+1 entries and
+    // prefetch(i+D) lands in the entry forward(i-1) reads. The only ordering
+    // was HOST order: the copy stream is free-running while the compute
+    // stream is serial, so whenever compute per block exceeded copy per
+    // block for a few blocks (high-res attention, a peer lane's SM
+    // contention) the copy stream ran > D blocks ahead and overwrote weights
+    // still being read — torn blocks, NaN/black frames at HTTP 200, healed
+    // by any host sync (the "correct with probes on, NaN with them off"
+    // symptom). wait_for_next() records this on the compute stream AFTER
+    // the compute stream has been ordered behind the block it is about to
+    // run; prefetch() makes the copy stream wait on it before it touches
+    // storage. Also covers the pre-prime loop at each group start (the
+    // previous group's last forwards are what the event stands behind).
+    std::optional<at::cuda::CUDAEvent> last_compute_ev_;
 };
 
 }  // namespace foxburrow

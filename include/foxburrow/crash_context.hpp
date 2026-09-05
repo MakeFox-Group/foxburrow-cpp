@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <execinfo.h>
 #include <fcntl.h>            // open() for the crash log
+#include <poll.h>             // poll(): async-signal-safe bounded park
 
 namespace foxburrow::crash {
 
@@ -144,7 +145,17 @@ inline void utoa_hex(unsigned long v, char* out, std::size_t cap) {
 
 inline void fatal_signal_handler(int sig, siginfo_t* info, void*) {
     static std::atomic<bool> in_handler{false};
-    if (in_handler.exchange(true)) _exit(128 + sig);   // never recurse
+    if (in_handler.exchange(true)) {
+        // A SECOND fatal signal on ANOTHER thread (a multi-lane cascade on
+        // one poisoned context) used to _exit here at once, truncating the
+        // first thread's report mid-write — the same truncation race the
+        // set_terminate handler parks for (main.cpp). Park bounded, then
+        // exit; the first thread's re-raise with SIG_DFL normally tears the
+        // process down long before. poll(2) is async-signal-safe (nanosleep
+        // is not listed in signal-safety(7) on this system).
+        for (int i = 0; i < 10000; ++i) ::poll(nullptr, 0, 1);
+        _exit(128 + sig);
+    }
 
     raw(STDERR_FILENO, "\n================ FATAL: foxburrowd died ================\n");
     raw(STDERR_FILENO, "signal: ");
@@ -210,8 +221,16 @@ inline void install_fatal_signal_handlers() {
 
     struct sigaction sa{};
     sa.sa_sigaction = fatal_signal_handler;
-    sa.sa_flags     = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
-    ::sigemptyset(&sa.sa_mask);
+    // NO SA_RESETHAND (round-6 audit): with it, thread A's SIGSEGV reset the
+    // disposition to SIG_DFL, so a second SIGSEGV on thread B milliseconds
+    // later never entered the handler at all — the kernel killed the process
+    // and truncated A's report by a second path. The handler restores
+    // SIG_DFL and re-raises itself once the report is written; same-thread
+    // recursion is impossible because the signal is blocked during its own
+    // handler (no SA_NODEFER). A FULL mask, so a different fatal signal
+    // cannot land on the reporting thread mid-report and park it.
+    sa.sa_flags     = SA_SIGINFO | SA_ONSTACK;
+    ::sigfillset(&sa.sa_mask);
     // SIGHUP and SIGQUIT are in this list for DIAGNOSIS, not because they are
     // faults. Both terminate by default and SIGHUP leaves no core, so a daemon
     // launched in a tmux pane or over ssh can vanish mid-job with absolutely

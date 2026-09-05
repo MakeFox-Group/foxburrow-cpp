@@ -1733,6 +1733,20 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                                             const torch::Tensor& ctx,
                                             const torch::Tensor& cond) {
     torch::NoGradGuard ng;
+    // DROP THE DiT HANDLE ON THIS LANE AT EXIT — every exit (round-6 audit).
+    // Every other LTX stage drops its handle at its end because stages hop
+    // lanes and pipelines are per lane: a handle kept here is a live holder
+    // no other lane can see or release, so the store's unload hook declined
+    // every eviction of the ~10 GiB DiT until this lane happened to run
+    // another LTX stage (the measured connector OOM-loop shape). The store
+    // keeps the copy warm; only this lane's holder and token drop, and
+    // load_dit treats warm-store-with-null-handle as its normal state.
+    // RAII, not a trailing call: LtxDitSampleStage is retriable, so an OOM
+    // thrown from the sampling block must not strand the handle either.
+    struct DropDit {
+        LtxPipeline& p;
+        ~DropDit() { try { p.unload_dit(); } catch (...) {} }
+    } _drop_dit{*this};
     const int64_t C = LtxVideoVAEImpl::kLatentChannels;
     const int64_t n_base = geo.lt > 0 ? geo.blh * geo.blw : 0;
 

@@ -1584,6 +1584,29 @@ void SchedulerDriver::reconcile_video_states(WorkQueue& wq) {
 void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     reconcile_video_states(wq);
     prep_pending_.store(false, std::memory_order_release);  // recomputed below: true iff a prep defers
+    // §B2 accept_pins_ IS DERIVED FROM THE QUEUE, NOT MAINTAINED BY UNDOS
+    // (round-6 audit). The undo sweeps below key on the terminal Job OBJECT,
+    // but WorkQueue::submit replaces a terminal entry with a fresh Job on a
+    // same-id re-submit (the bot re-claims after a reap_stalled failure,
+    // and the driver is not woken by JobFailed, so the sweep can run a tick
+    // later): the old object is gone from jobs_, the new one has home -1,
+    // and the accept bump leaked for process life (+6 GiB phantom pressure
+    // per recurrence on the wedging card). Rebuilding from the live jobs —
+    // accepted (home >= 0) and not yet firmed — is the same queue-derived
+    // discipline the commitment reconcile uses, and is exact whatever
+    // happened between ticks. The immediate `++` at ACCEPT and the `--` at
+    // first CLAIM stay: they keep the counter accurate WITHIN a tick, where
+    // several accepts must not pick the same home. home_gpu_/pin_firmed_
+    // are written only on this thread.
+    accept_pins_.assign(runners_.size(), 0);
+    for (auto st : {JobState::Queued, JobState::Assigned, JobState::Running}) {
+        for (auto& pj : wq.list_jobs(st)) {
+            if (!pj) continue;
+            const int h = pj->home_gpu();
+            if (h >= 0 && !pj->pin_firmed() && h < static_cast<int>(accept_pins_.size()))
+                ++accept_pins_[h];
+        }
+    }
     // §S.2 withdraw-on-terminal: a job that went Done/Failed/Cancelled (or was reaped) must not
     // leave orphaned pooled denoise stages / tail buckets / a stale home pin behind (pool leak).
     for (const auto& jid : ready_pool_.pooled_jobs()) {
@@ -1595,8 +1618,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             tail_grouper_.drop_job(jid);
             if (pj) {
                 const int h = pj->home_gpu();
-                if (h >= 0 && !pj->pin_firmed() && h < static_cast<int>(accept_pins_.size()))
-                    accept_pins_[h]--;   // §B2 accepted but never firmed -> undo the accept bump
+                // (No accept_pins_ decrement here: the counter is rebuilt from
+                // the live queue at the top of the tick, which already
+                // excludes this terminal job — round-6.)
                 // Co-residency commitment dies with the pin, and for the same
                 // reason the accept bump does: a job that never reached the
                 // active-job hold (its first ready stage was a CPU Prep) would
@@ -1617,15 +1641,15 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // home-pressure scorer), biasing placement off the card and eventually wedging admission. Sweep the
     // terminal jobs directly and undo any still-un-firmed accept bump. release_pin() zeroes home_gpu so
     // this is idempotent across ticks (a re-visit sees home_gpu<0 and skips) and disjoint from the pooled
-    // sweep above (which already release_pin()'d the jobs it handled). Firmed jobs already had their bump
-    // undone at first CLAIM, so the !pin_firmed() guard keeps the decrement exactly-once.
+    // sweep above (which already release_pin()'d the jobs it handled). The accept bump itself is no
+    // longer undone here: accept_pins_ is rebuilt from the live queue at the top of every tick
+    // (round-6), so a terminal job — even one whose object was replaced by a same-id re-submit —
+    // simply stops being counted. This sweep only releases the pin.
     for (auto st : {JobState::Done, JobState::Failed, JobState::Cancelled}) {
         for (auto& pj : wq.list_jobs(st)) {
             if (!pj) continue;
             const int h = pj->home_gpu();
             if (h < 0) continue;   // already released (pooled sweep, or a prior tick of this sweep)
-            if (!pj->pin_firmed() && h < static_cast<int>(accept_pins_.size()))
-                accept_pins_[h]--;   // §B2 accepted-but-never-pooled, never firmed -> undo the bump
             pj->release_pin();
         }
     }

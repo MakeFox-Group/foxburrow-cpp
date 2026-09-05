@@ -492,8 +492,23 @@ private:
 
     // Return W of a node, computing from parent via the Brownian-bridge
     // midpoint formula if not yet cached.
+    //
+    // BOUNDED CACHE (round-6 audit). Every W is a full-latent fp32 tensor, and
+    // caching one on every node for the sampler's lifetime held 0.3-3 GiB of
+    // unaccounted VRAM across a whole SDE (hires) denoise — none of it in the
+    // stage's reservation, on the same card as the UNet activation peak.
+    // torchsde bounds the identical cache with an LRU of 45 entries
+    // (brownian_interval.py cache_size=45); this is that bound. The ROOT's W
+    // is never evicted (it is the only one not derivable from a parent).
+    // An evicted W is recomputed from its parent by the same deterministic
+    // bridge formula with the same seeded noise, so the output is bit-
+    // identical whatever the cache size — the header's claim, now true.
+    static constexpr std::size_t kWCacheSize = 45;
     torch::Tensor W_of(Interval* node) {
-        if (node->has_W) return node->W;
+        if (node->has_W) {
+            touch_cached_(node);
+            return node->W;
+        }
         Interval* p = node->parent;
         assert(p && "W_of on root with no cached W");
         // Parent's W must exist (cached at root, or recursively computed).
@@ -509,8 +524,29 @@ private:
         node->W = bridge_increment(W_parent, left_diff, right_diff, h,
                                    node->is_left, noise);
         node->has_W = true;
+        insert_cached_(node);
         return node->W;
     }
+    // LRU bookkeeping for the non-root W cache: a small vector in recency
+    // order (front = least recent). Linear ops over <= 45 entries.
+    void touch_cached_(Interval* node) {
+        if (node == root_.get()) return;
+        auto it = std::find(w_lru_.begin(), w_lru_.end(), node);
+        if (it == w_lru_.end()) return;
+        w_lru_.erase(it);
+        w_lru_.push_back(node);
+    }
+    void insert_cached_(Interval* node) {
+        if (node == root_.get()) return;
+        w_lru_.push_back(node);
+        while (w_lru_.size() > kWCacheSize) {
+            Interval* victim = w_lru_.front();
+            w_lru_.erase(w_lru_.begin());
+            victim->W = torch::Tensor();
+            victim->has_W = false;
+        }
+    }
+    std::vector<Interval*> w_lru_;
 
     std::uint64_t       entropy_;
     int                 sign_ = 1;       // BatchedBrownianTree.sign

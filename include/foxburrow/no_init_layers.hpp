@@ -104,6 +104,9 @@ public:
     T    load()  const noexcept { return v_.load(std::memory_order_relaxed); }
     void store(T v)    noexcept { v_.store(v, std::memory_order_relaxed); }
     T    fetch_add(T d) noexcept { return v_.fetch_add(d, std::memory_order_relaxed); }
+    // The freeze gate (round-6): exactly one lane may win the calibrating ->
+    // frozen transition, so the per-load "pending" callback fires once.
+    T    exchange(T v) noexcept { return v_.exchange(v, std::memory_order_relaxed); }
 
     // Assignment from / conversion to T, exactly as std::atomic offers them, so this
     // stays a drop-in for the plain member it replaces and existing direct reads and
@@ -657,8 +660,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             if (calib_seen_.fetch_add(1) + 1 >= act_calib_forwards_) {
                 freeze_act_scale_from_device_();
                 if (load_act_scale_() > 0.0f) {
-                    set_calibrating_(false);
-                    if (on_calib_frozen_) on_calib_frozen_();
+                    // ONE winner (round-6): two lanes crossing the shared
+                    // counter together both reached here and double-fired
+                    // the callback, driving the per-load pending count to 0
+                    // early and skipping the calibration persist.
+                    if (fp8_calibrating_.exchange(false) && on_calib_frozen_)
+                        on_calib_frozen_();
                 } else {
                     // No sane scale after the calibration window: DYNAMIC from
                     // here (as the other pre-path does), or this layer re-runs a
@@ -928,12 +935,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 // If the max never landed, stay dynamic rather than emit zeros: slower
                 // is a tradeoff, silent noise is not.
                 if (load_act_scale_() > 0.0f) {
-                    set_calibrating_(false);
                     // Tell whoever owns this layer's calibration group that it settled,
                     // so the group can persist the whole set once the last one lands.
-                    // Fired exactly once: the branch is unreachable after calibrating_
-                    // goes false.
-                    if (on_calib_frozen_) on_calib_frozen_();
+                    // Fired exactly once BY CONSTRUCTION (round-6): the exchange is the
+                    // gate. Two lanes crossing the shared counter together both reach
+                    // this branch ("unreachable after calibrating_ goes false" was false
+                    // under parallel_stages > 1); only the one that flips the flag fires.
+                    if (fp8_calibrating_.exchange(false) && on_calib_frozen_)
+                        on_calib_frozen_();
                 }
                 else                          fp8_dynamic_.store(true);
             }
@@ -1707,11 +1716,18 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // 0 * inf = NaN documented against act_scale_dev_lane_ above. It also reads
     // the peer's `torch::Tensor` member while the peer may be assigning it.
     //
-    // Nothing is lost by dropping the cross-lane max. act_scale_host_ is a
-    // CAS store_max with every lane as a writer, so each lane freezing on its
-    // OWN observation still converges to the global maximum — the peers
-    // contribute their own values when they freeze. The only difference is that
-    // a lane no longer reaches into memory another stream owns.
+    // WHAT IS LOST BY DROPPING THE CROSS-LANE MAX (round-6 audit; the earlier
+    // "nothing, the peers contribute when they freeze" was false): calib_seen_
+    // and fp8_calibrating_ are SHARED across lanes, so the first lane to cross
+    // the counter freezes on ITS OWN accumulator alone and flips the flag; a
+    // peer's next forward takes the frozen branch and its accumulator is
+    // never read by anyone. The persisted scale is therefore the crossing
+    // lane's subset of the observations (~1/N of the window with N lanes),
+    // and the 8x at-use headroom is what covers the difference. That is the
+    // accepted trade: reading a peer's slot is a cross-stream data race on
+    // device memory (torn word -> huge finite -> inf at use) AND a host race
+    // on the peer's Tensor member, and a device-wide sync per layer per load
+    // is 630 syncs across every lane's stream. Do not reintroduce the read.
     [[nodiscard]] float act_scale_observed_() const {
         std::uint32_t l = fb::current_lane();
         if (l >= fb::kMaxLanes) l = fb::kMaxLanes - 1;

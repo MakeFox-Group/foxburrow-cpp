@@ -11,6 +11,7 @@
 #include "foxburrow/module_load.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/stage_bus.hpp"
+#include "foxburrow/shared_module_guard.hpp"   // publish_writer_fence at the tail of materialise
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -137,6 +138,15 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
         };
         copy.set_token(g.register_model(std::move(re)));
     }
+    // THE WRITER FENCE, RECORDED HERE — where the write happened (round-6
+    // audit). Model::ensure_locked_ publishes this copy and wakes waiters
+    // BEFORE copy_on returns to the loading lane, so a fence recorded by the
+    // getter afterwards (past a host-syncing checksum) came after peers had
+    // already passed fence_acquire and ordered nothing; torn-read safety
+    // rested on every load path happening to host-sync. Recorded on the
+    // CURRENT stream (the loading lane's) on the copy's own mutation mutex,
+    // the very shared_ptr every later handout carries. No locks held here.
+    publish_writer_fence(copy.mutation_mu_ptr(), g.device());
     return copy;
 }
 
@@ -514,12 +524,12 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 this->key().hash.digest.hex(), "unet",
                 calib_policy_fingerprint(st_)};
             if (auto disk = foxburrow::fp8w::load(
-                    wid, "unet-fp8:" + label_, /*prefix=*/"", dtype_)) {
+                    wid, unet_fp8_tenant(label_), /*prefix=*/"", dtype_)) {
                 fp8_master = disk;
                 auto& fpool2 = ModelCache::system().pool_for(fp8_key.type());
                 fpool2.get_or_produce(fp8_key, [&]() -> std::shared_ptr<ModelBase> {
                     return std::make_shared<LoraMasterModel>(
-                        fp8_key, "unet-fp8:" + label_, disk);
+                        fp8_key, unet_fp8_tenant(label_), disk);
                 });
             }
         }
@@ -748,11 +758,11 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             auto& fpool = ModelCache::system().pool_for(fp8_key.type());
             if (!fpool.get(fp8_key)) {
                 auto cap = std::make_shared<const Weights>(
-                    capture_module_to_host(**model, "unet-fp8:" + label_, dtype_));
+                    capture_module_to_host(**model, unet_fp8_tenant(label_), dtype_));
                 const std::size_t cap_bytes = cap->bytes();
                 fpool.get_or_produce(fp8_key, [&]() -> std::shared_ptr<ModelBase> {
                     return std::make_shared<LoraMasterModel>(
-                        fp8_key, "unet-fp8:" + label_, cap);
+                        fp8_key, unet_fp8_tenant(label_), cap);
                 });
 
                 // AND TO DISK, so the next daemon start does not quantise this
@@ -945,6 +955,15 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         };
         copy.set_token(g.register_model(std::move(re)));
     }
+    // THE WRITER FENCE, RECORDED HERE — where the write happened (round-6
+    // audit). Model::ensure_locked_ publishes this copy and wakes waiters
+    // BEFORE copy_on returns to the loading lane, so a fence recorded by the
+    // getter afterwards (past a host-syncing checksum) came after peers had
+    // already passed fence_acquire and ordered nothing; torn-read safety
+    // rested on every load path happening to host-sync. Recorded on the
+    // CURRENT stream (the loading lane's) on the copy's own mutation mutex,
+    // the very shared_ptr every later handout carries. No locks held here.
+    publish_writer_fence(copy.mutation_mu_ptr(), g.device());
     return copy;
 }
 

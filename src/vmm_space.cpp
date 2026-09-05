@@ -41,6 +41,14 @@ void set_reclaim_hook(std::size_t (*fn)(int, std::size_t)) noexcept {
 }
 static thread_local bool t_in_reclaim = false;
 
+// Round-6 fence-sweep hook (see the header): lifts the vacate fences whose
+// events have fired so the rung terminals' fence census is current BEFORE
+// they decide whether evicting a resident could serve the ask at all.
+static void (*g_fence_sweep_hook)(int) = nullptr;
+void set_fence_sweep_hook(void (*fn)(int)) noexcept {
+    g_fence_sweep_hook = fn;
+}
+
 std::atomic<int>        VmmSpace::g_capture_gate{0};
 std::atomic<int>        VmmSpace::g_cumem_active{0};
 std::mutex              VmmSpace::g_capture_mu;
@@ -959,6 +967,35 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
     Span kept_span{};
     bool have_kept = false;
 
+    // FENCE GATE, RUN BEFORE EVERY reclaim_now (round-6 audit). The four
+    // rung terminals used to reclaim first and classify fence_blocked only
+    // once reclaim_now returned 0 — but a reclaim round's product lands
+    // behind a FRESH lane-stream vacate fence (record_vacate_events_locked_:
+    // one event per live lane stream) that the retry's harvest skips, so the
+    // ask stayed short and the loop evicted the next cover, and the next,
+    // stripping every unpinned resident off the card in microseconds before
+    // the terminal ever said fence_blocked. Evicting cannot serve an ask
+    // whose shortfall is already covered by idle behind a lifting fence, so
+    // the classification comes FIRST: sweep (lifts what has already
+    // drained), census, and if the fresh-fenced idle covers the live
+    // shortfall the caller skips reclaim_now and refuses fence_blocked —
+    // the runner re-queues (round-9 ruling) instead of torching. Not an R1
+    // violation: nothing waits, and the skipped evictions structurally
+    // could not have funded the ask. CAVEAT: a LEAKED fence (events that
+    // never fire) now suppresses eviction for its age ceiling
+    // (4 x kVacateAuditWindowMs) instead of merely mislabelling the terminal
+    // after a wipe; leaked fences are the quarantine/errored-branch bug class
+    // and the ceiling stays. Callers hold NOTHING here (reclaim_now's
+    // contract); fenced_idle_now_ takes mu_ itself.
+    const auto fence_gate = [&](std::size_t short_bytes) noexcept -> bool {
+        if (short_bytes == 0) return false;
+        if (g_fence_sweep_hook != nullptr && !capture_gate_up()) {
+            try { g_fence_sweep_hook(device_); } catch (...) {}
+        }
+        return fenced_idle_now_(have_kept, kept_span) >= short_bytes;
+    };
+
+
     for (;;) {
 
     // Phase A (locked): take VA, classify granules, reserve budget.
@@ -1355,24 +1392,29 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // Trims exhausted is not the end: immediate reclaim has ITS OWN
             // budget (audit HIGH on e1d6a9f — two partial harvests used to
             // starve the wait entirely and refuse with reclaim_rounds still 0).
-            if (reclaim_now()) { trim_attempts = 0; continue; }
             // FENCE-BLOCKED TEST, THE SAME ONE THE victims.empty() TERMINAL
-            // BELOW RUNS. Two rungs that each harvested a Tier-A trickle
-            // while the bulk of idle sat under fresh vacate fences reach THIS
-            // terminal, and an unconditional Reason::budget here is capacity
-            // => torch-eligible: a torch kills peers to drain the very lanes
-            // whose events will lift the fence (round-9 audit; the second-
-            // most-common budget exit fleet-wide). Computed BEFORE drop_kept
-            // so the ask's own pinned window is excluded, as the harvest
-            // did, and AFTER reclaim_now — whose freed==0 branch has just
-            // swept the fences — so the figure cannot be stale-high. The bar
-            // is the LIVE net shortfall (need minus stash), never Phase A's
-            // need_new_bytes, which can be 0 after a peer raided the pool.
-            const std::size_t fenced_now = fenced_idle_now_(have_kept, kept_span);
+            // BELOW RUNS — AND IT RUNS BEFORE reclaim_now (round-6 audit;
+            // see fence_gate). Two rungs that each harvested a Tier-A
+            // trickle while the bulk of idle sat under fresh vacate fences
+            // reach THIS terminal, and an unconditional Reason::budget here
+            // is capacity => torch-eligible: a torch kills peers to drain
+            // the very lanes whose events will lift the fence (round-9
+            // audit; the second-most-common budget exit fleet-wide).
+            // Computed BEFORE drop_kept so the ask's own pinned window is
+            // excluded, as the harvest did. The bar is the LIVE net
+            // shortfall (need minus stash), never Phase A's need_new_bytes,
+            // which can be 0 after a peer raided the pool.
             const std::size_t short_now =
                 (need_commit.size() > stash.size()
                      ? need_commit.size() - stash.size() : 0) * gran_;
-            const bool fence_blocked = short_now > 0 && fenced_now >= short_now;
+            bool fence_blocked = fence_gate(short_now);
+            if (!fence_blocked) {
+                if (reclaim_now()) { trim_attempts = 0; continue; }
+            }
+            // Recomputed for the log line (the reclaim's freed==0 branch may
+            // have swept again); the decision above stands.
+            const std::size_t fenced_now = fenced_idle_now_(have_kept, kept_span);
+            fence_blocked = fence_blocked || (short_now > 0 && fenced_now >= short_now);
             static std::atomic<std::uint64_t> n{0};
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0) {
@@ -1649,7 +1691,11 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 // driver genuinely needs bytes back). Removing it here is a
                 // separate measured change, not a rider on an audit fix.
                 if (raid_pool((need_new_bytes + gran_ - 1) / gran_)) { ++trim_attempts; continue; }
-                if (reclaim_now()) { trim_attempts = 0; continue; }   // waits do not consume trims
+                // Fence gate BEFORE the reclaim (round-6): if fresh-fenced
+                // idle already covers the shortfall, evicting cannot help.
+                if (!fence_gate(need_new_bytes)) {
+                    if (reclaim_now()) { trim_attempts = 0; continue; }   // waits do not consume trims
+                }
             }
             // FENCE-BLOCKED IS NOT BUDGET. This terminal is reached with
             // victims.empty(): the harvest found nothing it may take. If the
@@ -2142,10 +2188,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
         if (trim_attempts >= 2 || capture_gate_up()) {
             // Same as the budget rung's gate: exhausted trims still leave
             // immediate reclaim its own progress bound (audit HIGH on e1d6a9f).
-            if (reclaim_now()) { trim_attempts = 0; continue; }
-            static std::atomic<std::uint64_t> n{0};
-            const auto k = n.fetch_add(1, std::memory_order_relaxed);
-            // FENCE-BLOCKED applies to the driver rung too (round-9 audit):
+            // FENCE-BLOCKED applies to the driver rung too (round-9 audit),
+            // and it is tested BEFORE the reclaim (round-6, see fence_gate):
             // when the only idle on the card sits under fresh vacate fences,
             // the bytes the driver needs back ARE those granules, and the
             // fence lifts within ~1 s of its own accord. A capacity
@@ -2153,11 +2197,17 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             // events would have lifted it. Same census, same age ceiling,
             // same live-shortfall bar as the budget rung; a leaked fence
             // still ages out into driver_shortfall.
-            const std::size_t fenced_now = fenced_idle_now_(have_kept, kept_span);
             const std::size_t short_now =
                 (need_commit.size() > stash.size()
                      ? need_commit.size() - stash.size() : 0) * gran_;
-            const bool fence_blocked = short_now > 0 && fenced_now >= short_now;
+            bool fence_blocked = fence_gate(short_now);
+            if (!fence_blocked) {
+                if (reclaim_now()) { trim_attempts = 0; continue; }
+            }
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            const std::size_t fenced_now = fenced_idle_now_(have_kept, kept_span);
+            fence_blocked = fence_blocked || (short_now > 0 && fenced_now >= short_now);
             if (k < 16 || (k & 0x3Fu) == 0)
                 spdlog::warn("[vmm] dev={} REFUSED {} MiB: DRIVER refused the "
                              "commit after {} self-trims and {} reclaim round(s) "
@@ -2259,7 +2309,11 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 if (raid_pool(need_commit.size() > stash.size()
                                   ? need_commit.size() - stash.size()
                                   : 0)) { ++trim_attempts; continue; }
-                if (reclaim_now()) { trim_attempts = 0; continue; }
+                // Fence gate BEFORE the reclaim (round-6, see fence_gate).
+                if (!fence_gate((need_commit.size() > stash.size()
+                                     ? need_commit.size() - stash.size() : 0) * gran_)) {
+                    if (reclaim_now()) { trim_attempts = 0; continue; }
+                }
             }
             // Fence-blocked test, same as the other driver-rung terminal
             // (round-9 audit): "no idle granule" is exactly the shape a

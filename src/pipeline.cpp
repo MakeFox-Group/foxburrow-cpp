@@ -1502,6 +1502,15 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // 1567 MiB pair even when that is exactly the deficit. The modules stay
     // resident and evictable; a later re-encode is a cache hit.
     mgr.release_clip_handles();
+    // AND THE LORA SCOPES (round-6 audit): a LoraScope holds the shared
+    // CLIP copy's mutation mutex for its lifetime — exclusive whenever the
+    // applied sig differs — and these were function-scope, so every peer
+    // lane's text-encode on the card blocked behind this lane's whole
+    // denoise+decode. The last CLIP forward is behind us; releasing here
+    // records the reader/writer fence on this lane's stream at the right
+    // point (after the encode kernels, before any UNet work).
+    clip_l_access = LoraScope{};
+    clip_g_access = LoraScope{};
 
     // ---------- Stage 2: denoise with UNet ----------
     //
@@ -3197,6 +3206,16 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                              worst_stage / (1024.0 * 1024.0),
                              budget_if_kept / (1024.0 * 1024.0),
                              esrgan_will_go_aux);
+                // Drop THIS function's own stage hold first (round-6 audit):
+                // when it pins the UNet row (the monolithic generate path),
+                // the unload below is DECLINED by residency (pins > 0) while
+                // unload_unet still zeroes tok_unet_ — a 5 GiB copy resident
+                // and untracked on exactly the tight card this branch exists
+                // for. release() synchronises this lane's stream before
+                // unpinning, so in-flight denoise reads are safe; the LoRA
+                // pin/shadow reservation it drops are re-taken by the next
+                // ensure_vram_for_stage.
+                vram_hold = TenancyPins{};
                 mgr.unload_unet();
             }
 
@@ -3321,8 +3340,11 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                 // ordered nothing and every later use of this latent -- the
                 // stats .item() below, and the .cpu() park at the phase-split
                 // exit -- raced the copy. A blocking to() synchronizes the
-                // stream the copy actually used before returning.
-                z_scaled = z_scaled.to(device, /*non_blocking=*/false);
+                // stream the copy actually used before returning. Through
+                // PINNED HOST (round-6): the latent is arena-backed and the
+                // fleet has no peer access, so a direct D2D fails — same
+                // hop as the aux decode/upscale paths.
+                z_scaled = hop_via_pinned_host(z_scaled, device);
                 const auto ms_back = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_back).count();
                 spdlog::info("hires-fix VAE.encode: latent xfer {} → {} in {:.1f} ms ({:.1f} KiB)",
@@ -3966,6 +3988,9 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // 1567 MiB pair even when that is exactly the deficit. The modules stay
     // resident and evictable; a later re-encode is a cache hit.
     mgr.release_clip_handles();
+    // And the LoRA scopes, same reason as the single path (round-6).
+    clip_l_access = LoraScope{};
+    clip_g_access = LoraScope{};
 
     // ---------- Stage 2: batched denoise ----------
     vram_hold = mgr.ensure_vram_for_stage(

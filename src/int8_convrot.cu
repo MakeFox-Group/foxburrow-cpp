@@ -295,21 +295,31 @@ __global__ void int8_rescale_kernel(
 // Shared-memory opt-in is per (function, device) and sticky, so do it once.
 // Without it a row wider than 48 KiB of fp32 -- i.e. K > 12288, which the H3 MLP
 // hits at K = 14336 -- fails to launch with cudaErrorInvalidValue.
-void ensure_dynamic_smem(const void* fn, int device, std::size_t bytes) {
+// Returns false (instead of throwing) when the driver refuses — the caller
+// falls back to the grouped kernel (round-6 audit). The refusal is not only
+// "bytes > opt-in cap": the cap applies to dynamic PLUS the kernel's static
+// shared (`red[kThreads/32]`), so a K whose K*4 lands within that static
+// footprint of the cap passed the caller's gate and used to throw here,
+// killing the job for a legal K (K = cap/4 is always a group multiple).
+bool ensure_dynamic_smem(const void* fn, int device, std::size_t bytes) noexcept {
     static std::mutex mu;
     static std::map<std::pair<const void*, int>, std::size_t> done;
     std::lock_guard<std::mutex> lk(mu);
     auto key = std::make_pair(fn, device);
     auto it = done.find(key);
-    if (it != done.end() && it->second >= bytes) return;
+    if (it != done.end() && it->second >= bytes) return true;
     auto err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(bytes));
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("int8-convrot: cannot reserve ") +
-                                 std::to_string(bytes) + " bytes of shared memory: " +
-                                 cudaGetErrorString(err));
+        (void)cudaGetLastError();   // non-sticky; clear so the fallback launch is clean
+        static std::atomic<int> warned{0};
+        if (warned.fetch_add(1) < 4)
+            spdlog::warn("int8-convrot: cannot reserve {} bytes of dynamic shared memory "
+                         "({}) — using the grouped kernel", bytes, cudaGetErrorString(err));
+        return false;
     }
     done[key] = bytes;
+    return true;
 }
 
 }  // namespace
@@ -372,40 +382,46 @@ rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
 
     AT_DISPATCH_SWITCH(xc.scalar_type(), "int8_convrot_quantize",
         AT_DISPATCH_CASE(at::ScalarType::BFloat16, [&] {
-            if (grouped) {
+            auto fn = convrot_quantize_rows_kernel<__nv_bfloat16>;
+            // Grouped when the gate says so OR when the opt-in is refused
+            // (static + dynamic over the cap — see ensure_dynamic_smem).
+            if (grouped || !ensure_dynamic_smem(reinterpret_cast<const void*>(fn),
+                                                xc.device().index(), smem)) {
                 convrot_quantize_rows_grouped_kernel<__nv_bfloat16><<<M, kThreads, 0, stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
                     q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
                 return;
             }
-            auto fn = convrot_quantize_rows_kernel<__nv_bfloat16>;
-            ensure_dynamic_smem(reinterpret_cast<const void*>(fn), xc.device().index(), smem);
             fn<<<M, kThreads, smem, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
                 q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
         })
         AT_DISPATCH_CASE(at::ScalarType::Half, [&] {
-            if (grouped) {
+            auto fn = convrot_quantize_rows_kernel<__half>;
+            // Grouped when the gate says so OR when the opt-in is refused
+            // (static + dynamic over the cap — see ensure_dynamic_smem).
+            if (grouped || !ensure_dynamic_smem(reinterpret_cast<const void*>(fn),
+                                                xc.device().index(), smem)) {
                 convrot_quantize_rows_grouped_kernel<__half><<<M, kThreads, 0, stream>>>(
                     reinterpret_cast<const __half*>(xc.data_ptr()),
                     q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
                 return;
             }
-            auto fn = convrot_quantize_rows_kernel<__half>;
-            ensure_dynamic_smem(reinterpret_cast<const void*>(fn), xc.device().index(), smem);
             fn<<<M, kThreads, smem, stream>>>(
                 reinterpret_cast<const __half*>(xc.data_ptr()),
                 q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
         })
         AT_DISPATCH_CASE(at::ScalarType::Float, [&] {
-            if (grouped) {
+            auto fn = convrot_quantize_rows_kernel<float>;
+            // Grouped when the gate says so OR when the opt-in is refused
+            // (static + dynamic over the cap — see ensure_dynamic_smem).
+            if (grouped || !ensure_dynamic_smem(reinterpret_cast<const void*>(fn),
+                                                xc.device().index(), smem)) {
                 convrot_quantize_rows_grouped_kernel<float><<<M, kThreads, 0, stream>>>(
                     xc.data_ptr<float>(),
                     q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
                 return;
             }
-            auto fn = convrot_quantize_rows_kernel<float>;
-            ensure_dynamic_smem(reinterpret_cast<const void*>(fn), xc.device().index(), smem);
             fn<<<M, kThreads, smem, stream>>>(
                 xc.data_ptr<float>(),
                 q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);

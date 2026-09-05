@@ -270,14 +270,34 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
     // resident copy so the RETRY reloads fresh weights, then fail the stage
     // retriably.
     if (alpha.max().item<std::uint8_t>() == 0) {
+        // DROP OUR OWN HOLDER FIRST (round-6 audit). `loaded` shares the
+        // DeviceCopy's module control block, so with it alive the tenancy
+        // hook saw holders_on > 0 and DECLINED — the retire was a no-op, the
+        // throw below claimed "copy evicted", and every retry reused the
+        // same corrupt copy (the 2026-08-26 all-blank shape this tripwire
+        // exists to end). The forward is stream-synchronised above and the
+        // alpha is a CPU tensor, so nothing in flight references the weights.
+        logit.reset();
+        inp.reset();
+        loaded.reset();
+        bool evicted = false;
         if (device.is_cuda() && Gpus::initialised()) {
             Gpu& card = Gpus::instance().card(device.index());
-            if (card.has_residency())
-                (void)card.retire_tenant(component_tenant(mname, "birefnet"));
+            if (card.has_residency()) {
+                const std::string tenant = component_tenant(mname, "birefnet");
+                evicted = card.retire_tenant(tenant) > 0;
+                if (!evicted)
+                    spdlog::warn("bgremove: retire_tenant('{}') evicted nothing "
+                                 "(another bgremove holding the copy, policy-pinned, "
+                                 "or already gone) — corrupt copy may survive the retry",
+                                 tenant);
+            }
         }
         throw std::runtime_error(
-            "bgremove: all-zero alpha mask — corrupt resident weights "
-            "suspected; copy evicted, retry will reload");
+            std::string("bgremove: all-zero alpha mask — corrupt resident weights "
+                        "suspected; ") +
+            (evicted ? "copy evicted, retry will reload"
+                     : "copy NOT evicted, retry may repeat"));
     }
     // Drop intermediates and drain the caching allocator. Same rationale
     // as run_upscale: BiRefNet produces a logit tensor at the input

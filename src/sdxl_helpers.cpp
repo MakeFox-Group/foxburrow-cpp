@@ -54,6 +54,27 @@ namespace foxburrow {
 //   • Final transfer back to mgr.device() so callers see the image
 //     locally regardless of where it was decoded.
 // ---------------------------------------------------------------------------
+torch::Tensor hop_via_pinned_host(const torch::Tensor& src, torch::Device dst) {
+    if (!src.device().is_cuda() || !dst.is_cuda())
+        return src.to(dst, /*non_blocking=*/false);
+    if (src.device() == dst) return src;
+    // Pinned host memory can be transiently exhausted (the staging ring +
+    // big clip handoffs share it). That must degrade to the slower pageable
+    // hop, not fail the stage.
+    try {
+        auto host = at::empty_strided(
+            src.sizes(), src.strides(),
+            src.options().device(torch::kCPU).pinned_memory(true));
+        host.copy_(src, /*non_blocking=*/false);
+        return host.to(dst, /*non_blocking=*/false);
+    } catch (const std::exception& e) {
+        spdlog::warn("cross-card hop: pinned staging alloc failed ({}) — "
+                     "pageable host hop", e.what());
+        auto host = src.to(torch::kCPU);
+        return host.to(dst, /*non_blocking=*/false);
+    }
+}
+
 torch::Tensor sdxl_vae_decode_to_image(
     SDXLPipeline& mgr,
     const torch::Tensor& x_latent,
@@ -300,33 +321,8 @@ torch::Tensor sdxl_vae_decode_to_image(
         do_local_decode();
     } else {
         const auto t_xfer_start = std::chrono::steady_clock::now();
-        // GPU->GPU GOES THROUGH PINNED HOST — the 29bb366 shape (StageBus::
-        // take). ATen's direct cross-device copy needs peer access; the VMM
-        // arena maps granules for the OWNING device only and the fleet has
-        // zero P2P between every pair, so a direct D2D of arena-backed
-        // memory fails (the 257-failure maltose class). Both hops BLOCKING
-        // for the same reason the old direct copy was: the D2D rode the
-        // SOURCE's stream, so a destination-side sync ordered nothing.
-        auto hop_via_pinned_host = [](const torch::Tensor& src,
-                                      torch::Device dst) {
-            if (!src.device().is_cuda() || !dst.is_cuda())
-                return src.to(dst, /*non_blocking=*/false);
-            // Pinned host memory can be transiently exhausted (the staging
-            // ring + big clip handoffs share it). That must degrade to the
-            // slower pageable hop, not fail the decode.
-            try {
-                auto host = at::empty_strided(
-                    src.sizes(), src.strides(),
-                    src.options().device(torch::kCPU).pinned_memory(true));
-                host.copy_(src, /*non_blocking=*/false);
-                return host.to(dst, /*non_blocking=*/false);
-            } catch (const std::exception& e) {
-                spdlog::warn("vae-aux: pinned staging alloc failed ({}) — "
-                             "pageable host hop", e.what());
-                auto host = src.to(torch::kCPU);
-                return host.to(dst, /*non_blocking=*/false);
-            }
-        };
+        // GPU->GPU GOES THROUGH PINNED HOST — see hop_via_pinned_host
+        // (sdxl_helpers.hpp) for why a direct D2D fails on this fleet.
         auto x_latent_aux = hop_via_pinned_host(x_latent, decode_device);
         const auto ms_xfer = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_xfer_start).count();
@@ -586,11 +582,11 @@ EsrganResult sdxl_esrgan_upscale(
     torch::Tensor img01_for_esrgan = img01;
     if (ran_remote) {
         auto t_xfer = std::chrono::steady_clock::now();
-        img01_for_esrgan = img01.to(esrgan_dev, /*non_blocking=*/true);
-        if (esrgan_dev.is_cuda()) {
-            c10::cuda::CUDAGuard g(esrgan_dev);
-            at::cuda::getCurrentCUDAStream(esrgan_dev.index()).synchronize();
-        }
+        // Through pinned host, blocking (round-6 audit): this was the direct
+        // arena-backed D2D the VAE aux path replaced after the fleet-wide
+        // no-peer-access failure class, and its destination-stream sync
+        // ordered nothing (ATen issues the copy on the SOURCE stream).
+        img01_for_esrgan = hop_via_pinned_host(img01, esrgan_dev);
         auto ms_xfer = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_xfer).count();
         spdlog::info("hires-fix ESRGAN: handing off to {} (aux) — "

@@ -186,6 +186,18 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
 std::size_t unet_fp8_master_bytes(const ContentKey& clean_key,
                                   const torch::Device& dev);
 
+// THE ONE SPELLING of the clean fp8 UNet's tenant name (round-6 audit). A
+// clean fp8 UNet's residency row and arena slot carry the fp8 master bag's
+// label, "unet-fp8:<label>", NOT component_tenant(label, "unet") — the bare
+// name is used only for baked stacks (fill_tenant) and the bf16 path.
+// ensure_vram_for_stage's by-name pin/guard resolved the bare name and was
+// therefore inert for every clean fp8 UNet on the fleet (false DISPLACED
+// warns, warm copy unpinned across make_room). Both sides now derive the
+// string here so the two spellings cannot drift.
+inline std::string unet_fp8_tenant(const std::string& label) {
+    return "unet-fp8:" + label;
+}
+
 // ---------------------------------------------------------------------------
 // The materialised SDXL checkpoint as a poolable HOST master.
 //

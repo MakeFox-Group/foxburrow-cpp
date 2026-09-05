@@ -3,6 +3,7 @@
 
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
+#include "foxburrow/shared_module_guard.hpp"   // park_cuda_event
 #include "foxburrow/stage_kind.hpp"
 
 #include <c10/cuda/CUDAEvent.h>
@@ -534,6 +535,24 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     return StageKind::UNKNOWN;
 }
 
+namespace {
+// EVERY ready_event DROP GOES THROUGH HERE (round-6 audit). Slot::ready_event
+// is a shared_ptr<void> whose deleter runs ~c10::cuda::CUDAEvent, which is
+// noexcept and opens a CUDAGuard (a C10_CUDA_CHECKed cudaSetDevice) before
+// cudaEventDestroy. On a sticky context that guard throws inside a noexcept
+// destructor = std::terminate — and the ordinary failure path of the very
+// job that died (runner catch -> on_stage_failed -> clear_stages, or a bot
+// cancel) erases the dead card's slots, events included, BEFORE the card is
+// marked offline. The guard file's parker (park_cuda_event) probes the
+// event and quarantines it when its device is poisoned; a healthy event is
+// left in the handle and dies here normally. Null-safe; never throws.
+void drop_event(std::shared_ptr<void>& ev) noexcept {
+    if (!ev) return;
+    auto typed = std::static_pointer_cast<c10::cuda::CUDAEvent>(std::move(ev));
+    ev.reset();
+    park_cuda_event(std::move(typed));   // parked: moved out; healthy: dies now
+}
+}  // namespace
 
 void StageBus::declare(const std::string& stage_id, int slot,
                        int consumer_count)
@@ -563,6 +582,10 @@ void StageBus::publish(const std::string& stage_id, int slot,
         s.tensor = std::move(tensor);
         s.device = device;
         s.published = true;
+        // A re-publish overwrites the previous fence: park it first (a
+        // poisoned device's event must be quarantined, never destroyed —
+        // see drop_event).
+        drop_event(s.ready_event);
         // Fence the producing stream. Recorded HERE, on the publishing thread,
         // which is inside GpuRunner's CUDAStreamGuard — so this captures exactly
         // the stream the producer's kernels were enqueued on. A consumer running
@@ -638,7 +661,16 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
     // the tensor moved out above, and clearing the slot would take the event
     // with it. The event outlives the slot through this shared_ptr.
     auto ready = s.ready_event;
-    if (s.refcount == 0) { s.tensor.reset(); s.ready_event.reset(); }
+    // `ready` can be the LAST owner of the event (last take: the slot's copy
+    // is dropped just below), and it is destroyed on EVERY exit of this
+    // function — including an unwind through one of the fences/copies
+    // below on a sticky context. Route that destruction through drop_event
+    // so a poisoned device's event is parked, not destroyed (round-6).
+    struct ReadyDrop {
+        std::shared_ptr<void>& ev;
+        ~ReadyDrop() { drop_event(ev); }
+    } ready_drop{ready};
+    if (s.refcount == 0) { s.tensor.reset(); drop_event(s.ready_event); }
 
     // HOST-RESIDENT TENSOR: the consumer reads these bytes with host code (or
     // H2Ds them immediately), so a stream-level block() cannot order the read.
@@ -687,9 +719,13 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
     // behind the producer's for this one tensor and blocks no thread, so lanes
     // keep running concurrently.
     if (ready && t.defined() && t.device().is_cuda() && t.device() == want_device) {
-        c10::cuda::CUDAGuard g(t.device());
-        static_cast<c10::cuda::CUDAEvent*>(ready.get())
-            ->block(c10::cuda::getCurrentCUDAStream(t.device().index()));
+        // RESTORE-ON-THROW here too (round-6): the slot is already consumed
+        // and a sticky context throws from the guard or the block().
+        try {
+            c10::cuda::CUDAGuard g(t.device());
+            static_cast<c10::cuda::CUDAEvent*>(ready.get())
+                ->block(c10::cuda::getCurrentCUDAStream(t.device().index()));
+        } catch (...) { restore_slot(); throw; }
     }
 
     if (t.defined() && t.device() != want_device) {
@@ -713,11 +749,10 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         // producer's recorded event. Still no full-device synchronize — that
         // would drain every stream on the source GPU, including unrelated jobs'
         // stages, and it is not what makes this correct.
-        if (ready && source_device.is_cuda()) {
-            c10::cuda::CUDAGuard sg(source_device);
-            static_cast<c10::cuda::CUDAEvent*>(ready.get())
-                ->block(c10::cuda::getCurrentCUDAStream(source_device.index()));
-        }
+        // Both block() calls sit INSIDE the restore-on-throw try below
+        // (round-6): a sticky context throws from the guard/block just as
+        // it does from the copy, and the slot must be restored either way.
+        //
         // ...AND the DESTINATION stream. Which stream ATen enqueues the actual
         // copy on depends on the path it picks (peer DMA, staged-through-host),
         // and a peer copy issued on the DESTINATION's stream reads the source
@@ -729,11 +764,6 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         // when denoise+decode landed on one card. Fencing both streams on the
         // producer's ready event makes the handoff correct whichever stream
         // carries the copy; both waits are async enqueues, no host stall.
-        if (ready && want_device.is_cuda()) {
-            c10::cuda::CUDAGuard dg(want_device);
-            static_cast<c10::cuda::CUDAEvent*>(ready.get())
-                ->block(c10::cuda::getCurrentCUDAStream(want_device.index()));
-        }
         const auto xfer_t0 = std::chrono::steady_clock::now();
         // RESTORE THE SLOT IF THE COPY THROWS.
         //
@@ -747,6 +777,18 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         // `t` still holds the SOURCE tensor if `to()` throws (the assignment
         // never happens), so putting it back is exact.
         try {
+            // Source-stream fence (see the comment above the try).
+            if (ready && source_device.is_cuda()) {
+                c10::cuda::CUDAGuard sg(source_device);
+                static_cast<c10::cuda::CUDAEvent*>(ready.get())
+                    ->block(c10::cuda::getCurrentCUDAStream(source_device.index()));
+            }
+            // Destination-stream fence (ditto).
+            if (ready && want_device.is_cuda()) {
+                c10::cuda::CUDAGuard dg(want_device);
+                static_cast<c10::cuda::CUDAEvent*>(ready.get())
+                    ->block(c10::cuda::getCurrentCUDAStream(want_device.index()));
+            }
             // GPU->GPU GOES THROUGH THE HOST. ATen's cross-device copy
             // (copy_device_to_device) issues a direct device-to-device
             // memcpy, which requires peer access between the two cards.
@@ -778,7 +820,16 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
                     t.sizes(), t.strides(),
                     t.options().device(torch::kCPU).pinned_memory(true));
                 host.copy_(t, /*non_blocking=*/false);
-                t = host.to(want_device, /*non_blocking=*/true);
+                // BLOCKING H2D ON PURPOSE (round-6 audit, same class as the
+                // CPU-destination branch below): a non_blocking copy records
+                // the destination stream on the pinned block, and the block's
+                // deleter (CachingHostAllocatorImpl::free) then records a
+                // CUDA event — a checked call inside a noexcept deleter, so a
+                // peer-lane sticky fault landing between the memcpy and the
+                // free is a terminate. Blocking records nothing on the block
+                // and the destination sync below already made this path
+                // synchronous, so nothing is lost.
+                t = host.to(want_device, /*non_blocking=*/false);
             } else {
                 // A CPU DESTINATION IS COPIED BLOCKING ON PURPOSE. ATen
                 // allocates the destination of a non_blocking accelerator->
@@ -900,6 +951,8 @@ void StageBus::clear()
 {
     {
         std::unique_lock lk(mu_);
+        // Park every fence BEFORE the container drops it (round-6).
+        for (auto& [key, slot] : slots_) drop_event(slot.ready_event);
         slots_.clear();
     }
     // Wake any consumer parked in take(): its slot is gone now, so it will
@@ -916,8 +969,14 @@ void StageBus::clear_stages(const std::vector<std::string>& stage_ids)
         std::unique_lock lk(mu_);
         for (auto it = slots_.begin(); it != slots_.end(); ) {
             // Erasing the Slot drops its held tensor (host + any CUDA storage).
-            if (ids.count(it->first.first)) it = slots_.erase(it);
-            else                            ++it;
+            // Its fence is parked first: this is the ordinary failure path
+            // of a job that died on a sticky card (round-6, see drop_event).
+            if (ids.count(it->first.first)) {
+                drop_event(it->second.ready_event);
+                it = slots_.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
     // Wake any consumer parked in take() on one of the erased slots so it
@@ -961,7 +1020,7 @@ std::size_t StageBus::evacuate_to_host(const std::vector<std::string>& stage_ids
         // The tensor now lives on the host; the device event describes a stream
         // this slot no longer has anything on, so a later take() must not block
         // on it.
-        slot.ready_event.reset();
+        drop_event(slot.ready_event);
         ++moved;
         spdlog::info("[stage-limbo] parked {} slot={} ({:.2f} MiB) cuda:{} -> host; card released while the job waits",
                      key.first, key.second, mib, src);

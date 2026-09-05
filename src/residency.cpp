@@ -571,7 +571,15 @@ void CardResidency::unpin(TenantId t, std::uintptr_t slot_base, bool policy) {
         // pin() refused (retiring at the time): the arena was never pinned, so
         // it must not be unpinned either.
         if (it->second.pins == 0) return;
-        --it->second.pins;
+        // NOT decremented yet (round-6 audit): the row pin is what keeps
+        // forget() declining. Dropping it BEFORE the arena pin opened a
+        // window where a peer's reclaim named this tenant, forget() granted,
+        // the unload hook dropped the module, and WeightSlot::release()
+        // then refused on the arena pin we had not yet released — leaving an
+        // occupied, row-less, module-less slot that plan_fill refuses to
+        // reuse for the same tenant (double footprint on reload) and that
+        // is_resident reports as warm. Arena first, row last: LIFO with
+        // pin() (row, then arena), no lock nesting.
         tenant = it->second.e.tenant;
     }
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
@@ -582,6 +590,14 @@ void CardResidency::unpin(TenantId t, std::uintptr_t slot_base, bool policy) {
         // pin time (band pin), which is name-keyed and correctly so.
         if (slot_base != 0) a->unpin_slot_at(slot_base, policy);
         else                a->unpin_tenant(tenant, policy);
+    }
+    {
+        DeviceState& s = state(device_);
+        std::lock_guard<std::mutex> lk(s.mu);
+        auto it = s.rows.find(t);
+        // The row cannot have retired meanwhile (its pin still held it), but
+        // abandon_all zeroes pins, so the decrement stays guarded.
+        if (it != s.rows.end() && it->second.pins > 0) --it->second.pins;
     }
 }
 

@@ -143,6 +143,18 @@ torch::Tensor sdxl_vae_encode_to_latent(
     int tile_batch,
     const std::set<ComponentKind>& keep_components);
 
+// Cross-card tensor move through PINNED HOST — the 29bb366 shape. ATen's
+// direct cross-device copy needs peer access; the VMM arena maps granules
+// for the OWNING device only and the fleet has zero P2P between every pair,
+// so a direct D2D of arena-backed memory fails (the 257-failure maltose
+// class). Both hops BLOCKING: a D2D rides the SOURCE's stream, so a
+// destination-side sync orders nothing. Degrades to a pageable hop when
+// pinned host memory is transiently exhausted. Non-CUDA endpoints take a
+// plain blocking to(). Shared by the VAE aux decode, the ESRGAN aux upscale
+// and the hires latent's return trip (round-6 audit: the latter two were
+// still direct D2D).
+torch::Tensor hop_via_pinned_host(const torch::Tensor& src, torch::Device dst);
+
 // NOTE on text-encode: deliberately NOT extracted as a helper. Text
 // encoding is ~100 ms total (pos+neg) and is deeply entangled with
 // regional-prompter state, so a clean cut would require restructuring

@@ -322,8 +322,11 @@ std::int64_t Gpu::contended_ms() const {
     // Banked spans plus the OPEN one: a stage sampling this while the card is
     // still contended must see the time already elapsed, or a stage that was
     // contended for its whole life would read a delta of 0.
-    std::int64_t ms = contended_ms_.load(std::memory_order_relaxed);
+    // Both parts read under occ_mu_ (round-6): note_run_end banks the open
+    // span into contended_ms_ and clears contended_open_ under this lock, so
+    // a load taken before the lock could miss a span banked in between.
     std::lock_guard<std::mutex> lk(occ_mu_);
+    std::int64_t ms = contended_ms_.load(std::memory_order_relaxed);
     if (contended_open_)
         ms += std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::steady_clock::now() - contended_since_).count();
@@ -731,8 +734,15 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
                      quote.price / (1024.0 * 1024.0));
     }
     auto try_unload = [&](const ResidentComponent& s, double heat) {
-        const std::size_t got = card.unload_model(s.token);
+        bool fg = false;
+        const std::size_t got = card.unload_model(s.token, &fg);
         freed += got;
+        // A GRANTED unload (even a zero-byte row) empties a weight slot whose
+        // granules only become reusable once the slot VACATES; without this
+        // soft reap the early-exit test `available_bytes() >= need` never
+        // sees the bytes and the loop keeps evicting past what it needed.
+        if (fg)
+            if (auto* a = card.arena()) (void)a->reap_free_slots();
         if (got > 0) {
             spdlog::info("[{}] reserve evict: dropped {} ({:.0f} MiB, "
                          "heat={:.3f}) for the stage's working set",
@@ -794,6 +804,13 @@ void set_current_stage_ctx(const StageCtx* c) noexcept { t_stage_ctx = c; }
 // lane thread with no vmm/arena lock held (VmmSpace contract). Reuses the
 // reserve path's market-priced eviction — daemon and hook cannot disagree
 // about whom to displace. Never sleeps, never polls the driver.
+void vmm_fence_sweep(int cuda_dev) noexcept {
+    try {
+        if (auto* ar = fb::FbCudaAllocator::instance().arena(cuda_dev))
+            ar->sweep_slot_fences();
+    } catch (...) {}
+}
+
 std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
     if (!Gpus::initialised()) return 0;
     Gpu& card = Gpus::instance().card(cuda_dev);
@@ -1811,7 +1828,16 @@ std::size_t Gpu::host_pixels(double bpp, std::size_t keep_reserve,
     // is answered where it should be -- the per-stage reserve, which asks about
     // real bytes at the moment they are needed.
     (void)keep_reserve; (void)fallback;
-    const std::size_t fixed = reserved_vram_bytes() + pinned;
+    // NOT reserved_vram_bytes() (round-6 audit): `total` is the ARENA SPAN,
+    // carved as card total minus fb_arena_reserve precisely to leave the
+    // CUDA context OUTSIDE it, and cuda_ctx_bytes_ ratchets upward over the
+    // boot — subtracting it here double-counted ~0.7-1.5 GiB per card and
+    // made the advertised ceiling shrink mid-run, the moving-ceiling defect
+    // this function's header says it removed. The cuDNN workspace grant IS
+    // arena-served (ws band, set_workspace_grant), so it stays as the one
+    // in-span immovable transient.
+    const std::size_t fixed =
+        pinned + cudnn_ws_bytes_.load(std::memory_order_acquire);
     if (total <= fixed) return 0;
     return static_cast<std::size_t>(static_cast<double>(total - fixed) / bpp);
 }

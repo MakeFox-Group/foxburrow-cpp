@@ -555,9 +555,22 @@ private:
     NV_ENC_REGISTERED_PTR reg_ = nullptr;
 };
 
-// Map/unmap around a single EncodePicture call. NVENC's documented contract is
-// that the client must not touch the surface while it is mapped, so we keep the
-// window as tight as possible.
+// Map/unmap around a single EncodePicture call.
+//
+// KNOWN CONTRACT DEVIATION (round-6 audit), documented rather than fixed.
+// nvEncodeAPI.h (NvEncUnmapInputResource) says: "The client must unmap the
+// buffer after ::NvEncLockBitstream() API returns successfully for encode work
+// submitted using the mapped input buffer" — i.e. the unmap belongs in the
+// output-retrieval path, up to kSubmitAhead frames later, as the NvEncoder
+// sample and FFmpeg's nvenc.c do. This class unmaps at EncodePicture return
+// instead. It works because nvEncSetIOCudaStreams binds the input stream on
+// which the driver's copy out of the client surface is enqueued (see the init
+// comment), so the driver has consumed the surface before the unmap. Doing it
+// the documented way needs a RING of NV12 surfaces (kSubmitAhead+1) — with the
+// single staging surface, keeping the mapping alive would have the NEXT
+// frame's rgb_to_nv12 write into a mapped surface, which the same header
+// forbids outright. Until a surface ring exists, this is the lesser
+// deviation; do not "fix" it by extending the mapping's lifetime alone.
 class MappedResource {
 public:
     MappedResource(void* enc, NV_ENC_REGISTERED_PTR reg) : enc_(enc) {

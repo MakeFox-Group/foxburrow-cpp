@@ -878,6 +878,11 @@ struct StageComponent {
 // unpinned residency on `cuda_dev` until `need` beyond current free is
 // available, market-priced, never sleeping. Returns bytes freed.
 std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need);
+// Fence-sweep hook body (round-6): lift the vacate fences on `cuda_dev`
+// whose events have fired, so the ladder's fence census is current before
+// it decides whether evicting could serve an ask. Takes only the arena mu_;
+// never waits on the device.
+void vmm_fence_sweep(int cuda_dev) noexcept;
 
 // R2: the executing stage's identity, visible to reserve_stage_run so its
 // structural-refusal terminal can request a progress-stamped torch grant.

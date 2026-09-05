@@ -440,6 +440,16 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
 
 void unpoison_device(int dev) noexcept { unpoison_device_impl(dev); }
 void poison_device(int dev) noexcept { poison_dev(dev); }
+void park_cuda_event(std::shared_ptr<c10::cuda::CUDAEvent>&& e) noexcept {
+    if (!e) return;
+    try {
+        std::lock_guard<std::mutex> lk(shared_ev_mu());
+        park_event(std::move(e));
+    } catch (...) {
+        // Quarantine push_back can bad_alloc; the event is then still in
+        // `e` and dies with the caller's handle — the best available.
+    }
+}
 
 std::uint64_t writer_epoch(const std::shared_ptr<std::shared_mutex>& mu) {
     if (!mu) return 0;

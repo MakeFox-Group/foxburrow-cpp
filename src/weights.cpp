@@ -469,7 +469,15 @@ LoadStats Weights::load_into(torch::nn::Module& module,
     stats.slabs_flushed  = packer.slabs;
 
     if (copy_stream.has_value()) {
-        cudaStreamSynchronize(copy_stream->stream());
+        // CHECKED (round-6 audit): this is the one point that declares the
+        // load good, and it used to discard the rc — a failed upload then
+        // reported full bytes_copied and the module forwarded on unwritten
+        // weights (the checksum stamps AFTER the load, so it would have
+        // blessed them). flush() already throws from here, so every caller
+        // handles a throw; the packer awaits its slab before scratch frees.
+        if (const auto e = cudaStreamSynchronize(copy_stream->stream()); e != cudaSuccess)
+            throw std::runtime_error(std::string("Weights::load_into: copy stream failed: ") +
+                                     cudaGetErrorString(e));
     }
 
     // Informational: tensors we hold that the module didn't ask for.

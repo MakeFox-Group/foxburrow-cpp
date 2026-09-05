@@ -39,6 +39,7 @@
 #include <shared_mutex>
 
 #include <torch/torch.h>
+#include <c10/cuda/CUDAEvent.h>
 
 namespace foxburrow {
 
@@ -139,6 +140,16 @@ void unpoison_device(int dev) noexcept;
 // front to latch the flag. Latching here makes every later park on this
 // device deterministic. Idempotent; never clears.
 void poison_device(int dev) noexcept;
+
+// The park, exported (round-6 audit) for the OTHER owner of created CUDA
+// events on a possibly-dying device: StageBus's ready_event fences. Same
+// contract as this file's internal parker — a healthy event is left INTACT
+// in the caller's handle (ordinary destruction follows), a poisoned one is
+// moved into the quarantine and never destroyed. Probes with query() first
+// so a stale poison flag cannot let ~CUDAEvent run on a sticky context.
+// Takes shared_ev_mu() itself; noexcept; safe to call under StageBus::mu_
+// (nothing in this file re-enters the bus).
+void park_cuda_event(std::shared_ptr<c10::cuda::CUDAEvent>&& e) noexcept;
 
 // The device the calling stage is running on, or CPU when there is no CUDA
 // context. Stages run under CUDAStreamGuard(lane.stream()), which also sets the

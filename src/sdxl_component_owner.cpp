@@ -578,7 +578,18 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
   // A missed pin here re-acquires a FRESH copy (the master re-materialises
   // once the raced eviction completes, and the new row's pin lands); after 3
   // misses fail honestly-retriable, same as the displaced-guard's fatal path.
+  // A confirmed weight TEAR drops the copy (drop_from) but that alone leaves
+  // the residency row live and billed at full size (round-6 audit): the
+  // tenancy hook cannot be run while our local `copy` still shares the
+  // module's control block (holders_on > 0 -> decline). Stash the token and
+  // retire it at the top of the NEXT pass, once copies_ is erased and the
+  // local copy destroyed — weak.lock() then fails and the hook grants.
+  TenantId torn_tok = kNoTenant;
   for (int attempt = 0; ; ++attempt) {
+    if (torn_tok != kNoTenant) {
+        (void)card().unload_model(torn_tok);   // row of the torn copy dropped last pass
+        torn_tok = kNoTenant;
+    }
     // See get_unet: the fence must fire only on a real WRITE. Gating on
     // clip_l_loaded_ was the fence-clobber bug: release_clip_handles resets
     // that flag every job while the shared copy stays warm, so every job
@@ -642,6 +653,7 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
                 throw std::runtime_error(
                     "CLIP_L resident weights torn (checksum mismatch with no "
                     "writer) — retriable, cold reload on retry");
+            torn_tok = copy.token();   // retired at the top of the next pass (round-6)
             model->drop_from(card);
             continue;
         }
@@ -660,7 +672,8 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
     }
     // PUBLISH THE WRITER FENCE — see the block comment over the UNet's,
     // including why this is conditional on an actual materialisation.
-    if (clip_l_fresh) publish_writer_fence(clip_l_mu_, device_);
+    // (Writer fence: recorded at the tail of ClipModel::materialise, where the
+    // write happens — round-6. clip_l_fresh still gates the checksum stamp.)
     if (!tok_clip_l_) return clip_l_;
     card().touch_model(tok_clip_l_);
     // Pin handoff (see load_pin_unet_): outside life_->m, released when
@@ -691,7 +704,18 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
 CLIPGEncoder& SDXLPipeline::get_clip_g() {
   // PIN-OR-RETRY — see get_clip_l. A displaced CLIP-G is the WORST of the
   // four: wrong conditioning at a valid-looking output, no tripwire.
+  // A confirmed weight TEAR drops the copy (drop_from) but that alone leaves
+  // the residency row live and billed at full size (round-6 audit): the
+  // tenancy hook cannot be run while our local `copy` still shares the
+  // module's control block (holders_on > 0 -> decline). Stash the token and
+  // retire it at the top of the NEXT pass, once copies_ is erased and the
+  // local copy destroyed — weak.lock() then fails and the hook grants.
+  TenantId torn_tok = kNoTenant;
   for (int attempt = 0; ; ++attempt) {
+    if (torn_tok != kNoTenant) {
+        (void)card().unload_model(torn_tok);   // row of the torn copy dropped last pass
+        torn_tok = kNoTenant;
+    }
     // See get_clip_l: the fence gates on copy_on's fresh bit, never on the
     // per-pipeline loaded flag that resets every job.
     bool clip_g_fresh = false;
@@ -737,6 +761,7 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
                 throw std::runtime_error(
                     "CLIP_G resident weights torn (checksum mismatch with no "
                     "writer) — retriable, cold reload on retry");
+            torn_tok = copy.token();   // retired at the top of the next pass (round-6)
             model->drop_from(card);
             continue;
         }
@@ -752,7 +777,7 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
     }
     // PUBLISH THE WRITER FENCE — see the block comment over the UNet's,
     // including why this is conditional on an actual materialisation.
-    if (clip_g_fresh) publish_writer_fence(clip_g_mu_, device_);
+    // (Writer fence: recorded at the tail of ClipModel::materialise — round-6.)
     if (!tok_clip_g_) return clip_g_;
     card().touch_model(tok_clip_g_);
     // Fresh path already holds the copy_on-time pin — see get_clip_l's tail.
@@ -789,7 +814,18 @@ SDXLUNet& SDXLPipeline::get_unet() {
   // eviction completes, the master re-materialises and the new row's pin
   // lands — and after 3 misses fails honestly-retriable instead of ever
   // sampling foreign bytes.
+  // A confirmed weight TEAR drops the copy (drop_from) but that alone leaves
+  // the residency row live and billed at full size (round-6 audit): the
+  // tenancy hook cannot be run while our local `copy` still shares the
+  // module's control block (holders_on > 0 -> decline). Stash the token and
+  // retire it at the top of the NEXT pass, once copies_ is erased and the
+  // local copy destroyed — weak.lock() then fails and the hook grants.
+  TenantId torn_tok = kNoTenant;
   for (int attempt = 0; ; ++attempt) {
+    if (torn_tok != kNoTenant) {
+        (void)card().unload_model(torn_tok);   // row of the torn copy dropped last pass
+        torn_tok = kNoTenant;
+    }
     // GPU-RESIDENT bake: if the stack pending for this request differs from what is currently merged into
     // the resident unet_ (a different LoRA set, or clean vs baked), the resident weights are dirty for this
     // job — drop them so the block below reloads the CLEAN UNet and re-bakes. A matching sig reuses the
@@ -877,6 +913,7 @@ SDXLUNet& SDXLPipeline::get_unet() {
                 throw std::runtime_error(
                     "UNet resident weights torn (checksum mismatch with no "
                     "writer) — retriable, cold reload on retry");
+            torn_tok = copy.token();   // retired at the top of the next pass (round-6)
             model->drop_from(card);
             continue;
         }
@@ -894,52 +931,26 @@ SDXLUNet& SDXLPipeline::get_unet() {
         unet_baked_sig_ = pending_bake_sig_;
         unet_loaded_    = true;
     }
-    // PUBLISH THE WRITER FENCE. THIS IS THE fp8 MULTILANE NaN.
+    // THE WRITER FENCE — THE fp8 MULTILANE NaN — IS NOW RECORDED AT THE TAIL
+    // OF UnetModel::materialise, NOT HERE (round-6 audit).
     //
-    // SDXL built the READER half of the cross-lane protocol and never the
-    // writer half. LoraScope takes the right lock on the right mutex and calls
-    // fence_acquire in both its paths -- but fence_acquire waits on
-    // slot.writer_ev, and writer_ev is set ONLY by publish_writer_fence, which
-    // no SDXL code path called. Every other family calls it (ltx, flux2,
-    // zimage, anima, h3). The reader fence was therefore finding an empty slot
-    // and waiting on nothing, which is exactly what shared_module_guard.hpp
-    // warns about in as many words: "without it a Shared acquire finds an empty
-    // slot and walks straight into a live copy".
+    // History: SDXL built the READER half of the cross-lane protocol and never
+    // the writer half. LoraScope's fence_acquire waits on slot.writer_ev, which
+    // is set ONLY by publish_writer_fence — and no SDXL path called it, so the
+    // reader fence found an empty slot and "walked straight into a live copy"
+    // (shared_module_guard.hpp). Lane A returned while its H2D restore and fp8
+    // quantise kernels were still in flight on A's stream; lane B's first
+    // forward read weights still being written: fp8 AND multilane, always
+    // step 0, recovers on retry, whole rows NaN and never inf (e4m3 has no
+    // infinity encoding).
     //
-    // A std::mutex orders the HOST enqueue and nothing else. Lane A publishes
-    // this copy and returns while its H2D restore and its fp8 quantise kernels
-    // are still in flight on lane A's stream; lane B takes the shared lock,
-    // sees no event to block on, and launches its first forward on lane B's
-    // stream against weights that are still being written.
-    //
-    // Every observed detail of that bug follows from this and no other cause:
-    //   * needs fp8 AND multilane   one stream is self-ordered; the promotion
-    //                               kernels are the unsynchronised writes.
-    //   * always step 0             the first forward after the handle is
-    //                               acquired is the only one inside the window.
-    //   * recovers on retry         same weights, same inputs -- by the retry
-    //                               the writes have landed.
-    //   * peers-in-module = 0       the peer already returned on the HOST. That
-    //                               counter cannot see its GPU work.
-    //   * whole rows NaN            a tensor not yet copied, not a bad value.
-    //   * ZERO inf, ever            e4m3 has no infinity encoding at all, so
-    //                               unwritten bytes can only decode as NaN.
-    //                               This was the observation nothing explained.
-    //
-    // Outside life_->m on purpose: publish_writer_fence takes the shared-event
-    // mutex, and life_->m is taken by the evictor thread in the unload hook.
-    // Recorded on the CURRENT stream, which is the loading lane's, so it
-    // captures exactly the work that must complete before any reader runs.
-    //
-    // ONLY WHEN THIS CALL ACTUALLY MATERIALISED. publish_writer_fence now
-    // CHAINS on a live prior event instead of replacing it, so a spurious
-    // publish is no longer destructive — but it is still a lie about a write
-    // that never happened, and the manager-cold/copy-warm reacquire (the
-    // *_loaded_ flags reset every job/variant-switch while the shared copy
-    // stays warm) made that lie fire on nearly every job. Gate on the fresh
-    // bit copy_on hands out: true exactly when materialise() wrote device
-    // memory on THIS lane's stream.
-    if (unet_fresh) publish_writer_fence(unet_mu_, device_);
+    // The first fix recorded the fence HERE, gated on copy_on's fresh bit. That
+    // was too late: Model::ensure_locked_ publishes the copy and wakes waiters
+    // BEFORE copy_on returns, and verify_or_stamp_weights above host-syncs, so
+    // the event recorded here was already complete and peers had already
+    // passed fence_acquire — safety rested on every load path happening to
+    // host-sync. materialise() records it where the write is, on the loading
+    // stream, before anyone can be handed the copy.
     if (tok_unet_) {
         card().touch_model(tok_unet_);
         // Fresh path already holds the copy_on-time pin on this exact token —
@@ -1606,8 +1617,15 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
         ? label_ : baked_label(label_, pending_bake_sig_);
     TenantId unet_by_name = kNoTenant;
     if (keep.count(ComponentKind::UNet) != 0) {
-        unet_by_name = residency_of(device_.index())
-                           .token_for_tenant(component_tenant(unet_stage_label, "unet"));
+        auto& res = residency_of(device_.index());
+        unet_by_name = res.token_for_tenant(component_tenant(unet_stage_label, "unet"));
+        // A CLEAN fp8 UNet's row carries the fp8 master's label, not the
+        // bare component name (round-6 audit — see unet_fp8_tenant): without
+        // this second lookup the by-name pin was inert for every clean fp8
+        // UNet on the fleet, the warm copy went through make_room unpinned
+        // and displaced() logged a false DISPLACED every time.
+        if (unet_by_name == kNoTenant && pending_bake_sig_.empty())
+            unet_by_name = res.token_for_tenant(unet_fp8_tenant(label_));
         if (unet_by_name != kNoTenant && unet_by_name != tok_unet_)
             hard_active.insert(unet_by_name);
     }

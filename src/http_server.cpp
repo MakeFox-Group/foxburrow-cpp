@@ -847,11 +847,14 @@ public:
         dispatcher_ = d;
         running_ = true;
         stop_ = false;
-        // Guarded entry: this loop calls CUDAGuard/cudaMemGetInfo-bearing
-        // free_vram()/total_vram() every few seconds. Those throw c10::Error once
-        // a device context goes sticky, and an escape from a thread entry is an
-        // unconditional std::terminate — a periodic STATUS broadcast must never
-        // be able to kill nine GPUs of in-flight work.
+        // Guarded entry, as a last line: an escape from a thread entry is an
+        // unconditional std::terminate, and a periodic STATUS broadcast must
+        // never be able to kill nine GPUs of in-flight work. (The CUDA-throw
+        // rationale this comment once carried is stale — worker_statuses()
+        // now checks return codes and reads the arena ledger — but bad_alloc
+        // and range errors remain.) The loop ALSO guards each iteration
+        // (round-6), so a single bad frame no longer silences status_update
+        // for the process life.
         thr_ = std::thread([this] {
             try { loop(); }
             catch (const std::exception& e) {
@@ -1068,6 +1071,10 @@ private:
                 dirty_ = false;
             }
             if (!dispatcher_) continue;
+            // Per-iteration guard, same reason as StatusBroadcaster::loop
+            // (round-6): one bad delta must not end inventory deltas for
+            // the process life.
+            try {
             auto& reg = dispatcher_->registry();
 
             nlohmann::json add_arr = nlohmann::json::array();
@@ -1101,6 +1108,13 @@ private:
             f["removed"] = std::move(rm_arr);
             f["renamed"] = std::move(renamed_arr);
             WSManager::get().broadcast({"status"}, f);
+            } catch (const std::exception& e) {
+                spdlog::error("inventory delta broadcaster: frame failed (skipped, "
+                              "loop continues): {}", e.what());
+            } catch (...) {
+                spdlog::error("inventory delta broadcaster: frame failed with a "
+                              "non-std exception (skipped, loop continues)");
+            }
         }
     }
 
@@ -1974,13 +1988,9 @@ void ws_handle_claim(WSSession& session,
                     }
                 }
             }
-            // Spec retention-heat (§7.12.6): record the real model use so the
-            // keeper-lease (§7.9) + value() warmth bias (§7.10.3) track demand.
-            // Deliberately AFTER the gate: a refused claim recorded no heat.
-            foxburrow::broker_instance().on_model_use(
-                p.model,
-                static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count()));
+            // (Retention heat is recorded just before accept_gate().accept()
+            // below — past EVERY refusal, not only the cold-model gate here;
+            // round-6 audit.)
             job = std::make_shared<foxburrow::GenerateJob>(
                 job_id, family, std::move(p));
             if (held_master) job->add_hold(std::move(held_master));
@@ -2190,6 +2200,20 @@ void ws_handle_claim(WSSession& session,
         // Key the exactly-once ACCEPT fence on the FULL job_id string (not a
         // hash<string> of it) so two distinct job_ids can't hash-collide into
         // one gate entry and wrongly fence/dedupe each other.
+        //
+        // Spec retention-heat (§7.12.6): record the real model use so the
+        // keeper-lease (§7.9) + value() warmth bias (§7.10.3) track demand.
+        // Deliberately AFTER EVERY REFUSAL (wont_fit, capacity backstop,
+        // per-family ceiling, superseded race): a refused claim records no
+        // heat. It used to sit past the cold-model gate only, so a job
+        // refused wont_fit and re-offered every 5 s pumped ~12x the heat of
+        // an accepted claim into a model the burrow never ran (round-6).
+        if (auto* gj = dynamic_cast<foxburrow::GenerateJob*>(job.get())) {
+            foxburrow::broker_instance().on_model_use(
+                gj->params().model,
+                static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count()));
+        }
         foxburrow::broker_instance().accept_gate().accept(id, attempt_epoch);
     }
 
@@ -2710,10 +2734,29 @@ void StatusBroadcaster::loop() {
         lk.unlock();
 
         if (!dispatcher_) continue;
-        nlohmann::json snap = build_snapshot();
-        snap["type"] = "status_update";
-        snap["seq"]  = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
-        WSManager::get().broadcast({"status"}, snap);
+        // PER-ITERATION GUARD (round-6 audit): a throw out of one snapshot
+        // used to end this loop for the process life while the separate
+        // 1 Hz heartbeat kept declaring the burrow alive — and the bot's
+        // lease renewal rides active_jobs on every status push, so every
+        // long render then lease-expired with its result discarded. One bad
+        // frame is logged and skipped; the next wake tries again.
+        try {
+            nlohmann::json snap = build_snapshot();
+            snap["type"] = "status_update";
+            snap["seq"]  = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+            WSManager::get().broadcast({"status"}, snap);
+        } catch (const std::exception& e) {
+            static std::atomic<std::uint64_t> n{0};
+            const auto k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 16 || (k & 0x3Fu) == 0)
+                spdlog::error("status broadcaster: snapshot failed (frame skipped, "
+                              "loop continues): {} (occurrence {})", e.what(), k + 1);
+            continue;
+        } catch (...) {
+            spdlog::error("status broadcaster: snapshot failed with a non-std "
+                          "exception (frame skipped, loop continues)");
+            continue;
+        }
 
         // Credit advertisement REMOVED (push-scheduler redesign): the bot makes ALL placement
         // decisions from the burrow ledger it builds out of status_update; no credit_grant frames
@@ -3727,7 +3770,30 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         session->push_json(err);
         return;
     }
-    const std::string type = j.value("type", "");
+    // TYPE-CHECKED READS, shared by every handler below (hoisted from the
+    // cache_map handler, round-6 audit). j.value() throws nlohmann
+    // type_error on a wrong-typed field, and dispatch_frame's catch-all
+    // swallows that with NO reply — for a claim that is a silent claim
+    // timeout on the bot. A malformed field must degrade to its default or
+    // to an explicit error frame, never to silence.
+    auto jnum = [](const nlohmann::json& o, const char* k, long long def) -> long long {
+        auto it = o.find(k);
+        return (it != o.end() && it->is_number()) ? it->get<long long>() : def;
+    };
+    auto jstr = [](const nlohmann::json& o, const char* k) -> std::string {
+        auto it = o.find(k);
+        return (it != o.end() && it->is_string()) ? it->get<std::string>() : std::string{};
+    };
+    // Present-but-wrong-typed: the case that must be ANSWERED, not defaulted.
+    auto jbad_num = [](const nlohmann::json& o, const char* k) -> bool {
+        auto it = o.find(k);
+        return it != o.end() && !it->is_null() && !it->is_number();
+    };
+    auto jbad_str = [](const nlohmann::json& o, const char* k) -> bool {
+        auto it = o.find(k);
+        return it != o.end() && !it->is_null() && !it->is_string();
+    };
+    const std::string type = jstr(j, "type");
     if (type == "ping") {
         nlohmann::json p; p["type"] = "pong";
         session->push_json(p);
@@ -3987,15 +4053,8 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // nlohmann type_error on a wrong-typed field, and dispatch_frame's
         // catch-all swallows that with NO ack — the bot then records the map as
         // delivered and does not resend until lease/3. A malformed field must
-        // degrade to its default, never to silence.
-        auto jnum = [](const nlohmann::json& o, const char* k, long long def) -> long long {
-            auto it = o.find(k);
-            return (it != o.end() && it->is_number()) ? it->get<long long>() : def;
-        };
-        auto jstr = [](const nlohmann::json& o, const char* k) -> std::string {
-            auto it = o.find(k);
-            return (it != o.end() && it->is_string()) ? it->get<std::string>() : std::string{};
-        };
+        // degrade to its default, never to silence. (jnum/jstr are defined
+        // at the top of this function and shared with the claim path.)
         const std::uint64_t seq = static_cast<std::uint64_t>(std::max(0LL, jnum(j, "seq", 0)));
         const int ttl_ms = static_cast<int>(std::clamp(jnum(j, "ttl_ms", 90000), 5000LL, 600000LL));
         std::vector<foxburrow::HostWarmer::MapEntry> ranked;
@@ -4034,7 +4093,7 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         //   {"type":"hint","op":"ready","hint_id":"<job>","model":"stem","ttl_ms":15000}
         // Type-checked like cache_map above: a wrong-typed field degrades to
         // its default instead of a swallowed throw with no ack.
-        auto jstr = [](const nlohmann::json& o, const char* k, const char* def) -> std::string {
+        auto jstr_or = [](const nlohmann::json& o, const char* k, const char* def) -> std::string {
             auto it = o.find(k);
             return (it != o.end() && it->is_string()) ? it->get<std::string>() : std::string(def);
         };
@@ -4044,9 +4103,9 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 ? static_cast<int>(std::clamp(it->get<long long>(), -(1LL << 30), 1LL << 30))
                 : def;
         };
-        const std::string op      = jstr(j, "op", "ready");
-        const std::string hint_id = jstr(j, "hint_id", "");
-        const std::string model   = jstr(j, "model", "");
+        const std::string op      = jstr_or(j, "op", "ready");
+        const std::string hint_id = jstr_or(j, "hint_id", "");
+        const std::string model   = jstr_or(j, "model", "");
         nlohmann::json a;
         a["type"]    = "ack";
         a["of"]      = "hint";
@@ -4090,9 +4149,33 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // Slice: text-frame generate/img2img (no binary).
         // The bot already won the assignment CAS, so the
         // daemon runs feasibility + submit (no lane gate).
-        const std::string req_id   = j.value("req_id", "");
-        const std::string kind_str = j.value("kind", "generate");
-        nlohmann::json params      = j.value("params", nlohmann::json::object());
+        // Typed reads (round-6): a wrong-typed field is ANSWERED with
+        // claim_error code=bad_frame instead of throwing into the
+        // catch-all and letting the bot's claim time out.
+        const std::string req_id = jstr(j, "req_id");
+        {
+            bool bad = jbad_str(j, "req_id") || jbad_str(j, "kind") ||
+                       jbad_num(j, "payload_bytes");
+            if (auto it = j.find("params"); it != j.end() && !it->is_null() && !it->is_object())
+                bad = true;
+            if (auto it = j.find("attempt_epoch"); it != j.end() && it->is_object())
+                bad = bad || jbad_num(*it, "gen") || jbad_num(*it, "seq");
+            if (bad) {
+                nlohmann::json e;
+                e["type"]    = "claim_error";
+                e["req_id"]  = req_id;
+                e["code"]    = "bad_frame";
+                e["message"] = "claim: a field has the wrong JSON type "
+                               "(req_id/kind string, payload_bytes/gen/seq "
+                               "number, params object)";
+                session->push_json(e);
+                return;
+            }
+        }
+        std::string kind_str = jstr(j, "kind");
+        if (kind_str.empty()) kind_str = "generate";
+        nlohmann::json params = nlohmann::json::object();
+        if (auto it = j.find("params"); it != j.end() && it->is_object()) params = *it;
         // job_id is the bot's stable id (string or number).
         std::string job_id;
         if (auto it = j.find("job_id"); it != j.end()) {
@@ -4105,10 +4188,11 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         foxburrow::Epoch attempt{};
         if (auto it = j.find("attempt_epoch");
             it != j.end() && it->is_object()) {
-            attempt.gen = it->value("gen", 0u);
-            attempt.seq = it->value("seq", 0u);
+            attempt.gen = static_cast<decltype(attempt.gen)>(std::max(0LL, jnum(*it, "gen", 0)));
+            attempt.seq = static_cast<decltype(attempt.seq)>(std::max(0LL, jnum(*it, "seq", 0)));
         }
-        const std::size_t cbytes = j.value("payload_bytes", 0ULL);
+        const std::size_t cbytes =
+            static_cast<std::size_t>(std::max(0LL, jnum(j, "payload_bytes", 0)));
         if (cbytes > 0) {
             // Binary-bearing claim (upscale/bgremove/caption/
             // img2img): stash and wait for the binary frame.
@@ -4139,9 +4223,27 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // submit_upscale / submit_tag / submit_bgremove
         // / submit_caption.
         const std::string kind_str = type.substr(7);
-        const std::string req_id   = j.value("req_id", "");
-        const std::size_t bytes    = j.value("payload_bytes", 0ULL);
-        nlohmann::json params      = j.value("params", nlohmann::json::object());
+        const std::string req_id   = jstr(j, "req_id");
+        {
+            // Typed reads (round-6), same reason as the claim frame.
+            bool bad = jbad_str(j, "req_id") || jbad_num(j, "payload_bytes");
+            if (auto it = j.find("params"); it != j.end() && !it->is_null() && !it->is_object())
+                bad = true;
+            if (bad) {
+                nlohmann::json e;
+                e["type"]    = "error";
+                e["code"]    = "bad_frame";
+                e["req_id"]  = req_id;
+                e["message"] = "submit: a field has the wrong JSON type "
+                               "(req_id string, payload_bytes number, params object)";
+                session->push_json(e);
+                return;
+            }
+        }
+        const std::size_t bytes =
+            static_cast<std::size_t>(std::max(0LL, jnum(j, "payload_bytes", 0)));
+        nlohmann::json params = nlohmann::json::object();
+        if (auto it = j.find("params"); it != j.end() && it->is_object()) params = *it;
         if (bytes > 0) {
             // Stash and wait for the binary frame.
             if (session->has_pending_submit()) {

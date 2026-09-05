@@ -640,6 +640,24 @@ int parse_int(const std::string& v) {
     return std::stoi(trim(v));
 }
 
+// STRICT (round-6 audit): get_or<double> used to swallow every stod failure
+// and hand back the compiled default, so `sched_base_shift = O.80` booted
+// clean on the wrong ladder — the silent-default failure this parser exists
+// to prevent. Whole value must parse; names the key in the error.
+double parse_double(const std::string& key, const std::string& v) {
+    const std::string s = trim(v);
+    std::size_t pos = 0;
+    double d = 0.0;
+    try {
+        d = std::stod(s, &pos);
+    } catch (const std::exception&) {
+        throw std::runtime_error("config: '" + key + "' expects a number, got '" + v + "'");
+    }
+    if (pos != s.size())
+        throw std::runtime_error("config: '" + key + "' expects a number, got '" + v + "'");
+    return d;
+}
+
 using Section = std::unordered_map<std::string, std::string>;
 using Ini = std::vector<std::pair<std::string, Section>>;  // ordered
 
@@ -737,8 +755,7 @@ template <>
 double get_or<double>(const Section& s, const std::string& key, double fallback) {
     auto it = s.find(key);
     if (it == s.end()) return fallback;
-    try { return std::stod(it->second); }
-    catch (...) { return fallback; }
+    return parse_double(key, it->second);
 }
 
 std::optional<int> get_opt_int(const Section& s, const std::string& key) {

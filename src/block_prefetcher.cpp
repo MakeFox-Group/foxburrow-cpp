@@ -574,6 +574,12 @@ void BlockPrefetcher::prefetch(torch::nn::Module& block,
     // current stream, and we want subsequent copies (also on copy_stream)
     // to see those allocations as ordered before them.
     c10::cuda::CUDAStreamGuard guard(*copy_stream_);
+    // The copy stream waits for the compute stream's last consumed block
+    // BEFORE this block's storage (a ring entry the compute stream may
+    // still be reading) is touched — see last_compute_ev_. A stream wait,
+    // not a host sync; the D-deep overlap is kept.
+    if (last_compute_ev_ && last_compute_ev_->isCreated())
+        last_compute_ev_->block(*copy_stream_);
     allocate_storage_(block);
     issue_copies_(block, block_prefix);
     if (post_load_hook) post_load_hook();
@@ -604,8 +610,15 @@ void BlockPrefetcher::wait_for_next() {
     // Make the CURRENT compute stream wait for the front-of-queue event.
     // Note: block(stream) is the cuda-stream-wait-for-event op — submits
     // a wait to the compute stream, doesn't sync the host.
-    events_.front().block(at::cuda::getCurrentCUDAStream(device_.index()));
+    const auto compute = at::cuda::getCurrentCUDAStream(device_.index());
+    events_.front().block(compute);
     events_.pop_front();
+    // Mark where the compute stream is now: everything it enqueued so far
+    // (the previous blocks' forwards) precedes this point. The NEXT
+    // prefetch's ring-entry reuse waits on it (see last_compute_ev_).
+    at::cuda::CUDAEvent cev;
+    cev.record(compute);
+    last_compute_ev_ = std::move(cev);
 }
 
 }  // namespace foxburrow

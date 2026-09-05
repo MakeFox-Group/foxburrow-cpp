@@ -87,6 +87,7 @@
 #include <unistd.h>   // write / STDERR_FILENO for the async-signal-safe SIGINT handler
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -245,6 +246,10 @@ int main(int argc, char** argv) {
     // of sleeping for a peer's step boundary. Guarded inside the hook by
     // Gpus::initialised(), so wiring it this early is safe.
     fb::set_reclaim_hook(&foxburrow::vmm_immediate_reclaim);
+    // Round-6: the rung terminals sweep vacate fences BEFORE they decide
+    // whether an eviction could serve the ask (fence_blocked classification
+    // ahead of reclaim_now). Arena-null-safe inside the hook.
+    fb::set_fence_sweep_hook(&foxburrow::vmm_fence_sweep);
 
     // EVENT REAPER (P4, bridge form): a dedicated thread sweeps every carved
     // device's pending-free queue on a short cadence, so bytes freed behind
@@ -765,17 +770,24 @@ int main(int argc, char** argv) {
     std::string assets_dir = "/home/makefoxbot/foxburrow-cpp/assets/tokenizer";
     std::string qwen3_tokenizer_dir = "/home/makefoxbot/foxburrow-cpp/assets/qwen3_tokenizer";
 
+    // A usage error RETURNS from main, never std::exit (round-6 audit): the
+    // host monitor and the event reaper are already running by here and are
+    // joined by RAII guards in this scope; std::exit skips them, static
+    // destruction then destroys a joinable std::thread -> terminate -> the
+    // FATAL report and exit 134 for a typo on the command line.
+    struct UsageError {};
+    try {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto need = [&](const char* opt) {
-            if (i + 1 >= argc) { spdlog::error("{} needs an arg", opt); usage(); std::exit(2); }
+            if (i + 1 >= argc) { spdlog::error("{} needs an arg", opt); usage(); throw UsageError{}; }
             return std::string(argv[++i]);
         };
         auto need_int = [&](const char* opt) -> int {   // audit: bare std::stoi threw out of main → terminate
             const std::string v = need(opt);
             try { return std::stoi(v); }
             catch (const std::exception&) {
-                spdlog::error("{} expects an integer, got '{}'", opt, v); usage(); std::exit(2);
+                spdlog::error("{} expects an integer, got '{}'", opt, v); usage(); throw UsageError{};
             }
         };
         if      (a == "--config")          { config_path = need("--config"); config_required = true; }
@@ -800,6 +812,9 @@ int main(int argc, char** argv) {
         else if (a == "--batch-max")       { batch_max = need_int("--batch-max"); batch_max_from_cli = true; }
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { spdlog::error("unknown arg: {}", a); usage(); return 2; }
+    }
+    } catch (const UsageError&) {
+        return 2;
     }
 
     // ----------------------------------------------------------------------
@@ -2129,10 +2144,29 @@ int main(int argc, char** argv) {
         // that: identical composition, differing IDAT, purely because the free
         // pool moved. A constant makes the plan choice independent of arena
         // size, of peer lanes, and of anything else happening on the card.
-        for (const int d : devs) {
-            const int ws_mib = ini.defaults.cudnn_workspace_mib;
-            fb::FbCudaAllocator::instance().set_workspace_grant(
-                d, static_cast<std::size_t>(std::max(1, ws_mib)) << 20);
+        // PER CARD (round-6 audit): the ledger reservation above resolves
+        // cudnn_workspace_mib through eff_ (a [GPU-<uuid>] override), and
+        // this grant is the ONLY figure cuDNN ever sees — handing every
+        // card the fleet default let a lowered card's plan exceed its
+        // reservation by the override and a raised card strand the
+        // difference. Same uuid match as the wiring loop.
+        {
+            auto& gpus = foxburrow::Gpus::instance();
+            for (std::size_t ci = 0; ci < gpus.card_count(); ++ci) {
+                const auto& card = gpus.card(static_cast<int>(ci));
+                const foxburrow::GpuConfig* gcfg = nullptr;
+                for (const auto& c : ini.gpus)
+                    if (c.uuid == card.uuid()) { gcfg = &c; break; }
+                const int ws_mib = gcfg
+                    ? foxburrow::eff_cudnn_workspace_mib(*gcfg, ini.defaults)
+                    : ini.defaults.cudnn_workspace_mib;
+                fb::FbCudaAllocator::instance().set_workspace_grant(
+                    card.cuda_index(),
+                    static_cast<std::size_t>(std::max(1, ws_mib)) << 20);
+                if (ws_mib != ini.defaults.cudnn_workspace_mib)
+                    spdlog::info("[fb-alloc] cuDNN workspace grant on cuda:{} = {} MiB "
+                                 "(per-card override)", card.cuda_index(), ws_mib);
+            }
         }
 
         // cacheInfo pins cuDNN only. cuBLAS and cuBLASLt take their workspace
@@ -2304,11 +2338,31 @@ int main(int argc, char** argv) {
             return false;
         });
         const auto outcomes = fb::FbCudaAllocator::carve_all(req, devs);
+        bool carve_failed = false;
         for (const auto& oc : outcomes) {
             if (!oc.ok) {
-                spdlog::error("[fb-carve] device {} FAILED: {} — continuing with "
-                              "stock allocation on that card", oc.device, oc.detail);
+                // NOT a benign fallback (round-6 audit). An uncarved card has
+                // no arena: Gpu::available_bytes() answers SIZE_MAX ("unknown,
+                // do not gate"), has_residency() is false so the structural
+                // feasibility check is skipped, and the load metric reads it
+                // as EMPTY — placement PREFERS the broken card and admits
+                // without bound on it, an OOM storm beside healthy siblings.
+                // The same condition when configured (fb_allocator=off) is a
+                // refused boot above; a runtime carve failure gets the same
+                // answer.
+                spdlog::error("[fb-carve] device {} FAILED: {} — an uncarved "
+                              "card cannot be placed on (admission would be "
+                              "unbounded); refusing to start",
+                              oc.device, oc.detail);
+                carve_failed = true;
             }
+        }
+        if (carve_failed) {
+            // Same teardown as the lint-failure exit: probes are already
+            // running and publish into `bus`, an automatic in this scope.
+            if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
+            foxburrow::CpuMeter::instance().stop();
+            return 2;
         }
         // Slot authority reverted to the slot table's own state with the
         // shadow ledger's deletion (WORKING_PLAN 2.11.b): pins land on the
@@ -2656,10 +2710,57 @@ int main(int argc, char** argv) {
         });
     }
 
-    foxburrow::HttpServer server(dispatcher, bus,
-                                  static_cast<uint16_t>(port), io_threads,
-                                  ini.server.api_token,
-                                  ini.server.address);
+    // THE END-OF-MAIN TEARDOWN, shared by the normal return and the
+    // HTTP-server-failed exit below (round-6 audit): driver.start() has
+    // already run, so a failed bind must unwind everything the normal path
+    // does or static destruction runs over live threads.
+    const auto teardown = [&]() {
+        driver.stop();
+        // Background fp8 weight-cache writes outlive the stage that started
+        // them -- 3.2 GB takes a second or two -- and driver.stop() only
+        // drains the stages, not their grandchildren. Without this, main()
+        // can return and run static destruction over spdlog and the cache's
+        // own function-local statics while a writer thread is still using
+        // both.
+        foxburrow::fp8w::drain();
+        // The Gpus collection is a function-local STATIC holding raw pointers
+        // to the EventBus, and its per-card NVML/recovery probe threads
+        // publish into it on a 5 s tick. Static destruction runs long after
+        // this scope, and every static created after Gpus is torn down first
+        // — so without this the probes would keep publishing into a
+        // destroyed bus for the whole of that. Joined here, with the other
+        // bus detaches.
+        if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
+        // The event reaper dereferences Gpus / the arena / spdlog every
+        // 250 ms; a detached copy kept doing so through static destruction.
+        // Stop and join it HERE, before the objects it reads go away (the
+        // guard's destructor would otherwise do it at scope exit, later).
+        g_reaper_stop.store(true, std::memory_order_relaxed);
+        if (event_reaper_guard.t.joinable()) event_reaper_guard.t.join();
+        foxburrow::CpuMeter::instance().stop();
+        foxburrow::DemandTracker::instance().detach();
+        foxburrow::set_residency_event_bus(nullptr);
+        foxburrow::set_stage_bus_event_bus(nullptr);
+        foxburrow::WorkQueue::instance().detach_stage_bus();
+        foxburrow::WorkQueue::instance().detach();
+    };
+
+    // A bad [server] address or a port held by a LIVE process throws out of
+    // the constructor (std::runtime_error / boost::system_error); uncaught
+    // that was a FATAL terminate report and exit 134 for a config problem.
+    std::optional<foxburrow::HttpServer> server_opt;
+    try {
+        server_opt.emplace(dispatcher, bus,
+                           static_cast<uint16_t>(port), io_threads,
+                           ini.server.api_token,
+                           ini.server.address);
+    } catch (const std::exception& e) {
+        spdlog::error("HTTP server failed to start on {}:{}: {}",
+                      ini.server.address, port, e.what());
+        teardown();
+        return 2;
+    }
+    foxburrow::HttpServer& server = *server_opt;
     if (ini.server.api_token.empty()) {
         spdlog::warn("foxburrow is running UNAUTHENTICATED — set [server] api_token = "
                      "<secret> in foxburrow.ini to require Bearer / ?apikey= on /api/v1");
@@ -2686,31 +2787,6 @@ int main(int argc, char** argv) {
     // spdlog, no locks), so it cannot deadlock against a logging thread.
 
     server.run();
-    driver.stop();
-    // Background fp8 weight-cache writes outlive the stage that started them --
-    // 3.2 GB takes a second or two -- and driver.stop() only drains the stages,
-    // not their grandchildren. Without this, main() can return and run static
-    // destruction over spdlog and the cache's own function-local statics while a
-    // writer thread is still using both.
-    foxburrow::fp8w::drain();
-    // The Gpus collection is a function-local STATIC holding raw pointers to the
-    // EventBus below, and its per-card NVML/recovery probe threads publish into
-    // it on a 5 s tick. Static destruction runs long after this scope, and every
-    // static created after Gpus is torn down first — so without this the probes
-    // would keep publishing into a destroyed bus for the whole of that. Joined
-    // here, with the other bus detaches.
-    if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
-    // The event reaper dereferences Gpus / the arena / spdlog every 250 ms; a
-    // detached copy kept doing so through static destruction. Stop and join
-    // it HERE, before the objects it reads go away (the guard's destructor
-    // would otherwise do it at scope exit, later).
-    g_reaper_stop.store(true, std::memory_order_relaxed);
-    if (event_reaper_guard.t.joinable()) event_reaper_guard.t.join();
-    foxburrow::CpuMeter::instance().stop();
-    foxburrow::DemandTracker::instance().detach();
-    foxburrow::set_residency_event_bus(nullptr);
-    foxburrow::set_stage_bus_event_bus(nullptr);
-    foxburrow::WorkQueue::instance().detach_stage_bus();
-    foxburrow::WorkQueue::instance().detach();
+    teardown();   // see the lambda above the HttpServer construction
     return 0;
 }

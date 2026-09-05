@@ -90,6 +90,17 @@ void notify_idle_wait(std::int64_t ms) noexcept;
 // never under capture, never re-entrantly (thread-local guard at the caller).
 void set_reclaim_hook(std::size_t (*fn)(int device, std::size_t need)) noexcept;
 
+// Fence-sweep hook (round-6 audit): the ladder's rung terminals must know
+// whether the idle they cannot harvest sits behind LIFTING vacate fences
+// BEFORE they evict a resident to fund the ask — otherwise every reclaim
+// round's product lands behind a fresh lane-stream fence and the loop strips
+// the card of every unpinned tenant before it ever reports fence_blocked.
+// VmmSpace cannot sweep on its own (fences lift only through the arena's
+// parked events); the daemon wires this to Arena::sweep_slot_fences for the
+// device. Same contract as the reclaim hook: NO vmm lock held, not under
+// capture, noexcept. Null in standalone tools (no sweep, census as-is).
+void set_fence_sweep_hook(void (*fn)(int device)) noexcept;
+
 // Span is defined in cuda_arena.hpp today; during the re-base both headers
 // need it, so it lives here under a guard the arena header mirrors.
 #ifndef FB_SPAN_DEFINED

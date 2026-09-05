@@ -180,7 +180,15 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         if (cudaPointerGetAttributes(&pa, src) == cudaSuccess
             && pa.type == cudaMemoryTypeHost) {
             c10::cuda::CUDAGuard dev_guard(static_cast<c10::DeviceIndex>(device_index));
-            cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+            // rc CHECKED like the ring path (round-6): a synchronous enqueue
+            // failure (invalid dst — arena backing unmapped) must fail the
+            // load at the failing copy, not report success.
+            if (auto e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+                e != cudaSuccess) {
+                note_staging_cuda_error(device_index, "cudaMemcpyAsync(direct)", e);
+                throw std::runtime_error(std::string("pinned_staging: cudaMemcpyAsync failed: ") +
+                                         cudaGetErrorString(e));
+            }
             if (auto* r = ring_for(device_index)) {
                 r->chunks.fetch_add(1, std::memory_order_relaxed);
                 r->bytes_staged.fetch_add(bytes, std::memory_order_relaxed);
@@ -195,7 +203,12 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     DeviceRing* drp = ring_for(device_index);
     if (!drp || drp->alloc_failed || drp->bufs.empty()) {
         // No staging buffers for this device: direct (pageable, slow) copy.
-        cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+        if (auto e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+            e != cudaSuccess) {
+            note_staging_cuda_error(device_index, "cudaMemcpyAsync(pageable)", e);
+            throw std::runtime_error(std::string("pinned_staging: cudaMemcpyAsync failed: ") +
+                                     cudaGetErrorString(e));
+        }
         return;
     }
     DeviceRing& dr = *drp;

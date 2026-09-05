@@ -880,14 +880,24 @@ public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
         return sdxl_keep_keys(model_ref(), {SdxlComp::Vae});
     }
+    // `te_ref` (round-6 audit): this stage READS ctx->encoded (the pre-encoded
+    // prompts, to skip the local CLIP encode) while SdxlTextEncodeStage
+    // WRITES it on another lane thread. In the enhance DAG the two were
+    // independent roots with no ordering edge — a data race whose benign
+    // outcome (te not finished -> pre==nullptr) silently re-ran the full
+    // CLIP load+encode this plumbing exists to eliminate. A control-only
+    // `after` edge to text_encode orders it, exactly as SdxlDenoiseStage
+    // does. nullopt where the ordering is already transitive (the non-
+    // enhance DAG: te -> denoise -> decode -> esrgan -> here).
     SdxlVaeEncodeHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
-                            OutputRef up_ref, int consumers,
-                            int hires_width, int hires_height)
+                            OutputRef up_ref, std::optional<OutputRef> te_ref,
+                            int consumers, int hires_width, int hires_height)
         : Stage(jid, "sdxl_vae_encode_hires",
                 sc, std::move(m)),
           width_(hires_width), height_(hires_height)
     {
         declare_input(up_ref);
+        if (te_ref) declare_after(*te_ref);
         declare_output({kSlotImageBytes, consumers});
     }
     StageRole role() const override { return StageRole::TailDrain; }
@@ -1147,9 +1157,13 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
                      g.params().hires_upscaler},
             OutputRef{src, kSlotImageBytes},
             /*consumers=*/1, w, h));
+        // vae_encode_hires reads ctx->encoded too, and here te is an
+        // independent root: the control `after` edge orders the read behind
+        // the write (round-6).
         const int veh = push(std::make_shared<SdxlVaeEncodeHiresStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
             OutputRef{esrgan, kSlotImageBytes},
+            /*te_ref=*/OutputRef{te, kSlotSdxlPrompts},
             /*consumers=*/1, hw, hh));
         // denoise_hires carries the control `after` edge to text_encode (it reuses ctx->encoded).
         const int dnh = push(std::make_shared<SdxlDenoiseStage>(
@@ -1210,6 +1224,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         veh = push(std::make_shared<SdxlVaeEncodeHiresStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
             OutputRef{esrgan, kSlotImageBytes},
+            /*te_ref=*/std::nullopt,   // transitively ordered: te -> dn -> vd -> esrgan
             /*consumers=*/1, hw, hh));
     } else {
         // LATENT: interpolate the base latent straight to the hires grid. No
@@ -3098,9 +3113,13 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_h3_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
-        // RELEASE BEFORE RESERVE. The pipeline sheds its just-used text
-        // encoder (~25.9 GiB), both VAEs, and the other engine's warm DiT,
-        // then settles the fences — so the reserve below prices a card that
+        // RELEASE BEFORE RESERVE. The pipeline sheds THE JOB'S text encoder
+        // (~25.9 GiB), both VAEs, and the other engine's warm DiT, then
+        // settles the fences — so the reserve below prices a card that
+        // actually has the room. "The job's", not "its just-used": stages
+        // hop lanes and pipelines are per lane, so the encoder was usually
+        // loaded by a SIBLING lane's pipeline; unload_* derive the store
+        // entry from the bundle, not from lane-local memory (round-6).
         // actually has the room. Run only inside stage_dit_sample (i.e.
         // after this reserve), the encoder was still a RESIDENT tenant at
         // reserve time, the backstop hot-veto spared it (idle 0.3 s < 5 s),

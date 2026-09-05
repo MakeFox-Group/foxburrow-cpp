@@ -561,7 +561,10 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // accept (the policy-refusal loop, the post-torch re-accept, the final
     // check), and a re-accept can land on a different card; committing again
     // without releasing the earlier home charged the job on two cards for its
-    // whole life. Release any other card's entry before this one commits.
+    // whole life. COMMIT FIRST, then release elsewhere (recommit_on_take_'s
+    // order): the new home holds the charge before the old one lets go, so a
+    // concurrent admit reading either card errs conservative, never over-admits.
+    card.commit_job(pj->id(), 0, fam, model);
     {
         auto& gpus = foxburrow::Gpus::instance();
         for (std::size_t l = 0; l < gpus.lane_count(); ++l) {
@@ -570,7 +573,6 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
             if (c.job_committed(pj->id())) c.release_job(pj->id());
         }
     }
-    card.commit_job(pj->id(), 0, fam, model);
     return true;
 }
 }  // namespace

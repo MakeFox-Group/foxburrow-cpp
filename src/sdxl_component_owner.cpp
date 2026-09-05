@@ -1621,10 +1621,12 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // them, so the by-name pin was a silent miss for every baked stack.
     const std::string comp_label = (sdxl_ckpt_ && !sdxl_ckpt_->baked_lora_sig.empty())
         ? baked_label(label_, sdxl_ckpt_->baked_lora_sig) : label_;
+    // The VAE is NOT baked: get_vae() registers it under the bare label_.
     auto pin_by_name = [&](ComponentKind k, TenantId tok, const char* subkind) -> TenantId {
         if (keep.count(k) == 0) return kNoTenant;
+        const std::string& lbl = (k == ComponentKind::VAE) ? label_ : comp_label;
         const TenantId by_name = residency_of(device_.index())
-            .token_for_tenant(component_tenant(comp_label, subkind));
+            .token_for_tenant(component_tenant(lbl, subkind));
         if (by_name != kNoTenant && by_name != tok) hard_active.insert(by_name);
         return by_name;
     };

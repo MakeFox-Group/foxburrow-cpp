@@ -300,7 +300,7 @@ private:
 void drain() {
     std::unique_lock<std::mutex> lk(save_mu());
     if (active() == 0) return;
-    spdlog::info("[fp8w] waiting for {} background weight-cache write(s)", active());
+    spdlog::info("[fp8w] waiting for {} background weight-cache write claim(s) (thread + slot each)", active());
     save_cv().wait(lk, [] { return active() == 0; });
 }
 
@@ -316,6 +316,7 @@ void save_async(const WeightId& id, std::shared_ptr<const Weights> w) {
     // SaveSlot claim was invisible to it, so shutdown could return with a
     // multi-GB write still in flight.
     { std::lock_guard<std::mutex> lk(save_mu()); ++active(); }
+    try {
     std::thread([id, w = std::move(w)]() {
         struct Uncount {
             ~Uncount() {
@@ -330,6 +331,12 @@ void save_async(const WeightId& id, std::shared_ptr<const Weights> w) {
             spdlog::warn("[fp8w] background save failed: unknown exception");
         }
     }).detach();
+    } catch (const std::exception& e) {
+        // Thread creation failed: undo the count or drain() waits forever.
+        { std::lock_guard<std::mutex> lk(save_mu()); --active(); }
+        save_cv().notify_all();
+        spdlog::warn("[fp8w] could not start background save thread: {}", e.what());
+    }
 }
 
 bool save(const WeightId& id, const Weights& w) {

@@ -1628,6 +1628,9 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
             spdlog::warn("[fb-slot] commit_fill REFUSED: base {:#x} was vacated in the "
                          "plan/commit gap and its granules are gone — this fill takes "
                          "the band path", plan.base);
+            // The slot stays vacant (not erased as the two plan_fill arms do):
+            // the next plan_fill / allocate on this key reaches one of those
+            // arms and cleans it up; vacant credit is clamped by vacant_backed.
             return false;
         }
         space_.pin(vsp, VmmSpace::kPinSpan);
@@ -1847,12 +1850,8 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
         std::vector<cudaEvent_t> hard_fence_evs;
         bool hard_degraded = false;
         if (!sl.vacant()) {
-            if (g_settle_span != nullptr)
-                g_settle_span(device_, sp.base, sp.bytes);
-            // The span dies wholesale — tell the tracer, or its live map
-            // keeps a ghost UNet per evicted slot and the OOM inventory
-            // reports phantom unnamed weights.
-            Tracer::instance().on_free_range(device_, sp.base, sp.end());
+            // (settle / tracer retirement is announced below, after `ok`: the
+            // degraded-fence and release-failure exits keep the slot.)
             // Back to the space. The span was pinned kPinSpan at carve; the
             // pin comes off first or trim could never touch these granules.
             space_.unpin(sp, VmmSpace::kPinSpan);
@@ -1881,6 +1880,14 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
         const bool ok = hard_fence_evs.empty()
             ? space_.release_span(sp)
             : space_.release_span_fenced(sp, sl.last_tenant());
+        if (ok) {
+            if (g_settle_span != nullptr)
+                g_settle_span(device_, sp.base, sp.bytes);
+            // The span dies wholesale — tell the tracer, or its live map
+            // keeps a ghost UNet per evicted slot and the OOM inventory
+            // reports phantom unnamed weights.
+            Tracer::instance().on_free_range(device_, sp.base, sp.end());
+        }
         if (ok && !hard_fence_evs.empty()) {
             auto& f = slot_fences_[sp.base];
             // UNION, never overwrite — see the soft arm.
@@ -3450,7 +3457,7 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // is a fungible-BYTE question and the physical budget is one shared
     // ledger: granule bands partition VA and granule OWNERSHIP, never bytes.
     // Every proof this function rests on — the squeeze subtraction, the
-    // derived vacant credit, the pending_bytes_ term — is a statement about
+    // derived vacant credit — is a statement about
     // that one budget and survives the split untouched. alloc() spends against
     // the same shared budget, so scoping here would make admission answer a
     // question the allocator does not ask, which is precisely the divergence

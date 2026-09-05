@@ -1195,8 +1195,8 @@ void GpuRunner::loop() {
                 try {
                     foxburrow::log_vram_inventory(lane_.card().device().index(),
                                                   "stage OOM");
-                } catch (const std::exception& e) {
-                    spdlog::warn("[gpu] OOM inventory probe threw — skipped: {}", e.what());
+                } catch (const std::exception& pe) {
+                    spdlog::warn("[gpu] OOM inventory probe threw — skipped: {}", pe.what());
                 } catch (...) {}
                 // VIDEO PREEMPTION (arm/grace/destroy) is DELETED: under the
                 // card-state machine a video stage has no image peers to

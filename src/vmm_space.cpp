@@ -3432,6 +3432,7 @@ void VmmSpace::prune_vacate_guards_locked_(std::int64_t now_ms) noexcept {
         else
             ++it;
     }
+    if (vacate_guards_.empty()) vacate_guard_max_bytes_ = 0;   // the walk bound's only reset besides abandon()
     refresh_guard_bounds_locked_();
 }
 

@@ -1923,7 +1923,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 x_in = x.clone();
                 x_in.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
             }
-            // FOXBURROW_LTX_AUDIO=0 runs the video-only forward, for isolating
+            // [ltx] audio = false runs the video-only forward, for isolating
             // whether the audio stream is what destabilises long clips.
             if (!ltx_audio_enabled()) {
                 auto v0 = dit->forward(x_in.to(dtype_), c, s_i, tok.pos,

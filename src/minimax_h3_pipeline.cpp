@@ -646,7 +646,7 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores, std::size_t card_bytes) {
         if (card_bytes > 0 && Gpus::initialised()) {
             auto& gpus = Gpus::instance();
             for (std::size_t c = 0; c < gpus.card_count(); ++c)
-                if (gpus.card(static_cast<int>(c)).arena_total_vram() == card_bytes) {
+                if (gpus.card(static_cast<int>(c)).total_vram_bytes() == card_bytes) {   // gc.vram_bytes IS total_vram_bytes()
                     te_dev = torch::Device(torch::kCUDA, gpus.card(static_cast<int>(c)).cuda_index());
                     break;
                 }
@@ -2002,10 +2002,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         DenoiseFn den = [&](const torch::Tensor& xin, double sigma) {
             auto v_flat = xin.narrow(1, 0, vn).reshape(vshape);
             auto a_flat = xin.narrow(1, vn, xin.size(1) - vn).reshape(ashape);
-            // Progress + cancel poll, as the main sampler loop reports; without
-            // it an er_sde job showed no sampling progress at all.
-            report_step(step_i, static_cast<int>(sig.size()) - 1);
-            fb.step = step_i;
+            fb.step = step_i;   // progress/cancel: sample_er_sde_rf reports per step
             auto [vv, va] = dit->forward(v_flat, a_flat, cond_rows, text, pack, rope,
                                          sigma, shift_v, shift_a);
             h3_probe("v_video", vv, step_i);

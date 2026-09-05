@@ -261,10 +261,15 @@ struct Interpreter {
                 {
                     int64_t maxidx = offset;
                     int64_t numel = 1;
+                    const int64_t cap = storage_tensor.numel();
                     for (std::size_t i = 0; i < size.size(); ++i) {
                         if (size[i] < 0 || stride[i] < 0) die("_rebuild_tensor_v2: negative size/stride");
-                        numel *= size[i];
-                        if (size[i] > 0) maxidx += (size[i] - 1) * stride[i];
+                        if (size[i] > cap) die("_rebuild_tensor_v2: dimension exceeds storage");
+                        int64_t term = 0;
+                        if (__builtin_mul_overflow(numel, size[i], &numel)
+                            || (size[i] > 0 && (__builtin_mul_overflow(size[i] - 1, stride[i], &term)
+                                                || __builtin_add_overflow(maxidx, term, &maxidx))))
+                            die("_rebuild_tensor_v2: size/stride arithmetic overflows int64");
                     }
                     if (offset < 0 || (numel > 0 && maxidx + 1 > storage_tensor.numel()))
                         die("_rebuild_tensor_v2: view exceeds storage (" + std::to_string(maxidx + 1)

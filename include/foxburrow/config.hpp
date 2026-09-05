@@ -596,7 +596,10 @@ struct DefaultsConfig {
     // roughly a constant per process and a percentage of it is not: 15% is
     // 1.9 GiB on a 12 GiB card and 7.2 GiB on a 48 GiB one, for the same
     // handful of allocations.
-    int fb_arena_pct = 85;
+    // 30: the only carve that reads this is the SCRATCH-ONLY one (stock still
+    // holds every checkpoint's weights there); 85 was the weights-serving figure
+    // and starves stock -- the documented 24-job churn -> 24 failures.
+    int fb_arena_pct = 30;
 
     // [defaults] fb_arena_reserve_mib — absolute bytes of the CARD left OUTSIDE the arena.
     //
@@ -863,7 +866,9 @@ struct LtxConfig {
     // the dev checkpoint uses plain euler_ancestral at ComfyUI's default eta=1,
     // and running it at 0 silently removes noise the model was trained to expect.
     double eta = 0.0;
-    // [ltx] audio — run the audio branch. Default on.
+    // [ltx] audio — DEBUG toggle: skips the audio DENOISE only; the audio
+    // connector and audio VAE still run (their outputs are then undenoised).
+    // Not a production knob. Default on.
     bool audio = true;
 
     double sched_base_shift = 0.95;

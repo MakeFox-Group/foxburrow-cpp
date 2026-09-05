@@ -13,10 +13,11 @@
  *      The block list is computed analytically from the window parameters
  *      (video_start, tokens_per_frame, video_end, num_frames, chunk, radius)
  *      -- no descriptor table.
- *   3. Every block applies an element-wise mask: key j is allowed for query i
- *      iff j < kv_len and (i is a dense row, or j is a global/anchor key, or j
- *      lies in i's own chunk window). Dense rows (text/cond/audio, both anchor
- *      frames, tail) iterate all blocks. So the result is the exact single-pass
+ *   3. Blocks that are not wholly inside a region every row of the CTA may
+ *      see get an element-wise mask: key j is allowed for query i iff j <
+ *      kv_len and (i is a dense row, or j is a global/anchor key, or j lies in
+ *      i's own chunk window). Dense rows (text/cond/audio, both anchor frames,
+ *      tail) iterate all blocks. So the result is the exact single-pass
  *      softmax over each row's key set: no partial merge, no LSE.
  *
  * Derived from thu-ml/SageAttention (Apache-2.0); the original notice follows.
@@ -233,12 +234,39 @@ __global__ void qk_int_sv_f8_vdn_window_kernel(
     for (uint32_t r = 0; r < br.n; ++r) br.total += br.b[r] - br.a[r];
   }
   const uint32_t num_iterations = br.total;
+  // Key blocks lying entirely inside a region every row of this CTA may see
+  // need no element-wise mask: [0, g_end), [t_beg, kv_len) and the window
+  // common to all the CTA's rows (the intersection of its two chunks' windows).
+  const uint32_t g_end = (w.num_frames <= 2) ? kv_len : w.video_start + w.tokens_per_frame;
+  const uint32_t t_beg = (w.num_frames <= 2) ? 0 : w.video_end - w.tokens_per_frame;
+  // Only the CTA's INNER rows restrict anything: a CTA straddling frame 0 /
+  // frame 1 (or frame F-2 / F-1) has dense rows that see everything AND inner
+  // rows that do not, so the common window is that of its inner-row span.
+  uint32_t cta_wlo = 0, cta_whi = kv_len;
+  if (w.num_frames > 2) {
+    const uint32_t i0 = bx * CTA_Q;
+    const uint32_t i1 = min(i0 + CTA_Q, qo_len) - 1;
+    const uint32_t j0 = max(i0, w.video_start + w.tokens_per_frame);
+    const uint32_t j1 = min(i1, w.video_end - w.tokens_per_frame - 1);
+    if (j0 <= j1) {
+      uint32_t lo0, hi0, lo1, hi1;
+      row_window(w, j0, lo0, hi0);
+      row_window(w, j1, lo1, hi1);
+      cta_wlo = w.video_start + max(lo0, lo1) * w.tokens_per_frame;
+      cta_whi = w.video_start + (min(hi0, hi1) + 1) * w.tokens_per_frame;
+    }
+  }
+  auto block_needs_mask = [&](uint32_t b) {
+    const uint32_t k0 = b * CTA_K, k1 = k0 + CTA_K;   // [k0, k1)
+    if (k1 > kv_len) return true;
+    if (k1 <= g_end) return false;
+    if (k0 >= t_beg) return false;
+    return !(k0 >= cta_wlo && k1 <= cta_whi);
+  };
 
   // ---- per-thread row masks: each thread owns 4 query rows ----------------
   //   row(fq, j) = Q_idx_lane_base + fq*16 + 8*j  (j = (k%4)/2 in the fragment)
   // Allowed keys for a row: [0, g_end) U [t_beg, kv_len) U [wlo, whi).
-  const uint32_t g_end = (w.num_frames <= 2) ? kv_len : w.video_start + w.tokens_per_frame;
-  const uint32_t t_beg = (w.num_frames <= 2) ? 0 : w.video_end - w.tokens_per_frame;
   uint32_t wlo[num_tiles_q][2], whi[num_tiles_q][2];
 #pragma unroll
   for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
@@ -323,17 +351,26 @@ __global__ void qk_int_sv_f8_vdn_window_kernel(
 
     const float dequant_scale = q_scale * K_scale[k_scale_base + blk];
     float RS_f32[num_tiles_q][num_tiles_k][8];
+    if (block_needs_mask(blk)) {   // CTA-uniform branch
 #pragma unroll
-    for (uint32_t fq = 0; fq < num_tiles_q; fq++)
+      for (uint32_t fq = 0; fq < num_tiles_q; fq++)
 #pragma unroll
-      for (uint32_t fk = 0; fk < num_tiles_k; fk++)
+        for (uint32_t fk = 0; fk < num_tiles_k; fk++)
 #pragma unroll
-        for (uint32_t k = 0; k < 8; k++)
-          RS_f32[fq][fk][k] = __int2float_rz(RS[fq][fk][k]) * dequant_scale;
-
-    apply_window_mask(blk * CTA_K + K_idx_lane_local, RS_f32);
-
-    update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false>(RS_f32, RO, m, d, original_sm_scale);
+          for (uint32_t k = 0; k < 8; k++)
+            RS_f32[fq][fk][k] = __int2float_rz(RS[fq][fk][k]) * dequant_scale;
+      apply_window_mask(blk * CTA_K + K_idx_lane_local, RS_f32);
+      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false>(RS_f32, RO, m, d, original_sm_scale);
+    } else {
+#pragma unroll
+      for (uint32_t fq = 0; fq < num_tiles_q; fq++)
+#pragma unroll
+        for (uint32_t fk = 0; fk < num_tiles_k; fk++)
+#pragma unroll
+          for (uint32_t k = 0; k < 8; k++)
+            RS_f32[fq][fk][k] = __int2float_rz(RS[fq][fk][k]);
+      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false>(RS_f32, RO, m, d, original_sm_scale * dequant_scale);
+    }
     accumulate_d<num_tiles_q, num_tiles_k, ComputeUnit::kCudaCore>(RS_f32, d);
 
     uint32_t RS_f8[num_tiles_q][num_tiles_k / 2][4];

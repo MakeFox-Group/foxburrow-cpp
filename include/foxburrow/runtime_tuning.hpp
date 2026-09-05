@@ -179,6 +179,13 @@ struct RuntimeTuning {
     // linear far branch. Default OFF: a different model, frame-validated first.
     bool        h3_vdn     = false;
     std::string h3_vdn_dir = "vdn/stage-b-step-2000";
+    // [minimax_h3] vdn_fp8_out — the branch's to_out_linear as fp8 (halves its
+    // GEMM). vdn_split_window — window softmax as one global pass + per-chunk
+    // window passes merged by log-sum-exp (faster), vs one call per chunk over
+    // the full key set (no merge). Both exist so the two can be A/B'd on real
+    // renders; defaults are the fast forms.
+    bool h3_vdn_fp8_out      = true;
+    bool h3_vdn_split_window = true;
     // [ltx] sage — SageAttention2++ for the LTX DiT's video self-attention only.
     bool ltx_sage = true;
     // [ltx] LTXVScheduler ladder parameters — distilled and dev checkpoints want

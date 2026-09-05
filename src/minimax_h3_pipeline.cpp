@@ -943,7 +943,8 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     const auto cfg_for_fit = MinimaxH3DiTImpl::config_from_file(ds.header());
     const std::size_t act_seed =
         cfg_for_fit.activation_bytes(static_cast<std::int64_t>(act_rows), elem_b,
-                                     runtime_tuning().h3_sage);
+                                     runtime_tuning().h3_sage,
+                                     /*vdn=*/runtime_tuning().h3_vdn, geo_for_fit.lat_t);
 
     // MEASURED, NOT COMPILED IN. The constant above is a per-token calibration
     // taken at 25752 tokens, and it does NOT hold as tokens grow: a 241-frame

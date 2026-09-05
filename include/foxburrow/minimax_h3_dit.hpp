@@ -169,8 +169,11 @@ struct MinimaxH3Config {
     // derived from THIS checkpoint's own widths and dtype -- not calibrated, not
     // observed. Every term below is a tensor the forward demonstrably allocates;
     // see the definition for the accounting.
+    // `vdn` adds the hybrid attention branch's transients; `frames` sizes its
+    // per-frame fp32 state banks (h3_vdn.hpp).
     std::size_t activation_bytes(std::int64_t tokens, std::size_t elem_bytes,
-                                 bool sage) const;
+                                 bool sage, bool vdn = false,
+                                 std::int64_t frames = 0) const;
     int64_t video_patch_dim() const { return latents_dim * patch_t * patch_h * patch_w; }
 };
 

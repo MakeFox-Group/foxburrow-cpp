@@ -152,7 +152,11 @@ struct H3VdnBranchImpl : torch::nn::Module {
     // Parameters, named as the checkpoint names them under
     // transformer_blocks.N.attn. (see load_h3_vdn_branch).
     torch::Tensor softmax_gate_w, softmax_gate_b;          // [H, hidden], [H]
-    torch::Tensor to_out_linear_w;                         // [hidden, H*d]
+    torch::Tensor to_out_linear_w;                         // [hidden, H*d] bf16 (unused when fp8 set)
+    // The same weight as E4M3 + per-tensor fp32 scale, quantised at load on
+    // cards with fp8 tensor cores (the reference's fp8 recipe quantises this
+    // projection too). Halves the branch's largest GEMM and its 77 MiB/block.
+    torch::Tensor to_out_linear_fp8, to_out_linear_scale;
     torch::Tensor alpha_down_w, alpha_up_w;                // [d, hidden], [H*d, d]
     torch::Tensor alpha_A_log, alpha_dt_bias;              // [H] fp32, [H*d] fp32
     torch::Tensor beta_w;                                  // [H, hidden]
@@ -160,13 +164,18 @@ struct H3VdnBranchImpl : torch::nn::Module {
     torch::Tensor norm_w;                                  // [d]
     torch::Tensor k_sp_w, k_tm_w, v_sp_w, v_tm_w;          // [C,1,5,5], [C,1,5] x2
 
+    // Replace to_out_linear_w by its fp8 form on cards with fp8 tensor cores;
+    // a no-op elsewhere. Called by the loader; the bench calls it too.
+    void quantize_out_proj_fp8();
+
     // Bytes of device parameters (for the vram census / admission).
     std::size_t vram_bytes() const;
 
     int64_t hidden_, head_dim_;
     int     heads_;
 
-private:
+    // The two branch bodies are public so tools/vdn_bench can check each one
+    // against a straight reference implementation; nothing else calls them.
     // The softmax branch: exact windowed attention with dense globals/anchors.
     // q, k, v [S, H, d] -> [S, H, d].
     torch::Tensor window_softmax_(const torch::Tensor& q, const torch::Tensor& k,

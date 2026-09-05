@@ -630,7 +630,8 @@ std::vector<torch::Tensor> minimax_h3_rope(const torch::Tensor& position_ids,
 
 std::size_t MinimaxH3Config::activation_bytes(std::int64_t tokens,
                                               std::size_t elem_bytes,
-                                              bool sage) const {
+                                              bool sage, bool vdn,
+                                              std::int64_t frames) const {
     // COMPUTED FROM THE MODEL'S OWN SHAPES. A bytes-per-token constant cannot be
     // right at every geometry, and an EWMA of observed peaks is worse still: the
     // allocator's peak counts blocks it is HOLDING, not bytes the forward needs
@@ -683,7 +684,27 @@ std::size_t MinimaxH3Config::activation_bytes(std::int64_t tokens,
     // live, so the fixed term below covers it along with rope tables, the adaLN
     // rows and packing scratch, none of which scale with tokens.
     const std::size_t fbcache_hist = 4 * S * H * E;
-    return block_peak + fbcache_hist + (256ull << 20);
+
+    // VDN hybrid attention (h3_vdn.hpp) adds its own transients on top of the
+    // attention arm, and they are NOT small: contiguous [1,H,S,d] copies of
+    // q/k/v for the window slicing (3 SIE), the windowed output and the
+    // global-pass partial (2 SIE), one batch of gathered window K/V (2 SIE
+    // bound) -- the window pass is the peak at about 8 SIE live (the linear
+    // branch computes its statistics in frame groups and stays under that),
+    // plus the fp32 state banks (prefix, suffix, transitions, injections, A,
+    // B: 6 x F x H x d x d x 4). Under-declaring
+    // this is exactly what the note below warns about: the arena's budget rung
+    // then harvests and remaps granules for nearly every allocation the branch
+    // makes, and the denoise runs at a third of its speed (measured 2026-09-05:
+    // 282 s vs the ~215 s the branch's arithmetic costs at 5 s).
+    std::size_t vdn_extra = 0;
+    if (vdn) {
+        const std::size_t Hh = static_cast<std::size_t>(num_heads);
+        const std::size_t d  = static_cast<std::size_t>(head_dim);
+        vdn_extra = 8 * S * I * E
+                  + 6 * static_cast<std::size_t>(std::max<std::int64_t>(frames, 0)) * Hh * d * d * 4;
+    }
+    return block_peak + fbcache_hist + vdn_extra + (256ull << 20);
 }
 
 MinimaxH3Config MinimaxH3DiTImpl::config_from_file(const WeightSource& f) {

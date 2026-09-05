@@ -1180,6 +1180,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.minimax_h3.sage3 = get_or<bool>(*s, "sage3", c.minimax_h3.sage3);
         c.minimax_h3.vdn = get_or<bool>(*s, "vdn", c.minimax_h3.vdn);
         c.minimax_h3.vdn_dir = get_or<std::string>(*s, "vdn_dir", c.minimax_h3.vdn_dir);
+        c.minimax_h3.vdn_fp8_out = get_or<bool>(*s, "vdn_fp8_out", c.minimax_h3.vdn_fp8_out);
+        c.minimax_h3.vdn_split_window =
+            get_or<bool>(*s, "vdn_split_window", c.minimax_h3.vdn_split_window);
         if (c.minimax_h3.vdn && c.minimax_h3.vdn_dir.empty())
             throw std::runtime_error("minimax_h3.vdn_dir must name a directory when vdn = true");
         c.minimax_h3.text_cache_entries =

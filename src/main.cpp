@@ -1033,6 +1033,8 @@ int main(int argc, char** argv) {
             rt.h3_sage3                     = ini.minimax_h3.sage3;
             rt.h3_vdn                       = ini.minimax_h3.vdn;
             rt.h3_vdn_dir                   = ini.minimax_h3.vdn_dir;
+            rt.h3_vdn_fp8_out               = ini.minimax_h3.vdn_fp8_out;
+            rt.h3_vdn_split_window          = ini.minimax_h3.vdn_split_window;
             rt.ltx_sage                     = ini.ltx.sage;
             rt.ltx_eta                      = ini.ltx.eta;
             rt.ltx_fbcache                  = ini.ltx.fbcache;

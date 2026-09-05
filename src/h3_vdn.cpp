@@ -4,6 +4,7 @@
 #include "foxburrow/weight_source.hpp"
 #include "foxburrow/sage_attention.hpp"
 #include "foxburrow/runtime_tuning.hpp"
+#include "foxburrow/fp8_native.hpp"
 
 #include <ATen/ATen.h>
 #include <spdlog/spdlog.h>
@@ -108,9 +109,21 @@ h3_vdn_window_bounds(int64_t num_frames, int radius, int chunk) {
 H3VdnBranchImpl::H3VdnBranchImpl(int64_t hidden, int num_heads, int64_t head_dim)
     : hidden_(hidden), head_dim_(head_dim), heads_(num_heads) {}
 
+void H3VdnBranchImpl::quantize_out_proj_fp8() {
+    if (!to_out_linear_w.defined() || !sage_fp8_supported(to_out_linear_w.device())) return;
+    // Per-tensor E4M3: scale = amax / 448. Quantised once; the bf16 copy is
+    // dropped so the branch does not pay for both.
+    auto w32 = to_out_linear_w.to(torch::kFloat32);
+    auto amax = w32.abs().max().clamp_min(1e-12);
+    to_out_linear_scale = (amax / fp8::kE4M3Max).to(torch::kFloat32);
+    to_out_linear_fp8 = (w32 / to_out_linear_scale).to(torch::kFloat8_e4m3fn).contiguous();
+    to_out_linear_w = torch::Tensor{};
+}
+
 std::size_t H3VdnBranchImpl::vram_bytes() const {
     std::size_t n = 0;
     for (const torch::Tensor* t : {&softmax_gate_w, &softmax_gate_b, &to_out_linear_w,
+                                   &to_out_linear_fp8, &to_out_linear_scale,
                                    &alpha_down_w, &alpha_up_w, &alpha_A_log, &alpha_dt_bias,
                                    &beta_w, &gate_down_w, &gate_up_w, &gate_up_b, &norm_w,
                                    &k_sp_w, &k_tm_w, &v_sp_w, &v_tm_w})
@@ -190,6 +203,36 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
     }
     wclk.mark(H3VdnCtx::kWinDense);
     if (F <= 2) return out.squeeze(0).transpose(0, 1);   // the anchors ARE the clip
+
+    // CHUNKED form ([minimax_h3] vdn_split_window = false): one attention per
+    // chunk over its full key set (globals + frame 0 + window + frame F-1), no
+    // partial merge. Slower (the globals are re-quantised per chunk) but free
+    // of the log-sum-exp merge; kept for A/B against the split form below.
+    if (!runtime_tuning().h3_vdn_split_window) {
+        const int64_t nchunks_c = (F + K - 1) / K;
+        for (int64_t c = 0; c < nchunks_c; ++c) {
+            const int64_t qf0 = std::max<int64_t>(c * K, 1);
+            const int64_t qf1 = std::min<int64_t>((c + 1) * K - 1, F - 2);
+            if (qf0 > qf1) continue;
+            const int64_t lo = std::max<int64_t>(0, (c - R) * K);
+            const int64_t hi = std::min<int64_t>(F - 1, (c + R + 1) * K - 1);
+            std::vector<torch::Tensor> ks, vs_;
+            if (lo <= 1) {
+                ks.push_back(kT.narrow(2, 0, vs + (hi + 1) * L));
+                vs_.push_back(vT.narrow(2, 0, vs + (hi + 1) * L));
+            } else {
+                ks.push_back(kT.narrow(2, 0, vs + L));            vs_.push_back(vT.narrow(2, 0, vs + L));
+                ks.push_back(kT.narrow(2, vs + lo * L, (hi - lo + 1) * L));
+                vs_.push_back(vT.narrow(2, vs + lo * L, (hi - lo + 1) * L));
+            }
+            if (hi < F - 1) { ks.push_back(kT.narrow(2, ve - L, L)); vs_.push_back(vT.narrow(2, ve - L, L)); }
+            if (S > ve)     { ks.push_back(kT.narrow(2, ve, S - ve)); vs_.push_back(vT.narrow(2, ve, S - ve)); }
+            const int64_t r0 = vs + qf0 * L, rn = (qf1 - qf0 + 1) * L;
+            out.narrow(2, r0, rn).copy_(attn(qT.narrow(2, r0, rn), torch::cat(ks, 2), torch::cat(vs_, 2)));
+        }
+        wclk.mark(H3VdnCtx::kWinEdge);
+        return out.squeeze(0).transpose(0, 1);
+    }
 
     // ---- 2. INNER video queries (frames 1..F-2) see: every global row + both
     // anchor frames ("columns") + their own chunk window. Attending the globals
@@ -302,8 +345,15 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     auto sepconv = [&](const torch::Tensor& tokens, const torch::Tensor& sp_w,
                        const torch::Tensor& tm_w) {
         auto vol = tokens.reshape({Fi, gh, gw, C}).permute({0, 3, 1, 2});   // NHWC view
-        vol = at::conv2d(vol, sp_w, {}, /*stride=*/1, /*padding=*/2,
-                         /*dilation=*/1, /*groups=*/C);                      // channels_last out
+        // NATIVE depthwise kernel, cuDNN off for this call: cuDNN's grouped
+        // conv picks an algorithm whose workspace scaled to ~6x the input
+        // (a 5.2 GiB transient ask at 15 s) and the arena refused it — the
+        // native kernel needs none. It wants NCHW-contiguous input.
+        vol = at::_convolution(vol.contiguous(), sp_w, {}, /*stride=*/{1, 1},
+                               /*padding=*/{2, 2}, /*dilation=*/{1, 1},
+                               /*transposed=*/false, /*output_padding=*/{0, 0},
+                               /*groups=*/C, /*benchmark=*/false, /*deterministic=*/false,
+                               /*cudnn_enabled=*/false, /*allow_tf32=*/false);
         auto x = vol.permute({0, 2, 3, 1}).reshape({Fi, L, C});             // [Fi,L,C]
         clk.mark(H3VdnCtx::kConvSp);
         auto xp = torch::constant_pad_nd(x, {0, 0, 0, 0, 2, 2});            // [Fi+4,L,C]
@@ -318,18 +368,28 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     };
     auto k_conv = sepconv(k_raw_v, k_sp_w, k_tm_w);
     auto v_conv = sepconv(v_raw_v, v_sp_w, v_tm_w);
-    auto qf = silu_l2(q_raw_v);                                     // [Fi*L,H,d]
-    auto kf = silu_l2(k_conv);
-    auto vf = torch::silu(v_conv);
-
+    auto qf = silu_l2(q_raw_v);                                     // [Fi*L,H,d], kept for the readout
     auto beta = torch::sigmoid(torch::matmul(xv, beta_w.t()))       // [Fi*L,H]
                     .view({Fi, L, H}).permute({0, 2, 1});           // [Fi,H,L]
-    auto kf_f = kf.view({Fi, L, H, d}).permute({0, 2, 1, 3});       // [Fi,H,L,d]
-    auto vf_f = vf.view({Fi, L, H, d}).permute({0, 2, 1, 3});
     clk.mark(H3VdnCtx::kFeatures);
 
-    // --- 2. per-frame statistics -------------------------------------------
-    auto [A, B] = frame_statistics(kf_f, vf_f, beta);               // [Fi,H,d,d] fp32
+    // --- 2. per-frame statistics, IN FRAME GROUPS ---------------------------
+    // The k/v features and the fp32 k / beta-scaled k that A needs are the
+    // branch's memory peak (four full-sequence tensors, two of them fp32:
+    // ~3.5 GB at 15 s). Only A and B survive this step, so the features are
+    // produced and consumed per group of frames and the peak is one group's.
+    auto A = torch::empty({Fi, H, d, d}, f32), B = torch::empty({Fi, H, d, d}, f32);
+    constexpr int64_t kGroup = 16;
+    for (int64_t f0 = 0; f0 < Fi; f0 += kGroup) {
+        const int64_t n = std::min<int64_t>(kGroup, Fi - f0);
+        auto kf = silu_l2(k_conv.narrow(0, f0 * L, n * L)).view({n, L, H, d}).permute({0, 2, 1, 3});
+        auto vf = torch::silu(v_conv.narrow(0, f0 * L, n * L)).view({n, L, H, d}).permute({0, 2, 1, 3});
+        auto [Ac, Bc] = frame_statistics(kf, vf, beta.narrow(0, f0, n));
+        A.narrow(0, f0, n).copy_(Ac);
+        B.narrow(0, f0, n).copy_(Bc);
+    }
+    k_conv = torch::Tensor{};
+    v_conv = torch::Tensor{};
     clk.mark(H3VdnCtx::kStats);
 
     // --- alpha: exp(-exp(A_log) * softplus(up(down(mean_frame x)) + dt_bias))
@@ -476,7 +536,10 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
                                    v_raw.narrow(0, row0, rows),
                                    x_text, k_t, v_t, Fi, ctx, inner_bounds);   // [rows, C]
     SectionClock clk2(ctx);
-    o.linear_rows = torch::matmul(readout, to_out_linear_w.to(readout.scalar_type()).t());
+    if (to_out_linear_fp8.defined() && readout.scalar_type() == torch::kBFloat16)
+        o.linear_rows = fp8::fp8_scaled_linear(readout, to_out_linear_fp8, to_out_linear_scale, {});
+    else
+        o.linear_rows = torch::matmul(readout, to_out_linear_w.to(readout.scalar_type()).t());
     o.linear_row0 = row0;
     clk2.mark(H3VdnCtx::kOutLinear);
     return o;
@@ -511,6 +574,7 @@ int load_h3_vdn(MinimaxH3DiTImpl& dit, const std::filesystem::path& dir,
         br->softmax_gate_w = want(p + "softmax_gate.up.weight", {H, cfg.hidden}, dtype);
         br->softmax_gate_b = want(p + "softmax_gate.up.bias", {H}, dtype);
         br->to_out_linear_w = want(p + "to_out_linear.weight", {cfg.hidden, C}, dtype);
+        if (dtype == torch::kBFloat16 && runtime_tuning().h3_vdn_fp8_out) br->quantize_out_proj_fp8();
         const std::string la = p + "linear_attention.";
         br->alpha_down_w  = want(la + "alpha.down.weight", {d, cfg.hidden}, dtype);
         br->alpha_up_w    = want(la + "alpha.up.weight", {C, d}, dtype);

@@ -146,8 +146,23 @@ sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
     // The kernel keeps its running max and sum in the LOG2 domain (it folds
     // log2(e) into sm_scale and writes log2(d) + m); convert to natural log so
     // callers can merge partials from any backend the same way.
+    //
+    // AND UNDO THE K-MEAN SMOOTHING. The kernel attends q against (k - mean(k))
+    // (smooth_k): the softmax is invariant to that per-query constant shift,
+    // so the OUTPUT is right, but the log-sum-exp is not -- it is lower by
+    // q . mean(k) * sm_scale for every row. Two partials over different key
+    // sets have different means, so merging their raw LSEs weights them
+    // wrongly; on real H3 keys (large shared mean) the error was enough to
+    // change what the video contained, while random zero-mean test keys hid it
+    // completely. Add the shift back so the LSE is that of the true scores.
     torch::Tensor lse;
-    if (want_lse) lse = lse2 * static_cast<float>(M_LN2);
+    if (want_lse) {
+        auto kmq = km;                                          // [B, H_kv, D]
+        if (h_qo != h_kv) kmq = km.repeat_interleave(h_qo / h_kv, /*dim=*/1);
+        auto shift = torch::matmul(q.to(torch::kFloat32), kmq.to(torch::kFloat32).unsqueeze(-1))
+                         .squeeze(-1) * sm_scale;               // [B, H, L] natural units
+        lse = lse2 * static_cast<float>(M_LN2) + shift;
+    }
     return {o, lse};
 }
 }  // namespace

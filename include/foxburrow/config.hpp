@@ -758,6 +758,9 @@ struct MinimaxH3Config_ {
     // is a different model, not a kernel swap, and must be frame-validated.
     bool        vdn     = false;
     std::string vdn_dir = "vdn/stage-b-step-2000";
+    // [minimax_h3] vdn_fp8_out / vdn_split_window — see runtime_tuning.hpp.
+    bool vdn_fp8_out      = true;
+    bool vdn_split_window = true;
 
     // [minimax_h3] fbcache — First-Block-Cache step skipping for the DiT.
     //

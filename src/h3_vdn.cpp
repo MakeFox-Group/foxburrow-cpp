@@ -551,6 +551,27 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
 }
 
 // ---------------------------------------------------------------------------
+std::size_t h3_vdn_resident_bytes(const std::filesystem::path& dir, bool fp8_out) {
+    // Shape arithmetic from the two files' headers: the branch file as stored,
+    // less half of every to_out_linear weight when it is quantised to fp8 at
+    // load, plus the default LoRA (attached as device records).
+    const auto bpath = dir / "linear_branch" / "model.safetensors";
+    const auto apath = dir / "adapters" / "default" / "adapter_model.safetensors";
+    const std::string kOut = "to_out_linear.weight";
+    std::size_t n = 0;
+    if (std::filesystem::exists(bpath)) {
+        auto h = SafetensorsFile::open_header(bpath);
+        n += h->sum_bytes_with_prefix("");
+        if (fp8_out)
+            for (const auto& k : h->keys())
+                if (k.size() >= kOut.size() && k.compare(k.size() - kOut.size(), kOut.size(), kOut) == 0)
+                    n -= h->sum_bytes_with_prefix(k) / 2;
+    }
+    if (std::filesystem::exists(apath))
+        n += SafetensorsFile::open_header(apath)->sum_bytes_with_prefix("");
+    return n;
+}
+
 int load_h3_vdn(MinimaxH3DiTImpl& dit, const std::filesystem::path& dir,
                 torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;

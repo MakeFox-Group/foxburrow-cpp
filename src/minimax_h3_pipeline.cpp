@@ -1214,8 +1214,15 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // ceiling read through a different accessor, the always_stream
                 // override applied here and not there, and the two free to drift
                 // apart on the next fix to either. It is one call now.
+                // The VDN branch's weights live with the DiT and are weights to
+                // the fit: leaving them out let a 15 s clip go RESIDENT with the
+                // card full (401 s in the arena's harvest loop vs 177 s streamed).
+                const std::size_t vdn_w = runtime_tuning().h3_vdn
+                    ? foxburrow::h3_vdn_resident_bytes(g_h3_dir / runtime_tuning().h3_vdn_dir,
+                                                       runtime_tuning().h3_vdn_fp8_out)
+                    : 0;
                 dcfg.stream_blocks =
-                    stream_component(dev, file_b, job_act_bytes, "h3_dit");
+                    stream_component(dev, file_b + vdn_w, job_act_bytes, "h3_dit");
                 // The defragmentation pass that used to live here is GONE, and
                 // it is worth recording what it was for so nobody reinvents it.
                 //

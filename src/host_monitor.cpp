@@ -185,29 +185,44 @@ void start_host_monitor() {
                                     ours, PinnedHostSlab::live_bytes()
                                               / (1024.0 * 1024.0 * 1024.0));
                         }
-                        // STILL TIGHT AFTER THE RECLAIM -> SHED MASTERS. The
-                        // reclaim can only return what nobody references; when
-                        // the resident set itself is the pressure, the pools
-                        // have to give bytes back. emergency_release ignores
-                        // the budget and takes coldest-first, which is exactly
-                        // the right trade against a box that cannot load.
-                        const std::uint64_t avail_now = proc_kv("/proc/meminfo", "MemAvailable:");
-                        if (avail_now < (std::uint64_t(16) << 20) && ModelCache::initialised()) {
-                            const std::size_t want =
-                                static_cast<std::size_t>((std::uint64_t(24) << 20) - avail_now) << 10;
-                            std::size_t shed = 0;
-                            for (ModelPool* pl : ModelCache::system().pools()) {
-                                if (pl == nullptr || shed >= want) continue;
-                                shed += pl->emergency_release(want - shed);
-                            }
-                            if (shed > 0)
-                                spdlog::warn("[host] shed {:.1f} GiB of host masters — "
-                                             "available was {} GiB and page-locked memory "
-                                             "cannot be swapped or reclaimed by the kernel",
-                                             shed / (1024.0 * 1024.0 * 1024.0),
-                                             avail_now >> 20);
-                        }
                         (void)freed;
+                    }
+                    // STILL REFUSING PAGE-LOCKS AFTER THE RECLAIM -> SHED
+                    // MASTERS. Triggered by ACTUAL REFUSALS, never by a low
+                    // MemAvailable: on a burrow whose whole job is holding a
+                    // large resident pool, low available IS the designed
+                    // steady state, and shedding on it would thrash the pool
+                    // forever. A refusal that survives a cache reclaim is the
+                    // honest "the host is out" signal — the reclaim already
+                    // returned everything unreferenced, so the resident set
+                    // itself is the pressure and the pools have to give bytes
+                    // back. emergency_release ignores the budget and takes
+                    // coldest-first, which is the right trade against a box
+                    // that cannot load the model it was just handed.
+                    {
+                        static std::size_t seen_refusals = 0;
+                        const std::size_t now_refusals = PinnedHostSlab::refusals();
+                        if (now_refusals > seen_refusals) {
+                            const std::size_t fresh = now_refusals - seen_refusals;
+                            seen_refusals = now_refusals;
+                            if (ModelCache::initialised()) {
+                                // Ask for a slab's worth of room, not the whole
+                                // deficit: the next load retries and the pool
+                                // re-warms what is actually wanted.
+                                constexpr std::size_t kWant = std::size_t(8) << 30;
+                                std::size_t shed = 0;
+                                for (ModelPool* pl : ModelCache::system().pools()) {
+                                    if (pl == nullptr || shed >= kWant) continue;
+                                    shed += pl->emergency_release(kWant - shed);
+                                }
+                                spdlog::warn("[host] {} page-lock refusal(s) survived the "
+                                             "cache reclaim — shed {:.1f} GiB of host "
+                                             "masters. Page-locked memory cannot be "
+                                             "swapped or reclaimed by the kernel, so the "
+                                             "resident set is the only thing that can give.",
+                                             fresh, shed / (1024.0 * 1024.0 * 1024.0));
+                            }
+                        }
                     }
                 }
                 prev = now;

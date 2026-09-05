@@ -80,6 +80,12 @@ public:
     // these two must stay in the tens/hundreds and the low hundreds of GiB.
     static std::size_t live_slabs() noexcept;
     static std::size_t live_bytes() noexcept;
+    // Monotonic count of page-lock requests the driver REFUSED even after a
+    // cache reclaim. This is the honest "the host is actually out" signal —
+    // unlike a low MemAvailable, which is the designed steady state on a box
+    // whose whole job is holding a large resident pool. The host monitor sheds
+    // masters only when this MOVES.
+    static std::size_t refusals() noexcept;
 
     // How many slabs one master may hold. The point of this class is that the
     // number is SMALL; the halving retry in Weights::reserve_pinned exists so

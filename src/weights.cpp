@@ -314,6 +314,7 @@ Weights::Weights(std::string label,
 namespace {
 std::atomic<std::size_t> g_slab_count{0};
 std::atomic<std::size_t> g_slab_bytes{0};
+std::atomic<std::size_t> g_slab_refusals{0};
 constexpr std::size_t kSlabAlign = 256;
 }  // namespace
 
@@ -402,6 +403,7 @@ std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept
             }
         }
         if (p == nullptr) {
+            g_slab_refusals.fetch_add(1, std::memory_order_relaxed);
             static std::atomic<int> warned{0};
             if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
                 spdlog::warn("[weights] page-lock refused for a {:.0f} MiB master slab "
@@ -463,6 +465,9 @@ std::size_t PinnedHostSlab::live_slabs() noexcept {
 }
 std::size_t PinnedHostSlab::live_bytes() noexcept {
     return g_slab_bytes.load(std::memory_order_relaxed);
+}
+std::size_t PinnedHostSlab::refusals() noexcept {
+    return g_slab_refusals.load(std::memory_order_relaxed);
 }
 
 bool Weights::reserve_pinned(std::size_t bytes) noexcept {

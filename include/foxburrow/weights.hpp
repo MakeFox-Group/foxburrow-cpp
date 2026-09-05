@@ -201,8 +201,10 @@ public:
     // does exactly that). The returned tensor keeps the slab alive.
     [[nodiscard]] torch::Tensor stage_pinned(const torch::Tensor& cpu_tensor);
 
-    // Page-locked bytes this master actually holds (0 when it went pageable).
+    // Page-locked bytes this master actually holds (0 when it went pageable),
+    // and how many slabs carry them (normally 1, at most kMaxSlabsPerMaster).
     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
+    [[nodiscard]] std::size_t pinned_slabs() const noexcept;
 
     // CONVERT SELECTED ENTRIES ONCE, AT CAPTURE, instead of on every load.
     //

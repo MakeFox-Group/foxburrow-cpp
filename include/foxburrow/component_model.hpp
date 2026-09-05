@@ -197,7 +197,8 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
                  "({:.0f} MiB page-locked in {} slab; the source file is released)",
                  n, prefix, w.bytes() / (1024.0 * 1024.0),
                  (zero_copy ? pinned : w.pinned_bytes()) / (1024.0 * 1024.0),
-                 zero_copy ? "the file's" : (w.pinned_bytes() ? "1" : "0"));
+                 zero_copy ? std::string("the file's")
+                           : std::to_string(w.pinned_slabs()));
     return w;
 }
 

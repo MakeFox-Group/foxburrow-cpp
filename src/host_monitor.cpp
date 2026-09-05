@@ -209,12 +209,16 @@ void start_host_monitor() {
                                 // Ask for a slab's worth of room, not the whole
                                 // deficit: the next load retries and the pool
                                 // re-warms what is actually wanted.
+                                //
+                                // ModelCache's own emergency_release, NOT a
+                                // loop over pools(): it round-robins one victim
+                                // per pool so no single pool is emptied while
+                                // another still holds a colder, larger entry,
+                                // and it carries the retry-amplification guard
+                                // a hand-rolled loop would lose.
                                 constexpr std::size_t kWant = std::size_t(8) << 30;
-                                std::size_t shed = 0;
-                                for (ModelPool* pl : ModelCache::system().pools()) {
-                                    if (pl == nullptr || shed >= kWant) continue;
-                                    shed += pl->emergency_release(kWant - shed);
-                                }
+                                const std::size_t shed =
+                                    ModelCache::system().emergency_release(kWant);
                                 spdlog::warn("[host] {} page-lock refusal(s) survived the "
                                              "cache reclaim — shed {:.1f} GiB of host "
                                              "masters. Page-locked memory cannot be "

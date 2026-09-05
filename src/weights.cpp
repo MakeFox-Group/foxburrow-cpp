@@ -338,7 +338,7 @@ PinnedHostCensus pinned_host_census() noexcept {
     return c;
 }
 
-std::size_t reclaim_pinned_host(const char* why, bool force) noexcept {
+std::size_t reclaim_pinned_host(const char* why, bool force) noexcept try {
     // RATE LIMIT. empty_cache walks the free lists and issues one cudaHostFree
     // per cached block; with a blown-up cache that is tens of thousands of
     // driver calls, so a periodic guard must not run it every tick. An
@@ -347,16 +347,35 @@ std::size_t reclaim_pinned_host(const char* why, bool force) noexcept {
     // skipped because a monitor happened to run a moment ago.
     static std::mutex mu;
     static std::chrono::steady_clock::time_point last{};
-    std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
-    if (!lk.owns_lock()) return 0;          // another thread is already reclaiming
-    const auto now = std::chrono::steady_clock::now();
-    if (!force && last.time_since_epoch().count() != 0 &&
-        now - last < std::chrono::seconds(60))
-        return 0;
-    last = now;
+    static std::atomic<std::uint64_t> generation{0};
+
+    const std::uint64_t seen = generation.load(std::memory_order_acquire);
+    std::unique_lock<std::mutex> lk(mu, std::defer_lock);
+    if (force) {
+        // A FORCED reclaim must never be skipped. It is called by an
+        // allocation that has ALREADY failed, and returning 0 here would make
+        // the caller skip its retry and record a hard refusal — while the
+        // thread holding this lock is at that very moment freeing the memory
+        // that would have satisfied it. So block, and if someone else
+        // reclaimed while we waited, take their result as ours (non-zero, so
+        // the caller retries) rather than doing the work twice.
+        lk.lock();
+        if (generation.load(std::memory_order_acquire) != seen) return 1;
+    } else {
+        lk.try_lock();
+        if (!lk.owns_lock()) return 0;      // another thread is already reclaiming
+        const auto now = std::chrono::steady_clock::now();
+        if (last.time_since_epoch().count() != 0 &&
+            now - last < std::chrono::seconds(60))
+            return 0;
+    }
 
     const PinnedHostCensus before = pinned_host_census();
+    // Nothing cached means nothing to give back; do NOT burn the throttle
+    // window on a no-op, or the next reclaim that could have helped is
+    // blocked for a minute.
     if (before.idle_blocks == 0 && before.idle_bytes == 0) return 0;
+    last = std::chrono::steady_clock::now();
     try {
         if (auto* ha = at::getHostAllocator(at::kCUDA)) ha->empty_cache();
     } catch (const std::exception& e) {
@@ -371,6 +390,7 @@ std::size_t reclaim_pinned_host(const char* why, bool force) noexcept {
         before.bytes > after.bytes ? before.bytes - after.bytes : 0;
     const std::size_t freed_blocks =
         before.blocks > after.blocks ? before.blocks - after.blocks : 0;
+    generation.fetch_add(1, std::memory_order_release);
     if (freed_blocks || freed_bytes)
         spdlog::info("[pinned-host] reclaimed {} cached page-locked block(s) / "
                      "{:.1f} GiB back to the machine ({}); torch host allocator now "
@@ -379,9 +399,13 @@ std::size_t reclaim_pinned_host(const char* why, bool force) noexcept {
                      why ? why : "unspecified",
                      after.blocks, after.bytes / (1024.0 * 1024.0 * 1024.0));
     return freed_bytes;
+} catch (...) {
+    // noexcept: a logging or allocation failure in a recovery path must never
+    // take the daemon down.
+    return 0;
 }
 
-std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept {
+std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept try {
     if (bytes == 0) return nullptr;
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess || p == nullptr) {
@@ -403,7 +427,12 @@ std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept
             }
         }
         if (p == nullptr) {
-            g_slab_refusals.fetch_add(1, std::memory_order_relaxed);
+            // NOT a hard refusal yet: the caller halves the request and
+            // retries, and a reservation that succeeds after halving is a
+            // fully page-locked master. Only Weights::reserve_pinned knows
+            // whether the master ended up with nothing, and it is what counts
+            // the refusal — counting here made a merely fragmented host look
+            // like an out-of-memory one and shed live masters every tick.
             static std::atomic<int> warned{0};
             if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
                 spdlog::warn("[weights] page-lock refused for a {:.0f} MiB master slab "
@@ -431,6 +460,8 @@ std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept
     g_slab_count.fetch_add(1, std::memory_order_relaxed);
     g_slab_bytes.fetch_add(bytes, std::memory_order_relaxed);
     return sp;
+} catch (...) {
+    return nullptr;   // noexcept; the caller halves the request or goes pageable
 }
 
 PinnedHostSlab::~PinnedHostSlab() {
@@ -470,8 +501,12 @@ std::size_t PinnedHostSlab::refusals() noexcept {
     return g_slab_refusals.load(std::memory_order_relaxed);
 }
 
-bool Weights::reserve_pinned(std::size_t bytes) noexcept {
+bool Weights::reserve_pinned(std::size_t bytes) noexcept try {
     if (bytes == 0) return !slabs_.empty();
+    // Reserved up front so the push_back below cannot allocate — this
+    // function is noexcept and runs precisely when host memory is scarce.
+    slabs_.reserve(PinnedHostSlab::kMaxSlabsPerMaster);
+    const bool had_any = !slabs_.empty();
     std::size_t remaining = bytes;
     std::size_t chunk     = bytes;
     bool got_any = false;
@@ -491,8 +526,19 @@ bool Weights::reserve_pinned(std::size_t bytes) noexcept {
         chunk /= 2;
         if (chunk < PinnedHostSlab::kMinSlabBytes) break;
     }
+    // THE HARD REFUSAL, counted exactly once and only here: this master asked
+    // for page-locked memory, exhausted the halving retry AND the cache
+    // reclaim inside make(), and came away with nothing. That — not a low
+    // MemAvailable, and not a first attempt that succeeded at half the size —
+    // is the signal the host monitor sheds masters on.
+    if (!got_any && !had_any)
+        g_slab_refusals.fetch_add(1, std::memory_order_relaxed);
     return got_any;
+} catch (...) {
+    return !slabs_.empty();
 }
+
+std::size_t Weights::pinned_slabs() const noexcept { return slabs_.size(); }
 
 std::size_t Weights::pinned_bytes() const noexcept {
     std::size_t n = 0;

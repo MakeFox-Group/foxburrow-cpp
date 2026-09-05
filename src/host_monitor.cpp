@@ -19,6 +19,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include "foxburrow/weights.hpp"   // PinnedHostSlab census for the granularity tripwire
+
 #include <atomic>
 #include <cstdint>
 #include <fstream>
@@ -123,6 +125,47 @@ void start_host_monitor() {
                                  "paying disk for it",
                                  refaults, (refaults * 4096) >> 20,
                                  now.mem_avail_kb >> 20);
+                }
+                // PAGE-LOCK GRANULARITY TRIPWIRE — the guard that keeps the
+                // 2026-09-05 maltose defect fixed FOREVER.
+                //
+                // Total page-locked bytes are NOT the hazard (a 590 GiB host
+                // pool is deliberate). The COUNT is: every cudaHostAlloc is a
+                // separate driver-tracked mapping, and per-tensor pinning made
+                // 54,488 of them, which is what made the driver's own
+                // bookkeeping — and therefore every CUDA call on the box —
+                // crawl. Masters now take one slab each (PinnedHostSlab), so
+                // the honest steady state is tens to low hundreds.
+                //
+                // Counted from /proc/self/maps because that is ground truth for
+                // ANY pinning path, including PyTorch's caching host allocator,
+                // which our own census cannot see. The nvidia driver backs
+                // page-locked host memory with /dev/zero mappings. One scan of
+                // a text file every 30 s; nothing here touches the GPU.
+                {
+                    std::ifstream mf("/proc/self/maps");
+                    std::string ml;
+                    std::size_t pinned_maps = 0;
+                    while (std::getline(mf, ml))
+                        if (ml.find("/dev/zero") != std::string::npos) ++pinned_maps;
+                    // 4096 is far above any legitimate slab census (one per
+                    // resident master plus the fixed staging ring) and far
+                    // below the 54k that took a burrow out of prod.
+                    if (pinned_maps > 4096) {
+                        static std::atomic<int> shouted{0};
+                        const int k = shouted.fetch_add(1, std::memory_order_relaxed);
+                        if (k < 8 || (k % 20) == 0)
+                            spdlog::error(
+                                "[host] PAGE-LOCK GRANULARITY: {} page-locked mappings "
+                                "({} in our own master slabs holding {:.1f} GiB). Something "
+                                "is pinning PER TENSOR again — that is the defect that took "
+                                "maltose out of prod on 2026-09-05 (54,488 mappings, driver "
+                                "bookkeeping crawls, nvidia-smi takes tens of seconds, and "
+                                "an evicted master returns nothing to the machine). Find the "
+                                "pin_memory() and give it a PinnedHostSlab.",
+                                pinned_maps, PinnedHostSlab::live_slabs(),
+                                PinnedHostSlab::live_bytes() / (1024.0 * 1024.0 * 1024.0));
+                    }
                 }
                 prev = now;
             }

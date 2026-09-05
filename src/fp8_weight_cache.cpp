@@ -213,22 +213,27 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
         // materialize() does no dtype conversion here, so the file's own parsed
         // header sum is the EXACT byte count — no guessed size. ONE ctor for the
         // whole restore, never one per key: the ctor is ~100-220 us of sysfs.
-        const numa::AllocSteer steer(f->sum_bytes_with_prefix(""));
+        const std::size_t master_bytes = f->sum_bytes_with_prefix("");
+        const numa::AllocSteer steer(master_bytes);
+        // ONE PAGE-LOCK FOR THE MASTER, not one per key (2026-09-05). This
+        // loop used to pin_memory() every tensor: an fp8 SDXL UNet is 2,310
+        // tensors, so each cached master cost 2,310 driver mappings and, via
+        // PyTorch's power-of-two rounding, appreciably more RAM than its own
+        // bytes — none of it returnable when the master was dropped. Exact
+        // size from the parsed header (materialize does no dtype conversion
+        // here), plus per-tensor alignment slack.
+        w->reserve_pinned(master_bytes + keys.size() * 256);
         for (const auto& k : keys) {
-            auto v = f->materialize(k);
-            at::Tensor host_t;
-            try {
-                host_t = v.pin_memory();
-                pinned += static_cast<std::size_t>(host_t.numel()) * host_t.element_size();
-            } catch (const std::exception& pe) {
-                if (!pin_warned) {
-                    pin_warned = true;
-                    spdlog::warn("[fp8w] pin_memory failed ({}) — this master stays "
-                                 "PAGEABLE and holds its file open", pe.what());
-                }
-                host_t = v.clone();   // still owning, so the file is still released
-            }
+            // stage_pinned degrades to an owning pageable clone by itself when
+            // the slab could not be had, so the file is released either way.
+            auto host_t = w->stage_pinned(f->materialize(k));
             w->insert(k, std::move(host_t));
+        }
+        pinned = w->pinned_bytes();
+        if (pinned == 0 && !pin_warned) {
+            pin_warned = true;
+            spdlog::warn("[fp8w] page-lock refused — this master stays PAGEABLE "
+                         "(H2D at roughly a third of link rate)");
         }
         w->finalize();
 

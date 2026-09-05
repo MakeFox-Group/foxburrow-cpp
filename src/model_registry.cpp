@@ -909,12 +909,16 @@ void ModelRegistry::watch_loop() {
             if (it == by_path_.end()) return;
             e = it->second;
             by_path_.erase(it);
-            if (e->kind == ModelKind::LoRA)
-                lora_by_lname_.erase(to_lower(e->name));
-            else
-                ckpt_by_lname_.erase(to_lower(e->name));
-            if (!e->sha256.empty())      by_sha256_.erase(e->sha256);
-            if (!e->sha256_data.empty()) by_sha256_data_.erase(e->sha256_data);
+            // IDENTITY-CHECKED erases: two files can share a name or a hash
+            // (a copy, a rename mid-scan), and dropping the index row for a
+            // different, still-live entry un-indexed a model that was there.
+            auto erase_if_this = [&](auto& index, const std::string& key) {
+                if (auto jt = index.find(key); jt != index.end() && jt->second == e) index.erase(jt);
+            };
+            if (e->kind == ModelKind::LoRA) erase_if_this(lora_by_lname_, to_lower(e->name));
+            else                            erase_if_this(ckpt_by_lname_, to_lower(e->name));
+            if (!e->sha256.empty())      erase_if_this(by_sha256_, e->sha256);
+            if (!e->sha256_data.empty()) erase_if_this(by_sha256_data_, e->sha256_data);
         }
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
             bus->publish(ModelRemoved{std::string{}, std::string{}, e->name});

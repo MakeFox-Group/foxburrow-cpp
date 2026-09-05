@@ -127,6 +127,7 @@ torch::Tensor launch(const torch::Tensor& x2d, const torch::Tensor& w_f32,
     const auto rows = x2d.size(0);
     const auto cols = static_cast<int>(x2d.size(1));
     auto out = at::empty_like(x2d);
+    if (rows == 0) return out;   // a zero-row grid is an invalid launch, not an empty result
     auto stream = at::cuda::getCurrentCUDAStream(x2d.device().index());
     const dim3 grid(static_cast<unsigned>(rows));
     const bool has_w = w_f32.defined();
@@ -155,6 +156,7 @@ torch::Tensor launch_mod(const torch::Tensor& x2d, const torch::Tensor& w_f32,
     const auto rows = x2d.size(0);
     const auto cols = static_cast<int>(x2d.size(1));
     auto out = at::empty_like(x2d);
+    if (rows == 0) return out;   // a zero-row grid is an invalid launch, not an empty result
     auto stream = at::cuda::getCurrentCUDAStream(x2d.device().index());
     const dim3 grid(static_cast<unsigned>(rows));
     if (w_f32.defined()) {

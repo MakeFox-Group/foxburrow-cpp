@@ -265,12 +265,10 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
             }
             return outs.back().squeeze(0).squeeze(0);
         };
-        if (Gpu& card = Gpus::instance().card(device.index());
-            card.has_residency() && device.is_cuda()) {
-            logit = (run)();
-        } else {
-            logit = run();
-        }
+        // No in-op OOM recovery here (an earlier comment described drain +
+        // evict + retry machinery that never existed): an OOM propagates to the
+        // runner's ladder like every other stage.
+        logit = run();
     }
     auto alpha = birefnet_postprocess_alpha(logit, H, W);
     // An all-zero mask is overwhelmingly the corrupt-weights signature, not a

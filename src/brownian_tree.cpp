@@ -443,12 +443,14 @@ private:
     // _W_seed (used by the bridge formula when computing the children's W)
     // via SeedSequence(entropy, (spawn_key, depth), pool_size).
     void split_exact(Interval* node, double midway_raw) {
-        node->midway = round6(midway_raw);
-        node->has_midway = true;
         // Defensive: if rounding collapses the midpoint to the boundary
-        // (degenerate sub-1e-6 interval), don't split. This is the only
-        // way the algorithm terminates safely on pathological queries.
-        if (node->midway <= node->start || node->midway >= node->end) return;
+        // (degenerate sub-1e-6 interval), don't split -- and decide that
+        // BEFORE mutating the node: setting has_midway with no children left
+        // a node split()/loc() then dereferenced as if it had them.
+        const double m = round6(midway_raw);
+        if (m <= node->start || m >= node->end) return;
+        node->midway = m;
+        node->has_midway = true;
 
         // Derive this node's W_seed (the noise seed for bridging to children).
         // Root has spawn_key=0, depth=0 set in the ctor; non-root nodes

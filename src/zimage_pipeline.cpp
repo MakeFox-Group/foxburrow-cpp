@@ -1064,10 +1064,11 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     // an end probe can't capture it — the pessimistic seed is the authority.
     const std::size_t dit_seed = static_cast<std::size_t>(
         vram_coeff::kZImageDitSeedBpp * double(req.width) * double(req.height));
+    // LOAD FIRST so the reservation pins the live token (see Flux2).
+    auto& dit = impl_->load_dit();
     TenancyPins dit_hold = ensure_vram_for_stage(dit_seed, {Component::DiT});
 
     // ---- 3) Flow-match Euler sampling ----
-    auto& dit = impl_->load_dit();
     // EXCLUSIVE for the whole sampling loop. The streamed forward MUTATES this
     // shared per-card copy — stream_unload_block re-seats block parameters onto
     // CPU tensors mid-forward, set_streamer_loras writes the module's own LoRA

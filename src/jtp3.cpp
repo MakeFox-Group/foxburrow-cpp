@@ -183,6 +183,10 @@ HydraPoolImpl::HydraPoolImpl(const HydraPoolConfig& cfg)
         throw std::invalid_argument("HydraPool: attn_dim % head_dim != 0");
     if (cfg.mid_blocks != 0)
         throw std::invalid_argument("HydraPool: mid_blocks > 0 not implemented in this port");
+    // forward() views the kv output as 2*attn_dim; a tied-kv checkpoint would
+    // size it attn_dim and the view would be wrong, so refuse it explicitly.
+    if (cfg.tie_kv)
+        throw std::invalid_argument("HydraPool: tie_kv checkpoints are not supported by this port");
 
     q = register_parameter("q",
         torch::empty({n_heads_, cfg.n_classes, cfg.head_dim}));

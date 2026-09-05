@@ -942,6 +942,19 @@ public:
     //
     // slot_of() collapses to lane 0 for anything not streamed, so a shared
     // component still resolves to the one copy every lane uses.
+    // EVERY valid copy on the card, one per lane slot (streamed / private
+    // components hold one per lane). holders_on() sums holders over these:
+    // probing lane 0 alone read zero holders while another lane was
+    // mid-forward on its own copy, and the unload hook then failed to DECLINE.
+    [[nodiscard]] std::vector<DeviceCopy> copies_on(const Gpu& g) const {
+        std::lock_guard<std::mutex> lk(copies_mu_);
+        const int card = model_card_index(g);
+        std::vector<DeviceCopy> out;
+        for (const auto& [slot, copy] : copies_)
+            if (slot.card == card && copy.valid()) out.push_back(copy);
+        return out;
+    }
+
     [[nodiscard]] DeviceCopy try_copy_on(const Gpu& g, int lane_slot = 0) const {
         std::lock_guard<std::mutex> lk(copies_mu_);
         auto it = copies_.find(slot_of(g, lane_slot));

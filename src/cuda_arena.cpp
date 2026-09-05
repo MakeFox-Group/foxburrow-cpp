@@ -351,9 +351,16 @@ void Tracer::on_free_range(int device, std::uintptr_t lo,
     std::lock_guard<std::mutex> lk(s.mu);
     for (auto it = s.live.begin(); it != s.live.end();) {
         if (it->first >= lo && it->first < hi) {
-            LaneTrace& L = s.t.lane[it->second.lane];
-            L.live_bytes -= std::min(L.live_bytes, it->second.bytes);
+            const auto& b = it->second;
+            LaneTrace& L = s.t.lane[b.lane];
+            L.live_bytes -= std::min(L.live_bytes, b.bytes);
             ++L.frees;
+            // The same three decrements on_free makes: without them every
+            // wholesale span retirement left by_lifetime_live and lane_extent
+            // charged forever, so report()'s still_live / extent ratcheted.
+            s.lane_extent[b.lane] -= std::min(s.lane_extent[b.lane], b.bytes);
+            const auto li = static_cast<int>(b.lt);
+            s.t.by_lifetime_live[li] -= std::min(s.t.by_lifetime_live[li], b.bytes);
             it = s.live.erase(it);
         } else {
             ++it;
@@ -1500,7 +1507,6 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
         // the owner: the walk that is filling this entry is still running.
         if (r.filling()) return 0;
         const Span sp = r.span();
-        if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
         space_.unpin(sp, VmmSpace::kPinSpan);
         bool degraded = false;
         std::vector<cudaEvent_t> evs = record_vacate_events_locked_(&degraded);
@@ -1513,6 +1519,12 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
             space_.pin(sp, VmmSpace::kPinSpan);
             return 0;
         }
+        // Announce retirement only now that the span is actually given up
+        // (the slot-reap arms' rule): the settle used to fire before a release
+        // that can roll back, and the tracer was never told at all, leaving
+        // ring blocks in its live map.
+        if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
+        Tracer::instance().on_free_range(device_, sp.base, sp.end());
         if (!evs.empty()) {
             auto& f = slot_fences_[sp.base];
             if (f.span.bytes == 0) f.span = sp;
@@ -1682,6 +1694,12 @@ void Arena::recompute_slot_bounds_locked_() noexcept {
 }
 
 std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
+    // THE GUARD LIVES HERE, for every caller. mu_ is held, and abandon()
+    // stores abandoned_ under mu_, so this load is exact: after an abandon no
+    // reap records vacate events (cudaSetDevice / EventCreate / EventRecord)
+    // on the dead context. The rungs in allocate / plan_fill / ensure_ring
+    // all re-take mu_ after dropping it around space_.alloc and reach here.
+    if (abandoned_.load(std::memory_order_relaxed)) return 0;
     std::size_t freed = 0;
     std::size_t w = 0;
     for (std::size_t i = 0; i < slots_.size(); ++i) {
@@ -2773,7 +2791,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         return f != VmmSpace::Fail::ok && f != VmmSpace::Fail::poisoned &&
                f != VmmSpace::Fail::map_failed;
     };
-    if (retriable(got.fail)) {
+    // RE-TEST abandoned_ under the re-acquired lock before any reap rung:
+    // serve() dropped mu_ around space_.alloc, and abandon() can win that
+    // window; a reap after it records vacate events on the dead context
+    // (reap_free_slots() documents this exact contract).
+    if (retriable(got.fail) && !abandoned_.load(std::memory_order_relaxed)) {
         if (reap_free_slots_locked_() > 0) got = serve();
     }
 
@@ -2794,7 +2816,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // now exhaust its OWN territory while the card is most of the way free, so
     // the condition is reachable on the busiest path in the allocator and the
     // ladder it lands in has to be able to answer it.
-    if (got.fail == VmmSpace::Fail::va_exhausted) {
+    if (got.fail == VmmSpace::Fail::va_exhausted && !abandoned_.load(std::memory_order_relaxed)) {
         if (reap_free_slots_locked_(/*hard=*/true) > 0) got = serve();
     }
 

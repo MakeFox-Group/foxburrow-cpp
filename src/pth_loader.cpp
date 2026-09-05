@@ -518,6 +518,7 @@ struct Interpreter {
                     if (marks_.empty()) die("TUPLE without MARK");
                     size_t mark = marks_.back();
                     marks_.pop_back();
+                    if (mark > stack_.size()) die("TUPLE with invalid mark");
                     std::vector<c10::IValue> elems;
                     elems.reserve(stack_.size() - mark);
                     for (size_t i = mark; i < stack_.size(); ++i) {
@@ -534,6 +535,7 @@ struct Interpreter {
                     if (marks_.empty()) die("LIST without MARK");
                     size_t mark = marks_.back();
                     marks_.pop_back();
+                    if (mark > stack_.size()) die("LIST with invalid mark");
                     auto lst = c10::impl::GenericList(c10::AnyType::get());
                     for (size_t i = mark; i < stack_.size(); ++i) {
                         if (!std::holds_alternative<c10::IValue>(stack_[i]))
@@ -548,6 +550,7 @@ struct Interpreter {
                     if (marks_.empty()) die("DICT without MARK");
                     size_t mark = marks_.back();
                     marks_.pop_back();
+                    if (mark > stack_.size()) die("DICT with invalid mark");
                     auto d = c10::impl::GenericDict(c10::AnyType::get(), c10::AnyType::get());
                     if ((stack_.size() - mark) % 2) die("DICT odd item count");
                     for (size_t i = mark; i < stack_.size(); i += 2) {

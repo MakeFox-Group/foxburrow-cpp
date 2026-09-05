@@ -108,16 +108,23 @@ bool Job::set_state(JobState s) {
             // OTHER target — especially a live one — is refused so a terminal job can't be resurrected.
             return cur == s;
         }
+        // The stamp is written BEFORE the CAS (it has to be: the CAS is the
+        // release that publishes it), but RESTORED if the CAS fails -- so a
+        // transition the terminal guard then refuses no longer rewrites the
+        // job's timestamps from a thread holding no lock.
         const auto now = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point* stamp = nullptr;
         switch (s) {
-            case JobState::Assigned:  timings_.assigned_at  = now; break;
-            case JobState::Running:   timings_.started_at   = now; break;
+            case JobState::Assigned:  stamp = &timings_.assigned_at;  break;
+            case JobState::Running:   stamp = &timings_.started_at;   break;
             case JobState::Done:
             case JobState::Failed:
-            case JobState::Cancelled: timings_.completed_at = now; break;
+            case JobState::Cancelled: stamp = &timings_.completed_at; break;
             default: break;
         }
-        // Release-store state_ LAST (the CAS IS the release): the timing writes above must be published
+        const auto prev_stamp = stamp ? *stamp : std::chrono::steady_clock::time_point{};
+        if (stamp) *stamp = now;
+        // Release-store state_ (the CAS IS the release): the timing writes must be published
         // to any thread (the WorkQueue reaper) that reads completed_at after an acquire-load of state().
         // For atomic jobs set_state(Done) runs on the runner thread OUTSIDE WorkQueue::mu_, so without
         // this ordering the reaper could observe state()==Done with a stale (epoch) completed_at, compute
@@ -133,6 +140,7 @@ bool Job::set_state(JobState s) {
                 release_holds_();
             return true;
         }
+        if (stamp) *stamp = prev_stamp;   // CAS lost: undo the speculative stamp before re-checking
     }
 }
 

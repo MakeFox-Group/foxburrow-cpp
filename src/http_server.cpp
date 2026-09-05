@@ -1352,7 +1352,7 @@ void ws_push_result_ready(WSSession& session,
                                                        : rr.content_type;
         meta["bytes"]        = rr.bytes.size();
         session.push_text_then_binary(
-            meta.dump(),
+            json_dump(meta),
             std::string(rr.bytes.begin(), rr.bytes.end()));
     } else {
         session.push_json(meta);
@@ -3077,7 +3077,9 @@ http::response<http::string_body> make_json_response(unsigned version, bool keep
     res.set(http::field::server, "foxburrow-cpp/0.1");
     res.set(http::field::content_type, "application/json");
     res.keep_alive(keep_alive);
-    res.body() = body.dump(2);
+    // replace-on-bad-UTF-8: one non-UTF-8 model/LoRA filename made dump() throw
+    // and the connection close with no response.
+    res.body() = body.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     res.prepare_payload();
     return res;
 }
@@ -6382,7 +6384,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // previously log-only in work_queue's per-job [rtt] line. Absent when not measured.
         if (queue_ms >= 0.0)    f["queue_ms"] = queue_ms;
         if (exec_ms  >= 0.0)    f["exec_ms"]  = exec_ms;
-        return f.dump();
+        return json_dump(f);   // replace-on-bad-UTF-8: a raw dump() threw inside the bus subscriber
     };
     bus.subscribe<JobSubmitted>([frame_for](const JobSubmitted& ev) {
         // NEVER TWICE: a (re)admission of this id invalidates any buffered

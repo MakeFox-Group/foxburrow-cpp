@@ -4050,10 +4050,10 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
         auto t_batched = torch::full({2 * N}, t,
                                      torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
 
-        // audit: the batched path carries the LARGEST activation footprint (2N) and so is the most
-        // OOM-prone, yet was the only forward not wrapped in with_oom_recovery — a batch spike fell
-        // through to the GpuRunner hard-teardown backstop (FAILS the job) instead of the documented
-        // drain→per-entry-evict→teardown in-place recovery. Mirror the single-shot paths.
+        // The batched path carries the LARGEST activation footprint (2N) and so is the most
+        // OOM-prone. There is NO in-forward OOM recovery wrapper anywhere in the tree (an earlier
+        // comment here claimed one): an OOM propagates to the GpuRunner, whose evict + in-place
+        // retry ladder is the recovery.
         auto model_out = ([&]{ return unet->forward(x_batched, t_batched, context_batch, added_cond_batch); })();
         auto chunks = model_out.chunk(2, /*dim=*/0);
         auto out_uncond = chunks[0];                       // [N, 4, H, W]

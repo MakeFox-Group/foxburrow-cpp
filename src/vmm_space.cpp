@@ -2884,8 +2884,10 @@ const char* VmmSpace::reason_name(Reason r) noexcept {
 }
 
 // Fenced-idle bytes, guard-driven (see Stats::idle_fenced for why not
-// granule-driven). Caller holds mu_. Shared by stats() and the budget rung's
-// fence_blocked classification.
+// granule-driven). TAKES mu_ -- the caller must NOT hold it (a plain
+// std::mutex; trusting the old "caller holds mu_" wording self-deadlocks
+// inside the OOM ladder). Used by the four alloc() rung terminals; stats()
+// uses fenced_idle_locked_ under its own lock.
 std::size_t VmmSpace::fenced_idle_now_(bool have_kept, const Span& kept) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (fenced_guard_count_ == 0) return 0;

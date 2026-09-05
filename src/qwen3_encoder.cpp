@@ -229,6 +229,10 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                     reinterpret_cast<const char*>(cq.data), cq.bytes, base);
             }
             lin->use_int8_convrot(std::move(wq), std::move(sc), gs);
+            // Park an EMPTY weight so the parameter walk below skips this linear:
+            // it was installing the full-width bf16 tensor on top of the packed
+            // one, doubling per-layer VRAM and PCIe traffic on every streamed layer.
+            lin->weight.set_data(at::empty({0}, lin->weight.options()));
         }
     }
 
@@ -271,6 +275,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             auto g2 = src_cpu(src, base + ".weight_scale_2").to(torch::kFloat32).contiguous();
 
             lin->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2));
+            lin->weight.set_data(at::empty({0}, lin->weight.options()));   // see the int8 arm above
         }
     }
 

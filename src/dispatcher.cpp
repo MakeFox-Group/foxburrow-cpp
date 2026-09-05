@@ -650,7 +650,7 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         // When the target is already resident here, don't count its own
         // footprint as evict-to-fit headroom (we won't drop the weights we're
         // placing). predicted_bytes is the conservative footprint cap.
-        const std::size_t evictable = (card_for_device(w->device).has_residency() && truly_idle)
+        const std::size_t evictable = (w->device.is_cuda() && card_for_device(w->device).has_residency() && truly_idle)
             ? evictable_bytes_on(card_for_device(w->device), resident, predicted_bytes)
             : 0;
         const std::size_t queue = 0;   // no per-worker queue anymore
@@ -884,8 +884,9 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
             // operational signal the API actually needs.
         }
 
-        // GpuLedger snapshot — sorted most-recently-used first.
-        if (card_for_device(w->device).has_residency()) {
+        // GpuLedger snapshot — sorted most-recently-used first. CUDA workers
+        // only: card_for_device(non-CUDA) throws out of the status path.
+        if (w->device.is_cuda() && card_for_device(w->device).has_residency()) {
             auto snap = card_for_device(w->device).residency_snapshot();
             s.loaded_models.reserve(snap.size());
             for (const auto& e : snap) {

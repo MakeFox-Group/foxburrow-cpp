@@ -179,11 +179,10 @@ UpscaleResult run_upscale(const UpscaleParams& params,
 
     // ---- Forward ----------------------------------------------------------
     const auto t2 = std::chrono::steady_clock::now();
-    // Same OOM handling as generation/tagger: on a full GPU the tiled ESRGAN forward can
-    // still OOM (cuDNN workspace / a tile that won't fit), so it runs under OOM recovery,
-    // which drains the cache + evicts NON-pinned residents and retries. Keeps nothing but
-    // the upscaler (esrgan_tiled_upscale adds its token). tile_size is already resolved
-    // above, so pass it as the override rather than re-picking.
+    // NO in-op OOM recovery (esrgan_common.cpp has no catch; an earlier comment here
+    // claimed a drain/evict/retry wrapper): an OOM propagates to the runner's ladder.
+    // tile_size is already resolved above, so pass it as the override rather than
+    // re-picking.
     auto up_res = esrgan_tiled_upscale(
         device, (device.is_cuda() ? &Gpus::instance().card(device.index()) : nullptr), slot, net,
         img01, /*keep=*/{}, /*budget=*/0,
@@ -232,6 +231,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     // free VRAM. emptyCache() forces the unused blocks back to the driver.
     up.reset();
     img01.reset();
+    up_res.img01.reset();   // the output canvas: still held here, so the drain below never released it
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard guard(device);
         at::cuda::getCurrentCUDAStream(device.index()).synchronize();

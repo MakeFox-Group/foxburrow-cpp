@@ -1964,7 +1964,8 @@ int main(int argc, char** argv) {
         // the arena must leave room for them: it is a fraction of what is free
         // NOW, not a fraction of the card. An explicit fb_arena_mib overrides.
         std::size_t arena_bytes = 0;
-        std::size_t auto_reserve_bytes = 0;   // 0 = explicit capacity, no auto-size
+        std::size_t auto_reserve_bytes = 0;   // the per-card reserve when auto-sizing (may legitimately be 0)
+        bool        auto_size_per_card = false;   // the DECISION, carried on its own: a 0 reserve is not "no auto-size"
         if (ini.defaults.fb_arena_mib > 0) {
             arena_bytes = static_cast<std::size_t>(ini.defaults.fb_arena_mib) << 20;
         } else {
@@ -2016,6 +2017,7 @@ int main(int argc, char** argv) {
                 if (arena_bytes > smallest_free) arena_bytes = smallest_free;
                 arena_bytes &= ~((std::size_t(256) << 20) - 1);
                 auto_reserve_bytes = reserve;
+                auto_size_per_card = true;
                 spdlog::info("[fb-carve] auto-size: PER CARD (own total - {} MiB reserve, capped "
                              "by own free); bands sized from the fleet minimum total {} MiB "
                              "(free {} MiB)",
@@ -2036,7 +2038,10 @@ int main(int argc, char** argv) {
         fb::Arena::CarveRequest req;
         // 0 hands the sizing to carve_all, which asks each card for its own
         // free. Bands below still use arena_bytes, which is the fleet figure.
-        req.capacity     = (auto_reserve_bytes > 0) ? 0 : arena_bytes;
+        // Keyed on the decision, not on the reserve: fb_arena_reserve_mib = 0 is a
+        // valid per-card auto-size and used to fall back to the fleet-minimum carve
+        // while the log line above still claimed PER CARD.
+        req.capacity     = auto_size_per_card ? 0 : arena_bytes;
         req.auto_reserve = auto_reserve_bytes;
         // Bands are LOCALITY HINTS, not budgets. The middle carries the bulk.
         //

@@ -1949,7 +1949,7 @@ public:
         declare_input(base_pix);
         declare_output({kSlotAnimaUpPix, consumers});
     }
-    // Backstop retriable (the forward already has with_oom_recovery; this catches a re-throw).
+    // Backstop retriable: an OOM in the forward propagates here (there is no in-forward recovery wrapper).
     bool retriable() const override { return true; }
     StageRole role() const override { return StageRole::Atomic; }
     std::size_t expected_vram_cost(const Gpu&) const override {
@@ -3050,6 +3050,7 @@ public:
             streamed_w = resident_w;
         } else if (!fp4) {
             resident_w *= 4;   // no fp4 cores: it dequantises on load
+            streamed_w *= 4;   // ... and the streamed window dequantises the same way
         }
         std::size_t weights = resident_w;
         // Attention over the packed sequence dominates, and the pack is one

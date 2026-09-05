@@ -105,8 +105,12 @@ __global__ void blockamax_kernel(const __nv_bfloat16* __restrict__ x,
 
 __global__ void global_scale_kernel(const int* __restrict__ gmax_bits,
                                     float* __restrict__ global_scale) {
-    const float gmax = fmaxf(__int_as_float(*gmax_bits), 1e-12f);
-    *global_scale = gmax / kGlobalDen;
+    // Clamp BOTH ways (fp8's scale_from_amax_kernel lesson): an inf/NaN amax
+    // made the scale inf/NaN and poisoned the whole tensor from one element.
+    float g = __int_as_float(*gmax_bits);
+    if (!isfinite(g) || g <= 0.0f) g = 1.0f;
+    g = fmaxf(g, 1e-12f);
+    *global_scale = g / kGlobalDen;
 }
 
 // Pass 2: one thread per OUTPUT byte (two adjacent columns, always in the same

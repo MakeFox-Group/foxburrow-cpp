@@ -787,8 +787,10 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     // mid-loop and freed by return, so the pessimistic seed is the authority.
     const std::size_t f2_dit_seed = static_cast<std::size_t>(
         vram_coeff::kFlux2DitSeedBpp * double(req.width) * double(req.height));
-    TenancyPins dit_hold = ensure_vram_for_stage(f2_dit_seed, {Component::DiT});
+    // LOAD FIRST: the pin set is built from the DiT's token, which does not
+    // exist until load_dit() publishes it -- reserving first pinned kNoTenant.
     impl_->load_dit();
+    TenancyPins dit_hold = ensure_vram_for_stage(f2_dit_seed, {Component::DiT});
     // EXCLUSIVE for the whole sampling loop — see the Z-Image equivalent. The
     // streamed forward MUTATES this shared per-card copy (blocks are re-seated
     // onto CPU tensors mid-forward) and drives one member BlockPrefetcher from
@@ -832,6 +834,9 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     // genuinely needs to. Handle + loaded flag only -- the token stays, since
     // that is how a pinned component remains visible for the rest of the
     // stage (ed09d21).
+    // The last block's forward may still be enqueued: order the copy's
+    // release behind this stream before the handle (and evictability) drops.
+    record_module_stream(*impl_->dit, device);
     impl_->dit = Flux2DiT(nullptr); impl_->dit_loaded = false;
     return img_lat;
 }

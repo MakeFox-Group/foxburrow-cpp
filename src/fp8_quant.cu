@@ -583,6 +583,7 @@ __global__ void amax_slot_kernel(const T* __restrict__ x, int64_t n, int slot,
 
 void amax_into(const at::Tensor& t, at::Tensor& out, int slot) {
     if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !out.defined()) return;
+    if (slot < 0 || slot >= out.numel()) return;   // every sibling probe checks; this one wrote past the buffer
     const auto dt = t.scalar_type();
     if (dt != at::kBFloat16 && dt != at::kHalf) return;
     auto x = t.contiguous();

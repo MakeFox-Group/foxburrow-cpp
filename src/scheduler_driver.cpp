@@ -1954,6 +1954,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 in_flight.fetch_add(1, std::memory_order_acq_rel);
                 s->set_state(StageState::Assigned);   // leaves ready_stages() — not lost, not re-dispatched
                 std::shared_ptr<Stage> ps = s;
+                // A failed thread spawn (std::system_error) must give the permit
+                // back and re-queue the stage, or the lane permit leaks for the
+                // process life and the scheduler loop dies on the throw.
+                try {
                 std::thread([this, ps, is_load] {
                     // Exception net: run_prep_on_cpu (disk load / LoRA bake) can throw. An
                     // uncaught throw on a detached thread std::terminates the daemon AND
@@ -1982,6 +1986,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     wake();
                     (is_load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
                 }).detach();
+                } catch (const std::system_error& te) {
+                    in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                    s->set_state(StageState::Ready);   // back into ready_stages() for the next tick
+                    prep_pending_.store(true, std::memory_order_release);
+                    spdlog::error("[prep] could not start CPU-prep thread for {} (job {}): {}",
+                                  s->op_tag(), s->job_id(), te.what());
+                }
                 break;
             }
             case StageRole::Head:        // §S.1.6 all-stage mobility: head joins the pool (residency-placed)

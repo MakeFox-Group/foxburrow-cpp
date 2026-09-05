@@ -297,7 +297,12 @@ public:
     // unique -- the generic outer-pointer test in Model<> would report 0 holders
     // while a forward was running on these weights and free them mid-flight.
     [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
-        return inner_holders_of<HolderT>(this->try_copy_on(g));
+        // SUM over every lane slot's copy on the card: a per-lane (streamed /
+        // private) component has one copy per lane, and lane 0's count says
+        // nothing about a forward running on lane 1's copy.
+        std::size_t n = 0;
+        for (const auto& c : this->copies_on(g)) n += inner_holders_of<HolderT>(c);
+        return n;
     }
 
     const std::string& label() const noexcept { return label_; }

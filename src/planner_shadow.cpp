@@ -817,12 +817,13 @@ ShadowVerdict planner_shadow_observe(int device, const char* family,
                 const auto woke = s.book.release(adm.id);
                 for (const auto w : woke) s.woke.insert(w);
                 const bool wake = !woke.empty();
+                const auto timeouts_now = s.gate_timeouts;   // read under the lock; logged after
                 lk.unlock();
                 if (wake) s.cv.notify_all();
                 mark_gate_bounce(device, family);   // B3 hold-down + B5 learn
                 spdlog::warn("[plan-gate] dev={} {} BOUNCED after 2 s without a "
                              "grant — returning to the bot ({} timeouts)",
-                             device, tag, s.gate_timeouts);
+                             device, tag, timeouts_now);
                 throw std::runtime_error(
                     "gate admission timeout: no admission grant within 2s on "
                     "cuda:" + std::to_string(device) +

@@ -230,9 +230,10 @@ int main(int argc, char** argv) {
     foxburrow::start_host_monitor();
     // The monitor owns a GLOBAL std::thread that nothing stopped on ANY exit
     // path: destroying it joinable at static destruction is std::terminate, so
-    // every process exit -- --help, a bad INI, and systemd's SIGTERM stop --
-    // ended in the FATAL terminate report (misread for weeks as the signal
-    // handler's own line). RAII covers every return from main.
+    // every normal return from main -- --help, a bad INI, server disabled --
+    // ended in the FATAL terminate report (exit code 134). A systemd stop is
+    // different: the crash handler records SIGTERM by design and re-raises.
+    // RAII covers every return from main.
     struct HostMonitorGuard { ~HostMonitorGuard() { foxburrow::stop_host_monitor(); } } host_monitor_guard;
 
     // Wire the vmm commit-ladder's idle-wait sleeps into the per-stage

@@ -1183,6 +1183,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.minimax_h3.vdn_fp8_out = get_or<bool>(*s, "vdn_fp8_out", c.minimax_h3.vdn_fp8_out);
         c.minimax_h3.vdn_split_window =
             get_or<bool>(*s, "vdn_split_window", c.minimax_h3.vdn_split_window);
+        c.minimax_h3.vdn_fused_window =
+            get_or<bool>(*s, "vdn_fused_window", c.minimax_h3.vdn_fused_window);
         c.minimax_h3.vdn_min_frames = get_or<int>(*s, "vdn_min_frames", c.minimax_h3.vdn_min_frames);
         if (c.minimax_h3.vdn_min_frames < 0)
             throw std::runtime_error("minimax_h3.vdn_min_frames must be >= 0");

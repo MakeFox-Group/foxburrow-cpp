@@ -359,6 +359,7 @@ add_library(foxburrow_core STATIC
     src/rgb_to_nv12.cu
     src/sage/fused/fused.cu
     src/sage/qattn/sm89_qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.cu
+    src/sage/qattn/sm89_vdn_window_attn.cu
     src/sage/sage_attention.cu
     src/flux2_dit.cpp
     src/flux2_vae.cpp

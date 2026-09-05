@@ -210,9 +210,25 @@ int run_checks(bool sage) {
         auto q = torch::randn({S, H, d}, bf), v = torch::randn({S, H, d}, bf);
         auto k = torch::randn({S, H, d}, bf) + torch::randn({1, H, d}, bf) * 2.0;   // biased keys, see check 1
         auto ref = reference_window(q, k, v, ctx);
+        // Both the fused block-sparse kernel and the eager split form, against
+        // the per-frame reference AND each other.
+        runtime_tuning().h3_vdn_fused_window = false;
+        auto eager = br->window_softmax_(q, k, v, ctx, h3_vdn_window_bounds(F, ctx.radius, ctx.chunk));
+        runtime_tuning().h3_vdn_fused_window = true;
         auto got = br->window_softmax_(q, k, v, ctx, h3_vdn_window_bounds(F, ctx.radius, ctx.chunk));
-        std::printf("window: |got-ref| max %.4f mean %.5f (ref |ref| mean %.4f)\n",
+        std::printf("window fused: |got-ref| max %.4f mean %.5f (ref |ref| mean %.4f)\n",
                     max_abs(got, ref), mean_abs(got, ref), ref.to(torch::kFloat32).abs().mean().item<double>());
+        std::printf("window eager: |eager-ref| max %.4f mean %.5f; |fused-eager| max %.4f mean %.5f\n",
+                    max_abs(eager, ref), mean_abs(eager, ref), max_abs(got, eager), mean_abs(got, eager));
+        // Dense sanity: with F <= 2 every row is dense, so the fused kernel must
+        // equal plain sage over the whole sequence.
+        {
+            H3VdnCtx dctx = ctx; dctx.num_frames = 2;
+            auto dq = q.narrow(0, 0, vs + 2 * L), dk = k.narrow(0, 0, vs + 2 * L), dv = v.narrow(0, 0, vs + 2 * L);
+            auto gd = br->window_softmax_(dq, dk, dv, dctx, h3_vdn_window_bounds(2, dctx.radius, dctx.chunk));
+            auto rd = at::scaled_dot_product_attention(dq.transpose(0, 1), dk.transpose(0, 1), dv.transpose(0, 1)).transpose(0, 1);
+            std::printf("dense (F=2): |fused-sdpa| max %.4f mean %.5f\n", max_abs(gd, rd), mean_abs(gd, rd));
+        }
         // per-region breakdown
         auto region = [&](const char* name, int64_t r0, int64_t n) {
             std::printf("  %-14s max %.4f mean %.5f\n", name,
@@ -309,6 +325,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--cond")) next(cond);
         else if (!std::strcmp(argv[i], "--reps")) { int64_t r; next(r); reps = static_cast<int>(r); }
         else if (!std::strcmp(argv[i], "--no-sage")) sage = false;
+        else if (!std::strcmp(argv[i], "--eager-window")) runtime_tuning().h3_vdn_fused_window = false;
     }
     runtime_tuning().h3_sage = sage;
     const int64_t hidden = 5376, H = 56, d = 128, C = H * d, L = gh * gw;

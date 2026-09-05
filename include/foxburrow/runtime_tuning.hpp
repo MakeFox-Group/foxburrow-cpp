@@ -186,6 +186,11 @@ struct RuntimeTuning {
     // renders; defaults are the fast forms.
     bool h3_vdn_fp8_out      = true;
     bool h3_vdn_split_window = true;
+    // [minimax_h3] vdn_fused_window -- the block-sparse SageAttention kernel
+    // (sage_attn_fp8_vdn_window): Q/K/V quantised once for the sequence, each
+    // query block visits only its window's key blocks, exact single-pass
+    // softmax. false = the eager forms (split/chunked), for A/B.
+    bool h3_vdn_fused_window = true;
     // [minimax_h3] vdn_min_frames — run the hybrid only for clips with at least
     // this many LATENT frames (lat_t); shorter clips take the dense path. The
     // branch's cost is linear in frames while dense attention is quadratic, so

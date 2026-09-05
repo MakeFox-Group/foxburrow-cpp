@@ -10,6 +10,7 @@
 
 #include "fused/fused.h"
 #include "qattn/attn_cuda_sm89.h"
+#include "qattn/vdn_window_attn.h"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -178,6 +179,57 @@ sage_attn_fp8_lse(const torch::Tensor& q, const torch::Tensor& k, const torch::T
                   bool is_causal, double sm_scale)
 {
     return sage_attn_impl(q, k, v, is_causal, sm_scale, /*want_lse=*/true);
+}
+
+torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q_in, const torch::Tensor& k_in,
+                                       const torch::Tensor& v_in, const SageWindowSpec& spec,
+                                       double sm_scale_in)
+{
+    TORCH_CHECK(sage_fp8_supported(v_in.device()),
+                "sage_attn_fp8_vdn_window: FP8 unsupported on this card (caller must check)");
+    const c10::cuda::CUDAGuard guard(v_in.device());
+    constexpr int kTensorLayout = 1;   // HND
+    auto q = q_in.contiguous(), k = k_in.contiguous(), v = v_in.contiguous();
+    TORCH_CHECK(q.dim() == 4 && q.size(0) == 1, "sage_attn_fp8_vdn_window: [1,H,S,D] only");
+    const int64_t head_dim = q.size(-1), h = q.size(1), S = q.size(2);
+    TORCH_CHECK(k.size(2) == S && v.size(2) == S, "sage_attn_fp8_vdn_window: q/k/v share S");
+    const float sm_scale = (sm_scale_in > 0.0)
+        ? static_cast<float>(sm_scale_in)
+        : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
+    auto f32 = q.options().dtype(torch::kFloat32);
+
+    // Quantise ONCE for the whole sequence: same recipe as sage_attn_impl. The
+    // smooth_k mean shift is a per-query constant across ALL keys, so the
+    // single-pass softmax inside the kernel is exactly invariant to it (no LSE
+    // leaves this kernel, so nothing to correct).
+    constexpr int BLKQ = 128, WARPQ = 32, BLKK = 64;
+    auto km = k.mean(2, false);
+    auto q_int8 = torch::empty(q.sizes(), q.options().dtype(torch::kInt8));
+    auto k_int8 = torch::empty(k.sizes(), k.options().dtype(torch::kInt8));
+    auto q_scale = torch::empty({1, h, ((S + BLKQ - 1) / BLKQ) * (BLKQ / WARPQ)}, f32);
+    auto k_scale = torch::empty({1, h, (S + BLKK - 1) / BLKK}, f32);
+    quant_per_warp_int8_cuda(q, q_int8, q_scale, BLKQ, WARPQ, kTensorLayout);
+    quant_per_block_int8_fuse_sub_mean_cuda(k, km, k_int8, k_scale, BLKK, kTensorLayout);
+    constexpr float kVScaleMax = 2.25f;
+    const int64_t padded_len = ((S + 63) / 64) * 64;
+    auto v_tpp = torch::empty({1, h, head_dim, padded_len}, v.options());
+    transpose_pad_permute_cuda(v, v_tpp, kTensorLayout);
+    auto v_fp8 = torch::empty(v_tpp.sizes(), v.options().dtype(torch::kFloat8_e4m3fn));
+    auto v_scale = torch::empty({1, h, head_dim}, f32);
+    scale_fuse_quant_cuda(v_tpp, v_fp8, v_scale, S, kVScaleMax, kTensorLayout);
+
+    VdnWindowParams w{};
+    w.video_start      = static_cast<uint32_t>(spec.video_start);
+    w.tokens_per_frame = static_cast<uint32_t>(spec.tokens_per_frame);
+    w.num_frames       = static_cast<uint32_t>(spec.num_frames);
+    w.video_end        = static_cast<uint32_t>(spec.video_start + spec.num_frames * spec.tokens_per_frame);
+    w.chunk            = static_cast<uint32_t>(std::max<int64_t>(1, spec.chunk));
+    w.radius           = static_cast<uint32_t>(std::max<int64_t>(0, spec.radius));
+    TORCH_CHECK(w.video_end <= static_cast<uint32_t>(S), "sage_attn_fp8_vdn_window: video past S");
+
+    auto o = torch::empty(q.sizes(), q.options());
+    qk_int8_sv_f8_vdn_window_attn(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, w, sm_scale);
+    return o;
 }
 
 torch::Tensor merge_attention_partials(const torch::Tensor& o1, const torch::Tensor& l1,

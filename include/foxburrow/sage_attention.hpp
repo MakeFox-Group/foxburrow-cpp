@@ -61,6 +61,21 @@ std::pair<torch::Tensor, torch::Tensor>
 sage_attn_fp8_lse(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
                   bool is_causal = false, double sm_scale = 0.0);
 
+// Block-sparse SageAttention2++ for the VDN windowed softmax (h3_vdn.hpp):
+// q, k, v [1, H, S, D] over the WHOLE packed sequence, quantised once. Row i's
+// key set is: everything, if i is a global row (outside the video), in frame 0
+// or in frame F-1; otherwise the globals + frame 0 + frame F-1 + the rows of
+// its chunk window [(c-R)K, (c+R+1)K-1] frames, c = chunk of i's frame. One
+// exact single-pass softmax per row -- no partial merge. Each 128-row query
+// block visits only the 64-row key blocks its rows' key sets touch. REQUIRES
+// sage_fp8_supported(): throws otherwise (the caller has a dense fallback).
+struct SageWindowSpec {
+    int64_t video_start, tokens_per_frame, num_frames, chunk, radius;
+};
+torch::Tensor sage_attn_fp8_vdn_window(const torch::Tensor& q, const torch::Tensor& k,
+                                       const torch::Tensor& v, const SageWindowSpec& spec,
+                                       double sm_scale = 0.0);
+
 // Merge two partial attentions over disjoint key sets (see sage_attn_fp8_lse).
 // o1, o2 [B,H,L,D] (same dtype); l1, l2 [B,H,L] fp32 natural-log. Returns
 // [B,H,L,D] in o1's dtype.

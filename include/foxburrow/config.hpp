@@ -761,6 +761,10 @@ struct MinimaxH3Config_ {
     // [minimax_h3] vdn_fp8_out / vdn_split_window — see runtime_tuning.hpp.
     bool vdn_fp8_out      = true;
     bool vdn_split_window = true;
+    // [minimax_h3] vdn_fused_window — the block-sparse sage kernel for the
+    // window softmax (quantise once, visit only window blocks). false = the
+    // eager split/chunked forms above (A/B only).
+    bool vdn_fused_window = true;
     // [minimax_h3] vdn_min_frames — latent-frame threshold below which the
     // dense path runs even with vdn = true (0 = always hybrid).
     int  vdn_min_frames   = 0;

@@ -168,7 +168,6 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
     auto qT = q.transpose(0, 1).unsqueeze(0).contiguous();
     auto kT = k.transpose(0, 1).unsqueeze(0).contiguous();
     auto vT = v.transpose(0, 1).unsqueeze(0).contiguous();
-    auto out = torch::empty_like(qT);
     SectionClock wclk(ctx);   // sub-attribution; the caller's clock still counts the whole
     // The same kernel choice as the dense path: SageAttention2++ where the card
     // and dtype allow it (the whole-sequence baseline runs on it, so the window
@@ -176,6 +175,20 @@ torch::Tensor H3VdnBranchImpl::window_softmax_(
     const bool sage = runtime_tuning().h3_sage && sage_fp8_supported(q.device())
         && (q.scalar_type() == torch::kBFloat16 || q.scalar_type() == torch::kHalf)
         && (head_dim_ == 64 || head_dim_ == 128);
+    // FUSED form ([minimax_h3] vdn_fused_window, default): one block-sparse
+    // sage kernel over the whole sequence. Q/K/V are quantised once; every
+    // 128-row query block visits only the 64-row key blocks its rows' key sets
+    // touch and masks the rest element-wise, so each row is ONE exact softmax
+    // over exactly the reference key set: no LSE merge, no per-chunk copies or
+    // re-quantisation. The eager forms below re-quantised the globals with
+    // every chunk (~30 ms of the 73 ms hybrid block at 15 s).
+    if (sage && runtime_tuning().h3_vdn_fused_window) {
+        SageWindowSpec spec{vs, L, F, K, R};
+        auto o = sage_attn_fp8_vdn_window(qT, kT, vT, spec);
+        wclk.mark(H3VdnCtx::kWinDense);
+        return o.squeeze(0).transpose(0, 1);   // [S,H,d]
+    }
+    auto out = torch::empty_like(qT);
     auto attn = [&](const torch::Tensor& qq, const torch::Tensor& kk, const torch::Tensor& vv) {
         return sage ? sage_attn_fp8(qq, kk, vv, /*is_causal=*/false)
                     : at::scaled_dot_product_attention(qq, kk, vv);

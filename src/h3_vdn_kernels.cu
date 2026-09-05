@@ -82,13 +82,17 @@ __global__ void tconv_act_kernel(const __nv_bfloat16* __restrict__ x,   // [F,L,
 // one output pixel of one channel from the 25 smem taps. Global traffic is
 // ~(TY+4)(TX+4)/(TY TX) reads per input element plus one write; the naive
 // per-pixel form re-read every element 25 times through L1 and ran at 8 ms.
-constexpr int kDwTY = 4, kDwTX = 4, kDwCB = 64;
-__global__ void dwconv5x5_kernel(const __nv_bfloat16* __restrict__ x,   // [F,gh,gw,C]
-                                 const __nv_bfloat16* __restrict__ w,   // [C,25]
-                                 __nv_bfloat16* __restrict__ out,
-                                 int F, int gh, int gw, int C) {
-    __shared__ float tile[(kDwTY + 4) * (kDwTX + 4) * kDwCB];
-    __shared__ float wt[25 * kDwCB];
+// Tile 8 x 8 pixels x 64 channels, 512 threads: thread = (channel, output
+// column), computing the tile's 8 vertical outputs of that column with a
+// 12-row register window per dx (60 smem loads for 200 FMAs; the previous
+// 4 x 4 tile did 25 loads per output and was smem-bound at 4.6 ms).
+constexpr int kDwTY = 8, kDwTX = 8, kDwCB = 64, kDwThreads = kDwTX * kDwCB;
+__global__ void __launch_bounds__(kDwThreads)
+dwconv5x5_kernel(const __nv_bfloat16* __restrict__ x,   // [F,gh,gw,C]
+                 const __nv_bfloat16* __restrict__ w,   // [C,25]
+                 __nv_bfloat16* __restrict__ out,
+                 int F, int gh, int gw, int C) {
+    __shared__ float tile[(kDwTY + 4) * (kDwTX + 4) * kDwCB];   // 36 KB
     const int tiles_x = (gw + kDwTX - 1) / kDwTX, tiles_y = (gh + kDwTY - 1) / kDwTY;
     const int cblk = blockIdx.y;                       // channel block
     const int c0 = cblk * kDwCB;
@@ -97,37 +101,43 @@ __global__ void dwconv5x5_kernel(const __nv_bfloat16* __restrict__ x,   // [F,gh
     const int ty = b % tiles_y; b /= tiles_y;
     const int f  = b;
     const int y0 = ty * kDwTY - 2, x0 = tx * kDwTX - 2;   // patch origin (may be negative)
-    const int tid = threadIdx.x;                          // 256 = TY*TX*? -> we use 256 = 4*64
-    // stage weights: 25 x CB
-    for (int i = tid; i < 25 * kDwCB; i += blockDim.x) {
-        const int c = i % kDwCB, tap = i / kDwCB;
-        wt[i] = (c0 + c < C) ? bf2f(w[(size_t)(c0 + c) * 25 + tap]) : 0.f;
-    }
-    // stage the input patch: (TY+4)*(TX+4) pixels x CB channels
-    for (int i = tid; i < (kDwTY + 4) * (kDwTX + 4) * kDwCB; i += blockDim.x) {
-        const int c = i % kDwCB, p = i / kDwCB;
+    const int tid = threadIdx.x;
+    const int c = tid % kDwCB, ox = tid / kDwCB;
+    const bool cok = (c0 + c) < C;
+    // stage the input patch: (TY+4)*(TX+4) pixels x CB channels (zero outside)
+    for (int i = tid; i < (kDwTY + 4) * (kDwTX + 4) * kDwCB; i += kDwThreads) {
+        const int cc = i % kDwCB, p = i / kDwCB;
         const int py = p / (kDwTX + 4), px = p - py * (kDwTX + 4);
         const int yy = y0 + py, xx = x0 + px;
         float v = 0.f;
-        if (yy >= 0 && yy < gh && xx >= 0 && xx < gw && c0 + c < C)
-            v = bf2f(x[(((size_t)f * gh + yy) * gw + xx) * C + c0 + c]);
+        if (yy >= 0 && yy < gh && xx >= 0 && xx < gw && c0 + cc < C)
+            v = bf2f(x[(((size_t)f * gh + yy) * gw + xx) * C + c0 + cc]);
         tile[i] = v;
     }
+    // this thread's 25 weights
+    float wr[25];
+#pragma unroll
+    for (int t = 0; t < 25; ++t) wr[t] = cok ? bf2f(w[(size_t)(c0 + c) * 25 + t]) : 0.f;
     __syncthreads();
-    // each thread: one channel, up to TY*TX/(blockDim/CB) pixels
-    const int c = tid % kDwCB;
-    for (int p = tid / kDwCB; p < kDwTY * kDwTX; p += blockDim.x / kDwCB) {
-        const int oy = p / kDwTX, ox = p - oy * kDwTX;
-        const int yy = ty * kDwTY + oy, xx = tx * kDwTX + ox;
-        if (yy >= gh || xx >= gw || c0 + c >= C) continue;
-        float acc = 0.f;
+    float acc[kDwTY];
 #pragma unroll
-        for (int dy = 0; dy < 5; ++dy)
+    for (int oy = 0; oy < kDwTY; ++oy) acc[oy] = 0.f;
 #pragma unroll
-            for (int dx = 0; dx < 5; ++dx)
-                acc += wt[(dy * 5 + dx) * kDwCB + c]
-                     * tile[((oy + dy) * (kDwTX + 4) + (ox + dx)) * kDwCB + c];
-        out[(((size_t)f * gh + yy) * gw + xx) * C + c0 + c] = f2bf(acc);
+    for (int dx = 0; dx < 5; ++dx) {
+        float col[kDwTY + 4];
+#pragma unroll
+        for (int r = 0; r < kDwTY + 4; ++r) col[r] = tile[(r * (kDwTX + 4) + ox + dx) * kDwCB + c];
+#pragma unroll
+        for (int oy = 0; oy < kDwTY; ++oy)
+#pragma unroll
+            for (int dy = 0; dy < 5; ++dy) acc[oy] = fmaf(wr[dy * 5 + dx], col[oy + dy], acc[oy]);
+    }
+    const int xx = tx * kDwTX + ox;
+    if (!cok || xx >= gw) return;
+#pragma unroll
+    for (int oy = 0; oy < kDwTY; ++oy) {
+        const int yy = ty * kDwTY + oy;
+        if (yy < gh) out[(((size_t)f * gh + yy) * gw + xx) * C + c0 + c] = f2bf(acc[oy]);
     }
 }
 
@@ -394,7 +404,7 @@ torch::Tensor dwconv5x5_nhwc(const torch::Tensor& x, const torch::Tensor& w) {
     auto stream = at::cuda::getCurrentCUDAStream();
     const unsigned tiles = (unsigned)(F * ((gh + kDwTY - 1) / kDwTY) * ((gw + kDwTX - 1) / kDwTX));
     dim3 grid(tiles, (unsigned)((C + kDwCB - 1) / kDwCB));
-    dwconv5x5_kernel<<<grid, 256, 0, stream>>>(
+    dwconv5x5_kernel<<<grid, kDwThreads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), F, gh, gw, C);

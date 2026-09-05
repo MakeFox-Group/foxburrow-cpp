@@ -424,6 +424,7 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     auto inv = (d == 128) ? vdnk::spd_inverse_i_plus(A) : inv_i_plus_a(A);   // [Fi,H,d,d]
     auto trans = alpha.unsqueeze(-1) * inv;                         // row-scaled
     auto inj   = torch::matmul(B, inv);                             // [Fi,H,dv,dk]
+    A = torch::Tensor{}; B = torch::Tensor{}; inv = torch::Tensor{};   // banks: trans, inj live
     clk.mark(H3VdnCtx::kFactor);
     // prefix[t] = frames 0..t, suffix[t] = frames t..Fi-1, both seeded with the
     // text state. One launch, one CTA per (head, direction), state in smem;
@@ -438,6 +439,7 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
         affine_prefix_scan(trans.flip(0), inj.flip(0), text_state, suffix_r);
         suffix = suffix_r.flip(0).contiguous();
     }
+    trans = torch::Tensor{}; inj = torch::Tensor{};                 // banks: prefix, suffix live
     clk.mark(H3VdnCtx::kScan);
 
     // --- 4. boundary gather, decayed through the window ("alpha" bridge) ----
@@ -456,6 +458,7 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     auto log_alpha = torch::log(alpha.clamp_min(1e-12));            // [Fi,H,d]
     auto lap = torch::cat({torch::zeros({1, H, d}, f32), log_alpha.cumsum(0)}, 0);  // [Fi+1,H,d]
     auto lin_state = vdnk::gather_bridge(prefix, suffix, text_state, lo_t, hi_t, lap, dt);  // [Fi,H,dv,dk]
+    prefix = torch::Tensor{}; suffix = torch::Tensor{};
     clk.mark(H3VdnCtx::kGather);
 
     // --- 5. readout with q, RMSNorm, output gate ---------------------------
@@ -505,6 +508,7 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
                     .to(softmax_out.scalar_type());                 // [S,H]
     Out o;
     o.softmax_flat = (softmax_out * gate.unsqueeze(-1)).reshape({S, C});
+    softmax_out = torch::Tensor{};   // dead from here; activation_bytes counts on it
     clk.mark(H3VdnCtx::kGate);
 
     if (full_cover || F <= 2) return o;   // anchors are the clip: nothing outside

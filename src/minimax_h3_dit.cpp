@@ -686,23 +686,33 @@ std::size_t MinimaxH3Config::activation_bytes(std::int64_t tokens,
     const std::size_t fbcache_hist = 4 * S * H * E;
 
     // VDN hybrid attention (h3_vdn.hpp) adds its own transients on top of the
-    // attention arm, and they are NOT small: contiguous [1,H,S,d] copies of
-    // q/k/v for the window slicing (3 SIE), the windowed output and the
-    // global-pass partial (2 SIE), one batch of gathered window K/V (2 SIE
-    // bound) -- the window pass is the peak at about 8 SIE live (the linear
-    // branch computes its statistics in frame groups and stays under that),
-    // plus the fp32 state banks (prefix, suffix, transitions, injections, A,
-    // B: 6 x F x H x d x d x 4). Under-declaring
-    // this is exactly what the note below warns about: the arena's budget rung
-    // then harvests and remaps granules for nearly every allocation the branch
-    // makes, and the denoise runs at a third of its speed (measured 2026-09-05:
-    // 282 s vs the ~215 s the branch's arithmetic costs at 5 s).
+    // attention arm. Live-set arithmetic for the fused path (h3_vdn.cpp frees
+    // each stage's tensors explicitly at the points named here):
+    //   window softmax: q/k/v INT8 + v FP8 (3 SI bytes), v transpose scratch +
+    //     the output (2 SIE) -- nothing is copied, the kernel reads [S,H,d].
+    //   gate: the gated copy while the window output is still alive (2 SIE),
+    //     then the window output is dropped.
+    //   linear branch (inner rows, <= S), with the gated softmax alive (1 SIE):
+    //     k/v spatial conv outputs (2) while the three temporal features k,
+    //     k*sqrt(beta), v*beta are written (3) -> 5, so 6 SIE is the peak;
+    //     later stages hold at most q_f + readout + gate_pre + out (4) + 1.
+    //   fp32 state banks F x H x d x d x 4: A, B, inv, trans, inj peak at 5
+    //     live (before A, B, inv are dropped); the scans hold trans, inj,
+    //     prefix, suffix (4); the gather leaves prefix, suffix + a bf16 state.
+    //     They peak when only 2 SIE of the branch are live, so they add.
+    // Under-declaring this is exactly what the note above warns about: the
+    // arena's budget rung then harvests and remaps granules for nearly every
+    // allocation the branch makes and the denoise runs at a third of its speed
+    // (measured 2026-09-05: 282 s vs ~215 s at 5 s). Over-declaring is the
+    // other trap: the eager-path figure (8 SIE + 6 banks) pushed a 15 s clip
+    // from RESIDENT to STREAM (17629 MiB vs 9806 dense) and cost the whole
+    // kernel win back in weight traffic.
     std::size_t vdn_extra = 0;
     if (vdn) {
         const std::size_t Hh = static_cast<std::size_t>(num_heads);
         const std::size_t d  = static_cast<std::size_t>(head_dim);
-        vdn_extra = 8 * S * I * E
-                  + 6 * static_cast<std::size_t>(std::max<std::int64_t>(frames, 0)) * Hh * d * d * 4;
+        vdn_extra = 6 * S * I * E + 3 * S * I
+                  + 5 * static_cast<std::size_t>(std::max<std::int64_t>(frames, 0)) * Hh * d * d * 4;
     }
     return block_peak + fbcache_hist + vdn_extra + (256ull << 20);
 }

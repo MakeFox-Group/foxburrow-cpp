@@ -93,6 +93,7 @@ struct BlockRanges {
   __device__ __forceinline__ void push(uint32_t lo, uint32_t hi) {
     if (hi <= lo) return;
     if (n > 0 && lo <= b[n - 1]) { if (hi > b[n - 1]) b[n - 1] = hi; return; }  // merge
+    if (n >= 3) { if (hi > b[2]) b[2] = hi; return; }   // tripwire: never more than 3 ranges by construction
     a[n] = lo; b[n] = hi; ++n;
   }
   __device__ __forceinline__ uint32_t map(uint32_t it) const {

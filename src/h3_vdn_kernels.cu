@@ -203,8 +203,11 @@ __global__ void gather_kernel(const float* __restrict__ prefix,  // [F,H,dv,dk]
 // batched Cholesky + potri did the same 6k matrices in 10.7 ms at 15 s; this is
 // 128 steps of 64 FMAs per thread and one 64 KB tile per CTA.
 constexpr int kInvD = 128, kInvThreads = 512, kInvB = 4;
-// Blocked Gauss-Jordan, pivot blocks of B = 4 (32 steps of 3 barriers instead
-// of 128 steps: the barriers, not the FMAs, bound a 1-CTA-per-SM kernel).
+// Blocked Gauss-Jordan, pivot blocks of B = 4 (32 steps of 3 barriers). The
+// FMA total is n^3 whatever B is; B trades steps for per-thread register
+// work. Measured on the 5090, 5880 matrices: B=1 8.6 ms, B=4 4.2 ms, B=8
+// 5.5 ms (the redundant B x B pivot inverse and the wider tiles cost more
+// than the 16 saved barriers bought). cuSOLVER Cholesky + potri: 8.7 ms.
 // Per step, with P the pivot block, C = M[:,P], R = M[P,:], Pinv = M[P,P]^-1:
 //   M[P,P] = Pinv;  M[P,j] = Pinv R;  M[i,P] = -C Pinv;  M[i,j] -= C Pinv R.
 __global__ void __launch_bounds__(kInvThreads)
@@ -225,11 +228,11 @@ spd_inverse_kernel(const float* __restrict__ A, float* __restrict__ out) {
     }
     __syncthreads();
     for (int p = 0; p < D; p += B) {
-        // 1. gather the pivot column block and row block (512 threads: one element each)
-        if (tid < D * B) { const int i = tid >> 2, a = tid & 3; C[tid] = M[i * D + p + a]; }
-        { const int c = tid >> 7, j = tid & (D - 1); R[c * D + j] = M[(p + c) * D + j]; }
+        // 1. gather the pivot column block and row block
+        for (int e = tid; e < D * B; e += kInvThreads) { const int i = e / B, a = e % B; C[e] = M[i * D + p + a]; }
+        for (int e = tid; e < B * D; e += kInvThreads) { const int c = e / D, j = e % D; R[c * D + j] = M[(p + c) * D + j]; }
         __syncthreads();
-        // 2. Pinv (4x4, every thread redundantly, GJ without pivoting: SPD block)
+        // 2. Pinv (B x B, every thread redundantly; GJ without pivoting on an SPD block)
         float P[B][B];
 #pragma unroll
         for (int r = 0; r < B; ++r)
@@ -248,7 +251,7 @@ spd_inverse_kernel(const float* __restrict__ A, float* __restrict__ out) {
 #pragma unroll
             for (int c = 0; c < B; ++c) P[k][c] = (c == k) ? inv : P[k][c] * inv;
         }
-        //    W = C @ Pinv  [D][B]  (128 threads, 4 outputs each);  RP = Pinv @ R  [B][D]  (512 threads, 1 each)
+        //    W = C @ Pinv  [D][B]  (128 threads, B outputs each);  RP = Pinv @ R  [B][D]
         if (tid < D) {
             float cr[B];
 #pragma unroll
@@ -261,8 +264,8 @@ spd_inverse_kernel(const float* __restrict__ A, float* __restrict__ out) {
                 W[tid * B + c] = acc;
             }
         }
-        {
-            const int c = tid >> 7, j = tid & (D - 1);
+        for (int e = tid; e < B * D; e += kInvThreads) {
+            const int c = e / D, j = e % D;
             float acc = 0.f;
 #pragma unroll
             for (int a = 0; a < B; ++a) acc = fmaf(P[c][a], R[a * D + j], acc);
@@ -285,8 +288,12 @@ spd_inverse_kernel(const float* __restrict__ A, float* __restrict__ out) {
             for (int rr = 0; rr < 4; ++rr) {
                 const int i = i0 + rr;
                 const bool ip = (i - p) >= 0 && (i - p) < B;
-                const float4 w4 = *reinterpret_cast<const float4*>(W + i * B);
-                const float w[B] = {w4.x, w4.y, w4.z, w4.w};
+                float w[B];
+#pragma unroll
+                for (int c = 0; c < B; c += 4) {
+                    const float4 w4 = *reinterpret_cast<const float4*>(W + i * B + c);
+                    w[c] = w4.x; w[c + 1] = w4.y; w[c + 2] = w4.z; w[c + 3] = w4.w;
+                }
                 float4 m0 = *reinterpret_cast<const float4*>(M + i * D + j0);
                 float4 m1 = *reinterpret_cast<const float4*>(M + i * D + j0 + 4);
                 float v[8] = {m0.x, m0.y, m0.z, m0.w, m1.x, m1.y, m1.z, m1.w};
@@ -519,11 +526,12 @@ torch::Tensor spd_inverse_i_plus(const torch::Tensor& A) {
     const c10::cuda::CUDAGuard g(Ac.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     constexpr size_t kSmem = (size_t)(kInvD * kInvD + 4 * kInvD * kInvB) * sizeof(float);   // 72 KB
-    static bool attr_set = false;   // > 48 KB dynamic smem needs the opt-in, once per kernel
-    if (!attr_set) {
-        cudaFuncSetAttribute(spd_inverse_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem);
-        attr_set = true;
-    }
+    // > 48 KB dynamic smem needs the opt-in, once per kernel; a magic static is
+    // thread-safe (lanes are separate threads and may arrive here together).
+    static const bool attr_set = [] {
+        return cudaFuncSetAttribute(spd_inverse_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem) == cudaSuccess;
+    }();
+    TORCH_CHECK(attr_set, "spd_inverse_i_plus: cudaFuncSetAttribute failed");
     spd_inverse_kernel<<<(unsigned)N, kInvThreads, kSmem, stream>>>(Ac.data_ptr<float>(), out.data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
@@ -544,11 +552,10 @@ affine_scan_both(const torch::Tensor& T, const torch::Tensor& I, const torch::Te
     auto stream = at::cuda::getCurrentCUDAStream();
     dim3 grid((unsigned)H, 2);
     constexpr size_t kScanSmem = (size_t)(kScanD * kScanD + kScanKT * kScanD) * sizeof(float);   // 80 KB
-    static bool attr_set = false;
-    if (!attr_set) {
-        cudaFuncSetAttribute(affine_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kScanSmem);
-        attr_set = true;
-    }
+    static const bool attr_set = [] {
+        return cudaFuncSetAttribute(affine_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kScanSmem) == cudaSuccess;
+    }();
+    TORCH_CHECK(attr_set, "affine_scan_both: cudaFuncSetAttribute failed");
     affine_scan_kernel<<<grid, kScanThreads, kScanSmem, stream>>>(
         Tc.data_ptr<float>(), Ic.data_ptr<float>(), Sc.data_ptr<float>(),
         fwd.data_ptr<float>(), rev.data_ptr<float>(), F, H);

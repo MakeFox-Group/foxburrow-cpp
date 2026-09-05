@@ -944,7 +944,16 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     const std::size_t act_seed =
         cfg_for_fit.activation_bytes(static_cast<std::int64_t>(act_rows), elem_b,
                                      runtime_tuning().h3_sage,
-                                     /*vdn=*/runtime_tuning().h3_vdn, geo_for_fit.lat_t);
+                                     /*vdn=*/false, geo_for_fit.lat_t);
+    // The VDN branch's live set is shape arithmetic with explicit frees (see
+    // activation_bytes); it is NOT subject to the superlinear correction below,
+    // which exists for the dense attention workspace. Scaling it too declared
+    // 16832 MiB for a 15 s clip (5343 MiB of branch x 1.315) and streamed the
+    // DiT, paying the branch's whole speed win back in weight traffic.
+    const std::size_t act_vdn_extra = runtime_tuning().h3_vdn
+        ? cfg_for_fit.activation_bytes(static_cast<std::int64_t>(act_rows), elem_b,
+                                       runtime_tuning().h3_sage, /*vdn=*/true, geo_for_fit.lat_t) - act_seed
+        : 0;
 
     // MEASURED, NOT COMPILED IN. The constant above is a per-token calibration
     // taken at 25752 tokens, and it does NOT hold as tokens grow: a 241-frame
@@ -978,7 +987,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
             static_cast<double>(act_seed)
             * (static_cast<double>(act_rows)
                / static_cast<double>(kActCalibratedRows)));
-    const std::size_t job_act_bytes = act_corrected;
+    const std::size_t job_act_bytes = act_corrected + act_vdn_extra;
     job_activation_bytes_ = job_act_bytes;
     spdlog::info("[minimax-h3] DiT activation: {} MiB computed for {} tokens "
                  "(hidden {} inner {} ffn {} @ {}B, sage={})",

@@ -228,6 +228,12 @@ int main(int argc, char** argv) {
     // Host-domain telemetry into the same journal (P1 §5.7): budget,
     // refault and swap pressure as measured inputs, not surprises.
     foxburrow::start_host_monitor();
+    // The monitor owns a GLOBAL std::thread that nothing stopped on ANY exit
+    // path: destroying it joinable at static destruction is std::terminate, so
+    // every process exit -- --help, a bad INI, and systemd's SIGTERM stop --
+    // ended in the FATAL terminate report (misread for weeks as the signal
+    // handler's own line). RAII covers every return from main.
+    struct HostMonitorGuard { ~HostMonitorGuard() { foxburrow::stop_host_monitor(); } } host_monitor_guard;
 
     // Wire the vmm commit-ladder's idle-wait sleeps into the per-stage
     // vram-wait meter (dead 2026-08-26 → 2026-08-31: 54,017 silent 500 ms

@@ -530,6 +530,7 @@ __global__ void count_nonfinite_kernel(const T* __restrict__ x, int64_t n,
 
 void count_nonfinite(const at::Tensor& t, at::Tensor& counter, int slot) {
     if (!t.defined() || t.numel() == 0 || !t.is_cuda() || !counter.defined()) return;
+    if (slot < 0 || slot >= counter.numel()) return;   // the only slot-indexed probe without the guard
     const auto dt = t.scalar_type();
     // FLOAT32 TOO. This accepted only the two half types and silently
     // returned for anything else -- and the fp8 SCALES are float32. The GEMM

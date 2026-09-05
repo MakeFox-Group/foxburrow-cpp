@@ -291,7 +291,8 @@ public:
     // the next video job nothing.
     //
     // Set by the family's stream/resident decision, which is the only place
-    // that knows; read by the dwell.
+    // that knows. RECORDED WITH NO READER today: the video-mode dwell that
+    // consumed it is deleted; kept as telemetry for the card-state redesign.
     void        note_video_streamed(bool streamed);
 
     // ---- CARD VIDEO STATE (owner design 2026-09: IMAGE -> DRAINING -> VIDEO -> IMAGE) ----
@@ -717,7 +718,7 @@ private:
 
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
-    std::atomic<std::int64_t> last_video_ms_{0};    // steady-clock ms of last video stage on this card (video-mode dwell)
+    std::atomic<std::int64_t> last_video_ms_{0};    // steady-clock ms of last video stage on this card (no reader today; ex-dwell)
     std::atomic<bool> last_video_streamed_{false};  // see note_video_streamed — a streamed DiT leaves nothing to hold the card for
     std::atomic<int>          video_state_{0};           // CardVideoState, CAS-transitioned
     std::atomic<std::int64_t> video_state_since_ms_{0};  // draining_ms() clock

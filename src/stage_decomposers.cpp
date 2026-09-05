@@ -780,6 +780,10 @@ public:
         // for a 1024² greyscale. Nothing upstream validates channel count; the
         // HTTP/WS layers store the uploaded bytes verbatim.
         hwc = foxburrow::to_rgb_hwc(hwc);
+        // The DAG below (generate_hires_pre) requires the request grid; an
+        // upload of another size failed the job mid-DAG. Resize as img2img does.
+        if (hwc.size(0) != req.height || hwc.size(1) != req.width)
+            hwc = foxburrow::lanczos_resize_u8(hwc, req.height, req.width);
         foxburrow::GeneratedImage img;
         img.height = static_cast<int>(hwc.size(0));
         img.width  = static_cast<int>(hwc.size(1));

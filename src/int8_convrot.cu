@@ -431,6 +431,7 @@ torch::Tensor int8_convrot_linear(const torch::Tensor& input,
     auto shape = input.sizes().vec();
     auto x2d = input.reshape({-1, K});
     const int64_t M = x2d.size(0);
+    if (M == 0) { shape.back() = N; return at::empty({0, N}, input.options()).reshape(shape); }   // a 0-block launch is invalid, not empty
 
     // Named rather than a structured binding: these are captured by the dispatch
     // lambdas below, which is only legal for structured bindings from C++20.

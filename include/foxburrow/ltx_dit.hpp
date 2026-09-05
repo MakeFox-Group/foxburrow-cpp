@@ -100,7 +100,7 @@ struct LtxDiTConfig {
     // Lookahead for block streaming: 0 = off (pull block i, forward, drop),
     // N > 0 = keep N blocks in flight on a copy stream while the compute stream
     // forwards the current one. Overridable at runtime with
-    // FOXBURROW_LTX_PREFETCH.
+    // the [ltx] prefetch_depth INI key (env overrides abort the daemon).
     //
     // MEASURED at 960x544x73 on a 5080, AV branch live (23.5 GiB of weights
     // move every denoise step, so this path is dominated by H2D):

@@ -885,6 +885,7 @@ void FbCudaAllocator::cacheInfo(c10::DeviceIndex device, size_t* largestBlock) {
     // where it belongs: raw_alloc_with_stream returns nullptr on refusal and
     // cuDNN reads that as plan-too-big, which is its documented contract.
     const int dev = static_cast<int>(device);
+    if (dev < 0 || dev >= kMaxDevices) { if (largestBlock != nullptr) *largestBlock = 0; return; }   // its two siblings guard; this one indexed unchecked
     if (workspace_grant_[dev] != 0) {
         if (largestBlock != nullptr) *largestBlock = workspace_grant_[dev];
         Tracer::instance().note_workspace(dev, workspace_grant_[dev]);

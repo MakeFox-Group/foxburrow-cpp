@@ -1046,6 +1046,10 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
             // gap, so a 20 s stage that completed a moment ago reads as a 20 s
             // stall. (Found by testing this watchdog at a 5 s deadline rather
             // than assuming the start-only version was sufficient.)
+            // ANY Running stage bounds the job (earliest-started one, so the
+            // bound is the tightest honest one) -- judging from the NEWEST
+            // started stage alone force-failed a job whose older sibling branch
+            // was still legitimately executing.
             std::chrono::steady_clock::time_point newest_stage_start{};
             std::chrono::steady_clock::time_point last_transition{};
             std::string  running_op;
@@ -1057,11 +1061,11 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                         last_transition = s->second.finished_at;
                     if (s->second.started_at > last_transition)
                         last_transition = s->second.started_at;
-                    if (s->second.started_at > newest_stage_start) {
-                        newest_stage_start = s->second.started_at;
-                        const auto st_s = s->second.stage->state();
-                        running_op = (st_s == StageState::Running)
-                                         ? s->second.op_tag : std::string{};
+                    if (s->second.stage->state() == StageState::Running
+                        && s->second.started_at != std::chrono::steady_clock::time_point{}
+                        && (running_op.empty() || s->second.started_at < newest_stage_start)) {
+                        newest_stage_start = s->second.started_at;   // (name kept: the running stage's start)
+                        running_op = s->second.op_tag;
                     }
                 }
             }

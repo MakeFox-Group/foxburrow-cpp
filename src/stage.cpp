@@ -644,8 +644,23 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
     // H2Ds them immediately), so a stream-level block() cannot order the read.
     // Wait on the producer's event on the HOST. Nearly always already
     // complete; the wait is the correctness, not the cost.
+    // RESTORE-ON-THROW, like the cross-device branch: the slot is already
+    // consumed above and take_or_cached caches only what this returns, so a
+    // C10_CUDA_CHECK throw here (sticky context) lost the only copy.
+    auto restore_slot = [&]() {
+        lk.lock();
+        auto it_r = slots_.find({stage_id, slot});
+        if (it_r != slots_.end()) {
+            if (!it_r->second.tensor.defined()) it_r->second.tensor = t;
+            if (!it_r->second.ready_event) it_r->second.ready_event = ready;
+            ++it_r->second.refcount;
+        }
+        lk.unlock();
+    };
     if (ready && t.defined() && !t.device().is_cuda()) {
-        static_cast<c10::cuda::CUDAEvent*>(ready.get())->synchronize();
+        try {
+            static_cast<c10::cuda::CUDAEvent*>(ready.get())->synchronize();
+        } catch (...) { restore_slot(); throw; }
     }
 
     // SAME-DEVICE, CROSS-LANE FENCE.
@@ -866,10 +881,12 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
     // stream is also using it, the block can be handed to a new allocation while
     // the consumer's kernels are still reading it.
     if (t.defined() && t.device().is_cuda() && want_device.is_cuda()) {
-        c10::cuda::CUDAGuard g(want_device);
-        const auto cur = c10::cuda::getCurrentCUDAStream(want_device.index());
-        if (ready) static_cast<c10::cuda::CUDAEvent*>(ready.get())->block(cur);
-        t.record_stream(cur);
+        try {
+            c10::cuda::CUDAGuard g(want_device);
+            const auto cur = c10::cuda::getCurrentCUDAStream(want_device.index());
+            if (ready) static_cast<c10::cuda::CUDAEvent*>(ready.get())->block(cur);
+            t.record_stream(cur);
+        } catch (...) { restore_slot(); throw; }
     }
     return t;
 }

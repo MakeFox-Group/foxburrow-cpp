@@ -187,6 +187,7 @@ std::shared_ptr<const planner::ProfileStore> profile_snapshot() {
             kick = true;
     }
     if (kick) {
+        try {
         std::thread([]() {
             ProfileCache& pc = profiles();
             try {
@@ -236,6 +237,10 @@ std::shared_ptr<const planner::ProfileStore> profile_snapshot() {
             } catch (...) {}
             pc.refreshing.store(false, std::memory_order_release);
         }).detach();
+        } catch (const std::exception& e) {
+            profiles().refreshing.store(false);   // or refresh is disabled for the process life
+            spdlog::warn("[plan] profile refresh thread could not start: {}", e.what());
+        }
     }
     return out;
 }

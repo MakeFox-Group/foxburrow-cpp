@@ -373,7 +373,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
     for (const auto& cap : foxburrow::slot_capabilities()) {
         if (foxburrow::conditional_capabilities().count(cap)
             && !dispatcher.capability_enabled_anywhere(cap)) continue;
-        auto e = entry(cap, dispatcher.total_for_capability(cap),
+        auto e = entry(cap, dispatcher.total_for_capability(cap, /*subtract_running=*/false),   // gross: entry() subtracts running itself
                        dispatcher.max_concurrent_for_capability(cap),
                        dispatcher.lane_overprovision_budget(cap, true),
                        dispatcher.lane_overprovision_budget(cap, false),
@@ -2429,7 +2429,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         if (foxburrow::conditional_capabilities().count(cap)
             && !dispatcher.capability_enabled_anywhere(cap)) continue;
         cap_caps[cap]   = dispatcher.max_concurrent_for_capability(cap);
-        cap_totals[cap] = dispatcher.total_for_capability(cap);
+        cap_totals[cap] = dispatcher.total_for_capability(cap, /*subtract_running=*/false);   // static ceiling: the bot subtracts in-flight
     }
     out["max_concurrent_caps"] = std::move(cap_caps);
     out["total_caps"]          = std::move(cap_totals);
@@ -4415,7 +4415,7 @@ void handle_one_request(
         if (foxburrow::conditional_capabilities().count(cap)
             && !dispatcher.capability_enabled_anywhere(cap)) continue;
                             mc[cap]  = dispatcher.max_concurrent_for_capability(cap);
-                            tot[cap] = dispatcher.total_for_capability(cap);
+                            tot[cap] = dispatcher.total_for_capability(cap, /*subtract_running=*/false);
                         }
                         // SIZE CEILINGS ON THE WIRE, so the bot can ROUTE by
                         // size instead of discovering the limit by failing.
@@ -5488,7 +5488,7 @@ void handle_one_request(
                     // (warming and quarantined excluded, busy state ignored),
                     // which is what a ceiling minus in_flight should mean.
                     nlohmann::json e;
-                    e["max_concurrent"]      = dispatcher.total_for_capability(caps[i]);
+                    e["max_concurrent"]      = dispatcher.total_for_capability(caps[i], /*subtract_running=*/false);   // ceiling, not remaining
                     e["in_flight"]           = snap[i].in_flight;
                     e["queue_depth"]         = snap[i].queued;
                     e["p50_ms"]              = snap[i].p50_ms;

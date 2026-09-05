@@ -106,6 +106,10 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
         re.bytes          = measured;   // the floor contract, as above
         re.payload        = this->key().hash;
         re.evict_priority = evict_priority_;
+        // The ARENA slot was filled under the master's label (a baked checkpoint
+        // registers under baked_label); the residency row must carry the same
+        // name or the two disagree about the same bytes (UnetModel's arena_tenant).
+        re.tenant         = weights.label();
         // DECLINE on the INNER module's refcount, exactly as the
         // ComponentModuleCache hook did: callers adopt the encoder holder out
         // of the copy, so the outer shared_ptr stays unique and the generic
@@ -684,10 +688,10 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     // This is per-CARD, on the per-card copy, never on the shared host master -- same
     // reason ComponentModel::FinishFn exists: an fp8 quantisation carries an
     // architecture and the master carries none.
-    if (!fp8_master && dev.is_cuda() && runtime_tuning().sdxl.fp8_enabled
+    if (!fp8_master && dev.is_cuda() && st_.fp8_enabled
         && foxburrow::fp8::has_fp8_tensorcores(dev)) {
-        const bool per_ch  = runtime_tuning().sdxl.fp8_per_channel;
-        const bool protect = runtime_tuning().sdxl.fp8_protect_ffn_down;
+        const bool per_ch  = st_.fp8_per_channel;
+        const bool protect = st_.fp8_protect_ffn_down;
         int promoted = 0, protected_ = 0;
         for (auto& mk : (**model).named_modules()) {
             auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>();
@@ -706,8 +710,8 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                 ++protected_;
                 continue;
             }
-            lin->set_fp8_act_headroom(runtime_tuning().sdxl.fp8_act_headroom);
-            lin->set_fp8_calib_forwards(runtime_tuning().sdxl.fp8_calib_forwards);
+            lin->set_fp8_act_headroom(st_.fp8_act_headroom);
+            lin->set_fp8_calib_forwards(st_.fp8_calib_forwards);
             lin->quantize_to_fp8(per_ch);
             // SDXL has no calibration generation of its own -- a UNet serves whatever
             // prompt, resolution and CFG the next job brings, so there is no
@@ -716,7 +720,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             // sits in CALIBRATION forever, and that path does a blocking .item() host
             // sync on EVERY forward -- fp8 would measure slower than bf16 and the reason
             // would look like fp8 rather than a missing flag.
-            if (runtime_tuning().sdxl.fp8_dynamic_act) lin->set_fp8_dynamic_act(true);
+            if (st_.fp8_dynamic_act) lin->set_fp8_dynamic_act(true);
             // Count what actually happened. quantize_to_fp8 no-ops on a module that is
             // already fp8, so counting calls rather than successes would report a
             // promotion that never occurred.
@@ -725,7 +729,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         spdlog::info("[{}] UNet fp8: promoted {} transformer linears ({} weight scales, "
                      "{} activation scale), {} FFN down-proj left bf16 — {}",
                      dev.str(), promoted, per_ch ? "PER-CHANNEL" : "per-tensor",
-                     runtime_tuning().sdxl.fp8_dynamic_act ? "DYNAMIC" : "frozen+headroom",
+                     st_.fp8_dynamic_act ? "DYNAMIC" : "frozen+headroom",
                      protected_, label_);
 
         // CAPTURE THE QUANTISED FORM TO SYSTEM RAM, ONCE.
@@ -784,7 +788,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             }
         }
 
-        install_fp8_calibration(**model, runtime_tuning().sdxl, dev, label_, bake_sig_);
+        install_fp8_calibration(**model, st_, dev, label_, bake_sig_);   // the snapshot the weights were quantised under
 
         // THE bf16 MASTER GOES. Keeping it would mean this model owns the weights TWICE
         // -- 4.9 GiB of bf16 nothing will read again beside the 3.2 GiB of fp8 that

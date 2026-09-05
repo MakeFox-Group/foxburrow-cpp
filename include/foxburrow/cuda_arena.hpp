@@ -1521,6 +1521,13 @@ private:
     // Events are recycled: creating and destroying one per deferred free is a
     // driver round trip on the hot path.
     std::vector<cudaEvent_t> event_pool_;
+    // Events whose record FAILED. Kept out of the pool (poison-pill rule) and
+    // NOT destroyed here: take_event_locked_ hands out RECYCLED handles that
+    // drain_pending_locked_ / the fence sweep pushed back, and settle_wait /
+    // the pending-wait rung copy such handles out and poll them with mu_
+    // released -- destroying one under that poll is a driver-handle UAF.
+    // Destroyed in abandon(). Grows only on record failures (driver distress).
+    std::vector<cudaEvent_t> dead_events_;
     [[nodiscard]] cudaEvent_t take_event_locked_() noexcept;
     void        release_immediate_locked_(std::uintptr_t base) noexcept;
     std::size_t drain_pending_locked_(bool block) noexcept;

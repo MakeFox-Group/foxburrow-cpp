@@ -710,13 +710,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // constant is right and must not be ratcheted up from the small
         // resident window; for SDXL and Z-Image the UNet/DiT is fully resident,
         // so the measured resident bytes are the truth when present.
-        std::size_t keep_reserve = 0;
-        if (!prof->constant_reserve) {
-            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(idx)))
-                if (e.family == keep_family && e.subkind == keep_subkind)
-                    keep_reserve = std::max(keep_reserve, e.bytes);
-        }
-        return gg.host_pixels(gate_bpp, keep_reserve, keep_fallback, assume_idle);
+        // host_pixels deliberately does NOT subtract a keep-reserve (gpu.cpp: a
+        // reservation for work that has not arrived is evictable); the snapshot
+        // scan that used to compute one here was dead work.
+        return gg.host_pixels(gate_bpp, /*keep_reserve=*/0, keep_fallback, assume_idle);
     };
     // A pixel-bounded job is placed ONLY on a GPU big enough to host it; a
     // too-small GPU is hard-skipped (never OOM'd). output_pixels==0 (text

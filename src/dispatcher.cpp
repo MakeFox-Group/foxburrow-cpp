@@ -3222,12 +3222,9 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     // card, so it is still resolved here: the largest resident SDXL UNet when
     // there is one, else the header constant.
     auto& card = card_for_device(w.device);
-    std::size_t unet_reserve = 0;
-    for (const auto& e : card.residency_snapshot())
-        if (e.family == "sdxl" && e.subkind == "unet")
-            unet_reserve = std::max(unet_reserve, e.bytes);
-
-    const std::size_t px = card.host_pixels(bytes_per_pixel, unet_reserve,
+    // host_pixels does not subtract a keep-reserve (see gpu.cpp); the UNet
+    // snapshot scan that fed one here was dead work.
+    const std::size_t px = card.host_pixels(bytes_per_pixel, /*keep_reserve=*/0,
                                             ComponentSizes::unet_bytes);
     if (px == SIZE_MAX) return 0;   // no arena → advertise nothing rather than everything
     return std::min<std::size_t>(px, kSdxlPixelCeiling);

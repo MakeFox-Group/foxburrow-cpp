@@ -96,7 +96,7 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
     // correct here because a co-scheduled generation job can fill the card
     // AFTER placement.
     torch::Tensor probs;
-    if (Gpus::instance().card(device.index()).has_residency() && device.is_cuda()) {
+    if (device.is_cuda() && Gpus::instance().card(device.index()).has_residency()) {   // is_cuda FIRST: card(-1) throws
         namespace cca = c10::cuda::CUDACachingAllocator;
         const int didx = device.index();
 

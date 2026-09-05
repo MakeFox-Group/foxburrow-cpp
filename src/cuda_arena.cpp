@@ -2994,11 +2994,11 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
             // future vacate fence into the total-failure keep-slot arm
             // (slots never vacate again for the process life). A healthy
             // event lost to a transient failure costs one cheap re-create.
-            // DESTROY, never pool. Safe: this event came straight from
-            // take_event_locked_ and its record FAILED, so it was never
-            // published to pending_events_ or a fence -- no waiter can hold a
-            // copy. Clear the sticky error a failing destroy latches.
-            (void)cudaEventDestroy(e);
+            // RETIRE, never pool, never destroy here: the handle may be a
+            // RECYCLED one (pool <- drain / fence sweep) that a waiter copied
+            // out of pending_events_ and is polling outside mu_ (see
+            // dead_events_). Clear the sticky error the failed record latched.
+            dead_events_.push_back(e);
             cudaGetLastError();
             ++failed;
             continue;
@@ -3265,6 +3265,8 @@ Span Arena::abandon() noexcept {
         return {};
     // Events are dropped, never queried, destroyed or pooled: on a poisoned
     // context a query can hang or lie, and the handles die with the context.
+    for (cudaEvent_t e : dead_events_) { (void)cudaEventDestroy(e); }   // no waiter survives the drain
+    dead_events_.clear();
     std::size_t events = event_pool_.size();
     for (const auto& [s, q] : pending_events_) events += q.size();
     for (const auto& [b, f] : slot_fences_) { (void)b; events += f.events.size(); }
@@ -3375,7 +3377,7 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
                 // for THIS path silently turns every deferred free into an
                 // immediate one (outstanding==0 → release_immediate) — the
                 // stream fence the torn-weights class is held shut by.
-                (void)cudaEventDestroy(e);   // never published (record failed), so no waiter holds it
+                dead_events_.push_back(e);   // recycled handle may be under a waiter's poll: retire (see dead_events_)
                 cudaGetLastError();
                 continue;
             }

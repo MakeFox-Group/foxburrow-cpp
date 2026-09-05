@@ -247,9 +247,10 @@ int main(int argc, char** argv) {
     // synchronize — so it can never stall a lane. The measured disease it
     // retires: multi-GiB pending pools sitting "free in every sense except
     // the event has retired" while requests fell through to stock.
-    std::thread([] {
+    static std::atomic<bool> g_reaper_stop{false};
+    std::thread event_reaper([] {
         unsigned tick = 0;
-        for (;;) {
+        while (!g_reaper_stop.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             const bool ab_tick = (++tick % 240) == 0;   // ~60 s
             // ONCE PER TICK, not once per device: stats() builds a vector
@@ -547,7 +548,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-    }).detach();
+    });
 
     // ---- SIGPIPE: ignore, process-wide -----------------------------------
     // A network daemon must NEVER take the default SIGPIPE action, which is to
@@ -2686,6 +2687,10 @@ int main(int argc, char** argv) {
     // would keep publishing into a destroyed bus for the whole of that. Joined
     // here, with the other bus detaches.
     if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
+    // The event reaper dereferences Gpus / the arena / spdlog every 250 ms; a
+    // detached copy kept doing so through static destruction.
+    g_reaper_stop.store(true, std::memory_order_relaxed);
+    if (event_reaper.joinable()) event_reaper.join();
     foxburrow::CpuMeter::instance().stop();
     foxburrow::DemandTracker::instance().detach();
     foxburrow::set_residency_event_bus(nullptr);

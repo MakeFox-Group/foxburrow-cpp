@@ -659,6 +659,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 if (load_act_scale_() > 0.0f) {
                     set_calibrating_(false);
                     if (on_calib_frozen_) on_calib_frozen_();
+                } else {
+                    // No sane scale after the calibration window: DYNAMIC from
+                    // here (as the other pre-path does), or this layer re-runs a
+                    // blocking device->host sync on every forward forever.
+                    fp8_dynamic_.store(true);
+                    set_calibrating_(false);
                 }
             }
         }

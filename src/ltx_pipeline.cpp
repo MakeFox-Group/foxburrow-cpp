@@ -1107,7 +1107,9 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // "fix" was inert for months. A declared keep set cannot go inert that
         // way -- it does not depend on which handle happens to be non-null at
         // this point in the function.
-        // THE WARM DiT MUST BE HARD-ACTIVE HERE.
+        // NOTE: ltx_ensure_vram is a feasibility check and discards its keep
+        // sets; the pin in stage_dit_sample is what protects the warm DiT. The
+        // sets are passed for call-site symmetry with h3_ensure_vram.
         //
         // This briefly passed stage_keep() alone. LTX registers its ledger
         // entries under LITERAL labels ("LTX-DiT<key>", "LTX-Gemma3") while the
@@ -1693,7 +1695,8 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     // pay a second, full-resolution VAE encode whose output was discarded.
 
     auto small = hwc;
-    if (small.size(0) != geo.height / 2 || small.size(1) != geo.width / 2)
+    if (small.size(0) != geo.blh * LtxVideoVAEImpl::kSpatialScale
+        || small.size(1) != geo.blw * LtxVideoVAEImpl::kSpatialScale)   // compare against the target, or the test is dead
         // Already letterboxed to the target aspect above, so a plain resize
         // here is a pure scale and introduces no further distortion.
         small = lanczos_resize_u8(hwc, geo.blh * LtxVideoVAEImpl::kSpatialScale,
@@ -1925,10 +1928,18 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             // [ltx] audio = false runs the video-only forward, for isolating
             // whether the audio stream is what destabilises long clips.
             if (!ltx_audio_enabled()) {
-                auto v0 = dit->forward(x_in.to(dtype_), c, s_i, tok.pos,
+                // CFG batches exactly as the AV branch does (row 0 cond, row 1
+                // uncond); the unbatched form threw a shape error in cross-attention
+                // on any CFG job and would have dropped guidance otherwise.
+                auto xb0 = do_cfg ? torch::cat({x_in, x_in}, 0) : x_in;
+                auto v0 = dit->forward(xb0.to(dtype_), c, s_i, tok.pos,
                                        static_cast<double>(geo.fps),
                                        g_base.defined() ? n_base : 0,
                                        (1.0 - kGuideStrength) * s_i).to(torch::kFloat32);
+                if (do_cfg) {
+                    auto v_c = v0.narrow(0, 0, 1), v_u = v0.narrow(0, 1, 1);
+                    v0 = v_u + (v_c - v_u) * cfg_scale;
+                }
                 auto den0 = x_in - v0 * s_i;
                 if (g_base.defined())
                     den0.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));

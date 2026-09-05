@@ -610,8 +610,10 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores, std::size_t card_bytes) {
     // and whichever ran first would have set the keep-reserve for both. Costing
     // a 37.5 GiB DiT as 11.8 is the under-declaration this file warns about.
     //
-    // Keyed on the resolved path so a config change or a per-quality build gets
-    // its own entry, and the map is tiny (one per installed checkpoint).
+    // Keyed on the INI-default DiT path (h3_dit_path()): the caller is the
+    // family table, which has no request context, so per-request checkpoint
+    // overrides (bundle_.primary) share this figure. Config changes get their
+    // own entry; the map is tiny.
     static std::mutex m;
     static std::map<std::string, std::size_t> memo;
     const auto dit_path = h3_dit_path();
@@ -969,7 +971,13 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // The denoise enables the branch when h3_vdn && the DiT has branch weights
     // && lat_t >= vdn_min_frames; the fit cannot see the loaded DiT, so the
     // branch file's presence stands in for has_vdn().
-    const bool vdn_runs = runtime_tuning().h3_vdn
+    const bool vdn_full_cover = [&] {   // the branch stays off when the window covers every frame (h3_vdn.cpp)
+        const H3VdnCtx d{};
+        for (const auto& [lo, hi] : h3_vdn_window_bounds(geo_for_fit.lat_t, d.radius, d.chunk))
+            if (!(lo <= 0 && hi >= geo_for_fit.lat_t - 1)) return false;
+        return true;
+    }();
+    const bool vdn_runs = runtime_tuning().h3_vdn && geo_for_fit.lat_t > 2 && !vdn_full_cover
         && geo_for_fit.lat_t >= runtime_tuning().h3_vdn_min_frames
         && std::filesystem::exists(g_h3_dir / runtime_tuning().h3_vdn_dir / "linear_branch" / "model.safetensors");
     const std::size_t act_vdn_extra = vdn_runs

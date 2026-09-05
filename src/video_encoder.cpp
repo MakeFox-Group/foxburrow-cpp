@@ -1386,7 +1386,9 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     // re-runs fresh instead of delivering a broken clip. One fused
     // reduction over the frames tensor, on-GPU, ~ms.
     {
-        auto stats = src.to(torch::kFloat32);                       // ONE fp32 copy
+        // A REAL COPY: to(kFloat32) on an fp32 clip returns the same tensor, and
+        // the in-place square_() below then squared every pixel handed to NVENC.
+        auto stats = src.to(torch::kFloat32, /*non_blocking=*/false, /*copy=*/true);
         const double c_n     = static_cast<double>(stats.numel());
         const double c_min   = stats.amin().item<double>();
         const double c_max   = stats.amax().item<double>();

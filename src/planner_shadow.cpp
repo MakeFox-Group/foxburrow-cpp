@@ -134,8 +134,13 @@ struct DomainShadow {
 };
 
 DomainShadow& shadow_of(int device) {
-    static DomainShadow doms[16];
-    if (device < 0 || device >= 16) device = 0;
+    // Sized well past any card count we run; a device beyond it FAILS rather
+    // than aliasing device 0's admission book (which the previous clamp did).
+    constexpr int kMaxDevices = 64;
+    static DomainShadow doms[kMaxDevices];
+    if (device < 0 || device >= kMaxDevices)
+        throw std::out_of_range("planner-shadow: device index " + std::to_string(device)
+                                + " outside the shadow table");
     return doms[device];
 }
 

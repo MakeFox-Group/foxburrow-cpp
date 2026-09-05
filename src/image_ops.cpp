@@ -392,6 +392,10 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
         std::unordered_set<TenantId> keep;   // VLM now resident → protect it
         for (const auto& e : card.residency_snapshot())
             if (e.family == "vlm") keep.insert(e.token);
+        // APPLY the post-load set: on a cold load the pin taken above was
+        // empty (nothing VLM was resident yet), so without this the forward
+        // ran with the just-loaded weights unpinned.
+        if (!keep.empty()) cap_resv = card.pin(keep);
         caption = (run)();
     } else {
         caption = run();

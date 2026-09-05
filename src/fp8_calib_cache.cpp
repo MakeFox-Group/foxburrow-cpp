@@ -37,14 +37,15 @@ std::uint64_t digest64(const std::string& s) {
     return payload_hash_of(s).digest.lo;
 }
 
-std::filesystem::path file_for(const CalibId& id, const std::string& layout_digest) {
+std::filesystem::path file_for(const std::filesystem::path& dir, const CalibId& id,
+                               const std::string& layout_digest) {
     // The NAME is the content, so a rename cannot hit a stale entry and an edit cannot
     // miss one. Variant/policy/layout ride in the name too, so a config change lands on
     // a different file rather than reinterpreting an old one.
     const std::string stem =
         id.content + "-" + std::to_string(id.arch) + "-" +
         std::to_string(digest64(id.variant + "|" + id.policy + "|" + layout_digest));
-    return dir_ref() / (stem + ".fp8calib");
+    return dir / (stem + ".fp8calib");
 }
 
 }  // namespace
@@ -81,8 +82,11 @@ std::string sha_for_checkpoint(const std::filesystem::path& dir, const std::stri
 
 std::optional<std::vector<float>>
 calib_load(const CalibId& id, const std::string& layout_digest, std::size_t expect_n) {
-    if (dir_ref().empty() || id.content.empty() || expect_n == 0) return std::nullopt;
-    const auto p = file_for(id, layout_digest);
+    // One locked read of the directory (calib_cache_dir); dir_ref() is only
+    // for the accessors that hold mu().
+    const auto dir = calib_cache_dir();
+    if (dir.empty() || id.content.empty() || expect_n == 0) return std::nullopt;
+    const auto p = file_for(dir, id, layout_digest);
     std::error_code ec;
     if (!std::filesystem::exists(p, ec)) return std::nullopt;
 
@@ -140,7 +144,8 @@ calib_load(const CalibId& id, const std::string& layout_digest, std::size_t expe
 
 void calib_save(const CalibId& id, const std::string& layout_digest,
                 const std::vector<float>& scales) {
-    if (dir_ref().empty() || id.content.empty() || scales.empty()) return;
+    const auto dir = calib_cache_dir();
+    if (dir.empty() || id.content.empty() || scales.empty()) return;
     // Never persist what the loader would have to reject. Writing one of these
     // is what turned a transient bad freeze into a permanent, restart-surviving
     // fault. See the note in calib_load.
@@ -153,8 +158,8 @@ void calib_save(const CalibId& id, const std::string& layout_digest,
         }
     }
     std::error_code ec;
-    std::filesystem::create_directories(dir_ref(), ec);
-    const auto p   = file_for(id, layout_digest);
+    std::filesystem::create_directories(dir, ec);
+    const auto p   = file_for(dir, id, layout_digest);
     // Write to a temp and rename, so a crash mid-write cannot leave a short file that
     // the loader would have to be clever about.
     const auto tmp = p.string() + ".tmp";

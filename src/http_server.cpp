@@ -3622,16 +3622,24 @@ bool handle_lora_upload(Dispatcher& dispatcher,
         return false;   // socket / disk desynced → close
     }
 
-    // Atomic publish: rename temp → <name>.safetensors. inotify sees the
-    // MOVED_TO (the .tmp MOVED_FROM is extension-filtered) → settle → hash →
-    // advertise. The body was fully consumed, so the connection stays clean.
-    std::filesystem::rename(tmp, dest, fec);
-    if (fec) {
+    // Atomic publish WITHOUT clobber: link temp → <name>.safetensors, which
+    // fails with EEXIST if another upload of the same name landed first (the
+    // exists() check above is a race between two concurrent PUTs; rename()
+    // would have silently replaced the winner's bytes). inotify sees the
+    // CREATE → settle → hash → advertise. Then the temp name is dropped.
+    if (::link(tmp.c_str(), dest.c_str()) != 0) {
+        const int e = errno;
         std::filesystem::remove(tmp, fec);
-        send(http::status::internal_server_error, keep_alive,
-             err_json("publish rename failed", "io"));
+        if (e == EEXIST) {
+            send(http::status::conflict, keep_alive,
+                 err_json("a lora with that name already exists", "dest_exists"));
+        } else {
+            send(http::status::internal_server_error, keep_alive,
+                 err_json(std::string("publish failed: ") + std::strerror(e), "io"));
+        }
         return keep_alive;
     }
+    std::filesystem::remove(tmp, fec);
     spdlog::info("http[{}] lora upload '{}' ({:.1f} MiB) -> {} (hashing async)",
                  conn_id, name, total / 1048576.0, dest.string());
     nlohmann::json ok;

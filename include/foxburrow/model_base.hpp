@@ -985,6 +985,7 @@ private:
         // So a second caller for the same card WAITS and then takes the winner's
         // copy. Different cards never touch each other's latch.
         while (loading_.count(idx) != 0) loading_cv_.wait(lk);
+        bool dropped_stale = false;
         auto it = copies_.find(idx);
         if (it != copies_.end() && it->second.valid()) {
             // A COPY IS ONLY WARM IF ITS RESIDENCY ROW IS. valid() says the copy
@@ -1009,11 +1010,12 @@ private:
                          "live residency row) — re-materialising",
                          key().describe(), g.cuda_index(), it->second.token());
             copies_.erase(it);
-            on_copy_dropped(g.cuda_index());
+            dropped_stale = true;   // hook runs below, OUTSIDE copies_mu_ (drop_copy's invariant)
         }
 
         loading_.insert(idx);
         lk.unlock();
+        if (dropped_stale) on_copy_dropped(g.cuda_index());
         DeviceCopy made;
         try {
             made = materialise(g);

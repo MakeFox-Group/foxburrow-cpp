@@ -50,6 +50,7 @@
 #include <cub/block/block_reduce.cuh>
 
 #include <atomic>
+#include <mutex>
 #include <cstdint>
 #include <tuple>
 
@@ -361,20 +362,27 @@ void nf4_gemv_kernel_sm120(
 // Dynamic shared mem opt-in: K up to 14336 → smem ≈ 56 KB > the default
 // 48 KB cap on every consumer arch. Both kernel variants share the cap.
 std::atomic<std::uint32_t> g_attr_init_devices{0};
+std::mutex g_attr_init_mu;
 
 void ensure_kernel_attrs_for_current_device(int device_index) {
     if (device_index < 0 || device_index >= 32) return;
     const std::uint32_t bit = 1u << device_index;
-    const std::uint32_t prev = g_attr_init_devices.fetch_or(bit, std::memory_order_acq_rel);
-    if (prev & bit) return;   // already set for this device
-    cudaFuncSetAttribute(
+    if (g_attr_init_devices.load(std::memory_order_acquire) & bit) return;   // fast path
+    // The "done" bit is published only AFTER the attribute calls have returned:
+    // publishing it first let a second thread on the same device see the bit,
+    // skip the setup and launch before the opt-in had actually been applied.
+    std::lock_guard<std::mutex> lk(g_attr_init_mu);
+    if (g_attr_init_devices.load(std::memory_order_acquire) & bit) return;
+    const auto e1 = cudaFuncSetAttribute(
         reinterpret_cast<const void*>(nf4_gemv_kernel),
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         kMaxSmemBytes);
-    cudaFuncSetAttribute(
+    const auto e2 = cudaFuncSetAttribute(
         reinterpret_cast<const void*>(nf4_gemv_kernel_sm120),
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         kMaxSmemBytes);
+    if (e1 == cudaSuccess && e2 == cudaSuccess)
+        g_attr_init_devices.fetch_or(bit, std::memory_order_acq_rel);
 }
 
 // Per-device compute-capability cache. Asked once on first use per device,

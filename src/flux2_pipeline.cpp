@@ -607,6 +607,10 @@ struct Flux2Pipeline::Impl {
 
         // ---- DiT sample ----
         load_dit();
+        // EXCLUSIVE for the whole sampling loop, as stage_dit_sample() takes it:
+        // the streamed forward mutates the shared per-card copy and drives the
+        // member BlockPrefetcher, so two lanes on a card must serialise here too.
+        SharedModuleGuard dit_stream_lk(dit_mu, device, SharedModuleGuard::Mode::Exclusive);
         auto img_lat = noise;
         auto guidance = torch::Tensor{};   // klein 9b: use_guidance_embed=false
         // FINDING E: txt projection + RoPE embeds depend only on ctx/img_ids/

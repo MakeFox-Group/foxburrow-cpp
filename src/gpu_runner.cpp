@@ -758,13 +758,20 @@ void GpuRunner::loop() {
                         // Belt for everything else in this destructor
                         // (arena watermark, profiler, planner, tracer,
                         // drain_lane, spdlog): a throw here is a process
-                        // terminate, never a recoverable error.
-                        spdlog::error("[gpu] dev={} lane={} stage-boundary teardown threw — "
-                                      "swallowed (a throw here is a process terminate): {}",
-                                      dev, lane, e.what());
+                        // terminate, never a recoverable error. The log call
+                        // itself can throw (sink/format under memory pressure),
+                        // so it sits in its own net -- shared_module_guard's
+                        // fence_release does the same.
+                        try {
+                            spdlog::error("[gpu] dev={} lane={} stage-boundary teardown threw — "
+                                          "swallowed (a throw here is a process terminate): {}",
+                                          dev, lane, e.what());
+                        } catch (...) {}
                     } catch (...) {
-                        spdlog::error("[gpu] dev={} lane={} stage-boundary teardown threw a "
-                                      "non-std exception — swallowed", dev, lane);
+                        try {
+                            spdlog::error("[gpu] dev={} lane={} stage-boundary teardown threw a "
+                                          "non-std exception — swallowed", dev, lane);
+                        } catch (...) {}
                     } }
                 } _fb_trace(lane_.card().device().index(),
                             static_cast<std::uint32_t>(lane_.split_slot()),

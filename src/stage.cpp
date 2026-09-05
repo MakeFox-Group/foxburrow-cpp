@@ -801,6 +801,11 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
             auto it_r = slots_.find({stage_id, slot});
             if (it_r != slots_.end()) {
                 if (!it_r->second.tensor.defined()) it_r->second.tensor = t;
+                // Restore the producer fence with the tensor: the last take
+                // cleared it from the slot above, and a retried take() with a
+                // null ready_event skips every stream/device fence -- the
+                // unfenced cross-device read this file's history documents.
+                if (!it_r->second.ready_event) it_r->second.ready_event = ready;
                 ++it_r->second.refcount;
             }
             throw;

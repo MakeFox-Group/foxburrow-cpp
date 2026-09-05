@@ -407,6 +407,11 @@ struct Interpreter {
                     if (len > 8) die("LONG4: integer length " + std::to_string(len) + " > 8 (out of int64 range)");  // audit: was silent v=0
                     int64_t v = 0;
                     for (int i = int(len) - 1; i >= 0; --i) v = (v << 8) | p_[i];
+                    if (len > 0 && (p_[len - 1] & 0x80)) {
+                        // sign-extend, as LONG1 does: a negative long via LONG4
+                        // decoded as a large positive otherwise
+                        for (int i = int(len); i < 8; ++i) v |= int64_t(0xFF) << (i * 8);
+                    }
                     p_ += len;
                     push(c10::IValue(v));
                     break;

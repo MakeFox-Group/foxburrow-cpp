@@ -960,10 +960,14 @@ void LtxDiTImpl::load_block(SafetensorsFile* f, int idx, torch::Device device,
     // pageable copy at 960x544x73. The weights are the bulk of the bytes moved
     // (the whole 23.5 GiB checkpoint streams every denoise step), so this is
     // where the time is.
+    // (The lambda now does what the comment above says: the previous form
+    // converted, pinned a fresh buffer and copy_()'d on every block, memoising
+    // nothing -- the connector loader's form, mirrored here.)
     auto stage = [&](torch::Tensor& dst, const std::string& key, c10::ScalarType dt) {
-        auto src = S.raw(key);
-        if (src.scalar_type() != dt) src = src.to(dt);
-        dst.copy_(src.pin_memory(), /*non_blocking=*/true);
+        const torch::Tensor& ready = S.ready(key, dt);
+        PinnedStagingRing::instance().copy_h2d(
+            dst.data_ptr(), ready.data_ptr(), ready.nbytes(),
+            at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
     };
     auto put = [&](torch::Tensor dst, const std::string& key) {
         auto e = S.has(key);

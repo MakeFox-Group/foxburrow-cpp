@@ -6,8 +6,11 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace foxburrow::vdnk {
 
@@ -392,6 +395,25 @@ affine_scan_kernel(const float* __restrict__ T,     // [F,H,dk,dk]
     }
 }
 
+// > 48 KB dynamic smem needs cudaFuncSetAttribute, and the attribute is PER
+// DEVICE (per context): a process-wide once-flag granted it only on whichever
+// card ran first. Same shape as int8_convrot.cu's ensure_dynamic_smem.
+void ensure_dyn_smem(const void* fn, int device, std::size_t bytes, const char* what) {
+    static std::mutex mu;
+    static std::map<std::pair<const void*, int>, std::size_t> done;
+    std::lock_guard<std::mutex> lk(mu);
+    const auto key = std::make_pair(fn, device);
+    auto it = done.find(key);
+    if (it != done.end() && it->second >= bytes) return;
+    const auto err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                          static_cast<int>(bytes));
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("h3-vdn ") + what + ": cudaFuncSetAttribute("
+                                 + std::to_string(bytes) + " B) failed on cuda:"
+                                 + std::to_string(device) + ": " + cudaGetErrorString(err));
+    done[key] = bytes;
+}
+
 void check_cublas(cublasStatus_t st, const char* what) {
     if (st != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error(std::string("h3-vdn cublas: ") + what + " failed (" +
@@ -526,12 +548,8 @@ torch::Tensor spd_inverse_i_plus(const torch::Tensor& A) {
     const c10::cuda::CUDAGuard g(Ac.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     constexpr size_t kSmem = (size_t)(kInvD * kInvD + 4 * kInvD * kInvB) * sizeof(float);   // 72 KB
-    // > 48 KB dynamic smem needs the opt-in, once per kernel; a magic static is
-    // thread-safe (lanes are separate threads and may arrive here together).
-    static const bool attr_set = [] {
-        return cudaFuncSetAttribute(spd_inverse_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem) == cudaSuccess;
-    }();
-    TORCH_CHECK(attr_set, "spd_inverse_i_plus: cudaFuncSetAttribute failed");
+    ensure_dyn_smem(reinterpret_cast<const void*>(spd_inverse_kernel), Ac.device().index(), kSmem,
+                    "spd_inverse_i_plus");
     spd_inverse_kernel<<<(unsigned)N, kInvThreads, kSmem, stream>>>(Ac.data_ptr<float>(), out.data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
@@ -552,10 +570,8 @@ affine_scan_both(const torch::Tensor& T, const torch::Tensor& I, const torch::Te
     auto stream = at::cuda::getCurrentCUDAStream();
     dim3 grid((unsigned)H, 2);
     constexpr size_t kScanSmem = (size_t)(kScanD * kScanD + kScanKT * kScanD) * sizeof(float);   // 80 KB
-    static const bool attr_set = [] {
-        return cudaFuncSetAttribute(affine_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kScanSmem) == cudaSuccess;
-    }();
-    TORCH_CHECK(attr_set, "affine_scan_both: cudaFuncSetAttribute failed");
+    ensure_dyn_smem(reinterpret_cast<const void*>(affine_scan_kernel), Tc.device().index(), kScanSmem,
+                    "affine_scan_both");
     affine_scan_kernel<<<grid, kScanThreads, kScanSmem, stream>>>(
         Tc.data_ptr<float>(), Ic.data_ptr<float>(), Sc.data_ptr<float>(),
         fwd.data_ptr<float>(), rev.data_ptr<float>(), F, H);

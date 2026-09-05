@@ -427,6 +427,7 @@ add_library(foxburrow_core STATIC
     src/minimax_h3_dit.cpp
     src/h3_attn_profile.cpp
     src/h3_vdn.cpp
+    src/h3_vdn_kernels.cu
     src/minimax_h3_vae.cpp
     src/nvfp4_w4a16.cu
     src/int8_convrot.cu
@@ -657,3 +658,7 @@ target_compile_options(convrot_check PRIVATE
 add_subdirectory(src/sage/sage3)
 target_sources(foxburrow_core PRIVATE $<TARGET_OBJECTS:foxburrow_sage3>)
 target_link_libraries(foxburrow_core PUBLIC cuda)
+# cuBLAS directly (h3_vdn_kernels.cu: bf16-in/fp32-out batched GEMM through
+# cublasGemmStridedBatchedEx on the ATen handle). Same library libtorch_cuda
+# already loads at runtime; linking it explicitly resolves our own symbols.
+target_link_libraries(foxburrow_core PUBLIC CUDA::cublas)

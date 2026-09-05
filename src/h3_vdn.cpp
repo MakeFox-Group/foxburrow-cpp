@@ -5,6 +5,7 @@
 #include "foxburrow/sage_attention.hpp"
 #include "foxburrow/runtime_tuning.hpp"
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/h3_vdn_kernels.hpp"
 
 #include <ATen/ATen.h>
 #include <spdlog/spdlog.h>
@@ -328,68 +329,54 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     const int64_t H = heads_, d = head_dim_, C = H * d;
     const auto dt = xv.scalar_type();
     const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(xv.device());
+    SectionClock clk(ctx);
 
     // --- 1. features: [short conv on k, v] -> SiLU -> L2Norm(q, k) --------
-    // The separable conv: depthwise 5x5 over each frame's (h, w) grid, then a
-    // depthwise 5-tap zero-padded conv across frames. Token rows are
-    // (t, h, w)-ordered, so a frame IS a [gh, gw, C] image.
-    // ZERO-COPY LAYOUT, as the reference: the token rows [Fi*L, C] read as
-    // [Fi, gh, gw, C] ARE the channels_last memory format of [Fi, C, gh, gw],
-    // so the permute is a view and cudnn's NHWC depthwise kernel consumes it
-    // directly; its channels_last output permutes back to [Fi, L, C] for free.
-    // The temporal half is the 5-tap zero-padded stencil written as shifted
-    // multiply-adds over that [Fi, L, C] tensor (weight broadcast over rows),
-    // which reads contiguous memory; the conv1d spelling needed two full
-    // transpositions of a ~0.5 GB tensor at 20 s.
-    SectionClock clk(ctx);
-    auto sepconv = [&](const torch::Tensor& tokens, const torch::Tensor& sp_w,
-                       const torch::Tensor& tm_w) {
-        auto vol = tokens.reshape({Fi, gh, gw, C}).permute({0, 3, 1, 2});   // NHWC view
-        // NATIVE depthwise kernel, cuDNN off for this call: cuDNN's grouped
-        // conv picks an algorithm whose workspace scaled to ~6x the input
-        // (a 5.2 GiB transient ask at 15 s) and the arena refused it — the
-        // native kernel needs none. It wants NCHW-contiguous input.
-        vol = at::_convolution(vol.contiguous(), sp_w, {}, /*stride=*/{1, 1},
-                               /*padding=*/{2, 2}, /*dilation=*/{1, 1},
-                               /*transposed=*/false, /*output_padding=*/{0, 0},
-                               /*groups=*/C, /*benchmark=*/false, /*deterministic=*/false,
-                               /*cudnn_enabled=*/false, /*allow_tf32=*/false);
-        auto x = vol.permute({0, 2, 3, 1}).reshape({Fi, L, C});             // [Fi,L,C]
-        clk.mark(H3VdnCtx::kConvSp);
-        auto xp = torch::constant_pad_nd(x, {0, 0, 0, 0, 2, 2});            // [Fi+4,L,C]
-        auto w = tm_w.view({C, 5});                                          // [C,5]
-        // One fused multiply-add per tap (addcmul_), not a multiply and an
-        // add: the tensor is ~0.5 GB at 15 s and every extra pass is ~1 ms.
-        auto out = xp.narrow(0, 0, Fi) * w.select(1, 0).view({1, 1, C});
-        for (int64_t j = 1; j < 5; ++j)
-            out.addcmul_(xp.narrow(0, j, Fi), w.select(1, j).view({1, 1, C}));
-        clk.mark(H3VdnCtx::kConvTm);
-        return out.view({Fi * L, H, d});
+    // Spatial half: depthwise 5x5 per frame on the NATIVE kernel (cuDNN's
+    // grouped conv picked an algorithm whose workspace was a 5.2 GiB ask at
+    // 15 s). Token rows are (t, h, w)-ordered, so a frame IS a [gh, gw, C]
+    // image; the NCHW copy in and the [Fi, L, C] copy out are the only passes.
+    // Temporal half + SiLU + L2 norm: ONE fused kernel (vdnk::tconv_act) that
+    // reads each channel column's five taps once and writes the finished
+    // feature — the eager chain (pad, five addcmul passes, silu, norm, scale)
+    // was eight passes over ~0.5 GB per tensor at 15 s.
+    // Spatial half on our own channels-last kernel (vdnk::dwconv5x5_nhwc): the
+    // token rows [Fi*L, C] ARE [Fi, gh, gw, C], no layout copies either way.
+    // (cuDNN's grouped conv wanted a 5.2 GiB workspace at 15 s; ATen's native
+    // depthwise needed NCHW copies and ran at 10 ms.)
+    auto spatial = [&](const torch::Tensor& tokens, const torch::Tensor& sp_w) {
+        return vdnk::dwconv5x5_nhwc(tokens.reshape({Fi, gh, gw, C}), sp_w.view({C, 25}))
+                   .view({Fi, L, C});                                              // [Fi,L,C]
     };
-    auto k_conv = sepconv(k_raw_v, k_sp_w, k_tm_w);
-    auto v_conv = sepconv(v_raw_v, v_sp_w, v_tm_w);
-    auto qf = silu_l2(q_raw_v);                                     // [Fi*L,H,d], kept for the readout
+    auto k_sp = spatial(k_raw_v, k_sp_w);
+    auto v_sp = spatial(v_raw_v, v_sp_w);
+    clk.mark(H3VdnCtx::kConvSp);
+    auto kf = vdnk::tconv_act(k_sp, k_tm_w.view({C, 5}), H, d, /*l2norm=*/true);   // [Fi*L,H,d]
+    auto vf = vdnk::tconv_act(v_sp, v_tm_w.view({C, 5}), H, d, /*l2norm=*/false);
+    k_sp = torch::Tensor{}; v_sp = torch::Tensor{};
+    clk.mark(H3VdnCtx::kConvTm);
+    auto qf = vdnk::tconv_act(q_raw_v.reshape({Fi, L, C}), {}, H, d, /*l2norm=*/true);
     auto beta = torch::sigmoid(torch::matmul(xv, beta_w.t()))       // [Fi*L,H]
                     .view({Fi, L, H}).permute({0, 2, 1});           // [Fi,H,L]
     clk.mark(H3VdnCtx::kFeatures);
 
-    // --- 2. per-frame statistics, IN FRAME GROUPS ---------------------------
-    // The k/v features and the fp32 k / beta-scaled k that A needs are the
-    // branch's memory peak (four full-sequence tensors, two of them fp32:
-    // ~3.5 GB at 15 s). Only A and B survive this step, so the features are
-    // produced and consumed per group of frames and the peak is one group's.
-    auto A = torch::empty({Fi, H, d, d}, f32), B = torch::empty({Fi, H, d, d}, f32);
-    constexpr int64_t kGroup = 16;
-    for (int64_t f0 = 0; f0 < Fi; f0 += kGroup) {
-        const int64_t n = std::min<int64_t>(kGroup, Fi - f0);
-        auto kf = silu_l2(k_conv.narrow(0, f0 * L, n * L)).view({n, L, H, d}).permute({0, 2, 1, 3});
-        auto vf = torch::silu(v_conv.narrow(0, f0 * L, n * L)).view({n, L, H, d}).permute({0, 2, 1, 3});
-        auto [Ac, Bc] = frame_statistics(kf, vf, beta.narrow(0, f0, n));
-        A.narrow(0, f0, n).copy_(Ac);
-        B.narrow(0, f0, n).copy_(Bc);
-    }
-    k_conv = torch::Tensor{};
-    v_conv = torch::Tensor{};
+    // --- 2. per-frame statistics ---------------------------------------------
+    //   A[f,h] = sum_s beta k k^T  as the GRAM of X = k * sqrt(beta): the same
+    //   rounded bf16 operand on both sides of a bf16-in / fp32-accumulate /
+    //   fp32-out GEMM, so A is exactly symmetric and PSD by construction —
+    //   which is the property the Cholesky needs, and which the reference
+    //   buys with two full fp32 copies of k (its (k*beta)^T k spelling rounds
+    //   the two operands differently). B = (v*beta)^T k the same way.
+    auto sqb = beta.sqrt().to(dt).unsqueeze(-1);                              // [Fi,H,L,1]
+    auto kf_f = kf.view({Fi, L, H, d}).permute({0, 2, 1, 3});                  // [Fi,H,L,d]
+    auto X  = (kf_f * sqb).reshape({Fi * H, L, d});                            // contiguous bf16
+    auto VB = (vf.view({Fi, L, H, d}).permute({0, 2, 1, 3}) * beta.to(dt).unsqueeze(-1))
+                  .reshape({Fi * H, L, d});
+    auto KF = kf_f.reshape({Fi * H, L, d});                                    // copy: contiguous
+    auto A = vdnk::bf16_gemm_tn_f32(X, X).view({Fi, H, d, d});
+    A = 0.5 * (A + A.transpose(-1, -2));                                       // belt: fp32 order noise
+    auto B = vdnk::bf16_gemm_tn_f32(VB, KF).view({Fi, H, d, d});               // [Fi,H,dv,dk]
+    X = torch::Tensor{}; VB = torch::Tensor{}; KF = torch::Tensor{}; kf = torch::Tensor{}; vf = torch::Tensor{};
     clk.mark(H3VdnCtx::kStats);
 
     // --- alpha: exp(-exp(A_log) * softplus(up(down(mean_frame x)) + dt_bias))
@@ -425,13 +412,15 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     auto suffix_r = torch::empty({Fi, H, d, d}, f32);
     affine_prefix_scan(trans, inj, text_state, prefix);
     affine_prefix_scan(trans.flip(0), inj.flip(0), text_state, suffix_r);
-    auto suffix = suffix_r.flip(0);
+    auto suffix = suffix_r.flip(0).contiguous();
     clk.mark(H3VdnCtx::kScan);
 
     // --- 4. boundary gather, decayed through the window ("alpha" bridge) ----
     // prefix[j] holds frames 0..j, suffix[j] holds j..Fi-1; a query frame t with
     // window [lo, hi] reads prefix[lo-1] and suffix[hi+1]. Past a clip end the
     // side reads the text state, decayed over the frames actually skipped.
+    // One kernel (vdnk::gather_bridge): both gathers, the two exp bridges and
+    // the combine, written straight to bf16.
     std::vector<int64_t> lo_v(static_cast<std::size_t>(Fi)), hi_v(static_cast<std::size_t>(Fi));
     for (int64_t t = 0; t < Fi; ++t) {
         lo_v[static_cast<std::size_t>(t)] = inner_bounds[static_cast<std::size_t>(t)].first;
@@ -439,40 +428,21 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     }
     const auto i64 = torch::TensorOptions().dtype(torch::kLong).device(xv.device());
     auto lo_t = torch::tensor(lo_v, i64), hi_t = torch::tensor(hi_v, i64);
-    auto last_before = lo_t - 1, first_after = hi_t + 1;
-    auto before_idx = last_before.clamp_min(0);
-    auto after_idx  = first_after.clamp_max(Fi - 1);
-    auto has_before = (last_before >= 0).view({Fi, 1, 1, 1});
-    auto has_after  = (first_after <= Fi - 1).view({Fi, 1, 1, 1});
-    auto ts = text_state.unsqueeze(0);
-    auto sb = torch::where(has_before, prefix.index_select(0, before_idx), ts);
-    auto sa = torch::where(has_after,  suffix.index_select(0, after_idx),  ts);
-
     auto log_alpha = torch::log(alpha.clamp_min(1e-12));            // [Fi,H,d]
     auto lap = torch::cat({torch::zeros({1, H, d}, f32), log_alpha.cumsum(0)}, 0);  // [Fi+1,H,d]
-    auto frames = torch::arange(Fi, i64);
-    auto bridge_before = lo_t.clamp_min(0);                         // (lo-1)+1, clamped
-    auto bridge_after  = first_after.clamp_max(Fi);
-    auto a_before = torch::exp(lap.index_select(0, frames + 1) - lap.index_select(0, bridge_before));
-    auto a_after  = torch::exp(lap.index_select(0, bridge_after) - lap.index_select(0, frames));
-    // alpha is per KEY channel: broadcast over d_v (dim 2), not d_k.
-    auto lin_state = (sb * a_before.unsqueeze(2) + sa * a_after.unsqueeze(2)).to(dt);  // [Fi,H,dv,dk]
+    auto lin_state = vdnk::gather_bridge(prefix, suffix, text_state, lo_t, hi_t, lap, dt);  // [Fi,H,dv,dk]
     clk.mark(H3VdnCtx::kGather);
 
     // --- 5. readout with q, RMSNorm, output gate ---------------------------
     auto q_f = qf.view({Fi, L, H, d}).permute({0, 2, 1, 3});        // [Fi,H,L,dk]
-    auto readout = torch::matmul(q_f, lin_state.transpose(-1, -2)); // [Fi,H,L,dv]
-    readout = readout.permute({0, 2, 1, 3}).reshape({Fi * L, H, d});
-    auto ms = torch::linalg_vector_norm(readout, 2, /*dim=*/-1, /*keepdim=*/true,
-                                        torch::kFloat32).pow(2) / static_cast<double>(d);
-    auto normed = readout * torch::rsqrt(ms + 1e-6).to(dt) * norm_w.to(dt);
-    auto gate = torch::sigmoid(torch::matmul(torch::matmul(xv, gate_down_w.t()),
-                                             gate_up_w.t()) + gate_up_b)
-                    .view({Fi * L, H, d});
-    auto out = (normed * gate).reshape({Fi * L, C});
+    auto readout = torch::matmul(q_f, lin_state.transpose(-1, -2)); // [Fi,H,L,dv] bf16
+    auto gate_pre = torch::matmul(torch::matmul(xv, gate_down_w.t()), gate_up_w.t()) + gate_up_b;  // [Fi*L, C]
+    // RMSNorm + sigmoid gate + the [F,H,L,d] -> token-major transpose, one kernel.
+    auto out = vdnk::epilogue(readout, norm_w, gate_pre, 1e-6);     // [Fi*L, C]
     clk.mark(H3VdnCtx::kReadout);
     return out;
 }
+
 
 // ---------------------------------------------------------------------------
 H3VdnBranchImpl::Out H3VdnBranchImpl::forward(

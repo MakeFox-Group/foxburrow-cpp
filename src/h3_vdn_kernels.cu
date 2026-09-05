@@ -1,0 +1,316 @@
+#include "foxburrow/h3_vdn_kernels.hpp"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <stdexcept>
+#include <string>
+
+namespace foxburrow::vdnk {
+
+namespace {
+
+__device__ __forceinline__ float bf2f(__nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ __nv_bfloat16 f2bf(float v) { return __float2bfloat16(v); }
+__device__ __forceinline__ float silu_f(float x) { return x / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + __expf(-x)); }
+
+// Block-wide sum over blockDim.x (<= 1024) floats; result broadcast via smem.
+__device__ __forceinline__ float block_sum(float v, float* red) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    float s = 0.f;
+    const int nw = (blockDim.x + 31) >> 5;
+    for (int w = 0; w < nw; ++w) s += red[w];
+    __syncthreads();
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// tconv + act. One block per (token row t*L+s, head h); one thread per channel
+// of the head (d threads). Reads the 5 taps (or 1) of its channel column.
+template <int TAPS>
+__global__ void tconv_act_kernel(const __nv_bfloat16* __restrict__ x,   // [F,L,C]
+                                 const __nv_bfloat16* __restrict__ w,   // [C,5] or null
+                                 __nv_bfloat16* __restrict__ out,       // [F*L,H,d]
+                                 int F, int L, int H, int d, int l2) {
+    __shared__ float red[32];
+    const int row = blockIdx.x;            // t*L + s
+    const int h   = blockIdx.y;
+    const int c   = threadIdx.x;           // channel within head
+    if (c >= d) return;
+    const int t = row / L, s = row - t * L;
+    const int C = H * d;
+    const int ch = h * d + c;
+    float acc = 0.f;
+    if (TAPS == 1) {
+        acc = bf2f(x[(size_t)row * C + ch]);
+    } else {
+#pragma unroll
+        for (int j = 0; j < TAPS; ++j) {
+            const int tt = t + j - TAPS / 2;
+            if (tt < 0 || tt >= F) continue;
+            const float wj = bf2f(w[(size_t)ch * TAPS + j]);
+            acc += wj * bf2f(x[((size_t)tt * L + s) * C + ch]);
+        }
+    }
+    float v = silu_f(acc);
+    if (l2) {
+        const float ss = block_sum(v * v, red);
+        const float n = fmaxf(sqrtf(ss), 1e-6f);
+        v = v / n;
+    }
+    out[((size_t)row * H + h) * d + c] = f2bf(v);
+}
+
+// ---------------------------------------------------------------------------
+// depthwise 5x5, channels last, shared-memory tiled. A block owns a TY x TX
+// pixel tile of one frame and CB channels; it stages the (TY+4) x (TX+4) x CB
+// input patch (zero outside the frame) in smem once, then each thread computes
+// one output pixel of one channel from the 25 smem taps. Global traffic is
+// ~(TY+4)(TX+4)/(TY TX) reads per input element plus one write; the naive
+// per-pixel form re-read every element 25 times through L1 and ran at 8 ms.
+constexpr int kDwTY = 4, kDwTX = 4, kDwCB = 64;
+__global__ void dwconv5x5_kernel(const __nv_bfloat16* __restrict__ x,   // [F,gh,gw,C]
+                                 const __nv_bfloat16* __restrict__ w,   // [C,25]
+                                 __nv_bfloat16* __restrict__ out,
+                                 int F, int gh, int gw, int C) {
+    __shared__ float tile[(kDwTY + 4) * (kDwTX + 4) * kDwCB];
+    __shared__ float wt[25 * kDwCB];
+    const int tiles_x = (gw + kDwTX - 1) / kDwTX, tiles_y = (gh + kDwTY - 1) / kDwTY;
+    const int cblk = blockIdx.y;                       // channel block
+    const int c0 = cblk * kDwCB;
+    int b = blockIdx.x;
+    const int tx = b % tiles_x; b /= tiles_x;
+    const int ty = b % tiles_y; b /= tiles_y;
+    const int f  = b;
+    const int y0 = ty * kDwTY - 2, x0 = tx * kDwTX - 2;   // patch origin (may be negative)
+    const int tid = threadIdx.x;                          // 256 = TY*TX*? -> we use 256 = 4*64
+    // stage weights: 25 x CB
+    for (int i = tid; i < 25 * kDwCB; i += blockDim.x) {
+        const int c = i % kDwCB, tap = i / kDwCB;
+        wt[i] = (c0 + c < C) ? bf2f(w[(size_t)(c0 + c) * 25 + tap]) : 0.f;
+    }
+    // stage the input patch: (TY+4)*(TX+4) pixels x CB channels
+    for (int i = tid; i < (kDwTY + 4) * (kDwTX + 4) * kDwCB; i += blockDim.x) {
+        const int c = i % kDwCB, p = i / kDwCB;
+        const int py = p / (kDwTX + 4), px = p - py * (kDwTX + 4);
+        const int yy = y0 + py, xx = x0 + px;
+        float v = 0.f;
+        if (yy >= 0 && yy < gh && xx >= 0 && xx < gw && c0 + c < C)
+            v = bf2f(x[(((size_t)f * gh + yy) * gw + xx) * C + c0 + c]);
+        tile[i] = v;
+    }
+    __syncthreads();
+    // each thread: one channel, up to TY*TX/(blockDim/CB) pixels
+    const int c = tid % kDwCB;
+    for (int p = tid / kDwCB; p < kDwTY * kDwTX; p += blockDim.x / kDwCB) {
+        const int oy = p / kDwTX, ox = p - oy * kDwTX;
+        const int yy = ty * kDwTY + oy, xx = tx * kDwTX + ox;
+        if (yy >= gh || xx >= gw || c0 + c >= C) continue;
+        float acc = 0.f;
+#pragma unroll
+        for (int dy = 0; dy < 5; ++dy)
+#pragma unroll
+            for (int dx = 0; dx < 5; ++dx)
+                acc += wt[(dy * 5 + dx) * kDwCB + c]
+                     * tile[((oy + dy) * (kDwTX + 4) + (ox + dx)) * kDwCB + c];
+        out[(((size_t)f * gh + yy) * gw + xx) * C + c0 + c] = f2bf(acc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// epilogue: one block per (f, s, h) = readout row; d threads.
+__global__ void epilogue_kernel(const __nv_bfloat16* __restrict__ r,     // [F,H,L,d]
+                                const __nv_bfloat16* __restrict__ nw,    // [d]
+                                const __nv_bfloat16* __restrict__ gpre,  // [F*L, C]
+                                __nv_bfloat16* __restrict__ out,         // [F*L, C]
+                                int F, int H, int L, int d, float eps) {
+    __shared__ float red[32];
+    const int row = blockIdx.x;            // f*L + s
+    const int h   = blockIdx.y;
+    const int c   = threadIdx.x;
+    if (c >= d) return;
+    const int f = row / L, s = row - f * L;
+    const int C = H * d;
+    const float v = bf2f(r[(((size_t)f * H + h) * L + s) * d + c]);
+    const float ms = block_sum(v * v, red) / (float)d;
+    const float normed = v * rsqrtf(ms + eps) * bf2f(nw[c]);
+    const float g = sigmoid_f(bf2f(gpre[(size_t)row * C + h * d + c]));
+    out[(size_t)row * C + h * d + c] = f2bf(normed * g);
+}
+
+// ---------------------------------------------------------------------------
+// gather + bridge: one block per (f, h); threads over the dv x dk matrix.
+template <typename OutT>
+__global__ void gather_kernel(const float* __restrict__ prefix,  // [F,H,dv,dk]
+                              const float* __restrict__ suffix,
+                              const float* __restrict__ text,    // [H,dv,dk]
+                              const long* __restrict__ lo, const long* __restrict__ hi,
+                              const float* __restrict__ lap,     // [F+1,H,dk]
+                              OutT* __restrict__ out,            // [F,H,dv,dk]
+                              int F, int H, int dv, int dk) {
+    const int f = blockIdx.x, h = blockIdx.y;
+    const long last_before = lo[f] - 1, first_after = hi[f] + 1;
+    const bool has_b = last_before >= 0, has_a = first_after <= F - 1;
+    const long bidx = has_b ? last_before : 0, aidx = has_a ? first_after : F - 1;
+    const long bridge_b = lo[f] < 0 ? 0 : lo[f];                     // clamp(lo, 0)
+    const long bridge_a = first_after > F ? F : first_after;         // clamp(hi+1, F)
+    const float* sb = has_b ? prefix + (((size_t)bidx * H + h) * dv) * dk : text + ((size_t)h * dv) * dk;
+    const float* sa = has_a ? suffix + (((size_t)aidx * H + h) * dv) * dk : text + ((size_t)h * dv) * dk;
+    const float* lap_f1 = lap + ((size_t)(f + 1) * H + h) * dk;
+    const float* lap_bb = lap + ((size_t)bridge_b * H + h) * dk;
+    const float* lap_ba = lap + ((size_t)bridge_a * H + h) * dk;
+    const float* lap_f  = lap + ((size_t)f * H + h) * dk;
+    OutT* o = out + (((size_t)f * H + h) * dv) * dk;
+    for (int i = threadIdx.x; i < dv * dk; i += blockDim.x) {
+        const int k = i % dk;
+        const float ab = __expf(lap_f1[k] - lap_bb[k]);
+        const float aa = __expf(lap_ba[k] - lap_f[k]);
+        const float v = sb[i] * ab + sa[i] * aa;
+        if constexpr (std::is_same<OutT, float>::value) o[i] = v;
+        else o[i] = f2bf(v);
+    }
+}
+
+void check_cublas(cublasStatus_t st, const char* what) {
+    if (st != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error(std::string("h3-vdn cublas: ") + what + " failed (" +
+                                 std::to_string(static_cast<int>(st)) + ")");
+}
+}  // namespace
+
+// ---------------------------------------------------------------------------
+torch::Tensor dwconv5x5_nhwc(const torch::Tensor& x, const torch::Tensor& w) {
+    TORCH_CHECK(x.dim() == 4 && x.scalar_type() == torch::kBFloat16, "dwconv5x5_nhwc: x [F,gh,gw,C] bf16");
+    auto xc = x.contiguous();
+    const int F = (int)xc.size(0), gh = (int)xc.size(1), gw = (int)xc.size(2), C = (int)xc.size(3);
+    TORCH_CHECK(w.numel() == (int64_t)C * 25, "dwconv5x5_nhwc: w must be [C,25]");
+    auto wc = w.to(torch::kBFloat16).contiguous();
+    auto out = torch::empty_like(xc);
+    const c10::cuda::CUDAGuard g(xc.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const unsigned tiles = (unsigned)(F * ((gh + kDwTY - 1) / kDwTY) * ((gw + kDwTX - 1) / kDwTX));
+    dim3 grid(tiles, (unsigned)((C + kDwCB - 1) / kDwCB));
+    dwconv5x5_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), F, gh, gw, C);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor tconv_act(const torch::Tensor& x, const torch::Tensor& w_tm,
+                        int64_t heads, int64_t head_dim, bool l2norm) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 3, "tconv_act: x [F,L,C] bf16");
+    TORCH_CHECK(head_dim <= 1024 && (head_dim % 32) == 0, "tconv_act: head_dim must be a multiple of 32");
+    auto xc = x.contiguous();
+    const int F = (int)xc.size(0), L = (int)xc.size(1), C = (int)xc.size(2);
+    TORCH_CHECK(C == heads * head_dim, "tconv_act: C != heads*head_dim");
+    auto out = torch::empty({(int64_t)F * L, heads, head_dim}, xc.options());
+    const c10::cuda::CUDAGuard g(xc.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid((unsigned)(F * L), (unsigned)heads), block((unsigned)head_dim);
+    if (w_tm.defined()) {
+        TORCH_CHECK(w_tm.numel() == (int64_t)C * 5, "tconv_act: w_tm must be [C,5]");
+        auto wc = w_tm.contiguous();
+        tconv_act_kernel<5><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), F, L, (int)heads, (int)head_dim, l2norm);
+    } else {
+        tconv_act_kernel<1><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()), nullptr,
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), F, L, (int)heads, (int)head_dim, l2norm);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor epilogue(const torch::Tensor& readout, const torch::Tensor& norm_w,
+                       const torch::Tensor& gate_pre, double eps) {
+    TORCH_CHECK(readout.dim() == 4 && readout.scalar_type() == torch::kBFloat16, "epilogue: readout [F,H,L,d] bf16");
+    auto r = readout.contiguous();
+    const int F = (int)r.size(0), H = (int)r.size(1), L = (int)r.size(2), d = (int)r.size(3);
+    auto gp = gate_pre.contiguous();
+    TORCH_CHECK(gp.size(0) == (int64_t)F * L && gp.size(1) == (int64_t)H * d, "epilogue: gate_pre [F*L, H*d]");
+    auto nw = norm_w.to(torch::kBFloat16).contiguous();
+    auto out = torch::empty({(int64_t)F * L, (int64_t)H * d}, r.options());
+    const c10::cuda::CUDAGuard g(r.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid((unsigned)(F * L), (unsigned)H), block((unsigned)d);
+    epilogue_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(r.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(nw.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16*>(gp.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), F, H, L, d, (float)eps);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor gather_bridge(const torch::Tensor& prefix, const torch::Tensor& suffix,
+                            const torch::Tensor& text_state, const torch::Tensor& lo,
+                            const torch::Tensor& hi, const torch::Tensor& lap,
+                            c10::ScalarType out_dtype) {
+    auto p = prefix.contiguous(), s = suffix.contiguous(), t = text_state.contiguous(), lp = lap.contiguous();
+    auto loc = lo.to(torch::kLong).contiguous(), hic = hi.to(torch::kLong).contiguous();
+    const int F = (int)p.size(0), H = (int)p.size(1), dv = (int)p.size(2), dk = (int)p.size(3);
+    TORCH_CHECK(lp.size(0) == F + 1 && lp.size(1) == H && lp.size(2) == dk, "gather_bridge: lap [F+1,H,dk]");
+    auto out = torch::empty({F, H, dv, dk}, p.options().dtype(out_dtype));
+    const c10::cuda::CUDAGuard g(p.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid((unsigned)F, (unsigned)H), block(256);
+    if (out_dtype == torch::kFloat32) {
+        gather_kernel<float><<<grid, block, 0, stream>>>(
+            p.data_ptr<float>(), s.data_ptr<float>(), t.data_ptr<float>(),
+            loc.data_ptr<long>(), hic.data_ptr<long>(), lp.data_ptr<float>(),
+            out.data_ptr<float>(), F, H, dv, dk);
+    } else {
+        TORCH_CHECK(out_dtype == torch::kBFloat16, "gather_bridge: out dtype must be f32 or bf16");
+        gather_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+            p.data_ptr<float>(), s.data_ptr<float>(), t.data_ptr<float>(),
+            loc.data_ptr<long>(), hic.data_ptr<long>(), lp.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), F, H, dv, dk);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor bf16_gemm_tn_f32(const torch::Tensor& ys, const torch::Tensor& xs) {
+    TORCH_CHECK(xs.dim() == 3 && ys.dim() == 3 && xs.size(0) == ys.size(0) && xs.size(1) == ys.size(1),
+                "bf16_gemm_tn_f32: xs [N,L,dk], ys [N,L,dv]");
+    TORCH_CHECK(xs.scalar_type() == torch::kBFloat16 && ys.scalar_type() == torch::kBFloat16, "bf16 inputs");
+    auto X = xs.contiguous(), Y = ys.contiguous();
+    const int64_t N = X.size(0), L = X.size(1), dk = X.size(2), dv = Y.size(2);
+    auto out = torch::empty({N, dv, dk}, X.options().dtype(torch::kFloat32));
+    const c10::cuda::CUDAGuard g(X.device());
+    auto handle = at::cuda::getCurrentCUDABlasHandle();
+    check_cublas(cublasSetStream(handle, at::cuda::getCurrentCUDAStream()), "set stream");
+    // Row-major out[n][i][j] = sum_l Y[n][l][i] X[n][l][j]   (out: dv x dk).
+    // cuBLAS is column-major. Row-major X[L][dk] IS the column-major matrix
+    // Mx(dk, L) with ld = dk (Mx(j,l) = X[l][j]); likewise My(dv, L), ld = dv.
+    // Row-major out[dv][dk] IS column-major C(dk, dv) with ldc = dk, and
+    //   C(j,i) = sum_l Mx(j,l) My(i,l)  =  (Mx @ My^T)(j,i)
+    // so m = dk, n = dv, k = L, opA = N on Mx, opB = T on My.
+    const float alpha = 1.f, beta = 0.f;
+    const auto st = cublasGemmStridedBatchedEx(
+        handle, CUBLAS_OP_N, CUBLAS_OP_T,
+        (int)dk, (int)dv, (int)L, &alpha,
+        X.data_ptr(), CUDA_R_16BF, (int)dk, dk * L,
+        Y.data_ptr(), CUDA_R_16BF, (int)dv, dv * L,
+        &beta, out.data_ptr(), CUDA_R_32F, (int)dk, dk * dv,
+        (int)N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        // Fallback (odd shapes cuBLAS refuses for 16-bit inputs): fp32 operands
+        // through ATen. Same arithmetic, one fp32 copy of each operand.
+        out.copy_(torch::matmul(Y.to(torch::kFloat32).transpose(-1, -2), X.to(torch::kFloat32)));
+    }
+    return out;
+}
+
+}  // namespace foxburrow::vdnk

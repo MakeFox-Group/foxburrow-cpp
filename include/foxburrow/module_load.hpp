@@ -535,4 +535,24 @@ void load_module_from_weights(Module& m,
     return !resident;
 }
 
+// The SAME verdict as stream_component, with no logging and no side effect on
+// the card: for admission gates that must charge the streamed footprint when
+// the component is going to stream. Kept next to it so the two tests cannot
+// drift apart. (always_stream is not consulted: the gate wants the structural
+// answer, and a forced stream only ever makes the footprint smaller.)
+[[nodiscard]] inline bool would_stream_component(torch::Device dev,
+                                                 std::size_t weight_bytes,
+                                                 std::size_t activation_bytes)
+{
+    if (!dev.is_cuda()) return false;
+    auto* a = fb::FbCudaAllocator::instance().arena(dev.index());
+    if (a == nullptr) return false;
+    const auto fit = a->can_fit(weight_bytes + activation_bytes);
+    constexpr std::size_t kNum = 7, kDen = 10;   // == kResidentActivationShare above
+    const std::size_t budget  = a->scratch_capacity();
+    const std::size_t scratch = budget > weight_bytes ? budget - weight_bytes : 0;
+    const bool act_fits_scratch = budget == 0 || activation_bytes <= scratch * kNum / kDen;
+    return !(fit.fits_ever && act_fits_scratch);
+}
+
 }  // namespace foxburrow

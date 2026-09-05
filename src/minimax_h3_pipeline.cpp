@@ -1046,17 +1046,32 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         const std::size_t file_bytes = ds->sum_bytes_with_prefix("");
         dit_weight_bytes_ = file_bytes;
         const std::size_t blocks_bytes = ds->sum_bytes_with_prefix("blocks.");
-        std::size_t dit_need = file_bytes + job_act_bytes;
+        // VDN branch weights are resident alongside the DiT whether or not the
+        // blocks stream (h3_vdn_resident_bytes: sized from the files' headers).
+        const std::size_t vdn_w = runtime_tuning().h3_vdn
+            ? foxburrow::h3_vdn_resident_bytes(g_h3_dir / runtime_tuning().h3_vdn_dir,
+                                               runtime_tuning().h3_vdn_fp8_out)
+            : 0;
+        std::size_t dit_need = file_bytes + vdn_w + job_act_bytes;
         // The WEIGHT-resident half of that, on its own. The band split is a
         // boundary between long-lived weights and transient space, so it wants
         // the weights alone -- handing it dit_need would size the band to hold
         // the activation too and leave the middle nothing to put it in.
-        std::size_t dit_weight_resident = file_bytes;
-        std::size_t dit_band_bytes      = file_bytes;
+        std::size_t dit_weight_resident = file_bytes + vdn_w;
+        std::size_t dit_band_bytes      = file_bytes + vdn_w;
         {
             const std::size_t bud = device_.is_cuda()
                 ? Gpus::instance().card(device_.index()).arena_total_vram() : 0;
-            if (bud > 0 && file_bytes * 2 > bud && blocks_bytes > 0) {
+            // Charge the STREAMED footprint whenever the DiT is going to stream
+            // -- the same verdict the fit below reaches (would_stream_component),
+            // not only when the file alone is over half the card. With the
+            // resident figure a 20 s clip (activation 21057 MiB) was refused at
+            // the gate as 33016 MiB against a 31314 MiB ceiling, while streamed
+            // it needs ~1.7 GiB of residue plus two blocks.
+            const bool will_stream = bud > 0 && blocks_bytes > 0
+                && (file_bytes * 2 > bud
+                    || would_stream_component(device_, file_bytes + vdn_w, job_act_bytes));
+            if (will_stream) {
                 const std::size_t per_block =
                     blocks_bytes / static_cast<std::size_t>(
                         std::max(1, MinimaxH3DiTImpl::config_from_file(ds.header()).num_layers));
@@ -1084,7 +1099,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // figure spans 1765 MiB at 49 frames to 16628 at 481 on the
                 // same canvas. job_act_bytes is computed for THIS request.
                 dit_weight_resident = (file_bytes - blocks_bytes)  // resident remainder
-                                    + per_block * kMinWindowBlocks;
+                                    + per_block * kMinWindowBlocks + vdn_w;
                 dit_need = dit_weight_resident + job_act_bytes;
                 // THE BAND NEEDS ONE MORE BLOCK THAN THE GATE DOES.
                 //
@@ -1103,7 +1118,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // while the third is still being assembled. Sized to three, the
                 // band came back full at `1943/2153 MiB live` and a 55 MiB
                 // piece had nowhere to go while 6.2 GiB sat free in the region.
-                dit_band_bytes = (file_bytes - blocks_bytes) + per_block * 4;
+                dit_band_bytes = (file_bytes - blocks_bytes) + per_block * 4 + vdn_w;
             }
         }
         // Shape the card for the DiT phase, again from the file itself. The

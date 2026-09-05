@@ -26,6 +26,15 @@ torch::Tensor dwconv5x5_nhwc(const torch::Tensor& x, const torch::Tensor& w);
 // L2 norm is F.normalize semantics: x / max(||x||_2, 1e-6), norm in fp32.
 torch::Tensor tconv_act(const torch::Tensor& x, const torch::Tensor& w_tm,
                         int64_t heads, int64_t head_dim, bool l2norm);
+// The same, with the per-frame-GEMM layout and the beta scaling folded in:
+//   head_major   -> outputs are [F, H, L, d] instead of [F*L, H, d]
+//   scale        -> [F*L, H] (any float dtype): also emit feature * scale
+//   want_feature -> also emit the unscaled feature
+// Either output may be left undefined; the input is read once for both.
+struct TconvOut { torch::Tensor feature, scaled; };
+TconvOut tconv_act2(const torch::Tensor& x, const torch::Tensor& w_tm,
+                    int64_t heads, int64_t head_dim, bool l2norm,
+                    const torch::Tensor& scale, bool head_major, bool want_feature);
 
 // Branch epilogue: RMSNorm over d (weight [d], eps) then the sigmoid output
 // gate, with the [F,H,L,d] -> [F*L, H*d] transpose folded into the store.

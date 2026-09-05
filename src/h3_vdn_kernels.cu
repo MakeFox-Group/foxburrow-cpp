@@ -37,8 +37,10 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 template <int TAPS>
 __global__ void tconv_act_kernel(const __nv_bfloat16* __restrict__ x,   // [F,L,C]
                                  const __nv_bfloat16* __restrict__ w,   // [C,5] or null
-                                 __nv_bfloat16* __restrict__ out,       // [F*L,H,d]
-                                 int F, int L, int H, int d, int l2) {
+                                 const float* __restrict__ scale,       // [F*L,H] or null
+                                 __nv_bfloat16* __restrict__ out,       // feature (may be null)
+                                 __nv_bfloat16* __restrict__ out_s,     // feature * scale (may be null)
+                                 int F, int L, int H, int d, int l2, int head_major) {
     __shared__ float red[32];
     const int row = blockIdx.x;            // t*L + s
     const int h   = blockIdx.y;
@@ -65,7 +67,12 @@ __global__ void tconv_act_kernel(const __nv_bfloat16* __restrict__ x,   // [F,L,
         const float n = fmaxf(sqrtf(ss), 1e-6f);
         v = v / n;
     }
-    out[((size_t)row * H + h) * d + c] = f2bf(v);
+    // [F*L,H,d] token-major, or [F,H,L,d] head-major (the layout the per-frame
+    // GEMMs and the readout matmul want; saves the permute copies).
+    const size_t o = head_major ? (((size_t)t * H + h) * L + s) * d + c
+                                : ((size_t)row * H + h) * d + c;
+    if (out) out[o] = f2bf(v);
+    if (out_s) out_s[o] = f2bf(v * scale[(size_t)row * H + h]);
 }
 
 // ---------------------------------------------------------------------------
@@ -395,31 +402,50 @@ torch::Tensor dwconv5x5_nhwc(const torch::Tensor& x, const torch::Tensor& w) {
     return out;
 }
 
-torch::Tensor tconv_act(const torch::Tensor& x, const torch::Tensor& w_tm,
-                        int64_t heads, int64_t head_dim, bool l2norm) {
+TconvOut tconv_act2(const torch::Tensor& x, const torch::Tensor& w_tm,
+                    int64_t heads, int64_t head_dim, bool l2norm,
+                    const torch::Tensor& scale, bool head_major, bool want_feature) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 3, "tconv_act: x [F,L,C] bf16");
     TORCH_CHECK(head_dim <= 1024 && (head_dim % 32) == 0, "tconv_act: head_dim must be a multiple of 32");
     auto xc = x.contiguous();
     const int F = (int)xc.size(0), L = (int)xc.size(1), C = (int)xc.size(2);
     TORCH_CHECK(C == heads * head_dim, "tconv_act: C != heads*head_dim");
-    auto out = torch::empty({(int64_t)F * L, heads, head_dim}, xc.options());
+    TORCH_CHECK(want_feature || scale.defined(), "tconv_act: nothing to produce");
+    const auto shape = head_major ? std::vector<int64_t>{F, heads, L, head_dim}
+                                  : std::vector<int64_t>{(int64_t)F * L, heads, head_dim};
+    TconvOut r;
+    if (want_feature) r.feature = torch::empty(shape, xc.options());
+    torch::Tensor sc;
+    if (scale.defined()) {
+        TORCH_CHECK(scale.numel() == (int64_t)F * L * heads, "tconv_act: scale must be [F*L, H]");
+        sc = scale.to(torch::kFloat32).contiguous();
+        r.scaled = torch::empty(shape, xc.options());
+    }
     const c10::cuda::CUDAGuard g(xc.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     dim3 grid((unsigned)(F * L), (unsigned)heads), block((unsigned)head_dim);
+    auto* outp  = r.feature.defined() ? reinterpret_cast<__nv_bfloat16*>(r.feature.data_ptr()) : nullptr;
+    auto* outsp = r.scaled.defined()  ? reinterpret_cast<__nv_bfloat16*>(r.scaled.data_ptr())  : nullptr;
+    const float* scp = sc.defined() ? sc.data_ptr<float>() : nullptr;
     if (w_tm.defined()) {
         TORCH_CHECK(w_tm.numel() == (int64_t)C * 5, "tconv_act: w_tm must be [C,5]");
         auto wc = w_tm.contiguous();
         tconv_act_kernel<5><<<grid, block, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
-            reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()),
-            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), F, L, (int)heads, (int)head_dim, l2norm);
+            reinterpret_cast<const __nv_bfloat16*>(wc.data_ptr()), scp, outp, outsp,
+            F, L, (int)heads, (int)head_dim, l2norm, head_major);
     } else {
         tconv_act_kernel<1><<<grid, block, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()), nullptr,
-            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), F, L, (int)heads, (int)head_dim, l2norm);
+            reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()), nullptr, scp, outp, outsp,
+            F, L, (int)heads, (int)head_dim, l2norm, head_major);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return out;
+    return r;
+}
+
+torch::Tensor tconv_act(const torch::Tensor& x, const torch::Tensor& w_tm,
+                        int64_t heads, int64_t head_dim, bool l2norm) {
+    return tconv_act2(x, w_tm, heads, head_dim, l2norm, {}, /*head_major=*/false, /*want_feature=*/true).feature;
 }
 
 torch::Tensor epilogue(const torch::Tensor& readout, const torch::Tensor& norm_w,

@@ -364,32 +364,36 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     auto k_sp = spatial(k_raw_v, k_sp_w);
     auto v_sp = spatial(v_raw_v, v_sp_w);
     clk.mark(H3VdnCtx::kConvSp);
-    auto kf = vdnk::tconv_act(k_sp, k_tm_w.view({C, 5}), H, d, /*l2norm=*/true);   // [Fi*L,H,d]
-    auto vf = vdnk::tconv_act(v_sp, v_tm_w.view({C, 5}), H, d, /*l2norm=*/false);
+    // beta first: the temporal kernel folds it into its outputs.
+    auto beta_rows = torch::sigmoid(torch::matmul(xv, beta_w.t()).to(torch::kFloat32));   // [Fi*L,H]
+    // k features twice from one read -- KF = k (for B) and X = k * sqrt(beta)
+    // (for the Gram A) -- and v * beta (for B), all head-major [Fi,H,L,d]: the
+    // layout the per-frame GEMMs consume, so the three permute/scale copies
+    // (~1.4 GB of traffic at 15 s) are gone.
+    auto kk = vdnk::tconv_act2(k_sp, k_tm_w.view({C, 5}), H, d, /*l2norm=*/true,
+                               beta_rows.sqrt(), /*head_major=*/true, /*want_feature=*/true);
+    auto vv = vdnk::tconv_act2(v_sp, v_tm_w.view({C, 5}), H, d, /*l2norm=*/false,
+                               beta_rows, /*head_major=*/true, /*want_feature=*/false);
     k_sp = torch::Tensor{}; v_sp = torch::Tensor{};
     clk.mark(H3VdnCtx::kConvTm);
-    auto qf = vdnk::tconv_act(q_raw_v.reshape({Fi, L, C}), {}, H, d, /*l2norm=*/true);
-    auto beta = torch::sigmoid(torch::matmul(xv, beta_w.t()))       // [Fi*L,H]
-                    .view({Fi, L, H}).permute({0, 2, 1});           // [Fi,H,L]
+    auto q_f = vdnk::tconv_act2(q_raw_v.reshape({Fi, L, C}), {}, H, d, /*l2norm=*/true,
+                                {}, /*head_major=*/true, /*want_feature=*/true).feature;   // [Fi,H,L,d]
     clk.mark(H3VdnCtx::kFeatures);
 
     // --- 2. per-frame statistics ---------------------------------------------
     //   A[f,h] = sum_s beta k k^T  as the GRAM of X = k * sqrt(beta): the same
     //   rounded bf16 operand on both sides of a bf16-in / fp32-accumulate /
     //   fp32-out GEMM, so A is exactly symmetric and PSD by construction —
-    //   which is the property the Cholesky needs, and which the reference
+    //   which is the property the inverse needs, and which the reference
     //   buys with two full fp32 copies of k (its (k*beta)^T k spelling rounds
     //   the two operands differently). B = (v*beta)^T k the same way.
-    auto sqb = beta.sqrt().to(dt).unsqueeze(-1);                              // [Fi,H,L,1]
-    auto kf_f = kf.view({Fi, L, H, d}).permute({0, 2, 1, 3});                  // [Fi,H,L,d]
-    auto X  = (kf_f * sqb).reshape({Fi * H, L, d});                            // contiguous bf16
-    auto VB = (vf.view({Fi, L, H, d}).permute({0, 2, 1, 3}) * beta.to(dt).unsqueeze(-1))
-                  .reshape({Fi * H, L, d});
-    auto KF = kf_f.reshape({Fi * H, L, d});                                    // copy: contiguous
+    auto X  = kk.scaled.view({Fi * H, L, d});
+    auto KF = kk.feature.view({Fi * H, L, d});
+    auto VB = vv.scaled.view({Fi * H, L, d});
     auto A = vdnk::bf16_gemm_tn_f32(X, X).view({Fi, H, d, d});
     A = 0.5 * (A + A.transpose(-1, -2));                                       // belt: fp32 order noise
     auto B = vdnk::bf16_gemm_tn_f32(VB, KF).view({Fi, H, d, d});               // [Fi,H,dv,dk]
-    X = torch::Tensor{}; VB = torch::Tensor{}; KF = torch::Tensor{}; kf = torch::Tensor{}; vf = torch::Tensor{};
+    X = torch::Tensor{}; VB = torch::Tensor{}; KF = torch::Tensor{}; kk = {}; vv = {};
     clk.mark(H3VdnCtx::kStats);
 
     // --- alpha: exp(-exp(A_log) * softplus(up(down(mean_frame x)) + dt_bias))
@@ -455,7 +459,6 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     clk.mark(H3VdnCtx::kGather);
 
     // --- 5. readout with q, RMSNorm, output gate ---------------------------
-    auto q_f = qf.view({Fi, L, H, d}).permute({0, 2, 1, 3});        // [Fi,H,L,dk]
     auto readout = torch::matmul(q_f, lin_state.transpose(-1, -2)); // [Fi,H,L,dv] bf16
     auto gate_pre = torch::matmul(torch::matmul(xv, gate_down_w.t()), gate_up_w.t()) + gate_up_b;  // [Fi*L, C]
     // RMSNorm + sigmoid gate + the [F,H,L,d] -> token-major transpose, one kernel.

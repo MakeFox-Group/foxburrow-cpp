@@ -476,6 +476,11 @@ void load_module_from_weights(Module& m,
     if (!dev.is_cuda()) return false;
     if (tune_label != nullptr && runtime_tuning().stream_always(tune_label)) {
         spdlog::info("[stream] {} forced to STREAM by always_stream", tune_label);
+        // The card must still learn the decision: this early return skipped
+        // note_video_streamed, so a forced-stream DiT left the dwell believing
+        // the previous (possibly resident) verdict.
+        if (Gpus::initialised())
+            Gpus::instance().card(dev.index()).note_video_streamed(true);
         return true;
     }
     auto* a = fb::FbCudaAllocator::instance().arena(dev.index());
@@ -519,11 +524,16 @@ void load_module_from_weights(Module& m,
     const bool act_fits_scratch =
         budget == 0 || activation_bytes <= scratch * kResidentActivationShareNum / kResidentActivationShareDen;
     const bool resident = fit.fits_ever && act_fits_scratch;
+    // Print the THRESHOLD the activation is compared against, not the scratch
+    // it is a share of: "activation 15151 vs 70% of scratch 19354" read as a
+    // pass when the test (15151 <= 13548) had failed.
     spdlog::info("[stream] {} fit: weights {} MiB + activation {} MiB = {} MiB "
-                 "vs ceiling {} MiB; activation vs {}% of scratch {} MiB -> {}{}",
+                 "vs ceiling {} MiB; activation {} MiB vs resident limit {} MiB "
+                 "({}% of {} MiB scratch) -> {}{}",
                  tune_label != nullptr ? tune_label : "component",
                  weight_bytes >> 20, activation_bytes >> 20, need >> 20,
-                 fit.ceiling >> 20,
+                 fit.ceiling >> 20, activation_bytes >> 20,
+                 (scratch * kResidentActivationShareNum / kResidentActivationShareDen) >> 20,
                  kResidentActivationShareNum * 100 / kResidentActivationShareDen, scratch >> 20,
                  resident ? "RESIDENT" : "STREAM",
                  (!resident && fit.fits_ever) ? " (activation would crowd the scratch band)" : "");

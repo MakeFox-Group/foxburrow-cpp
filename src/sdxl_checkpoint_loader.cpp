@@ -249,14 +249,16 @@ SDXLCheckpoint load_sdxl_checkpoint(
             // pin_memory() copies into page-locked memory the bag owns, so the
             // file is released with the loader and nothing downstream touches
             // it again.
-            torch::Tensor ready = file->materialize_ready(key, target_dtype);
-            try {
-                ready = ready.pin_memory();
-            } catch (const std::exception&) {
-                // Pinned memory is finite. clone() still OWNS its bytes, so the
-                // file is released either way; only the DMA is slower.
-                ready = ready.clone();
-            }
+            // INTO THE BUCKET'S ONE SLAB, never a per-tensor pin_memory().
+            // stage_pinned copies the bytes into the page-locked slab reserved
+            // above and hands back a view that owns a reference to it; when
+            // the slab could not be had (or was under-sized) it returns an
+            // owning pageable clone instead. Either way the bag owns its bytes
+            // and the file is released with the loader. Thread-safe: the slab
+            // is a lock-free bump allocator and the map write happens in the
+            // serial merge below.
+            torch::Tensor ready =
+                bucket->stage_pinned(file->materialize_ready(key, target_dtype));
             const auto t1 = clk::now();
             const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
             const std::size_t nb = static_cast<std::size_t>(ready.nbytes());
@@ -321,16 +323,32 @@ SDXLCheckpoint load_sdxl_checkpoint(
     {
         const std::size_t esz =
             static_cast<std::size_t>(c10::elementSize(target_dtype));
+        // PER-COMPONENT sizing, so each bag can take ONE page-locked slab
+        // before the workers run. This is the fix for the defect that took
+        // maltose out of prod on 2026-09-05: the worker loop below used to
+        // `pin_memory()` EVERY key, i.e. one driver mapping per tensor —
+        // 2,515 per checkpoint, 54,488 across the resident set, 549 GiB that
+        // no eviction could return (PyTorch's caching host allocator never
+        // releases a segment). Four slabs per checkpoint instead of 2,515
+        // pins, and dropping the bag now actually frees the RAM.
+        std::unordered_map<const Weights*, std::size_t> per_bucket;
         for (const std::string& k : keys_snapshot) {
-            if (route_tensor(k, *out.unet, *out.clip_l, *out.clip_g,
-                             out.vae ? out.vae.get() : nullptr).first == nullptr)
-                continue;
+            Weights* bucket = route_tensor(k, *out.unet, *out.clip_l, *out.clip_g,
+                                           out.vae ? out.vae.get() : nullptr).first;
+            if (bucket == nullptr) continue;
             const auto e = file->get(k);
             if (!e) continue;
             std::size_t numel = 1;
             for (const auto d : e->shape) numel *= static_cast<std::size_t>(d);
-            master_bytes += numel * esz;
+            // The bag stores at target_dtype (materialize_ready converts), so
+            // the master's bytes are numel * elementSize(target_dtype) — never
+            // the file's own byte count when the stored dtype differs.
+            const std::size_t nb = numel * esz;
+            master_bytes += nb;
+            per_bucket[bucket] += nb + 256;   // + per-tensor alignment slack
         }
+        for (auto& [bucket, want] : per_bucket)
+            const_cast<Weights*>(bucket)->reserve_pinned(want);
     }
     // materialise_threads is INI-tunable and used verbatim when > 0. A steer
     // binds every worker to ONE node's CPUs for the materialise, so an operator

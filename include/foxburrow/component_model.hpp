@@ -100,6 +100,22 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
     }
     const numa::AllocSteer steer(copy_bytes);   // no-op at 0 bytes
 
+    // ONE PAGE-LOCK FOR THE WHOLE MASTER, taken here from the sizing pass
+    // above (2026-09-05). The copying branch below used to `pin_memory()`
+    // EVERY TENSOR, i.e. one driver mapping and one power-of-two-rounded block
+    // each: 54,488 mappings holding 549 GiB on maltose, none of it returnable
+    // to the machine when the pool evicted the master. The zero-copy branch
+    // never had this disease — the file's data section is already one
+    // page-locked buffer — and this gives the copying branch the same shape.
+    // Slack for the per-tensor 256-byte alignment inside the slab.
+    if (!zero_copy && copy_bytes > 0) {
+        std::size_t n_keys = 0;
+        for (const auto& k : file_keys)
+            if (k.size() >= prefix.size() && k.compare(0, prefix.size(), prefix) == 0)
+                ++n_keys;
+        w.reserve_pinned(copy_bytes + n_keys * 256);
+    }
+
     for (const auto& k : file_keys) {
         if (k.size() < prefix.size() || k.compare(0, prefix.size(), prefix) != 0) continue;
         // materialize(), NOT materialize_ready(): the latter converts to an
@@ -158,28 +174,32 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
         } else {
             // Fallback: page-locking was refused at read time, or `ready` asked
             // for a dtype conversion whose result is a fresh pageable tensor.
-            // Copy into page-locked memory so the upload still DMAs directly.
-            try {
-                host_t = src_t.pin_memory();
-                pinned += static_cast<std::size_t>(host_t.numel()) * host_t.element_size();
-            } catch (const std::exception& e) {
-                if (!pin_warned) {
-                    pin_warned = true;
-                    spdlog::warn("weights: pin_memory failed for '{}' ({}) — this master "
-                                 "stays PAGEABLE, so its H2D runs at roughly a third of "
-                                 "link rate", label_for_log, e.what());
-                }
-                host_t = src_t.clone();
-            }
+            // Copy into the master's ONE page-locked slab (never a per-tensor
+            // pin — see the reserve above) so the upload still DMAs directly.
+            // insert_pinned degrades to a pageable clone by itself when no slab
+            // was obtained, so there is nothing to catch here.
+            const std::size_t nb =
+                static_cast<std::size_t>(src_t.numel()) * src_t.element_size();
+            w.insert_pinned(k, src_t);
+            pinned += nb;
+            ++n;
+            continue;
         }
         w.insert(k, std::move(host_t));
         ++n;
     }
+    (void)pin_warned;
     w.finalize();
+    // Page-locked bytes reported from what the SLAB actually holds, not from
+    // what the loop hoped to pin: insert_pinned degrades to pageable on its
+    // own, and a master that silently went pageable must say so. The
+    // zero-copy branch pins nothing of its own (it views the file's buffer),
+    // so `pinned` still carries that case.
     spdlog::info("weights: captured {} tensor(s) under '{}' -> {:.0f} MiB host master "
-                 "({:.0f} MiB page-locked; the source file is released)",
+                 "({:.0f} MiB page-locked in {} slab; the source file is released)",
                  n, prefix, w.bytes() / (1024.0 * 1024.0),
-                 pinned / (1024.0 * 1024.0));
+                 (zero_copy ? pinned : w.pinned_bytes()) / (1024.0 * 1024.0),
+                 zero_copy ? "the file's" : (w.pinned_bytes() ? "1" : "0"));
     return w;
 }
 

@@ -7,6 +7,8 @@
 #include <optional>
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <cstring>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -301,6 +303,117 @@ Weights::Weights(std::string label,
       dtype_(dtype),
       home_node_(home_node)
 {}
+
+// ---------------------------------------------------------------------------
+// PinnedHostSlab — one page-lock per master. See the header for why the
+// per-tensor pin_memory() this replaces cost maltose 54,488 mappings.
+// ---------------------------------------------------------------------------
+namespace {
+std::atomic<std::size_t> g_slab_count{0};
+std::atomic<std::size_t> g_slab_bytes{0};
+constexpr std::size_t kSlabAlign = 256;
+}  // namespace
+
+std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept {
+    if (bytes == 0) return nullptr;
+    void* p = nullptr;
+    if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess || p == nullptr) {
+        // Clear the sticky-looking error the failed attempt left on this
+        // thread; page-locking being refused is an expected, survivable
+        // condition (the caller goes pageable), not a CUDA fault.
+        cudaGetLastError();
+        static std::atomic<int> warned{0};
+        if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
+            spdlog::warn("[weights] page-lock refused for a {:.0f} MiB master slab "
+                         "— this master stays PAGEABLE (H2D at roughly a third of "
+                         "link rate). {} slab(s) / {:.1f} GiB already page-locked.",
+                         bytes / (1024.0 * 1024.0), live_slabs(),
+                         live_bytes() / (1024.0 * 1024.0 * 1024.0));
+        return nullptr;
+    }
+    g_slab_count.fetch_add(1, std::memory_order_relaxed);
+    g_slab_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    // Not make_shared: the ctor is private and the control block is noise
+    // beside a multi-GiB buffer.
+    return std::shared_ptr<PinnedHostSlab>(
+        new PinnedHostSlab(static_cast<std::uint8_t*>(p), bytes));
+}
+
+PinnedHostSlab::~PinnedHostSlab() {
+    if (!p_) return;
+    // THE POINT OF THE WHOLE CLASS: this actually returns the RAM. A master
+    // dropped from the host pool used to hand its blocks back to PyTorch's
+    // caching host allocator, which never releases a segment, so the pool's
+    // eviction could not move the machine's own memory figure.
+    cudaFreeHost(p_);
+    cudaGetLastError();   // a free on a dying context must not poison a caller
+    g_slab_count.fetch_sub(1, std::memory_order_relaxed);
+    g_slab_bytes.fetch_sub(cap_, std::memory_order_relaxed);
+    p_ = nullptr; cap_ = 0; used_ = 0;
+}
+
+std::uint8_t* PinnedHostSlab::take(std::size_t n) noexcept {
+    if (!p_ || n == 0) return nullptr;
+    // Lock-free bump: the SDXL loader places tensors from several threads.
+    std::size_t cur = used_.load(std::memory_order_relaxed);
+    for (;;) {
+        const std::size_t off = (cur + kSlabAlign - 1) & ~(kSlabAlign - 1);
+        if (off > cap_ || n > cap_ - off) return nullptr;   // exhausted -> pageable
+        if (used_.compare_exchange_weak(cur, off + n,
+                                        std::memory_order_relaxed,
+                                        std::memory_order_relaxed))
+            return p_ + off;
+    }
+}
+
+std::size_t PinnedHostSlab::live_slabs() noexcept {
+    return g_slab_count.load(std::memory_order_relaxed);
+}
+std::size_t PinnedHostSlab::live_bytes() noexcept {
+    return g_slab_bytes.load(std::memory_order_relaxed);
+}
+
+bool Weights::reserve_pinned(std::size_t bytes) noexcept {
+    if (slab_) return true;              // one slab per master, never a second
+    slab_ = PinnedHostSlab::make(bytes);
+    return static_cast<bool>(slab_);
+}
+
+std::size_t Weights::pinned_bytes() const noexcept {
+    return slab_ ? slab_->used() : 0;
+}
+
+torch::Tensor Weights::stage_pinned(const torch::Tensor& cpu_tensor) {
+    if (!cpu_tensor.defined()) {
+        throw std::invalid_argument("Weights::stage_pinned: undefined tensor");
+    }
+    if (cpu_tensor.device().is_cuda()) {
+        throw std::invalid_argument("Weights::stage_pinned: tensor must be on CPU");
+    }
+    auto src = cpu_tensor.contiguous();
+    const std::size_t n =
+        static_cast<std::size_t>(src.numel()) * static_cast<std::size_t>(src.element_size());
+    std::uint8_t* dst = slab_ ? slab_->take(n) : nullptr;
+    if (dst == nullptr) {
+        // No slab, or this master's sizing pass under-counted. A pageable
+        // clone is correct and merely slower — and crucially it is NOT a
+        // per-tensor page-lock, so the failure mode of the old code (one
+        // driver mapping per tensor) cannot come back through this door.
+        return src.clone();
+    }
+    std::memcpy(dst, src.const_data_ptr(), n);
+    // The view OWNS a reference to the slab through its deleter, so the
+    // page-locked buffer outlives this Weights object if any tensor does.
+    auto keep = slab_;
+    return at::from_blob(
+        dst, src.sizes(),
+        [keep](void*) mutable { keep.reset(); },
+        src.options().device(torch::kCPU));
+}
+
+void Weights::insert_pinned(std::string stripped_key, const torch::Tensor& cpu_tensor) {
+    insert(std::move(stripped_key), stage_pinned(cpu_tensor));
+}
 
 void Weights::insert(std::string stripped_key, torch::Tensor cpu_tensor) {
     if (!cpu_tensor.defined()) {

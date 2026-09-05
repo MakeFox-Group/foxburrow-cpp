@@ -3,12 +3,15 @@
 #include "foxburrow/pinned_staging.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/core/CachingHostAllocator.h>   // host-allocator census + empty_cache (recovery)
 #include <c10/cuda/CUDAGuard.h>
 #include <optional>
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -314,29 +317,118 @@ std::atomic<std::size_t> g_slab_bytes{0};
 constexpr std::size_t kSlabAlign = 256;
 }  // namespace
 
+PinnedHostCensus pinned_host_census() noexcept {
+    PinnedHostCensus c;
+    try {
+        auto* ha = at::getHostAllocator(at::kCUDA);
+        if (!ha) return c;
+        const at::HostStats st = ha->get_stats();
+        const auto nn = [](std::int64_t v) {
+            return v > 0 ? static_cast<std::size_t>(v) : std::size_t{0};
+        };
+        c.blocks = nn(st.allocations.current);
+        c.bytes  = nn(st.allocated_bytes.current);
+        // "Idle" = held but not handed out: exactly what empty_cache can return.
+        c.idle_blocks = c.blocks - std::min(c.blocks, nn(st.active_requests.current));
+        c.idle_bytes  = c.bytes  - std::min(c.bytes,  nn(st.active_bytes.current));
+    } catch (...) {
+        // Stats are a diagnostic; never let them fail a caller.
+    }
+    return c;
+}
+
+std::size_t reclaim_pinned_host(const char* why, bool force) noexcept {
+    // RATE LIMIT. empty_cache walks the free lists and issues one cudaHostFree
+    // per cached block; with a blown-up cache that is tens of thousands of
+    // driver calls, so a periodic guard must not run it every tick. An
+    // allocation that has ALREADY failed passes force=true and is never
+    // throttled — that is the point-of-pain recovery and it must not be
+    // skipped because a monitor happened to run a moment ago.
+    static std::mutex mu;
+    static std::chrono::steady_clock::time_point last{};
+    std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+    if (!lk.owns_lock()) return 0;          // another thread is already reclaiming
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && last.time_since_epoch().count() != 0 &&
+        now - last < std::chrono::seconds(60))
+        return 0;
+    last = now;
+
+    const PinnedHostCensus before = pinned_host_census();
+    if (before.idle_blocks == 0 && before.idle_bytes == 0) return 0;
+    try {
+        if (auto* ha = at::getHostAllocator(at::kCUDA)) ha->empty_cache();
+    } catch (const std::exception& e) {
+        spdlog::warn("[pinned-host] empty_cache threw ({}) — nothing reclaimed", e.what());
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+    cudaGetLastError();   // a refused free must not poison an unrelated caller
+    const PinnedHostCensus after = pinned_host_census();
+    const std::size_t freed_bytes =
+        before.bytes > after.bytes ? before.bytes - after.bytes : 0;
+    const std::size_t freed_blocks =
+        before.blocks > after.blocks ? before.blocks - after.blocks : 0;
+    if (freed_blocks || freed_bytes)
+        spdlog::info("[pinned-host] reclaimed {} cached page-locked block(s) / "
+                     "{:.1f} GiB back to the machine ({}); torch host allocator now "
+                     "holds {} block(s) / {:.1f} GiB",
+                     freed_blocks, freed_bytes / (1024.0 * 1024.0 * 1024.0),
+                     why ? why : "unspecified",
+                     after.blocks, after.bytes / (1024.0 * 1024.0 * 1024.0));
+    return freed_bytes;
+}
+
 std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept {
     if (bytes == 0) return nullptr;
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess || p == nullptr) {
         // Clear the sticky-looking error the failed attempt left on this
         // thread; page-locking being refused is an expected, survivable
-        // condition (the caller goes pageable), not a CUDA fault.
+        // condition, not a CUDA fault.
         cudaGetLastError();
-        static std::atomic<int> warned{0};
-        if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
-            spdlog::warn("[weights] page-lock refused for a {:.0f} MiB master slab "
-                         "— this master stays PAGEABLE (H2D at roughly a third of "
-                         "link rate). {} slab(s) / {:.1f} GiB already page-locked.",
-                         bytes / (1024.0 * 1024.0), live_slabs(),
-                         live_bytes() / (1024.0 * 1024.0 * 1024.0));
+        // RECOVER, THEN RETRY — once. The commonest reason this request cannot
+        // be met is that PyTorch's caching host allocator is sitting on
+        // page-locked blocks nobody is using; handing those back to the machine
+        // is exactly what makes room for this slab. force=true: this allocation
+        // has already failed, so the periodic throttle must not skip it.
+        p = nullptr;
+        if (reclaim_pinned_host("a master's page-locked slab was refused",
+                                /*force=*/true) > 0) {
+            if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess) {
+                cudaGetLastError();
+                p = nullptr;
+            }
+        }
+        if (p == nullptr) {
+            static std::atomic<int> warned{0};
+            if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
+                spdlog::warn("[weights] page-lock refused for a {:.0f} MiB master slab "
+                             "even after reclaiming the host cache — the caller will "
+                             "halve the request, and whatever still does not fit stays "
+                             "PAGEABLE. {} slab(s) / {:.1f} GiB page-locked in masters.",
+                             bytes / (1024.0 * 1024.0), live_slabs(),
+                             live_bytes() / (1024.0 * 1024.0 * 1024.0));
+            return nullptr;
+        }
+    }
+    // shared_ptr FIRST: `new` and the control block can throw bad_alloc, and
+    // this function is noexcept, so a throw after the counters moved would be
+    // a terminate with the buffer and the census both leaked.
+    std::shared_ptr<PinnedHostSlab> sp;
+    try {
+        // Not make_shared: the ctor is private, and the control block is noise
+        // beside a multi-GiB buffer.
+        sp.reset(new PinnedHostSlab(static_cast<std::uint8_t*>(p), bytes));
+    } catch (...) {
+        cudaFreeHost(p);
+        cudaGetLastError();
         return nullptr;
     }
     g_slab_count.fetch_add(1, std::memory_order_relaxed);
     g_slab_bytes.fetch_add(bytes, std::memory_order_relaxed);
-    // Not make_shared: the ctor is private and the control block is noise
-    // beside a multi-GiB buffer.
-    return std::shared_ptr<PinnedHostSlab>(
-        new PinnedHostSlab(static_cast<std::uint8_t*>(p), bytes));
+    return sp;
 }
 
 PinnedHostSlab::~PinnedHostSlab() {
@@ -374,13 +466,33 @@ std::size_t PinnedHostSlab::live_bytes() noexcept {
 }
 
 bool Weights::reserve_pinned(std::size_t bytes) noexcept {
-    if (slab_) return true;              // one slab per master, never a second
-    slab_ = PinnedHostSlab::make(bytes);
-    return static_cast<bool>(slab_);
+    if (bytes == 0) return !slabs_.empty();
+    std::size_t remaining = bytes;
+    std::size_t chunk     = bytes;
+    bool got_any = false;
+    while (remaining > 0 && slabs_.size() < PinnedHostSlab::kMaxSlabsPerMaster) {
+        auto sp = PinnedHostSlab::make(std::min(chunk, remaining));
+        if (sp) {
+            remaining -= std::min(chunk, remaining);
+            slabs_.push_back(std::move(sp));
+            got_any = true;
+            continue;
+        }
+        // HALVE AND RETRY rather than dropping the whole master to pageable.
+        // A host that cannot hand over 5 GiB contiguously can usually still
+        // hand over 2.5; the bound above keeps this "a few big pins", which is
+        // the invariant that matters. Below the floor it is not worth the
+        // mapping, so the remainder goes pageable through stage_pinned.
+        chunk /= 2;
+        if (chunk < PinnedHostSlab::kMinSlabBytes) break;
+    }
+    return got_any;
 }
 
 std::size_t Weights::pinned_bytes() const noexcept {
-    return slab_ ? slab_->used() : 0;
+    std::size_t n = 0;
+    for (const auto& sp : slabs_) if (sp) n += sp->used();
+    return n;
 }
 
 torch::Tensor Weights::stage_pinned(const torch::Tensor& cpu_tensor) {
@@ -393,7 +505,12 @@ torch::Tensor Weights::stage_pinned(const torch::Tensor& cpu_tensor) {
     auto src = cpu_tensor.contiguous();
     const std::size_t n =
         static_cast<std::size_t>(src.numel()) * static_cast<std::size_t>(src.element_size());
-    std::uint8_t* dst = slab_ ? slab_->take(n) : nullptr;
+    std::uint8_t* dst = nullptr;
+    std::shared_ptr<PinnedHostSlab> keep;
+    for (const auto& sp : slabs_) {
+        if (!sp) continue;
+        if ((dst = sp->take(n)) != nullptr) { keep = sp; break; }
+    }
     if (dst == nullptr) {
         // No slab, or this master's sizing pass under-counted. A pageable
         // clone is correct and merely slower — and crucially it is NOT a
@@ -402,12 +519,11 @@ torch::Tensor Weights::stage_pinned(const torch::Tensor& cpu_tensor) {
         return src.clone();
     }
     std::memcpy(dst, src.const_data_ptr(), n);
-    // The view OWNS a reference to the slab through its deleter, so the
+    // The view OWNS a reference to its slab through the deleter, so the
     // page-locked buffer outlives this Weights object if any tensor does.
-    auto keep = slab_;
     return at::from_blob(
         dst, src.sizes(),
-        [keep](void*) mutable { keep.reset(); },
+        [keep](void*) { /* holds the slab alive; freed with the last view */ },
         src.options().device(torch::kCPU));
 }
 
@@ -431,6 +547,27 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
                         c10::ScalarType to) {
     std::size_t n = 0, before = 0, after = 0;
     std::size_t refused = 0;
+    // SIZE THE CONVERSIONS AND TAKE ONE MORE SLAB FOR THEM. The retyped
+    // tensors cannot reuse the space their originals occupy (the slab is a
+    // bump allocator and the originals are still live views at this point),
+    // so the master takes one additional big pin rather than ~102 small ones.
+    // Same predicate and same refusal rule as the loop below, or the sizing
+    // would not match what is actually staged.
+    {
+        std::size_t want = 0, keys = 0;
+        for (const auto& [k, t] : params_) {
+            if (!t.defined() || t.scalar_type() == to || !pred(k)) continue;
+            if (!at::isFloatingType(t.scalar_type())
+                || t.scalar_type() == at::kFloat8_e4m3fn
+                || t.scalar_type() == at::kFloat8_e5m2
+                || t.scalar_type() == at::kFloat8_e4m3fnuz
+                || t.scalar_type() == at::kFloat8_e5m2fnuz) continue;
+            want += static_cast<std::size_t>(t.numel())
+                  * static_cast<std::size_t>(c10::elementSize(to));
+            ++keys;
+        }
+        if (want > 0) reserve_pinned(want + keys * 256);
+    }
     for (auto& [k, t] : params_) {
         if (!t.defined() || t.scalar_type() == to || !pred(k)) continue;
         // NEVER WIDEN A QUANTISED TENSOR. `.to(kFloat32)` on a packed NVFP4
@@ -469,12 +606,16 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
         }
         before += static_cast<std::size_t>(t.nbytes());
         auto conv = t.to(to).contiguous();
-        // PAGE-LOCK THE RESULT. A converted entry that stayed pageable would
-        // trade a per-load conversion for a per-load ring staging, which is the
-        // same class of cost this exists to remove. Falls back to the pageable
-        // conversion if pinned memory cannot be had -- still strictly better
-        // than converting on every load.
-        try { conv = conv.pin_memory(); } catch (const std::exception&) {}
+        // PAGE-LOCK THE RESULT — through the MASTER'S SLAB, never a per-tensor
+        // pin_memory(). This used to call pin_memory() on every converted
+        // entry (~102 per H3 DiT master), i.e. one driver mapping each through
+        // PyTorch's caching host allocator: the exact granularity defect the
+        // rest of this file exists to remove, and it would trip the host
+        // monitor's own tripwire. The extra slab is reserved once, above.
+        // A converted entry that stayed pageable would trade a per-load
+        // conversion for a per-load ring staging, so stage_pinned's pageable
+        // fallback is still strictly better than converting on every load.
+        conv = stage_pinned(conv);
         after += static_cast<std::size_t>(conv.nbytes());
         t = std::move(conv);
         ++n;

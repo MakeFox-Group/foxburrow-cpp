@@ -81,6 +81,13 @@ public:
     static std::size_t live_slabs() noexcept;
     static std::size_t live_bytes() noexcept;
 
+    // How many slabs one master may hold. The point of this class is that the
+    // number is SMALL; the halving retry in Weights::reserve_pinned exists so
+    // a fragmented host degrades to a handful of slabs instead of falling off
+    // a cliff to fully pageable, never so a master grows a mapping per tensor.
+    static constexpr std::size_t kMaxSlabsPerMaster = 8;
+    static constexpr std::size_t kMinSlabBytes      = std::size_t(64) << 20;
+
 private:
     explicit PinnedHostSlab(std::uint8_t* p, std::size_t cap) noexcept
         : p_(p), cap_(cap) {}
@@ -88,6 +95,37 @@ private:
     std::size_t              cap_ = 0;
     std::atomic<std::size_t> used_{0};
 };
+
+// What PyTorch's caching host allocator is holding right now. It is the one
+// pinning path we do not own — every `.pin_memory()` and every non-blocking
+// D2H destination lands there — and it never returns a segment to the OS on
+// its own, so it is also the one that can quietly accumulate. It reports
+// itself cheaply (an internal counter read, no /proc scan, no kernel lock),
+// which is what makes it safe to sample beside a live allocator.
+struct PinnedHostCensus {
+    std::size_t blocks      = 0;   // page-locked blocks it holds (in use + cached)
+    std::size_t bytes       = 0;
+    std::size_t idle_blocks = 0;   // cached and reclaimable RIGHT NOW
+    std::size_t idle_bytes  = 0;
+};
+[[nodiscard]] PinnedHostCensus pinned_host_census() noexcept;
+
+// RECOVERY, not just a diagnosis.
+//
+// Returns every cached-but-unreferenced page-locked block held by PyTorch's
+// caching host allocator to the OS (its empty_cache: process the pending
+// events, then cudaFreeHost the free lists). Live tensors are untouched, so
+// this is safe to call at any time from any thread.
+//
+// Called from two places, and both matter: the point of PAIN — a master that
+// cannot get its slab retries after this — and the host monitor's periodic
+// guard. Without it the daemon could sit on hundreds of GiB of page-locked
+// cache that no eviction could reach, which is exactly the state that took
+// maltose out of production on 2026-09-05. Rate-limited internally (the free
+// list can be tens of thousands of blocks and each cudaFreeHost is a driver
+// call), except when `force` is set by an allocation that has already failed.
+// Returns bytes handed back. Never throws.
+std::size_t reclaim_pinned_host(const char* why, bool force = false) noexcept;
 
 // Weights — the materialised host-side tensors for ONE component of a
 // checkpoint (UNet, CLIP-L, CLIP-G, VAE, ...) at a specific inference
@@ -140,6 +178,12 @@ public:
     // that under-sized it — still works: insert_pinned falls back to an
     // ordinary pageable clone for whatever does not fit, so the master is
     // slower and never wrong. Returns false when no slab was obtained.
+    // Not necessarily ONE slab: if the host is too fragmented to hand over
+    // `bytes` in one piece, this halves the request and retries, so a tight
+    // box degrades to a handful of slabs rather than dropping the whole
+    // master to pageable. Bounded by kMaxSlabsPerMaster — the invariant is
+    // "a small number of big pins", never one per tensor. Appending is NOT
+    // thread-safe against concurrent stage_pinned: reserve before the fan-out.
     bool reserve_pinned(std::size_t bytes) noexcept;
     void insert_pinned(std::string stripped_key, const torch::Tensor& cpu_tensor);
 
@@ -218,9 +262,10 @@ private:
     int                                            home_node_;
     std::size_t                                    bytes_ = 0;
     std::unordered_map<std::string, torch::Tensor> params_;
-    // The master's single page-locked buffer. Every pinned tensor in params_
-    // is a view into it, so it outlives this object if a view does.
-    std::shared_ptr<PinnedHostSlab>                slab_;
+    // The master's page-locked buffers (normally exactly one). Every pinned
+    // tensor in params_ is a view into one of them, and each slab outlives
+    // this object if any of its views does.
+    std::vector<std::shared_ptr<PinnedHostSlab>>   slabs_;
 };
 
 // ---------------------------------------------------------------------------

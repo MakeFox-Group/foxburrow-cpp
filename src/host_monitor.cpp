@@ -126,45 +126,88 @@ void start_host_monitor() {
                                  refaults, (refaults * 4096) >> 20,
                                  now.mem_avail_kb >> 20);
                 }
-                // PAGE-LOCK GRANULARITY TRIPWIRE — the guard that keeps the
-                // 2026-09-05 maltose defect fixed FOREVER.
+                // PAGE-LOCK GRANULARITY: DETECT **AND RECOVER**.
                 //
-                // Total page-locked bytes are NOT the hazard (a 590 GiB host
+                // Total page-locked bytes are not the hazard (a 590 GiB host
                 // pool is deliberate). The COUNT is: every cudaHostAlloc is a
                 // separate driver-tracked mapping, and per-tensor pinning made
-                // 54,488 of them, which is what made the driver's own
-                // bookkeeping — and therefore every CUDA call on the box —
-                // crawl. Masters now take one slab each (PinnedHostSlab), so
-                // the honest steady state is tens to low hundreds.
+                // 54,488 of them on maltose (2026-09-05), which made the
+                // driver's own bookkeeping — and so every CUDA call on the box
+                // — crawl, while the pool's evictions could not return a byte
+                // because PyTorch's caching host allocator never releases a
+                // segment on its own. Masters now take a handful of slabs each
+                // (PinnedHostSlab), so the honest steady state is small.
                 //
-                // Counted from /proc/self/maps because that is ground truth for
-                // ANY pinning path, including PyTorch's caching host allocator,
-                // which our own census cannot see. The nvidia driver backs
-                // page-locked host memory with /dev/zero mappings. One scan of
-                // a text file every 30 s; nothing here touches the GPU.
+                // Measured from the torch allocator's OWN counters, not from
+                // /proc/self/maps: reading that file walks the process's whole
+                // VMA list under mmap_lock, and the VMM arena takes the same
+                // lock in WRITE mode on every cuMemMap — observing this must
+                // not be able to slow the thing it is observing.
+                //
+                // RECOVERY IS THE POINT. Reclaiming the idle cache is a real
+                // fix, not a report: it hands every unreferenced page-locked
+                // block back to the machine, which is what lets loads that
+                // were failing for want of host memory succeed again. If that
+                // is not enough, shed host masters — the pool exists to be
+                // shed, and a burrow that cannot load a model is not a burrow.
                 {
-                    std::ifstream mf("/proc/self/maps");
-                    std::string ml;
-                    std::size_t pinned_maps = 0;
-                    while (std::getline(mf, ml))
-                        if (ml.find("/dev/zero") != std::string::npos) ++pinned_maps;
-                    // 4096 is far above any legitimate slab census (one per
+                    const PinnedHostCensus pc = pinned_host_census();
+                    const std::size_t ours = PinnedHostSlab::live_slabs();
+                    // 4096 is far above any legitimate census (a few slabs per
                     // resident master plus the fixed staging ring) and far
                     // below the 54k that took a burrow out of prod.
-                    if (pinned_maps > 4096) {
-                        static std::atomic<int> shouted{0};
-                        const int k = shouted.fetch_add(1, std::memory_order_relaxed);
-                        if (k < 8 || (k % 20) == 0)
-                            spdlog::error(
-                                "[host] PAGE-LOCK GRANULARITY: {} page-locked mappings "
-                                "({} in our own master slabs holding {:.1f} GiB). Something "
-                                "is pinning PER TENSOR again — that is the defect that took "
-                                "maltose out of prod on 2026-09-05 (54,488 mappings, driver "
-                                "bookkeeping crawls, nvidia-smi takes tens of seconds, and "
-                                "an evicted master returns nothing to the machine). Find the "
-                                "pin_memory() and give it a PinnedHostSlab.",
-                                pinned_maps, PinnedHostSlab::live_slabs(),
-                                PinnedHostSlab::live_bytes() / (1024.0 * 1024.0 * 1024.0));
+                    constexpr std::size_t kMaxBlocks = 4096;
+                    const bool blown = pc.blocks > kMaxBlocks;
+                    // Host memory genuinely tight is the other trigger: page-
+                    // locked pages are unswappable, so an available figure this
+                    // low is not something the kernel can reclaim its way out
+                    // of — but WE can, by giving the idle cache back.
+                    const bool tight = now.mem_avail_kb < (std::uint64_t(16) << 20);
+                    if (blown || tight) {
+                        std::size_t freed = reclaim_pinned_host(
+                            blown ? "page-locked block count over the ceiling"
+                                  : "host memory low", /*force=*/false);
+                        const PinnedHostCensus after = pinned_host_census();
+                        if (after.blocks > kMaxBlocks) {
+                            static std::atomic<int> shouted{0};
+                            const int k = shouted.fetch_add(1, std::memory_order_relaxed);
+                            if (k < 8 || (k % 20) == 0)
+                                spdlog::error(
+                                    "[host] PAGE-LOCK GRANULARITY: torch's host allocator "
+                                    "holds {} page-locked block(s) / {:.1f} GiB ({} idle) "
+                                    "after reclaiming {:.1f} GiB; our own masters hold {} "
+                                    "slab(s) / {:.1f} GiB. Something is pinning PER TENSOR "
+                                    "— that is the defect that took maltose out of prod on "
+                                    "2026-09-05. Find the pin_memory() and give it a "
+                                    "PinnedHostSlab.",
+                                    after.blocks, after.bytes / (1024.0 * 1024.0 * 1024.0),
+                                    after.idle_blocks, freed / (1024.0 * 1024.0 * 1024.0),
+                                    ours, PinnedHostSlab::live_bytes()
+                                              / (1024.0 * 1024.0 * 1024.0));
+                        }
+                        // STILL TIGHT AFTER THE RECLAIM -> SHED MASTERS. The
+                        // reclaim can only return what nobody references; when
+                        // the resident set itself is the pressure, the pools
+                        // have to give bytes back. emergency_release ignores
+                        // the budget and takes coldest-first, which is exactly
+                        // the right trade against a box that cannot load.
+                        const std::uint64_t avail_now = proc_kv("/proc/meminfo", "MemAvailable:");
+                        if (avail_now < (std::uint64_t(16) << 20) && ModelCache::initialised()) {
+                            const std::size_t want =
+                                static_cast<std::size_t>((std::uint64_t(24) << 20) - avail_now) << 10;
+                            std::size_t shed = 0;
+                            for (ModelPool* pl : ModelCache::system().pools()) {
+                                if (pl == nullptr || shed >= want) continue;
+                                shed += pl->emergency_release(want - shed);
+                            }
+                            if (shed > 0)
+                                spdlog::warn("[host] shed {:.1f} GiB of host masters — "
+                                             "available was {} GiB and page-locked memory "
+                                             "cannot be swapped or reclaimed by the kernel",
+                                             shed / (1024.0 * 1024.0 * 1024.0),
+                                             avail_now >> 20);
+                        }
+                        (void)freed;
                     }
                 }
                 prev = now;

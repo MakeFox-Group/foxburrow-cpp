@@ -63,8 +63,7 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
     const std::string label_for_log = label;
     Weights w(std::move(label), std::string(prefix), dt, f.home_node());
     std::size_t n = 0;
-    std::size_t pinned = 0;
-    bool pin_warned = false;
+    std::size_t pinned = 0;   // zero-copy branch only; the slab reports itself
     const auto file_keys = f.keys();   // keys() returns BY VALUE; one copy, reused
                                        // by the sizing pass and the main loop
 
@@ -188,7 +187,6 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
         w.insert(k, std::move(host_t));
         ++n;
     }
-    (void)pin_warned;
     w.finalize();
     // Page-locked bytes reported from what the SLAB actually holds, not from
     // what the loop hoped to pin: insert_pinned degrades to pageable on its

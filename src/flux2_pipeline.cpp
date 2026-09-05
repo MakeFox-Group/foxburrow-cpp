@@ -367,7 +367,7 @@ struct Flux2Pipeline::Impl {
         qwen        = loaded.model;
         tok_qwen    = loaded.token;
         qwen_mu     = loaded.mu;   // shared-copy guard for the streamed encode
-        if (loaded.fresh) publish_writer_fence(qwen_mu, device);   // fence only a real load
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         qwen_loaded = true;
         return qwen;
     }
@@ -463,7 +463,7 @@ struct Flux2Pipeline::Impl {
         dit        = loaded.model;
         tok_dit    = loaded.token;
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
-        if (loaded.fresh) publish_writer_fence(dit_mu, device);   // fence only a real load
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         dit_loaded = true;
         return dit;
     }
@@ -504,7 +504,7 @@ struct Flux2Pipeline::Impl {
         vae        = loaded.model;
         tok_vae    = loaded.token;
         vae_mu     = loaded.mu;
-        if (loaded.fresh) publish_writer_fence(vae_mu, device);   // fence only a real load
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         vae_loaded = true;
         return vae;
     }

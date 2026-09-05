@@ -670,7 +670,10 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         std::shared_ptr<void>& ev;
         ~ReadyDrop() { drop_event(ev); }
     } ready_drop{ready};
-    if (s.refcount == 0) { s.tensor.reset(); drop_event(s.ready_event); }
+    // Plain reset: `ready` above owns a reference and is routed through
+    // drop_event by ReadyDrop, so parking here too would quarantine the
+    // same poisoned event twice.
+    if (s.refcount == 0) { s.tensor.reset(); s.ready_event.reset(); }
 
     // HOST-RESIDENT TENSOR: the consumer reads these bytes with host code (or
     // H2Ds them immediately), so a stream-level block() cannot order the read.

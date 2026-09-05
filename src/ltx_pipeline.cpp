@@ -771,7 +771,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
             /*lane_slot=*/lane_slot());
         text_ = loaded.model;
         text_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
-        if (loaded.fresh) publish_writer_fence(text_mu_, device_);
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         text_token_ = loaded.token;
     }
     return text_;
@@ -844,7 +844,7 @@ LtxConnector& LtxPipeline::load_conn() {
             });
         conn_ = loaded.model;
         conn_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
-        if (loaded.fresh) publish_writer_fence(conn_mu_, device_);
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         conn_token_ = loaded.token;
     }
     return conn_;
@@ -887,7 +887,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
             });
         aconn_ = loaded.model;
         aconn_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
-        if (loaded.fresh) publish_writer_fence(aconn_mu_, device_);
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         aconn_token_ = loaded.token;
     }
     return aconn_;
@@ -1307,7 +1307,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // ~10 GiB of H2D just went onto THIS lane's stream. Leave the event a
         // peer lane's shared read has to wait for, or it samples through weights
         // that are still landing. Gated on fresh: a warm map hit wrote nothing.
-        if (loaded.fresh) publish_writer_fence(dit_mu_, device_);
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         dit_lora_key_ = key;
     }
     return dit_;
@@ -1424,7 +1424,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
             });
         tae_ = loaded.model;
         tae_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
-        if (loaded.fresh) publish_writer_fence(tae_mu_, device_);
+        // (writer fence: recorded at the tail of ComponentModel::materialise — round-6)
         tae_token_ = loaded.token;
     }
 

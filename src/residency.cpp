@@ -33,6 +33,13 @@ struct Record {
     // tenancy both run the unload hook, and the second runs it against a module
     // the first has already dropped.
     bool              retiring = false;
+    // Unpins whose ROW pin has already dropped but whose ARENA pin is still
+    // being released (unpin runs the arena call outside s.mu). forget()
+    // declines while pins + unpinning > 0, so the row keeps vetoing the
+    // eviction across that window WITHOUT splitting the pin accounting into
+    // two lock acquisitions (re-audit of round-6: the two-acquisition form
+    // let a racing over-unpin reach the arena twice).
+    std::uint32_t     unpinning = 0;
 };
 
 struct DeviceState {
@@ -149,6 +156,7 @@ std::size_t CardResidency::abandon_all() {
         // by the arena's death. That ordering is a dependency of this line;
         // keep it.
         row.pins = 0;
+        row.unpinning = 0;
         ++dropped;
     }
     if (dropped > 0)
@@ -166,6 +174,7 @@ bool CardResidency::forget(TenantId t, std::size_t* freed_bytes) {
         auto it = s.rows.find(t);
         if (it == s.rows.end() || !it->second.live) return false;
         if (it->second.pins > 0) return false;      // in use by a live stage
+        if (it->second.unpinning > 0) return false; // arena pin still being released
         if (it->second.retiring) return false;      // another thread is on it
         unload = it->second.e.unload;
         // Claim it, do NOT erase it. Erasing first and asking afterwards was the
@@ -571,15 +580,17 @@ void CardResidency::unpin(TenantId t, std::uintptr_t slot_base, bool policy) {
         // pin() refused (retiring at the time): the arena was never pinned, so
         // it must not be unpinned either.
         if (it->second.pins == 0) return;
-        // NOT decremented yet (round-6 audit): the row pin is what keeps
-        // forget() declining. Dropping it BEFORE the arena pin opened a
-        // window where a peer's reclaim named this tenant, forget() granted,
-        // the unload hook dropped the module, and WeightSlot::release()
-        // then refused on the arena pin we had not yet released — leaving an
-        // occupied, row-less, module-less slot that plan_fill refuses to
-        // reuse for the same tenant (double footprint on reload) and that
-        // is_resident reports as warm. Arena first, row last: LIFO with
-        // pin() (row, then arena), no lock nesting.
+        // The row pin drops HERE, exactly once per matched unpin (a racing
+        // over-unpin sees 0 and returns before touching the arena), and
+        // `unpinning` keeps forget() declining until the arena pin below is
+        // released too. Without that veto (round-6 audit) a peer's reclaim
+        // could name this tenant in the window, forget() granted, the unload
+        // hook dropped the module, and WeightSlot::release() refused on the
+        // arena pin we had not yet dropped — an occupied, row-less,
+        // module-less slot that plan_fill refuses to reuse for the same
+        // tenant (double footprint on reload) and is_resident calls warm.
+        --it->second.pins;
+        ++it->second.unpinning;
         tenant = it->second.e.tenant;
     }
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
@@ -595,9 +606,9 @@ void CardResidency::unpin(TenantId t, std::uintptr_t slot_base, bool policy) {
         DeviceState& s = state(device_);
         std::lock_guard<std::mutex> lk(s.mu);
         auto it = s.rows.find(t);
-        // The row cannot have retired meanwhile (its pin still held it), but
-        // abandon_all zeroes pins, so the decrement stays guarded.
-        if (it != s.rows.end() && it->second.pins > 0) --it->second.pins;
+        // The row cannot have retired meanwhile (`unpinning` vetoed it), but
+        // abandon_all zeroes the counter, so the decrement stays guarded.
+        if (it != s.rows.end() && it->second.unpinning > 0) --it->second.unpinning;
     }
 }
 

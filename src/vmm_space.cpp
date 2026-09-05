@@ -982,10 +982,12 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
     // the runner re-queues (round-9 ruling) instead of torching. Not an R1
     // violation: nothing waits, and the skipped evictions structurally
     // could not have funded the ask. CAVEAT: a LEAKED fence (events that
-    // never fire) now suppresses eviction for its age ceiling
-    // (4 x kVacateAuditWindowMs) instead of merely mislabelling the terminal
-    // after a wipe; leaked fences are the quarantine/errored-branch bug class
-    // and the ceiling stays. Callers hold NOTHING here (reclaim_now's
+    // never fire) now suppresses eviction for its age ceiling — 4 x
+    // kVacateAuditWindowMs = 120 s per fence — instead of merely
+    // mislabelling the terminal after a wipe; leaked fences are the
+    // quarantine/errored-branch bug class and the ceiling stays. (Slot
+    // evictions' product would land behind the same wedged stream, so the
+    // embargo costs nothing an eviction could have bought.) Callers hold NOTHING here (reclaim_now's
     // contract); fenced_idle_now_ takes mu_ itself.
     const auto fence_gate = [&](std::size_t short_bytes) noexcept -> bool {
         if (short_bytes == 0) return false;

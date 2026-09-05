@@ -1059,9 +1059,11 @@ void GpuRunner::loop() {
             // "memory is poisoned (dying context)"). Not an OOM by text, so
             // it skipped the OOM recovery and the local re-queue and failed
             // the whole job as Retryable — a visible user error for a card
-            // that main.cpp is already taking offline. (Every poisoned exit,
-            // entry guard and mid-ladder alike, reaches the same shim throw;
-            // none re-queued before this.) Routed to the CAPACITY BOUNCE
+            // that main.cpp is already taking offline. (Every poisoned exit
+            // through the SHIM — entry guard, both mid-ladder re-checks and
+            // throw_oom's head — carries this text; raw_alloc_with_stream
+            // callers see a nullptr instead and fail on their own terms.)
+            // Routed to the CAPACITY BOUNCE
             // below — never a local re-queue, see the branch there.
             auto is_dead_card = [](const std::string& m) {
                 return m.find("memory is poisoned (dying context)") != std::string::npos;
@@ -1545,6 +1547,14 @@ void GpuRunner::loop() {
                 // the bot, exactly as before. Jobs (atomic) have no pool to return to.
                 bool requeued = false;
                 std::string fail_msg = cls_msg;
+                // A stage whose LAST failure was a device fault is in the
+                // same position as a dead-card stage: its cached inputs sit
+                // on a card whose context is poisoned, and migrating them
+                // would fault the next card too. Same rule: bounce, never
+                // re-queue locally. The offline gate below still runs.
+                const bool cls_fault = !cls_oom && !cls_dead &&
+                    (foxburrow::classify_error(cls_msg) == foxburrow::ErrorClass::GpuFault
+                     || foxburrow::is_sticky_gpu_fault(cls_msg));
                 if (oom_origin || cls_oom || cls_dead) {
                     // A DEAD CARD'S STAGE IS NEVER RE-QUEUED LOCALLY. Its
                     // cached inputs are tensors on the dying device, and
@@ -1554,7 +1564,7 @@ void GpuRunner::loop() {
                     // (round-7 audit). It bounces as capacity below, so the
                     // bot re-routes the whole job with fresh inputs.
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
-                        sp && !cls_dead) {
+                        sp && !cls_dead && !cls_fault) {
                         // Every stage caches its consumed inputs (take_or_cached), so a
                         // re-queue to ANOTHER card is always safe — the cache migrates
                         // via a host round-trip (pageable; no P2P on the fleet, and
@@ -1580,15 +1590,27 @@ void GpuRunner::loop() {
                     // "reject, never lose the work" rule applied to the OOM path — the
                     // co-residency deaths (run228/230) become reassignments.
                     if (!requeued)
-                        fail_msg = cls_dead
-                            // Distinct wording, same Capacity class (events.hpp
-                            // matches "context died"): the bot re-routes, and
-                            // the operator reads the true cause, not fragmentation.
-                            ? "capacity: this card's CUDA context died (arena "
-                              "abandoned) — reassign to another burrow"
-                            : "capacity: card could not seat this stage now "
-                              "(transient co-residency/fragmentation) — reassign "
-                              "to another burrow";
+                    {
+                        // ONLY A CAPACITY CONDITION IS REWRITTEN AS CAPACITY. A
+                        // dead card (context abandoned, nothing job-attributable)
+                        // and a genuine OOM both re-route cleanly. A sticky or
+                        // hardware FAULT keeps its own text: on the wire that is
+                        // ParamInvalid (one job dies, burrow stays up) or
+                        // GpuFault (burrow-down) — and the runner's own offline
+                        // gate documents why: labelling a job-attributable fault
+                        // as capacity gave it a cap-exempt walk across the fleet,
+                        // bricking one card per hop (round-8 audit). Likewise any
+                        // other terminal class raised during the retry keeps its
+                        // class instead of fifteen capacity re-routes.
+                        if (cls_dead)
+                            fail_msg = "capacity: this card's CUDA context died "
+                                       "(arena abandoned) — reassign to another burrow";
+                        else if (cls_oom)
+                            fail_msg = "capacity: card could not seat this stage now "
+                                       "(transient co-residency/fragmentation) — "
+                                       "reassign to another burrow";
+                        // else: cls_msg stands (fault / terminal), true class.
+                    }
                 }
                 if (!requeued) {
                     if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {

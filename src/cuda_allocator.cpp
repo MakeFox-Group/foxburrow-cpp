@@ -396,6 +396,15 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
 [[noreturn]] void throw_oom(Arena* a, int dev, Lifetime lt, size_t n,
                             tc::CUDAAllocator* fb_alloc,
                             VmmSpace::Reason reason) {
+    // A DEAD CARD IS NOT AN OOM. The abandon path can flip the arena while
+    // the ladder is running; the two re-checks after the ladder's own
+    // re-allocates catch most of it, but a ladder that ends in throw_oom
+    // after the flip would still wear "CUDA out of memory" — an OOM retry on
+    // a card that is going offline (round-8 audit, R-3). Same text as the
+    // entry guard, so the runner's dead-card class matches in one place.
+    if (a->abandoned())
+        TORCH_CHECK(false, "fb: device ", dev, " memory is poisoned (dying "
+                    "context) — job must reroute, device is going offline");
     std::size_t fr = 0, tot = 0;
     if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { fr = 0; cudaGetLastError(); }
     const auto st = a->space_stats();
@@ -456,7 +465,9 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  // must not read as this refusal's cause.
                  st.last_drv_fail_call == 1 ? "cuMemCreate"
                  : st.last_drv_fail_call == 2 ? "cuMemMap"
-                 : st.last_drv_fail_call == 3 ? "cuMemSetAccess" : "none",
+                 : st.last_drv_fail_call == 3 ? "cuMemSetAccess"
+                 : st.last_drv_fail_call <  0 ? "unknown"   // torn read (storm)
+                 : "none",
                  st.last_drv_fail_rc, st.last_drv_fail_age_ms,
                  a->occupancy());
     (void)fb_alloc;

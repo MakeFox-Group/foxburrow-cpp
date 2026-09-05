@@ -141,9 +141,11 @@ std::size_t CardResidency::abandon_all() {
         // A hook-less dead row's pins can never be honoured or released by
         // anyone; leaving them made is_pinned() answer true forever. This
         // makes a later unpin() short-circuit BEFORE its arena unpin — which
-        // is correct only because main.cpp calls abandon_device (arena and
-        // its pin counts gone) immediately before abandon_all. That ordering
-        // is a dependency of this line; keep it.
+        // is correct only because main.cpp calls abandon_device immediately
+        // before abandon_all: the arena's abandoned_ flag is never cleared,
+        // so every later pin/unpin on it is inert (its slot pin counts are
+        // not "gone", they are unreachable). That ordering is a dependency
+        // of this line; keep it.
         row.pins = 0;
         ++dropped;
     }
@@ -153,7 +155,8 @@ std::size_t CardResidency::abandon_all() {
     return dropped;
 }
 
-bool CardResidency::forget(TenantId t) {
+bool CardResidency::forget(TenantId t, std::size_t* freed_bytes) {
+    if (freed_bytes) *freed_bytes = 0;   // every decline reports 0 freed
     std::function<bool()> unload;
     {
         DeviceState& s = state(device_);
@@ -221,6 +224,10 @@ bool CardResidency::forget(TenantId t) {
                      device_, static_cast<unsigned long long>(t), it->second.pins);
         return false;
     }
+    // Credited AT ERASE TIME: a successor registration may have zeroed this
+    // row while the hook ran (set_bytes on a retiring row), and a snapshot
+    // taken before forget() credited bytes that were re-billed elsewhere.
+    if (freed_bytes) *freed_bytes = it->second.e.bytes;
     s.rows.erase(it);
     return true;
 }
@@ -318,8 +325,15 @@ bool CardResidency::set_bytes(TenantId t, std::size_t bytes) {
     // shared copy and re-billed by the successor row. Refusing the zero here
     // left that phantom credit open through the one door the retiring
     // refusal itself creates (round-7 audit, HIGH).
+    // On a retiring row the WRITE LANDS and the return is still false ("this
+    // token is dead"). forget() credits e.bytes at erase time, so the honest
+    // figure for what this manager still bills must be on the row when the
+    // in-flight forget erases it — zero from a hand-over, or the remaining
+    // slot's bytes from a resize whose token the caller is about to drop.
+    // Refusing the write left the pre-refusal figure to be credited as
+    // freed (round-7/8 audits).
     if (it->second.retiring) {
-        if (bytes == 0) it->second.e.bytes = 0;
+        it->second.e.bytes = bytes;
         return false;
     }
     it->second.e.bytes = bytes;

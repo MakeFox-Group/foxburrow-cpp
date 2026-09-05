@@ -140,7 +140,12 @@ public:
 
     // Retire a tenancy and run its unload hook. This is the ONLY eviction
     // primitive: with fixed slots there is nothing to choose between.
-    bool  forget(TenantId t);
+    // freed_bytes (optional): the row's e.bytes AT ERASE TIME, 0 on every
+    // decline. The caller that credits a reclaim ladder must use this, not a
+    // snapshot taken before the call — the hook can run after a successor
+    // registration zeroed the row (set_bytes on a retiring row), and a
+    // pre-hook snapshot credited bytes that were re-billed elsewhere.
+    bool  forget(TenantId t, std::size_t* freed_bytes = nullptr);
     bool  forget_label(const std::string& label);
 
     // abandon_device step 3 (docs/redesign/ABANDON_DEVICE_QUIESCE.md): drop
@@ -178,6 +183,10 @@ public:
     // Correct a tenancy's size after the fact. Loaders declare an expected
     // figure before the walk and know the true one after it, and the two differ
     // whenever a file's dtypes are mixed.
+    // Returns false when the token is DEAD (no live row) or RETIRING. On a
+    // retiring row the write still LANDS: forget() credits e.bytes at erase
+    // time, so a hand-over that zeroes the row mid-retire must be seen by
+    // the in-flight forget or the bytes are credited twice.
     bool set_bytes(TenantId t, std::size_t bytes);
 
     // Mark a tenancy as just-used. This is the ONLY input left to eviction

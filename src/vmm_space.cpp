@@ -350,52 +350,70 @@ std::size_t VmmSpace::band_frontier_free_locked_(Band b,
     return std::min(it->second.bytes, c.base + c.bytes - c.ws_lw);
 }
 
+// Longest run of bytes inside [lo, hi) that crosses no QUARANTINED granule.
+// A span over a quarantined granule is takeable only in its clean runs
+// (va_take_locked_ rejects and carves it), so every advertised contiguity
+// figure must be clipped this way or the tile/batch sizers are promised a run
+// one refusal ahead of the carve. Granules outside the table (gindex_ < 0)
+// are clean by definition. Zero cost when nothing is quarantined.
+std::size_t VmmSpace::longest_clean_run_locked_(std::uintptr_t lo,
+                                                std::uintptr_t hi) const noexcept {
+    if (hi <= lo) return 0;
+    if (quarantined_bytes_ == 0) return hi - lo;
+    const std::uintptr_t glo = lo & ~(gran_ - 1);
+    const std::uintptr_t ghi = align_up_(hi, gran_);
+    std::size_t best = 0;
+    std::uintptr_t run_lo = lo;
+    bool in_run = false;
+    for (std::uintptr_t g = glo; g < ghi; g += gran_) {
+        const long gi = gindex_(g);
+        const bool bad = gi >= 0 &&
+                         granules_[static_cast<std::size_t>(gi)].quarantined;
+        if (bad) {
+            if (in_run) {
+                const std::uintptr_t a = std::max(run_lo, lo);
+                const std::uintptr_t b = std::min(g, hi);
+                if (b > a) best = std::max(best, static_cast<std::size_t>(b - a));
+                in_run = false;
+            }
+            continue;
+        }
+        if (!in_run) { run_lo = g; in_run = true; }
+    }
+    if (in_run) {
+        const std::uintptr_t a = std::max(run_lo, lo);
+        if (hi > a) best = std::max(best, static_cast<std::size_t>(hi - a));
+    }
+    return best;
+}
+
 std::size_t VmmSpace::band_largest_va_locked_(Band b) const noexcept {
     const auto& bs = band_(b);
     std::size_t largest = 0;
     for (const auto& [addr, blk] : bs.free_by_addr) {
-        std::size_t usable = blk.bytes;
-        // A block covering a quarantined granule is takeable only in its
-        // clean runs (va_take_locked_ rejects and carves it); advertise the
-        // longest clean run, not the whole block, so the tile/batch sizers
-        // are not promised a run one refusal ahead of the carve. Zero cost
-        // on a card that has never quarantined a granule.
-        if (quarantined_bytes_ != 0) {
-            const std::uintptr_t lo = addr & ~(gran_ - 1);
-            const std::uintptr_t hi = align_up_(addr + blk.bytes, gran_);
-            std::size_t best = 0, run_lo = addr;
-            bool in_run = false;
-            for (std::uintptr_t g = lo; g < hi; g += gran_) {
-                const long gi = gindex_(g);
-                const bool bad = gi >= 0 &&
-                                 granules_[static_cast<std::size_t>(gi)].quarantined;
-                if (bad) {
-                    if (in_run) {
-                        const std::uintptr_t a = std::max(run_lo, addr);
-                        const std::uintptr_t b = std::min(g, addr + blk.bytes);
-                        if (b > a) best = std::max(best, static_cast<std::size_t>(b - a));
-                        in_run = false;
-                    }
-                    continue;
-                }
-                if (!in_run) { run_lo = g; in_run = true; }
-            }
-            if (in_run) {
-                const std::uintptr_t a = std::max(run_lo, addr);
-                const std::uintptr_t b = addr + blk.bytes;
-                if (b > a) best = std::max(best, static_cast<std::size_t>(b - a));
-            }
-            usable = best;
-        }
-        largest = std::max(largest, usable);
+        // Only a block that could RAISE the answer is worth walking granule
+        // by granule (round-8 audit, V-B): clipping can only shrink it, so a
+        // block no larger than the current best cannot change the result.
+        if (blk.bytes <= largest) continue;
+        largest = std::max(largest,
+                           longest_clean_run_locked_(addr, addr + blk.bytes));
     }
     // A frontier-adjacent block plus the gap is one contiguous run once the
     // frontier moves, so the honest answer includes it — and extend_band_locked_
     // sizes its claim from the SAME helper, which is what makes that honest
-    // rather than optimistic.
+    // rather than optimistic. The run is CLIPPED like any block: a
+    // quarantined granule in the gap or the adjacent block splits it, and the
+    // unclipped sum was the one contiguity figure this file still advertised
+    // past a quarantine (round-8 audit, V-C).
     for (const auto& c : chunks_) {
         const std::size_t gap = c.ws_lw > c.dur_hw ? c.ws_lw - c.dur_hw : 0;
-        largest = std::max(largest, gap + band_frontier_free_locked_(b, c));
+        const std::size_t adj = band_frontier_free_locked_(b, c);
+        if (gap + adj <= largest) continue;
+        // durable grows UP into the gap from dur_hw: run = [dur_hw-adj, ws_lw)
+        // workspace grows DOWN from ws_lw:            run = [dur_hw, ws_lw+adj)
+        const std::uintptr_t lo = b == Band::durable ? c.dur_hw - adj : c.dur_hw;
+        const std::uintptr_t hi = b == Band::durable ? c.ws_lw : c.ws_lw + adj;
+        largest = std::max(largest, longest_clean_run_locked_(lo, hi));
     }
     return largest;
 }
@@ -2776,14 +2794,17 @@ void VmmSpace::note_drv_fail_(DrvCall call, CUresult rc, std::uintptr_t va,
     const std::uint64_t packed =
         (static_cast<std::uint64_t>(static_cast<int>(call)) << 32) |
         static_cast<std::uint32_t>(static_cast<int>(rc));
-    // Seqlock write: odd while the pair is torn, even when whole. Two
-    // concurrent writers can interleave, but each writer's own pair lands
-    // under its own odd window and a reader only accepts an even, unchanged
-    // seq — so it can never pair one failure's call/rc with another's age.
+    // Seqlock write: odd while the pair is torn, even when whole; a reader
+    // accepts only an even, unchanged seq. Single writer at a time (see
+    // last_drv_fail_wlock_): two unserialised writers made odd + odd = EVEN
+    // mid-store. The stores are four relaxed atomics, so the hold is
+    // nanoseconds and never nests.
+    while (last_drv_fail_wlock_.test_and_set(std::memory_order_acquire)) {}
     last_drv_fail_seq_.fetch_add(1, std::memory_order_acq_rel);        // odd
     last_drv_fail_ms_.store(steady_ms_(), std::memory_order_relaxed);
     last_drv_fail_packed_.store(packed, std::memory_order_relaxed);
     last_drv_fail_seq_.fetch_add(1, std::memory_order_release);        // even
+    last_drv_fail_wlock_.clear(std::memory_order_release);
     static std::atomic<std::uint64_t> n{0};
     const auto k = n.fetch_add(1, std::memory_order_relaxed);
     if (k < 32 || (k & 0x3Fu) == 0) {
@@ -3321,6 +3342,12 @@ void VmmSpace::register_vacate_guard_locked_(std::uintptr_t base,
         // the same way (slot_fences_[base]), so the sweep lifts this record
         // only when EVERY vacate's events have fired. The label stays the
         // oldest tenant's — its kernels are the longest-trailing readers.
+        // A fenced re-vacate that EXTENDS the cover brings unfired events
+        // over granules this record never covered: the fence is genuinely
+        // young again there, so its age restarts. A same-extent re-vacate
+        // does not refresh it — that is how a leaked fence still ages out of
+        // the budget rung's fence_blocked classification (round-8 audit).
+        if (fenced && (lo < g.lo || hi > g.hi)) g.first_fenced_ms = now;
         g.lo = std::min(g.lo, lo);
         g.hi = std::max(g.hi, hi);
         g.vacated_ms = now;
@@ -3863,11 +3890,19 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
             std::atomic_thread_fence(std::memory_order_acquire);
             stable = last_drv_fail_seq_.load(std::memory_order_relaxed) == s0;
         }
-        st.last_drv_fail_call = static_cast<int>(p >> 32);
-        st.last_drv_fail_rc   = static_cast<int>(static_cast<std::uint32_t>(p));
         // A torn read (four consecutive changes — a shortfall storm) reports
-        // "age unknown" rather than an age that belongs to another failure.
-        st.last_drv_fail_age_ms = (!stable || ms < 0) ? -1 : steady_ms_() - ms;
+        // the WHOLE triple as unknown (-1), never a call/rc from one failure
+        // beside an age from another, and never a stale pair presented as
+        // whole (round-8 audit).
+        if (stable) {
+            st.last_drv_fail_call = static_cast<int>(p >> 32);
+            st.last_drv_fail_rc   = static_cast<int>(static_cast<std::uint32_t>(p));
+            st.last_drv_fail_age_ms = ms < 0 ? -1 : steady_ms_() - ms;
+        } else {
+            st.last_drv_fail_call   = -1;
+            st.last_drv_fail_rc     = -1;
+            st.last_drv_fail_age_ms = -1;
+        }
     }
     st.va_leaked      = va_leaked_;
     st.pinned         = pinned;

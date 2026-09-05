@@ -120,6 +120,16 @@ void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
 [[nodiscard]] std::uint64_t writer_epoch(
     const std::shared_ptr<std::shared_mutex>& mu);
 
+// A card whose context was seen dying has its CUDA events QUARANTINED (parked,
+// never destroyed) from that moment: ~CUDAEvent opens a CUDAGuard on the dead
+// context and a throw there is std::terminate. The flag is per device and is
+// latched by the fences themselves; it is cleared ONLY here, by the card's
+// recovery path once its probe passed and it is going back Online — without
+// that, a recovered card leaked one event per module release for the process
+// life. Events already parked stay parked: their handles belong to the
+// destroyed context.
+void unpoison_device(int dev) noexcept;
+
 // The device the calling stage is running on, or CPU when there is no CUDA
 // context. Stages run under CUDAStreamGuard(lane.stream()), which also sets the
 // current device, so this is the lane's device without threading it through.

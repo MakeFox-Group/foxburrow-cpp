@@ -1253,6 +1253,10 @@ private:
     // NOT modelled, so the number errs low and never advertises a run the take
     // would have to work for.
     [[nodiscard]] std::size_t band_largest_va_locked_(Band b) const noexcept;
+    // Longest run in [lo, hi) crossing no quarantined granule — the clip every
+    // advertised contiguity figure goes through (see the definition).
+    [[nodiscard]] std::size_t longest_clean_run_locked_(
+        std::uintptr_t lo, std::uintptr_t hi) const noexcept;
     [[nodiscard]] std::size_t territory_bytes_locked_(Band b) const noexcept;
     [[nodiscard]] std::size_t unassigned_bytes_locked_() const noexcept;
 
@@ -1304,6 +1308,11 @@ private:
     // packed/ms/packed read could not see a writer that had stored ms but
     // not yet packed (round-7 audit).
     std::atomic<std::uint64_t> last_drv_fail_seq_{0};
+    // WRITERS ARE SERIALISED. A seqlock is single-writer: two lanes failing
+    // Phase B on one device at once would each bump seq once (odd + odd =
+    // EVEN mid-store) and a reader would accept a torn pair. Readers stay
+    // lock-free; the writer takes this flag for the four stores.
+    std::atomic_flag last_drv_fail_wlock_;   // C++20: default-initialised clear
     void note_drv_fail_(DrvCall call, CUresult rc, std::uintptr_t va,
                         std::size_t gi, const char* provenance) noexcept;
     static const char* drv_call_name_(DrvCall c) noexcept;
@@ -1322,13 +1331,12 @@ private:
     // (ex 0,0, nullptr) and the budget rung's fence_blocked classification,
     // which EXCLUDES the ask's own pinned retry window [ex_lo, ex_hi) — those
     // granules are idle only because the ask unwound, and the harvest
-    // excluded them too — and receives the steady-clock ms of the YOUNGEST
-    // fenced guard that contributed, so a leaked fence that never lifts
-    // cannot classify every refusal on the card as fence_blocked forever.
-    // max_age_ms < 0: no age filter (the census). Otherwise only guards
-    // whose first_fenced_ms is within max_age_ms of now contribute, PER
-    // GUARD — a max-over-all-guards ceiling let one fresh fence keep a
-    // leaked one's bytes classified fence_blocked forever (round-7 audit).
+    // excluded them too. max_age_ms < 0: no age filter (the census).
+    // Otherwise only guards whose first_fenced_ms is within max_age_ms of now
+    // contribute, PER GUARD — a max-over-all-guards ceiling let one fresh
+    // fence keep a leaked one's bytes classified fence_blocked forever
+    // (round-7 audit). first_fenced_ms restarts only when a fenced re-vacate
+    // EXTENDS a record's cover (register_vacate_guard_locked_).
     std::size_t fenced_idle_locked_(std::uintptr_t ex_lo, std::uintptr_t ex_hi,
                                     std::int64_t max_age_ms) const noexcept;
     // Lock-free gate for the unmap-audit hook on the (hot-ish) unmap path:

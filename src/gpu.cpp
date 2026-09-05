@@ -15,6 +15,7 @@
 #include "foxburrow/stage.hpp"     // dyncast in the vram map (stage progress)
 #include "foxburrow/demand_tracker.hpp"   // heat for the eviction market
 #include "foxburrow/eviction_market.hpp"
+#include "foxburrow/shared_module_guard.hpp"   // unpoison_device on recovery
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -1865,12 +1866,10 @@ void Gpu::pin_model(TenantId t, bool pinned, bool policy) {
 std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
     if (forgot) *forgot = false;
     auto& r = residency_of(device().index());
-    std::size_t bytes = 0;
     std::string tenant;
     bool row_found = false;
     for (const auto& e : r.snapshot())
         if (e.token == t) {
-            bytes  = e.bytes;
             // e.tenant is always populated (adopt() sets it before storing
             // and refuses empty labels — audit A7); no derived-key fallback.
             tenant = e.tenant;
@@ -1899,7 +1898,12 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
     if (!tenant.empty())
         if (auto* a = arena(); a != nullptr)
             ident = a->tenant_slot_identity(tenant);
-    if (!r.forget(t)) {
+    // The bytes credited to the caller are the row's bytes AT ERASE TIME (see
+    // CardResidency::forget); the pre-hook snapshot above is used for the
+    // tenant name and slot identity only. A row zeroed by its successor
+    // registration while the hook ran used to be credited at its old size.
+    std::size_t erased_bytes = 0;
+    if (!r.forget(t, &erased_bytes)) {
         // Self-reporting (fix 8b): an unevictable tenant was previously
         // indistinguishable from "nothing there". Rate-limited per call
         // site by the 2s inventory limiter downstream; this line names the
@@ -1943,7 +1947,7 @@ std::size_t Gpu::retire_row_and_vacate_(TenantId t, bool* forgot) {
                                  "was re-stamped) — slot outlives the row",
                                  device().index(), tenant);
     }
-    return bytes;
+    return erased_bytes;
 }
 
 std::size_t Gpu::unload_model(TenantId t, bool* forgot) {
@@ -1994,6 +1998,12 @@ void Gpu::go_online() {
         std::lock_guard<std::mutex> lk(state_mu_);
         offline_reason_.clear();
     }
+    // The fence quarantine for this card is lifted here and ONLY here: a
+    // context seen dying latches the guard's per-device poison, and the
+    // recovery probe that brought us back Online is the one proof the new
+    // context is healthy. Without this a recovered card parked one event per
+    // module release for the process life (round-7/8 audits).
+    foxburrow::unpoison_device(cuda_index());
     if (prev != Power::Online && bus_) {
         for (int lane : lane_indices_) bus_->publish(GpuOnline{lane});
     }

@@ -331,7 +331,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
         // no eviction could return (PyTorch's caching host allocator never
         // releases a segment). Four slabs per checkpoint instead of 2,515
         // pins, and dropping the bag now actually frees the RAM.
-        std::unordered_map<const Weights*, std::size_t> per_bucket;
+        std::unordered_map<Weights*, std::size_t> per_bucket;
         for (const std::string& k : keys_snapshot) {
             Weights* bucket = route_tensor(k, *out.unet, *out.clip_l, *out.clip_g,
                                            out.vae ? out.vae.get() : nullptr).first;
@@ -347,8 +347,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
             master_bytes += nb;
             per_bucket[bucket] += nb + 256;   // + per-tensor alignment slack
         }
-        for (auto& [bucket, want] : per_bucket)
-            const_cast<Weights*>(bucket)->reserve_pinned(want);
+        for (auto& [bucket, want] : per_bucket) bucket->reserve_pinned(want);
     }
     // materialise_threads is INI-tunable and used verbatim when > 0. A steer
     // binds every worker to ONE node's CPUs for the materialise, so an operator

@@ -638,7 +638,20 @@ std::size_t h3_measured_keep_bytes(bool fp4_cores, std::size_t card_bytes) {
             (packed > blocks_b ? packed - blocks_b : 0) + per_block * 2;
         const std::size_t dit_term =
             (card_bytes > 0 && resident_dit >= card_bytes) ? streamed_dit : resident_dit;
-        const std::size_t te_term   = h3_text_resident_bytes(torch::Device(torch::kCUDA, 0));
+        // The encoder term depends on the CARD (h3_stream_text_for reads its
+        // budget): size it against a card of the class being measured, not
+        // cuda:0 -- the memo is per card class, and cuda:0's verdict was being
+        // handed to every other card's keep-reserve.
+        torch::Device te_dev(torch::kCUDA, 0);
+        if (card_bytes > 0 && Gpus::initialised()) {
+            auto& gpus = Gpus::instance();
+            for (std::size_t c = 0; c < gpus.card_count(); ++c)
+                if (gpus.card(static_cast<int>(c)).arena_total_vram() == card_bytes) {
+                    te_dev = torch::Device(torch::kCUDA, gpus.card(static_cast<int>(c)).cuda_index());
+                    break;
+                }
+        }
+        const std::size_t te_term   = h3_text_resident_bytes(te_dev);
         const std::size_t vvae_term =
             SafetensorsFile::open_header(h3_video_vae_path())->sum_bytes_with_prefix("");
         const std::size_t avae_term =
@@ -1050,7 +1063,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         // blocks stream (h3_vdn_resident_bytes: sized from the files' headers).
         const std::size_t vdn_w = runtime_tuning().h3_vdn
             ? foxburrow::h3_vdn_resident_bytes(g_h3_dir / runtime_tuning().h3_vdn_dir,
-                                               runtime_tuning().h3_vdn_fp8_out)
+                                               runtime_tuning().h3_vdn_fp8_out, dtype_, device_)
             : 0;
         std::size_t dit_need = file_bytes + vdn_w + job_act_bytes;
         // The WEIGHT-resident half of that, on its own. The band split is a
@@ -1234,7 +1247,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // card full (401 s in the arena's harvest loop vs 177 s streamed).
                 const std::size_t vdn_w = runtime_tuning().h3_vdn
                     ? foxburrow::h3_vdn_resident_bytes(g_h3_dir / runtime_tuning().h3_vdn_dir,
-                                                       runtime_tuning().h3_vdn_fp8_out)
+                                                       runtime_tuning().h3_vdn_fp8_out, dt, dev)
                     : 0;
                 dcfg.stream_blocks =
                     stream_component(dev, file_b + vdn_w, job_act_bytes, "h3_dit");
@@ -1989,6 +2002,9 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         DenoiseFn den = [&](const torch::Tensor& xin, double sigma) {
             auto v_flat = xin.narrow(1, 0, vn).reshape(vshape);
             auto a_flat = xin.narrow(1, vn, xin.size(1) - vn).reshape(ashape);
+            // Progress + cancel poll, as the main sampler loop reports; without
+            // it an er_sde job showed no sampling progress at all.
+            report_step(step_i, static_cast<int>(sig.size()) - 1);
             fb.step = step_i;
             auto [vv, va] = dit->forward(v_flat, a_flat, cond_rows, text, pack, rope,
                                          sigma, shift_v, shift_a);
@@ -2006,6 +2022,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         x_a = out.narrow(1, vn, out.size(1) - vn).reshape(ashape);
         const double a_sc = shift_v / shift_a;
         if (a_sc != 1.0) x_a = x_a / a_sc;
+        release_dit();   // as the main sampler path does: no live DiT handle past this stage
         return {x_v, x_a};
     }
     //

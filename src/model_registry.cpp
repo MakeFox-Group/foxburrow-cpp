@@ -1093,6 +1093,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         e->path = de.path();
         e->name = de.path().stem().string();
         e->size_bytes = std::filesystem::file_size(de.path(), fec);
+        if (fec) continue;   // vanished / unstat-able mid-scan: skip, don't record size (uintmax_t)-1
         e->mtime_ns = file_mtime_ns(de.path());
         e->kind = hint;  // refined after header inspection
 
@@ -1171,6 +1172,13 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             std::unique_lock lock(mu_);
             const std::string lname = to_lower(e->name);
             by_path_[de.path().string()] = e;
+            // A cache-restored Ready entry never passes through process_entry,
+            // which is where the hash maps were filled -- so after a warm
+            // restart find_by_hash() missed every model. Fill them here too.
+            if (cached_ready) {
+                if (!e->sha256.empty())      by_sha256_[e->sha256] = e;
+                if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
+            }
             if (e->kind == ModelKind::LoRA) {
                 lora_by_lname_[lname] = e;
             } else if (e->kind == ModelKind::SDXLCheckpoint ||

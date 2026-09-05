@@ -551,10 +551,14 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
 }
 
 // ---------------------------------------------------------------------------
-std::size_t h3_vdn_resident_bytes(const std::filesystem::path& dir, bool fp8_out) {
+std::size_t h3_vdn_resident_bytes(const std::filesystem::path& dir, bool fp8_out,
+                                  c10::ScalarType dtype, const torch::Device& device) {
     // Shape arithmetic from the two files' headers: the branch file as stored,
-    // less half of every to_out_linear weight when it is quantised to fp8 at
-    // load, plus the default LoRA (attached as device records).
+    // less half of every to_out_linear weight when it WILL be quantised to fp8
+    // at load -- the same predicate load_h3_vdn applies (fp8_out knob AND bf16
+    // AND fp8 tensor cores on the target card), or the figure drifts ~1.9 GiB
+    // low on a card that keeps the bf16 copy -- plus the default LoRA.
+    const bool halves = fp8_out && dtype == torch::kBFloat16 && sage_fp8_supported(device);
     const auto bpath = dir / "linear_branch" / "model.safetensors";
     const auto apath = dir / "adapters" / "default" / "adapter_model.safetensors";
     const std::string kOut = "to_out_linear.weight";
@@ -562,7 +566,7 @@ std::size_t h3_vdn_resident_bytes(const std::filesystem::path& dir, bool fp8_out
     if (std::filesystem::exists(bpath)) {
         auto h = SafetensorsFile::open_header(bpath);
         n += h->sum_bytes_with_prefix("");
-        if (fp8_out)
+        if (halves)
             for (const auto& k : h->keys())
                 if (k.size() >= kOut.size() && k.compare(k.size() - kOut.size(), kOut.size(), kOut) == 0)
                     n -= h->sum_bytes_with_prefix(k) / 2;

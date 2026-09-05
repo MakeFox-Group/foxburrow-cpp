@@ -644,8 +644,7 @@ Arena::LayoutView Arena::layout_view() const {
     {
         const std::size_t eff =
             st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-        v.admissible = (eff > st.va_live + pending_bytes_
-                          ? eff - st.va_live - pending_bytes_ : 0)
+        v.admissible = (eff > st.va_live ? eff - st.va_live : 0)
                      + std::min(vacant_bytes_, st.vacant_backed);
                        // vacant spans: only what is STILL BACKED (lockstep
                        // with admissible_bytes — the phantom-credit fix)
@@ -1616,6 +1615,27 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
         return false;
     }
     auto& sl = slots_[static_cast<std::size_t>(idx)];
+    // THE SAME RE-CHECK plan_fill MAKES (audit F2), here too: the lock was down
+    // between plan and commit while the caller evicted plan.must_evict, and a
+    // concurrent soft reap can VACATE this slot in that window — unoccupied,
+    // unpinned, not yet in filling_bases_, it passes reap's keep test. A
+    // vacated slot keeps its key and base, so the lookup above still finds
+    // it, and begin_fill + the allocate fast path would H2D straight into
+    // granules a harvest is entitled to unmap mid-copy (torn weights/NaN).
+    if (sl.vacant()) {
+        const Span vsp = sl.span();
+        if (!space_.reclaim_span(vsp)) {
+            spdlog::warn("[fb-slot] commit_fill REFUSED: base {:#x} was vacated in the "
+                         "plan/commit gap and its granules are gone — this fill takes "
+                         "the band path", plan.base);
+            return false;
+        }
+        space_.pin(vsp, VmmSpace::kPinSpan);
+        sl.set_vacant(false);
+        if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
+        spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot re-reclaimed at commit "
+                     "({} MiB)", device_, plan.key, vsp.bytes >> 20);
+    }
     (void)sl.begin_fill(tenant);
     sl.touch(++slot_clock_);        // a fill is a use — seeds the LRU order
     t_filling_key  = plan.key;
@@ -1698,9 +1718,9 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
             // Vacancy keeps VA + mapping + slot; the granule refs drop to
             // idle so REAL cross-layout pressure can still harvest them.
             if (!sl.vacant()) {
-                if (g_settle_span != nullptr)
-                    g_settle_span(device_, sp.base, sp.bytes);
-                Tracer::instance().on_free_range(device_, sp.base, sp.end());
+                // (settle / tracer retirement is announced BELOW, only on the
+                // arms that actually give the span up — the degraded-fence and
+                // idle_span-false arms keep the slot.)
                 // Pin off FIRST or trim could never touch these granules —
                 // an unreclaimable reservation, which the no-reserve rule
                 // forbids. reclaim re-pins on reuse.
@@ -1748,6 +1768,9 @@ std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
                 }
                 if (space_.idle_span(sp, !fence_evs.empty(),
                                      sl.last_tenant())) {
+                    if (g_settle_span != nullptr)
+                        g_settle_span(device_, sp.base, sp.bytes);
+                    Tracer::instance().on_free_range(device_, sp.base, sp.end());
                     if (!fence_evs.empty()) {
                         auto& f = slot_fences_[sp.base];
                         // UNION, never overwrite (audit r4 HIGH): a lingering
@@ -2418,8 +2441,7 @@ std::size_t Arena::would_need(std::size_t bytes) const noexcept {
     const VmmSpace::Stats st = space_.stats();
     const std::size_t effwn =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    const std::size_t have = (effwn > st.va_live + pending_bytes_
-                                 ? effwn - st.va_live - pending_bytes_ : 0)
+    const std::size_t have = (effwn > st.va_live ? effwn - st.va_live : 0)
                            + std::min(vacant_bytes_, st.vacant_backed);
                                               // lockstep with admissible_bytes
                                               // (squeeze + phantom-credit
@@ -3406,8 +3428,7 @@ std::size_t Arena::admissible_from(const VmmSpace::Stats& st) const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     const std::size_t eff_af =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    const std::size_t base_af = eff_af > st.va_live + pending_bytes_
-               ? eff_af - st.va_live - pending_bytes_ : 0;
+    const std::size_t base_af = eff_af > st.va_live ? eff_af - st.va_live : 0;
     return base_af + std::min(vacant_bytes_, st.vacant_backed);
 }
 
@@ -3416,7 +3437,14 @@ std::size_t Arena::admissible_bytes() const noexcept {
     const VmmSpace::Stats st = space_.stats();
     std::lock_guard<std::mutex> lk(mu_);
     // What a NEW allocation can get right now without eviction: the budget
-    // less handed-out spans less frees still parked behind events.
+    // less handed-out spans. Frees parked behind events are NOT subtracted
+    // again: deallocate's defer branch never release_span()s (that happens at
+    // drain, release_immediate_locked_), so a parked block is still inside
+    // va_live. Subtracting pending_bytes_ on top counted it twice — an
+    // under-report by the whole pending_free figure (14,988 MiB on an H3 DiT
+    // load) that made make_room's `admissible >= bytes` break unreachable and
+    // ran the eviction ladder through victims it did not need. Same at the
+    // four sibling sites (layout_view, would_need, admissible_from).
     //
     // NOT BAND-SCOPED, AND THAT IS THE CORRECT ANSWER, not an omission. This
     // is a fungible-BYTE question and the physical budget is one shared
@@ -3447,8 +3475,7 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // reload storm behind it) into an ordinary "not right now" deferral.
     const std::size_t eff =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    const std::size_t base = eff > st.va_live + pending_bytes_
-               ? eff - st.va_live - pending_bytes_ : 0;
+    const std::size_t base = eff > st.va_live ? eff - st.va_live : 0;
     // Vacant slot spans sit inside va_live (VA held) but their granules are
     // idle-committed harvest fodder: a new allocation CAN get them without
     // any eviction-ladder action. Not crediting them would re-freeze the

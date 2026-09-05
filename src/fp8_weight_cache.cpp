@@ -311,7 +311,18 @@ void save_async(const WeightId& id, std::shared_ptr<const Weights> w) {
     // catch(std::exception): an uncaught throw on a detached thread terminates
     // the daemon, which this codebase has already been bitten by once (see the
     // prep threads in scheduler_driver.cpp).
+    // COUNT THE THREAD FROM HERE, not from inside it: drain() waits on
+    // active(), and a thread that had been spawned but not yet reached its
+    // SaveSlot claim was invisible to it, so shutdown could return with a
+    // multi-GB write still in flight.
+    { std::lock_guard<std::mutex> lk(save_mu()); ++active(); }
     std::thread([id, w = std::move(w)]() {
+        struct Uncount {
+            ~Uncount() {
+                { std::lock_guard<std::mutex> lk(save_mu()); --active(); }
+                save_cv().notify_all();
+            }
+        } uncount;
         try { save(id, *w); }
         catch (const std::exception& e) {
             spdlog::warn("[fp8w] background save failed: {}", e.what());

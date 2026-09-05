@@ -130,6 +130,17 @@ inline void utoa(unsigned long v, char* out, std::size_t cap) {
     while (n && i + 1 < cap) out[i++] = tmp[--n];
     out[i] = '\0';
 }
+// Hex, for the fault address: it was printed in DECIMAL under an "0x" prefix,
+// which made the post-mortem's key field read as a different address.
+inline void utoa_hex(unsigned long v, char* out, std::size_t cap) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    char tmp[24]; std::size_t n = 0;
+    if (v == 0) tmp[n++] = '0';
+    while (v && n < sizeof(tmp)) { tmp[n++] = kDigits[v & 0xF]; v >>= 4; }
+    std::size_t i = 0;
+    while (n && i + 1 < cap) out[i++] = tmp[--n];
+    out[i] = '\0';
+}
 
 inline void fatal_signal_handler(int sig, siginfo_t* info, void*) {
     static std::atomic<bool> in_handler{false};
@@ -158,7 +169,7 @@ inline void fatal_signal_handler(int sig, siginfo_t* info, void*) {
             raw(STDERR_FILENO, "  (external kill, NOT a fault in our code)\n");
         } else if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE) {
             raw(STDERR_FILENO, "origin: kernel (genuine fault), address 0x");
-            utoa(reinterpret_cast<unsigned long>(info->si_addr), num, sizeof(num));
+            utoa_hex(reinterpret_cast<unsigned long>(info->si_addr), num, sizeof(num));
             raw(STDERR_FILENO, num);
             raw(STDERR_FILENO, "\n");
         } else {

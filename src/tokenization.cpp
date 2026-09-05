@@ -785,7 +785,12 @@ std::vector<ComposableSubprompt> parse_composable(std::string_view prompt) {
             if (sched_is_number(num, has_dot)) {
                 std::size_t te = colon;
                 while (te > 0 && std::isspace(static_cast<unsigned char>(tr[te - 1]))) --te;
-                res.push_back({tr.substr(0, te), std::stof(num)});
+                // stof throws out_of_range on an absurd literal in user prompt
+                // text (e.g. "1e999"); a bad weight is 1.0, not a failed job.
+                float w = 1.0f;
+                try { w = std::stof(num); } catch (const std::exception&) { w = 1.0f; }
+                if (!std::isfinite(w)) w = 1.0f;
+                res.push_back({tr.substr(0, te), w});
                 continue;
             }
         }
@@ -845,15 +850,17 @@ std::vector<PromptChunk> build_chunks(
                 std::to_string(kMaxPromptChunks * 75) + " tokens)");
     };
 
+    // The comma token id belongs to THIS tokenizer: a function-local static
+    // computed from whichever ClipBPE called first gave every other vocab the
+    // wrong chunk split point.
+    const int32_t comma_id = [&]() {
+        auto v = bpe.encode(",");
+        return v.empty() ? -1 : v.back();
+    }();
     auto add_run = [&](const std::vector<int32_t>& ids, float weight) {
         for (std::size_t k = 0; k < ids.size(); ++k) {
             if (static_cast<int>(cur_tokens.size()) >= kContent) {
-                // Try to find a safe break point — last comma token (4,) in this chunk.
-                // CLIP's vocab id for "," is found by encoding ","; we cache it.
-                static const int32_t comma_id = [&]() {
-                    auto v = bpe.encode(",");
-                    return v.empty() ? -1 : v.back();
-                }();
+                // Try to find a safe break point — last comma token in this chunk.
                 int back_idx = -1;
                 if (comma_id >= 0) {
                     for (int j = static_cast<int>(cur_tokens.size()) - 1; j >= 0; --j) {

@@ -255,6 +255,21 @@ struct Interpreter {
                 };
                 auto size   = to_ints(args[2]);
                 auto stride = to_ints(args[3]);
+                if (size.size() != stride.size()) die("_rebuild_tensor_v2: size/stride rank mismatch");
+                // BOUNDS: offset + the maximal linear index must fit the storage,
+                // or a malformed .pth reads past the buffer instead of failing.
+                {
+                    int64_t maxidx = offset;
+                    int64_t numel = 1;
+                    for (std::size_t i = 0; i < size.size(); ++i) {
+                        if (size[i] < 0 || stride[i] < 0) die("_rebuild_tensor_v2: negative size/stride");
+                        numel *= size[i];
+                        if (size[i] > 0) maxidx += (size[i] - 1) * stride[i];
+                    }
+                    if (offset < 0 || (numel > 0 && maxidx + 1 > storage_tensor.numel()))
+                        die("_rebuild_tensor_v2: view exceeds storage (" + std::to_string(maxidx + 1)
+                            + " > " + std::to_string(storage_tensor.numel()) + " elements)");
+                }
                 auto opts = storage_tensor.options();
                 auto t = at::empty({0}, opts).set_(
                     storage_tensor.storage(),

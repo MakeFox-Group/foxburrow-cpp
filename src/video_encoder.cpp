@@ -1503,9 +1503,12 @@ void VideoEncoderSession::Impl::mux_audio() {
         in_args.numInSamples = -1;      // flush
         AACENC_OutArgs out_args{};
         const AACENC_ERROR rc = aacEncEncode(enc, &in_desc, &out_desc, &in_args, &out_args);
-        if (rc == AACENC_ENCODE_EOF || out_args.numOutBytes <= 0) break;
-        if (rc != AACENC_OK)
+        // Error FIRST: with the break test ahead of it, a genuine encode
+        // failure (numOutBytes == 0) read as end-of-stream and silently
+        // truncated the audio track.
+        if (rc != AACENC_OK && rc != AACENC_ENCODE_EOF)
             throw std::runtime_error("video_encoder: aacEncEncode(flush) failed");
+        if (rc == AACENC_ENCODE_EOF || out_args.numOutBytes <= 0) break;
         muxer->write_audio(out.data(), out_args.numOutBytes,
                            static_cast<unsigned>(frame_samples));
     }

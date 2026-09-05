@@ -2898,7 +2898,9 @@ public:
     std::size_t expected_vram_cost(const Gpu& g) const override {
         // The override travels on the request, so the cost has to be asked for
         // the encoder THIS job named -- see h3_text_resident_bytes.
-        auto gj = generate_job_for(*this);
+        // Look the job up directly: generate_job_for THROWS when the parent has
+        // left the queue, and a cost query must not throw into the scheduler.
+        auto gj = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job(job_id()));
         return foxburrow::h3_text_resident_bytes(
             g.device(), gj ? params_copy_for(*gj).text_encoder_override : std::string());
     }

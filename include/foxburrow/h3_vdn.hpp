@@ -204,7 +204,8 @@ class MinimaxH3DiTImpl;
 // Bytes the branch will hold on the card once loaded (branch weights, with
 // to_out_linear at fp8 when fp8_out, plus the default LoRA), from the files'
 // headers -- for the resident/stream fit, which must count them as weights.
-std::size_t h3_vdn_resident_bytes(const std::filesystem::path& dir, bool fp8_out);
+std::size_t h3_vdn_resident_bytes(const std::filesystem::path& dir, bool fp8_out,
+                                  c10::ScalarType dtype, const torch::Device& device);
 
 int load_h3_vdn(MinimaxH3DiTImpl& dit, const std::filesystem::path& dir,
                 torch::Device device, c10::ScalarType dtype);

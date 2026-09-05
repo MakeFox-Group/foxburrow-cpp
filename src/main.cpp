@@ -1039,6 +1039,7 @@ int main(int argc, char** argv) {
             rt.h3_vdn_min_frames            = ini.minimax_h3.vdn_min_frames;
             rt.ltx_sage                     = ini.ltx.sage;
             rt.ltx_eta                      = ini.ltx.eta;
+            rt.ltx_audio                    = ini.ltx.audio;
             rt.ltx_fbcache                  = ini.ltx.fbcache;
             rt.ltx_fbcache_threshold        = ini.ltx.fbcache_threshold;
             rt.ltx_fbcache_warmup           = ini.ltx.fbcache_warmup;
@@ -2020,7 +2021,9 @@ int main(int argc, char** argv) {
                              "(free {} MiB)",
                              reserve >> 20, smallest_total >> 20, smallest_free >> 20);
             } else {
-                const int pct = 30;
+                // [defaults] fb_arena_pct -- documented and parsed, but this path
+                // had a hardcoded 30 and never read it.
+                const int pct = std::clamp(ini.defaults.fb_arena_pct, 1, 100);
                 arena_bytes = (smallest_free / 100) * static_cast<std::size_t>(pct);
                 arena_bytes &= ~((std::size_t(256) << 20) - 1);
                 spdlog::info("[fb-carve] auto-size: smallest free {} MiB x {}% => {} MiB/card "

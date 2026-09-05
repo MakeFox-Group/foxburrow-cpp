@@ -1076,20 +1076,23 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.batch_max             = get_or<int>(*s, "batch_max",             c.defaults.batch_max);
         c.defaults.vae_tile_batch        = get_or<int>(*s, "vae_tile_batch",        c.defaults.vae_tile_batch);
         c.defaults.ltx_tiled_decode      = get_or<bool>(*s, "ltx_tiled_decode",  c.defaults.ltx_tiled_decode);
+        // RETIRED [defaults] VRAM knobs: parsed into fields nothing read, which
+        // is the silent-default failure this parser exists to prevent (main.cpp
+        // states the parser rejects them). Fail loudly and name the removal.
+        for (const char* dead : {"vram_safety_margin_mib", "vram_fence_floor_mib",
+                                 "vram_admission_mode", "vram_admission_defer", "vram_max_defers"}) {
+            if (s->find(dead) != s->end())
+                throw std::runtime_error(
+                    std::string("config: [defaults] ") + dead + " is RETIRED — the arena "
+                    "allocator replaced the ledger/admission machinery it tuned. Remove this key.");
+        }
         c.defaults.max_parallel          = parse_max_parallel(*s, "defaults");
         c.defaults.upscale_tile_batch    = get_or<int>(*s, "upscale_tile_batch",    c.defaults.upscale_tile_batch);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
-        c.defaults.vram_safety_margin_mib = get_or<int>(*s, "vram_safety_margin_mib", c.defaults.vram_safety_margin_mib);
         c.defaults.vram_prewarm     = get_or<bool>(*s, "vram_prewarm",     c.defaults.vram_prewarm);
         c.defaults.vram_prewarm_fp8 = get_or<bool>(*s, "vram_prewarm_fp8", c.defaults.vram_prewarm_fp8);
-        c.defaults.vram_fence_floor_mib = get_or<int>(*s, "vram_fence_floor_mib", c.defaults.vram_fence_floor_mib);
         c.defaults.vram_emptycache_min_reclaim_mib = get_or<int>(*s, "vram_emptycache_min_reclaim_mib", c.defaults.vram_emptycache_min_reclaim_mib);
-        c.defaults.vram_admission_mode = get_or<std::string>(*s, "vram_admission_mode", c.defaults.vram_admission_mode);
-        if (c.defaults.vram_admission_mode != "physical" && c.defaults.vram_admission_mode != "reuse")
-            throw std::runtime_error("vram_admission_mode must be 'physical' or 'reuse'");
         c.defaults.vram_admission_reject = get_or<bool>(*s, "vram_admission_reject", c.defaults.vram_admission_reject);
-        c.defaults.vram_admission_defer  = get_or<bool>(*s, "vram_admission_defer",  c.defaults.vram_admission_defer);
-        c.defaults.vram_max_defers = get_or<int>(*s, "vram_max_defers", c.defaults.vram_max_defers);
         c.defaults.vram_prefetch_reserve_mib = get_or<int>(*s, "vram_prefetch_reserve_mib", c.defaults.vram_prefetch_reserve_mib);
         c.defaults.defrag_fragmentation_threshold =
             get_or<double>(*s, "defrag_fragmentation_threshold", c.defaults.defrag_fragmentation_threshold);
@@ -1232,6 +1235,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.ltx.cuda_graph = get_or<bool>(*s, "cuda_graph", c.ltx.cuda_graph);
         c.ltx.sage       = get_or<bool>(*s, "sage", c.ltx.sage);
         c.ltx.eta              = get_or<double>(*s, "eta", c.ltx.eta);
+        c.ltx.audio            = get_or<bool>(*s, "audio", c.ltx.audio);
         c.ltx.sched_base_shift = get_or<double>(*s, "sched_base_shift", c.ltx.sched_base_shift);
         c.ltx.sched_max_shift  = get_or<double>(*s, "sched_max_shift",  c.ltx.sched_max_shift);
         c.ltx.sched_terminal   = get_or<double>(*s, "sched_terminal",   c.ltx.sched_terminal);
@@ -1457,6 +1461,12 @@ std::vector<std::string> trigger_reload() {
         h = g_reload_handler;
     }
     if (!h) return {};
+    // SERIALISE the handler itself (its own mutex, not g_reload_mu, so a
+    // register during a reload cannot deadlock): the header's contract says
+    // the reload runs under a lock, and two concurrent /admin/reload_config
+    // requests were running it in parallel against the same live objects.
+    static std::mutex run_mu;
+    std::lock_guard run_lk(run_mu);
     return h();
 }
 

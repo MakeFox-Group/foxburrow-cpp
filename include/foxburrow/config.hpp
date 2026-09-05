@@ -315,7 +315,6 @@ struct DefaultsConfig {
     // is the backstop that makes an allocator OOM mean "genuinely full" rather
     // than "the driver got there first". Plan §Budget: "safety needs a real
     // default".
-    int vram_safety_margin_mib = 256;
     // Startup VRAM pre-warm. Before the budget anchor is measured, run a tiny
     // mm + conv2d per device so the one-time, off-pool cuBLAS/cuDNN HANDLE
     // scratch (which a direct cudaMalloc inside the library reserves, invisible
@@ -332,21 +331,17 @@ struct DefaultsConfig {
     // Off-pool cushion per concurrent admitter, scaled ×max(1,inflight) at use:
     // covers cuBLAS/cuDNN handle scratch a just-admitted stage allocates before
     // the next admission can observe it.
-    int  vram_fence_floor_mib = 192;
     // STEP-1 self-reclaim gate: skip emptyCache when cached-free is below this
     // (anti-churn — don't churn the allocator for a trivial reclaim).
     int  vram_emptycache_min_reclaim_mib = 64;
     // Master A/B: "physical" = the Honest-Floor gate; "reuse" = legacy LIVE
     // commit-and-pray (rollback only). Validated at parse.
-    std::string vram_admission_mode = "physical";
     // Enable REJECT (structural: a stage that cannot fit even on a fully idle
     // card → the scheduler reroutes the job). false = best-effort commit.
     bool vram_admission_reject = true;
     // Enable DEFER (transient contention: re-queue the stage at placement time,
     // woken by a ReservationReleased event). false = best-effort commit.
-    bool vram_admission_defer  = true;
     // Defer attempts before a deferred stage escalates to REJECT (livelock bound).
-    int  vram_max_defers = 3;
     // Headroom the Z-Image DiT block-prefetcher leaves free (replaces the old
     // hardcoded 1536 MiB; available_bytes() is now foreign-aware so 512 suffices).
     int  vram_prefetch_reserve_mib = 512;
@@ -868,6 +863,8 @@ struct LtxConfig {
     // the dev checkpoint uses plain euler_ancestral at ComfyUI's default eta=1,
     // and running it at 0 silently removes noise the model was trained to expect.
     double eta = 0.0;
+    // [ltx] audio — run the audio branch. Default on.
+    bool audio = true;
 
     double sched_base_shift = 0.95;
     double sched_max_shift  = 2.05;

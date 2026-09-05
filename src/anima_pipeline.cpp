@@ -1017,8 +1017,10 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
                         torch::nn::functional::InterpolateFuncOptions()
                             .size(std::vector<int64_t>{Hlat, Wlat})
                             .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(z0.dtype());
-        auto seed = (req.inpaint_fill == 2) ? torch::randn_like(z0)    // latent noise
-                                            : torch::zeros_like(z0);   // latent nothing
+        // Latent noise from the JOB's generator, not the process-global one:
+        // randn_like raced concurrent jobs and broke seed reproducibility.
+        auto seed = (req.inpaint_fill == 2) ? at::randn(z0.sizes(), gen, z0.options())   // latent noise
+                                            : torch::zeros_like(z0);                        // latent nothing
         z0 = z0 * (1.0 - latm) + seed * latm;
     }
 

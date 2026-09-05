@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <mutex>
+#include <thread>
+#include <unistd.h>
 
 namespace foxburrow::fp8 {
 
@@ -162,7 +165,10 @@ void calib_save(const CalibId& id, const std::string& layout_digest,
     const auto p   = file_for(dir, id, layout_digest);
     // Write to a temp and rename, so a crash mid-write cannot leave a short file that
     // the loader would have to be clever about.
-    const auto tmp = p.string() + ".tmp";
+    // Unique per writer: two lanes calibrating the same key at once wrote the
+    // same "<file>.tmp" and renamed an interleaved file into place.
+    const auto tmp = p.string() + ".tmp." + std::to_string(::getpid()) + "."
+                   + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) {

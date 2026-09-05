@@ -444,6 +444,12 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
     if (need == 0) return;
     Gpu& card = Gpus::instance().card(dev.index());
     if (!card.has_residency()) return;
+    // `active` / `soft_active` are NOT a protection: this is a feasibility
+    // check only (can_ever_fit below); nothing here reserves, evicts or pins.
+    // What protects a stage's components during its run is the pin the stage
+    // itself takes (Gpu::pin / ltx_active) -- see stage_dit_sample and
+    // stage_connect. The keep sets are accepted so call sites read the same
+    // as H3's h3_ensure_vram, and for nothing else.
     (void)active; (void)soft_active;
 
     // Three interlocking workarounds lived here, and the middle one names its
@@ -593,12 +599,10 @@ bool ltx_cfg_enabled(const GenerateParams& req) {
     return req.cfg_scale > 1.0f && !req.negative_prompt.empty();
 }
 
-// Audio branch toggle. Default ON.
-bool ltx_audio_enabled() {
-    if (const char* e = std::getenv("FOXBURROW_LTX_AUDIO"))
-        return !(e[0] == '0' && e[1] == '\0');
-    return true;
-}
+// Audio branch toggle: [ltx] audio (default ON). Was an env var, which the
+// startup tripwire refuses (no env-var tunables) -- so it could only prevent
+// the daemon from starting, never turn the branch off.
+bool ltx_audio_enabled() { return runtime_tuning().ltx_audio; }
 
 LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
     Geometry g;
@@ -1577,7 +1581,7 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     // cover the forwards -- taking it afterwards protects nothing, which is
     // exactly the mistake this stage already made by having no pin at all.
     auto conn  = load_conn();   // strong ref for the stage — see stage_dit_sample
-    auto& aconn = load_audio_conn();
+    auto aconn = load_audio_conn();   // COPY, not a reference: unload_conn() nulls the member at stage end
     const auto _pin = Gpus::instance().card(device_.index())
                           .pin(ltx_active({conn_token_, aconn_token_}));
     // EXCLUSIVE across both connector forwards — shared per-card copies.

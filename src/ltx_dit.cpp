@@ -802,15 +802,11 @@ std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
                           cfg_.dim, cfg_.num_heads, 10000.0, dev, dt);
 }
 
-// FOXBURROW_LTX_PREFETCH=N overrides the configured depth at runtime, so the
-// overlap can be re-measured on different hardware without a rebuild.
-static int ltx_prefetch_depth(int cfg) {
-    if (const char* e = std::getenv("FOXBURROW_LTX_PREFETCH")) {
-        const int v = std::atoi(e);
-        if (v >= 0) return v;
-    }
-    return cfg;
-}
+// The configured depth ([ltx] prefetch_depth). The FOXBURROW_LTX_PREFETCH
+// env override that used to live here was dead: the startup tripwire aborts
+// the daemon on any FOXBURROW_* variable (no env-var tunables), so the only
+// thing setting it could do was refuse to start.
+static int ltx_prefetch_depth(int cfg) { return cfg; }
 
 torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
                                   double sigma, const torch::Tensor& pos, double frame_rate,

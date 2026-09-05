@@ -665,6 +665,8 @@ void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
     // -- has to describe the same configuration or the cache key describes a
     // model that was never quantised.
     const auto at_ = foxburrow::runtime_tuning().anima;
+    fp8_pol_protect_ffn_down_ = at_.fp8_protect_ffn_down;   // snapshot for finalize_fp8_calibration
+    fp8_pol_per_channel_      = at_.fp8_per_channel;
     auto layers = fp8_layers(at_.fp8_protect_ffn_down);
     std::vector<float> scales;
     {
@@ -717,11 +719,11 @@ void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
 
 void AnimaDiTImpl::finalize_fp8_calibration() {
     if (!fp8_active_ || !fp8_needs_calib_) return;
-    // One snapshot for the layer list AND the layout digest below -- see
-    // quantize_fp8. A live reload between the two would have this function
-    // saving N scales under a digest that names a different N.
-    const auto at_ = foxburrow::runtime_tuning().anima;
-    auto layers = fp8_layers(at_.fp8_protect_ffn_down);
+    // The policy THIS instance was quantised under (snapshotted in
+    // quantize_fp8), not runtime_tuning() again: a live reload between the two
+    // would have this function saving N scales under a digest naming a
+    // different N.
+    auto layers = fp8_layers(fp8_pol_protect_ffn_down_);
     std::vector<float> scales; scales.reserve(layers.size());
     for (auto* l : layers) scales.push_back(l->finalize_fp8_calibration());
     {
@@ -733,9 +735,12 @@ void AnimaDiTImpl::finalize_fp8_calibration() {
     // a one-run problem instead of becoming a permanent, restart-surviving one.
     if (!fp8_payload_.empty()) {
         const auto names = anima_layer_names(static_cast<int>(blocks->size()),
-                                             at_.fp8_protect_ffn_down);
+                                             fp8_pol_protect_ffn_down_);
+        foxburrow::AnimaTuning pol{};   // only the two policy fields feed the fingerprint
+        pol.fp8_per_channel      = fp8_pol_per_channel_;
+        pol.fp8_protect_ffn_down = fp8_pol_protect_ffn_down_;
         const foxburrow::fp8::CalibId id{fp8_payload_, /*variant=*/"", fp8_arch_,
-                                         anima_calib_policy(at_)};
+                                         anima_calib_policy(pol)};
         foxburrow::fp8::calib_save(id, foxburrow::fp8::layout_digest_of(names), scales);
     }
     fp8_needs_calib_ = false;

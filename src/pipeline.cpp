@@ -585,6 +585,13 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     SDXLPipeline::HandleScope _handles{&mgr};
     GenerateParams req = req_in;  // local copy we may patch with auto-detected defaults
     const bool resume_mode = (resume_base_image != nullptr);
+    // Resume + a LATENT hires upscaler has no x_final to interpolate (the base
+    // pass was not run here); generate_hires_pre rejects the same combination.
+    if (resume_mode && req.hires_upscale > 1.001f
+        && (req.hires_upscaler.empty() || req.hires_upscaler == "latent")
+        && !(hires_resume && hires_resume->valid()))
+        throw std::invalid_argument(
+            "resume mode requires a pixel-space hires upscaler (latent upscale needs the base latent)");
 
     // GPU-SPLIT GUARD over the shared UNet device copy, held for this whole
     // generate. The UNet is a content-keyed master, so every lane on this card

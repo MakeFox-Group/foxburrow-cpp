@@ -666,22 +666,9 @@ torch::Tensor ZBlockImpl::forward(const torch::Tensor& x,
                                   const torch::Tensor& adaln_input,
                                   const torch::Tensor& attn_mask)
 {
-    static std::atomic<int> trace_id{0};
-    const int my_trace = trace_id.fetch_add(1);
-    // Log first noise_refiner block (id 2) and a few main layers (id 4, 10, 25, 33).
-    auto is_traced = [my_trace]() {
-        return my_trace == 2 || my_trace == 4 || my_trace == 10 ||
-               my_trace == 20 || my_trace == 30 || my_trace == 33;
-    };
-    auto log = [&](const char* label, const torch::Tensor& t) {
-        if (!is_traced()) return;
-        auto t32 = t.to(torch::kFloat32);
-        spdlog::info("    trace[{}] {}: mean={:.3f} std={:.3f} min={:.3f} max={:.3f}",
-                     my_trace, label,
-                     t32.mean().item<float>(), t32.std().item<float>(),
-                     t32.min().item<float>(), t32.max().item<float>());
-    };
-
+    // (The per-block statistics trace that lived here keyed on a process-wide
+    // counter, so it fired only during the first ~34 block forwards of the
+    // daemon's life and named ids it never checked. Removed.)
     if (modulation_) {
         // CRITICAL: Block's adaLN_modulation = Sequential(Linear) — NO SiLU.
         // (The safetensors key `layers.X.adaLN_modulation.0.weight` confirms
@@ -693,26 +680,16 @@ torch::Tensor ZBlockImpl::forward(const torch::Tensor& x,
         auto gate_msa  = torch::tanh(chunks[1]);
         auto scale_mlp = 1.0 + chunks[2];
         auto gate_mlp  = torch::tanh(chunks[3]);
-        log("x_in",       x);
-        log("scale_msa",  scale_msa);
-        log("gate_msa",   gate_msa);
 
         auto pre_attn  = attention_norm1->forward(x);
-        log("pre_attn_norm1", pre_attn);
         auto attn_in   = pre_attn * scale_msa;
-        log("attn_in_scaled", attn_in);
         auto attn_out  = attention->forward(attn_in, cos, sin, attn_mask);
-        log("attn_out", attn_out);
         auto post_an2  = attention_norm2->forward(attn_out);
-        log("attn_post_norm2", post_an2);
         auto h = x + gate_msa * post_an2;
-        log("h_after_attn", h);
 
         auto ffn_in   = ffn_norm1->forward(h) * scale_mlp;
         auto ffn_out  = feed_forward->forward(ffn_in);
-        log("ffn_out", ffn_out);
         h = h + gate_mlp * ffn_norm2->forward(ffn_out);
-        log("h_final", h);
         return h;
     } else {
         auto attn_out = attention->forward(attention_norm1->forward(x), cos, sin, attn_mask);

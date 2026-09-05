@@ -1616,10 +1616,15 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // their by-name row is the copy the getter will return, and their guard
     // branch below is non-fatal -- so this only turns a logged re-acquire into
     // a silent hit. Resolved by the same tenant naming each getter registers.
+    // Baked checkpoints register their encoders/VAE under baked_label(label_,
+    // sig), exactly as the UNet does above -- the bare label_ never matched
+    // them, so the by-name pin was a silent miss for every baked stack.
+    const std::string comp_label = (sdxl_ckpt_ && !sdxl_ckpt_->baked_lora_sig.empty())
+        ? baked_label(label_, sdxl_ckpt_->baked_lora_sig) : label_;
     auto pin_by_name = [&](ComponentKind k, TenantId tok, const char* subkind) -> TenantId {
         if (keep.count(k) == 0) return kNoTenant;
         const TenantId by_name = residency_of(device_.index())
-            .token_for_tenant(component_tenant(label_, subkind));
+            .token_for_tenant(component_tenant(comp_label, subkind));
         if (by_name != kNoTenant && by_name != tok) hard_active.insert(by_name);
         return by_name;
     };

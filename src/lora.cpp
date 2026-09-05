@@ -1350,7 +1350,7 @@ int bake_module_inplace(
             }
             const double fmax = st == torch::kHalf ? 65504.0
                               : st == torch::kBFloat16 ? 3.3895313892515355e38
-                              : std::numeric_limits<double>::max();
+                              : static_cast<double>(std::numeric_limits<float>::max());   // fp32 params: double::max made the clamp a no-op
             p.value().nan_to_num_(0.0, fmax, -fmax);
             spdlog::warn("[bake] in-place: tensor '{}' overflowed — clamped to ±{:.5g}", p.key(), fmax);
         }

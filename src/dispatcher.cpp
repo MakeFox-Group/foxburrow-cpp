@@ -2609,8 +2609,10 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap,
     std::size_t n = 0;
     for (const auto& [dev, lanes] : per_card) {
         std::size_t allowed = lanes;
-        if (dev >= 0 && dev < static_cast<int>(Gpus::instance().lane_count())) {
-            auto& card = Gpus::instance().lane(dev).card();
+        // dev is a CUDA ORDINAL (w->device.index()), so index the CARD table,
+        // not the lane table: on a split-lane card lane(dev) is a different card.
+        if (dev >= 0 && dev < static_cast<int>(Gpus::instance().card_count())) {
+            auto& card = Gpus::instance().card(dev);
             const int lim = card.max_parallel_for(fam_key);
             // <0 = uncapped (no entry); 0 = disabled here. Never raise the count
             // above the lanes that actually exist.
@@ -3338,6 +3340,9 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     for (const auto& op : known_op_tags()) {
         for (const auto& w : workers_) {
             if (!is_alive(w)) continue;
+            // gpu_mu: the registry-settle writer rewrites w->gpu's derived
+            // capability lists; reading them unlocked here was a data race.
+            std::shared_lock<std::shared_mutex> glk(w->gpu_mu);
             if (gpu_allows_op(w->gpu, op)) {
                 ad.ops_available.insert(op);
                 break;

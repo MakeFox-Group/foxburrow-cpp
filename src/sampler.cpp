@@ -557,6 +557,7 @@ torch::Tensor sample_er_sde_rf(
 
     torch::Tensor old_denoised, old_denoised_d;
     for (int64_t i = 0; i < N; ++i) {
+        report_step(static_cast<int>(i), static_cast<int>(N));   // progress + cancel poll, like every other sampler
         auto denoised = denoise(x, s[i]);
         const int stage_used = std::min<int>(max_stage, static_cast<int>(i) + 1);
         if (s[i + 1] == 0.0) { x = denoised; old_denoised = denoised; continue; }

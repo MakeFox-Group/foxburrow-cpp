@@ -3385,6 +3385,8 @@ void VmmSpace::register_vacate_guard_locked_(std::uintptr_t base,
     prune_vacate_guards_locked_(now);
     const std::uintptr_t lo = base & ~(gran_ - 1);
     const std::uintptr_t hi = align_up_(base + bytes, gran_);
+    // Registered covers only ever union upward, so the running max is exact.
+    vacate_guard_max_bytes_ = std::max<std::size_t>(vacate_guard_max_bytes_, hi - lo);
     auto& g = vacate_guards_[base];
     // A re-vacate of a base whose old record lingers: fold, keeping the
     // fenced count honest (a still-fenced old record stays one fenced unit).
@@ -3479,9 +3481,15 @@ bool VmmSpace::vacate_fence_blocks_locked_(std::uintptr_t va) const noexcept {
         const VacateGuard& g = it->second;
         if (g.fenced && va >= g.lo && va < g.hi) return true;
     }
+    // BOUNDED WALK: a guard's key is its lo, so a guard starting more than the
+    // largest cover ever registered below va cannot reach va. Without this
+    // bound every NON-blocked granule (the common case) paid the full
+    // descending walk, once per candidate granule inside harvest_idle_locked_
+    // -- O(granules x guards) under mu_, worst exactly in model-switch storms.
     for (auto it = vacate_guards_.upper_bound(va);
          it != vacate_guards_.begin(); ) {
         --it;
+        if (it->first + vacate_guard_max_bytes_ <= va) break;
         const VacateGuard& g = it->second;
         if (g.fenced && va >= g.lo && va < g.hi) return true;
     }
@@ -3813,6 +3821,7 @@ void VmmSpace::abandon() noexcept {
     // fence protects nothing and a lingering audit record describes VAs the
     // space no longer owns.
     vacate_guards_.clear();
+    vacate_guard_max_bytes_ = 0;
     fenced_guard_count_ = 0;
     refresh_guard_bounds_locked_();
     // ZEROED BESIDE THE MAP IT COUNTS, like harvest_inflight_ above. Clearing

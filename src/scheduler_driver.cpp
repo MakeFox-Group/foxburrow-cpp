@@ -557,6 +557,19 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         }
     }
 
+    // ONE HOME HOLDS THE CHARGE. This gate is re-invoked up to three times per
+    // accept (the policy-refusal loop, the post-torch re-accept, the final
+    // check), and a re-accept can land on a different card; committing again
+    // without releasing the earlier home charged the job on two cards for its
+    // whole life. Release any other card's entry before this one commits.
+    {
+        auto& gpus = foxburrow::Gpus::instance();
+        for (std::size_t l = 0; l < gpus.lane_count(); ++l) {
+            auto& c = gpus.lane(static_cast<int>(l)).card();
+            if (c.cuda_index() == card.cuda_index()) continue;
+            if (c.job_committed(pj->id())) c.release_job(pj->id());
+        }
+    }
     card.commit_job(pj->id(), 0, fam, model);
     return true;
 }

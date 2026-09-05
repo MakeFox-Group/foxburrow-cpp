@@ -1284,6 +1284,11 @@ private:
     static constexpr std::int64_t kVacateAuditWindowMs = 30'000;
     std::map<std::uintptr_t, VacateGuard> vacate_guards_;   // guarded by mu_
     std::size_t fenced_guard_count_ = 0;                    // guarded by mu_
+    // Largest (hi - lo) any guard has ever had while the map is non-empty:
+    // bounds vacate_fence_blocks_locked_'s descending walk (a guard whose key
+    // is further below va than this cannot cover va). Reset when the map
+    // empties. Guarded by mu_.
+    std::size_t vacate_guard_max_bytes_ = 0;
     // Scratch for stats()'s fenced-cover merge (see the idle_fenced pass).
     // A member, not a local, so the merge takes no allocator round-trip
     // under mu_: stats() runs once per candidate on make_room's eviction

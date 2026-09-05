@@ -358,6 +358,14 @@ void GpuRunner::loop() {
             } else {
                 spdlog::info("[gpu-{}] job {} went terminal before run-start "
                              "— skipping", lane_.index(), (*jp)->id());
+                // ACTUALLY skip it -- the Stage branch below does, this one
+                // logged "skipping" and then ran the terminal job anyway.
+                // Same teardown as the loop tail so the card is not left Busy.
+                lane_.clear_active_model();
+                clear_stage_load_context();
+                foxburrow::set_current_stage_ctx(nullptr);
+                lane_.set_ready();
+                continue;
             }
         } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
             // Same hazard as the Job branch above: a cancel or a stall-reap can
@@ -1181,8 +1189,15 @@ void GpuRunner::loop() {
                 // unnamed rollup, arena bands, stock, driver — so "that VAE
                 // was 30 GB?!" is readable at the failure, not reconstructed
                 // afterwards. Rate-limited inside.
-                foxburrow::log_vram_inventory(lane_.card().device().index(),
-                                              "stage OOM");
+                // In its own net: this runs INSIDE the OOM catch, before the
+                // protective try further down, and a sticky-context throw from
+                // the inventory probe escaped loop() and killed the runner thread.
+                try {
+                    foxburrow::log_vram_inventory(lane_.card().device().index(),
+                                                  "stage OOM");
+                } catch (const std::exception& e) {
+                    spdlog::warn("[gpu] OOM inventory probe threw — skipped: {}", e.what());
+                } catch (...) {}
                 // VIDEO PREEMPTION (arm/grace/destroy) is DELETED: under the
                 // card-state machine a video stage has no image peers to
                 // preempt — its card drained before it was accepted. A video
@@ -1224,6 +1239,11 @@ void GpuRunner::loop() {
                     // subkind, label) when it does not, so it cannot be defeated
                     // by a family that names its components differently from the
                     // model the request asked for.
+                    // The protective try opens HERE, not after the keep-set
+                    // build: tokens_for / keep_set / residency_snapshot are
+                    // themselves throw sites (sticky context), and a throw from
+                    // them sat outside the net and escaped loop().
+                    try {
                     std::unordered_set<TenantId> keep;
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                         for (auto t : lane_.card().tokens_for((*sp)->keep_set(lane_.card())))
@@ -1261,7 +1281,7 @@ void GpuRunner::loop() {
                     // (registry unloads + emptyCache, i.e. cudaFree) is exactly where
                     // a sticky context reports itself. Recovery failing must degrade
                     // to "could not free anything", never to killing the daemon.
-                    try {
+                    // (The try that guards all of this opened above the keep-set build.)
                         lane_.card().log_breakdown("OOM-pre-teardown");
                         // Retire every unpinned tenant. This is what
                         // hard_teardown did, minus the part that made it

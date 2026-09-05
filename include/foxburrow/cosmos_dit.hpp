@@ -271,6 +271,12 @@ struct AnimaDiTImpl : torch::nn::Module {
     // fp8 calibration state.
     bool fp8_active_ = false;         // fp8 GEMM enabled on this instance
     bool fp8_needs_calib_ = false;    // first gen still calibrating (store had no scales)
+    // The [anima] fp8 policy THIS instance was quantised under. finalize reads
+    // these, never runtime_tuning() again: a live reload between quantize and
+    // finalize would otherwise persist N scales under a digest naming a
+    // different layer list.
+    bool fp8_pol_protect_ffn_down_ = false;
+    bool fp8_pol_per_channel_ = false;
     std::string fp8_payload_;         // model content hash (persistent-store key)
     int  fp8_arch_ = 0;               // compute capability (per-arch store key)
     // Ordered big-linear list. `protect_down` is passed IN rather than read from

@@ -75,7 +75,10 @@ sage_attn_impl(const torch::Tensor& q_in, const torch::Tensor& k_in,
         }
         if (!want_lse)
             return {at::scaled_dot_product_attention(
-                        q_in, k_in, v_in, /*attn_mask=*/{}, /*dropout_p=*/0.0, is_causal),
+                        q_in, k_in, v_in, /*attn_mask=*/{}, /*dropout_p=*/0.0, is_causal,
+                        // honour the caller's scale on the fallback too (the LSE
+                        // branch below already did; this one silently dropped it)
+                        sm_scale_in > 0.0 ? std::optional<double>(sm_scale_in) : std::nullopt),
                     torch::Tensor{}};
         // The flash kernel exposes its logsumexp (natural log, [B,H,L] fp32).
         auto r = at::_scaled_dot_product_flash_attention(

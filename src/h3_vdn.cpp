@@ -361,20 +361,23 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
         return vdnk::dwconv5x5_nhwc(tokens.reshape({Fi, gh, gw, C}), sp_w.view({C, 25}))
                    .view({Fi, L, C});                                              // [Fi,L,C]
     };
-    auto k_sp = spatial(k_raw_v, k_sp_w);
-    auto v_sp = spatial(v_raw_v, v_sp_w);
-    clk.mark(H3VdnCtx::kConvSp);
     // beta first: the temporal kernel folds it into its outputs.
     auto beta_rows = torch::sigmoid(torch::matmul(xv, beta_w.t()).to(torch::kFloat32));   // [Fi*L,H]
     // k features twice from one read -- KF = k (for B) and X = k * sqrt(beta)
     // (for the Gram A) -- and v * beta (for B), all head-major [Fi,H,L,d]: the
     // layout the per-frame GEMMs consume, so the three permute/scale copies
-    // (~1.4 GB of traffic at 15 s) are gone.
+    // (~1.4 GB of traffic at 15 s) are gone. k fully before v, each spatial
+    // output dropped as soon as its temporal pass has read it: the live set
+    // here is 4 S*C tensors (activation_bytes' VDN term counts on it).
+    auto k_sp = spatial(k_raw_v, k_sp_w);
     auto kk = vdnk::tconv_act2(k_sp, k_tm_w.view({C, 5}), H, d, /*l2norm=*/true,
                                beta_rows.sqrt(), /*head_major=*/true, /*want_feature=*/true);
+    k_sp = torch::Tensor{};
+    auto v_sp = spatial(v_raw_v, v_sp_w);
+    clk.mark(H3VdnCtx::kConvSp);
     auto vv = vdnk::tconv_act2(v_sp, v_tm_w.view({C, 5}), H, d, /*l2norm=*/false,
                                beta_rows, /*head_major=*/true, /*want_feature=*/false);
-    k_sp = torch::Tensor{}; v_sp = torch::Tensor{};
+    v_sp = torch::Tensor{};
     clk.mark(H3VdnCtx::kConvTm);
     auto q_f = vdnk::tconv_act2(q_raw_v.reshape({Fi, L, C}), {}, H, d, /*l2norm=*/true,
                                 {}, /*head_major=*/true, /*want_feature=*/true).feature;   // [Fi,H,L,d]
@@ -421,10 +424,13 @@ torch::Tensor H3VdnBranchImpl::linear_readout_(
     // --- 3. factor + scans ---------------------------------------------------
     // (I + A)^{-1}: one CTA per matrix (vdnk::spd_inverse_i_plus); cuSOLVER's
     // batched Cholesky + potri was 10.7 ms of the block at 15 s for the same.
+    // fp32 banks [Fi,H,d,d]: at most FOUR live at any point (A,B,inv,trans ->
+    // B,inv,trans,inj -> trans,inj,prefix,suffix); activation_bytes counts on it.
     auto inv = (d == 128) ? vdnk::spd_inverse_i_plus(A) : inv_i_plus_a(A);   // [Fi,H,d,d]
     auto trans = alpha.unsqueeze(-1) * inv;                         // row-scaled
+    A = torch::Tensor{};
     auto inj   = torch::matmul(B, inv);                             // [Fi,H,dv,dk]
-    A = torch::Tensor{}; B = torch::Tensor{}; inv = torch::Tensor{};   // banks: trans, inj live
+    B = torch::Tensor{}; inv = torch::Tensor{};
     clk.mark(H3VdnCtx::kFactor);
     // prefix[t] = frames 0..t, suffix[t] = frames t..Fi-1, both seeded with the
     // text state. One launch, one CTA per (head, direction), state in smem;
@@ -507,8 +513,9 @@ H3VdnBranchImpl::Out H3VdnBranchImpl::forward(
     auto gate = torch::sigmoid(torch::matmul(x, softmax_gate_w.t()) + softmax_gate_b)
                     .to(softmax_out.scalar_type());                 // [S,H]
     Out o;
-    o.softmax_flat = (softmax_out * gate.unsqueeze(-1)).reshape({S, C});
-    softmax_out = torch::Tensor{};   // dead from here; activation_bytes counts on it
+    softmax_out.mul_(gate.unsqueeze(-1));            // in place: no second S*C tensor
+    o.softmax_flat = softmax_out.reshape({S, C});
+    softmax_out = torch::Tensor{};
     clk.mark(H3VdnCtx::kGate);
 
     if (full_cover || F <= 2) return o;   // anchors are the clip: nothing outside

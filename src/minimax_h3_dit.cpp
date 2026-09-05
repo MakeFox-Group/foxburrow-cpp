@@ -686,33 +686,31 @@ std::size_t MinimaxH3Config::activation_bytes(std::int64_t tokens,
     const std::size_t fbcache_hist = 4 * S * H * E;
 
     // VDN hybrid attention (h3_vdn.hpp) adds its own transients on top of the
-    // attention arm. Live-set arithmetic for the fused path (h3_vdn.cpp frees
-    // each stage's tensors explicitly at the points named here):
-    //   window softmax: q/k/v INT8 + v FP8 (3 SI bytes), v transpose scratch +
-    //     the output (2 SIE) -- nothing is copied, the kernel reads [S,H,d].
-    //   gate: the gated copy while the window output is still alive (2 SIE),
-    //     then the window output is dropped.
-    //   linear branch (inner rows, <= S), with the gated softmax alive (1 SIE):
-    //     k/v spatial conv outputs (2) while the three temporal features k,
-    //     k*sqrt(beta), v*beta are written (3) -> 5, so 6 SIE is the peak;
-    //     later stages hold at most q_f + readout + gate_pre + out (4) + 1.
-    //   fp32 state banks F x H x d x d x 4: A, B, inv, trans, inj peak at 5
-    //     live (before A, B, inv are dropped); the scans hold trans, inj,
-    //     prefix, suffix (4); the gather leaves prefix, suffix + a bf16 state.
-    //     They peak when only 2 SIE of the branch are live, so they add.
-    // Under-declaring this is exactly what the note above warns about: the
-    // arena's budget rung then harvests and remaps granules for nearly every
-    // allocation the branch makes and the denoise runs at a third of its speed
-    // (measured 2026-09-05: 282 s vs ~215 s at 5 s). Over-declaring is the
-    // other trap: the eager-path figure (8 SIE + 6 banks) pushed a 15 s clip
-    // from RESIDENT to STREAM (17629 MiB vs 9806 dense) and cost the whole
-    // kernel win back in weight traffic.
+    // attention arm. The term is the PEAK over the branch's phases, not their
+    // sum: each phase drops its tensors before the next allocates (h3_vdn.cpp
+    // frees at the points named here), so only one phase's live set exists at
+    // a time. With T = S*inner (one token-major head tensor):
+    //   window softmax:  q/k/v INT8 + v FP8 (3 T bytes) + the v transpose
+    //                    scratch and the output (2 T*E); the kernel reads
+    //                    [S,H,d] in place and the gate is applied in place.
+    //   features:        gated softmax (1 T*E) + k, k*sqrt(beta), v-spatial,
+    //                    v*beta (4 T*E) = 5 T*E; the later stages hold at most
+    //                    q_f + readout + gate_pre + out + gated softmax = 5.
+    //   state banks:     fp32 [F,H,d,d]; four live at the peak (A,B,inv,trans
+    //                    -> B,inv,trans,inj -> trans,inj,prefix,suffix), when
+    //                    only q_f + the gated softmax (2 T*E) are live.
+    // Under-declaring is the trap the note above describes (the arena's budget
+    // rung harvests for every allocation; measured 2026-09-05, 282 s vs ~215 s
+    // at 5 s). Over-declaring is the other: the eager path's figure (8 T*E + 6
+    // banks, summed) pushed a 15 s clip from RESIDENT to STREAM and paid the
+    // branch's speed win back in weight traffic.
     std::size_t vdn_extra = 0;
     if (vdn) {
         const std::size_t Hh = static_cast<std::size_t>(num_heads);
         const std::size_t d  = static_cast<std::size_t>(head_dim);
-        vdn_extra = 6 * S * I * E + 3 * S * I
-                  + 5 * static_cast<std::size_t>(std::max<std::int64_t>(frames, 0)) * Hh * d * d * 4;
+        const std::size_t T  = S * I;
+        const std::size_t bank = static_cast<std::size_t>(std::max<std::int64_t>(frames, 0)) * Hh * d * d * 4;
+        vdn_extra = std::max({2 * T * E + 3 * T, 5 * T * E, 2 * T * E + 4 * bank});
     }
     return block_peak + fbcache_hist + vdn_extra + (256ull << 20);
 }

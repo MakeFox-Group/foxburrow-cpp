@@ -762,7 +762,22 @@ install(DIRECTORY assets/ DESTINATION assets)
 # once, never written by an install, or a deploy would silently revert tuning.
 install(FILES conf/foxburrow.ini.example DESTINATION conf RENAME settings.ini.example)
 
+# The unit template substitutes @FB_PREFIX@ and @FB_USER@. FB_PREFIX MUST be
+# set here: it was not, so configure_file silently produced an empty string and
+# shipped a unit reading "ExecStart=/bin/foxburrowd --config /conf/settings.ini".
+# systemd accepted it, the service reported active, and the OLD process kept
+# running — a broken deploy that looked like a working one. configure_file does
+# not warn on an undefined @VAR@, so nothing catches this but reading the
+# generated file.
+set(FB_PREFIX "${CMAKE_INSTALL_PREFIX}")
 configure_file(conf/foxburrow.service.in "${CMAKE_CURRENT_BINARY_DIR}/foxburrow.service" @ONLY)
+
+# Fail the configure rather than install a unit with an empty path.
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/foxburrow.service" _fb_unit_text)
+if(_fb_unit_text MATCHES "ExecStart=/bin/foxburrowd" OR _fb_unit_text MATCHES "@FB_")
+    message(FATAL_ERROR "install: unit template did not substitute — refusing to "
+                        "generate a unit with empty paths")
+endif()
 configure_file(cmake/post_install.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/fb_post_install.cmake" @ONLY)
 
 install(DIRECTORY DESTINATION data/profiles)

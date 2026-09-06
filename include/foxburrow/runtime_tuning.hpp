@@ -115,6 +115,12 @@ struct RuntimeTuning {
     AnimaTuning anima;
     SdxlTuning  sdxl;
     int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead
+    // [defaults] safetensors_read_threads / safetensors_read_chunk_mib —
+    // the cold-read shape, read by SafetensorsFile::open, which cannot reach
+    // the config object. Threads is the lever (1 -> 8 was 4.6x on glucose);
+    // chunk barely moves it. See DefaultsConfig for the measurements.
+    int safetensors_read_threads   = 8;
+    int safetensors_read_chunk_mib = 16;
     // [defaults] block_probe: log the first parameter of the first few streamed
     // DiT blocks right after the prefetcher's load event retires. Off by
     // default -- it costs a device sync per block and a log line.

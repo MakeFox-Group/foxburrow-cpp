@@ -1128,6 +1128,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.overprovision_resident = get_or<int>(*s, "overprovision_resident", c.defaults.overprovision_resident);
         c.defaults.overprovision_cold    = get_or<int>(*s, "overprovision_cold",    c.defaults.overprovision_cold);
         c.defaults.prefetch_depth_override = get_or<int>(*s, "prefetch_depth_override", c.defaults.prefetch_depth_override);
+        c.defaults.safetensors_read_threads   = get_or<int>(*s, "safetensors_read_threads",   c.defaults.safetensors_read_threads);
+        c.defaults.safetensors_read_chunk_mib = get_or<int>(*s, "safetensors_read_chunk_mib", c.defaults.safetensors_read_chunk_mib);
         c.defaults.block_probe             = get_or<bool>(*s, "block_probe", c.defaults.block_probe);
         c.defaults.arena_verify            = get_or<bool>(*s, "arena_verify", c.defaults.arena_verify);
         c.defaults.fp8_nan_trace           = get_or<bool>(*s, "fp8_nan_trace", c.defaults.fp8_nan_trace);

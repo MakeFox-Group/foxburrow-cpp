@@ -567,6 +567,20 @@ target_compile_options(st_roundtrip PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
+# st_read_check — the parallel cold-read must be byte-identical to a plain
+# read. Compares every tensor against a single-pread ground truth at several
+# (threads, chunk) settings. Takes a real model path, so it is not a default
+# target; run it against a checkpoint after touching the read path.
+add_executable(st_read_check EXCLUDE_FROM_ALL tools/st_read_check.cpp)
+target_link_libraries(st_read_check PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(st_read_check PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
 # ledger_check — acceptance for the Ledger core (redesign P1). HOST-ONLY: the
 # core is pure address arithmetic, no CUDA context, no files. Default target
 # for the same reason as layout_check: a test that must be asked for is a test

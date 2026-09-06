@@ -976,6 +976,8 @@ int main(int argc, char** argv) {
             rt.sdxl.fp8_act_headroom        = static_cast<float>(ini.sdxl.fp8_act_headroom);
             rt.sdxl.fp8_dynamic_act         = ini.sdxl.fp8_dynamic_act;
             rt.sdxl.fp8_calib_forwards      = ini.sdxl.fp8_calib_forwards;
+            rt.safetensors_read_threads     = ini.defaults.safetensors_read_threads;
+            rt.safetensors_read_chunk_mib   = ini.defaults.safetensors_read_chunk_mib;
             rt.checkpoints_dir              = ini.dirs.checkpoints.string();
             // Where persisted fp8 calibration lives. Default is a `cache` sibling of the
             // checkpoints directory, so a burrow that never sets [dirs] cache still gets

@@ -415,6 +415,22 @@ struct DefaultsConfig {
 
     // Migrated from env vars (all daemon tunables live in the INI, never env):
     int prefetch_depth_override = 0;   // FOXBURROW_PREFETCH_DEPTH → 0 = net-benefit formula, >0 = force
+    // Cold-read shape for safetensors data sections. A single reader cannot
+    // keep the device queue deep — it issues one request, waits, copies, then
+    // issues the next — so the drive idles through every copy. Parallel
+    // readers on disjoint chunks are what actually saturate it.
+    //
+    // Defaults are the measured pair (16 MiB x 8 threads). THREADS is the
+    // lever; chunk barely matters. Measured on glucose against a 6.85 GiB
+    // checkpoint with ZFS primarycache=metadata (so every read is a real
+    // device read): 1 thread 6.79 s, 8 threads 1.47 s, 64 threads 1.37 s, and
+    // 8 threads at a 1 MiB chunk 1.66 s. Set threads to 1 for the old
+    // single-reader behaviour without a rebuild.
+    //
+    // Verified byte-identical to a single-pread ground truth at 1/8/64 threads
+    // and 1/7/16 MiB chunks over two checkpoints — tools/st_read_check.
+    int safetensors_read_threads   = 8;    // parallel pread workers per data section
+    int safetensors_read_chunk_mib = 16;   // per-request granularity
     // [defaults] block_probe — log a streamed DiT block's first parameter right
     // after its load event retires. Diagnostic; off in normal operation.
     bool block_probe = false;

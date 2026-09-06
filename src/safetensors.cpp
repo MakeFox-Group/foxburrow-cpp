@@ -1,5 +1,6 @@
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/io_meter.hpp"   // disk-read phase accounting
+#include "foxburrow/runtime_tuning.hpp"   // [defaults] cold-read threads/granularity
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/model_cache.hpp"   // emergency_release when RAM is gone
@@ -16,6 +17,11 @@
 #include <spdlog/spdlog.h>
 
 #include <atomic>
+#include <algorithm>
+#include <exception>
+#include <vector>
+#include <thread>
+#include <mutex>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -96,52 +102,114 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // pread until the requested range is fully in `dst`. A short read is normal
     // on large requests and is NOT an error; treating one as complete is how a
     // silently truncated tensor reaches a forward pass.
-    // CHUNKED READS WITH A READAHEAD WINDOW.
+    // Both knobs are INI-backed: [defaults] safetensors_read_chunk_mib and
+    // safetensors_read_threads, carried here through runtime_tuning() because
+    // this module cannot reach the config object. threads = 1 restores the
+    // old single-reader behaviour, so the change is revertible without a
+    // rebuild. Chunk is floored at 1 MiB and threads clamped to [1, 64] so a
+    // typo in the INI cannot produce a pathological read pattern.
+    const std::size_t kReadChunk = std::max<std::size_t>(
+        std::size_t(1) << 20,
+        static_cast<std::size_t>(std::max(1, runtime_tuning().safetensors_read_chunk_mib)) << 20);
+    const unsigned kReadThreads =
+        static_cast<unsigned>(std::clamp(runtime_tuning().safetensors_read_threads, 1, 64));
+    // Below this, thread setup costs more than it saves (the 8-byte header
+    // length and the JSON header both come through here).
+    const std::size_t kParallelMin = kReadChunk * 2;
+
+    // ONE CHUNK PER RECORD, N READERS.
     //
-    // One giant pread gives the kernel nothing to overlap: it is a single
-    // synchronous request, so the drive is idle while we copy and we are idle
-    // while the drive seeks. Reading in 16 MiB chunks while keeping a 256 MiB
-    // POSIX_FADV_WILLNEED window ahead of the cursor lets the prefetch run
-    // asynchronously against the copy, so the next chunk is already in flight
-    // (on ZFS, WILLNEED drives dmu_prefetch) by the time we ask for it.
+    // A single reader cannot keep the device queue deep: it issues one
+    // request, waits, copies, issues the next — so the drive idles through
+    // every copy and we idle through every seek. Neither a bigger pread nor a
+    // readahead hint fixes that, because both still leave ONE request in
+    // flight from this process's point of view. N threads reading disjoint
+    // chunks keep N requests outstanding, which is what actually saturates
+    // the device.
     //
-    // 16 MiB is not arbitrary: it is the ZFS recordsize on the model datasets,
-    // so a chunk is exactly one record and no read straddles two.
+    // CHUNK SIZE IS THE MINOR VARIABLE — do not tune it expecting much. An
+    // earlier version of this comment claimed 16 MiB "is the ZFS recordsize on
+    // the model datasets", which is false: every model dataset in the fleet is
+    // recordsize=1M (glucose rpool/makefox/models, sucrose the same, maltose's
+    // models live on rpool/home, and lactose is ext4). Measured on glucose
+    // against a 6.85 GiB checkpoint, 8 threads at 16 MiB and at 1 MiB were
+    // 1.47 s and 1.66 s, while ONE thread at 16 MiB was 6.79 s — the depth is
+    // what matters, not the request size.
     //
-    // This does NOT replace the POSIX_FADV_SEQUENTIAL hint above — that sets
-    // the readahead policy for the file; this drives the depth.
-    constexpr std::size_t kReadChunk = std::size_t(16)  << 20;
-    constexpr std::size_t kReadAhead = std::size_t(256) << 20;
+    // This does NOT replace the POSIX_FADV_SEQUENTIAL hint at open, which sets
+    // the readahead policy; the parallelism drives the depth.
+    //
+    // CACHING DIFFERS PER HOST, so the real-world win does too: glucose sets
+    // primarycache=metadata (data never enters ARC, so every read is a device
+    // read and the 4.6x above is the honest figure), while maltose and sucrose
+    // are primarycache=all and lactose is ext4 — there a warm file may come
+    // from cache and this path is not on the critical route at all.
+    //
+    // pread is positional and carries no shared file offset, so concurrent
+    // readers on one fd need no locking. Work is claimed from an atomic
+    // counter rather than pre-partitioned, so a slow chunk cannot leave one
+    // thread finishing alone. Concurrency ABOVE this is already bounded by
+    // the model loader gate, so this does not multiply into the whole fleet.
     const auto read_exact = [&](void* dst, std::size_t n, off_t off) {
         // DISK phase (io_meter): this is the only place a safetensors data
         // section is actually read, so it is the honest measure of what the
         // filesystem costs a cold load — the thing that makes a slow-disk box
         // depend on its host pool.
         IoScope _io(IoPhase::Disk, static_cast<std::uint64_t>(n));
-        auto* p = static_cast<std::byte*>(dst);
-        std::size_t done = 0;
-        off_t advised_to = off;          // end of the range already advised
-        while (done < n) {
-            // Keep the WILLNEED frontier 256 MiB ahead of the read cursor.
-            const off_t want_to =
-                off + static_cast<off_t>(std::min(n, done + kReadAhead));
-            if (advised_to < want_to) {
-                ::posix_fadvise(fd, advised_to,
-                                static_cast<off_t>(want_to - advised_to),
-                                POSIX_FADV_WILLNEED);
-                advised_to = want_to;
+        auto* base = static_cast<std::byte*>(dst);
+
+        // One chunk at a time, claimed by whichever thread is free. Returns
+        // the first error seen; a short read is normal and simply loops.
+        const std::size_t nchunks = (n + kReadChunk - 1) / kReadChunk;
+        std::atomic<std::size_t> next{0};
+        std::mutex               err_mu;
+        std::exception_ptr       first_err;
+
+        const auto worker = [&]() {
+            for (;;) {
+                const std::size_t c = next.fetch_add(1, std::memory_order_relaxed);
+                if (c >= nchunks) return;
+                {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (first_err) return;   // someone failed; stop early
+                }
+                const std::size_t begin = c * kReadChunk;
+                const std::size_t want  = std::min(kReadChunk, n - begin);
+                std::size_t done = 0;
+                try {
+                    while (done < want) {
+                        const ssize_t got = ::pread(fd, base + begin + done,
+                                                    want - done,
+                                                    off + static_cast<off_t>(begin + done));
+                        if (got < 0) {
+                            if (errno == EINTR) continue;
+                            throw_errno("pread(" + path.string() + ")");
+                        }
+                        if (got == 0)
+                            throw std::runtime_error("unexpected EOF reading " + path.string());
+                        done += static_cast<std::size_t>(got);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                    return;
+                }
             }
-            const std::size_t want = std::min(kReadChunk, n - done);
-            const ssize_t got = ::pread(fd, p + done, want,
-                                        off + static_cast<off_t>(done));
-            if (got < 0) {
-                if (errno == EINTR) continue;
-                throw_errno("pread(" + path.string() + ")");
-            }
-            if (got == 0)
-                throw std::runtime_error("unexpected EOF reading " + path.string());
-            done += static_cast<std::size_t>(got);
+        };
+
+        if (n < kParallelMin || nchunks <= 1 || kReadThreads <= 1) {
+            worker();                      // small read: no threads at all
+        } else {
+            const unsigned nthreads =
+                static_cast<unsigned>(std::min<std::size_t>(kReadThreads, nchunks));
+            std::vector<std::thread> ts;
+            ts.reserve(nthreads - 1);
+            // This thread is one of the readers, so only n-1 are spawned.
+            for (unsigned t = 1; t < nthreads; ++t) ts.emplace_back(worker);
+            worker();
+            for (auto& t : ts) t.join();
         }
+        if (first_err) std::rethrow_exception(first_err);
     };
 
     // Header length: 8 bytes little-endian u64.

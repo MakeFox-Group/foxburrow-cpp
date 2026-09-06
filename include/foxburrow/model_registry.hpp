@@ -267,6 +267,19 @@ public:
     std::optional<ModelEntry> find_checkpoint(std::string_view name) const;
     std::optional<ModelEntry> find_lora(std::string_view name) const;
 
+    // Block until the background discovery walk has finished every tier, or
+    // the timeout expires. Returns true if discovery is complete.
+    //
+    // A lookup miss means two DIFFERENT things now that the walk runs in the
+    // background: the name does not exist, or the tier holding it has not been
+    // reached yet. LoRAs are walked LAST and are the bulk of the tree, so the
+    // window is minutes on a large library. Without this a job naming a
+    // perfectly good LoRA fails permanently as "unknown" seconds after a
+    // restart. Callers use it to turn a miss into a wait-then-retry exactly
+    // once, never to gate accepting work.
+    bool wait_for_discovery(std::chrono::milliseconds timeout) const;
+    bool discovery_complete() const { return discovery_done_.load(std::memory_order_acquire); }
+
     // Configured LoRA directories (scanned + watched). The REST upload handler
     // writes new files into the first (primary) dir. Empty if none configured.
     const std::vector<std::filesystem::path>& lora_dirs() const { return cfg_.lora_dirs; }
@@ -440,6 +453,13 @@ private:
     std::thread              scan_thread_;
     std::atomic<bool> started_{false};
     std::atomic<bool> stopping_{false};
+
+    // Discovery completion, on its own mutex/condvar rather than q_mu_/q_cv_:
+    // that pair is the hash queue's, woken on every enqueue, and a waiter
+    // parked there would be a lookup thread spinning on hasher traffic.
+    std::atomic<bool>               discovery_done_{false};
+    mutable std::mutex              discovery_mu_;
+    mutable std::condition_variable discovery_cv_;
 
     // Hashing-progress accounting. Totals are cumulative for the daemon's
     // life; per-batch display is derived against the baselines captured at

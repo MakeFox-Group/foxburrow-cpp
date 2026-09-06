@@ -735,8 +735,15 @@ ModelRegistry::~ModelRegistry() {
     // The discovery walk FIRST: it feeds the hash queue, so joining the
     // hashers while it is still enqueuing would race teardown. It is also a
     // joinable member — destroying one is std::terminate, so this join is not
-    // optional. A walk in progress finishes its current directory; the
-    // stopping_ flag stops the hashers draining behind it.
+    // optional. The walk polls stopping_ once per directory entry, so it
+    // unwinds within one entry rather than making the restart wait out a
+    // 35,640-file tier; the same flag stops the hashers draining behind it.
+    //
+    // Wake discovery waiters BEFORE the join, not after: a lookup parked in
+    // wait_for_discovery is holding nothing the scan needs, but leaving it
+    // parked adds its full timeout to a shutdown that is already tearing the
+    // registry down beneath it.
+    discovery_cv_.notify_all();
     if (scan_thread_.joinable()) scan_thread_.join();
     for (auto& t : hashers_) if (t.joinable()) t.join();
     if (watch_thread_.joinable()) watch_thread_.join();
@@ -813,24 +820,48 @@ void ModelRegistry::start() {
             }
         };
 
+        // EXCEPTION NET, same argument as hasher_loop's.
+        //
+        // The walk crosses live, mutable, multi-terabyte storage: a directory
+        // can be renamed or chmod'd out from under the iterator by an rsync or
+        // an operator mid-walk, and std::filesystem then throws. An exception
+        // escaping a thread entry function is std::terminate. That was
+        // survivable while this ran in the constructor -- it killed a daemon
+        // that was not yet serving, and systemd restarted it. Now it runs
+        // ALONGSIDE live GPU work, so one flaky directory anywhere in the tree
+        // would take down every in-flight job on the box. One poisonous
+        // directory must cost us that directory, never the process.
+        const auto walk = [this](const std::filesystem::path& d, ModelKind k) {
+            if (stopping_.load(std::memory_order_acquire)) return;
+            try {
+                scan_directory(d, k);
+            } catch (const std::exception& ex) {
+                spdlog::error("registry: scan of {} aborted: {} — models under it "
+                              "will be MISSING from the catalog until rescanned",
+                              d.string(), ex.what());
+            } catch (...) {
+                spdlog::error("registry: scan of {} aborted on a non-std exception", d.string());
+            }
+        };
+
         // TIER 1 — checkpoints. What a generate actually needs.
-        for (const auto& d : cfg_.checkpoint_dirs) scan_directory(d, ModelKind::SDXLCheckpoint);
+        for (const auto& d : cfg_.checkpoint_dirs) walk(d, ModelKind::SDXLCheckpoint);
         publish_new();
         const auto t_ckpt = std::chrono::steady_clock::now();
         spdlog::info("registry: checkpoints walked in {} ms — serving can begin",
                      std::chrono::duration_cast<std::chrono::milliseconds>(t_ckpt - t0).count());
 
         // TIER 2 — the other families' own checkpoints. Same argument.
-        for (const auto& d : cfg_.zimage_dirs) scan_directory(d, ModelKind::Unknown);
-        for (const auto& d : cfg_.flux2_dirs)  scan_directory(d, ModelKind::Unknown);
-        for (const auto& d : cfg_.anima_dirs)  scan_directory(d, ModelKind::Unknown);
-        for (const auto& d : cfg_.ltx_dirs)    scan_directory(d, ModelKind::Unknown);
-        for (const auto& d : cfg_.h3_dirs)     scan_directory(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.zimage_dirs) walk(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.flux2_dirs)  walk(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.anima_dirs)  walk(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.ltx_dirs)    walk(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.h3_dirs)     walk(d, ModelKind::Unknown);
         publish_new();
 
         // TIER 3 — LoRAs, ALWAYS LAST. The bulk of the tree, and unusable
         // without a checkpoint, so nothing is gained by finding them early.
-        for (const auto& d : cfg_.lora_dirs) scan_directory(d, ModelKind::LoRA);
+        for (const auto& d : cfg_.lora_dirs) walk(d, ModelKind::LoRA);
         publish_new();
 
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -843,6 +874,18 @@ void ModelRegistry::start() {
         }
         spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash)",
                      total, ms, ready, total - ready);
+
+        // Release every lookup parked on a miss. Set UNDER the mutex even
+        // though the flag is atomic: atomicity does not close the window
+        // between a waiter testing the predicate and registering on the
+        // condvar, and a notify lost in that window parks it for the whole
+        // timeout. Set on the way out of a shortened walk too -- a waiter
+        // must never outlive the thread it is waiting for.
+        {
+            std::lock_guard<std::mutex> lk(discovery_mu_);
+            discovery_done_.store(true, std::memory_order_release);
+        }
+        discovery_cv_.notify_all();
     });
 
     // Filesystem-watch on configured dirs. Live ModelDiscovered /
@@ -1149,8 +1192,32 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         return;
     }
 
-    for (auto& de : std::filesystem::recursive_directory_iterator(dir, ec)) {
-        if (ec) break;                            // ITERATOR error only
+    // Explicit iteration with the NON-THROWING increment. A range-for over a
+    // recursive_directory_iterator desugars to ++__begin, and that overload
+    // throws -- passing an error_code to the CONSTRUCTOR only covers opening
+    // the top directory, not the descent. Every subsequent step across live
+    // storage (a subdirectory renamed by an rsync, a permission fixup, a
+    // stalled mount) would throw from a background thread, which is
+    // std::terminate. The increment(ec) form reports instead, so one bad
+    // subtree costs that subtree and the walk carries on.
+    std::filesystem::recursive_directory_iterator it(dir, ec), end;
+    if (ec) {
+        spdlog::error("registry: cannot walk {}: {}", dir.string(), ec.message());
+        return;
+    }
+    for (; it != end; it.increment(ec)) {
+        if (ec) {                                 // ITERATOR error only
+            spdlog::error("registry: walk of {} stopped early: {} — models past "
+                          "this point are MISSING from the catalog",
+                          dir.string(), ec.message());
+            break;
+        }
+        // Shutdown must not wait for a 35,640-file tier to finish. The
+        // destructor joins this thread, so without a cancellation point a
+        // restart issued mid-walk blocks for the whole remaining walk --
+        // forever, if the storage is stalled in a stat().
+        if (stopping_.load(std::memory_order_acquire)) return;
+        const auto& de = *it;
         std::error_code fec;                      // per-file stat ec: MUST NOT pollute the loop-top
         if (!de.is_regular_file(fec)) continue;   // break, or one unreadable file silently truncates
                                                   // the entire model walk (every later file skipped).
@@ -1683,6 +1750,19 @@ std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) 
     auto it = ckpt_by_lname_.find(lname);
     if (it == ckpt_by_lname_.end()) return std::nullopt;
     return *it->second;
+}
+
+bool ModelRegistry::wait_for_discovery(std::chrono::milliseconds timeout) const {
+    if (discovery_done_.load(std::memory_order_acquire)) return true;
+    std::unique_lock<std::mutex> lk(discovery_mu_);
+    discovery_cv_.wait_for(lk, timeout, [this] {
+        // stopping_ as a second exit: during teardown the walk will never
+        // complete, and a waiter that only watched discovery_done_ would hold
+        // the shutdown for its whole timeout.
+        return discovery_done_.load(std::memory_order_acquire) ||
+               stopping_.load(std::memory_order_acquire);
+    });
+    return discovery_done_.load(std::memory_order_acquire);
 }
 
 std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const {

@@ -1834,6 +1834,17 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     }
     if (!entry) {
         entry = registry_->find_checkpoint(model_name);
+        // A miss while the background walk is still running does NOT mean the
+        // model is absent -- it means its tier has not been reached. Throwing
+        // here would fail a job naming a real checkpoint, permanently and
+        // indistinguishably from a typo, for the whole startup window. Wait
+        // for discovery once, then look again.
+        if (!entry && !registry_->discovery_complete()) {
+            spdlog::info("dispatcher: '{}' not found yet — waiting for the model "
+                         "scan to finish before calling it unknown", model_name);
+            registry_->wait_for_discovery(std::chrono::minutes(5));
+            entry = registry_->find_checkpoint(model_name);
+        }
         if (!entry) throw std::runtime_error("unknown checkpoint: " + model_name);
         if (entry->status == HashStatus::Pending ||
             entry->status == HashStatus::Hashing) {
@@ -1886,6 +1897,16 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         std::vector<LoraRequest> loras_kept;
         for (const auto& lreq : req.loras) {
             auto le = registry_->find_lora(lreq.name);
+            // LoRAs are walked LAST and are the bulk of the tree, so this is
+            // the widest version of the same window as the checkpoint lookup
+            // above: minutes on a 35,640-file library. Wait, then re-look-up,
+            // before declaring a name unknown.
+            if (!le && !registry_->discovery_complete()) {
+                spdlog::info("dispatcher: lora '{}' not found yet — waiting for the "
+                             "model scan to finish before calling it unknown", lreq.name);
+                registry_->wait_for_discovery(std::chrono::minutes(5));
+                le = registry_->find_lora(lreq.name);
+            }
             if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
             if (le->status == HashStatus::Pending ||
                 le->status == HashStatus::Hashing) {

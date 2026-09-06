@@ -688,7 +688,7 @@ target_link_libraries(foxburrow_core PUBLIC CUDA::cublas)
 #
 # Layout:
 #   bin/     foxburrowd + the acceptance/diagnostic tools
-#   lib/     the libtorch shared objects the daemon links against
+#   lib64/   the libtorch shared objects the daemon links against
 #   conf/    settings.ini.example ONLY — never the live settings.ini
 #   assets/  the four tokenizers, which the daemon cannot start without
 #   data/    profile journal the daemon writes at runtime (created empty)
@@ -703,12 +703,12 @@ include(GNUInstallDirs)
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX "/usr/foxburrow" CACHE PATH "install prefix" FORCE)
 endif()
-# lib, NOT lib64. GNUInstallDirs picks lib64 on Fedora, which silently breaks
-# the $ORIGIN/../lib RPATH below — the loader then falls through to whatever
-# absolute libtorch path the build happened to use, i.e. exactly the home
-# directory this install exists to stop depending on. This is a private tree,
-# not a distro one, so the multilib convention buys nothing here.
-set(CMAKE_INSTALL_LIBDIR "lib")
+# Whatever GNUInstallDirs picks (lib64 on Fedora) is fine — but the RPATH below
+# MUST be derived from it, never hardcoded. A hardcoded $ORIGIN/../lib against
+# an installed lib64 silently misses the bundle, and the loader then falls
+# through to whatever absolute libtorch path the build used, i.e. exactly the
+# home directory this install exists to stop depending on. Verified with ldd on
+# a staged tree rather than assumed.
 set(FB_USER "makefoxbot" CACHE STRING "user:group that owns the installed tree and runs the unit")
 
 # ONE RPATH FOR BOTH TREES, stamped at BUILD time.
@@ -723,7 +723,7 @@ set(FB_USER "makefoxbot" CACHE STRING "user:group that owns the installed tree a
 # INSTALL_RPATH_USE_LINK_PATH is OFF deliberately — it is what appends every
 # link directory and made the string outgrow the original.
 get_filename_component(_FB_TORCH_LIBS_DIR "${_TORCH_LIB_DIR}" ABSOLUTE)
-set(FB_RPATH "$ORIGIN/../lib:${_FB_TORCH_LIBS_DIR}:/usr/lib64/nvshmem/13:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib")
+set(FB_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}:${_FB_TORCH_LIBS_DIR}:/usr/lib64/nvshmem/13:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib")
 
 set(FB_INSTALL_TOOLS foxburrowd vmm_check ledger_check layout_check ws_probe
                      st_roundtrip st_read_check vdn_bench)

@@ -136,6 +136,14 @@ inline ErrorClass classify_error(const std::string& s) {
     // "accept: " and never contains "failed: accept: ". Both spellings appear
     // because a stage failure is wrapped as "stage N failed: <error>" before
     // it reaches here, which defeats a prefix anchor on its own.
+    //
+    // Why these are Capacity at all: a whole-DAG accept refusal is ROUTING
+    // information -- this burrow cannot seat the family right now, another
+    // one or a later moment can. Left unmatched they fell through to
+    // `retryable`, the FAULT path, with user-visible error edits and backstop
+    // counting. Prod 2026-08-15: an h3 job bounced off the accept gate 24
+    // times in 8 minutes, erroring at the user every cycle, until the
+    // backstop forced a healthy job terminal.
     if (s.find("accept: ") == 0
      || s.find("failed: accept: ") != std::string::npos)  return ErrorClass::Capacity;
     if (s.find("cancel") != std::string::npos)            return ErrorClass::Cancelled;
@@ -182,17 +190,11 @@ inline ErrorClass classify_error(const std::string& s) {
     // A card whose CUDA context died mid-job: the burrow bounces the job as
     // capacity with its true cause named, so the bot re-routes it whole.
     if (s.find("context died") != std::string::npos)      return ErrorClass::Capacity;
-    // Whole-DAG ACCEPT refusals ("accept: cold_infeasible" and friends) are
-    // ROUTING information: this burrow cannot seat the family right now (or,
-    // under load, ever) -- another burrow or a later moment can. Left
-    // unmatched they fell through to `retryable`, which is the FAULT path:
-    // user-visible error edits, backstop counting, no per-burrow cooldown.
-    // Prod 2026-08-15: an h3 job bounced off the accept gate 24 times in 8
-    // minutes, erroring at the user every cycle, then the backstop forced a
-    // healthy job terminal. Capacity rides the patient bounded path instead.
-    if (s.find("cold_infeasible") != std::string::npos
-     || s.find("accept: ") == 0
-     || s.find("failed: accept: ") != std::string::npos)  return ErrorClass::Capacity;
+    // A bare cold_infeasible with no "accept: " anywhere in it. The two accept
+    // spellings that used to share this line are handled at the TOP of the
+    // function now, so repeating them here would be unreachable -- and a dead
+    // clause invites a future edit that believes it still decides something.
+    if (s.find("cold_infeasible") != std::string::npos)   return ErrorClass::Capacity;
     if (s.find("out of memory") != std::string::npos
      || s.find("OOM") != std::string::npos
      || s.find("CUDA out of memory") != std::string::npos

@@ -899,10 +899,15 @@ void ModelRegistry::start() {
                      total, ms, ready, total - ready);
 
         } catch (const std::exception& ex) {
-            spdlog::error("registry: discovery walk failed: {} — the catalog may be "
-                          "incomplete until a rescan", ex.what());
+            // Deliberately does not say "the walk failed": this net also
+            // covers publish_new(), so a throw from a ModelDiscovered
+            // SUBSCRIBER lands here too, and blaming the scan would send the
+            // next person reading this line to the wrong subsystem.
+            spdlog::error("registry: discovery aborted in the walk or an event "
+                          "subscriber: {} — the catalog may be incomplete until "
+                          "a rescan", ex.what());
         } catch (...) {
-            spdlog::error("registry: discovery walk failed on a non-std exception");
+            spdlog::error("registry: discovery aborted on a non-std exception");
         }
         // The guard above publishes completion on the way out, thrown or not;
         // from here a lookup miss is a REAL miss and the dispatcher goes back

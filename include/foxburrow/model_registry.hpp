@@ -434,6 +434,10 @@ private:
     std::condition_variable_any ready_cv_;
 
     std::vector<std::thread> hashers_;
+    // Discovery runs OFF the startup path (see start()): the daemon must be
+    // listening and able to serve a warm model while the rest of the library
+    // is still being walked.
+    std::thread              scan_thread_;
     std::atomic<bool> started_{false};
     std::atomic<bool> stopping_{false};
 

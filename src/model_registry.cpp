@@ -732,6 +732,12 @@ ModelRegistry::~ModelRegistry() {
     // the join below never returns.
     { std::lock_guard<std::mutex> lk(q_mu_); stopping_ = true; }
     q_cv_.notify_all();
+    // The discovery walk FIRST: it feeds the hash queue, so joining the
+    // hashers while it is still enqueuing would race teardown. It is also a
+    // joinable member — destroying one is std::terminate, so this join is not
+    // optional. A walk in progress finishes its current directory; the
+    // stopping_ flag stops the hashers draining behind it.
+    if (scan_thread_.joinable()) scan_thread_.join();
     for (auto& t : hashers_) if (t.joinable()) t.join();
     if (watch_thread_.joinable()) watch_thread_.join();
     if (inotify_fd_ >= 0) ::close(inotify_fd_);
@@ -753,46 +759,91 @@ void ModelRegistry::attach(EventBus& bus) {
 void ModelRegistry::start() {
     if (started_.exchange(true)) return;
 
-    // Scan synchronously: stats are cheap, no I/O reads on file bodies yet.
-    auto t0 = std::chrono::steady_clock::now();
-    for (const auto& d : cfg_.checkpoint_dirs) scan_directory(d, ModelKind::SDXLCheckpoint);
-    for (const auto& d : cfg_.lora_dirs)       scan_directory(d, ModelKind::LoRA);
-    for (const auto& d : cfg_.zimage_dirs)     scan_directory(d, ModelKind::Unknown);
-    for (const auto& d : cfg_.flux2_dirs)      scan_directory(d, ModelKind::Unknown);
-    for (const auto& d : cfg_.anima_dirs)      scan_directory(d, ModelKind::Unknown);
-    for (const auto& d : cfg_.ltx_dirs)        scan_directory(d, ModelKind::Unknown);
-    for (const auto& d : cfg_.h3_dirs)         scan_directory(d, ModelKind::Unknown);
-    auto t1 = std::chrono::steady_clock::now();
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-
-    std::size_t total = 0, ready = 0;
-    {
-        std::shared_lock lock(mu_);
-        total = by_path_.size();
-        for (const auto& [_, e] : by_path_) if (e->status == HashStatus::Ready) ++ready;
-    }
-    spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash)",
-                 total, ms, ready, total - ready);
-
-    // Publish one ModelDiscovered per entry so consumers (WS forwarder,
-    // bot status pipeline) hydrate the inventory view. EXPECTATIONS.md
-    // §4 "new model discovered → inventory update, models_available
-    // broadcast, wake any job that was waiting on it" — startup-time
-    // discovery is the same code path filesystem-watch hot-reload will
-    // ultimately use.
-    if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
-        std::shared_lock lock(mu_);
-        for (const auto& [path, e] : by_path_) {
-            bus->publish(ModelDiscovered{
-                /*family=*/std::string{}, /*subkind=*/std::string{},
-                /*label=*/e->path.stem().string(), /*path=*/path});
-        }
-    }
-
-    // Start hasher threads.
+    // HASHERS FIRST, THEN DISCOVERY, AND DISCOVERY OFF THE STARTUP PATH.
+    //
+    // This used to scan every configured directory synchronously, publish, and
+    // only then start the hashers — all inside the Dispatcher constructor,
+    // which runs ~1000 lines before HttpServer is created. So the daemon did
+    // not LISTEN until the whole library had been walked. On maltose's 2.4 TB
+    // tree (7,195 LoRAs on a 16M-recordsize dataset with primarycache=metadata,
+    // where reading one file header pulls a full 16 MiB record off raidz2) that
+    // was 15+ minutes of a burrow that was up, healthy, and completely
+    // invisible to the bot. The old comment here claimed "stats are cheap, no
+    // I/O reads on file bodies yet"; that is false the moment an fpcache misses.
+    //
+    // Three properties now hold:
+    //   1. DISCOVERY, SCAN AND HASH OVERLAP. The hashers are running before the
+    //      first directory is walked, so each entry starts hashing the moment
+    //      it is queued instead of waiting for the last directory to finish.
+    //   2. CHECKPOINTS FIRST, LORAS LAST. A LoRA is useless without the
+    //      checkpoint it applies to, and the LoRA set is the overwhelming bulk
+    //      of the tree (1.4 TB of the 2.4 TB here). Walking it first delayed
+    //      every generate on the burrow behind files no job could use yet.
+    //   3. SERVE THE INSTANT A MODEL IS READY. Each tier publishes its
+    //      ModelDiscovered events as soon as that tier is walked, rather than
+    //      one batch at the very end, so a checkpoint that is already cached
+    //      is advertised while the LoRA walk is still running.
     for (int i = 0; i < std::max(1, cfg_.hasher_threads); ++i) {
         hashers_.emplace_back(&ModelRegistry::hasher_loop, this);
     }
+
+    scan_thread_ = std::thread([this] {
+        const auto t0 = std::chrono::steady_clock::now();
+
+        // Publish what a tier discovered, immediately after walking it.
+        // Snapshot under the shared lock and publish outside it: a subscriber
+        // that calls back into the registry would otherwise self-deadlock.
+        std::unordered_set<std::string> published;
+        const auto publish_new = [&] {
+            std::vector<std::pair<std::string, std::string>> fresh;   // path, label
+            {
+                std::shared_lock lock(mu_);
+                for (const auto& [path, e] : by_path_) {
+                    if (published.count(path)) continue;
+                    fresh.emplace_back(path, e->path.stem().string());
+                }
+            }
+            for (auto& [path, label] : fresh) published.insert(path);
+            if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
+                for (auto& [path, label] : fresh) {
+                    bus->publish(ModelDiscovered{
+                        /*family=*/std::string{}, /*subkind=*/std::string{},
+                        /*label=*/label, /*path=*/path});
+                }
+            }
+        };
+
+        // TIER 1 — checkpoints. What a generate actually needs.
+        for (const auto& d : cfg_.checkpoint_dirs) scan_directory(d, ModelKind::SDXLCheckpoint);
+        publish_new();
+        const auto t_ckpt = std::chrono::steady_clock::now();
+        spdlog::info("registry: checkpoints walked in {} ms — serving can begin",
+                     std::chrono::duration_cast<std::chrono::milliseconds>(t_ckpt - t0).count());
+
+        // TIER 2 — the other families' own checkpoints. Same argument.
+        for (const auto& d : cfg_.zimage_dirs) scan_directory(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.flux2_dirs)  scan_directory(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.anima_dirs)  scan_directory(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.ltx_dirs)    scan_directory(d, ModelKind::Unknown);
+        for (const auto& d : cfg_.h3_dirs)     scan_directory(d, ModelKind::Unknown);
+        publish_new();
+
+        // TIER 3 — LoRAs, ALWAYS LAST. The bulk of the tree, and unusable
+        // without a checkpoint, so nothing is gained by finding them early.
+        for (const auto& d : cfg_.lora_dirs) scan_directory(d, ModelKind::LoRA);
+        publish_new();
+
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::size_t total = 0, ready = 0;
+        {
+            std::shared_lock lock(mu_);
+            total = by_path_.size();
+            for (const auto& [_, e] : by_path_) if (e->status == HashStatus::Ready) ++ready;
+        }
+        spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash)",
+                     total, ms, ready, total - ready);
+    });
 
     // Filesystem-watch on configured dirs. Live ModelDiscovered /
     // ModelRemoved per EXPECTATIONS.md §4. We watch the directories
@@ -1105,6 +1156,17 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                                                   // the entire model walk (every later file skipped).
         if (de.path().extension() != ".safetensors") continue;
 
+        // ONE LINE PER FILE, NEVER AGGREGATED.
+        //
+        // The walk itself was completely dark: maltose spent 970 SECONDS here
+        // across 6,066 files and emitted a single summary at the end, so there
+        // was no way to see which files or which directory cost the time. On a
+        // 16M-recordsize dataset with primarycache=metadata every stat and
+        // every .fpcache read pulls a full record off the pool, which is how
+        // ~200 MiB of useful data cost 300 GiB of block reads. A per-file line
+        // is the only thing that makes that attributable.
+        const auto t_file0 = std::chrono::steady_clock::now();
+
         // Per-subdirectory fpcache: each containing directory gets its own
         // .fpcache file so categories stay independent at 200k+ entries.
         auto* cache = cache_for_dir(de.path().parent_path());
@@ -1185,6 +1247,15 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 // else: e->sha256 is set (re-hash skipped) but cached_ready stays false → the entry
                 // is queued for process_entry, which re-classifies from the header only.
             }
+        }
+
+        {
+            const double file_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_file0).count();
+            spdlog::info("[scan] {} {:.2f} MiB in {:.1f} ms ({})",
+                         de.path().string(),
+                         e->size_bytes / (1024.0 * 1024.0), file_ms,
+                         cached_ready ? "fpcache hit" : "queued for hash");
         }
 
         // Register in maps.

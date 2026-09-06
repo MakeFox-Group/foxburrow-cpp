@@ -96,6 +96,9 @@ public:
         std::string vae_zimage_default;
 
         int hasher_threads = 4;
+        // [dirs] reconcile_minutes -- see DirsConfig. Passed straight through
+        // to ModelRegistry::Config.
+        int reconcile_minutes = 30;
 
         // (`batch_window_ms` / `batch_max` DELETED from this struct — they were
         //  written by main() from the CLI flags and read by NOBODY. The live

@@ -851,6 +851,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("bgremovers");  it != s->end()) c.dirs.bgremovers  = it->second;
         if (auto it = s->find("vlm");         it != s->end()) c.dirs.vlm         = it->second;
         if (auto it = s->find("vaes");        it != s->end()) c.dirs.vaes        = it->second;
+        c.dirs.reconcile_minutes = get_or<int>(*s, "reconcile_minutes", c.dirs.reconcile_minutes);
     }
 
     if (auto* s = find_section(ini, "vae")) {

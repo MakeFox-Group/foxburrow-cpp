@@ -983,6 +983,31 @@ void ModelRegistry::watch_loop() {
     std::unordered_map<std::string, Settle> settling;
     constexpr auto kSettleWindow = std::chrono::milliseconds(2000);
 
+    // Periodic reconcile. An overflow is the loud way to lose events; there
+    // are quiet ones too (a watch that failed to install because the per-user
+    // limit was hit, a directory replaced under us, a file written before its
+    // parent's watch existed). The timer catches those without anyone having
+    // to notice a burrow is short of models. 0 disables it.
+    const auto reconcile_every =
+        std::chrono::minutes(std::max(0, cfg_.reconcile_minutes));
+    auto next_reconcile = std::chrono::steady_clock::now() + reconcile_every;
+
+    const auto maybe_reconcile = [&] {
+        if (reconcile_every.count() == 0) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_reconcile) return;
+        // Only once the boot walk has finished. Sweeping while it is still
+        // running would race it over the same files for no gain -- both would
+        // register the same paths, and only_new turns the loser into a no-op
+        // anyway, so it is wasted I/O on a box already reading the tree.
+        if (!discovery_done_.load(std::memory_order_acquire)) {
+            next_reconcile = now + reconcile_every;
+            return;
+        }
+        reconcile("periodic");
+        next_reconcile = std::chrono::steady_clock::now() + reconcile_every;
+    };
+
     auto sweep_settled = [&]() {
         const auto now = std::chrono::steady_clock::now();
         for (auto it = settling.begin(); it != settling.end(); ) {
@@ -1134,13 +1159,29 @@ void ModelRegistry::watch_loop() {
             if (errno == EINTR) continue;
             break;
         }
-        if (r == 0) { sweep_settled(); sweep_pending_moves(); continue; }
+        if (r == 0) { sweep_settled(); sweep_pending_moves(); maybe_reconcile(); continue; }
         ssize_t n = ::read(inotify_fd_, buf, sizeof(buf));
-        if (n <= 0) { sweep_settled(); sweep_pending_moves(); continue; }
+        if (n <= 0) { sweep_settled(); sweep_pending_moves(); maybe_reconcile(); continue; }
         char* p = buf;
         while (p < buf + n) {
             auto* ev = reinterpret_cast<struct inotify_event*>(p);
             p += sizeof(struct inotify_event) + ev->len;
+
+            // THE KERNEL TELLING US IT DROPPED EVENTS.
+            //
+            // IN_Q_OVERFLOW carries wd = -1 and no name, so it fell into the
+            // len == 0 discard below and was thrown away silently -- the one
+            // notice the kernel gives that the watch is now lying about the
+            // tree. A bulk copy overruns max_queued_events (16,384 by
+            // default) easily, and everything past that point is simply not
+            // reported. Rescan; it is the only way back to the truth.
+            if (ev->mask & IN_Q_OVERFLOW) {
+                spdlog::warn("registry: inotify queue OVERFLOWED — events were "
+                             "dropped by the kernel, reconciling against disk");
+                reconcile("inotify overflow");
+                next_reconcile = std::chrono::steady_clock::now() + reconcile_every;
+                continue;
+            }
             if (ev->len == 0) continue;
             std::string parent;
             {
@@ -1154,8 +1195,20 @@ void ModelRegistry::watch_loop() {
 
             // Directory appeared (created or moved in) → watch it too.
             if (is_dir && (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE))) {
-                std::lock_guard wlk(wd_mu_);
-                add_watch_locked(full);
+                { std::lock_guard wlk(wd_mu_); add_watch_locked(full); }
+                // Then SCAN it. A watch only reports what happens after it is
+                // installed, and a directory moved in whole (mv, or an rsync
+                // staging into a temp name) already contains its files by the
+                // time this event arrives -- every one of them predates the
+                // watch and would never be reported. Even a plain mkdir has a
+                // race between creation and the add_watch above.
+                //
+                // The kind comes from WHICH configured root contains it: a new
+                // directory under loras/ holds LoRAs, and passing Unknown would
+                // leave every file in it out of lora_by_lname_, so it would be
+                // in the registry but not selectable by name -- a subtler
+                // version of the same invisibility.
+                scan_directory(full, kind_for_path(full), /*only_new=*/true);
                 continue;
             }
             if (!is_dir && full.extension() != ".safetensors") continue;
@@ -1204,7 +1257,89 @@ void ModelRegistry::watch_loop() {
     }
 }
 
-void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind hint) {
+// Which configured root does this path live under? Used when a directory
+// appears at runtime and its contents have to be scanned with the same kind
+// the boot walk would have given them.
+ModelKind ModelRegistry::kind_for_path(const std::filesystem::path& p) const {
+    const std::string s = p.string();
+    const auto under = [&s](const std::vector<std::filesystem::path>& dirs) {
+        for (const auto& d : dirs) {
+            const std::string ds = d.string();
+            // Compare on a directory boundary: a bare prefix test would put
+            // /models/loras_old under /models/loras.
+            if (s.compare(0, ds.size(), ds) == 0 &&
+                (s.size() == ds.size() || s[ds.size()] == '/')) return true;
+        }
+        return false;
+    };
+    if (under(cfg_.lora_dirs))       return ModelKind::LoRA;
+    if (under(cfg_.checkpoint_dirs)) return ModelKind::SDXLCheckpoint;
+    return ModelKind::Unknown;   // the other families are classified by the hasher
+}
+
+// THE SAFETY NET UNDER INOTIFY.
+//
+// inotify is not a guarantee, and treating it as one cost us 1,318 LoRAs on
+// maltose (2026-09-06): 35,796 files on disk, 34,478 advertised, 1,289 of the
+// missing ones in a single directory. The kernel queue is bounded
+// (max_queued_events, 16,384 by default) and a bulk copy of 35k files
+// overruns it; every event past the limit is DROPPED and the only notice is a
+// single IN_Q_OVERFLOW, which this daemon discarded because it carries no
+// name. Files that exist on disk were then invisible for the life of the
+// process, and a job asking for one got "unknown lora".
+//
+// There is no way to make inotify lossless, so the fix is not to depend on it
+// being lossless: walk the tree and register whatever is missing. Runs on
+// overflow, when a new directory appears, and on a timer.
+std::size_t ModelRegistry::reconcile(const char* why) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::size_t before = 0;
+    { std::shared_lock lock(mu_); before = by_path_.size(); }
+
+    const auto sweep = [this](const std::vector<std::filesystem::path>& dirs, ModelKind k) {
+        for (const auto& d : dirs) {
+            if (stopping_.load(std::memory_order_acquire)) return;
+            try {
+                scan_directory(d, k, /*only_new=*/true);
+            } catch (const std::exception& ex) {
+                spdlog::error("registry: reconcile of {} aborted: {}", d.string(), ex.what());
+            } catch (...) {
+                spdlog::error("registry: reconcile of {} aborted on a non-std exception",
+                              d.string());
+            }
+        }
+    };
+    sweep(cfg_.checkpoint_dirs, ModelKind::SDXLCheckpoint);
+    sweep(cfg_.zimage_dirs, ModelKind::Unknown);
+    sweep(cfg_.flux2_dirs,  ModelKind::Unknown);
+    sweep(cfg_.anima_dirs,  ModelKind::Unknown);
+    sweep(cfg_.ltx_dirs,    ModelKind::Unknown);
+    sweep(cfg_.h3_dirs,     ModelKind::Unknown);
+    sweep(cfg_.lora_dirs,   ModelKind::LoRA);
+
+    std::size_t after = 0;
+    { std::shared_lock lock(mu_); after = by_path_.size(); }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    const std::size_t found = after > before ? after - before : 0;
+
+    if (found) {
+        // WARN, not info: every file here is one inotify lost, and it was
+        // missing from the catalog until this moment. A burrow silently short
+        // of the models it is supposed to have is exactly the failure this
+        // exists to surface, so it must be greppable and must not read as
+        // routine bookkeeping.
+        spdlog::warn("registry: reconcile ({}) RECOVERED {} file(s) inotify missed "
+                     "— now {} known, swept in {} ms", why, found, after, ms);
+    } else {
+        spdlog::info("registry: reconcile ({}) — {} known, nothing missing, {} ms",
+                     why, after, ms);
+    }
+    return found;
+}
+
+void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind hint,
+                                   bool only_new) {
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) {
         // CONFIGURATION ERROR, not a passing note: every model that directory
@@ -1248,6 +1383,15 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         if (!de.is_regular_file(fec)) continue;   // break, or one unreadable file silently truncates
                                                   // the entire model walk (every later file skipped).
         if (de.path().extension() != ".safetensors") continue;
+
+        // Reconcile sweep: leave anything already known exactly as it is.
+        // Cheap enough to run over 35,796 files -- one hash-map probe per
+        // path, no stat and no fpcache read, so a sweep that finds nothing
+        // costs the directory walk and nothing else.
+        if (only_new) {
+            std::shared_lock lock(mu_);
+            if (by_path_.contains(de.path().string())) continue;
+        }
 
         // ONE LINE PER FILE, NEVER AGGREGATED.
         //

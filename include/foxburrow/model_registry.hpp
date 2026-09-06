@@ -246,6 +246,12 @@ public:
         std::vector<std::filesystem::path> h3_dirs;
         // Number of background hasher threads. CPU-bound (~500 MB/s per core).
         int hasher_threads = 4;
+        // [dirs] reconcile_minutes — how often to walk the tree and pick up
+        // whatever inotify lost. 0 disables it, which means trusting inotify
+        // to be lossless; it is not (maltose lost 1,318 LoRAs to one queue
+        // overflow). 30 minutes costs one metadata walk and bounds how long a
+        // burrow can sit short of models nobody has noticed are gone.
+        int reconcile_minutes = 30;
     };
 
     explicit ModelRegistry(Config cfg);
@@ -377,7 +383,20 @@ public:
     std::vector<ModelEntry> list_anima_dits() const;
 
 private:
-    void scan_directory(const std::filesystem::path& dir, ModelKind hint);
+    // only_new: skip any path already in by_path_ instead of re-registering it.
+    // Required by the reconcile sweep -- a plain re-scan OVERWRITES the entry
+    // with a fresh Pending one, which would drop a Ready model back into the
+    // hash queue and un-advertise it for as long as the re-hash takes. In-place
+    // content changes are inotify's job (IN_CLOSE_WRITE), not the sweep's.
+    void scan_directory(const std::filesystem::path& dir, ModelKind hint,
+                        bool only_new = false);
+
+    // Walk every configured directory and register anything the registry does
+    // not already know about. The safety net under inotify, which can and does
+    // lose events. Returns the number of files newly registered.
+    std::size_t reconcile(const char* why);
+
+    ModelKind kind_for_path(const std::filesystem::path& p) const;
     void hasher_loop();
     void process_entry(std::shared_ptr<ModelEntry> e);
 

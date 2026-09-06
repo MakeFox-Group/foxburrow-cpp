@@ -146,6 +146,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     rcfg.ltx_dirs        = config_.ltx_dirs;
     rcfg.h3_dirs         = config_.h3_dirs;
     rcfg.hasher_threads  = config_.hasher_threads;
+    rcfg.reconcile_minutes = config_.reconcile_minutes;
     registry_ = std::make_unique<ModelRegistry>(std::move(rcfg));
     // The host warmer resolves map/hint stems through the registry, so it is
     // built right after it. The pools it warms into exist only after

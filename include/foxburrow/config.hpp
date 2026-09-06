@@ -101,6 +101,12 @@ struct DirsConfig {
     // Directory of standalone VAE .safetensors files (e.g. sdxl-vae-fp16-fix).
     // Bare-name overrides in the [vae] section resolve against this dir.
     std::filesystem::path vaes;
+    // How often (minutes) to walk the model tree and register anything inotify
+    // failed to report. 0 disables it. inotify's kernel queue is bounded and a
+    // bulk copy overruns it silently -- maltose lost 1,318 LoRAs that way on
+    // 2026-09-06, 1,289 of them from one directory, and nothing in the daemon
+    // noticed until the counts were compared by hand.
+    int reconcile_minutes = 30;
 };
 
 struct TokenizersConfig {

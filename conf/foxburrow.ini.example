@@ -38,6 +38,15 @@ loras       = /var/lib/foxburrow/models/loras
 zimage      = /var/lib/foxburrow/models/zimage
 upscalers   = /var/lib/foxburrow/models/upscalers
 
+# How often (minutes) to walk the tree and register anything inotify failed to
+# report. 0 disables it, which means trusting inotify to be lossless. It is
+# not: its kernel queue is bounded (max_queued_events) and a bulk copy of tens
+# of thousands of files overruns it, dropping every event past the limit.
+# Maltose came up 1,318 LoRAs short that way, 1,289 of them from one directory,
+# and nothing in the daemon noticed until the counts were compared by hand.
+# A sweep over 5,711 entries with nothing missing costs ~20 ms.
+reconcile_minutes = 30
+
 # Optional directories.
 # anima       = /var/lib/foxburrow/models/anima
 # flux2       = /var/lib/foxburrow/models/flux2

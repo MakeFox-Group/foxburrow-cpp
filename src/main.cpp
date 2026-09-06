@@ -1371,6 +1371,7 @@ int main(int argc, char** argv) {
     cfg.vae_sd15_default   = vae_sd15_default;
     cfg.vae_zimage_default = vae_zimage_default;
     cfg.hasher_threads = hasher_threads;
+    cfg.reconcile_minutes = ini.dirs.reconcile_minutes;
     cfg.per_gpu = std::move(per_gpu);
     cfg.defaults = ini.defaults;
     // CLI beats INI, and lands on the fields the coalescer resolves through

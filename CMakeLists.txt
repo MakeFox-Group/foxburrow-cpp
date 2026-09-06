@@ -678,3 +678,137 @@ target_link_libraries(foxburrow_core PUBLIC cuda)
 # cublasGemmStridedBatchedEx on the ATen handle). Same library libtorch_cuda
 # already loads at runtime; linking it explicitly resolves our own symbols.
 target_link_libraries(foxburrow_core PUBLIC CUDA::cublas)
+
+# ---------------------------------------------------------------------------
+# INSTALL — a self-contained tree under /usr/foxburrow, so a burrow no longer
+# depends on anyone's home directory.
+#
+#   cmake --build build -j<n>
+#   sudo cmake --install build            (prefix defaults to /usr/foxburrow)
+#
+# Layout:
+#   bin/     foxburrowd + the acceptance/diagnostic tools
+#   lib/     the libtorch shared objects the daemon links against
+#   conf/    settings.ini.example ONLY — never the live settings.ini
+#   assets/  the four tokenizers, which the daemon cannot start without
+#   data/    profile journal the daemon writes at runtime (created empty)
+#   logs/    daemon log destination (created empty)
+#
+# WHY THE LIBRARIES COME TOO. The build links libtorch out of a home directory.
+# Installing binaries without those .so files would leave an installed tree that
+# still cannot run without the home directory it was meant to replace, so the
+# install copies them and the binaries carry $ORIGIN/../lib on their RPATH.
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+    set(CMAKE_INSTALL_PREFIX "/usr/foxburrow" CACHE PATH "install prefix" FORCE)
+endif()
+# lib, NOT lib64. GNUInstallDirs picks lib64 on Fedora, which silently breaks
+# the $ORIGIN/../lib RPATH below — the loader then falls through to whatever
+# absolute libtorch path the build happened to use, i.e. exactly the home
+# directory this install exists to stop depending on. This is a private tree,
+# not a distro one, so the multilib convention buys nothing here.
+set(CMAKE_INSTALL_LIBDIR "lib")
+set(FB_USER "makefoxbot" CACHE STRING "user:group that owns the installed tree and runs the unit")
+
+# ONE RPATH FOR BOTH TREES, stamped at BUILD time.
+#
+# Not an install-time rewrite: ELF RPATH can only be shrunk in place, and the
+# install RPATH is necessarily LONGER than the build one (it gains
+# $ORIGIN/../lib), so CMake's rewrite fails outright with no patchelf on these
+# hosts. Building with the final RPATH sidesteps that. It costs nothing: the
+# absolute libtorch path keeps the build tree runnable in place, and
+# $ORIGIN/../lib simply resolves to nothing there.
+#
+# INSTALL_RPATH_USE_LINK_PATH is OFF deliberately — it is what appends every
+# link directory and made the string outgrow the original.
+get_filename_component(_FB_TORCH_LIBS_DIR "${_TORCH_LIB_DIR}" ABSOLUTE)
+set(FB_RPATH "$ORIGIN/../lib:${_FB_TORCH_LIBS_DIR}:/usr/lib64/nvshmem/13:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib")
+
+set(FB_INSTALL_TOOLS foxburrowd vmm_check ledger_check layout_check ws_probe
+                     st_roundtrip st_read_check vdn_bench)
+foreach(_t IN LISTS FB_INSTALL_TOOLS)
+    if(TARGET ${_t})
+        set_target_properties(${_t} PROPERTIES
+            BUILD_RPATH               "${FB_RPATH}"
+            INSTALL_RPATH             "${FB_RPATH}"
+            BUILD_WITH_INSTALL_RPATH  TRUE
+            INSTALL_RPATH_USE_LINK_PATH FALSE)
+        install(TARGETS ${_t} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+endforeach()
+
+# The libtorch shared objects, from the directory the build used. GLOB at
+# configure time is correct here: the toolchain is pinned per host, and a new
+# libtorch means a reconfigure anyway.
+file(GLOB _FB_TORCH_SO "${_FB_TORCH_LIBS_DIR}/lib*.so*")
+if(_FB_TORCH_SO)
+    install(FILES ${_FB_TORCH_SO} DESTINATION ${CMAKE_INSTALL_LIBDIR})
+else()
+    message(WARNING "install: no libtorch .so under ${_FB_TORCH_LIBS_DIR} — the "
+                    "installed daemon will still depend on that directory")
+endif()
+
+# Tokenizers. Not optional: the dispatcher loads CLIP BPE, Qwen3, T5 and UMT5 at
+# startup and refuses to come up without them.
+install(DIRECTORY assets/ DESTINATION assets)
+
+# EXAMPLE ONLY. The live settings.ini is operator state — copied in by hand
+# once, never written by an install, or a deploy would silently revert a
+# burrow's tuning.
+install(FILES conf/foxburrow.ini.example DESTINATION conf RENAME settings.ini.example)
+
+configure_file(conf/foxburrow.service.in "${CMAKE_CURRENT_BINARY_DIR}/foxburrow.service" @ONLY)
+
+# Runtime-writable directories, created empty so an install never clobbers
+# accumulated history.
+install(CODE "file(MAKE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}/data/profiles\")")
+install(CODE "file(MAKE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}/logs\")")
+
+# ---- account, ownership, unit -------------------------------------------
+# All of this needs root and is skipped (with a message, never an error) when
+# the install is staged somewhere unprivileged — so `cmake --install --prefix
+# /tmp/stage` still works for inspection.
+install(CODE "
+  set(FB_USER \"${FB_USER}\")
+  set(FB_UNIT \"${CMAKE_CURRENT_BINARY_DIR}/foxburrow.service\")
+  execute_process(COMMAND id -u OUTPUT_VARIABLE _uid OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT _uid STREQUAL \"0\")
+    message(STATUS \"install: not root — skipping user creation, chown and unit install\")
+  else()
+    # Account first: chown needs it to exist. Both checked separately because a
+    # group can outlive a removed user.
+    execute_process(COMMAND getent group \\${FB_USER} RESULT_VARIABLE _g OUTPUT_QUIET ERROR_QUIET)
+    if(NOT _g EQUAL 0)
+      message(STATUS \"install: creating group \\${FB_USER}\")
+      execute_process(COMMAND groupadd --system \\${FB_USER})
+    endif()
+    execute_process(COMMAND id -u \\${FB_USER} RESULT_VARIABLE _u OUTPUT_QUIET ERROR_QUIET)
+    if(NOT _u EQUAL 0)
+      message(STATUS \"install: creating user \\${FB_USER}\")
+      execute_process(COMMAND useradd --system --gid \\${FB_USER}
+                              --home-dir \\${CMAKE_INSTALL_PREFIX}
+                              --shell /sbin/nologin \\${FB_USER})
+    endif()
+
+    # Ownership: the directories we installed, ONE BY ONE. Deliberately NOT a
+    # recursive chown of the prefix — models/ lives under it and holds hundreds
+    # of thousands of files across terabytes; walking it would add many minutes
+    # to every install and it is not ours to own.
+    foreach(_d bin lib conf assets data logs)
+      if(EXISTS \"\\${CMAKE_INSTALL_PREFIX}/\\${_d}\")
+        execute_process(COMMAND chown -R \\${FB_USER}:\\${FB_USER}
+                                \"\\${CMAKE_INSTALL_PREFIX}/\\${_d}\")
+      endif()
+    endforeach()
+    # The prefix itself, without -R, so models/ keeps its own ownership.
+    execute_process(COMMAND chown \\${FB_USER}:\\${FB_USER} \"\\${CMAKE_INSTALL_PREFIX}\")
+
+    # Unit, overwritten on purpose so a deploy cannot leave a stale ExecStart
+    # pointing at the previous layout.
+    message(STATUS \"install: writing /etc/systemd/system/foxburrow.service\")
+    file(COPY_FILE \\${FB_UNIT} /etc/systemd/system/foxburrow.service)
+    execute_process(COMMAND systemctl daemon-reload)
+    message(STATUS \"install: unit installed — 'systemctl restart foxburrow' to apply\")
+  endif()
+")

@@ -1,0 +1,62 @@
+[Unit]
+Description=foxburrow-cpp inference daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@FB_USER@
+Group=@FB_USER@
+
+# Installed tree. Everything the daemon needs lives under one prefix so a
+# burrow does not depend on anyone's home directory: bin/, lib/ (the bundled
+# libtorch), conf/, assets/ (tokenizers), data/ (profile journal) and logs/.
+#
+# WorkingDirectory is load-bearing, not cosmetic: the daemon writes
+# data/profiles/*.jsonl and foxburrowd.crash.log RELATIVE to it.
+WorkingDirectory=@FB_PREFIX@
+ExecStart=@FB_PREFIX@/bin/foxburrowd --config @FB_PREFIX@/conf/settings.ini
+
+# Logs append across restarts, same as the fleet.
+StandardOutput=append:@FB_PREFIX@/logs/foxburrowd.log
+StandardError=append:@FB_PREFIX@/logs/foxburrowd.log
+
+# Auto-recover on crash only (never restarts a healthy-but-stuck daemon -- the
+# process stays up on a stuck job, so this won't scythe it). ~20 s gives the CUDA
+# context time to release before relaunch.
+Restart=on-failure
+RestartSec=20
+# foxburrowd handles SIGTERM as a graceful shutdown (re-queues in-flight jobs).
+KillSignal=SIGTERM
+
+# Shutdown tears down hundreds of GB of host RAM caches and can legitimately take
+# SEVERAL MINUTES. 30 s was far too short on the fleet: every restart hit
+# 'stop-sigterm timed out', and Fedora's type-wide 10-timeout-abort.conf turns a
+# stop timeout into SIGABRT -- aborting a process holding hundreds of GB and
+# attempting a coredump (maltose produced a 14.5 GB truncated one). 10 minutes is
+# a bound, not a target; a daemon still stopping after that is genuinely wedged.
+TimeoutStopSec=600
+
+# Give the DRIVER time to reclaim VRAM after the process is gone.
+#
+# systemd already guarantees the old instance is dead before the new one starts:
+# it tracks the unit's CGROUP, and with the default KillMode=control-group the
+# unit is not `inactive` until every process in it has exited. What systemd
+# cannot see is the NVIDIA driver, which tears the CUDA context down
+# ASYNCHRONOUSLY after exit. Start the successor too early and it anchors its
+# VRAM budget against memory the predecessor has not released yet.
+#
+# ExecStopPost runs as part of the STOP job, so the unit stays `deactivating`
+# until it returns and the following start cannot begin early. RestartSec above
+# does NOT cover this: that applies only to AUTOMATIC restarts, while
+# `systemctl restart` stops and starts back to back. The `-` prefix keeps a
+# non-zero exit from marking the unit failed.
+ExecStopPost=-/usr/bin/sleep 5
+
+# systemd-oomd kills by cgroup memory pressure, and the burrow is by far the
+# largest cgroup on any of these boxes -- exactly what oomd reaches for first,
+# killing a healthy inference daemon merely for being big.
+ManagedOOMPreference=avoid
+
+[Install]
+WantedBy=multi-user.target

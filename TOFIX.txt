@@ -219,6 +219,85 @@ Fix direction: retain/join workers or move their complete shared lifetime into
 Validation: barrier-held prep exceeds the drain deadline, driver destruction
             occurs, then prep resumes; run under AddressSanitizer.
 
+F014 — MEDIUM — Startup warms a permanent header cache with no consumers
+Status: CONFIRMED / SOURCE
+Evidence: src/main.cpp:1041-1043; src/header_cache.cpp:62-112;
+          include/foxburrow/model_source.hpp:101; repository-wide caller search.
+Trigger: startup with checkpoint/VAE directories containing safetensors files.
+Defect: warm_header_cache parses and retains their headers, but its call is the
+        only caller of cached_header in the entire source/header tree. Actual
+        ModelSource sizing opens a different header through its own cell.
+Impact: duplicate startup I/O and permanently retained parsed metadata without
+        the advertised shared sizing-cache benefit. The dormant cache is also
+        keyed only by path and has no invalidation if it is later connected.
+Fix direction: choose one header identity/lifetime interface, make its callers
+               explicit, and include file-change invalidation before wiring it.
+Validation: count physical header parses across startup and repeated sizing;
+            replacing a file must yield current metadata rather than stale data.
+
+F015 — MEDIUM — H2D instrumentation misses active weight-upload paths
+Status: CONFIRMED / SOURCE
+Evidence: src/pinned_staging.cpp:153-184; src/stage.cpp:212;
+          src/minimax_h3_text.cpp:277-294, 655-664;
+          src/minimax_h3_pipeline.cpp:812-830;
+          src/anima_pipeline.cpp:320-324.
+Trigger: load H3 text embeddings/vision weights onto a device.
+Defect: those loaders call Tensor::to(device) directly without feeding the
+        ring's per-component counter or H2D IoScope. They run inside the text
+        ComponentLoadScope, so their transfer bytes are absent from its tally.
+        Anima's direct path manually repairs the component tally, demonstrating
+        that the common ring is not the asserted universal upload chokepoint.
+Impact: H2D metrics cannot be treated as complete weight-transfer totals, which
+        weakens validation of the primary goal of minimizing transfers. This
+        finding does not claim CUPTI-level measurements omit these transfers.
+Fix direction: use a shared transfer adapter/accounting contract and distinguish
+               attempted/enqueued bytes, completed DMA, and elapsed load time.
+Validation: reconcile a known cold load's tensors against reported bytes for
+            each family, including direct copies, streaming, retries and hits.
+
+F016 — HIGH — Anima publishes modules with missing required parameters
+Status: CONFIRMED / SOURCE
+Evidence: src/anima_pipeline.cpp:297-330, 516, 627.
+Trigger: a structurally readable checkpoint omits a named module parameter.
+Defect: load_resident logs and continues, then returns normally even when miss
+        is nonzero. Both text and diffusion loaders call it without rejecting
+        the partial result. Missing buffers may be optional; named parameters
+        are not distinguished by an explicit optional-key contract here.
+Impact: an incomplete module reaches execution with constructor/default values
+        or wrong device storage, producing incorrect output or a later failure
+        instead of a precise load-time rejection.
+Fix direction: define required/optional keys per architecture and validate the
+               complete manifest before publishing a usable module.
+Validation: remove each required tensor in a tiny fixture; loading must reject
+            with its name, while explicitly optional tensors remain supported.
+
+F017 — MEDIUM — Safetensors header parsing has no metadata resource bound
+Status: CONFIRMED / SOURCE
+Evidence: src/safetensors.cpp:290-303; src/header_cache.cpp:95-105.
+Trigger: a large file declares an enormous header length within its file size.
+Defect: the only length bound is total file size. A string of that length is
+        allocated and then parsed into a second JSON representation before
+        tensor validation. Header-only discovery takes the same path.
+Impact: malformed model metadata can consume many GiB of RAM during discovery
+        or loading, outside the weight-pool budget, before it can be rejected.
+Fix direction: establish explicit supported metadata size/structure limits and
+               validate lengths before allocating the complete header.
+Validation: sparse-file fixtures with huge advertised headers, excessive tensor
+            counts and nesting; reject without allocating proportional memory.
+
+F018 — MEDIUM — REST timeout loses the handle to still-running work
+Status: CONFIRMED / SOURCE
+Evidence: src/http_server.cpp:5083-5125.
+Trigger: synchronous generation takes longer than wait_timeout.
+Defect: the handler returns 504 while the queued job continues, but its error
+        body supplies neither job_id nor a location for subsequent inspection.
+Impact: callers cannot reliably reconcile the accepted job and may duplicate
+        expensive work by retrying; retained output can go uncollected.
+Fix direction: return stable attempt identity on acceptance and every timeout,
+               with documented polling/cancellation and idempotency semantics.
+Validation: force work past the wait deadline, recover the same result through
+            its returned handle, and retry without creating duplicate execution.
+
 Coverage ledger
 ===============
 Batch 1 — build/configuration/install and audit harness:
@@ -237,6 +316,17 @@ Batch 2 — protocol and job ownership (partial subsystem pass):
   Remaining within this pass: uploads/auth edge cases, all REST routes,
         malformed payload validation, admission concurrency, client recovery.
 
+Batch 3 — scheduling/cache/loader cross-checks (partial subsystem pass):
+  Read: placement interfaces and cost/heat/resident-delta calculation; pool
+        single-flight publication, admission and eviction; host capture and
+        staging interfaces; header cache and ModelSource readers; safetensors
+        header/shape bounds; H3 text/vision loading; Anima resident loading;
+        allocator lifetime/recordStream and VMM release interfaces.
+  Checked: repository-wide header-cache callers and direct weight-copy paths.
+  Not yet verified: placement quality on fleet traces, eviction concurrency,
+        all loader/key variants, DMA totals against a device profiler, full
+        allocator implementation and custom-kernel numerical correctness.
+
 Next passes (not yet completed):
   WorkQueue, event delivery, stages, lanes, scheduler and H2D economics.
   Registry identity/invalidation, host pools, warming, file readers and bakes.
@@ -250,3 +340,7 @@ Read-only GPU census: local RTX 5090, 32,607 MiB total, 32,032 MiB used when
 checked. No inference or allocator test was launched on that occupied card.
 The HTML manual under docs/html is developed alongside this ledger. Coverage
 and unresolved questions will be updated as each pass is completed.
+
+Probe limitation (batch 3): an isolated C++20 extraction of Job::set_state
+was prepared for ThreadSanitizer. Linking failed because the installed
+/usr/lib64/libtsan.so.2.0.0 is missing. No sanitizer result is claimed.

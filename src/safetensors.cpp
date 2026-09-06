@@ -178,6 +178,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         // filesystem costs a cold load — the thing that makes a slow-disk box
         // depend on its host pool.
         IoScope _io(IoPhase::Disk, static_cast<std::uint64_t>(n));
+        const auto t_read0 = std::chrono::steady_clock::now();
+        unsigned used_threads = 1;
         auto* base = static_cast<std::byte*>(dst);
 
         // One chunk at a time, claimed by whichever thread is free. Returns
@@ -253,10 +255,35 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                 spdlog::warn("[safetensors] could only start {} of {} reader thread(s) "
                              "({}) — reading with fewer", ts.size() + 1, nthreads, e.what());
             }
+            used_threads = static_cast<unsigned>(ts.size()) + 1;   // + this thread
             worker();
             // ~JoinAll joins here, before the rethrow below.
         }
         if (first_err) std::rethrow_exception(first_err);
+
+        // EVERY DISK READ SAYS WHAT IT TOUCHED, HOW LONG IT TOOK, AND HOW FAST.
+        //
+        // The [io] line is a process-wide cumulative total, which answers "is
+        // disk the bottleneck" but not "which file was slow, and when". A
+        // per-read line makes a single bad load attributable to a file and a
+        // moment instead of an average — and on a box whose disks are the
+        // known constraint, that is the number to watch.
+        //
+        // The two header reads (an 8-byte length and the JSON) are logged too,
+        // deliberately: they are real reads, they show the per-open seek cost,
+        // and if one is ever slow that is worth seeing rather than hiding
+        // under a size threshold.
+        {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_read0).count();
+            const double mib = static_cast<double>(n) / (1024.0 * 1024.0);
+            spdlog::info("[disk] {} read {:.2f} MiB @off {} in {:.1f} ms "
+                         "({:.0f} MiB/s, {} thread(s) x {} MiB)",
+                         path.filename().string(), mib,
+                         static_cast<long long>(off), ms,
+                         ms > 0.0 ? mib / (ms / 1000.0) : 0.0,
+                         used_threads, kReadChunk >> 20);
+        }
     };
 
     // Header length: 8 bytes little-endian u64.

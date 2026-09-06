@@ -1,4 +1,5 @@
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/io_meter.hpp"   // disk-read phase accounting
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/model_cache.hpp"   // emergency_release when RAM is gone
@@ -96,6 +97,11 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // on large requests and is NOT an error; treating one as complete is how a
     // silently truncated tensor reaches a forward pass.
     const auto read_exact = [&](void* dst, std::size_t n, off_t off) {
+        // DISK phase (io_meter): this is the only place a safetensors data
+        // section is actually read, so it is the honest measure of what the
+        // filesystem costs a cold load — the thing that makes a slow-disk box
+        // depend on its host pool.
+        IoScope _io(IoPhase::Disk, static_cast<std::uint64_t>(n));
         auto* p = static_cast<std::byte*>(dst);
         std::size_t done = 0;
         while (done < n) {

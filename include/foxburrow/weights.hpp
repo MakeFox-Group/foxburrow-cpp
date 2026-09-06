@@ -2,6 +2,7 @@
 
 #include "foxburrow/component_id.hpp"        // §7.6.2 ComponentPayloadHash
 #include "foxburrow/state_dict_loader.hpp"   // LoadStats
+#include "foxburrow/io_meter.hpp"           // per-phase load accounting
 
 #include <torch/torch.h>
 #include <spdlog/spdlog.h>
@@ -80,6 +81,11 @@ public:
     // these two must stay in the tens/hundreds and the low hundreds of GiB.
     static std::size_t live_slabs() noexcept;
     static std::size_t live_bytes() noexcept;
+    // Time OUR OWN page-locking (the slabs), separately from torch's: this is
+    // the cost the master-capture path pays, and the number to watch when
+    // judging whether one big pin beats many small ones.
+    static std::int64_t alloc_us() noexcept;
+    static std::int64_t free_us() noexcept;
     // Monotonic count of page-lock requests the driver REFUSED even after a
     // cache reclaim. This is the honest "the host is actually out" signal —
     // unlike a low MemAvailable, which is the designed steady state on a box
@@ -113,6 +119,15 @@ struct PinnedHostCensus {
     std::size_t bytes       = 0;
     std::size_t idle_blocks = 0;   // cached and reclaimable RIGHT NOW
     std::size_t idle_bytes  = 0;
+    // WHAT PAGE-LOCKING ACTUALLY COSTS IN TIME. cudaHostAlloc is not a
+    // bookkeeping call: the driver has to pin and map every page, so the cost
+    // scales with BYTES, and cudaHostFree scales the same way. The allocator
+    // has always tracked this and we were not reading it.
+    std::int64_t alloc_us    = 0;  // cumulative time inside cudaHostAlloc
+    std::int64_t alloc_calls = 0;
+    std::int64_t alloc_max_us= 0;  // worst single call
+    std::int64_t free_us     = 0;  // cumulative time inside cudaHostFree
+    std::int64_t free_calls  = 0;
 };
 [[nodiscard]] PinnedHostCensus pinned_host_census() noexcept;
 
@@ -369,7 +384,11 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
     w.reserve_pinned(want + n_pinned * 256);
     // D2H into a temporary, then straight into the slab: peak host cost is the
     // slab plus ONE tensor, never a second full copy of the model.
-    const auto to_host = [](const torch::Tensor& t) {
+    const auto to_host = [&host_bytes_of](const torch::Tensor& t) {
+        // D2H phase (io_meter): capturing a live module back to host is the
+        // only device->host bulk move on the load paths, and it is what a
+        // module-captured master (the encoders, the VAEs) pays at capture.
+        IoScope _io(IoPhase::D2H, host_bytes_of(t));
         return t.detach().to(torch::kCPU).contiguous();
     };
     std::size_t stripped = 0;

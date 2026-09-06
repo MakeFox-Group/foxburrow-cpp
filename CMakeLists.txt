@@ -400,6 +400,7 @@ add_library(foxburrow_core STATIC
     src/safetensors_writer.cpp
     src/fp8_weight_cache.cpp
     src/sdxl_checkpoint_loader.cpp
+    src/io_meter.cpp
     src/weights.cpp
     src/pinned_staging.cpp
     src/block_prefetcher.cpp

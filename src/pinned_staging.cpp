@@ -1,4 +1,5 @@
 #include "foxburrow/pinned_staging.hpp"
+#include "foxburrow/io_meter.hpp"   // H2D phase accounting
 
 #include <chrono>
 
@@ -175,6 +176,12 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     //
     // Detected, not assumed: cudaPointerGetAttributes reports the registration,
     // so a pageable caller still gets the ring and nothing regresses.
+    // H2D phase (io_meter). Every host->device upload in the daemon funnels
+    // through copy_h2d, so one scope here covers the whole fleet of callers.
+    // Note this times the ENQUEUE plus whatever staging/synchronisation the
+    // chosen path does, not the DMA's completion on the device — the ring
+    // path blocks on its buffers, the direct path does not.
+    IoScope _io_h2d(IoPhase::H2D, static_cast<std::uint64_t>(bytes));
     {
         cudaPointerAttributes pa{};
         if (cudaPointerGetAttributes(&pa, src) == cudaSuccess

@@ -20,6 +20,7 @@
 #include <spdlog/spdlog.h>
 
 #include "foxburrow/weights.hpp"   // PinnedHostSlab census for the granularity tripwire
+#include "foxburrow/io_meter.hpp"   // disk / pin / h2d / d2h phase totals
 
 #include <atomic>
 #include <cstdint>
@@ -126,6 +127,11 @@ void start_host_monitor() {
                                  refaults, (refaults * 4096) >> 20,
                                  now.mem_avail_kb >> 20);
                 }
+                // WHERE COLD-LOAD TIME GOES, once per interval. Cumulative
+                // process totals with a rate each, so "loads are slow" can be
+                // answered with a phase instead of a guess.
+                spdlog::info("{}", io_meter_report());
+
                 // PAGE-LOCK GRANULARITY: DETECT **AND RECOVER**.
                 //
                 // Total page-locked bytes are not the hazard (a 590 GiB host

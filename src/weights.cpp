@@ -1,6 +1,7 @@
 #include "foxburrow/weights.hpp"
 
 #include "foxburrow/pinned_staging.hpp"
+#include "foxburrow/io_meter.hpp"   // pin/D2H phase accounting
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/core/CachingHostAllocator.h>   // host-allocator census + empty_cache (recovery)
@@ -315,6 +316,8 @@ namespace {
 std::atomic<std::size_t> g_slab_count{0};
 std::atomic<std::size_t> g_slab_bytes{0};
 std::atomic<std::size_t> g_slab_refusals{0};
+std::atomic<std::int64_t> g_slab_alloc_us{0};
+std::atomic<std::int64_t> g_slab_free_us{0};
 constexpr std::size_t kSlabAlign = 256;
 }  // namespace
 
@@ -332,6 +335,11 @@ PinnedHostCensus pinned_host_census() noexcept {
         // "Idle" = held but not handed out: exactly what empty_cache can return.
         c.idle_blocks = c.blocks - std::min(c.blocks, nn(st.active_requests.current));
         c.idle_bytes  = c.bytes  - std::min(c.bytes,  nn(st.active_bytes.current));
+        c.alloc_us     = st.host_alloc_time.total;
+        c.alloc_calls  = st.host_alloc_time.count;
+        c.alloc_max_us = st.host_alloc_time.max;
+        c.free_us      = st.host_free_time.total;
+        c.free_calls   = st.host_free_time.count;
     } catch (...) {
         // Stats are a diagnostic; never let them fail a caller.
     }
@@ -376,6 +384,12 @@ std::size_t reclaim_pinned_host(const char* why, bool force) noexcept try {
     // blocked for a minute.
     if (before.idle_blocks == 0 && before.idle_bytes == 0) return 0;
     last = std::chrono::steady_clock::now();
+    // TIMED: empty_cache issues one cudaHostFree per cached block while
+    // holding the allocator's own locks, so with a blown-up cache this is
+    // thousands of driver calls and it BLOCKS every other pinned allocation
+    // in the process for the duration. If it ever runs long, that has to be
+    // visible rather than inferred.
+    const auto t0 = std::chrono::steady_clock::now();
     try {
         if (auto* ha = at::getHostAllocator(at::kCUDA)) ha->empty_cache();
     } catch (const std::exception& e) {
@@ -385,6 +399,8 @@ std::size_t reclaim_pinned_host(const char* why, bool force) noexcept try {
         return 0;
     }
     cudaGetLastError();   // a refused free must not poison an unrelated caller
+    const auto reclaim_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
     const PinnedHostCensus after = pinned_host_census();
     const std::size_t freed_bytes =
         before.bytes > after.bytes ? before.bytes - after.bytes : 0;
@@ -392,12 +408,13 @@ std::size_t reclaim_pinned_host(const char* why, bool force) noexcept try {
         before.blocks > after.blocks ? before.blocks - after.blocks : 0;
     generation.fetch_add(1, std::memory_order_release);
     if (freed_blocks || freed_bytes)
-        spdlog::info("[pinned-host] reclaimed {} cached page-locked block(s) / "
-                     "{:.1f} GiB back to the machine ({}); torch host allocator now "
-                     "holds {} block(s) / {:.1f} GiB",
-                     freed_blocks, freed_bytes / (1024.0 * 1024.0 * 1024.0),
-                     why ? why : "unspecified",
-                     after.blocks, after.bytes / (1024.0 * 1024.0 * 1024.0));
+        spdlog::log(reclaim_ms > 100.0 ? spdlog::level::warn : spdlog::level::info,
+                    "[pinned-host] reclaimed {} cached page-locked block(s) / "
+                    "{:.1f} GiB back to the machine in {:.0f} ms ({}); torch host "
+                    "allocator now holds {} block(s) / {:.1f} GiB",
+                    freed_blocks, freed_bytes / (1024.0 * 1024.0 * 1024.0),
+                    reclaim_ms, why ? why : "unspecified",
+                    after.blocks, after.bytes / (1024.0 * 1024.0 * 1024.0));
     return freed_bytes;
 } catch (...) {
     // noexcept: a logging or allocation failure in a recovery path must never
@@ -408,7 +425,15 @@ std::size_t reclaim_pinned_host(const char* why, bool force) noexcept try {
 std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept try {
     if (bytes == 0) return nullptr;
     void* p = nullptr;
-    if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess || p == nullptr) {
+    const auto t_alloc0 = std::chrono::steady_clock::now();
+    const auto rc0 = cudaHostAlloc(&p, bytes, cudaHostAllocDefault);
+    {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_alloc0).count();
+        g_slab_alloc_us.fetch_add(us, std::memory_order_relaxed);
+        io_meter_add(IoPhase::Pin, us, rc0 == cudaSuccess ? bytes : 0);
+    }
+    if (rc0 != cudaSuccess || p == nullptr) {
         // Clear the sticky-looking error the failed attempt left on this
         // thread; page-locking being refused is an expected, survivable
         // condition, not a CUDA fault.
@@ -459,6 +484,15 @@ std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept
     }
     g_slab_count.fetch_add(1, std::memory_order_relaxed);
     g_slab_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    // Page-locking is proportional to BYTES (the driver pins and maps every
+    // page), so a multi-GiB slab is real wall time on the load path, not a
+    // bookkeeping call. Say so when it is worth noticing.
+    const auto alloc_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_alloc0).count();
+    if (alloc_ms > 100.0)
+        spdlog::info("[weights] page-locked {:.0f} MiB in {:.0f} ms ({:.2f} GiB/s)",
+                     bytes / (1024.0 * 1024.0), alloc_ms,
+                     (bytes / (1024.0 * 1024.0 * 1024.0)) / (alloc_ms / 1000.0));
     return sp;
 } catch (...) {
     return nullptr;   // noexcept; the caller halves the request or goes pageable
@@ -470,7 +504,14 @@ PinnedHostSlab::~PinnedHostSlab() {
     // dropped from the host pool used to hand its blocks back to PyTorch's
     // caching host allocator, which never releases a segment, so the pool's
     // eviction could not move the machine's own memory figure.
+    const auto t_free0 = std::chrono::steady_clock::now();
     cudaFreeHost(p_);
+    {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_free0).count();
+        g_slab_free_us.fetch_add(us, std::memory_order_relaxed);
+        io_meter_add(IoPhase::Pin, us, 0);   // unpin costs time, moves no bytes
+    }
     cudaGetLastError();   // a free on a dying context must not poison a caller
     g_slab_count.fetch_sub(1, std::memory_order_relaxed);
     g_slab_bytes.fetch_sub(cap_, std::memory_order_relaxed);
@@ -499,6 +540,12 @@ std::size_t PinnedHostSlab::live_bytes() noexcept {
 }
 std::size_t PinnedHostSlab::refusals() noexcept {
     return g_slab_refusals.load(std::memory_order_relaxed);
+}
+std::int64_t PinnedHostSlab::alloc_us() noexcept {
+    return g_slab_alloc_us.load(std::memory_order_relaxed);
+}
+std::int64_t PinnedHostSlab::free_us() noexcept {
+    return g_slab_free_us.load(std::memory_order_relaxed);
 }
 
 bool Weights::reserve_pinned(std::size_t bytes) noexcept try {

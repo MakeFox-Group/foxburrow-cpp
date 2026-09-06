@@ -725,32 +725,33 @@ set(FB_USER "makefoxbot" CACHE STRING "user:group that owns the installed tree a
 get_filename_component(_FB_TORCH_LIBS_DIR "${_TORCH_LIB_DIR}" ABSOLUTE)
 set(FB_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}:${_FB_TORCH_LIBS_DIR}:/usr/lib64/nvshmem/13:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib")
 
-set(FB_INSTALL_TOOLS foxburrowd vmm_check ledger_check layout_check ws_probe
+# ONLY THE DAEMON. The acceptance and benchmark tools (vmm_check, vdn_bench,
+# st_read_check, ...) are development instruments: they are not run in
+# production, several are EXCLUDE_FROM_ALL so a normal build never produces
+# them, and listing them made a routine deploy abort on a missing benchmark.
+# RPATH goes on EVERY target we build, so the tools stay runnable from the
+# build tree and, just as importantly, so removing them from the install list
+# does not change any target property and therefore does not force a relink on
+# hosts that already built.
+set(FB_RPATH_TARGETS foxburrowd vmm_check ledger_check layout_check ws_probe
                      st_roundtrip st_read_check vdn_bench)
-foreach(_t IN LISTS FB_INSTALL_TOOLS)
+foreach(_t IN LISTS FB_RPATH_TARGETS)
     if(TARGET ${_t})
         set_target_properties(${_t} PROPERTIES
             BUILD_RPATH               "${FB_RPATH}"
             INSTALL_RPATH             "${FB_RPATH}"
             BUILD_WITH_INSTALL_RPATH  TRUE
             INSTALL_RPATH_USE_LINK_PATH FALSE)
-        # OPTIONAL: some of these are EXCLUDE_FROM_ALL dev tools that a normal
-        # `cmake --build` never produces. Without this the install ABORTS on the
-        # first missing one, so a routine deploy fails for want of a benchmark
-        # nobody asked for — and fails one target at a time, which is worse.
-        install(TARGETS ${_t} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
     endif()
 endforeach()
 
-# The libtorch shared objects, from the directory the build used. GLOB at
-# configure time is correct here: the toolchain is pinned per host, and a new
-# libtorch means a reconfigure anyway.
+# Installed: the daemon, and nothing else.
+install(TARGETS foxburrowd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# The libtorch shared objects, from the directory the build used.
 file(GLOB _FB_TORCH_SO "${_FB_TORCH_LIBS_DIR}/lib*.so*")
 if(_FB_TORCH_SO)
     install(FILES ${_FB_TORCH_SO} DESTINATION ${CMAKE_INSTALL_LIBDIR})
-else()
-    message(WARNING "install: no libtorch .so under ${_FB_TORCH_LIBS_DIR} — the "
-                    "installed daemon will still depend on that directory")
 endif()
 
 # Tokenizers. Not optional: the dispatcher loads CLIP BPE, Qwen3, T5 and UMT5 at
@@ -758,61 +759,16 @@ endif()
 install(DIRECTORY assets/ DESTINATION assets)
 
 # EXAMPLE ONLY. The live settings.ini is operator state — copied in by hand
-# once, never written by an install, or a deploy would silently revert a
-# burrow's tuning.
+# once, never written by an install, or a deploy would silently revert tuning.
 install(FILES conf/foxburrow.ini.example DESTINATION conf RENAME settings.ini.example)
 
 configure_file(conf/foxburrow.service.in "${CMAKE_CURRENT_BINARY_DIR}/foxburrow.service" @ONLY)
+configure_file(cmake/post_install.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/fb_post_install.cmake" @ONLY)
 
-# Runtime-writable directories, created empty so an install never clobbers
-# accumulated history.
-install(CODE "file(MAKE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}/data/profiles\")")
-install(CODE "file(MAKE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}/logs\")")
-
-# ---- account, ownership, unit -------------------------------------------
-# All of this needs root and is skipped (with a message, never an error) when
-# the install is staged somewhere unprivileged — so `cmake --install --prefix
-# /tmp/stage` still works for inspection.
-install(CODE "
-  set(FB_USER \"${FB_USER}\")
-  set(FB_UNIT \"${CMAKE_CURRENT_BINARY_DIR}/foxburrow.service\")
-  execute_process(COMMAND id -u OUTPUT_VARIABLE _uid OUTPUT_STRIP_TRAILING_WHITESPACE)
-  if(NOT _uid STREQUAL \"0\")
-    message(STATUS \"install: not root — skipping user creation, chown and unit install\")
-  else()
-    # Account first: chown needs it to exist. Both checked separately because a
-    # group can outlive a removed user.
-    execute_process(COMMAND getent group \\${FB_USER} RESULT_VARIABLE _g OUTPUT_QUIET ERROR_QUIET)
-    if(NOT _g EQUAL 0)
-      message(STATUS \"install: creating group \\${FB_USER}\")
-      execute_process(COMMAND groupadd --system \\${FB_USER})
-    endif()
-    execute_process(COMMAND id -u \\${FB_USER} RESULT_VARIABLE _u OUTPUT_QUIET ERROR_QUIET)
-    if(NOT _u EQUAL 0)
-      message(STATUS \"install: creating user \\${FB_USER}\")
-      execute_process(COMMAND useradd --system --gid \\${FB_USER}
-                              --home-dir \\${CMAKE_INSTALL_PREFIX}
-                              --shell /sbin/nologin \\${FB_USER})
-    endif()
-
-    # Ownership: the directories we installed, ONE BY ONE. Deliberately NOT a
-    # recursive chown of the prefix — models/ lives under it and holds hundreds
-    # of thousands of files across terabytes; walking it would add many minutes
-    # to every install and it is not ours to own.
-    foreach(_d bin lib conf assets data logs)
-      if(EXISTS \"\\${CMAKE_INSTALL_PREFIX}/\\${_d}\")
-        execute_process(COMMAND chown -R \\${FB_USER}:\\${FB_USER}
-                                \"\\${CMAKE_INSTALL_PREFIX}/\\${_d}\")
-      endif()
-    endforeach()
-    # The prefix itself, without -R, so models/ keeps its own ownership.
-    execute_process(COMMAND chown \\${FB_USER}:\\${FB_USER} \"\\${CMAKE_INSTALL_PREFIX}\")
-
-    # Unit, overwritten on purpose so a deploy cannot leave a stale ExecStart
-    # pointing at the previous layout.
-    message(STATUS \"install: writing /etc/systemd/system/foxburrow.service\")
-    file(COPY_FILE \\${FB_UNIT} /etc/systemd/system/foxburrow.service)
-    execute_process(COMMAND systemctl daemon-reload)
-    message(STATUS \"install: unit installed — 'systemctl restart foxburrow' to apply\")
-  endif()
-")
+install(DIRECTORY DESTINATION data/profiles)
+install(DIRECTORY DESTINATION logs)
+# Account, ownership and unit live in a real script file, not an install(CODE)
+# string: that form needs every quote escaped through two levels of parsing,
+# which is exactly how the first version shipped a syntax error that aborted
+# the entire install.
+install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/fb_post_install.cmake")

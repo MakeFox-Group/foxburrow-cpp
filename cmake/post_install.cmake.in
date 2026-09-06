@@ -1,0 +1,51 @@
+# Post-install: account, ownership, systemd unit.
+#
+# A real script file rather than an install(CODE "...") string — that form needs
+# every quote and every ${} escaped through two levels of CMake parsing, which is
+# how the first version shipped a syntax error that aborted the whole install.
+#
+# Root-only. Staging to an unprivileged prefix skips all of it with a message
+# instead of failing, so `cmake --install --prefix /tmp/stage` still works.
+
+set(FB_USER   "@FB_USER@")
+set(FB_UNIT   "@CMAKE_CURRENT_BINARY_DIR@/foxburrow.service")
+set(FB_PREFIX "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+
+execute_process(COMMAND id -u OUTPUT_VARIABLE _uid OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT _uid STREQUAL "0")
+    message(STATUS "install: not root — skipping user creation, chown and unit install")
+    return()
+endif()
+
+# Account first: chown needs it. Group and user checked separately because a
+# group can outlive a removed user.
+execute_process(COMMAND getent group ${FB_USER} RESULT_VARIABLE _g OUTPUT_QUIET ERROR_QUIET)
+if(NOT _g EQUAL 0)
+    message(STATUS "install: creating group ${FB_USER}")
+    execute_process(COMMAND groupadd --system ${FB_USER})
+endif()
+execute_process(COMMAND id -u ${FB_USER} RESULT_VARIABLE _u OUTPUT_QUIET ERROR_QUIET)
+if(NOT _u EQUAL 0)
+    message(STATUS "install: creating user ${FB_USER}")
+    execute_process(COMMAND useradd --system --gid ${FB_USER}
+                            --home-dir ${FB_PREFIX} --shell /sbin/nologin ${FB_USER})
+endif()
+
+# Ownership, ONE DIRECTORY AT A TIME. Deliberately not a recursive chown of the
+# prefix: models/ lives under it and holds hundreds of thousands of files across
+# terabytes. Walking it would add minutes to every install and it is not ours.
+foreach(_d bin lib lib64 conf assets data logs)
+    if(EXISTS "${FB_PREFIX}/${_d}")
+        execute_process(COMMAND chown -R ${FB_USER}:${FB_USER} "${FB_PREFIX}/${_d}")
+    endif()
+endforeach()
+execute_process(COMMAND chown ${FB_USER}:${FB_USER} "${FB_PREFIX}")   # no -R
+
+# Unit, overwritten on purpose so a deploy cannot leave a stale ExecStart
+# pointing at the previous layout.
+if(EXISTS "${FB_UNIT}")
+    message(STATUS "install: writing /etc/systemd/system/foxburrow.service")
+    configure_file("${FB_UNIT}" /etc/systemd/system/foxburrow.service COPYONLY)
+    execute_process(COMMAND systemctl daemon-reload)
+    message(STATUS "install: unit installed — 'systemctl restart foxburrow' to apply")
+endif()

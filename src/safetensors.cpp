@@ -108,9 +108,12 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // old single-reader behaviour, so the change is revertible without a
     // rebuild. Chunk is floored at 1 MiB and threads clamped to [1, 64] so a
     // typo in the INI cannot produce a pathological read pattern.
-    const std::size_t kReadChunk = std::max<std::size_t>(
-        std::size_t(1) << 20,
-        static_cast<std::size_t>(std::max(1, runtime_tuning().safetensors_read_chunk_mib)) << 20);
+    // Clamped at BOTH ends so the comment above is actually true: an absurd
+    // chunk would collapse nchunks to 1 and silently disable the parallelism
+    // the operator was trying to tune.
+    const std::size_t kReadChunk =
+        static_cast<std::size_t>(std::clamp(runtime_tuning().safetensors_read_chunk_mib, 1, 256))
+        << 20;
     const unsigned kReadThreads =
         static_cast<unsigned>(std::clamp(runtime_tuning().safetensors_read_threads, 1, 64));
     // Below this, thread setup costs more than it saves (the 8-byte header
@@ -223,10 +226,35 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                 static_cast<unsigned>(std::min<std::size_t>(kReadThreads, nchunks));
             std::vector<std::thread> ts;
             ts.reserve(nthreads - 1);
-            // This thread is one of the readers, so only n-1 are spawned.
-            for (unsigned t = 1; t < nthreads; ++t) ts.emplace_back(worker);
+            // JOIN WHATEVER WE MANAGED TO SPAWN, on every exit.
+            //
+            // std::thread's constructor throws std::system_error when
+            // pthread_create fails (EAGAIN at RLIMIT_NPROC, a cgroup TasksMax,
+            // or pid_max). Without this guard, unwinding would destroy `ts`
+            // with successfully-created threads still in it, and ~thread() on a
+            // JOINABLE thread is std::terminate — a thread-limit hiccup during
+            // one model load would kill the daemon and every job on the box.
+            // Not hypothetical here: a loader permit is now N OS threads, so
+            // maltose runs up to 4 x 8 = 32 readers at once on top of every
+            // lane, prefetch and scheduler thread.
+            struct JoinAll {
+                std::vector<std::thread>& v;
+                ~JoinAll() { for (auto& t : v) if (t.joinable()) t.join(); }
+            } _join_all{ts};
+            try {
+                // This thread is one of the readers, so only nthreads-1 spawn.
+                for (unsigned t = 1; t < nthreads; ++t) ts.emplace_back(worker);
+            } catch (const std::system_error& e) {
+                // Could not get every thread we wanted. The ones we did get are
+                // already draining the chunk queue and this thread joins them
+                // below; fewer readers is slower, never wrong. Deliberately not
+                // fatal — the point is that a thread ceiling degrades the read
+                // instead of ending the process.
+                spdlog::warn("[safetensors] could only start {} of {} reader thread(s) "
+                             "({}) — reading with fewer", ts.size() + 1, nthreads, e.what());
+            }
             worker();
-            for (auto& t : ts) t.join();
+            // ~JoinAll joins here, before the rethrow below.
         }
         if (first_err) std::rethrow_exception(first_err);
     };

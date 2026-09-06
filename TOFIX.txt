@@ -127,6 +127,98 @@ Fix direction: check every required step, stop on failure with the command and
                reason, and separate supported non-systemd installs explicitly.
 Validation: inject a failing executable for each step in a disposable fixture.
 
+F008 — HIGH — Late atomic-job callbacks can finish a different attempt
+Status: CONFIRMED / SOURCE
+Evidence: src/work_queue.cpp:38-105, 686-738, 822-843;
+          src/gpu_runner.cpp:431-438, 1089, 1750, 1845.
+Trigger: cancel/fail an atomic job while its runner still holds it, submit a
+         fresh job with the same ID, then let the old runner finish or throw.
+Defect: submit permits replacement of terminal jobs. Atomic completion and
+        failure callbacks carry only the reusable ID; WorkQueue looks up the
+        current object without checking the original object or attempt epoch.
+Impact: old output can complete the new job, or an old failure can fail it.
+        Unique stage-generation IDs do not protect the atomic callback path.
+Fix direction: require immutable attempt identity at every completion/failure
+               boundary and reject callbacks for superseded attempts.
+Validation: barrier-controlled cancel, same-ID retry, late success and failure;
+            verify the replacement job remains untouched in both cases.
+
+F009 — HIGH — Acknowledgements can erase a newer attempt's delivery state
+Status: CONFIRMED / SOURCE
+Evidence: src/http_server.cpp:177-211, 3922-3937, 4129-4144;
+          src/work_queue.cpp:898-914.
+Trigger: an acknowledgement for an earlier attempt arrives after the same ID
+         has been reused and a new terminal record or result is stored.
+Defect: ack_terminals clears by ID alone despite terminal records containing
+        epoch fields. result_ack likewise releases the current ID's bytes
+        without matching the attempt, result version, or terminal state.
+Impact: a delayed/repeated acknowledgement can delete unacknowledged new
+        output or stop retransmission of its terminal notification.
+Fix direction: acknowledge an immutable attempt/result identity; clear only
+               an exact matching stored record. Update makefoxbot together.
+Validation: delayed and duplicated acknowledgements across same-ID retries,
+            reconnects, and out-of-order completion/acknowledgement processing.
+
+F010 — HIGH — Partial HTTP requests can exhaust the connection worker pool
+Status: CONFIRMED / SOURCE
+Evidence: src/http_server.cpp:4320-4400 (handle_one_request).
+Trigger: enough peers send the first byte of an incomplete header and stall;
+         incomplete ordinary request bodies provide another blocking path.
+Defect: poll bounds only the wait for initial readability. Synchronous
+        read_header/read then have no complete-operation deadline. Header
+        parsing precedes authentication. A size cap is not a time bound.
+Impact: all HTTP workers can remain occupied indefinitely, preventing new
+        requests and WebSocket upgrades. Existing WebSocket I/O is separate.
+Fix direction: enforce header/body/write deadlines that cancel the actual
+               operation; retain size limits and bounded connection admission.
+Validation: loopback peers stall after one byte, midway through headers and
+            bodies, and during response reads; healthy requests still progress.
+
+F011 — HIGH — WebSocket input buffering has no aggregate backpressure
+Status: CONFIRMED / SOURCE
+Evidence: src/http_server.cpp:607-636 (WSSession read/work handoff).
+Trigger: an authenticated session supplies frames faster than its serial
+         work strand can process them, especially while a handler is slow.
+Defect: each complete frame is copied into a posted closure and reads resume
+        immediately. There is no queued-message/byte budget at this handoff;
+        each queued closure retains both its payload and the session.
+Impact: process memory can grow beyond the per-frame limit. Disconnecting
+        does not itself discard the already-posted handler closures.
+Fix direction: account for queued bytes and operations, pause reads at a
+               bounded watermark, and define cancellation on session closure.
+Validation: block a handler while flooding valid maximum-sized frames; assert
+            bounded memory and deterministic recovery/disconnection behavior.
+
+F012 — HIGH — Atomic state transitions do not synchronize job timestamps
+Status: CONFIRMED / SOURCE
+Evidence: src/job.cpp:96-150; include/foxburrow/job.hpp (timings accessor);
+          src/work_queue.cpp (cancel and reap_terminal).
+Trigger: runner completion races with cancellation/failure of the same job.
+Defect: set_state writes ordinary time_point fields before the atomic CAS;
+        a competing terminal transition writes the same completed_at field.
+        The failed-CAS rollback also reads/writes that field without a lock.
+        Release/acquire on state does not serialize these competing writers.
+Impact: a C++ data race (undefined behavior), with unreliable terminal-age
+        accounting and result-reaping timing as practical consequences.
+Fix direction: publish state and timestamps through one synchronized state
+               record; readers must follow the same ownership convention.
+Validation: host-only ThreadSanitizer stress of completion/cancel/failure and
+            reaping, including a forced failed CAS and timestamp assertions.
+
+F013 — HIGH — Shutdown timeout can leave detached prep using a dead driver
+Status: CONFIRMED / SOURCE
+Evidence: src/scheduler_driver.cpp:641-710, 1988-2015.
+Trigger: CPU prep remains active longer than the 30-second stop drain, and
+         the driver is destroyed before the detached worker finishes.
+Defect: stop logs and proceeds when counters remain nonzero. Detached prep
+        captures this and later invokes wake and decrements member counters.
+Impact: use-after-free during teardown; dependent resources may also already
+        be torn down. The timeout does not cancel or transfer worker ownership.
+Fix direction: retain/join workers or move their complete shared lifetime into
+               an owned execution context that outlives every task.
+Validation: barrier-held prep exceeds the drain deadline, driver destruction
+            occurs, then prep resumes; run under AddressSanitizer.
+
 Coverage ledger
 ===============
 Batch 1 — build/configuration/install and audit harness:
@@ -135,8 +227,17 @@ Batch 1 — build/configuration/install and audit harness:
   Verified: isolated scalar-parser probe; isolated audit-runner error probe.
   Not run: complete build, live install, GPU inference, allocator stress.
 
+Batch 2 — protocol and job ownership (partial subsystem pass):
+  Read: HTTP connection and WS session pumps; claim/result/terminal handlers;
+        client acknowledgement methods; WorkQueue submit/cancel/completion/
+        release/reapers; Job transitions; runner atomic completion callbacks;
+        driver startup, stop and detached prep lifetime.
+  Verified: source interleavings only. No network flood, inference, sanitizer
+            integration run, or real service shutdown was performed.
+  Remaining within this pass: uploads/auth edge cases, all REST routes,
+        malformed payload validation, admission concurrency, client recovery.
+
 Next passes (not yet completed):
-  HTTP/WS framing, admission, acknowledgements, job ownership and result life.
   WorkQueue, event delivery, stages, lanes, scheduler and H2D economics.
   Registry identity/invalidation, host pools, warming, file readers and bakes.
   VMM/arena/shim, pin lifetimes, reclamation, capture, fault containment.

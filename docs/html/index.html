@@ -2,7 +2,7 @@
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Foxburrow implementation manual</title><link rel="stylesheet" href="style.css"></head>
 <body>
-<nav aria-label="Manual"><a href="index.html">Overview</a><a href="operations.html">Build and operation</a><a href="../../TOFIX.txt">Audit findings</a></nav>
+<nav aria-label="Manual"><a href="index.html">Overview</a><a href="operations.html">Build and operation</a><a href="protocol.html">Protocol and job lifetime</a><a href="../../TOFIX.txt">Audit findings</a></nav>
 <main>
 <h1>Foxburrow implementation manual</h1>
 <p class="note">Work in progress, begun 6 September 2026. Source baseline: <code>033f22d</code>, with daemon code through <code>29041cf</code>. Client baseline: makefoxbot <code>4afc5a49</code>. This manual describes inspected implementation; it does not certify production correctness. The <a href="../../TOFIX.txt">audit ledger</a> records defects, evidence, and remaining coverage.</p>
@@ -24,7 +24,7 @@
 </tbody></table>
 <h2>How to use these pages</h2>
 <p>Open <code>docs/html/index.html</code> locally in a browser. The manual is static HTML with a local stylesheet and needs no web service or JavaScript. Source links resolve within the checkout. On GitHub the files are reviewable as source; this change does not publish a website.</p>
-<p>The build and operation chapter is the first detailed chapter. Protocol, scheduling, H2D/cache behavior, allocator lifetime, model pipelines, and validation chapters will be added as those audit passes proceed. An entry point listed above is a navigation aid, not a claim that its entire file has already been audited.</p>
+<p>Build and operation and protocol/job lifetime chapters are available. Scheduling, H2D/cache behavior, allocator lifetime, model pipelines, and validation chapters will be added as those audit passes proceed. An entry point listed above is a navigation aid, not a claim that its entire file has already been audited.</p>
 <h2>Evidence and historical documents</h2>
 <p>The old plans preserve valuable requirements and failure histories, but mix intent, implementation status, and later corrections. Current call sites decide what executes. A confirmed audit entry names a trigger, source evidence, impact, proposed direction, and validation. Unverified concerns are kept separate. No source code changes are part of this audit.</p>
 </main><footer>Foxburrow · implementation documentation · 6 September 2026</footer>

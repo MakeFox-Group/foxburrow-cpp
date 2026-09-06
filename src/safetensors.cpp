@@ -148,8 +148,27 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // pread is positional and carries no shared file offset, so concurrent
     // readers on one fd need no locking. Work is claimed from an atomic
     // counter rather than pre-partitioned, so a slow chunk cannot leave one
-    // thread finishing alone. Concurrency ABOVE this is already bounded by
-    // the model loader gate, so this does not multiply into the whole fleet.
+    // thread finishing alone. Every piece of state here is local to the call,
+    // so N files loading at once is safe by construction.
+    //
+    // WHAT A PERMIT NOW MEANS — read this before "fixing" the arithmetic.
+    // Concurrent file opens are bounded by [caches] max_parallel_loads, whose
+    // own header warns that past 3-4 concurrent streams "ARC churn and
+    // queue-depth interactions degrade per-load latency sharply and starve
+    // other workloads on the same pool (mariadb, logs, scheduler IO)". That
+    // limit counts LOADERS, and a loader used to be one stream. It is now
+    // `safetensors_read_threads` streams, so the real figure is
+    // max_parallel_loads x threads: 4 x 8 = 32 on maltose, 2 x 8 = 16 on
+    // glucose and sucrose.
+    //
+    // That multiplication was raised with the owner on 2026-09-06 and
+    // ACCEPTED for maltose ("32 streams will be fine on this machine",
+    // hardware being redesigned around it). It is deliberate, not an
+    // oversight. If a pool ever cannot sustain it the lever is
+    // safetensors_read_threads (or max_parallel_loads), and the structural
+    // answer would be one process-wide semaphore over total reader threads so
+    // the two knobs stop multiplying — deliberately NOT built, because it
+    // would trade a fast single cold load for a bound nobody needs yet.
     const auto read_exact = [&](void* dst, std::size_t n, off_t off) {
         // DISK phase (io_meter): this is the only place a safetensors data
         // section is actually read, so it is the honest measure of what the

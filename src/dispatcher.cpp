@@ -1835,16 +1835,21 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     if (!entry) {
         entry = registry_->find_checkpoint(model_name);
         // A miss while the background walk is still running does NOT mean the
-        // model is absent -- it means its tier has not been reached. Throwing
-        // here would fail a job naming a real checkpoint, permanently and
-        // indistinguishably from a typo, for the whole startup window. Wait
-        // for discovery once, then look again.
-        if (!entry && !registry_->discovery_complete()) {
-            spdlog::info("dispatcher: '{}' not found yet — waiting for the model "
-                         "scan to finish before calling it unknown", model_name);
-            registry_->wait_for_discovery(std::chrono::minutes(5));
-            entry = registry_->find_checkpoint(model_name);
-        }
+        // model is absent -- it means its tier has not been reached. Falling
+        // through to "unknown checkpoint" would classify ModelNotFound and
+        // kill a job naming a real model, permanently and indistinguishably
+        // from a typo, for the whole startup window.
+        //
+        // BOUNCE, never wait. This runs on the lane's single serial thread:
+        // blocking it would stall every job queued behind this one, including
+        // jobs whose models are already discovered -- the wait that the
+        // no-draining and never-wait-after-acceptance rules forbid. The
+        // "accept: " prefix classifies Capacity, so the bot re-routes the job
+        // whole to a warm burrow, silently and on the bounded path, and this
+        // burrow picks it up again once the walk lands.
+        if (!entry && !registry_->discovery_complete())
+            throw std::runtime_error("accept: model scan still running, '" +
+                                     model_name + "' not walked yet");
         if (!entry) throw std::runtime_error("unknown checkpoint: " + model_name);
         if (entry->status == HashStatus::Pending ||
             entry->status == HashStatus::Hashing) {
@@ -1899,14 +1904,11 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             auto le = registry_->find_lora(lreq.name);
             // LoRAs are walked LAST and are the bulk of the tree, so this is
             // the widest version of the same window as the checkpoint lookup
-            // above: minutes on a 35,640-file library. Wait, then re-look-up,
-            // before declaring a name unknown.
-            if (!le && !registry_->discovery_complete()) {
-                spdlog::info("dispatcher: lora '{}' not found yet — waiting for the "
-                             "model scan to finish before calling it unknown", lreq.name);
-                registry_->wait_for_discovery(std::chrono::minutes(5));
-                le = registry_->find_lora(lreq.name);
-            }
+            // above: minutes on a 35,640-file library. Same bounce, same
+            // reason -- never block the lane thread.
+            if (!le && !registry_->discovery_complete())
+                throw std::runtime_error("accept: model scan still running, lora '" +
+                                         lreq.name + "' not walked yet");
             if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
             if (le->status == HashStatus::Pending ||
                 le->status == HashStatus::Hashing) {

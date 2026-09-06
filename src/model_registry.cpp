@@ -739,11 +739,12 @@ ModelRegistry::~ModelRegistry() {
     // unwinds within one entry rather than making the restart wait out a
     // 35,640-file tier; the same flag stops the hashers draining behind it.
     //
-    // Wake discovery waiters BEFORE the join, not after: a lookup parked in
-    // wait_for_discovery is holding nothing the scan needs, but leaving it
-    // parked adds its full timeout to a shutdown that is already tearing the
-    // registry down beneath it.
-    discovery_cv_.notify_all();
+    // Residual risk, stated rather than papered over: the poll sits BETWEEN
+    // entries, so it cannot interrupt a blocking syscall already in flight.
+    // A genuinely stalled mount can still hold this join for as long as the
+    // kernel holds that stat(). Bounding that needs async or timeout-wrapped
+    // I/O, which the walk does not have; what is fixed is the common case,
+    // where the wait was the whole remaining tier rather than one entry.
     if (scan_thread_.joinable()) scan_thread_.join();
     for (auto& t : hashers_) if (t.joinable()) t.join();
     if (watch_thread_.joinable()) watch_thread_.join();
@@ -875,17 +876,12 @@ void ModelRegistry::start() {
         spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash)",
                      total, ms, ready, total - ready);
 
-        // Release every lookup parked on a miss. Set UNDER the mutex even
-        // though the flag is atomic: atomicity does not close the window
-        // between a waiter testing the predicate and registering on the
-        // condvar, and a notify lost in that window parks it for the whole
-        // timeout. Set on the way out of a shortened walk too -- a waiter
-        // must never outlive the thread it is waiting for.
-        {
-            std::lock_guard<std::mutex> lk(discovery_mu_);
-            discovery_done_.store(true, std::memory_order_release);
-        }
-        discovery_cv_.notify_all();
+        // From here a lookup miss is a REAL miss, so the dispatcher stops
+        // bouncing jobs as capacity and starts calling names unknown again.
+        // Reached on every exit path, including a walk cut short by
+        // stopping_: the per-directory helper returns early rather than
+        // breaking the tier loops, so the store is never skipped.
+        discovery_done_.store(true, std::memory_order_release);
     });
 
     // Filesystem-watch on configured dirs. Live ModelDiscovered /
@@ -1750,19 +1746,6 @@ std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) 
     auto it = ckpt_by_lname_.find(lname);
     if (it == ckpt_by_lname_.end()) return std::nullopt;
     return *it->second;
-}
-
-bool ModelRegistry::wait_for_discovery(std::chrono::milliseconds timeout) const {
-    if (discovery_done_.load(std::memory_order_acquire)) return true;
-    std::unique_lock<std::mutex> lk(discovery_mu_);
-    discovery_cv_.wait_for(lk, timeout, [this] {
-        // stopping_ as a second exit: during teardown the walk will never
-        // complete, and a waiter that only watched discovery_done_ would hold
-        // the shutdown for its whole timeout.
-        return discovery_done_.load(std::memory_order_acquire) ||
-               stopping_.load(std::memory_order_acquire);
-    });
-    return discovery_done_.load(std::memory_order_acquire);
 }
 
 std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const {

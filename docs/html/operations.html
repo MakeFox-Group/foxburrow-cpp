@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Foxburrow — build and operation</title><link rel="stylesheet" href="style.css"></head>
+<body><nav aria-label="Manual"><a href="index.html">Overview</a><a href="operations.html">Build and operation</a><a href="../../TOFIX.txt">Audit findings</a></nav><main>
+<h1>Build, configuration, and installation</h1>
+<p>Source baseline: <code>033f22d</code>. This chapter follows <a href="../../CMakeLists.txt">CMakeLists.txt</a>, <a href="../../src/config.cpp">config.cpp</a>, <a href="../../src/main.cpp">main.cpp</a>, and the installation templates. Commands below are operator instructions, not actions performed during this audit.</p>
+<h2>Build products and dependencies</h2>
+<p>The daemon target is <code>foxburrowd</code>, linked with the static <code>foxburrow_core</code> archive and shared runtime dependencies. C++ uses C++20 and CUDA translation units use CUDA C++17. CMake requires version 3.27 or newer. Release is the default build type; it carries optimization, line information, frame pointers, and LTO when supported.</p>
+<p>The project requires libtorch 2.13 or newer. The version guard reads libtorch's <code>build-version</code> file; the recorded working stack uses CUDA 13.2. CMake first prefers <code>~/libtorch-2.13</code>, then <code>~/libtorch</code>, unless <code>Torch_DIR</code> is explicit. The toolkit and driver must support the installed libtorch and the custom kernels.</p>
+<p>Other linked dependencies include Boost.System, nlohmann-json, PNG, OpenSSL Crypto, CUPTI, NVSHMEM, fdk-aac, NVML, and jemalloc. CMake fetches spdlog v1.15.3 and CUTLASS v4.7.0. The native upscaler uses RRDBNet; TensorRT is absent from the current build. NVENC is used for video output.</p>
+<pre><code>cmake -S . -B build -G Ninja \
+  -DTorch_DIR="$HOME/libtorch-2.13/share/cmake/Torch"
+cmake --build build --target foxburrowd --parallel 4</code></pre>
+<p>Choose build parallelism for host RAM. Default custom-kernel targets cover sm_86, sm_89 and sm_120 with PTX; SageAttention3 is a separate 120a target. The root CMake file reasserts its architecture list after loading Torch unless <code>TORCH_CUDA_ARCH_LIST</code> is explicitly supplied. A <code>CMAKE_CUDA_ARCHITECTURES</code> override alone therefore does not reliably select a narrower build.</p>
+<p class="note">Audit F001: the current build enables selected warnings, but does not enforce the workspace's warnings-as-errors policy. A successful build must not be described as proof that warnings were absent.</p>
+<h2>INI parsing and validation</h2>
+<p>The parser stores ordered sections with key/value maps. Section and key names are case-sensitive. Blank lines and whole-line <code>#</code>/<code>;</code> comments are skipped. Inline comments begin at a marker preceded by whitespace; double-quoted values have their outer quotes stripped and retain their content. Repeated keys within one section overwrite previous values. Single-section lookups return the first section with that name.</p>
+<table><thead><tr><th>Section</th><th>Role</th></tr></thead><tbody>
+<tr><td><code>[server]</code></td><td>Enable switch, address, port, I/O threads, hash threads, and shared API token. With an INI loaded, enabled=false stops startup. Empty token disables authentication.</td></tr>
+<tr><td><code>[dirs]</code></td><td>Checkpoint, LoRA, family, auxiliary model, VAE, and derived-cache directories.</td></tr>
+<tr><td><code>[tokenizers]</code></td><td>CLIP, Qwen3, and T5 asset directories. CLIP files are checked at startup; other tokenizers are loaded when their configured files exist.</td></tr>
+<tr><td><code>[cache-N]</code></td><td>Positive host-master budget in GiB, type assignments, optional default catch-all, and optional forever policy.</td></tr>
+<tr><td><code>[type-name]</code></td><td>Per-type eviction priority, independent of which pool owns it.</td></tr>
+<tr><td><code>[defaults]</code> and family sections</td><td>Execution and memory tunables; family sections include sdxl, anima, ltx, and minimax_h3.</td></tr>
+<tr><td><code>[scheduler]</code></td><td>Metadata lifetime, stalled-job policy, CPU preparation limits, fusion, overprovision, cold claims, and urgency budgets.</td></tr>
+<tr><td><code>[GPU-uuid]</code></td><td>Enabled card, operation/model gates, pinned/preloaded models, parallel stages, family caps, and per-card overrides.</td></tr>
+</tbody></table>
+<p>At least one host pool is mandatory. Its type partition must be unambiguous; a default pool takes unclaimed types. A single appropriately declared pool is also a catch-all. The retired checkpoint_gib, lora_gib, vae_gib and ltx_gib fields are errors. A per-GPU capabilities key is also an error; use operation/model gates and capability exclusions.</p>
+<p class="note">Audit F003/F004: booleans accept any unknown spelling as false; integers accept numeric prefixes; floating-point values accept NaN and infinity. Do not assume every invalid value is rejected. Audit F006: the shipped example has no active pool and retains removed Wan/UMT5 material. The <a href="../../README.md">README</a> supplies a smaller setup example.</p>
+<h2>Paths, cards, and startup readiness</h2>
+<p>Run from a known working directory with an explicit <code>--config</code> path. Relative tokenizer paths and runtime output locations depend on that directory. GPU UUIDs come from <code>nvidia-smi -L</code>. Startup selects enabled matching UUIDs, and missing configured cards are reported. The process's CUDA ordinals may be renumbered after this selection; UUIDs are the stable operator identity.</p>
+<p>Registry discovery and hashing run in the background. Checkpoints are walked before LoRAs. Missing model directories are logged and skipped, and ready models are published incrementally. Listening on the API port does not establish model readiness or workload feasibility. Inspect the inventory and capabilities before routing work.</p>
+<h2>Installed layout</h2>
+<pre><code>/usr/foxburrow/
+  bin/foxburrowd
+  lib/ or lib64/          libtorch shared libraries
+  conf/settings.ini.example
+  conf/settings.ini      operator-created live configuration
+  assets/                tokenizer assets
+  data/profiles/         runtime profiling journal
+  logs/foxburrowd.log</code></pre>
+<p><code>cmake --install build</code> installs the daemon and resources. It does not install diagnostic executables or model weights. The runtime search path includes a relative library directory as well as build/system paths; driver and system dependencies remain host requirements.</p>
+<p>A root live install creates the configured service account (default <code>makefoxbot</code>), applies ownership to managed directories, installs <code>/etc/systemd/system/foxburrow.service</code>, and reloads systemd. It leaves the live settings file alone and does not start or restart the daemon. Set <code>FB_USER</code> and <code>CMAKE_INSTALL_PREFIX</code> during configure because the unit embeds them.</p>
+<p class="note">Audit F002/F007: the post-install script currently does not isolate root DESTDIR staging from host account/unit changes and does not check several mutation-command failures. Treat these as installer defects, not supported staging semantics.</p>
+<h2>Service lifecycle and observation</h2>
+<p>The service runs from the installation prefix, appends stdout/stderr to the log, restarts on failure after 20 seconds, uses SIGTERM for shutdown, allows 600 seconds to stop, and adds a five-second post-stop delay for driver cleanup. It sets ManagedOOMPreference=avoid. These are service settings, not proof that an unresponsive process will be restarted automatically.</p>
+<p>The daemon exposes status, capacity, GPU state, VRAM accounting/layout, host-cache state, and job inspection beneath <code>/api/v1</code>. Read these together with model inventory and stage telemetry. Authentication uses the configured shared token in a Bearer header or apikey query parameter, including on WebSocket upgrade.</p>
+<h2>Validation boundaries</h2>
+<p>Audit F005 demonstrates that the existing audit runner can return success when a child exits unexpectedly. Check individual outcomes as well as aggregate status. The GPU census during this audit showed an occupied 5090; no inference, allocator stress, service restart, or live installation was performed. Parser and harness behavior was reproduced in temporary host-only fixtures.</p>
+</main><footer>Foxburrow · implementation documentation · 6 September 2026</footer></body></html>

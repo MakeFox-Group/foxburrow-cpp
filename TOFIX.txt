@@ -1,0 +1,151 @@
+FOXBURROW AUDIT — FINDINGS AND COVERAGE
+Started: 2026-09-06
+Baseline: 033f22d (daemon source through 29041cf)
+Client baseline: makefoxbot 4afc5a49
+Status: IN PROGRESS. This is a cumulative audit, not a clean bill of health.
+Scope: design, implementation, failure handling, performance/H2D, interfaces,
+       configuration, build/install, diagnostics, tests, and documentation.
+Constraint: no source, configuration, build, or test code changes in this audit.
+
+Reading guide
+-------------
+CONFIRMED / SOURCE: the trigger and failing path are visible in current code.
+CONFIRMED / PROBE: a controlled isolated reproduction also demonstrated it.
+OPEN QUESTION: not yet a defect; needs a caller trace or runtime evidence.
+HIGH: can lose work/data, break deployment, or make validation falsely pass.
+MEDIUM: materially incorrect behavior, avoidable cost, or maintainability risk.
+LOW: localized clarity or ergonomics issue.
+Line references refer to the baseline above; symbols remain useful after edits.
+Suggested fixes and validation are proposals only. Nothing has been fixed here.
+
+Confirmed findings
+==================
+
+F001 — MEDIUM — The default build does not enforce warnings as errors
+Status: CONFIRMED / SOURCE
+Evidence: CMakeLists.txt:448-452, 490-491, 522-523 and other diagnostic targets;
+          src/sage/sage3/CMakeLists.txt:38-46.
+Trigger: build the repository with its default CMake options.
+Defect: warning flags apply only to GNU C++ compilations. No -Werror or
+        COMPILE_WARNING_AS_ERROR policy is set; CUDA and other C++ compilers
+        do not receive an equivalent policy. third_party is explicitly marked
+        SYSTEM to hide warnings. This conflicts with workspace build policy.
+Impact: a green build is not evidence of a warning-free build, and warning
+        regressions can ship. No actual compiler warning is asserted here.
+Fix direction: establish target-wide warning/error policies for supported
+               compilers and fix warning sources rather than suppress them.
+Validation: introduce a temporary warning in each compiler path; every build
+            must fail. Remove the temporary changes after the check.
+
+F002 — HIGH — Root staging installs modify the real host
+Status: CONFIRMED / SOURCE
+Evidence: cmake/post_install.cmake.in:12-18, 22-31, 46-49.
+Trigger: run a DESTDIR staging/package install as root.
+Defect: DESTDIR is applied to FB_PREFIX but not to account creation or the
+        absolute /etc/systemd/system/foxburrow.service destination. The only
+        guard checks uid. It also calls the host's systemctl daemon-reload.
+Impact: preparing a package can create host accounts and replace the active
+        host's unit with a unit for the build's configured prefix.
+Fix direction: distinguish staging from live installation; stage the unit
+               inside the destination and reserve account/systemd mutations
+               for explicit live-install handling.
+Validation: exercise a root staging install in a disposable environment and
+            assert no files/accounts outside DESTDIR change. Not run here.
+
+F003 — MEDIUM — INI boolean and integer parsing accepts malformed values
+Status: CONFIRMED / PROBE
+Evidence: src/config.cpp:634-640, 744-751, 764-770.
+Trigger: a typo such as fp8 = tru or size_gib = 32garbage.
+Defect: every non-truthy string becomes false; stoi accepts a valid numeric
+        prefix without checking that the whole input was consumed.
+Impact: configuration mistakes silently change precision, feature switches,
+        capacity, or scheduling instead of producing a named error.
+Probe: extracted the current functions into a temporary C++20 program,
+       compiled with -Wall -Wextra -Werror. Results:
+         parse_bool("tru") = false
+         parse_int("32garbage") = 32
+Fix direction: accept an explicit true/false vocabulary; require complete
+               integer parsing and report section/key/value on rejection.
+Validation: invalid spelling, suffixes, empty values, overflow, valid aliases.
+
+F004 — MEDIUM — Non-finite INI floating-point values reach runtime policy
+Status: CONFIRMED / PROBE (parsing); SOURCE (propagation)
+Evidence: src/config.cpp:647-658, 1258-1260; src/main.cpp:1079-1081;
+          src/ltx_pipeline.cpp:168-203, 1898-1900.
+Trigger: e.g. [ltx] sched_base_shift = nan with a non-manual sigma ladder.
+Defect: stod accepts nan/inf; the parser checks consumption but not finiteness.
+        LTX scheduler values are copied to runtime tuning without validation
+        and enter the sigma construction arithmetic.
+Impact: invalid policy can produce non-finite sampling values instead of
+        being rejected at configuration time. Generated-output impact has
+        not been exercised on a GPU in this audit.
+Probe: both parse_double("sched_base_shift", "nan") and the "inf" variant
+       returned non-finite values without throwing.
+Fix direction: reject non-finite values centrally, then validate each knob's
+               legitimate range and relationships.
+Validation: NaN, infinities, overflow, and boundary tests through full config.
+
+F005 — HIGH — Audit runner reports success when a test crashes
+Status: CONFIRMED / PROBE
+Evidence: scripts/audit/run_audit.sh:77-91.
+Trigger: any child test exits with 127 (missing command), 139 (segfault), or
+         another unexpected nonzero status while no other child returns 1.
+Defect: the summary prints ERROR-N, but the aggregate fails only for rc == 1.
+Impact: automation can treat broken or unexecuted validation as a green run.
+Probe: copied the unchanged runner to a temporary directory, supplied one
+       test_1_1_error.sh whose body was "exit 127". Summary: ERROR-127;
+       runner exit code: 0. No daemon or repository test was executed.
+Fix direction: unexpected exits must fail; represent intentionally skipped
+               and partial checks separately from successful verification.
+Validation: aggregate statuses for 0, 1, 2, 3, 127, 139 and mixed runs.
+
+F006 — MEDIUM — Installed configuration example fails current validation
+Status: CONFIRMED / SOURCE
+Evidence: conf/foxburrow.ini.example:124-140, 770-777;
+          src/config.cpp:881-946, 1360-1365; CMakeLists.txt:763.
+Trigger: follow the example's copy/edit instructions, enable the server and
+         GPUs, and configure model paths without adding a new cache section.
+Defect: every [cache-N] definition is commented out, while the parser requires
+        at least one pool. The example also retains the removed Wan family
+        and UMT5 guidance; uncommenting the illustrated ltx,wan pool fails.
+Impact: the shipped installation template is not a reliable starting point.
+        README now explains this, but the delivered template is still stale.
+Fix direction: replace retired material and provide a valid minimal pool with
+               explicit sizing guidance; validate the example mechanically.
+Validation: parse a fixture derived from the example with only documented
+            operator substitutions; check every described key against code.
+
+F007 — MEDIUM — Post-install ignores account, ownership and reload failures
+Status: CONFIRMED / SOURCE
+Evidence: cmake/post_install.cmake.in:25, 30-31, 39, 42, 49-50.
+Trigger: groupadd/useradd/chown/systemctl returns nonzero during live install.
+Defect: execute_process results are not checked for these mutation commands;
+        the final success-style message does not depend on their success.
+Impact: installation can finish with an unusable service account, unwritable
+        runtime directories, or a stale systemd manager view.
+Fix direction: check every required step, stop on failure with the command and
+               reason, and separate supported non-systemd installs explicitly.
+Validation: inject a failing executable for each step in a disposable fixture.
+
+Coverage ledger
+===============
+Batch 1 — build/configuration/install and audit harness:
+  Read: root CMake, Sage3 CMake, service and post-install templates, INI parser,
+        cache validation and GPU gates, example, audit runner/common helpers.
+  Verified: isolated scalar-parser probe; isolated audit-runner error probe.
+  Not run: complete build, live install, GPU inference, allocator stress.
+
+Next passes (not yet completed):
+  HTTP/WS framing, admission, acknowledgements, job ownership and result life.
+  WorkQueue, event delivery, stages, lanes, scheduler and H2D economics.
+  Registry identity/invalidation, host pools, warming, file readers and bakes.
+  VMM/arena/shim, pin lifetimes, reclamation, capture, fault containment.
+  Image/video pipelines, auxiliary models, numerical paths and custom kernels.
+  Startup/shutdown/reload, telemetry, tools, tests and documentation consistency.
+
+Environment and limits
+======================
+Read-only GPU census: local RTX 5090, 32,607 MiB total, 32,032 MiB used when
+checked. No inference or allocator test was launched on that occupied card.
+The HTML manual under docs/html is developed alongside this ledger. Coverage
+and unresolved questions will be updated as each pass is completed.

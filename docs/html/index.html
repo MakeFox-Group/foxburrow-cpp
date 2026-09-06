@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Foxburrow implementation manual</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<nav aria-label="Manual"><a href="index.html">Overview</a><a href="operations.html">Build and operation</a><a href="../../TOFIX.txt">Audit findings</a></nav>
+<main>
+<h1>Foxburrow implementation manual</h1>
+<p class="note">Work in progress, begun 6 September 2026. Source baseline: <code>033f22d</code>, with daemon code through <code>29041cf</code>. Client baseline: makefoxbot <code>4afc5a49</code>. This manual describes inspected implementation; it does not certify production correctness. The <a href="../../TOFIX.txt">audit ledger</a> records defects, evidence, and remaining coverage.</p>
+<h2>Purpose and ownership</h2>
+<p>Foxburrow is the C++/libtorch inference service behind MakeFox. One <code>foxburrowd</code> process controls the configured NVIDIA GPUs on a Linux host. The <code>makefoxsrv</code> application in makefoxbot owns the user-facing queue and routes whole jobs between hosts. Foxburrow loads weights, schedules and executes stages within its host, and reports progress and results.</p>
+<div class="flow" role="img" aria-label="User work enters makefoxsrv's fleet queue, then a WebSocket claim reaches Foxburrow, then its scheduler sends stages to GPU lanes."><span>makefoxsrv fleet queue</span>→<span>WebSocket claim</span>→<span>Foxburrow job graph</span>→<span>Scheduler and GPU lanes</span></div>
+<h2>Primary performance requirement: avoid H2D</h2>
+<p>Host-to-device transfers move weights from system RAM into VRAM. A RAM cache hit removes a disk read but still requires an H2D transfer if the device copy is absent. The useful optimization is to avoid those transfers: preserve reusable device copies, route work to the copies already present, share compatible components, and avoid evicting weights that will immediately be reloaded.</p>
+<p>Block streaming trades a smaller resident working set for repeated transfers. It is a capacity mechanism with a bandwidth bill. The audit therefore examines the placement decision, eviction, refill, cache identity, and measured H2D accounting together. More occupied VRAM is not by itself evidence that fewer bytes moved or jobs finished sooner.</p>
+<h2>System map</h2>
+<table><thead><tr><th>Responsibility</th><th>Current implementation entry points</th></tr></thead><tbody>
+<tr><td>Process lifecycle and INI configuration</td><td><a href="../../src/main.cpp">main.cpp</a>, <a href="../../src/config.cpp">config.cpp</a></td></tr>
+<tr><td>HTTP, WebSocket and results</td><td><a href="../../src/http_server.cpp">http_server.cpp</a></td></tr>
+<tr><td>Registry and file identity</td><td><a href="../../src/model_registry.cpp">model_registry.cpp</a>, <a href="../../src/fp_cache.cpp">fp_cache.cpp</a></td></tr>
+<tr><td>Host masters and warming</td><td><a href="../../src/model_cache.cpp">model_cache.cpp</a>, <a href="../../src/host_warmer.cpp">host_warmer.cpp</a></td></tr>
+<tr><td>Job graphs and placement</td><td><a href="../../src/work_queue.cpp">work_queue.cpp</a>, <a href="../../src/stage_decomposers.cpp">stage_decomposers.cpp</a>, <a href="../../src/scheduler_driver.cpp">scheduler_driver.cpp</a>, <a href="../../src/scheduler.cpp">scheduler.cpp</a></td></tr>
+<tr><td>Execution and device residency</td><td><a href="../../src/gpu_runner.cpp">gpu_runner.cpp</a>, <a href="../../src/gpu.cpp">gpu.cpp</a>, <a href="../../src/residency.cpp">residency.cpp</a></td></tr>
+<tr><td>CUDA allocation and lifetime</td><td><a href="../../src/cuda_allocator.cpp">cuda_allocator.cpp</a>, <a href="../../src/cuda_arena.cpp">cuda_arena.cpp</a>, <a href="../../src/vmm_space.cpp">vmm_space.cpp</a>, <a href="../../src/vmm_driver.cpp">vmm_driver.cpp</a></td></tr>
+</tbody></table>
+<h2>How to use these pages</h2>
+<p>Open <code>docs/html/index.html</code> locally in a browser. The manual is static HTML with a local stylesheet and needs no web service or JavaScript. Source links resolve within the checkout. On GitHub the files are reviewable as source; this change does not publish a website.</p>
+<p>The build and operation chapter is the first detailed chapter. Protocol, scheduling, H2D/cache behavior, allocator lifetime, model pipelines, and validation chapters will be added as those audit passes proceed. An entry point listed above is a navigation aid, not a claim that its entire file has already been audited.</p>
+<h2>Evidence and historical documents</h2>
+<p>The old plans preserve valuable requirements and failure histories, but mix intent, implementation status, and later corrections. Current call sites decide what executes. A confirmed audit entry names a trigger, source evidence, impact, proposed direction, and validation. Unverified concerns are kept separate. No source code changes are part of this audit.</p>
+</main><footer>Foxburrow · implementation documentation · 6 September 2026</footer>
+</body></html>

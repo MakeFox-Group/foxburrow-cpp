@@ -1,146 +1,371 @@
-# foxburrow-cpp
+# Foxburrow
 
-Multi-GPU image-generation inference daemon. Native C++ on libtorch, no
-Python at runtime. Built for fleets that need to keep dozens of
-checkpoints and hundreds of thousands of LoRAs hot across heterogeneous
-hardware without paying a per-request load tax.
+Foxburrow is the native inference backend for MakeFox. Its daemon,
+`foxburrowd`, runs image generation, video generation, and related image
+operations across the NVIDIA GPUs in one Linux host. It uses C++ and libtorch;
+inference runs in one process without a Python runtime.
 
-A single binary (`foxburrowd`) ships:
+[makefoxbot](https://github.com/Hinoserm/makefoxbot) contains `makefoxsrv`, the
+production client. That service owns the user-facing queue and chooses which
+Foxburrow host receives a job. Foxburrow owns execution within that host:
+loading models, placing stages, managing memory, and returning results and
+telemetry over `/api/v1` HTTP and WebSocket connections.
 
-- **SDXL** pipeline — t2i, img2img, hires-fix (RealESRGAN + VAE encode),
-  regional prompting (`ADDCOMM` / `ADDCOL` / `ADDROW` / `ADDBASE` in
-  both attention and latent modes), 10 samplers × 2 sigma schedules,
-  optional DeepCache acceleration.
-- **Z-Image-Turbo** pipeline — bf16 and fp8-mixed Qwen3-4B text
-  encoder, S3-DiT, Flux VAE, with per-tensor dtype dispatch on mixed
-  precision files.
-- **Background removal** — RMBG-2.0 / BiRefNet-Swin / BiRefNet-Deform.
-- **Image tagging** — JTP-Hydra and WD14-class taggers, pinned per-GPU
-  with a dedicated CUDA stream so tagging never contends with the main
-  generation lane.
-- **VLM captioning** — JoyCaption with an NF4-quantized fused-GEMV
-  kernel, sm_89 + sm_120 multi-arch.
-- **RealESRGAN upscaling** — TensorRT-compiled engines cached per
-  (arch × resolution).
+## Core goals and requirements
 
-## Why it exists
+The following interpretation brings together the requirements carried through
+the design records, implementation history, and makefoxsrv integration. These
+are intended constraints on the system, not a claim that every historical
+design promise has been implemented or proven.
 
-Inference servers in this space typically embed a Python runtime and
-pay the cost of process spawn, GIL contention, and large per-GPU
-worker memory just to keep more than one model warm. foxburrow-cpp is a
-multi-threaded native daemon that loads `.safetensors` weights directly
-via libtorch and runs every pipeline stage in-process. The result:
+- **Minimize host-to-device (H2D) transfers.** Moving weights from system RAM
+  into VRAM is a major cost, including when those weights are already cached
+  in RAM. Preserve useful GPU-resident weights, route work to the cards and
+  hosts that hold them, reuse compatible components, and avoid unnecessary
+  eviction/reload cycles. Streaming enables workloads that cannot fit
+  resident, but repeatedly transferring blocks has a cost. Measure H2D bytes
+  and reloads per completed job alongside load time, throughput, and latency.
+  High VRAM occupancy alone is not success.
+- **Avoid repeated cold work.** The workload spans far more checkpoints and
+  LoRAs than fit in VRAM. Keep useful host masters, share concurrent loads of
+  the same model, and reuse prepared or baked variants. A host-cache hit
+  avoids disk and preparation work; a usable device-residency hit also avoids
+  uploading the weights.
+- **Use heterogeneous hardware effectively.** Schedule around each card's
+  memory, compute capabilities, permitted operations, and transfer costs.
+  Multiple stages may run concurrently on a card, and stages may use different
+  cards within a host. Slow PCIe links and limited storage bandwidth are part
+  of the operating environment. Adding GPUs must not require duplicating the
+  entire host model cache for every worker.
+- **Fit the real workload without changing what was requested.** Residency,
+  eviction, supported block streaming, and tiling must serve the requested
+  model and geometry correctly. Historical acceptance requirements include
+  SDXL hires on 12 GiB cards, LTX text encoding on 16 GiB cards, and H3 video
+  on a 32 GiB card. These are workload-specific requirements, not guarantees
+  that every model, precision, or resolution fits those sizes.
+- **Preserve correctness under concurrency.** A stage must retain the weights
+  and buffers its kernels use. Refill, LoRA mutation, eviction, cancellation,
+  and stream completion must respect ownership and lifetime. Corrupt images,
+  NaNs, or a successful retry after corruption are correctness failures, even
+  if the API ultimately returns a result.
+- **Keep work moving across the fleet.** Advertised openings must reflect
+  what the host can execute. Local scheduling and warm-up must not strand
+  work while another host could serve it. Capacity refusals, readiness,
+  demand, and service-tier urgency are part of the client contract; locality
+  optimizations must have bounded waiting and must not starve other families.
+- **Account for memory and recover deliberately.** Host masters, device
+  copies, active work, pending frees, and driver allocations have different
+  lifetimes and costs. Budgets must represent real memory. Recoverable
+  pressure should lead to reclamation or reassignment; a damaged CUDA context
+  must leave service rather than continue producing results.
+- **Keep common mechanisms common.** Model families should use shared
+  interfaces for identity, loading, residency, stage execution, errors, and
+  profiling. Platform operations belong behind adapters. Adding an engine
+  should extend these mechanisms rather than create another private memory
+  manager or scheduler. Runtime policy belongs in the INI configuration.
+- **Make behavior explainable.** Report actual models, placements, stage
+  timings, transfers, memory use, and refusal reasons. Performance and
+  correctness claims need evidence from the relevant workload, including
+  concurrent execution and the WebSocket path used by makefoxsrv.
 
-- **One process, many GPUs.** Cross-GPU stage composition is
-  first-class — the placement planner can put the SDXL UNet on one
-  card, the VAE on another, CLIP on a third, and the dispatcher will
-  copy activations across the PCIe bus as needed. The fleet is
-  designed around a permanent PCIe Gen3 ceiling (5.7 GB/s); placement
-  decisions are scored against that bandwidth limit, not pretend it
-  doesn't exist.
-- **Per-GPU residency cache.** A real measured VRAM registry with
-  LRU + frequency + reload-cost eviction. Components hot-swap between
-  GPUs without unloading and reloading the whole pipeline.
-- **A1111/Forge-compatible model registry.** Both the full-file
-  SHA-256 (matches A1111's `cache.json` and the 10-char short hash)
-  and the kohya/AddNet data-section SHA-256 (matches civitai's AutoV2
-  and kohya's `sshs_model_hash`) are computed in a single sequential
-  read pass. Hashing happens in the background on a configurable
-  thread pool; live requests against an un-hashed dependency bump it
-  to the front of the queue and only the requesting connection waits.
-- **Per-subdirectory `.fpcache`.** Designed for 200k+ LoRAs
-  categorized by subdir — moving a subtree never invalidates
-  fingerprints in another subtree.
-- **Async-only API with a `?wait=true` shortcut.** A single REST +
-  WebSocket surface under `/api/v1`. The wait shortcut collapses the
-  poll loop without re-introducing a synchronous internal path.
+## Implemented workloads
 
-## Quick start
+Availability depends on installed weights, companion files, GPU capabilities,
+and configuration. A shared request field does not imply that every family
+implements it.
 
-### Prerequisites
+| Workload | Current implementation |
+| --- | --- |
+| SDXL | Text-to-image, image-to-image, inpainting, hires, LoRAs, regional prompting, and optional DeepCache. |
+| Anima | Cosmos-based image generation, image-to-image and hires, with family-specific attention, quantization, and caching options. |
+| Z-Image-Turbo | Image generation using Qwen3, S3-DiT, and a Flux VAE; block-streamed DiT support. |
+| FLUX.2 Klein | Image generation with the Klein pipeline, Qwen3 text encoder, and FLUX.2 VAE. |
+| LTX-2.3 | Text-to-video and image-to-video, with video and audio processing. |
+| MiniMax-H3 | Text-to-video and image-conditioned video with audio; per-request text-encoder and FBCache overrides. |
+| Upscaling | Native RealESRGAN/RRDBNet with tiled execution. |
+| Background removal | RMBG/BiRefNet implementations. |
+| Tagging and captioning | JTP/Hydra tagging; JoyCaption and Qwen2.5-VL captioning. |
 
-- Linux x86_64 with CUDA 12.6+ and a recent NVIDIA driver.
-- libtorch (cu126 build) extracted to `~/libtorch` — override at
-  configure time with `-DTorch_DIR=...`.
-- TensorRT 10.x (`libnvinfer`, `libnvinfer_plugin`).
-- System packages: `cmake` ≥ 3.27, `ninja`, a C++20-capable
-  compiler (gcc 13+ or clang 17+), `boost` (system component),
-  `nlohmann-json`, `spdlog`, `libpng`, `openssl-devel`,
-  `cuda-toolkit`.
-- Multi-arch CUDA build targets sm_89 (Ada / 4060 Ti / 4070) and
-  sm_120 (Blackwell consumer / 5070+); PTX is included for forward
-  compatibility.
+Z-Image and FLUX.2 currently reject input-image requests. SD 1.5 names remain
+in registry and capability code, but there is no runnable SD 1.5 pipeline in
+the dispatcher. Wan has been removed. TensorRT is not part of the current
+build or upscaling path.
 
-### Build
+Use the live inventory and `samplers_available` advertisement to discover
+model names and sampler/scheduler combinations. Do not infer support from a
+historical family list or a model filename alone.
+
+## Execution and memory model
+
+Jobs enter a `WorkQueue`. Stage decomposers turn generation jobs into a
+dependency graph covering preparation, text encoding, sampling, VAE work,
+upscaling, and output encoding as appropriate. `SchedulerDriver` advances
+ready work; `Scheduler` chooses placements; `GpuRunner` executes it on lanes
+associated with physical cards. Cross-GPU placement is within one daemon;
+makefoxsrv routes whole jobs between hosts.
+
+`ModelCache` contains named host-RAM pools of materialized masters, keyed by
+content. Each model type belongs to one pool. Concurrent requests for the
+same missing master share its production, while a separate loader gate
+limits concurrent cold file loads. Device copies can be discarded while
+their host master remains available. Fully resident copies can be shared on
+a card; streamed copies need lane-specific state. LoRA mutation has its own
+guards so concurrent requests cannot change each other's weights.
+
+`FbCudaAllocator` routes libtorch allocations on managed cards through
+`Arena` and `VmmSpace`, with CUDA driver calls behind `VmmDriver`. The current
+allocator reserves virtual address space and commits physical memory on
+demand. Durable allocations and workspace use separate granule territories
+whose boundary moves with demand. Slots and rings support weight reuse and
+streaming; stream fences govern reuse and reclamation. A watchdog reconciles
+driver pressure and can return backing memory to the driver.
+
+The scheduler also uses image/draining/video card modes to coordinate heavy
+video work with image traffic. Older plans for unrestricted image/video
+co-residency do not describe this mechanism. Profiling informs scheduling,
+but formulas, fallback estimates, and recovery paths still exist: the code
+does not establish the older promise that every admitted stage is immune to
+OOM. Host pool budgets likewise are not a hard cap on process RSS; live
+holds, temporary load buffers, and accepted-job overflow can increase memory
+use.
+
+## Build
+
+The build targets Linux with NVIDIA CUDA. The repository's recorded working
+stack uses libtorch 2.13 with CUDA 13.2. CMake requires libtorch 2.13 or newer;
+use a matching toolkit and driver rather than the obsolete cu126 setup from
+earlier documentation.
+
+Build dependencies are defined in [CMakeLists.txt](CMakeLists.txt):
+
+- CMake 3.27 or newer, Ninja, and a C++20 compiler compatible with nvcc.
+- CUDA toolkit, CUDA driver libraries and NVML; video also needs NVENC at runtime.
+- CUDA-enabled libtorch, CUPTI, and NVSHMEM. The current NVSHMEM search paths
+  are specific to CUDA 13 installations.
+- Boost.System, nlohmann-json, libpng, OpenSSL, jemalloc, and fdk-aac with headers.
+
+CMake fetches pinned spdlog and CUTLASS sources. Default CUDA targets include
+Ampere `sm_86`, Ada `sm_89`, and Blackwell `sm_120`, plus PTX. The separate
+SageAttention3 target builds for `120a`, so the toolkit must support it even
+when the build host has an older GPU.
+
+From the repository root:
 
 ```sh
-cmake -B build -G Ninja
-ninja -C build foxburrowd
+cmake -S . -B build -G Ninja \
+  -DTorch_DIR="$HOME/libtorch-2.13/share/cmake/Torch"
+cmake --build build --target foxburrowd --parallel 4
 ```
 
-The build is `-O3 -DNDEBUG` with LTO enabled by default. Override
-`CMAKE_CUDA_ARCHITECTURES` at configure time if you only need one
-arch.
+Adjust the libtorch path and build parallelism for the machine. Release is
+the default, with optimization, line information, frame pointers, and LTO
+when supported. The executable uses shared libraries; it is not a standalone
+static binary. No model weights are downloaded by the build.
 
-### Configure
+## Configure and run
 
-```sh
-cp conf/foxburrow.ini.example conf/foxburrow.ini
-$EDITOR conf/foxburrow.ini
+Use an explicit `--config` path. The checked-in
+[INI example](conf/foxburrow.ini.example) contains useful tuning descriptions,
+but also stale material: all host-pool definitions are commented out, it
+still describes Wan/UMT5, and it omits newer settings. It cannot be copied
+unchanged into a working installation. [src/config.cpp](src/config.cpp)
+defines accepted keys and validation; [config.hpp](include/foxburrow/config.hpp)
+contains the default values, though some surrounding comments are historical.
+
+For a basic SDXL setup, create `conf/foxburrow.ini` along these lines. Replace
+the checkpoint path and GPU UUID, and choose a host-cache budget appropriate
+for available RAM and the models you intend to keep. `32` GiB below is an
+example, not a hardware minimum. Relative asset paths assume the repository
+root is the working directory.
+
+```ini
+[server]
+enabled = true
+address = 127.0.0.1
+port = 15888
+
+[dirs]
+checkpoints = /path/to/sdxl-checkpoints
+
+[tokenizers]
+clip = assets/tokenizer
+qwen3 = assets/qwen3_tokenizer
+t5 = assets/t5_tokenizer
+
+[cache-1]
+size_gib = 32
+default = true
+
+[GPU-REPLACE-WITH-UUID-FROM-NVIDIA-SMI]
+enabled = true
+allow_ops = generate
+deny_capabilities = sd15, sd15_hires, zimage, zimage_hires, flux2, flux2_hires, anima, anima_hires, ltx, h3
+parallel_stages = 1
 ```
 
-At a minimum, set `[server] enabled = true`, point each `[dirs]` key
-at a real directory, and add a `[GPU-<canonical-uuid>]` section for
-each card you want to use (UUIDs from `nvidia-smi -L`). The example
-file documents every key the parser accepts.
+Obtain UUIDs with `nvidia-smi -L`. Only enabled cards with matching sections
+participate. At least one positive-sized `[cache-N]` pool is required; a
+default pool claims all types not assigned elsewhere. The old
+`checkpoint_gib`, `lora_gib`, `vae_gib`, and `ltx_gib` cache budgets and the
+per-GPU `capabilities` key are rejected.
 
-For authenticated deployments, set `[server] api_token = ...` to any
-long random string. Clients pass it as `Authorization: Bearer <token>`
-or `?apikey=<token>`. Leaving it commented out enables dev mode (the
-daemon logs an `UNAUTHENTICATED` warning at startup).
+Add `[dirs] loras`, `vaes`, `upscalers`, or other family directories as
+needed, and adjust the operation and capability gates to match. SDXL can use
+its embedded VAE; a standalone override requires the corresponding file and
+`[vae] sdxl` setting. CLIP assets are required at startup; Qwen3 and T5 assets
+serve the families that use them. LTX and H3 also need their own companion
+weights and tokenizer data. The repository supplies tokenizer assets, not a
+complete model installation.
 
-### Run
+The checkpoint/LoRA registry discovers and hashes files in the background,
+walking checkpoints before LoRAs. It publishes ready inventory incrementally
+and watches for filesystem changes. It maintains full-file and data-section
+SHA-256 identities and per-directory `.fpcache` files. A listening API does
+not mean the entire catalog is ready; missing directories are logged and
+skipped. Check inventory and startup logs before sending work.
 
 ```sh
 ./build/foxburrowd --config conf/foxburrow.ini
 ```
 
-Health check:
+For network access, set `[server] address` and `api_token` explicitly. An empty
+token disables authentication. HTTP and the WebSocket upgrade accept
+`Authorization: Bearer <token>` or `?apikey=<token>`.
+
+### Installation with systemd
 
 ```sh
-curl http://127.0.0.1:15888/api/v1/capacity
+sudo cmake --install build
 ```
 
-Generate an image:
+The default prefix is `/usr/foxburrow`. Installation copies the daemon,
+libtorch shared libraries, assets, and `conf/settings.ini.example`, and
+creates `data/profiles` and `logs`. A root install creates the configured
+service account, sets ownership, writes `foxburrow.service`, and reloads
+systemd. The default account is `makefoxbot`; override it with `-DFB_USER=...`
+at configure time. Set a different prefix with `-DCMAKE_INSTALL_PREFIX=...`
+at configure time too, because the service embeds that path.
+
+Create `/usr/foxburrow/conf/settings.ini` with the chosen settings and asset
+paths under `/usr/foxburrow/assets`. Ensure the service account can read the
+model directories and write its runtime data and fingerprint caches. An
+install preserves the live settings file and does not start or restart the
+daemon. Once configuration is ready:
 
 ```sh
-curl -o out.png \
-  "http://127.0.0.1:15888/api/v1/jobs/generate?wait=true&wait_timeout=120000&prompt=a%20fox&steps=20&model=<checkpoint-stem>"
+sudo systemctl enable --now foxburrow
 ```
 
-Stream job events:
+The unit appends output to `/usr/foxburrow/logs/foxburrowd.log` and uses the
+installation prefix as its working directory. Driver and system-library
+dependencies still need to be installed on the target host.
 
-```python
-import asyncio, json, websockets
-async def watch():
-    async with websockets.connect("ws://127.0.0.1:15888/api/v1/ws") as ws:
-        async for msg in ws:
-            print(json.loads(msg))
-asyncio.run(watch())
+## Client interface
+
+All routes use `/api/v1`; the default port is `15888`.
+
+| Surface | Purpose |
+| --- | --- |
+| `GET /api/v1/ws` (WebSocket upgrade) | Production job submission, inventory, status, progress, results, and fleet coordination. |
+| `GET /api/v1/status`, `/capacity`, `/gpus` | Host status, capacity, and GPU information. |
+| `GET /api/v1/models/all`, `/loras` | Registry inventory. Auxiliary inventories include `/upscalers`, `/taggers`, and `/bgremovers`. |
+| `GET /api/v1/vram`, `/vram/map`, `/host_cache` | Memory accounting, allocator layout, and host-master cache state. |
+| `/api/v1/jobs` and `/api/v1/jobs/<id>` | Job inspection; `DELETE /api/v1/jobs/<id>` requests cancellation. |
+| `/api/v1/jobs/<kind>` | Tooling submission paths for generation and image operations. |
+
+The production exchange starts with `welcome`, inventory pages, and status
+updates. makefoxsrv reads models, limits, warm residency, and `slots_v2`
+groups. A group describes openings that each accept one of its capabilities;
+its capabilities are alternatives, not independently additive capacity.
+Legacy `slots` information is still emitted alongside it.
+
+makefoxsrv sends a `claim` containing a job ID, request ID, attempt epoch,
+kind, and parameters. Input bytes follow the JSON command as a binary
+message when `payload_bytes` is nonzero. The daemon answers with a claim
+result or refusal, then emits job events and `result_ready`. Binary outputs
+follow their result metadata; JSON results are inline. Clients acknowledge
+received results with `result_ack`. Unacknowledged terminal records are
+repeated in `terminal_jobs` until `ack_terminals`; attempt epochs protect
+reassigned work from stale messages. This state is in memory, not a durable
+job queue across daemon restarts.
+
+`demand`, `cache_map`, and readiness `hint` messages let makefoxsrv coordinate
+pending work and host warming. The current cold-checkpoint claim gate is
+SDXL-specific and feature-advertised; it is not a universal prerequisite
+for every family. The bot distinguishes capacity/routing refusals, invalid
+requests, and GPU faults when deciding whether to reassign, fail a job, or
+take a host out of routing.
+
+Tools can use `submit_generate`, `submit_img2img`, and other supported
+`submit_<kind>` messages without implementing fleet dispatch. Video uses
+`generate` or `img2img` with an LTX/H3 model and video parameters such as
+`frames` and `fps`; there is no separate `submit_video` command.
+
+For the local unauthenticated example above, inspect status and ready SDXL
+models, then substitute a returned model name:
+
+```sh
+curl --fail --silent --show-error http://127.0.0.1:15888/api/v1/status
+curl --fail --silent --show-error http://127.0.0.1:15888/api/v1/models/sdxl
+
+curl --fail --show-error --get \
+  http://127.0.0.1:15888/api/v1/jobs/generate \
+  --data-urlencode 'model=REPLACE_WITH_READY_MODEL_NAME' \
+  --data-urlencode 'prompt=a fox in a woodland clearing' \
+  --data-urlencode 'width=640' \
+  --data-urlencode 'height=768' \
+  --data-urlencode 'steps=20' \
+  --data-urlencode 'seed=1' \
+  --data-urlencode 'wait_timeout=120000' \
+  --output out.png
 ```
 
-## Documentation
+The current REST submission handler waits for completion and returns the
+result body. `wait_timeout` is in milliseconds, defaults to 60,000, and is
+clamped to 1–120,000. `wait=true` does not select an asynchronous/synchronous
+mode. A timeout does not cancel the submitted job, so do not blindly resubmit
+it. For asynchronous correlation and long-running work, use WebSocket.
+REST image-input operations take image bytes in the body and parameters in
+the query string, rather than the WebSocket JSON envelope.
 
-- [docs/api_blueprint.md](docs/api_blueprint.md) — canonical /api/v1
-  reference: routes, query/body shape, error envelopes, WebSocket
-  protocol, sampler/scheduler matrix, LoRA resolution rules.
-- [docs/scheduler.md](docs/scheduler.md) — internal scheduler,
-  JobStore, TrafficStats, RequestRouter, LayoutPlanner architecture.
-- [conf/foxburrow.ini.example](conf/foxburrow.ini.example) —
-  documented configuration template.
-- [models/README.md](models/README.md) — what goes in each
-  `[dirs]` subdirectory and how the daemon classifies it.
+## Reading and validating the implementation
+
+Start with these sources when extending the documentation:
+
+| Concern | Entry points |
+| --- | --- |
+| Startup and configuration | [main.cpp](src/main.cpp), [config.cpp](src/config.cpp), [service template](conf/foxburrow.service.in) |
+| HTTP/WS behavior | [http_server.cpp](src/http_server.cpp), [error classes](include/foxburrow/events.hpp) |
+| Discovery and model identity | [model_registry.cpp](src/model_registry.cpp), [content_key.hpp](include/foxburrow/content_key.hpp) |
+| Host masters and device copies | [model_cache.cpp](src/model_cache.cpp), [model_base.hpp](include/foxburrow/model_base.hpp), [host_warmer.cpp](src/host_warmer.cpp) |
+| Jobs and placement | [work_queue.cpp](src/work_queue.cpp), [stage_decomposers.cpp](src/stage_decomposers.cpp), [scheduler_driver.cpp](src/scheduler_driver.cpp), [scheduler.cpp](src/scheduler.cpp) |
+| Execution and memory | [gpu_runner.cpp](src/gpu_runner.cpp), [cuda_allocator.cpp](src/cuda_allocator.cpp), [cuda_arena.cpp](src/cuda_arena.cpp), [vmm_space.cpp](src/vmm_space.cpp) |
+
+In makefoxbot, the corresponding integration lives in
+`src/makefoxsrv/cs/FoxBurrowWorker.cs`, `FoxBurrowLedger.cs`,
+`FoxQueue.Dispatch.cs`, and `ErrorClass.cs`. Read the client and server
+together: old credit-frame declarations and comments do not by themselves
+describe the active dispatch protocol.
+
+[WORKING_PLAN.txt](WORKING_PLAN.txt), [docs/plans](docs/plans),
+[docs/redesign](docs/redesign), and the older cache/allocator documents
+preserve design intent and incident history. Their completion labels,
+hardware measurements, and operating instructions are dated records. They
+contain superseded mechanisms and should not be treated as current setup
+instructions or proof that a feature works. The API blueprint, scheduler
+guide, and model README linked by the previous README are absent from this
+checkout.
+
+The repository includes focused diagnostic tools such as `vmm_check`,
+`layout_check`, and `fp8_layout_check`, plus WebSocket workload tooling under
+[tools/testset](tools/testset). Build and run checks appropriate to the
+subsystem changed. `vmm_check` exercises the VMM layer; a pass does not
+validate the allocator shim, all stream lifetimes, or complete pipelines.
+The old soak and audit scripts also need checking against the current API
+and local environment before use. GPU workload validation belongs on an
+explicitly selected test host with known model files and capacity.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Model weights and third-party dependencies have
+their own licenses.

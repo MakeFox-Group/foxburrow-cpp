@@ -734,7 +734,11 @@ foreach(_t IN LISTS FB_INSTALL_TOOLS)
             INSTALL_RPATH             "${FB_RPATH}"
             BUILD_WITH_INSTALL_RPATH  TRUE
             INSTALL_RPATH_USE_LINK_PATH FALSE)
-        install(TARGETS ${_t} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        # OPTIONAL: some of these are EXCLUDE_FROM_ALL dev tools that a normal
+        # `cmake --build` never produces. Without this the install ABORTS on the
+        # first missing one, so a routine deploy fails for want of a benchmark
+        # nobody asked for — and fails one target at a time, which is worse.
+        install(TARGETS ${_t} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
     endif()
 endforeach()
 

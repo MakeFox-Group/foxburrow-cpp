@@ -396,7 +396,6 @@ private:
     // lose events. Returns the number of files newly registered.
     std::size_t reconcile(const char* why);
 
-    ModelKind kind_for_path(const std::filesystem::path& p) const;
     void hasher_loop();
     void process_entry(std::shared_ptr<ModelEntry> e);
 
@@ -475,6 +474,25 @@ private:
     // atomic and nothing more: no condvar, because nothing is allowed to WAIT
     // on discovery -- see discovery_complete().
     std::atomic<bool> discovery_done_{false};
+
+    // Reconcile runs on its OWN thread, never on the watcher.
+    //
+    // The sweep is a full directory walk, and on a cold ZFS metadata cache
+    // that measured 970 s on maltose. Running it inline on the watcher would
+    // stop the inotify fd being drained for the whole walk -- and the trigger
+    // for it is a queue overflow, which only happens during a bulk copy, so
+    // the walk would block draining at exactly the moment events are arriving
+    // fastest and cause the next overflow itself.
+    std::thread                     reconcile_thread_;
+    std::mutex                      reconcile_mu_;
+    std::condition_variable         reconcile_cv_;
+    bool                            reconcile_requested_ = false;
+    void reconcile_loop();
+public:
+    // Ask for a sweep. Returns immediately; the work happens on the reconcile
+    // thread. Safe to call from the watcher.
+    void request_reconcile();
+private:
 
     // Hashing-progress accounting. Totals are cumulative for the daemon's
     // life; per-batch display is derived against the baselines captured at

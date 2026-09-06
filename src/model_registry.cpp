@@ -128,6 +128,19 @@ nlohmann::json read_safetensors_header(const std::filesystem::path& path) {
     }
 }
 
+// Bytes before the data section: the 8-byte header length prefix plus the
+// header itself. Every data_offsets pair in the header is relative to the end
+// of this span, so it is what a declared tensor end has to be measured from.
+// Returns 0 if the file cannot be read as safetensors at all.
+std::uint64_t header_span_bytes(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return 0;
+    std::uint64_t header_len = 0;
+    f.read(reinterpret_cast<char*>(&header_len), 8);
+    if (!f || header_len == 0 || header_len > (256ULL * 1024 * 1024)) return 0;
+    return 8 + header_len;
+}
+
 // Pull the first integer in a "[a,b,c]" JSON shape list. Helper for cheap
 // shape probes on the safetensors header without materializing anything.
 int shape_at(const nlohmann::json& entry, std::size_t idx) {
@@ -747,6 +760,8 @@ ModelRegistry::~ModelRegistry() {
     // where the wait was the whole remaining tier rather than one entry.
     if (scan_thread_.joinable()) scan_thread_.join();
     for (auto& t : hashers_) if (t.joinable()) t.join();
+    reconcile_cv_.notify_all();
+    if (reconcile_thread_.joinable()) reconcile_thread_.join();
     if (watch_thread_.joinable()) watch_thread_.join();
     if (inotify_fd_ >= 0) ::close(inotify_fd_);
 }
@@ -947,6 +962,9 @@ void ModelRegistry::start() {
     } else {
         spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
     }
+    // OUTSIDE the inotify branch on purpose: when inotify is unavailable the
+    // periodic sweep is the ONLY way a file added at runtime is ever seen.
+    reconcile_thread_ = std::thread(&ModelRegistry::reconcile_loop, this);
 }
 
 bool ModelRegistry::add_watch_locked(const std::filesystem::path& dir) {
@@ -982,31 +1000,6 @@ void ModelRegistry::watch_loop() {
     };
     std::unordered_map<std::string, Settle> settling;
     constexpr auto kSettleWindow = std::chrono::milliseconds(2000);
-
-    // Periodic reconcile. An overflow is the loud way to lose events; there
-    // are quiet ones too (a watch that failed to install because the per-user
-    // limit was hit, a directory replaced under us, a file written before its
-    // parent's watch existed). The timer catches those without anyone having
-    // to notice a burrow is short of models. 0 disables it.
-    const auto reconcile_every =
-        std::chrono::minutes(std::max(0, cfg_.reconcile_minutes));
-    auto next_reconcile = std::chrono::steady_clock::now() + reconcile_every;
-
-    const auto maybe_reconcile = [&] {
-        if (reconcile_every.count() == 0) return;
-        const auto now = std::chrono::steady_clock::now();
-        if (now < next_reconcile) return;
-        // Only once the boot walk has finished. Sweeping while it is still
-        // running would race it over the same files for no gain -- both would
-        // register the same paths, and only_new turns the loser into a no-op
-        // anyway, so it is wasted I/O on a box already reading the tree.
-        if (!discovery_done_.load(std::memory_order_acquire)) {
-            next_reconcile = now + reconcile_every;
-            return;
-        }
-        reconcile("periodic");
-        next_reconcile = std::chrono::steady_clock::now() + reconcile_every;
-    };
 
     auto sweep_settled = [&]() {
         const auto now = std::chrono::steady_clock::now();
@@ -1159,9 +1152,9 @@ void ModelRegistry::watch_loop() {
             if (errno == EINTR) continue;
             break;
         }
-        if (r == 0) { sweep_settled(); sweep_pending_moves(); maybe_reconcile(); continue; }
+        if (r == 0) { sweep_settled(); sweep_pending_moves(); continue; }
         ssize_t n = ::read(inotify_fd_, buf, sizeof(buf));
-        if (n <= 0) { sweep_settled(); sweep_pending_moves(); maybe_reconcile(); continue; }
+        if (n <= 0) { sweep_settled(); sweep_pending_moves(); continue; }
         char* p = buf;
         while (p < buf + n) {
             auto* ev = reinterpret_cast<struct inotify_event*>(p);
@@ -1178,8 +1171,7 @@ void ModelRegistry::watch_loop() {
             if (ev->mask & IN_Q_OVERFLOW) {
                 spdlog::warn("registry: inotify queue OVERFLOWED — events were "
                              "dropped by the kernel, reconciling against disk");
-                reconcile("inotify overflow");
-                next_reconcile = std::chrono::steady_clock::now() + reconcile_every;
+                request_reconcile();
                 continue;
             }
             if (ev->len == 0) continue;
@@ -1208,7 +1200,7 @@ void ModelRegistry::watch_loop() {
                 // leave every file in it out of lora_by_lname_, so it would be
                 // in the registry but not selectable by name -- a subtler
                 // version of the same invisibility.
-                scan_directory(full, kind_for_path(full), /*only_new=*/true);
+                request_reconcile();
                 continue;
             }
             if (!is_dir && full.extension() != ".safetensors") continue;
@@ -1257,24 +1249,34 @@ void ModelRegistry::watch_loop() {
     }
 }
 
-// Which configured root does this path live under? Used when a directory
-// appears at runtime and its contents have to be scanned with the same kind
-// the boot walk would have given them.
-ModelKind ModelRegistry::kind_for_path(const std::filesystem::path& p) const {
-    const std::string s = p.string();
-    const auto under = [&s](const std::vector<std::filesystem::path>& dirs) {
-        for (const auto& d : dirs) {
-            const std::string ds = d.string();
-            // Compare on a directory boundary: a bare prefix test would put
-            // /models/loras_old under /models/loras.
-            if (s.compare(0, ds.size(), ds) == 0 &&
-                (s.size() == ds.size() || s[ds.size()] == '/')) return true;
+void ModelRegistry::request_reconcile() {
+    { std::lock_guard<std::mutex> lk(reconcile_mu_); reconcile_requested_ = true; }
+    reconcile_cv_.notify_one();
+}
+
+void ModelRegistry::reconcile_loop() {
+    const auto every = std::chrono::minutes(std::max(0, cfg_.reconcile_minutes));
+    for (;;) {
+        bool on_request = false;
+        {
+            std::unique_lock<std::mutex> lk(reconcile_mu_);
+            // With the timer disabled this still waits on the condvar, so an
+            // overflow can request a sweep even when the periodic one is off.
+            const auto pred = [this] { return reconcile_requested_ || stopping_.load(
+                                           std::memory_order_acquire); };
+            if (every.count() == 0) reconcile_cv_.wait(lk, pred);
+            else                    reconcile_cv_.wait_for(lk, every, pred);
+            if (stopping_.load(std::memory_order_acquire)) return;
+            on_request = reconcile_requested_;
+            reconcile_requested_ = false;
         }
-        return false;
-    };
-    if (under(cfg_.lora_dirs))       return ModelKind::LoRA;
-    if (under(cfg_.checkpoint_dirs)) return ModelKind::SDXLCheckpoint;
-    return ModelKind::Unknown;   // the other families are classified by the hasher
+        // Never race the boot walk over the same files: it is already reading
+        // the whole tree, and only_new would turn every one of our findings
+        // into a no-op anyway. Pure wasted I/O on a box mid-scan.
+        if (!discovery_done_.load(std::memory_order_acquire)) continue;
+        if (stopping_.load(std::memory_order_acquire)) return;
+        reconcile(on_request ? "requested" : "periodic");
+    }
 }
 
 // THE SAFETY NET UNDER INOTIFY.
@@ -1384,13 +1386,49 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                                                   // the entire model walk (every later file skipped).
         if (de.path().extension() != ".safetensors") continue;
 
-        // Reconcile sweep: leave anything already known exactly as it is.
-        // Cheap enough to run over 35,796 files -- one hash-map probe per
-        // path, no stat and no fpcache read, so a sweep that finds nothing
-        // costs the directory walk and nothing else.
         if (only_new) {
-            std::shared_lock lock(mu_);
-            if (by_path_.contains(de.path().string())) continue;
+            // Leave anything already known exactly as it is. Cheap enough to
+            // run over 35,796 files -- one hash-map probe per path, no stat
+            // and no fpcache read, so a sweep that finds nothing costs the
+            // directory walk and nothing else.
+            //
+            // A FAILED entry is the exception: it is retried. Hashing can fail
+            // because the file really is corrupt, or because it was caught
+            // mid-copy, and a sweep that skipped Failed would make the second
+            // case permanent -- the entry sits in by_path_ forever, so nothing
+            // ever looks at the file again.
+            {
+                std::shared_lock lock(mu_);
+                auto it2 = by_path_.find(de.path().string());
+                if (it2 != by_path_.end() && it2->second->status != HashStatus::Failed)
+                    continue;
+            }
+
+            // SETTLE GATE. The inotify path holds a newly-seen file until its
+            // size has been stable for 2 s, because hashing a file that is
+            // still being written produces a hash of a PARTIAL file -- and
+            // that entry then goes Ready and is never revisited, so the wrong
+            // content hash is served for the life of the process. The sweep
+            // reached the same files by a different road and had no such
+            // guard; worse, the overflow trigger fires DURING a bulk copy, so
+            // it is the path most likely to meet a half-written file.
+            //
+            // mtime age is the test: a file being written has its mtime
+            // bumped continuously, so it stays inside the window for as long
+            // as the copy runs and only ages out once the writer stops. A
+            // file skipped here is not lost -- the next sweep takes it.
+            const auto mt = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(0, file_mtime_ns(de.path())));
+            const auto now_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+            constexpr std::uint64_t kSettleNs = 5ull * 1000 * 1000 * 1000;
+            if (mt != 0 && now_ns > mt && now_ns - mt < kSettleNs) {
+                spdlog::debug("registry: '{}' modified {:.1f}s ago — still settling, "
+                              "leaving it for the next sweep",
+                              de.path().string(), (now_ns - mt) / 1e9);
+                continue;
+            }
         }
 
         // ONE LINE PER FILE, NEVER AGGREGATED.
@@ -1711,6 +1749,46 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                      e->name, e->path.string());
         return;
     }
+    // IS THE FILE ACTUALLY ALL THERE?
+    //
+    // The header is small and written first, so a file caught mid-copy parses
+    // perfectly while most of its tensor data is still missing. Hashing it
+    // then yields a valid-looking sha256 of a PARTIAL file, the entry goes
+    // Ready, and nothing ever looks at it again -- the wrong content hash is
+    // served for the life of the process, and the weights behind it are
+    // truncated. The header already says exactly how long the file must be:
+    // the largest data_offsets end, plus the 8-byte length prefix and the
+    // header itself. Check it rather than trusting the copy finished.
+    {
+        std::error_code fec;
+        const auto actual = std::filesystem::file_size(e->path, fec);
+        std::uint64_t need = 0;
+        for (auto it = header.begin(); it != header.end(); ++it) {
+            if (it.key() == "__metadata__" || !it.value().is_object()) continue;
+            const auto& v = it.value();
+            if (!v.contains("data_offsets")) continue;
+            const auto& d = v["data_offsets"];
+            if (!d.is_array() || d.size() != 2 || !d[1].is_number_unsigned()) continue;
+            need = std::max(need, d[1].get<std::uint64_t>());
+        }
+        const std::uint64_t hdr_bytes = header_span_bytes(e->path);
+        if (!fec && need && hdr_bytes && actual < hdr_bytes + need) {
+            {
+                std::unique_lock lock(mu_);
+                e->status = HashStatus::Failed;
+            }
+            ready_cv_.notify_all();
+            // Failed, not Ready, and deliberately so: the reconcile sweep
+            // retries Failed entries, so a file that was merely mid-copy is
+            // picked up again once it stops growing.
+            spdlog::warn("registry: '{}' TRUNCATED — {} bytes on disk, header "
+                         "declares {} — refusing to hash a partial file (still "
+                         "copying?); will retry on the next sweep",
+                         e->name, actual, hdr_bytes + need);
+            return;
+        }
+    }
+
     // audit (HIGH crash, defense-in-depth): classify/__metadata__ inspect un-validated header JSON
     // on a raw hasher thread; an unexpected throw here would std::terminate the daemon. Treat any
     // failure as a FAILED entry (same as an unreadable header above), never a crash.

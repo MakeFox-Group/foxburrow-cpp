@@ -122,6 +122,22 @@ inline bool is_sticky_gpu_fault(const std::string& s) {
 }
 
 inline ErrorClass classify_error(const std::string& s) {
+    // ACCEPT BOUNCES ARE CLASSIFIED FIRST, ahead of the cancel rule below.
+    //
+    // These messages interpolate a MODEL OR LORA NAME, which is operator- and
+    // user-controlled text, and the cancel rule is an unanchored substring
+    // search. A LoRA called cancel_style.safetensors bouncing off a burrow
+    // whose scan has not reached it yet would classify Cancelled: the bot
+    // reads that as the user's own doing and drops the job instead of
+    // re-routing it. That is the silent permanent failure the background-scan
+    // work exists to remove, resurrected through the file's name.
+    //
+    // Safe in the other direction: a genuine cancellation never starts with
+    // "accept: " and never contains "failed: accept: ". Both spellings appear
+    // because a stage failure is wrapped as "stage N failed: <error>" before
+    // it reaches here, which defeats a prefix anchor on its own.
+    if (s.find("accept: ") == 0
+     || s.find("failed: accept: ") != std::string::npos)  return ErrorClass::Capacity;
     if (s.find("cancel") != std::string::npos)            return ErrorClass::Cancelled;
     // ADMISSION-GATE CAPACITY BOUNCE: the job was accepted but the planner
     // could not seat it within the 2s ceiling — the card is full right now,

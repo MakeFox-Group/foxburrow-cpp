@@ -796,6 +796,23 @@ void ModelRegistry::start() {
     }
 
     scan_thread_ = std::thread([this] {
+        // Completion on EVERY exit path, including one taken by a throw.
+        //
+        // An earlier version stored the flag at the bottom of the body and
+        // claimed that covered everything. It did not: only the per-directory
+        // scan_directory calls were guarded, while publish_new() and the final
+        // tally allocate and take locks outside any net. A bad_alloc from one
+        // of those under host pressure -- routine on these boxes while walking
+        // a 35,640-file library -- would escape the thread entry function and
+        // terminate the daemon, or, if swallowed higher up, leave the flag
+        // false for the life of the process so every lookup miss bounced as
+        // capacity forever. A destructor cannot be skipped, so the guarantee
+        // lives in one.
+        struct DoneGuard {
+            std::atomic<bool>& flag;
+            ~DoneGuard() { flag.store(true, std::memory_order_release); }
+        } done_guard{discovery_done_};
+
         const auto t0 = std::chrono::steady_clock::now();
 
         // Publish what a tier discovered, immediately after walking it.
@@ -845,6 +862,11 @@ void ModelRegistry::start() {
             }
         };
 
+        // Outer net around the tiers themselves, not just each directory.
+        // publish_new() and the closing tally allocate and take locks; a throw
+        // from either is still a throw out of a thread entry function, which
+        // is std::terminate with live GPU work on the box.
+        try {
         // TIER 1 — checkpoints. What a generate actually needs.
         for (const auto& d : cfg_.checkpoint_dirs) walk(d, ModelKind::SDXLCheckpoint);
         publish_new();
@@ -876,12 +898,15 @@ void ModelRegistry::start() {
         spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash)",
                      total, ms, ready, total - ready);
 
-        // From here a lookup miss is a REAL miss, so the dispatcher stops
-        // bouncing jobs as capacity and starts calling names unknown again.
-        // Reached on every exit path, including a walk cut short by
-        // stopping_: the per-directory helper returns early rather than
-        // breaking the tier loops, so the store is never skipped.
-        discovery_done_.store(true, std::memory_order_release);
+        } catch (const std::exception& ex) {
+            spdlog::error("registry: discovery walk failed: {} — the catalog may be "
+                          "incomplete until a rescan", ex.what());
+        } catch (...) {
+            spdlog::error("registry: discovery walk failed on a non-std exception");
+        }
+        // The guard above publishes completion on the way out, thrown or not;
+        // from here a lookup miss is a REAL miss and the dispatcher goes back
+        // to calling names unknown.
     });
 
     // Filesystem-watch on configured dirs. Live ModelDiscovered /

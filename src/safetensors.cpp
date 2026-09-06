@@ -96,6 +96,22 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // pread until the requested range is fully in `dst`. A short read is normal
     // on large requests and is NOT an error; treating one as complete is how a
     // silently truncated tensor reaches a forward pass.
+    // CHUNKED READS WITH A READAHEAD WINDOW.
+    //
+    // One giant pread gives the kernel nothing to overlap: it is a single
+    // synchronous request, so the drive is idle while we copy and we are idle
+    // while the drive seeks. Reading in 16 MiB chunks while keeping a 256 MiB
+    // POSIX_FADV_WILLNEED window ahead of the cursor lets the prefetch run
+    // asynchronously against the copy, so the next chunk is already in flight
+    // (on ZFS, WILLNEED drives dmu_prefetch) by the time we ask for it.
+    //
+    // 16 MiB is not arbitrary: it is the ZFS recordsize on the model datasets,
+    // so a chunk is exactly one record and no read straddles two.
+    //
+    // This does NOT replace the POSIX_FADV_SEQUENTIAL hint above — that sets
+    // the readahead policy for the file; this drives the depth.
+    constexpr std::size_t kReadChunk = std::size_t(16)  << 20;
+    constexpr std::size_t kReadAhead = std::size_t(256) << 20;
     const auto read_exact = [&](void* dst, std::size_t n, off_t off) {
         // DISK phase (io_meter): this is the only place a safetensors data
         // section is actually read, so it is the honest measure of what the
@@ -104,8 +120,19 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         IoScope _io(IoPhase::Disk, static_cast<std::uint64_t>(n));
         auto* p = static_cast<std::byte*>(dst);
         std::size_t done = 0;
+        off_t advised_to = off;          // end of the range already advised
         while (done < n) {
-            const ssize_t got = ::pread(fd, p + done, n - done,
+            // Keep the WILLNEED frontier 256 MiB ahead of the read cursor.
+            const off_t want_to =
+                off + static_cast<off_t>(std::min(n, done + kReadAhead));
+            if (advised_to < want_to) {
+                ::posix_fadvise(fd, advised_to,
+                                static_cast<off_t>(want_to - advised_to),
+                                POSIX_FADV_WILLNEED);
+                advised_to = want_to;
+            }
+            const std::size_t want = std::min(kReadChunk, n - done);
+            const ssize_t got = ::pread(fd, p + done, want,
                                         off + static_cast<off_t>(done));
             if (got < 0) {
                 if (errno == EINTR) continue;

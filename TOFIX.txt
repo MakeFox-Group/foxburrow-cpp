@@ -2,7 +2,8 @@ FOXBURROW — OPEN AUDIT FINDINGS
 Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
-Status: extensive source audit IN PROGRESS; this file contains open work only.
+Status: source audit pass COMPLETE; this file contains open work only.
+Ledger: 37 confirmed source findings (35 new, 2 retained/reopened), 1 open question.
 
 Scope and evidence
 ------------------
@@ -75,7 +76,8 @@ Fix direction: fail closed on any missing required fence; preserve a durable
 
 F020 — HIGH — A successful sibling event can release a poisoned deferred block
 Status: CONFIRMED / SOURCE
-Evidence: src/cuda_arena.cpp:3198–3236; cuda_arena.hpp PendingBlock.
+Evidence: src/cuda_arena.cpp:3198–3236;
+          include/foxburrow/cuda_arena.hpp:1524–1528 (PendingBlock).
 Trigger: a block has two pending stream events; the first errors and the
          remaining event later reports success.
 Defect: the error path decrements event_count but stores no sticky poison state
@@ -142,28 +144,9 @@ Impact: accepted work can create non-finite predictions or undefined numeric
 Fix direction: reject non-finite request scalars at the shared parsing boundary
                and validate each parameter's semantic range before admission.
 
-F027 — HIGH — Ordinary HTTP Content-Length bypasses the advertised 64 MiB cap
-Status: CONFIRMED / SOURCE
-Evidence: src/http_server.cpp:4386–4397,4434–4442,4489–4495;
-          installed Boost 1.90 beast/http/impl/basic_parser.ipp:
-          finish_header:425–445, body0:130–138, parse_body:532–545;
-          beast/http/string_body.hpp reader::init:97–108.
-Trigger: send a non-upload request declaring a Content-Length above 64 MiB
-         and at most 16 GiB, then supply body bytes.
-Defect: read_header accepts Content-Length against 16 GiB. Moving that parsed
-        state to string_body and lowering body_limit afterward does not rerun
-        the fixed-length check. string_body reserves the accepted length and
-        fixed-length body parsing never consults the new limit. Ordinary auth
-        is checked only after this body read.
-Impact: an unauthenticated peer can reserve/buffer far beyond 64 MiB per worker;
-        the new time deadline does not bound bytes sent within that interval.
-Fix direction: check the parsed Content-Length against the selected route's
-               limit before body-reader initialization; retain incremental
-               chunked limits and authenticate before accepting ordinary bodies.
-
 F025 — HIGH — Arena allocations have no graph-pool lifetime ownership
 Status: CONFIRMED / SOURCE
-Evidence: src/cuda_allocator.cpp:380–387,570–581,1103–1127;
+Evidence: src/cuda_allocator.cpp:380–387,564–581,1103–1127;
           src/cuda_arena.cpp:2739–2746; src/ltx_dit.cpp:1649–1679.
 Trigger: an enabled resident LTX CUDA graph retains addresses after the ordinary
          tensor handles for capture-time intermediate allocations are destroyed.
@@ -190,6 +173,25 @@ Impact: event processing can invalidate capture or fail to establish ordinary
 Fix direction: explicitly defer capture-sensitive event insertion, queries,
                and reclamation until safe post-capture processing; maintain
                ownership meanwhile. See dependency evidence below.
+
+F027 — HIGH — Ordinary HTTP Content-Length bypasses the advertised 64 MiB cap
+Status: CONFIRMED / SOURCE
+Evidence: src/http_server.cpp:4386–4397,4434–4442,4489–4495;
+          installed Boost 1.90 beast/http/impl/basic_parser.ipp:
+          finish_header:425–445, body0:130–138, parse_body:532–545;
+          beast/http/string_body.hpp reader::init:97–108.
+Trigger: send a non-upload request declaring a Content-Length above 64 MiB
+         and at most 16 GiB, then supply body bytes.
+Defect: read_header accepts Content-Length against 16 GiB. Moving that parsed
+        state to string_body and lowering body_limit afterward does not rerun
+        the fixed-length check. string_body reserves the accepted length and
+        fixed-length body parsing never consults the new limit. Ordinary auth
+        is checked only after this body read.
+Impact: an unauthenticated peer can reserve/buffer far beyond 64 MiB per worker;
+        the new time deadline does not bound bytes sent within that interval.
+Fix direction: check the parsed Content-Length against the selected route's
+               limit before body-reader initialization; retain incremental
+               chunked limits and authenticate before accepting ordinary bodies.
 
 F028 — HIGH — WebSocket output has no byte budget or stalled-write deadline
 Status: CONFIRMED / SOURCE
@@ -235,7 +237,8 @@ Defect: the catch only resets graph_. In the referenced dependency, reset and
         markCaptureEnd/endAllocateToPool. The pool filter captures the destroyed
         graph object, while the global cuMem gate remains raised.
 Impact: later allocation can call a dangling filter; memory commits on other
-        cards can time out as capture-gated. The context can remain capturing.
+        cards can time out as capture-gated. The stream can remain capturing
+        or capture-invalidated.
 Fix direction: own capture as an exception-safe session with explicit abort/end
                handling that balances stream capture, gates, and pool routing
                exactly once, including failures inside capture_end itself.
@@ -523,8 +526,9 @@ Status: CONFIRMED / SOURCE
 Evidence: include/foxburrow/cuda_arena.hpp:980–988;
           src/cuda_arena.cpp:774–783,1607–1663;
           include/foxburrow/module_load.hpp:143–173.
-Trigger: A and B plan the same vacant compatible slot; A commits and completes
-         its fill, then becomes pinned/active before B commits its older plan.
+Trigger: A and B plan the same initially unoccupied compatible slot; A commits
+         and completes its fill, then becomes pinned/active before B commits
+         its older plan.
 Defect: FillPlan has no reservation/generation. commit_fill validates key/base
         and current filling/vacancy state but not the planned occupant/version,
         pins or freshness. Once A leaves the CPU fill bracket, B's stale plan
@@ -560,10 +564,26 @@ Defect: capture_gate_enter increments the gate and only logs active driver
         claims; an existing claim remains valid for its entire batch. Moreover,
         the dependency invokes markCaptureBegin after cudaStreamBeginCapture.
 Impact: cuMem operations can overlap capture despite the explicit zero-overlap
-        design requirement, causing capture/driver failures under concurrency.
+        design requirement, risking capture/driver failures under concurrency.
 Fix direction: acquire a real exclusive driver barrier before stream capture
                starts, drain existing claims, and balance its release on every
                exit. Logging the overlap is not an exclusion mechanism.
+
+F054 — MEDIUM — REST can observe failure before its reason is installed
+Status: CONFIRMED / SOURCE
+Evidence: src/work_queue.cpp:842–843; src/job.cpp:129–133;
+          src/http_server.cpp:5145–5177; include/foxburrow/events.hpp:289.
+Trigger: a synchronous HTTP waiter observes Failed between the queue's state
+         transition and its separate error-message update.
+Defect: set_state publishes terminal state and can release large host holds
+        before returning; set_error runs afterward. The HTTP handler retains
+        the Job and polls without the queue lock, then reads the error twice
+        to serialize its text and classification.
+Impact: REST can return an empty error classified Retryable even for a capacity,
+        invalid-parameter or device-fault failure; text and class can disagree.
+        The WebSocket failure event is published after the reason is installed.
+Fix direction: publish reason, terminal state and timestamp in one Job mutation,
+               release holds afterward, and serialize one coherent snapshot.
 
 Open question requiring caller confirmation
 ==========================================
@@ -581,9 +601,11 @@ before claiming the full allocator interface is supported.
 
 Dependency evidence
 ===================
-Graph findings use the dependency version documented by this checkout and its
-tagged primary sources. Installed LibTorch implementation source was unavailable;
-this is source corroboration, not evidence from executing the installed binary.
+Graph findings use the recorded LibTorch 2.13.0 stack from
+docs/cuda_allocator_design.md:11–12 and its tagged primary sources. CMake permits
+2.13 or newer; these dependency conclusions have not been checked for every
+supported or deployed version. Installed LibTorch implementation source was
+unavailable; this is source corroboration, not evidence from executing the binary.
 https://raw.githubusercontent.com/pytorch/pytorch/v2.13.0/aten/src/ATen/cuda/CUDAGraph.cpp
 https://raw.githubusercontent.com/pytorch/pytorch/v2.13.0/c10/cuda/CUDACachingAllocator.cpp
 https://raw.githubusercontent.com/pytorch/pytorch/v2.13.0/c10/core/Allocator.h

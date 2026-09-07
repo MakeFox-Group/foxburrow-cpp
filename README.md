@@ -104,21 +104,25 @@ ready work; `Scheduler` chooses placements; `GpuRunner` executes it on lanes
 associated with physical cards. Cross-GPU placement is within one daemon;
 makefoxsrv routes whole jobs between hosts.
 
-`ModelCache` contains named host-RAM pools of materialized masters, keyed by
-content. Each model type belongs to one pool. Concurrent requests for the
-same missing master share its production, while a separate loader gate
-limits concurrent cold file loads. Device copies can be discarded while
-their host master remains available. Fully resident copies can be shared on
-a card; streamed copies need lane-specific state. LoRA mutation has its own
-guards so concurrent requests cannot change each other's weights.
+`ModelCache` contains named host-RAM pools of materialized masters, intended
+to use content identity. Each model type belongs to one pool. Concurrent
+requests for the same missing master share its production, while a separate
+loader gate limits concurrent cold file loads. Device copies can be discarded
+while their host master remains available. Device-copy policy selects shared or
+private copies; shared mutable modules use per-copy guards. Those guards do
+not establish isolation for different modules that use the same arena ring.
+The current audit found incorrect cache identities and incomplete streaming
+ownership; see the review status below.
 
 `FbCudaAllocator` routes libtorch allocations on managed cards through
 `Arena` and `VmmSpace`, with CUDA driver calls behind `VmmDriver`. The current
 allocator reserves virtual address space and commits physical memory on
 demand. Durable allocations and workspace use separate granule territories
 whose boundary moves with demand. Slots and rings support weight reuse and
-streaming; stream fences govern reuse and reclamation. A watchdog reconciles
-driver pressure and can return backing memory to the driver.
+streaming; stream fences are intended to govern reuse and reclamation. The
+audit found paths that reuse memory without complete ownership or completion
+proof. A watchdog reconciles driver pressure and can return backing memory
+to the driver.
 
 The scheduler also uses image/draining/video card modes to coordinate heavy
 video work with image traffic. Older plans for unrestricted image/video
@@ -161,6 +165,10 @@ Adjust the libtorch path and build parallelism for the machine. Release is
 the default, with optimization, line information, frame pointers, and LTO
 when supported. The executable uses shared libraries; it is not a standalone
 static binary. No model weights are downloaded by the build.
+
+Warnings must remain errors under the workspace build contract. The current
+revision exempts vendored headers and the SageAttention3 target from parts
+of that policy; this is the reopened F001 defect, not an approved exception.
 
 ## Configure and run
 
@@ -364,11 +372,27 @@ instructions or proof that a feature works. The API blueprint, scheduler
 guide, and model README linked by the previous README are absent from this
 checkout.
 
-The 6 September remediation implements the 18 findings in [TOFIX.txt](TOFIX.txt).
-Final changes received source review and mental job-path simulation only,
-following the instruction to stop testing. Earlier isolated checks are
-recorded separately; no complete daemon or final client build is established.
-The [HTML manual](docs/html/index.html) describes the updated contracts.
+The 7 September 2026 audit uses daemon `e778d93` and makefoxbot `73f012a6`.
+Source review closed and removed 16 original findings (F002–F016 and F018)
+from [TOFIX.txt](TOFIX.txt). F001 regressed through incoming warning exemptions;
+F017 remains open because registry discovery bypasses the repaired metadata
+reader. Historical evidence and remediation records remain in Git history.
+
+The active ledger also records separate defects in model identity and LoRA
+bake keys (F029, F035), avoidable eviction and subsequent H2D (F032), staging
+errors (F034), and allocator completion/streaming ownership (F019, F020,
+F039). Request parsing admits non-finite values (F024), and ordinary HTTP
+Content-Length can bypass the intended 64 MiB body limit (F027). These are
+confirmed source paths, not reproduced failures. Scheduling can lose request
+urgency metadata (F049) or stop after an admission exception (F047), and
+reordered events for one attempt can erase terminal delivery state (F050).
+The linked ledger contains their triggers and the remaining findings.
+
+Final integration and this audit received source reading and mental execution
+review only. Historical checks do not validate this baseline; no build, test
+or runtime validation is claimed. The
+[HTML manual](docs/html/index.html) separates intended mechanisms from these
+known defects.
 
 The repository includes focused diagnostic tools such as `vmm_check`,
 `layout_check`, and `fp8_layout_check`, plus WebSocket workload tooling under

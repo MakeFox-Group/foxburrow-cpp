@@ -49,6 +49,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -3031,11 +3032,11 @@ long long guarded_stoll(const std::string& k, const std::string& s) {
     catch (...) { throw BadParamError(k, s); }
 }
 float  guarded_stof (const std::string& k, const std::string& s) {
-    try { size_t p = 0; float  v = std::stof (s, &p); if (p != s.size()) throw 0; return v; }
+    try { size_t p = 0; float  v = std::stof (s, &p); if (p != s.size() || !std::isfinite(v)) throw 0; return v; }
     catch (...) { throw BadParamError(k, s); }
 }
 double guarded_stod (const std::string& k, const std::string& s) {
-    try { size_t p = 0; double v = std::stod (s, &p); if (p != s.size()) throw 0; return v; }
+    try { size_t p = 0; double v = std::stod (s, &p); if (p != s.size() || !std::isfinite(v)) throw 0; return v; }
     catch (...) { throw BadParamError(k, s); }
 }
 }  // namespace
@@ -3282,6 +3283,8 @@ std::pair<std::string, std::vector<LoraRequest>> extract_loras(const std::string
             } catch (const std::exception&) {
                 l.scale = 1.0f;   // non-numeric weight → default, lenient like A1111
             }
+            if (!std::isfinite(l.scale))
+                throw BadParamError("prompt", "LoRA scale must be finite", 0);
         }
         loras.push_back(std::move(l));
         it += m.position() + m.length();
@@ -3470,6 +3473,11 @@ GenerateParams parse_generate_query(
 
     g.vae_tile_size    = parse_tile_size(q);
     g.vae_tile_overlap = get_or<int>(q, "tile_overlap", 8);
+    const int max_tile_overlap = max_output_edge_limit() / 8;
+    if (g.vae_tile_overlap < 0 || g.vae_tile_overlap > max_tile_overlap)
+        throw BadParamError("tile_overlap",
+            "tile_overlap out of range (0.." + std::to_string(max_tile_overlap)
+            + " latent units)", 0);
     // 0 = "client said nothing", so the configured vae_tile_batch applies.
     // This defaulted to a concrete 1 and the resolver treats `<= 1` as unset, so
     // an explicit ?tile_batch=1 was indistinguishable from absence and got
@@ -4387,8 +4395,8 @@ void handle_one_request(
             hparser.header_limit(1ULL * 1024 * 1024);
             // read_header checks Content-Length against body_limit during header
             // parse, so the header parser must allow the largest body any route
-            // accepts (the upload ceiling); the per-route parsers below re-impose
-            // the real limits (64 MiB string_body for JSON/image routes).
+            // accepts. A smaller route limit must check this accepted length
+            // explicitly before constructing a body reader.
             hparser.body_limit(16ULL * 1024 * 1024 * 1024);
             // Bound the entire header, including a peer that stalls after one byte.
             {
@@ -4405,24 +4413,27 @@ void handle_one_request(
                 break;
             }
 
+            // Reject unauthenticated requests before allocating or reading a body.
+            const std::string header_target(hparser.get().target());
+            if (!auth_ok(api_token, hparser.get(), parse_query(header_target))) {
+                auto r = make_error_response(hparser.get().version(), false,
+                    http::status::unauthorized,
+                    "missing or invalid API token", "unauthorized");
+                r.set(http::field::www_authenticate, "Bearer realm=\"foxburrow\"");
+                write_http(socket, r, ec);
+                break; // An unread body cannot be reused as the next request.
+            }
+
             // LoRA upload (PUT /api/v1/loras/<name>): stream the body straight
             // to disk in chunks instead of buffering it in RAM. This is the ONLY
             // route exempt from the 64 MiB string_body cap below — see
             // handle_lora_upload. Auth is enforced here on the header.
             {
-                const std::string rt(hparser.get().target());
+                const std::string& rt = header_target;
                 const std::string rp = rt.substr(0, rt.find('?'));
                 static const std::string kUploadPrefix = "/api/v1/loras/";
                 if (hparser.get().method() == http::verb::put
                     && rp.rfind(kUploadPrefix, 0) == 0) {
-                    const auto q = parse_query(rt);
-                    if (!auth_ok(api_token, hparser.get(), q)) {
-                        auto r = make_error_response(hparser.get().version(), false,
-                            http::status::unauthorized,
-                            "missing or invalid API token", "unauthorized");
-                        write_http(socket, r, ec);
-                        break;   // close (body not consumed)
-                    }
                     const std::string name = rp.substr(kUploadPrefix.size());
                     if (!handle_lora_upload(dispatcher, socket, buf,
                                             std::move(hparser), name, conn_id))
@@ -4431,11 +4442,19 @@ void handle_one_request(
                 }
             }
 
-            // All other routes: hand the header parser off to a string_body
-            // parser and read the full body (64 MiB cap so POSTed images aren't
-            // truncated; large enough for tagger/bgremove/img2img inline data).
+            constexpr std::uint64_t ordinary_body_limit = 64ULL * 1024 * 1024;
+            const auto declared_length = hparser.content_length();
+            if (declared_length && *declared_length > ordinary_body_limit) {
+                auto r = make_error_response(hparser.get().version(), false,
+                    http::status::payload_too_large,
+                    "request body exceeds 64 MiB", "body_too_large");
+                write_http(socket, r, ec);
+                break;
+            }
+            // The explicit length check protects string_body's initial reserve;
+            // body_limit also bounds bodies arriving with chunked framing.
             http::request_parser<http::string_body> parser(std::move(hparser));
-            parser.body_limit(64ULL * 1024 * 1024);
+            parser.body_limit(ordinary_body_limit);
             {
                 foxburrow::SocketDeadline deadline(socket,
                     std::chrono::seconds(kSocketIoTimeoutSeconds));
@@ -4484,28 +4503,6 @@ void handle_one_request(
                 target = target.substr(kPrefix.size());
                 if (target.empty()) target = "/";
             }
-
-            // Parse query early so the auth check can pick up `?apikey=`.
-            const auto query_for_auth = parse_query(target);
-
-            // === Auth gate ===
-            // Empty server token → auth disabled (dev mode, startup warning).
-            // Else: require `Authorization: Bearer <t>` or `?apikey=<t>`,
-            // constant-time compared. WebSocket upgrade is auth-gated the
-            // same way inside the WS handler.
-            if (!auth_ok(api_token, req, query_for_auth)) {
-                http::response<http::string_body> r{
-                    http::status::unauthorized, req.version()};
-                r.set(http::field::server, "foxburrow-cpp/0.1");
-                r.set(http::field::www_authenticate, "Bearer realm=\"foxburrow\"");
-                r.set(http::field::content_type, "application/json");
-                r.body() = R"({"error":"missing or invalid API token","code":"unauthorized"})";
-                r.prepare_payload();
-                write_http(socket, r, ec);
-                if (ec || !req.keep_alive()) break;
-                continue;
-            }
-            (void)query_for_auth;   // also re-parsed later by the route handlers
 
             // === WebSocket upgrade ===
             // GET /ws with the standard Upgrade headers → switch the

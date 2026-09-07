@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -225,6 +226,12 @@ torch::Tensor tiled_vae_decode(QwenImageVAE& vae, const torch::Tensor& z,
 
 // ── generic tiled encode-mean core (shared by AutoencoderKL 4-ch + Wan/Qwen 16-ch) ──
 namespace {
+int latent_extent_to_pixels(int extent) {
+    if (extent > std::numeric_limits<int>::max() / 8)
+        throw std::invalid_argument("VAE tile_size/tile_overlap out of range");
+    return extent * 8;
+}
+
 template <typename EncodeFn>
 torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size, int overlap,
                                          EncodeFn&& encode_fn, torch::Device dev,
@@ -262,8 +269,8 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
     // Latent → pixels. A latent edge is always a clean multiple of 8 px, so no
     // rounding is needed; floor at 8 latent (64 px) — the smallest sane tile,
     // matching the decode path.
-    tile_size = std::max(8, tile_size) * 8;
-    overlap   = std::max(0, overlap) * 8;
+    tile_size = latent_extent_to_pixels(std::max(8, tile_size));
+    overlap   = latent_extent_to_pixels(std::max(0, overlap));
 
     // Non-square clamp, in IMAGE pixels (Hi/Wi and tile_size are multiples of 8,
     // so min() stays latent-aligned). A short axis gets a single full-extent

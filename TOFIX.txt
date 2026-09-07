@@ -2,14 +2,17 @@ FOXBURROW — OPEN AUDIT FINDINGS
 Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
-Status: source audit pass COMPLETE; this file contains open work only.
-Ledger: 37 confirmed source findings (35 new, 2 retained/reopened), 1 open question.
+Status: remediation IN PROGRESS; this file contains open work only.
+Ledger: 34 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
 Read code, current call sites, design documents and repository history; trace
 jobs and concurrent interleavings mentally. No builds, tests, probes, live
-jobs, service changes or implementation edits are part of this audit.
+jobs or service changes were part of the audit. Subsequent repairs are reviewed
+by source inspection and mental execution only, without builds or tests.
+Corrected entries are removed with their implementation commit; their original
+evidence remains in Git history at a589017.
 CONFIRMED / SOURCE means the failing path is visible in code, not reproduced.
 HIGH: incorrect output, unsafe memory reuse, lost work or serious availability.
 MEDIUM: incorrect policy, avoidable resource cost or significant maintenance risk.
@@ -129,21 +132,6 @@ Impact: the moved file remains indexed by path/hash while name lookup fails;
 Fix direction: repair destination name ownership after duplicate retirement
                even when the stem is unchanged; preserve unrelated incumbents.
 
-F024 — HIGH — Request floating-point parsing admits NaN and infinity
-Status: CONFIRMED / SOURCE
-Evidence: src/http_server.cpp:3033–3039,3436,3451–3454,3501;
-          src/pipeline.cpp:2892–2894,3100,3416–3418.
-Trigger: submit an otherwise valid request with cfg=nan/inf, or enable hires
-         and supply hires_denoise=nan. WS string parameters use the same parser.
-Defect: guarded_stof/stod verify consumption but not finiteness. Range clamps
-        do not reject NaN. Values reach tensor guidance arithmetic and the
-        hires float-to-integer schedule-index conversion.
-Impact: accepted work can create non-finite predictions or undefined numeric
-        conversion instead of returning a named parameter error. The fixed
-        INI parser does not protect request parameters.
-Fix direction: reject non-finite request scalars at the shared parsing boundary
-               and validate each parameter's semantic range before admission.
-
 F025 — HIGH — Arena allocations have no graph-pool lifetime ownership
 Status: CONFIRMED / SOURCE
 Evidence: src/cuda_allocator.cpp:380–387,564–581,1103–1127;
@@ -173,25 +161,6 @@ Impact: event processing can invalidate capture or fail to establish ordinary
 Fix direction: explicitly defer capture-sensitive event insertion, queries,
                and reclamation until safe post-capture processing; maintain
                ownership meanwhile. See dependency evidence below.
-
-F027 — HIGH — Ordinary HTTP Content-Length bypasses the advertised 64 MiB cap
-Status: CONFIRMED / SOURCE
-Evidence: src/http_server.cpp:4386–4397,4434–4442,4489–4495;
-          installed Boost 1.90 beast/http/impl/basic_parser.ipp:
-          finish_header:425–445, body0:130–138, parse_body:532–545;
-          beast/http/string_body.hpp reader::init:97–108.
-Trigger: send a non-upload request declaring a Content-Length above 64 MiB
-         and at most 16 GiB, then supply body bytes.
-Defect: read_header accepts Content-Length against 16 GiB. Moving that parsed
-        state to string_body and lowering body_limit afterward does not rerun
-        the fixed-length check. string_body reserves the accepted length and
-        fixed-length body parsing never consults the new limit. Ordinary auth
-        is checked only after this body read.
-Impact: an unauthenticated peer can reserve/buffer far beyond 64 MiB per worker;
-        the new time deadline does not bound bytes sent within that interval.
-Fix direction: check the parsed Content-Length against the selected route's
-               limit before body-reader initialization; retain incremental
-               chunked limits and authenticate before accepting ordinary bodies.
 
 F028 — HIGH — WebSocket output has no byte budget or stalled-write deadline
 Status: CONFIRMED / SOURCE
@@ -331,20 +300,6 @@ Impact: a new owner can write the same mapped addresses while old work reads
 Fix direction: withhold guarded VA from every allocation/refill path until
                all prior readers finish, or establish explicit stream ordering
                before transferring address ownership.
-
-F037 — HIGH — Request tile overlap overflows before the tiler clamps it
-Status: CONFIRMED / SOURCE
-Evidence: src/http_server.cpp:3472; src/pipeline.cpp:1333–1337;
-          src/sdxl_helpers.cpp:763–767; src/tiled_vae.cpp:258–278.
-Trigger: submit valid img2img input requiring tiled VAE encode, for example
-         1024-square input with tile_size 64, and tile_overlap=2147483647.
-Defect: the API accepts any int overlap. The encode path multiplies the
-        nonnegative overlap by eight in signed int before its degenerate
-        overlap clamp; this accepted value causes signed overflow.
-Impact: undefined arithmetic occurs inside an admitted GPU pipeline instead
-        of a parameter error, potentially corrupting tile geometry.
-Fix direction: validate overlap units/range at admission and use checked
-               conversions before multiplication at the tiler boundary.
 
 F038 — HIGH — Relocation races mutable ModelEntry path/name reads
 Status: CONFIRMED / SOURCE

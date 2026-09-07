@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdio>
+#include <memory>
+
 #include <sys/stat.h>
 
 #include <cerrno>
@@ -18,6 +21,17 @@ namespace foxburrow {
 
 // A cheap invalidation token, including replacement (device/inode), truncation
 // and in-place writes. ctime covers writes which restore the previous mtime.
+// unique_ptr<FILE> deleter, as a TYPE rather than decltype(&std::fclose).
+//
+// glibc declares fclose with attributes, and naming its pointer type as a
+// template argument drops them -- which -Werror=ignored-attributes, now on
+// across the tree, turns into a build failure at every such site. A deleter
+// struct carries no attributes to lose and costs nothing at runtime.
+struct FileCloser {
+    void operator()(std::FILE* f) const noexcept { if (f) std::fclose(f); }
+};
+using UniqueFile = std::unique_ptr<std::FILE, FileCloser>;
+
 struct FileVersion {
     dev_t device;
     ino_t inode;

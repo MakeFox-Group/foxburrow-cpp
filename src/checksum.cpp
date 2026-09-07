@@ -37,7 +37,7 @@ std::string sha256_file(const std::filesystem::path& path,
                         const std::function<bool(std::uintmax_t, std::uintmax_t)>& progress)
 {
     const auto before = FileVersion::read(path);
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"), &std::fclose);
+    UniqueFile file(std::fopen(path.c_str(), "rb"));
     std::FILE* fp = file.get();
     if (!fp || !before || chunk_bytes == 0 || descriptor_version(fp) != before) return {};
 
@@ -76,7 +76,7 @@ std::optional<SafetensorsHashes> compute_safetensors_hashes(
     const std::function<bool(std::uintmax_t, std::uintmax_t)>& progress)
 {
     const auto before = FileVersion::read(path);
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"), &std::fclose);
+    UniqueFile file(std::fopen(path.c_str(), "rb"));
     std::FILE* fp = file.get();
     if (!fp || !before || chunk_bytes == 0 || descriptor_version(fp) != before) return std::nullopt;
 

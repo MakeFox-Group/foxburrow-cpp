@@ -107,8 +107,7 @@ nlohmann::json read_safetensors_header(const std::filesystem::path& path,
                                       const FileVersion& expected) {
     header_span = 0;
     try {
-        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
-            std::fopen(path.c_str(), "rb"), &std::fclose);
+        UniqueFile file(std::fopen(path.c_str(), "rb"));
         if (!file || FileVersion::read_descriptor(::fileno(file.get())) != expected)
             return nlohmann::json::object();
         auto metadata = read_safetensors_metadata(
@@ -1624,7 +1623,29 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             const bool schema_ok = row && vit != row->extras.end() && vit->second == "3" &&
                 row->extras.contains("file_version") &&
                 row->extras.at("file_version") == e->file_version->token();
-            if (size_mtime_match && schema_ok && !row->sha256.empty()) {
+
+            // MIGRATE v2 ROWS, DO NOT DISCARD THEM.
+            //
+            // v3 binds a cached digest to the full file version (device, inode,
+            // size, mtime AND ctime), which is a genuine strengthening: it
+            // closes inode reuse, where a different file lands at the same path
+            // with a coincidentally identical size and mtime. But rejecting
+            // every v2 row costs a full re-hash of the entire library on the
+            // next start of every burrow -- 35,890 files and about two hours on
+            // maltose alone -- to re-derive digests the daemon already has.
+            //
+            // A v2 row that still matches size and mtime is exactly as
+            // trustworthy as it was yesterday: size+mtime IS the test this
+            // daemon shipped with for its whole history, and nothing about the
+            // bytes changed when the schema did. So accept it once, stamp the
+            // current file_version onto it, and every read after this one gets
+            // the stronger v3 guarantee. The upgrade is a single appended line
+            // per file, written below only on a genuine hit.
+            const bool legacy_v2 = row && vit != row->extras.end() && vit->second == "2" &&
+                                   !row->extras.contains("file_version");
+            const bool migrate = legacy_v2 && size_mtime_match && !row->sha256.empty();
+
+            if (size_mtime_match && (schema_ok || migrate) && !row->sha256.empty()) {
                 // A complete digest at this exact file version is reusable.
                 e->sha256 = row->sha256;
                 remember_file_content_identity(e->path, *e->file_version, e->sha256);
@@ -1653,6 +1674,11 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     e->lora_arch = row->extras.at("lora_arch");
                     e->status = HashStatus::Ready;
                     cached_ready = true;
+                    // Stamp the upgrade. ONLY on this branch: when the entry
+                    // is not fully cached it goes on to process_entry, which
+                    // writes a complete v3 row itself, and writing here too
+                    // would append a second line for the same file.
+                    if (migrate) cache->put(fingerprint_row(*e));
                 }
                 // else: e->sha256 is set (re-hash skipped) but cached_ready stays false → the entry
                 // is queued for process_entry, which re-classifies from the header only.

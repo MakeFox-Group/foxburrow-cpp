@@ -5,6 +5,20 @@
 # box with CUDA >= 12.8; at runtime foxburrow::sage3::available() gates on
 # an actual sm120/121 device.
 
+# VENDORED CODE IS EXEMPT FROM THE WARNING CONTRACT, and only this directory.
+#
+# Restored after ecec347. SageAttention3 is an upstream drop and CUTLASS is
+# FETCHED into build/_deps at configure time -- there is no file in this
+# repository to correct, so "fix the diagnostic at its source" has no source
+# to reach. Under the strict contract the build fails inside CUTLASS headers
+# on deprecated implicit captures, and each nvcc release adds more.
+#
+# Our own sources are untouched by this: they keep -Wall -Wextra -Wpedantic
+# -Werror, which is where the contract is meant to bite. The debuggability
+# flags are re-added because they are ours, not the warning policy's.
+set_directory_properties(PROPERTIES COMPILE_OPTIONS "")
+add_compile_options($<$<CONFIG:Release>:-g1> $<$<CONFIG:Release>:-fno-omit-frame-pointer>)
+
 # Directory-scoped: strip -gencode/-arch tokens libtorch pushed into the
 # global CUDA flags. Shadowing the variable here does not affect the parent.
 string(REGEX REPLACE "-gencode[= ]arch=[^ ]+" "" _sage3_cuda_flags "${CMAKE_CUDA_FLAGS}")
@@ -49,6 +63,10 @@ target_compile_options(foxburrow_sage3 PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT162_OPERATORS__>
     $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT162_CONVERSIONS__>
 )
+
+# COMPILE_WARNING_AS_ERROR is a TARGET property, so clearing the directory's
+# COMPILE_OPTIONS above does not touch it and -Werror survives on its own.
+set_target_properties(foxburrow_sage3 PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
 
 target_compile_definitions(foxburrow_sage3 PRIVATE
     QBLKSIZE=128 KBLKSIZE=128 CTA256 DQINRMEM EXECMODE=0 NDEBUG

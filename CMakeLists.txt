@@ -462,7 +462,20 @@ add_library(foxburrow_core STATIC
     src/zimage_pipeline.cpp
 )
 target_include_directories(foxburrow_core PUBLIC include)
-target_include_directories(foxburrow_core PRIVATE third_party ${FDK_AAC_INCLUDE_DIR})
+# third_party as SYSTEM. Restored after ecec347 removed it.
+#
+# The intent behind removing it -- diagnostics fixed where they originate, not
+# silenced -- is right for code we author, and every one of our own sources
+# still compiles under -Werror. It cannot hold for minimp4 and stb_image:
+# they are upstream drops, and "correcting" them means carrying a private fork
+# of somebody else's file that every future update has to re-apply.
+#
+# The decisive case is CUTLASS, which is not even in the tree: it is FETCHED at
+# configure time into build/_deps, so there is no file to correct. Under the
+# strict contract its headers fail the build with "implicit by-copy capture of
+# this is deprecated" and nothing in this repository can fix that.
+target_include_directories(foxburrow_core PRIVATE ${FDK_AAC_INCLUDE_DIR})
+target_include_directories(foxburrow_core SYSTEM PRIVATE third_party)
 target_link_libraries(foxburrow_core PUBLIC
     ${TORCH_LIBRARIES}
     ${TORCH_CUPTI_LIBRARY}

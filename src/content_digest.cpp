@@ -146,7 +146,7 @@ std::string read_versioned_text(const std::filesystem::path& path, const FileVer
     constexpr off_t kMaxTextBytes = 256 * 1024 * 1024;
     if (version.size < 0 || version.size > kMaxTextBytes)
         throw std::runtime_error("model text file exceeds size limit: " + path.string());
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"), &std::fclose);
+    UniqueFile file(std::fopen(path.c_str(), "rb"));
     if (!file || FileVersion::read_descriptor(::fileno(file.get())) != version)
         throw std::runtime_error("model text differs from resolved content: " + path.string());
     std::string text(static_cast<std::size_t>(version.size), '\0');

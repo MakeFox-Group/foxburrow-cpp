@@ -4586,7 +4586,12 @@ void handle_one_request(
 
             // Reject unauthenticated requests before allocating or reading a body.
             const std::string header_target(hparser.get().target());
-            if (!auth_ok(api_token, hparser.get(), parse_query(header_target))) {
+            // Parsed ONCE and kept: the LoRA handlers below read it as
+            // `query_for_auth` for their own flags, and it was only ever built
+            // inline for the auth call, so those handlers referenced a name
+            // that did not exist and the file would not compile.
+            const auto query_for_auth = parse_query(header_target);
+            if (!auth_ok(api_token, hparser.get(), query_for_auth)) {
                 auto r = make_error_response(hparser.get().version(), false,
                     http::status::unauthorized,
                     "missing or invalid API token", "unauthorized");

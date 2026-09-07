@@ -1,6 +1,9 @@
 #include "foxburrow/job.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 
+#include <openssl/rand.h>   // result delivery secrets (next_result_secret)
+#include <array>
+
 #include "foxburrow/config.hpp"     // DefaultsConfig / GpuConfig
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/image_ops.hpp"
@@ -44,6 +47,21 @@ std::uint64_t next_job_attempt() {
 std::uint64_t next_result_revision() {
     static std::atomic<std::uint64_t> next{1};
     return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+// 128 random bits, hex. Minted alongside every revision; see JobResult::secret
+// for why a counter alone was not a credential. RAND_bytes failing is not a
+// condition to limp past -- a result with a guessable secret is exactly the
+// hole this exists to close -- so it throws, and set_result's caller sees it.
+std::string next_result_secret() {
+    std::array<unsigned char, 16> bytes{};
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1)
+        throw std::runtime_error("cannot mint a result delivery secret");
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(2 * bytes.size());
+    for (const auto b : bytes) { out += hex[b >> 4]; out += hex[b & 0x0f]; }
+    return out;
 }
 }  // namespace
 
@@ -206,20 +224,29 @@ JobResult Job::result() const {
 
 Job::ResultMeta Job::result_meta() const {
     std::lock_guard lk(mu_);
-    return ResultMeta{result_.content_type, result_.bytes.size(), result_.revision};
+    return ResultMeta{result_.content_type, result_.bytes.size(), result_.revision,
+                      result_.secret};
 }
 
 void Job::set_result(JobResult r) {
+    // Mint OUTSIDE the lock: RAND_bytes can throw, and a throw under mu_ would
+    // leave the job's result state half-written.
+    const auto secret = r.bytes.empty() ? std::string{} : next_result_secret();
     std::lock_guard lk(mu_);
     r.revision = r.bytes.empty() ? 0 : next_result_revision();
+    r.secret   = secret;
     result_ = std::move(r);
 }
 
 bool Job::renew_result_revision() {
+    const auto secret = next_result_secret();
     std::lock_guard lk(mu_);
     if (state_.load(std::memory_order_relaxed) != JobState::Done || result_.bytes.empty())
         return false;
+    // A new revision is a new credential. The old token stops working the
+    // moment the result is re-offered, which is the point of renewing.
     result_.revision = next_result_revision();
+    result_.secret   = secret;
     return true;
 }
 
@@ -232,6 +259,7 @@ bool Job::release_result(std::uint64_t expected_revision) {
             return false;
         released.bytes.swap(result_.bytes);
         result_.revision = 0;
+        result_.secret.clear();   // the credential dies with the bytes
     }
     return true;
 }

@@ -229,6 +229,14 @@ void CudaGraphSession::with_pool_warmup(const std::function<void()>& forward) {
         forward();
         allocator.endAllocateToPool(state.device, state.pool);
         allocator.releasePool(state.device, state.pool);
+        // THE FLAG MUST FOLLOW THE REFCOUNT. releasePool just balanced the
+        // incref above, so this session no longer holds the base reference.
+        // Left true, capture_begin() -- the only thing ever called after a
+        // successful warmup -- released it a second time, the arena refused
+        // the underflow, and the throw disabled CUDA-graph capture for the
+        // life of the DiT on the very first attempt. The feature could never
+        // succeed through its one call site.
+        state.base_pool_owned = false;
     } catch (...) {
         state.close();
         throw;

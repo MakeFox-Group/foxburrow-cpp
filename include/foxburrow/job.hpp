@@ -88,6 +88,15 @@ struct JobResult {
     std::vector<std::uint8_t> bytes;
     std::string               content_type;   // "image/png", "application/json"
     std::uint64_t             revision = 0;   // process-unique delivery version of stored nonempty bytes
+    // THE CAPABILITY TO FETCH THESE BYTES. Minted with the revision, 128 random
+    // bits, carried inside result_token and required back on every GET/DELETE
+    // of /jobs/<id>/result. Without it the revision was a small counter, job
+    // ids are small sequential integers, and the only gate on the REST result
+    // endpoint was the burrow-wide bearer token every bot instance holds -- so
+    // any instance could read any other instance's rendered results by
+    // enumerating ids. Only the WS session that received result_ready knows
+    // this value.
+    std::string               secret;
 };
 
 struct JobTimings {
@@ -242,6 +251,7 @@ public:
         std::string content_type;
         std::size_t size = 0;
         std::uint64_t revision = 0;
+        std::string secret;      // see JobResult::secret
     };
     ResultMeta       result_meta()  const;
 

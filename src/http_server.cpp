@@ -1511,7 +1511,7 @@ void ws_push_result_ready(WSSession& session,
         meta["content_type"] = description.content_type.empty()
             ? "application/octet-stream" : description.content_type;
         meta["result_token"] = foxburrow::delivery_token(
-            ws_instance_id() + ":result", description.revision);
+            ws_instance_id() + ":result", description.revision, description.secret);
         session.push_json(meta);
         return;
     }
@@ -1521,7 +1521,8 @@ void ws_push_result_ready(WSSession& session,
         return;
     }
     const auto& rr = j->result();
-    meta["result_token"] = foxburrow::delivery_token(ws_instance_id() + ":result", rr.revision);
+    meta["result_token"] = foxburrow::delivery_token(ws_instance_id() + ":result", rr.revision,
+                                                     rr.secret);
     if (rr.content_type == "application/json") {
         meta["content_type"] = "application/json";
         try {
@@ -4369,12 +4370,22 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // metadata_ttl so polling still works.
         const std::string jid =
             j.value("job_id", "");
-        std::optional<std::uint64_t> revision;
+        // The ack must carry the exact credential the result was offered
+        // with: revision AND secret. This session is authenticated, but a
+        // session can only legitimately release bytes it was told about.
+        std::optional<foxburrow::DeliveryCredential> cred;
         if (auto token = j.find("result_token"); token != j.end() && token->is_string())
-            revision = foxburrow::delivery_revision(ws_instance_id() + ":result",
-                                                    token->get<std::string>());
-        const bool ok = !jid.empty() && revision &&
-            foxburrow::WorkQueue::instance().release_result(jid, *revision);
+            cred = foxburrow::delivery_credential(ws_instance_id() + ":result",
+                                                  token->get<std::string>());
+        bool ok = false;
+        if (!jid.empty() && cred) {
+            if (auto jp = foxburrow::WorkQueue::instance().get_job(jid)) {
+                const auto rm = jp->result_meta();
+                ok = rm.revision == cred->revision &&
+                     foxburrow::secret_equals(rm.secret, cred->secret) &&
+                     foxburrow::WorkQueue::instance().release_result(jid, cred->revision);
+            }
+        }
         nlohmann::json a;
         a["type"]   = "ack";
         a["of"]     = "result_ack";
@@ -5365,7 +5376,7 @@ void handle_one_request(
                             r.set(http::field::location, "/api/v1/jobs/" + j->id());
                             r.set("X-Job-Id", j->id());
                             r.set(http::field::etag, "\"" + foxburrow::delivery_token(
-                                ws_instance_id() + ":result", rr.revision) + "\"");
+                                ws_instance_id() + ":result", rr.revision, rr.secret) + "\"");
                             r.set(http::field::content_type,
                                   rr.content_type.empty() ? "application/octet-stream"
                                                           : rr.content_type);
@@ -5612,8 +5623,11 @@ void handle_one_request(
                 nlohmann::json out;
                 const auto terminal = j.terminal_snapshot();
                 out["job_id"] = j.id();
-                out["result_token"] = foxburrow::delivery_token(
-                    ws_instance_id() + ":result", j.result_meta().revision);
+                {
+                    const auto rm = j.result_meta();
+                    out["result_token"] = foxburrow::delivery_token(
+                        ws_instance_id() + ":result", rm.revision, rm.secret);
+                }
                 out["kind"]   = std::string(foxburrow::to_string(j.kind()));
                 switch (terminal.state) {
                     case foxburrow::JobState::Queued:    out["state"] = "queued"; break;
@@ -5713,14 +5727,35 @@ void handle_one_request(
                     // DELETE /jobs/<id>/result → release the result
                     // body (idempotent), keep metadata. 204 No Content.
                     if (want_result) {
+                        // If-Match is MANDATORY here and on GET below. The
+                        // burrow-wide bearer token proves the caller is a bot
+                        // instance; it does not prove this instance was
+                        // offered THIS result. Only the session that received
+                        // result_ready holds the secret inside the token, so
+                        // requiring it is what stops one instance releasing
+                        // (or, below, reading) another instance's bytes by
+                        // walking small sequential job ids.
+                        if (req.find(http::field::if_match) == req.end()) {
+                            auto r = make_error_response(req.version(), req.keep_alive(),
+                                http::status::precondition_required,
+                                "If-Match with the result_token is required", "precondition_required");
+                            write_http(socket, r, ec);
+                            if (ec || !req.keep_alive()) break;
+                            continue;
+                        }
                         const auto token = req[http::field::if_match];
                         std::string_view value(token.data(), token.size());
                         if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
                             value = value.substr(1, value.size() - 2);
-                        const auto revision = foxburrow::delivery_revision(
+                        const auto cred = foxburrow::delivery_credential(
                             ws_instance_id() + ":result", value);
-                        const bool released = revision &&
-                            foxburrow::WorkQueue::instance().release_result(id, *revision);
+                        bool released = false;
+                        if (cred) {
+                            const auto rm = jp->result_meta();
+                            released = rm.revision == cred->revision &&
+                                foxburrow::secret_equals(rm.secret, cred->secret) &&
+                                foxburrow::WorkQueue::instance().release_result(id, cred->revision);
+                        }
                         http::response<http::string_body> r{
                             released ? http::status::no_content : http::status::precondition_failed,
                             req.version()};
@@ -5783,29 +5818,47 @@ void handle_one_request(
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
+                // If-Match is MANDATORY (see the DELETE branch above for why):
+                // a GET with no precondition used to hand back the current
+                // bytes to any bearer of the burrow-wide token, which made
+                // every job's result readable by id enumeration.
+                if (req.find(http::field::if_match) == req.end()) {
+                    auto r = make_error_response(req.version(), req.keep_alive(),
+                        http::status::precondition_required,
+                        "If-Match with the result_token is required", "precondition_required");
+                    write_http(socket, r, ec);
+                    if (ec || !req.keep_alive()) break;
+                    continue;
+                }
                 const auto requested_token = req[http::field::if_match];
-                const bool has_precondition = req.find(http::field::if_match) != req.end();
                 std::string_view expected_token(requested_token.data(), requested_token.size());
                 if (expected_token.size() >= 2 && expected_token.front() == '"' &&
                     expected_token.back() == '"')
                     expected_token = expected_token.substr(1, expected_token.size() - 2);
-                const auto expected_revision = foxburrow::delivery_revision(
+                const auto expected = foxburrow::delivery_credential(
                     ws_instance_id() + ":result", expected_token);
-                const auto matches = [&](std::uint64_t revision) {
-                    return !has_precondition ||
-                        (expected_revision && *expected_revision == revision);
+                // Revision AND secret, in constant time. A garbage token fails
+                // closed. Both checks (pre-copy and on the copied snapshot)
+                // use the same predicate so a renewal racing the copy cannot
+                // hand out bytes under a credential minted for older ones.
+                const auto matches = [&](std::uint64_t revision, std::string_view secret) {
+                    return expected && expected->revision == revision &&
+                           foxburrow::secret_equals(secret, expected->secret);
                 };
-                if (!matches(jp->result_meta().revision)) {
+                {
+                    const auto rm = jp->result_meta();
+                    if (!matches(rm.revision, rm.secret)) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::precondition_failed, "result revision changed", "result_changed");
                     write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
+                    }
                 }
                 auto rr = jp->result();
                 // The copied snapshot is authoritative if release or a renewed
                 // claim raced the cheap pre-copy version check.
-                if (!matches(rr.revision)) {
+                if (!matches(rr.revision, rr.secret)) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::precondition_failed, "result revision changed", "result_changed");
                     write_http(socket, r, ec);
@@ -5827,7 +5880,7 @@ void handle_one_request(
                       rr.content_type.empty() ? "application/octet-stream"
                                               : rr.content_type);
                 r.set(http::field::etag, "\"" + foxburrow::delivery_token(
-                    ws_instance_id() + ":result", rr.revision) + "\"");
+                    ws_instance_id() + ":result", rr.revision, rr.secret) + "\"");
                 r.body() = std::move(rr.bytes); // Move the response snapshot; job keeps its result.
                 r.prepare_payload();
                 write_http_result(socket, r, ec, stopping);

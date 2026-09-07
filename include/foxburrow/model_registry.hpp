@@ -4,6 +4,7 @@
 #include "foxburrow/events.hpp"
 #include "foxburrow/fp_cache.hpp"
 #include "foxburrow/model_family.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -183,6 +184,8 @@ struct ModelEntry {
     std::string name;                       // basename without .safetensors
     std::uintmax_t size_bytes = 0;
     std::int64_t mtime_ns = 0;
+    std::optional<FileVersion> file_version;  // invalidates cached full hashes
+    std::uint64_t hash_attempt = 0;           // worker ownership, guarded by registry mutex
 
     ModelKind kind = ModelKind::Unknown;
     HashStatus status = HashStatus::Pending;
@@ -289,10 +292,10 @@ public:
     const std::vector<std::filesystem::path>& lora_dirs() const { return cfg_.lora_dirs; }
 
     // Rename a LoRA by stem (filename-only, same directory). Keeps the SAME
-    // ModelEntry identity — sha256 / arch / metadata are untouched and NO hash
-    // is enqueued (the content is byte-identical). Re-keys by_path_ +
+    // ModelEntry owner and classification hints. A changed file version clears
+    // its advertised digest and queues full verification. Re-keys by_path_ +
     // lora_by_lname_, mutates the entry's path/name, and moves the per-dir
-    // .fpcache row so a cold restart-scan still hits cache.
+    // .fpcache row with complete classification fields.
     //   do_disk_rename=true  → this call performs std::filesystem::rename.
     //   do_disk_rename=false → the file was ALREADY moved out-of-band (a manual
     //                          mv paired by inotify cookie); just re-key.
@@ -309,8 +312,9 @@ public:
     // at a file that is gone -- jobs then failed at open(). Reorganising 561
     // LoRAs on maltose broke 27 models exactly that way.
     //
-    // Content is unchanged, so the hash, status and sha maps are all kept and
-    // NOTHING is queued for hashing. Returns false if the old path is not
+    // A destination version different from the one whose bytes were hashed
+    // becomes Pending until verified; rename itself changes ctime. Existing
+    // Pending/Hashing workers follow their moved owner. Returns false if the old path is not
     // known, in which case the caller should treat the arrival as a new file.
     bool relocate_path(const std::filesystem::path& old_full,
                        const std::filesystem::path& new_full);

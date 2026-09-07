@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/versioned_file_cache.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -37,6 +39,7 @@ std::string sha256_file(const std::filesystem::path& path,
 struct SafetensorsHashes {
     std::string sha256_full;
     std::string sha256_data;        // empty for non-safetensors
+    FileVersion file_version{};    // exact opened bytes verified before/after hashing
 };
 
 std::optional<SafetensorsHashes> compute_safetensors_hashes(

@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -24,6 +25,16 @@ struct FileVersion {
     timespec modified;
     timespec changed;
 
+    // Persisted invalidation stamp. This is never a content identity; it only
+    // decides whether a previously computed full digest must be recomputed.
+    std::string token() const {
+        return std::to_string(static_cast<std::uintmax_t>(device)) + ":" +
+               std::to_string(static_cast<std::uintmax_t>(inode)) + ":" +
+               std::to_string(size) + ":" + std::to_string(modified.tv_sec) + ":" +
+               std::to_string(modified.tv_nsec) + ":" + std::to_string(changed.tv_sec) + ":" +
+               std::to_string(changed.tv_nsec);
+    }
+
     // Preserve stat failures so callers can distinguish a missing captured
     // path from permission/I/O errors. Non-regular paths are invalid sources.
     static std::optional<FileVersion> read(const std::filesystem::path& path,
@@ -44,6 +55,11 @@ struct FileVersion {
     static std::optional<FileVersion> read(const std::filesystem::path& path) {
         std::error_code error;
         return read(path, error);
+    }
+    static std::optional<FileVersion> read_descriptor(int fd) {
+        struct stat s{};
+        if (::fstat(fd, &s) != 0 || !S_ISREG(s.st_mode)) return std::nullopt;
+        return FileVersion{s.st_dev, s.st_ino, s.st_size, s.st_mtim, s.st_ctim};
     }
     friend bool operator==(const FileVersion& a, const FileVersion& b) {
         return a.device == b.device && a.inode == b.inode && a.size == b.size &&

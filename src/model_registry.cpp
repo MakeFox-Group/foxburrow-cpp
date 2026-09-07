@@ -111,20 +111,23 @@ std::int64_t file_mtime_ns(const std::filesystem::path& p) {
 // Read the JSON header of a safetensors file without mapping the data section.
 // Returns parsed JSON; empty object on failure.
 nlohmann::json read_safetensors_header(const std::filesystem::path& path,
-                                      std::uint64_t& header_span) {
+                                      std::uint64_t& header_span,
+                                      const FileVersion& expected) {
     header_span = 0;
     try {
-        std::ifstream f(path, std::ios::binary | std::ios::ate);
-        if (!f) return nlohmann::json::object();
-        const auto end = f.tellg();
-        if (end < std::streampos(0)) return nlohmann::json::object();
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+            std::fopen(path.c_str(), "rb"), &std::fclose);
+        if (!file || FileVersion::read_descriptor(::fileno(file.get())) != expected)
+            return nlohmann::json::object();
         auto metadata = read_safetensors_metadata(
-            static_cast<std::uint64_t>(static_cast<std::streamoff>(end)),
-            [&f](void* dst, std::size_t bytes, std::uint64_t offset) {
-                f.seekg(static_cast<std::streamoff>(offset));
-                if (!f.read(static_cast<char*>(dst), static_cast<std::streamsize>(bytes)))
+            static_cast<std::uint64_t>(expected.size),
+            [&file](void* dst, std::size_t bytes, std::uint64_t offset) {
+                if (::fseeko(file.get(), static_cast<off_t>(offset), SEEK_SET) != 0 ||
+                    std::fread(dst, 1, bytes, file.get()) != bytes)
                     throw std::runtime_error("short safetensors metadata read");
             });
+        if (FileVersion::read_descriptor(::fileno(file.get())) != expected)
+            return nlohmann::json::object();
         header_span = 8 + metadata.bytes;
         return std::move(metadata.header);
     } catch (const std::exception&) {
@@ -181,6 +184,48 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 // correct. The one box that had already scanned H3 files had its H3 cache
 // entries removed by hand instead.
 static constexpr const char* kClassifierVersion = "5";
+static constexpr std::pair<ModelKind, std::string_view> kKindTokens[] = {
+    {ModelKind::Unknown, "unknown"}, {ModelKind::SDXLCheckpoint, "sdxl"},
+    {ModelKind::SD15Checkpoint, "sd15"}, {ModelKind::LoRA, "lora"},
+    {ModelKind::ZImageDiT, "zi_dit"}, {ModelKind::ZImageVAE, "zi_vae"},
+    {ModelKind::ZImageTextEncoder, "zi_te"}, {ModelKind::Flux2DiT, "f2_dit"},
+    {ModelKind::Flux2VAE, "f2_vae"}, {ModelKind::Flux2TextEncoder, "f2_te"},
+    {ModelKind::AnimaDiT, "an_dit"}, {ModelKind::AnimaVAE, "an_vae"},
+    {ModelKind::AnimaTextEncoder, "an_te"}, {ModelKind::LtxDiT, "lt_dit"},
+    {ModelKind::LtxTAE, "lt_tae"}, {ModelKind::LtxTextEncoder, "lt_te"},
+    {ModelKind::LtxTextProjection, "lt_proj"}, {ModelKind::H3DiT, "h3_dit"},
+    {ModelKind::H3TextEncoder, "h3_te"}, {ModelKind::H3VideoVAE, "h3_vvae"},
+    {ModelKind::H3AudioVAE, "h3_avae"}
+};
+
+std::optional<ModelKind> cached_kind(std::string_view token) {
+    for (const auto& [kind, name] : kKindTokens)
+        if (name == token) return kind;
+    return std::nullopt;
+}
+
+FpRow fingerprint_row(const ModelEntry& e) {
+    FpRow row;
+    row.file = e.path.filename().string();
+    row.size = e.size_bytes;
+    row.mtime_ns = e.mtime_ns;
+    row.sha256 = e.sha256;
+    row.extras = {{"v", "3"}, {"cv", kClassifierVersion},
+                  {"sha256_data", e.sha256_data}, {"v_pred", e.sdxl_v_pred ? "1" : "0"},
+                  {"ztsnr", e.sdxl_ztsnr ? "1" : "0"}, {"lora_arch", e.lora_arch},
+                  {"metadata", e.metadata_json}};
+    for (const auto& [kind, name] : kKindTokens)
+        if (kind == e.kind) { row.extras["kind"] = std::string(name); break; }
+    if (e.file_version) row.extras["file_version"] = e.file_version->token();
+    return row;
+}
+
+bool checkpoint_kind(ModelKind kind) {
+    return kind == ModelKind::SDXLCheckpoint || kind == ModelKind::SD15Checkpoint ||
+           kind == ModelKind::ZImageDiT || kind == ModelKind::Flux2DiT ||
+           kind == ModelKind::AnimaDiT || kind == ModelKind::LtxDiT ||
+           kind == ModelKind::H3DiT;
+}
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
 // extract any per-kind markers. Forge's classification heuristics:
@@ -1021,6 +1066,8 @@ void ModelRegistry::watch_loop() {
             e->name       = fp.stem().string();
             e->size_bytes = sz;
             e->mtime_ns   = file_mtime_ns(fp);
+            e->file_version = FileVersion::read(fp);
+            const std::string discovered_name = e->name;
             e->status     = HashStatus::Pending;
             e->kind       = ModelKind::Unknown;
             {
@@ -1031,10 +1078,10 @@ void ModelRegistry::watch_loop() {
             if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
                 bus->publish(ModelDiscovered{
                     /*family=*/std::string{}, /*subkind=*/std::string{},
-                    /*label=*/e->name, /*path=*/path});
+                    /*label=*/discovered_name, /*path=*/path});
             }
             spdlog::info("registry: '{}' settled ({:.1f} MiB) — queued for hashing",
-                         e->name, sz / 1048576.0);
+                         discovered_name, sz / 1048576.0);
             {
                 std::lock_guard qlk(q_mu_);
                 queue_.push_back(e);
@@ -1095,11 +1142,12 @@ void ModelRegistry::watch_loop() {
                 // unadvertised in the one case where a relocation superseded
                 // an existing entry. Nothing re-reads a path once it is
                 // Ready, so nothing would ever have noticed.
-                std::error_code sec, mec;
+                std::error_code sec;
                 const auto cur_sz = std::filesystem::file_size(full, sec);
                 const auto cur_mt = file_mtime_ns(full);
                 const bool changed =
-                    !sec && (static_cast<std::uint64_t>(cur_sz) != kit->second->size_bytes ||
+                    !sec && (FileVersion::read(full) != kit->second->file_version ||
+                             static_cast<std::uint64_t>(cur_sz) != kit->second->size_bytes ||
                              (cur_mt != 0 && cur_mt != kit->second->mtime_ns));
                 if (kit->second->status != HashStatus::Failed && !changed) return;
                 if (changed && kit->second->status != HashStatus::Failed)
@@ -1137,8 +1185,8 @@ void ModelRegistry::watch_loop() {
 
     // Paired-rename tracking. `mv a b` fires IN_MOVED_FROM(a) + IN_MOVED_TO(b)
     // sharing one cookie. We park the FROM here and pair it with the TO so a
-    // rename re-keys in place (no re-hash, no remove+add) instead of looking
-    // like a delete+create. An unpaired FROM held past the window is a real
+    // rename re-keys the same owner, verifies its destination version, and
+    // repairs name indexes. An unpaired FROM held past the window is a real
     // move-out → delete.
     struct PendingMove {
         std::filesystem::path old_path;
@@ -1481,11 +1529,12 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         e->size_bytes = std::filesystem::file_size(de.path(), fec);
         if (fec) continue;   // vanished / unstat-able mid-scan: skip, don't record size (uintmax_t)-1
         e->mtime_ns = file_mtime_ns(de.path());
+        e->file_version = FileVersion::read(de.path());
+        if (!e->file_version) continue;
         e->kind = hint;  // refined after header inspection
 
-        // Check fpcache for a still-valid entry. Schema v2 requires both
-        // the full-file sha256 AND the data-section sha256 to be cached so
-        // we don't have to re-read every LoRA after a schema bump.
+        // Schema v3 binds cached full hashes to a replacement/write-aware
+        // version. Legacy size/mtime-only rows need one full verification.
         bool cached_ready = false;
         if (cache) {
             const std::string fname = de.path().filename().string();
@@ -1493,10 +1542,11 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             const bool size_mtime_match =
                 row && row->size == e->size_bytes && row->mtime_ns == e->mtime_ns;
             auto vit = row ? row->extras.find("v") : decltype(row->extras.find("v")){};
-            const bool schema_ok = row && vit != row->extras.end() && vit->second == "2";
+            const bool schema_ok = row && vit != row->extras.end() && vit->second == "3" &&
+                row->extras.contains("file_version") &&
+                row->extras.at("file_version") == e->file_version->token();
             if (size_mtime_match && schema_ok && !row->sha256.empty()) {
-                // Hash is content-derived and the content is unchanged (size+mtime match), so the
-                // cached hash is ALWAYS reusable -- never re-hash here.
+                // A complete digest at this exact file version is reusable.
                 e->sha256 = row->sha256;
                 auto sd = row->extras.find("sha256_data");
                 if (sd != row->extras.end()) e->sha256_data = sd->second;
@@ -1511,40 +1561,16 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 const bool classifier_current =
                     (cvit != row->extras.end() && cvit->second == kClassifierVersion);
 
-                if (classifier_current) {
-                    auto vp = row->extras.find("v_pred");      if (vp != row->extras.end()) e->sdxl_v_pred = (vp->second == "1");
-                    auto zt = row->extras.find("ztsnr");       if (zt != row->extras.end()) e->sdxl_ztsnr  = (zt->second == "1");
-                    auto la = row->extras.find("lora_arch");   if (la != row->extras.end()) e->lora_arch = la->second;
-                    auto kk = row->extras.find("kind");
-                    if (kk != row->extras.end()) {
-                        if      (kk->second == "sdxl")  e->kind = ModelKind::SDXLCheckpoint;
-                        else if (kk->second == "sd15")  e->kind = ModelKind::SD15Checkpoint;
-                        else if (kk->second == "lora")  e->kind = ModelKind::LoRA;
-                        else if (kk->second == "zi_dit") e->kind = ModelKind::ZImageDiT;
-                        else if (kk->second == "zi_vae") e->kind = ModelKind::ZImageVAE;
-                        else if (kk->second == "zi_te")  e->kind = ModelKind::ZImageTextEncoder;
-                        else if (kk->second == "f2_dit") e->kind = ModelKind::Flux2DiT;
-                        else if (kk->second == "f2_vae") e->kind = ModelKind::Flux2VAE;
-                        else if (kk->second == "f2_te")  e->kind = ModelKind::Flux2TextEncoder;
-                        else if (kk->second == "an_dit") e->kind = ModelKind::AnimaDiT;
-                        else if (kk->second == "an_vae") e->kind = ModelKind::AnimaVAE;
-                        else if (kk->second == "an_te")  e->kind = ModelKind::AnimaTextEncoder;
-                        else if (kk->second == "lt_dit") e->kind = ModelKind::LtxDiT;
-                        else if (kk->second == "lt_tae") e->kind = ModelKind::LtxTAE;
-                        else if (kk->second == "lt_te")  e->kind = ModelKind::LtxTextEncoder;
-                        else if (kk->second == "lt_proj") e->kind = ModelKind::LtxTextProjection;
-                        else if (kk->second == "h3_dit")  e->kind = ModelKind::H3DiT;
-                        else if (kk->second == "h3_te")   e->kind = ModelKind::H3TextEncoder;
-                        else if (kk->second == "h3_vvae") e->kind = ModelKind::H3VideoVAE;
-                        else if (kk->second == "h3_avae") e->kind = ModelKind::H3AudioVAE;
-                        // "wn_dit" / "wn_vae" / "wn_te" are intentionally absent.
-                        // A tree hashed before the Wan removal still carries them
-                        // in its extras cache; leaving the mapping in would
-                        // resurrect the kind from a stale cache entry on the one
-                        // path that skips re-classification. Unmapped, the entry
-                        // falls through to the header classifier, which now
-                        // returns Unknown for exactly these files.
-                    }
+                const auto kind = row->extras.find("kind");
+                const auto parsed_kind = kind == row->extras.end()
+                    ? std::optional<ModelKind>{} : cached_kind(kind->second);
+                if (classifier_current && parsed_kind &&
+                    row->extras.contains("lora_arch") && row->extras.contains("metadata") &&
+                    row->extras.contains("v_pred") && row->extras.contains("ztsnr")) {
+                    e->kind = *parsed_kind;
+                    e->sdxl_v_pred = row->extras.at("v_pred") == "1";
+                    e->sdxl_ztsnr = row->extras.at("ztsnr") == "1";
+                    e->lora_arch = row->extras.at("lora_arch");
                     e->status = HashStatus::Ready;
                     cached_ready = true;
                 }
@@ -1565,6 +1591,23 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         // Register in maps.
         {
             std::unique_lock lock(mu_);
+            // Another discovery path may have published while this scan read
+            // its cache row. Preserve that live owner; retire only a Failed
+            // entry being retried by this scan.
+            if (const auto prior = by_path_.find(de.path().string()); prior != by_path_.end()) {
+                const auto retired = prior->second;
+                if (retired->status != HashStatus::Failed) continue;
+                erase_index_if(lora_by_lname_, to_lower(retired->name), retired);
+                erase_index_if(ckpt_by_lname_, to_lower(retired->name), retired);
+                erase_index_if(by_sha256_, retired->sha256, retired);
+                erase_index_if(by_sha256_data_, retired->sha256_data, retired);
+            }
+            if (FileVersion::read(de.path()) != e->file_version) {
+                cached_ready = false;
+                e->sha256.clear();
+                e->sha256_data.clear();
+                e->status = HashStatus::Pending;
+            }
             const std::string lname = to_lower(e->name);
             by_path_[de.path().string()] = e;
             // A cache-restored Ready entry never passes through process_entry,
@@ -1622,8 +1665,9 @@ void ModelRegistry::hasher_loop() {
         // watched directory is untrusted input arriving on a background
         // thread: one poisonous file must cost us that file, never the
         // process. Swallow, log, and keep draining the queue.
-        const std::string ename = e ? e->name : std::string("<null>");
+        std::string ename = "<null>";
         try {
+            if (e) { std::shared_lock lock(mu_); ename = e->name; }
             process_entry(std::move(e));
         } catch (const std::exception& ex) {
             spdlog::error("model-registry: hashing '{}' threw ({}) — skipping "
@@ -1758,266 +1802,138 @@ void ModelRegistry::fire_inventory_settled() {
 }
 
 void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
+    if (!e) return;
+    ModelEntry work;
     {
         std::unique_lock lock(mu_);
+        const auto live = by_path_.find(e->path.string());
+        if (live == by_path_.end() || live->second != e ||
+            e->status != HashStatus::Pending) return;
+        work = *e;  // immutable inputs for every unlocked read and diagnostic
+        work.hash_attempt = ++e->hash_attempt;
         e->status = HashStatus::Hashing;
     }
-    spdlog::debug("registry: hashing '{}' ({:.1f} MiB) {}",
-                  e->name, e->size_bytes / 1048576.0, e->path.string());
 
-    // Inspect safetensors header (fast — just reads first N MB at most).
-    std::uint64_t hdr_bytes = 0;
-    auto header = read_safetensors_header(e->path, hdr_bytes);
-    if (!header.is_object() || header.empty()) {
+    // A move of in-flight work changes its captured location. Retry using a
+    // new snapshot; a removed/replaced entry cannot publish into its successor.
+    auto fail_or_retry = [&] {
+        bool retry = false;
         {
             std::unique_lock lock(mu_);
-            e->status = HashStatus::Failed;
-        }
-        ready_cv_.notify_all();
-        spdlog::warn("registry: '{}' FAILED — unreadable / invalid safetensors "
-                     "header (truncated or still transferring?): {}",
-                     e->name, e->path.string());
-        return;
-    }
-    // IS THE FILE ACTUALLY ALL THERE?
-    //
-    // The header is small and written first, so a file caught mid-copy parses
-    // perfectly while most of its tensor data is still missing. Hashing it
-    // then yields a valid-looking sha256 of a PARTIAL file, the entry goes
-    // Ready, and nothing ever looks at it again -- the wrong content hash is
-    // served for the life of the process, and the weights behind it are
-    // truncated. The header already says exactly how long the file must be:
-    // the largest data_offsets end, plus the 8-byte length prefix and the
-    // header itself. Check it rather than trusting the copy finished.
-    {
-        std::error_code fec;
-        const auto actual = std::filesystem::file_size(e->path, fec);
-        std::uint64_t need = 0;
-        for (auto it = header.begin(); it != header.end(); ++it) {
-            if (it.key() == "__metadata__" || !it.value().is_object()) continue;
-            const auto& v = it.value();
-            if (!v.contains("data_offsets")) continue;
-            const auto& d = v["data_offsets"];
-            if (!d.is_array() || d.size() != 2 || !d[1].is_number_unsigned()) continue;
-            need = std::max(need, d[1].get<std::uint64_t>());
-        }
-        if (fec || hdr_bytes > actual || need > actual - hdr_bytes) {
-            {
-                std::unique_lock lock(mu_);
-                e->status = HashStatus::Failed;
+            const auto live = by_path_.find(e->path.string());
+            if (live != by_path_.end() && live->second == e &&
+                e->hash_attempt == work.hash_attempt && e->status == HashStatus::Hashing) {
+                retry = e->path != work.path && !stopping_.load();
+                if (retry) {
+                    std::lock_guard qlock(q_mu_);
+                    queue_.push_back(e);
+                    ++e->hash_attempt;
+                    e->status = HashStatus::Pending;
+                } else {
+                    e->status = HashStatus::Failed;
+                    erase_index_if(by_sha256_, e->sha256, e);
+                    erase_index_if(by_sha256_data_, e->sha256_data, e);
+                }
             }
-            ready_cv_.notify_all();
-            // Failed, not Ready, and deliberately so: the reconcile sweep
-            // retries Failed entries, so a file that was merely mid-copy is
-            // picked up again once it stops growing.
-            spdlog::warn("registry: '{}' TRUNCATED — {} bytes on disk, header "
-                         "declares {} data bytes — refusing to hash a partial file (still "
-                         "copying?); will retry on the next sweep",
-                         e->name, actual, need);
-            return;
         }
-    }
+        if (retry) { note_hash_enqueued(); q_cv_.notify_one(); }
+        ready_cv_.notify_all();
+    };
 
-    // audit (HIGH crash, defense-in-depth): classify/__metadata__ inspect un-validated header JSON
-    // on a raw hasher thread; an unexpected throw here would std::terminate the daemon. Treat any
-    // failure as a FAILED entry (same as an unreadable header above), never a crash.
+    bool published = false;
     try {
-        // Dump the kohya `__metadata__` block OUTSIDE the lock (it can be large), then
-        // commit the classified fields (kind / lora_arch / sdxl_v_pred / sdxl_ztsnr)
-        // AND metadata_json under mu_ — the same lock HTTP readers copy the entry
-        // under. Writing them bare (as before) raced every /api/v1/models reader that
-        // copied a still-Hashing entry, tearing kind/metadata mid-classify.
-        std::string meta_local;
-        if (header.contains("__metadata__") && header["__metadata__"].is_object()
-            && !header["__metadata__"].empty())
-        {
-            meta_local = header["__metadata__"].dump();
+        const auto before = FileVersion::read(work.path);
+        if (!before) throw std::runtime_error("source is missing or unreadable");
+        if (work.file_version != before) {
+            work.sha256.clear();
+            work.sha256_data.clear();
         }
-        {
-            std::unique_lock lock(mu_);
-            classify(header, *e);   // free function — writes *e only, never touches mu_
-            e->metadata_json = std::move(meta_local);
-        }
-    } catch (const std::exception& ex) {
-        {
-            std::unique_lock lock(mu_);
-            e->status = HashStatus::Failed;
-        }
-        ready_cv_.notify_all();
-        spdlog::warn("registry: '{}' FAILED — header classification threw ({}): {}",
-                     e->name, ex.what(), e->path.string());
-        return;
-    }
+        work.file_version = before;
+        work.size_bytes = static_cast<std::uintmax_t>(before->size);
+        work.mtime_ns = file_mtime_ns(work.path);
 
-    // Hashes. Normally computed in a single read pass:
-    //   sha256       full-file (A1111 UI / `cache.json` "sha256")
-    //   sha256_data  data-section only (kohya/AddNet/civitai AutoV2)
-    // BUT if e->sha256 is already populated, this is a re-classify-only pass (the cache had a valid
-    // hash but a stale classifier version): reuse it and DO NOT re-read the whole file. This is what
-    // makes a classifier change cost one header read per LoRA instead of a full re-hash.
-    std::string sha_full = e->sha256, sha_data = e->sha256_data;
-    if (sha_full.empty()) {
-        auto hashes = compute_safetensors_hashes(e->path);
-        if (!hashes || hashes->sha256_full.empty()) {
-            {
-                std::unique_lock lock(mu_);
-                e->status = HashStatus::Failed;
+        std::uint64_t header_bytes = 0;
+        const auto header = read_safetensors_header(work.path, header_bytes, *before);
+        if (header.empty()) throw std::runtime_error("invalid safetensors metadata");
+        if (header_bytes > work.size_bytes)
+            throw std::runtime_error("source changed while reading metadata");
+        const auto data_bytes = work.size_bytes - header_bytes;
+        for (auto it = header.begin(); it != header.end(); ++it) {
+            if (it.key() == "__metadata__") continue;
+            const auto offsets = it.value().find("data_offsets");
+            if (offsets == it.value().end() || !offsets->is_array() || offsets->size() != 2 ||
+                !(*offsets)[0].is_number_unsigned() || !(*offsets)[1].is_number_unsigned())
+                throw std::runtime_error("invalid tensor offsets: " + it.key());
+            const auto start = (*offsets)[0].get<std::uint64_t>();
+            const auto end = (*offsets)[1].get<std::uint64_t>();
+            if (start > end || end > data_bytes)
+                throw std::runtime_error("tensor data is truncated: " + it.key());
+        }
+
+        work.kind = ModelKind::Unknown;
+        work.sdxl_v_pred = false;
+        work.sdxl_ztsnr = false;
+        work.lora_arch.clear();
+        work.metadata_json.clear();
+        classify(header, work);
+        if (header.contains("__metadata__") && header["__metadata__"].is_object() &&
+            !header["__metadata__"].empty())
+            work.metadata_json = header["__metadata__"].dump();
+        if (work.sha256.empty()) {
+            const auto hashes = compute_safetensors_hashes(work.path);
+            if (!hashes || hashes->sha256_full.empty() || hashes->file_version != *before)
+                throw std::runtime_error("full content hashing failed");
+            work.sha256 = hashes->sha256_full;
+            work.sha256_data = hashes->sha256_data;
+        }
+        if (FileVersion::read(work.path) != before)
+            throw std::runtime_error("source changed while reading");
+        work.status = HashStatus::Ready;
+        auto row = fingerprint_row(work);
+        ModelEntry committed = work;
+        auto* cache = cache_for_dir(work.path.parent_path());
+        {
+            std::unique_lock lock(mu_);
+            const auto live = by_path_.find(work.path.string());
+            if (live != by_path_.end() && live->second == e && e->path == work.path &&
+                e->hash_attempt == work.hash_attempt && e->status == HashStatus::Hashing &&
+                FileVersion::read(work.path) == before) {
+                // Liveness, version validation and every Ready index change
+                // belong to one transaction. No stale second lock acquisition.
+                *e = std::move(committed);
+                const auto name = to_lower(work.name);
+                if (checkpoint_kind(work.kind)) {
+                    ckpt_by_lname_[name] = e;
+                    erase_same_path(lora_by_lname_, name, e);
+                } else if (work.kind == ModelKind::LoRA) {
+                    lora_by_lname_[name] = e;
+                    erase_same_path(ckpt_by_lname_, name, e);
+                } else {
+                    erase_same_path(ckpt_by_lname_, name, e);
+                    erase_same_path(lora_by_lname_, name, e);
+                }
+                by_sha256_[work.sha256] = e;
+                if (!work.sha256_data.empty()) by_sha256_data_[work.sha256_data] = e;
+                published = true;
             }
-            ready_cv_.notify_all();
-            spdlog::warn("registry: '{}' FAILED — could not compute hash "
-                         "(read error / truncated file?): {}",
-                         e->name, e->path.string());
-            return;
         }
-        sha_full = hashes->sha256_full;
-        sha_data = hashes->sha256_data;
-    }
-
-    // Persist to the file's own subdirectory .fpcache (per-subdir, not
-    // top-level — categories stay independent at 200k+ entries).
-    if (auto* cache = cache_for_dir(e->path.parent_path())) {
-        FpRow r;
-        r.file = e->path.filename().string();
-        r.size = e->size_bytes;
-        r.mtime_ns = e->mtime_ns;
-        r.sha256 = sha_full;
-        r.extras["v"] = "2";
-        r.extras["cv"] = kClassifierVersion;   // classifier version that produced kind/lora_arch below
-        if (!sha_data.empty()) {
-            r.extras["sha256_data"] = sha_data;
-        }
-        if      (e->kind == ModelKind::SDXLCheckpoint)    r.extras["kind"] = "sdxl";
-        else if (e->kind == ModelKind::SD15Checkpoint)    r.extras["kind"] = "sd15";
-        else if (e->kind == ModelKind::LoRA)              r.extras["kind"] = "lora";
-        else if (e->kind == ModelKind::ZImageDiT)         r.extras["kind"] = "zi_dit";
-        else if (e->kind == ModelKind::ZImageVAE)         r.extras["kind"] = "zi_vae";
-        else if (e->kind == ModelKind::ZImageTextEncoder) r.extras["kind"] = "zi_te";
-        else if (e->kind == ModelKind::Flux2DiT)          r.extras["kind"] = "f2_dit";
-        else if (e->kind == ModelKind::Flux2VAE)          r.extras["kind"] = "f2_vae";
-        else if (e->kind == ModelKind::Flux2TextEncoder)  r.extras["kind"] = "f2_te";
-        else if (e->kind == ModelKind::AnimaDiT)          r.extras["kind"] = "an_dit";
-        else if (e->kind == ModelKind::AnimaVAE)          r.extras["kind"] = "an_vae";
-        else if (e->kind == ModelKind::AnimaTextEncoder)  r.extras["kind"] = "an_te";
-        else if (e->kind == ModelKind::LtxDiT)            r.extras["kind"] = "lt_dit";
-        else if (e->kind == ModelKind::LtxTAE)            r.extras["kind"] = "lt_tae";
-        else if (e->kind == ModelKind::LtxTextEncoder)    r.extras["kind"] = "lt_te";
-        else if (e->kind == ModelKind::LtxTextProjection) r.extras["kind"] = "lt_proj";
-        else if (e->kind == ModelKind::H3DiT)             r.extras["kind"] = "h3_dit";
-        else if (e->kind == ModelKind::H3TextEncoder)     r.extras["kind"] = "h3_te";
-        else if (e->kind == ModelKind::H3VideoVAE)        r.extras["kind"] = "h3_vvae";
-        else if (e->kind == ModelKind::H3AudioVAE)        r.extras["kind"] = "h3_avae";
-        if (e->sdxl_v_pred) r.extras["v_pred"] = "1";
-        if (e->sdxl_ztsnr)  r.extras["ztsnr"]  = "1";
-        if (!e->lora_arch.empty()) r.extras["lora_arch"] = e->lora_arch;
-        if (!e->metadata_json.empty()) r.extras["metadata"] = e->metadata_json;
-        cache->put(r);
-    }
-
-    // Promote into kind-specific maps now that we know the type.
-    bool still_live = true;
-    {
-        std::unique_lock lock(mu_);
-        // LIVENESS RE-CHECK. The watcher can delete or rename this file while its
-        // hash is in flight: do_delete_path erases by_path_ and the name maps but
-        // cannot touch an entry already handed to a hasher, and the hasher's fd
-        // survives the rename so the hash completes normally. Promoting
-        // unconditionally then RESURRECTED the entry — Ready, back in
-        // ckpt_by_lname_, advertised by list_checkpoints_of_kind and resolved by
-        // find_checkpoint to a path that no longer exists, failing at open. And
-        // because do_delete_path early-returns when by_path_ lacks the path, the
-        // ghost could never be cleared afterwards.
-        //
-        // Identity is compared by POINTER: a re-created file at the same path is a
-        // different ModelEntry, and that one's own hash should win.
-        auto live = by_path_.find(e->path.string());
-        if (live == by_path_.end() || live->second != e) {
-            still_live = false;
-        }
-    }
-    if (!still_live) {
-        spdlog::info("registry: '{}' was removed or renamed while hashing — "
-                     "discarding the result rather than re-adding it", e->name);
-        ready_cv_.notify_all();   // unblock find/wait-for-model rather than hang it
-        return;
-    }
-    {
-        std::unique_lock lock(mu_);
-        e->sha256 = sha_full;
-        e->sha256_data = sha_data;
-        e->status = HashStatus::Ready;
-        const std::string lname = to_lower(e->name);
-        // audit (LOW): a file scan-added to one name map under a DIRECTORY hint (ckpt dir ->
-        // ckpt_by_lname_, lora dir -> lora_by_lname_) may be RE-classified here by content. Erase the
-        // stale cross-map entry so e.g. a LoRA dropped in a checkpoint dir is not still listed by
-        // checkpoint_names() (which filters by status, not kind).
-        if (e->kind == ModelKind::SDXLCheckpoint ||
-            e->kind == ModelKind::SD15Checkpoint ||
-            e->kind == ModelKind::ZImageDiT ||
-            e->kind == ModelKind::Flux2DiT ||
-            e->kind == ModelKind::AnimaDiT ||
-            e->kind == ModelKind::LtxDiT ||
-            e->kind == ModelKind::H3DiT) {
-            ckpt_by_lname_[lname] = e;
-            erase_same_path(lora_by_lname_, lname, e);
-        } else if (e->kind == ModelKind::LoRA) {
-            lora_by_lname_[lname] = e;
-            erase_same_path(ckpt_by_lname_, lname, e);
-        } else {
-            erase_same_path(ckpt_by_lname_, lname, e);
-            erase_same_path(lora_by_lname_, lname, e);
-        }
-        // Index by content fingerprint now that both hashes are known (used by
-        // the on-demand metadata detail endpoint). All kinds indexed.
-        if (!e->sha256.empty())      by_sha256_[e->sha256] = e;
-        if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
-    }
-    ready_cv_.notify_all();
-    // Announce the now-hashed, classified entry so the WS layer can push a
-    // coalesced inventory_delta to connected bots (hot-drop without reconnect).
-    if (EventBus* bus = bus_.load(std::memory_order_acquire))
-        bus->publish(ModelReady{e->name, e->path.string()});
-    // (Pre-existing dangling-pointer bug fixed: build the kind label as a
-    // std::string so the LoRA branch's temporary string outlives the log
-    // call — the old `.c_str()` of a temporary was UB.)
-    std::string kind_str;
-    switch (e->kind) {
-        case ModelKind::SDXLCheckpoint:    kind_str = "sdxl"; break;
-        case ModelKind::SD15Checkpoint:    kind_str = "sd15"; break;
-        case ModelKind::ZImageDiT:         kind_str = "zimage/dit"; break;
-        case ModelKind::ZImageVAE:         kind_str = "zimage/vae"; break;
-        case ModelKind::ZImageTextEncoder: kind_str = "zimage/qwen3"; break;
-        case ModelKind::Flux2DiT:          kind_str = "flux2/dit"; break;
-        case ModelKind::Flux2VAE:          kind_str = "flux2/vae"; break;
-        case ModelKind::Flux2TextEncoder:  kind_str = "flux2/qwen3-8b"; break;
-        case ModelKind::AnimaDiT:          kind_str = "anima/dit"; break;
-        case ModelKind::AnimaVAE:          kind_str = "anima/vae"; break;
-        case ModelKind::AnimaTextEncoder:  kind_str = "anima/qwen3-0.6b"; break;
-        case ModelKind::LtxDiT:            kind_str = "ltx/dit"; break;
-        case ModelKind::LtxTAE:            kind_str = "ltx/tae"; break;
-        case ModelKind::LtxTextEncoder:    kind_str = "ltx/gemma3-12b"; break;
-        case ModelKind::LtxTextProjection: kind_str = "ltx/text-proj"; break;
-        case ModelKind::H3DiT:             kind_str = "h3/dit"; break;
-        case ModelKind::H3TextEncoder:     kind_str = "h3/qwen3vl-32b"; break;
-        case ModelKind::H3VideoVAE:        kind_str = "h3/video-vae"; break;
-        case ModelKind::H3AudioVAE:        kind_str = "h3/audio-vae"; break;
-        case ModelKind::LoRA:
-            kind_str = e->lora_arch.empty() ? "lora" : "lora/" + e->lora_arch;
-            break;
-        default:                            kind_str = "unknown"; break;
-    }
-    // During a bulk startup scan the periodic progress line is the info-level
-    // output; demote the per-file confirmation to debug so it doesn't drown it.
-    // A lone drop-in (steady state) still logs its name/kind/hash at info.
-    if (hash_bulk_mode_.load(std::memory_order_relaxed)) {
-        spdlog::debug("registry: hashed {} ({}, {:.2f} MiB) [{}]",
-                      e->path.filename().string(), kind_str,
-                      e->size_bytes / (1024.0 * 1024.0),
-                      e->sha256.substr(0, 10));
-    } else {
-        spdlog::info("registry: hashed {} ({}, {:.2f} MiB) [{}]",
-                     e->path.filename().string(), kind_str,
-                     e->size_bytes / (1024.0 * 1024.0),
-                     e->sha256.substr(0, 10));
+        if (!published) { fail_or_retry(); return; }
+        ready_cv_.notify_all();
+        // Disk persistence and notifications use the committed snapshot, never
+        // mutable ModelEntry fields. A later move/replacement makes this row's
+        // version stale, so it cannot authorize a different file after restart.
+        if (cache) cache->put(row);
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(ModelReady{work.name, work.path.string()});
+        if (hash_bulk_mode_.load(std::memory_order_relaxed))
+            spdlog::debug("registry: hashed {} [{}]", work.path.string(), work.sha256.substr(0, 10));
+        else
+            spdlog::info("registry: hashed {} [{}]", work.path.string(), work.sha256.substr(0, 10));
+    } catch (const std::exception& error) {
+        if (!published) fail_or_retry();
+        spdlog::warn("registry: '{}' {}: {} ({})", work.name,
+                     published ? "publication follow-up failed" : "FAILED",
+                     error.what(), work.path.string());
     }
 }
 
@@ -2040,126 +1956,89 @@ std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const 
 bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
                                   const std::filesystem::path& new_full)
 {
-    std::shared_ptr<ModelEntry> e;
-    std::string old_name, new_name, sha_full, sha_data;
-    std::uintmax_t size_snap = 0;
-    std::int64_t   mtime_snap = 0;
-    bool ready = false, name_taken = false, is_lora = false;
+    if (old_full == new_full) return true;
+    ModelEntry moved;
+    std::string old_name;
+    bool name_taken = false;
+    bool rehash = false;
     {
         std::unique_lock lock(mu_);
-        auto it = by_path_.find(old_full.string());
-        if (it == by_path_.end()) return false;      // never knew it — treat as new
-        e = it->second;
+        const auto it = by_path_.find(old_full.string());
+        if (it == by_path_.end()) return false;
+        const auto e = it->second;
         old_name = e->name;
-        new_name = new_full.stem().string();
-
-        // AN ENTRY ALREADY AT THE DESTINATION MUST BE RETIRED, NOT DROPPED.
-        //
-        // A bulk move fires per-file rename pairs while the directory-arrival
-        // reconcile is walking the same tree, so the sweep can register the
-        // destination path as a brand-new entry moments before the pair for
-        // that very file arrives. Overwriting the by_path_ row silently left
-        // that entry in the name and hash indexes with nothing keyed to it in
-        // by_path_ -- unreachable by the only code that cleans indexes, which
-        // finds entries BY PATH. It would advertise a model forever whose
-        // file had moved: exactly the failure this function exists to fix,
-        // reintroduced from the other side.
-        if (auto dup = by_path_.find(new_full.string());
+        if (const auto dup = by_path_.find(new_full.string());
             dup != by_path_.end() && dup->second != e) {
-            // A COPY of the shared_ptr, never a reference into the node: the
-            // erase below destroys that node, and the log line after it read
-            // through the reference -- a use-after-free that crashed the
-            // daemon the first time this path was exercised.
-            const std::shared_ptr<ModelEntry> d = dup->second;
-            if (d->kind == ModelKind::LoRA) erase_index_if(lora_by_lname_, to_lower(d->name), d);
-            else                            erase_index_if(ckpt_by_lname_, to_lower(d->name), d);
-            if (!d->sha256.empty())      erase_index_if(by_sha256_, d->sha256, d);
-            if (!d->sha256_data.empty()) erase_index_if(by_sha256_data_, d->sha256_data, d);
+            const auto retired = dup->second;
+            erase_index_if(lora_by_lname_, to_lower(retired->name), retired);
+            erase_index_if(ckpt_by_lname_, to_lower(retired->name), retired);
+            erase_index_if(by_sha256_, retired->sha256, retired);
+            erase_index_if(by_sha256_data_, retired->sha256_data, retired);
             by_path_.erase(dup);
-            spdlog::info("registry: '{}' superseded at {} by the moved file of the "
-                         "same name", d->name, new_full.string());
         }
-
-        // Re-key the path. This is the whole point: the entry keeps its
-        // identity (sha, status, kind, arch) and only its location changes.
+        erase_index_if(lora_by_lname_, to_lower(old_name), e);
+        erase_index_if(ckpt_by_lname_, to_lower(old_name), e);
         by_path_.erase(old_full.string());
         e->path = new_full;
-        e->name = new_name;
-        by_path_[new_full.string()] = e;
-
-        // Name maps only move when the NAME actually changed; a pure
-        // directory move leaves them exactly as they were.
-        if (to_lower(old_name) != to_lower(new_name)) {
-            auto& idx = (e->kind == ModelKind::LoRA) ? lora_by_lname_ : ckpt_by_lname_;
-            erase_index_if(idx, to_lower(old_name), e);
-            // NEVER CLOBBER A LIVE NAME. rename_lora_by_stem refuses outright
-            // on a taken name; this path cannot refuse, because the file has
-            // already moved on disk. So the incumbent keeps the name and this
-            // entry stays reachable by path and by hash. Said out loud,
-            // because a model quietly losing its name is the kind of thing
-            // that surfaces days later as "unknown lora".
-            auto ex = idx.find(to_lower(new_name));
-            if (ex != idx.end() && ex->second != e) {
-                name_taken = true;
-            } else {
-                idx[to_lower(new_name)] = e;
+        e->name = new_full.stem().string();
+        const auto destination_version = FileVersion::read(new_full);
+        if (e->file_version != destination_version) {
+            erase_index_if(by_sha256_, e->sha256, e);
+            erase_index_if(by_sha256_data_, e->sha256_data, e);
+            e->sha256.clear();
+            e->sha256_data.clear();
+            // A rename changes ctime. Its old digest is not proof of the
+            // destination bytes, even when size and mtime stayed the same.
+            // Pending entries already have a queue item. A Hashing worker
+            // captured the old path and must lose publication authority.
+            rehash = e->status != HashStatus::Pending;
+            if (rehash) {
+                std::lock_guard qlock(q_mu_);
+                queue_.push_back(e);
+                ++e->hash_attempt;
+                e->status = HashStatus::Pending;
             }
         }
+        e->file_version = destination_version;
+        by_path_[new_full.string()] = e;
 
-        // SNAPSHOT UNDER THE LOCK. The hasher mutates status/sha/size/mtime
-        // under this same mutex, and these are std::strings -- reading them
-        // after the lock is released is a real data race, not merely a stale
-        // read, if a move lands on an entry that is mid-hash.
-        ready     = (e->status == HashStatus::Ready);
-        is_lora   = (e->kind == ModelKind::LoRA);
-        sha_full  = e->sha256;
-        sha_data  = e->sha256_data;
-        size_snap = e->size_bytes;
-        mtime_snap = e->mtime_ns;
-    }
-
-    if (name_taken) {
-        spdlog::warn("registry: '{}' moved to {} but the name is already held by "
-                     "another live model — it stays addressable by hash, not by name",
-                     new_name, new_full.string());
-    }
-
-    // CARRY THE FINGERPRINT TO THE NEW DIRECTORY, and drop it from the old.
-    // The cache is per-directory, so a moved file has no row where it now
-    // lives and the next restart re-hashes it -- 562 files and eight minutes
-    // after one reorganisation on maltose, for content that never changed.
-    // The source row has to go too: left behind it claims a file that is not
-    // there, and a later arrival with the same name, size and mtime would be
-    // handed the wrong fingerprint by a cold scan.
-    if (ready && !sha_full.empty()) {
-        if (FpCache* c = cache_for_dir(new_full.parent_path())) {
-            FpRow r;
-            r.file     = new_full.filename().string();
-            r.size     = size_snap;
-            r.mtime_ns = mtime_snap;
-            r.sha256   = sha_full;
-            r.extras["v"] = "2";
-            r.extras["cv"] = kClassifierVersion;
-            if (!sha_data.empty()) r.extras["sha256_data"] = sha_data;
-            c->put(r);
+        // Repair after duplicate retirement even when only the directory
+        // changed. Preserve an unrelated live name incumbent.
+        if (e->kind == ModelKind::LoRA || checkpoint_kind(e->kind)) {
+            auto& names = e->kind == ModelKind::LoRA ? lora_by_lname_ : ckpt_by_lname_;
+            const auto name = to_lower(e->name);
+            const auto existing = names.find(name);
+            name_taken = existing != names.end() && existing->second != e;
+            if (!name_taken) names[name] = e;
         }
+        if (e->status == HashStatus::Ready) {
+            if (!e->sha256.empty()) by_sha256_.try_emplace(e->sha256, e);
+            if (!e->sha256_data.empty()) by_sha256_data_.try_emplace(e->sha256_data, e);
+        }
+        moved = *e;
     }
-    if (old_full.parent_path() != new_full.parent_path()) {
-        if (FpCache* c = cache_for_dir(old_full.parent_path()))
-            c->erase_entry(old_full.filename().string());
+    if (rehash) { note_hash_enqueued(); q_cv_.notify_one(); }
+    ready_cv_.notify_all();
+
+    // Persist the complete classification snapshot, including explicit false
+    // flags and empty metadata. A classifier version alone is not a result.
+    if (moved.status == HashStatus::Ready && !moved.sha256.empty()) {
+        if (auto* cache = cache_for_dir(new_full.parent_path()))
+            cache->put(fingerprint_row(moved));
     }
+    if (auto* cache = cache_for_dir(old_full.parent_path()))
+        cache->erase_entry(old_full.filename().string());
 
-    spdlog::info("registry: '{}' moved {} -> {} (identity kept, no re-hash)",
-                 new_name, old_full.parent_path().string(),
-                 new_full.parent_path().string());
-
-    // Tell subscribers only when the NAME changed; a relocation is invisible
-    // to anything that addresses a model by name, which is everything.
-    if (old_name != new_name) {
+    if (name_taken)
+        spdlog::warn("registry: '{}' moved to {} but another model owns its name",
+                     moved.name, new_full.string());
+    spdlog::info("registry: '{}' moved {} -> {} ({})", moved.name,
+                 old_full.string(), new_full.string(),
+                 moved.status == HashStatus::Ready ? "verified identity retained" : "verification pending");
+    if (old_name != moved.name) {
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
-            // sha_full/is_lora from the SNAPSHOT taken under mu_, not a fresh
-            // read of e-> : the hasher owns those fields and this runs unlocked.
-            bus->publish(ModelRenamed{old_name, new_name, sha_full, is_lora});
+            bus->publish(ModelRenamed{old_name, moved.name, moved.sha256,
+                                      moved.kind == ModelKind::LoRA});
     }
     return true;
 }
@@ -2173,6 +2052,8 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
 
     std::filesystem::path old_path, new_path;
     std::string new_name, sha256;               // captured under lock, used after
+    FpRow moved_row;
+    bool rehash = false;
     {
         std::unique_lock lock(mu_);                 // exclusive — re-keying maps
 
@@ -2204,28 +2085,47 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
                 return RenameResult::DiskError;
         }
 
-        // Re-key in place. Content unchanged → sha maps + hash fields untouched,
-        // and NOTHING is enqueued for hashing.
+        // Re-key the same owner; a changed version requires new proof before
+        // the destination can be advertised under a content hash.
         by_path_.erase(old_path.string());
         erase_index_if(lora_by_lname_, lold, e);   // only if it is still THIS entry's row
         e->path = new_path;
         e->name = new_path.stem().string();
+        const auto destination_version = FileVersion::read(new_path);
+        rehash = e->file_version != destination_version;
+        if (rehash) {
+            erase_index_if(by_sha256_, e->sha256, e);
+            erase_index_if(by_sha256_data_, e->sha256_data, e);
+            e->sha256.clear();
+            e->sha256_data.clear();
+            std::lock_guard qlock(q_mu_);
+            queue_.push_back(e);
+            ++e->hash_attempt;
+            e->status = HashStatus::Pending;
+        }
+        e->file_version = destination_version;
         by_path_[new_path.string()] = e;
         lora_by_lname_[lnew] = e;
 
         new_name = e->name;
         sha256   = e->sha256;
+        moved_row = fingerprint_row(*e);
     }  // release registry lock before touching the fpcache / publishing
 
-    // Move the per-dir .fpcache row (same dir) so a cold restart-scan hits the
-    // cache for the new name and never re-hashes byte-identical content. The
+    if (rehash) { note_hash_enqueued(); q_cv_.notify_one(); }
+    ready_cv_.notify_all();
+
+    // Move complete classification fields with the row. A changed version
+    // has no digest until the queued verification replaces it. The
     // cache keys rows by FULL filename (see process_entry: r.file =
     // e->path.filename()), so pass filenames-with-extension, not stems.
-    if (auto* cache = cache_for_dir(new_path.parent_path()))
-        cache->rename_entry(old_path.filename().string(), new_path.filename().string());
+    if (auto* cache = cache_for_dir(new_path.parent_path())) {
+        cache->put(moved_row);
+        cache->erase_entry(old_path.filename().string());
+    }
 
-    spdlog::info("registry: renamed LoRA '{}' -> '{}' in place (no re-hash)",
-                 old_path.stem().string(), new_name);
+    spdlog::info("registry: renamed LoRA '{}' -> '{}' ({})", old_path.stem().string(),
+                 new_name, rehash ? "verification pending" : "verified identity retained");
 
     // Publish so the WS layer emits a `renamed` inventory_delta (a re-key, not a
     // remove+add). Both the WS command and the inotify cookie path funnel here,
@@ -2279,14 +2179,18 @@ std::optional<ModelEntry> ModelRegistry::await_ready(
 }
 
 void ModelRegistry::prioritize(const std::filesystem::path& path) {
+    std::shared_ptr<ModelEntry> target;
+    {
+        std::shared_lock lock(mu_);
+        const auto it = by_path_.find(path.string());
+        if (it == by_path_.end()) return;
+        target = it->second;
+    }
     std::lock_guard ql(q_mu_);
     // Linear walk is fine — backlog size is bounded by the file count under
     // the configured model dirs (hundreds of thousands at most), and this
     // path only runs when a live request hits an un-hashed dependency.
-    auto it = std::find_if(queue_.begin(), queue_.end(),
-        [&path](const std::shared_ptr<ModelEntry>& e) {
-            return e->path == path;
-        });
+    auto it = std::find(queue_.begin(), queue_.end(), target);
     if (it == queue_.end()) return;     // not queued (already hashing or terminal)
     if (it == queue_.begin()) return;   // already at front
     auto e = std::move(*it);

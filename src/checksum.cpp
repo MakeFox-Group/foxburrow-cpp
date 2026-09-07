@@ -1,4 +1,5 @@
 #include "foxburrow/checksum.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 
 #include <openssl/evp.h>
 
@@ -25,22 +26,27 @@ std::string hex_digest(const unsigned char* d, unsigned int n) {
     return out;
 }
 
+std::optional<FileVersion> descriptor_version(std::FILE* file) {
+    return FileVersion::read_descriptor(::fileno(file));
+}
+
 }  // namespace
 
 std::string sha256_file(const std::filesystem::path& path,
                         std::size_t chunk_bytes,
                         const std::function<bool(std::uintmax_t, std::uintmax_t)>& progress)
 {
-    std::FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return {};
+    const auto before = FileVersion::read(path);
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"), &std::fclose);
+    std::FILE* fp = file.get();
+    if (!fp || !before || chunk_bytes == 0 || descriptor_version(fp) != before) return {};
 
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
     if (!ctx || !EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr)) {
-        std::fclose(fp);
         return {};
     }
 
-    std::uintmax_t total = std::filesystem::file_size(path);
+    const auto total = static_cast<std::uintmax_t>(before->size);
     std::uintmax_t done = 0;
     std::vector<unsigned char> buf(chunk_bytes);
 
@@ -48,16 +54,15 @@ std::string sha256_file(const std::filesystem::path& path,
         std::size_t n = std::fread(buf.data(), 1, buf.size(), fp);
         if (n == 0) break;
         if (!EVP_DigestUpdate(ctx.get(), buf.data(), n)) {
-            std::fclose(fp);
             return {};
         }
         done += n;
         if (progress && !progress(done, total)) {
-            std::fclose(fp);
             return {};
         }
     }
-    std::fclose(fp);
+    if (std::ferror(fp) || done != total || descriptor_version(fp) != before ||
+        FileVersion::read(path) != before) return {};
 
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int digest_len = 0;
@@ -70,8 +75,10 @@ std::optional<SafetensorsHashes> compute_safetensors_hashes(
     std::size_t chunk_bytes,
     const std::function<bool(std::uintmax_t, std::uintmax_t)>& progress)
 {
-    std::FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return std::nullopt;
+    const auto before = FileVersion::read(path);
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"), &std::fclose);
+    std::FILE* fp = file.get();
+    if (!fp || !before || chunk_bytes == 0 || descriptor_version(fp) != before) return std::nullopt;
 
     // Hashing reads the WHOLE file. On a busy box the hasher runs many threads
     // over the entire model library (tens of TB), so if we let those reads
@@ -113,12 +120,10 @@ std::optional<SafetensorsHashes> compute_safetensors_hashes(
         !EVP_DigestInit_ex(full_ctx.get(), EVP_sha256(), nullptr) ||
         !EVP_DigestInit_ex(data_ctx.get(), EVP_sha256(), nullptr))
     {
-        std::fclose(fp);
         return std::nullopt;
     }
 
-    std::error_code ec;
-    const std::uintmax_t total = std::filesystem::file_size(path, ec);
+    const auto total = static_cast<std::uintmax_t>(before->size);
     std::uintmax_t done = 0;
     std::vector<unsigned char> buf(chunk_bytes);
 
@@ -127,7 +132,6 @@ std::optional<SafetensorsHashes> compute_safetensors_hashes(
         if (n == 0) break;
 
         if (!EVP_DigestUpdate(full_ctx.get(), buf.data(), n)) {
-            std::fclose(fp);
             return std::nullopt;
         }
 
@@ -140,7 +144,6 @@ std::optional<SafetensorsHashes> compute_safetensors_hashes(
             } else if (done >= data_start) {
                 // Entire chunk is in the data section.
                 if (!EVP_DigestUpdate(data_ctx.get(), buf.data(), n)) {
-                    std::fclose(fp);
                     return std::nullopt;
                 }
             } else {
@@ -149,7 +152,6 @@ std::optional<SafetensorsHashes> compute_safetensors_hashes(
                 if (!EVP_DigestUpdate(data_ctx.get(),
                                       buf.data() + skip, n - skip))
                 {
-                    std::fclose(fp);
                     return std::nullopt;
                 }
             }
@@ -163,14 +165,15 @@ std::optional<SafetensorsHashes> compute_safetensors_hashes(
 
         done += n;
         if (progress && !progress(done, total)) {
-            std::fclose(fp);
             return std::nullopt;
         }
     }
     if (fd >= 0) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    std::fclose(fp);
+    if (std::ferror(fp) || done != total || descriptor_version(fp) != before ||
+        FileVersion::read(path) != before) return std::nullopt;
 
     SafetensorsHashes out;
+    out.file_version = *before;
     unsigned char d[EVP_MAX_MD_SIZE];
     unsigned int dn = 0;
     if (!EVP_DigestFinal_ex(full_ctx.get(), d, &dn)) return std::nullopt;

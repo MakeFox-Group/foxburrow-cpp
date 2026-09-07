@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 11 confirmed source findings remain, plus 1 open question.
+Ledger: 7 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -47,32 +47,6 @@ Impact: diagnostics can pass or disappear in an enabled CUDA target and its
         dependencies. The incoming build success does not satisfy this policy.
 Fix direction: resolve source/language-version warnings at their origin and
                restore the shared policy at every target boundary.
-
-F021 — HIGH — Hasher liveness check is separate from Ready publication
-Status: CONFIRMED / SOURCE
-Evidence: src/model_registry.cpp:1928–1945,1952–1981;
-          removal/replacement:1064–1075,1119–1127.
-Trigger: hashing passes its liveness check; the watcher removes/replaces the
-         entry before the hasher reacquires the registry mutex to publish.
-Defect: publication does not recheck by_path_ ownership in its own critical
-        section and repopulates name/hash maps with the retired ModelEntry.
-Impact: removed paths or obsolete weights become discoverable again. A ghost
-        can persist because later deletion returns early when by_path_ misses.
-Fix direction: validate immutable work identity and publish all Ready indexes
-               in the same locked transaction; snapshot outgoing events there.
-
-F023 — HIGH — Move/sweep collision can erase an unchanged model name
-Status: CONFIRMED / SOURCE
-Evidence: src/model_registry.cpp:2076–2097,2101–2115; find_lora:2041–2046.
-Trigger: a directory reconcile discovers newdir/foo.safetensors and its entry
-         owns name foo before relocation of olddir/foo.safetensors is handled.
-Defect: relocation retires the destination duplicate and removes its name
-        index. It then rekeys the moving entry but only restores name indexes
-        when the basename changes. A directory-only move skips that repair.
-Impact: the moved file remains indexed by path/hash while name lookup fails;
-        an otherwise present LoRA/checkpoint becomes unavailable to requests.
-Fix direction: repair destination name ownership after duplicate retirement
-               even when the stem is unchanged; preserve unrelated incumbents.
 
 F025 — HIGH — Arena allocations have no graph-pool lifetime ownership
 Status: CONFIRMED / SOURCE
@@ -154,34 +128,6 @@ Impact: a different requested bake reuses an old/incompatible host master and
 Fix direction: key bakes by verified resolved content, exact accepted scale
                representation and semantic application order; keep names as
                display metadata. This is separate from source-key F029.
-
-F038 — HIGH — Relocation races mutable ModelEntry path/name reads
-Status: CONFIRMED / SOURCE
-Evidence: src/model_registry.cpp:1634,1775–1778,1802,1812,1869,1887–1889,
-          1987,2094–2095,2291–2298.
-Trigger: move a model while its pending hash/classification work is running
-         or another caller prioritizes that work.
-Defect: relocation writes path/name under registry mu_, but workers read the
-        same std::filesystem::path/string without that lock; prioritize uses
-        only q_mu_. Retaining shared_ptr does not make fields immutable.
-Impact: C++ data races; different file opens in one classification operation
-        may also refer to different path versions.
-Fix direction: capture immutable work inputs and version under registry lock,
-               use them throughout I/O, and validate identity/version during
-               publication. Queue matching must follow the same convention.
-
-F044 — HIGH — Move cache rows claim current classification without storing it
-Status: CONFIRMED / SOURCE
-Evidence: src/model_registry.cpp:1519–1526,1557,2143–2153,2376,2391.
-Trigger: move a LoRA/split model to a new directory with no prior fingerprint
-         row for its destination, then restart the registry.
-Defect: relocation saves a current classifier version plus hashes/stat data,
-        but omits kind, lora_arch, prediction flags and metadata. Startup trusts
-        that version and skips reclassification despite absent required fields.
-Impact: LoRAs lose architecture and disappear from typed inventories; split
-        components can become Ready with Unknown kind and become unavailable.
-Fix direction: persist a complete validated classification snapshot or mark
-               the destination row incomplete so startup rereads its header.
 
 F053 — HIGH — Capture entry does not exclude already admitted cuMem operations
 Status: CONFIRMED / SOURCE

@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 25 confirmed source findings remain, plus 1 open question.
+Ledger: 24 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -346,20 +346,6 @@ Impact: the daemon and API remain alive while scheduling and watchdog work
 Fix direction: make assignment/enqueue transactional; recover or fail the
                affected attempt. An unrecoverable driver exit must withdraw
                admission and expose unhealthy service state.
-
-F048 — HIGH — Detached device-quiesce tasks outlive shutdown dependencies
-Status: CONFIRMED / SOURCE
-Evidence: src/main.cpp:526–563,2721–2748; src/gpus.cpp:42–44.
-Trigger: a poison event starts a quiesce task shortly before graceful shutdown.
-Defect: the event reaper detaches the child task, which polls Gpus for up to
-        120 seconds and then accesses allocator/residency state. Shutdown joins
-        the reaper but owns no handle or completion count for its children.
-Impact: a child can still use those function-static objects as end-of-main
-        destruction tears them down. Repaired preparation-worker ownership
-        does not cover this separate task family.
-Fix direction: explicitly own/drain quiesce tasks before their GPU/allocator
-               dependencies are destroyed. This finding concerns the graceful
-               teardown path, not the separate signal re-raise behavior.
 
 F051 — HIGH — A stale FillPlan can overwrite a newer pinned slot occupant
 Status: CONFIRMED / SOURCE

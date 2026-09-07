@@ -49,6 +49,7 @@
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/event_bus.hpp"
+#include "foxburrow/owned_tasks.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/pcie_topology.hpp"   // §7.6.1 per-GPU PCIe leaf + switch map
@@ -82,6 +83,7 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <array>
 #include <csignal>
 #include <cstdlib>
 #include <unistd.h>   // write / STDERR_FILENO for the async-signal-safe SIGINT handler
@@ -115,6 +117,38 @@ void usage() {
         "           [--hasher-threads 4]\n"
         "           [--ckpt-cache-gib 20] [--lora-cache-gib 4]\n"
         "           [--assets /home/makefoxbot/foxburrow-cpp/assets/tokenizer]\n";
+}
+
+void quiesce_device(int device) {
+    try {
+        using namespace std::chrono;
+        const auto deadline = steady_clock::now() + seconds(120);
+        auto& gpus = foxburrow::Gpus::instance();
+        for (;;) {
+            bool busy = false;
+            for (std::size_t lane = 0; lane < gpus.lane_count(); ++lane) {
+                const auto& current = gpus.lane(static_cast<int>(lane));
+                if (current.card().device().index() == device
+                    && current.busy_status() == foxburrow::Gpu::Busy::Busy) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) break;
+            if (steady_clock::now() > deadline) {
+                spdlog::error("[fb-alloc] dev={} quiesce deadline: a lane never reached its boundary — abandoning DIRTY", device);
+                break;
+            }
+            std::this_thread::sleep_for(milliseconds(500));
+        }
+        (void)fb::FbCudaAllocator::instance().abandon_device(device);
+        // Hook-free retirement: never enqueue unload work on the dead context.
+        (void)foxburrow::residency_of(device).abandon_all();
+    } catch (const std::exception& e) {
+        spdlog::error("[fb-alloc] dev={} quiesce/abandon failed; card remains offline: {}", device, e.what());
+    } catch (...) {
+        spdlog::error("[fb-alloc] dev={} quiesce/abandon failed; card remains offline", device);
+    }
 }
 
 }
@@ -260,14 +294,18 @@ int main(int argc, char** argv) {
     // retires: multi-GiB pending pools sitting "free in every sense except
     // the event has retired" while requests fell through to stock.
     static std::atomic<bool> g_reaper_stop{false};
+    // The reaper is the sole task producer. Declare its children first so
+    // every early-return path joins the producer before draining children.
+    foxburrow::OwnedTasks quiesce_tasks;
     // RAII: main() has many early returns (--help, bad INI, no CUDA...); a
     // joinable std::thread destroyed on any of them is std::terminate.
     struct ReaperGuard {
         std::thread t;
         ~ReaperGuard() { g_reaper_stop.store(true, std::memory_order_relaxed); if (t.joinable()) t.join(); }
     } event_reaper_guard;
-    event_reaper_guard.t = std::thread([] {
+    event_reaper_guard.t = std::thread([&quiesce_tasks] {
         unsigned tick = 0;
+        std::array<bool, fb::kMaxDevices> quiesce_started{};
         while (!g_reaper_stop.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             const bool ab_tick = (++tick % 240) == 0;   // ~60 s
@@ -513,54 +551,24 @@ int main(int argc, char** argv) {
                                     std::to_string(a->poisoned_bytes() >> 20) +
                                     " MiB quarantined (D52)",
                                 /*announce=*/true);
+                        }
+                        if (!quiesce_started[d]) {
                             // QUIESCE THEN TEARDOWN (design steps 2 + 4-6,
                             // docs/redesign/ABANDON_DEVICE_QUIESCE.md).
-                            // Detached: the reaper must keep sweeping healthy
-                            // devices. Offline (step 1) already stops new
+                            // Owned background work keeps the reaper sweeping
+                            // healthy devices. Offline already stops new
                             // placements; this waits for every lane of the
                             // dying card to reach a stage boundary — bounded,
                             // because a wedged kernel on a poisoned context
                             // never returns — then abandons the carve.
-                            // go_offline is guarded on power above, so this
-                            // thread spawns exactly once per death.
-                            std::thread([d] {
-                                using namespace std::chrono;
-                                const auto deadline =
-                                    steady_clock::now() + seconds(120);
-                                auto& gpus = foxburrow::Gpus::instance();
-                                for (;;) {
-                                    bool busy = false;
-                                    for (std::size_t l = 0;
-                                         l < gpus.lane_count(); ++l) {
-                                        auto& ln = gpus.lane(
-                                            static_cast<int>(l));
-                                        if (ln.card().device().index() == d &&
-                                            ln.busy_status() ==
-                                                foxburrow::Gpu::Busy::Busy) {
-                                            busy = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!busy) break;
-                                    if (steady_clock::now() > deadline) {
-                                        spdlog::error(
-                                            "[fb-alloc] dev={} quiesce "
-                                            "deadline: a lane never reached "
-                                            "its boundary — abandoning DIRTY",
-                                            d);
-                                        break;
-                                    }
-                                    std::this_thread::sleep_for(
-                                        milliseconds(500));
-                                }
-                                (void)fb::FbCudaAllocator::instance()
-                                    .abandon_device(d);
-                                // Step 3: rows must stop naming storage that
-                                // died with the carve — hook-less, since an
-                                // unload hook would enqueue onto the dead
-                                // context.
-                                (void)foxburrow::residency_of(d).abandon_all();
-                            }).detach();
+                            // A failed spawn leaves this latch unset so the
+                            // next sweep retries with the card still offline.
+                            try {
+                                quiesce_tasks.start([d] { quiesce_device(d); });
+                                quiesce_started[d] = true;
+                            } catch (const std::exception& e) {
+                                spdlog::error("[fb-alloc] dev={} could not start quiesce task; retrying next sweep: {}", d, e.what());
+                            }
                         }
                     }
                 }
@@ -2740,6 +2748,7 @@ int main(int argc, char** argv) {
         // guard's destructor would otherwise do it at scope exit, later).
         g_reaper_stop.store(true, std::memory_order_relaxed);
         if (event_reaper_guard.t.joinable()) event_reaper_guard.t.join();
+        quiesce_tasks.join();
         foxburrow::CpuMeter::instance().stop();
         foxburrow::DemandTracker::instance().detach();
         foxburrow::set_residency_event_bus(nullptr);

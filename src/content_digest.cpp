@@ -14,6 +14,12 @@
 
 namespace foxburrow {
 
+bool is_sha256_digest(std::string_view value) noexcept {
+    return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
 struct ContentDigest::Impl {
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context{
         EVP_MD_CTX_new(), &EVP_MD_CTX_free};
@@ -154,9 +160,8 @@ std::string read_versioned_text(const std::filesystem::path& path, const FileVer
 void remember_file_content_identity(const std::filesystem::path& path,
                                     const FileVersion& version,
                                     const std::string& sha256) {
-    if (sha256.size() != 64 || !std::all_of(sha256.begin(), sha256.end(), [](char c) {
-            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-        })) throw std::invalid_argument("invalid verified SHA-256 digest");
+    if (!is_sha256_digest(sha256))
+        throw std::invalid_argument("invalid verified SHA-256 digest");
     std::error_code error;
     const auto canonical = std::filesystem::canonical(path, error);
     if (error) return;

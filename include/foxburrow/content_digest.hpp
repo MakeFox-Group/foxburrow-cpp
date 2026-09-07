@@ -12,6 +12,10 @@
 
 namespace foxburrow {
 
+// Canonical SHA-256 encoding shared by persisted and verified identities.
+// This validates syntax only; it does not establish which bytes were hashed.
+bool is_sha256_digest(std::string_view value) noexcept;
+
 // Streaming full-content digest. Field lengths and integers have a fixed
 // encoding, independent of host byte order or delimiter characters in names.
 class ContentDigest {

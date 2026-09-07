@@ -15,7 +15,7 @@ struct FpRow {
     std::string file;                  // basename within the directory
     std::uintmax_t size = 0;
     std::int64_t mtime_ns = 0;          // file_clock-equivalent epoch ns
-    std::string sha256;                 // hex digest
+    std::string sha256;                // lowercase 64-digit hex digest, or empty
     // Extra string fields (e.g. "lora_arch": "sdxl", "predict": "v_pred").
     // Stored as JSON strings on disk.
     std::map<std::string, std::string> extras;
@@ -34,6 +34,8 @@ public:
     void load();
 
     // Look up the cached row for this filename within the cache's directory.
+    // Malformed nonempty SHA-256 values are misses. Metadata-only rows with
+    // empty digests remain readable; callers must still verify file versions.
     std::optional<FpRow> get(const std::string& filename) const;
 
     // Add or update a row. Writes one line to disk immediately (append).

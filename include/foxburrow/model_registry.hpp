@@ -419,6 +419,12 @@ private:
     void hasher_loop();
     void process_entry(std::shared_ptr<ModelEntry> e);
 
+    // Requires exclusive mu_ and a live by_path_ owner. Classification drops
+    // only this entry's obsolete name row. A different incumbent keeps the
+    // name; the conflicting entry remains available by path and content hash.
+    // Returns false on a same-kind name collision.
+    bool publish_name_locked(const std::shared_ptr<ModelEntry>& e);
+
     // Hashing-progress reporter. `note_hash_enqueued` is called once per file
     // pushed onto the hash queue (bumps the batch total + opens a batch if one
     // isn't running); `report_hash_progress` is called once per file completed

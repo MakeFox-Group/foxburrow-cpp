@@ -4,7 +4,7 @@ Source baseline: a741262 (foxburrow main)
 Integration baseline: makefoxbot 80fb5721 (master)
 Review range: foxburrow 5126171..a741262; makefoxbot 73f012a6..80fb5721
 Status: follow-up remediation IN PROGRESS; open work only.
-Ledger: 5 confirmed findings (3 HIGH, 2 MEDIUM), 0 contract questions.
+Ledger: 3 confirmed findings (2 HIGH, 1 MEDIUM), 0 contract questions.
 
 Scope and evidence
 ------------------
@@ -23,21 +23,6 @@ is not evidence that device transfers were avoided.
 
 Open findings
 =============
-F057 — HIGH — Relocation rehash steals an unrelated model's logical name
-Status: CONFIRMED / SOURCE — regression in c98efa5
-Evidence: src/model_registry.cpp:1907–1913,1943–1956,1988–2015,2035–2037.
-Trigger: /a/foo.safetensors owns the logical name foo. Externally rename a
-         different /b/bar.safetensors to /c/foo.safetensors while both files
-         remain registered. Applies to checkpoints and LoRAs of the same kind.
-Defect: relocate_path preserves the unrelated incumbent and logs the conflict,
-        then queues the newly required version verification. Ready publication
-        subsequently assigns the name index unconditionally to the moved entry.
-Impact: a request for the established name silently resolves different model
-        bytes after the background worker finishes, despite the collision rule.
-Fix direction: centralize conditional name publication and use the same
-               incumbent-preserving rule in relocation and Ready publication;
-               conflicting entries can remain addressable by path and hash.
-
 F058 — HIGH — REST result offload can schedule duplicate user deliveries
 Status: CONFIRMED / SOURCE — integration regression in makefoxbot 80fb5721
 Evidence (makefoxbot): src/makefoxsrv/cs/FoxBurrowWorker.cs:678–708,1713–1774,
@@ -85,20 +70,6 @@ Impact: parallel admission can omit an entire additional model's weights,
 Fix direction: carry a shared resolved content identity through cache ownership,
                commitment accounting, stage requirements and warm lookup. Before
                resolution, grant no shared-weight credit from rounded labels.
-
-F060 — MEDIUM — A malformed fingerprint digest aborts the directory scan
-Status: CONFIRMED / SOURCE — regression in 5e03ffa
-Evidence: src/fp_cache.cpp:49–80; src/model_registry.cpp:904–913,1382–1388,
-          1543–1552; src/content_digest.cpp:154–159.
-Trigger: a persisted v3 fingerprint row has matching size, mtime and FileVersion,
-         but its nonempty sha256 is not a lowercase 64-digit hexadecimal digest.
-Defect: the row loader accepts the string and scan_directory treats nonempty as
-        sufficient validation. The new verified-identity seed routine throws;
-        exception handling surrounds the directory walk, not the individual row.
-Impact: this file and later files in the walk are absent from discovery. The
-        next reconciliation encounters the same cache row and aborts again.
-Fix direction: validate digest syntax at the cache boundary and treat malformed
-               rows as misses, queueing full verification without aborting peers.
 
 F061 — HIGH — Slow UI work can expire a large result before retrieval starts
 Status: CONFIRMED / SOURCE — integration regression in makefoxbot 80fb5721

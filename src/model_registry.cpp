@@ -28,15 +28,6 @@ void erase_index_if(Index& index, const std::string& key,
                     const std::shared_ptr<ModelEntry>& e) {
     if (auto jt = index.find(key); jt != index.end() && jt->second == e) index.erase(jt);
 }
-// Cross-map cleanup on a kind change: drop the OTHER map's row for this
-// lowered name only if it belongs to THIS PATH (a same-stem row for a
-// different live file must survive).
-template <class Index>
-void erase_same_path(Index& index, const std::string& key,
-                     const std::shared_ptr<ModelEntry>& e) {
-    if (auto jt = index.find(key); jt != index.end() && jt->second && jt->second->path == e->path)
-        index.erase(jt);
-}
 }  // namespace
 
 namespace {
@@ -741,6 +732,19 @@ ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
     // /loras/style/.fpcache and /loras/character/.fpcache are independent
     // files — moving or renaming a category subtree never invalidates the
     // fingerprints of other categories.
+}
+
+bool ModelRegistry::publish_name_locked(const std::shared_ptr<ModelEntry>& e) {
+    const auto name = to_lower(e->name);
+    const bool checkpoint = checkpoint_kind(e->kind);
+    const bool lora = e->kind == ModelKind::LoRA;
+    if (!checkpoint) erase_index_if(ckpt_by_lname_, name, e);
+    if (!lora) erase_index_if(lora_by_lname_, name, e);
+    if (!checkpoint && !lora) return true;
+
+    auto& names = lora ? lora_by_lname_ : ckpt_by_lname_;
+    const auto [owner, inserted] = names.try_emplace(name, e);
+    return inserted || owner->second == e;
 }
 
 FpCache* ModelRegistry::cache_for_dir(const std::filesystem::path& dir) {
@@ -1591,6 +1595,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         }
 
         // Register in maps.
+        bool name_taken = false;
         {
             std::unique_lock lock(mu_);
             // Another discovery path may have published while this scan read
@@ -1610,7 +1615,6 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 e->sha256_data.clear();
                 e->status = HashStatus::Pending;
             }
-            const std::string lname = to_lower(e->name);
             by_path_[de.path().string()] = e;
             // A cache-restored Ready entry never passes through process_entry,
             // which is where the hash maps were filled -- so after a warm
@@ -1619,23 +1623,14 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 if (!e->sha256.empty())      by_sha256_[e->sha256] = e;
                 if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
             }
-            if (e->kind == ModelKind::LoRA) {
-                lora_by_lname_[lname] = e;
-            } else if (e->kind == ModelKind::SDXLCheckpoint ||
-                       e->kind == ModelKind::SD15Checkpoint ||
-                       e->kind == ModelKind::ZImageDiT ||
-                       e->kind == ModelKind::Flux2DiT ||
-                       e->kind == ModelKind::AnimaDiT ||
-                       e->kind == ModelKind::LtxDiT ||
-                       e->kind == ModelKind::H3DiT) {
-                // The DiT is the user-visible "checkpoint" for Z-Image / Flux2 /
-                // Anima / LTX / H3; VAE/text_encoder are auto-discovered separately.
-                ckpt_by_lname_[lname] = e;
-            }
+            name_taken = !publish_name_locked(e);
             // Unknown / ZImageVAE / ZImageTextEncoder kinds wait for the hasher
             // to classify; they go into by_path_ but aren't user-selectable by
             // short-name. The pipeline pulls them via first_zimage_vae() etc.
         }
+        if (name_taken)
+            spdlog::warn("registry: {} registered by path; another model owns its name",
+                         de.path().string());
 
         if (!cached_ready) {
             {
@@ -1843,6 +1838,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     };
 
     bool published = false;
+    bool name_taken = false;
     try {
         const auto before = FileVersion::read(work.path);
         if (!before) throw std::runtime_error("source is missing or unreadable");
@@ -1904,17 +1900,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                 // Liveness, version validation and every Ready index change
                 // belong to one transaction. No stale second lock acquisition.
                 *e = std::move(committed);
-                const auto name = to_lower(work.name);
-                if (checkpoint_kind(work.kind)) {
-                    ckpt_by_lname_[name] = e;
-                    erase_same_path(lora_by_lname_, name, e);
-                } else if (work.kind == ModelKind::LoRA) {
-                    lora_by_lname_[name] = e;
-                    erase_same_path(ckpt_by_lname_, name, e);
-                } else {
-                    erase_same_path(ckpt_by_lname_, name, e);
-                    erase_same_path(lora_by_lname_, name, e);
-                }
+                name_taken = !publish_name_locked(e);
                 by_sha256_[work.sha256] = e;
                 if (!work.sha256_data.empty()) by_sha256_data_[work.sha256_data] = e;
                 published = true;
@@ -1922,6 +1908,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         }
         if (!published) { fail_or_retry(); return; }
         ready_cv_.notify_all();
+        if (name_taken)
+            spdlog::warn("registry: {} verified by path and hash; another model owns its name",
+                         work.path.string());
         // Disk persistence and notifications use the committed snapshot, never
         // mutable ModelEntry fields. A later move/replacement makes this row's
         // version stale, so it cannot authorize a different file after restart.
@@ -2005,15 +1994,9 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
         e->file_version = destination_version;
         by_path_[new_full.string()] = e;
 
-        // Repair after duplicate retirement even when only the directory
-        // changed. Preserve an unrelated live name incumbent.
-        if (e->kind == ModelKind::LoRA || checkpoint_kind(e->kind)) {
-            auto& names = e->kind == ModelKind::LoRA ? lora_by_lname_ : ckpt_by_lname_;
-            const auto name = to_lower(e->name);
-            const auto existing = names.find(name);
-            name_taken = existing != names.end() && existing->second != e;
-            if (!name_taken) names[name] = e;
-        }
+        // The same incumbent policy governs immediate relocation, cached
+        // discovery and the subsequent classified Ready publication.
+        name_taken = !publish_name_locked(e);
         if (e->status == HashStatus::Ready) {
             if (!e->sha256.empty()) by_sha256_.try_emplace(e->sha256, e);
             if (!e->sha256_data.empty()) by_sha256_data_.try_emplace(e->sha256_data, e);
@@ -2108,7 +2091,7 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
         }
         e->file_version = destination_version;
         by_path_[new_path.string()] = e;
-        lora_by_lname_[lnew] = e;
+        publish_name_locked(e);  // destination was checked under this lock
 
         new_name = e->name;
         sha256   = e->sha256;

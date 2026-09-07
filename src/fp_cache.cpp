@@ -1,4 +1,5 @@
 #include "foxburrow/fp_cache.hpp"
+#include "foxburrow/content_digest.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -126,7 +127,15 @@ std::optional<FpRow> FpCache::get(const std::string& filename) const {
     std::lock_guard lock(mu_);
     auto it = rows_.find(filename);
     if (it == rows_.end()) return std::nullopt;
-    return it->second;
+    const auto& row = it->second;
+    // Validate after replay so a malformed latest replacement cannot expose
+    // an older row. A fingerprint miss queues verification for this file;
+    // it must not throw through discovery and skip the rest of its directory.
+    // Empty digests remain valid for metadata-only rows written by set_extra.
+    if (!row.sha256.empty() && !is_sha256_digest(row.sha256)) return std::nullopt;
+    if (const auto data = row.extras.find("sha256_data"); data != row.extras.end() &&
+        !data->second.empty() && !is_sha256_digest(data->second)) return std::nullopt;
+    return row;
 }
 
 void FpCache::append_line_locked(const FpRow& row, bool patch) {

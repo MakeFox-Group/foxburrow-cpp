@@ -176,6 +176,12 @@ void FpCache::rename_entry(const std::string& old_filename,
     rewrite_all_locked();
 }
 
+void FpCache::erase_entry(const std::string& filename) {
+    std::lock_guard lock(mu_);
+    if (rows_.erase(filename) == 0) return;   // nothing cached under that name
+    rewrite_all_locked();
+}
+
 void FpCache::set_extra(const std::string& filename, const std::string& key,
                        const std::string& value)
 {

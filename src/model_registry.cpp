@@ -1092,8 +1092,34 @@ void ModelRegistry::watch_loop() {
             std::unique_lock lk(mu_);
             auto kit = by_path_.find(full.string());
             if (kit != by_path_.end()) {
-                // Already tracked. Retry ONLY if a prior attempt FAILED.
-                if (kit->second->status != HashStatus::Failed) return;
+                // Already tracked. Re-track if the hash FAILED, or if the FILE
+                // ITSELF CHANGED under a path we already know.
+                //
+                // The size/mtime test is the second half. A model overwritten
+                // in place -- `mv new.safetensors over/an/existing/name`, or a
+                // re-download to the same path -- kept the entry from the file
+                // that used to be there, so the registry served the OLD
+                // sha256, the old kind and the old architecture for the new
+                // bytes, permanently. It also left the moved-onto path
+                // unadvertised in the one case where a relocation superseded
+                // an existing entry. Nothing re-reads a path once it is
+                // Ready, so nothing would ever have noticed.
+                std::error_code sec, mec;
+                const auto cur_sz = std::filesystem::file_size(full, sec);
+                const auto cur_mt = file_mtime_ns(full);
+                const bool changed =
+                    !sec && (static_cast<std::uint64_t>(cur_sz) != kit->second->size_bytes ||
+                             (cur_mt != 0 && cur_mt != kit->second->mtime_ns));
+                if (kit->second->status != HashStatus::Failed && !changed) return;
+                if (changed && kit->second->status != HashStatus::Failed)
+                    spdlog::info("registry: '{}' was REPLACED on disk ({} -> {} bytes) "
+                                 "— re-hashing rather than serving the old identity",
+                                 kit->second->name, kit->second->size_bytes,
+                                 static_cast<std::uint64_t>(cur_sz));
+                if (!kit->second->sha256.empty())
+                    erase_index_if(by_sha256_, kit->second->sha256, kit->second);
+                if (!kit->second->sha256_data.empty())
+                    erase_index_if(by_sha256_data_, kit->second->sha256_data, kit->second);
                 if (kit->second->kind == ModelKind::LoRA)
                     erase_index_if(lora_by_lname_, to_lower(kit->second->name), kit->second);
                 else
@@ -2024,7 +2050,10 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
                                   const std::filesystem::path& new_full)
 {
     std::shared_ptr<ModelEntry> e;
-    std::string old_name, new_name;
+    std::string old_name, new_name, sha_full, sha_data;
+    std::uintmax_t size_snap = 0;
+    std::int64_t   mtime_snap = 0;
+    bool ready = false, name_taken = false, is_lora = false;
     {
         std::unique_lock lock(mu_);
         auto it = by_path_.find(old_full.string());
@@ -2033,9 +2062,36 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
         old_name = e->name;
         new_name = new_full.stem().string();
 
+        // AN ENTRY ALREADY AT THE DESTINATION MUST BE RETIRED, NOT DROPPED.
+        //
+        // A bulk move fires per-file rename pairs while the directory-arrival
+        // reconcile is walking the same tree, so the sweep can register the
+        // destination path as a brand-new entry moments before the pair for
+        // that very file arrives. Overwriting the by_path_ row silently left
+        // that entry in the name and hash indexes with nothing keyed to it in
+        // by_path_ -- unreachable by the only code that cleans indexes, which
+        // finds entries BY PATH. It would advertise a model forever whose
+        // file had moved: exactly the failure this function exists to fix,
+        // reintroduced from the other side.
+        if (auto dup = by_path_.find(new_full.string());
+            dup != by_path_.end() && dup->second != e) {
+            // A COPY of the shared_ptr, never a reference into the node: the
+            // erase below destroys that node, and the log line after it read
+            // through the reference -- a use-after-free that crashed the
+            // daemon the first time this path was exercised.
+            const std::shared_ptr<ModelEntry> d = dup->second;
+            if (d->kind == ModelKind::LoRA) erase_index_if(lora_by_lname_, to_lower(d->name), d);
+            else                            erase_index_if(ckpt_by_lname_, to_lower(d->name), d);
+            if (!d->sha256.empty())      erase_index_if(by_sha256_, d->sha256, d);
+            if (!d->sha256_data.empty()) erase_index_if(by_sha256_data_, d->sha256_data, d);
+            by_path_.erase(dup);
+            spdlog::info("registry: '{}' superseded at {} by the moved file of the "
+                         "same name", d->name, new_full.string());
+        }
+
         // Re-key the path. This is the whole point: the entry keeps its
         // identity (sha, status, kind, arch) and only its location changes.
-        by_path_.erase(it);
+        by_path_.erase(old_full.string());
         e->path = new_full;
         e->name = new_name;
         by_path_[new_full.string()] = e;
@@ -2045,27 +2101,61 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
         if (to_lower(old_name) != to_lower(new_name)) {
             auto& idx = (e->kind == ModelKind::LoRA) ? lora_by_lname_ : ckpt_by_lname_;
             erase_index_if(idx, to_lower(old_name), e);
-            idx[to_lower(new_name)] = e;
+            // NEVER CLOBBER A LIVE NAME. rename_lora_by_stem refuses outright
+            // on a taken name; this path cannot refuse, because the file has
+            // already moved on disk. So the incumbent keeps the name and this
+            // entry stays reachable by path and by hash. Said out loud,
+            // because a model quietly losing its name is the kind of thing
+            // that surfaces days later as "unknown lora".
+            auto ex = idx.find(to_lower(new_name));
+            if (ex != idx.end() && ex->second != e) {
+                name_taken = true;
+            } else {
+                idx[to_lower(new_name)] = e;
+            }
         }
+
+        // SNAPSHOT UNDER THE LOCK. The hasher mutates status/sha/size/mtime
+        // under this same mutex, and these are std::strings -- reading them
+        // after the lock is released is a real data race, not merely a stale
+        // read, if a move lands on an entry that is mid-hash.
+        ready     = (e->status == HashStatus::Ready);
+        is_lora   = (e->kind == ModelKind::LoRA);
+        sha_full  = e->sha256;
+        sha_data  = e->sha256_data;
+        size_snap = e->size_bytes;
+        mtime_snap = e->mtime_ns;
     }
 
-    // CARRY THE FINGERPRINT TO THE NEW DIRECTORY. The cache is per-directory,
-    // so a moved file has no row where it now lives and the next restart
-    // re-hashes it -- 536 files after one reorganisation on maltose, two
-    // hours of pointless work for content that never changed. Writing the row
-    // here costs one appended line.
-    if (e->status == HashStatus::Ready && !e->sha256.empty()) {
+    if (name_taken) {
+        spdlog::warn("registry: '{}' moved to {} but the name is already held by "
+                     "another live model — it stays addressable by hash, not by name",
+                     new_name, new_full.string());
+    }
+
+    // CARRY THE FINGERPRINT TO THE NEW DIRECTORY, and drop it from the old.
+    // The cache is per-directory, so a moved file has no row where it now
+    // lives and the next restart re-hashes it -- 562 files and eight minutes
+    // after one reorganisation on maltose, for content that never changed.
+    // The source row has to go too: left behind it claims a file that is not
+    // there, and a later arrival with the same name, size and mtime would be
+    // handed the wrong fingerprint by a cold scan.
+    if (ready && !sha_full.empty()) {
         if (FpCache* c = cache_for_dir(new_full.parent_path())) {
             FpRow r;
             r.file     = new_full.filename().string();
-            r.size     = e->size_bytes;
-            r.mtime_ns = e->mtime_ns;
-            r.sha256   = e->sha256;
+            r.size     = size_snap;
+            r.mtime_ns = mtime_snap;
+            r.sha256   = sha_full;
             r.extras["v"] = "2";
             r.extras["cv"] = kClassifierVersion;
-            if (!e->sha256_data.empty()) r.extras["sha256_data"] = e->sha256_data;
+            if (!sha_data.empty()) r.extras["sha256_data"] = sha_data;
             c->put(r);
         }
+    }
+    if (old_full.parent_path() != new_full.parent_path()) {
+        if (FpCache* c = cache_for_dir(old_full.parent_path()))
+            c->erase_entry(old_full.filename().string());
     }
 
     spdlog::info("registry: '{}' moved {} -> {} (identity kept, no re-hash)",
@@ -2076,8 +2166,9 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
     // to anything that addresses a model by name, which is everything.
     if (old_name != new_name) {
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
-            bus->publish(ModelRenamed{old_name, new_name, e->sha256,
-                                      e->kind == ModelKind::LoRA});
+            // sha_full/is_lora from the SNAPSHOT taken under mu_, not a fresh
+            // read of e-> : the hasher owns those fields and this runs unlocked.
+            bus->publish(ModelRenamed{old_name, new_name, sha_full, is_lora});
     }
     return true;
 }

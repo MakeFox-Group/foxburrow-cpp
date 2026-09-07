@@ -50,6 +50,15 @@ public:
     void rename_entry(const std::string& old_filename,
                       const std::string& new_filename);
 
+    // Drop a row and rewrite the file, for a filename that has LEFT this
+    // directory. rename_entry cannot serve a move BETWEEN directories: the
+    // destination row belongs to another cache instance entirely, so the
+    // source is left claiming a file it no longer has. That row is inert
+    // until a different file arrives under the same name, size and mtime, at
+    // which point a cold scan would hand it the wrong fingerprint. No-op if
+    // the name is absent.
+    void erase_entry(const std::string& filename);
+
     std::filesystem::path path() const { return cache_path_; }
     std::filesystem::path dir() const { return dir_; }
 

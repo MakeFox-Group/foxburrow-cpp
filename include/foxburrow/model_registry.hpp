@@ -422,8 +422,16 @@ private:
     // Requires exclusive mu_ and a live by_path_ owner. Classification drops
     // only this entry's obsolete name row. A different incumbent keeps the
     // name; the conflicting entry remains available by path and content hash.
-    // Returns false on a same-kind name collision.
-    bool publish_name_locked(const std::shared_ptr<ModelEntry>& e);
+    // Returns false on a checkpoint-name or LoRA-name collision.
+    bool publish_name_locked(const std::shared_ptr<ModelEntry>& e,
+                             std::vector<ModelReady>& promoted);
+    // Remove this owner or contender and prefer a live Ready successor, then
+    // a Pending/Hashing one. Waiters exist only for actual name collisions.
+    // Both methods require exclusive mu_; notifications run after unlocking.
+    void withdraw_name_locked(bool lora, const std::string& name,
+                              const std::shared_ptr<ModelEntry>& e,
+                              std::vector<ModelReady>& promoted);
+    void publish_name_promotions(const std::vector<ModelReady>& promoted);
 
     // Hashing-progress reporter. `note_hash_enqueued` is called once per file
     // pushed onto the hash queue (bumps the batch total + opens a batch if one
@@ -473,6 +481,11 @@ private:
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> by_path_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> ckpt_by_lname_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> lora_by_lname_;
+    using NameWaiters = std::unordered_map<std::string,
+                                         std::vector<std::weak_ptr<ModelEntry>>>;
+    // Guarded by mu_, like the owner maps; unique names allocate no wait list.
+    NameWaiters ckpt_name_waiters_;
+    NameWaiters lora_name_waiters_;
     // Content-fingerprint indexes for find_by_hash(). Populated when an entry
     // transitions to Ready (both hashes are empty until then) and cleared when
     // the file is removed. Cover every kind, not just checkpoints/LoRAs, so the

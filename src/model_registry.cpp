@@ -734,17 +734,73 @@ ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
     // fingerprints of other categories.
 }
 
-bool ModelRegistry::publish_name_locked(const std::shared_ptr<ModelEntry>& e) {
+bool ModelRegistry::publish_name_locked(const std::shared_ptr<ModelEntry>& e,
+                                        std::vector<ModelReady>& promoted) {
     const auto name = to_lower(e->name);
-    const bool checkpoint = checkpoint_kind(e->kind);
-    const bool lora = e->kind == ModelKind::LoRA;
-    if (!checkpoint) erase_index_if(ckpt_by_lname_, name, e);
-    if (!lora) erase_index_if(lora_by_lname_, name, e);
+    const bool checkpoint = checkpoint_kind(e->kind) && e->status != HashStatus::Failed;
+    const bool lora = e->kind == ModelKind::LoRA && e->status != HashStatus::Failed;
+    if (!checkpoint) withdraw_name_locked(false, name, e, promoted);
+    if (!lora) withdraw_name_locked(true, name, e, promoted);
     if (!checkpoint && !lora) return true;
 
     auto& names = lora ? lora_by_lname_ : ckpt_by_lname_;
     const auto [owner, inserted] = names.try_emplace(name, e);
-    return inserted || owner->second == e;
+    if (inserted || owner->second == e) return true;
+    auto& waiters = (lora ? lora_name_waiters_ : ckpt_name_waiters_)[name];
+    if (std::none_of(waiters.begin(), waiters.end(), [&e](const auto& waiter) {
+            return waiter.lock() == e;
+        })) waiters.push_back(e);
+    return false;
+}
+
+void ModelRegistry::withdraw_name_locked(bool lora, const std::string& name,
+                                         const std::shared_ptr<ModelEntry>& e,
+                                         std::vector<ModelReady>& promoted) {
+    auto& names = lora ? lora_by_lname_ : ckpt_by_lname_;
+    auto& waiters = lora ? lora_name_waiters_ : ckpt_name_waiters_;
+    const auto owner = names.find(name);
+    const bool departing_owner = owner != names.end() && owner->second == e;
+    const auto pending = waiters.find(name);
+    if (pending == waiters.end()) {
+        if (departing_owner) names.erase(owner);
+        return;
+    }
+
+    auto& candidates = pending->second;
+    // Mutable entry fields and by_path_ are inspected only under mu_. Weak
+    // references never keep a removed model alive and cannot authorize a new
+    // entry that happens to reuse its path or display name.
+    std::erase_if(candidates, [&](const auto& weak) {
+        const auto candidate = weak.lock();
+        if (!candidate || candidate == e || candidate->status == HashStatus::Failed ||
+            to_lower(candidate->name) != name ||
+            (lora ? candidate->kind != ModelKind::LoRA : !checkpoint_kind(candidate->kind)))
+            return true;
+        const auto live = by_path_.find(candidate->path.string());
+        return live == by_path_.end() || live->second != candidate;
+    });
+
+    if (departing_owner) {
+        auto next = std::find_if(candidates.begin(), candidates.end(), [](const auto& weak) {
+            return weak.lock()->status == HashStatus::Ready;
+        });
+        if (next == candidates.end()) next = candidates.begin();
+        if (next == candidates.end()) {
+            names.erase(owner);
+        } else {
+            const auto replacement = next->lock();
+            if (replacement->status == HashStatus::Ready)
+                promoted.push_back(ModelReady{replacement->name, replacement->path.string()});
+            owner->second = replacement;
+            candidates.erase(next);
+        }
+    }
+    if (candidates.empty()) waiters.erase(pending);
+}
+
+void ModelRegistry::publish_name_promotions(const std::vector<ModelReady>& promoted) {
+    if (EventBus* bus = bus_.load(std::memory_order_acquire))
+        for (const auto& ready : promoted) bus->publish(ready);
 }
 
 FpCache* ModelRegistry::cache_for_dir(const std::filesystem::path& dir) {
@@ -1103,22 +1159,30 @@ void ModelRegistry::watch_loop() {
     auto do_delete_path = [&](const std::filesystem::path& full) {
         settling.erase(full.string());
         std::shared_ptr<ModelEntry> e;
+        bool owned_name = false;
+        std::vector<ModelReady> promoted;
         {
             std::unique_lock lk(mu_);
             auto it = by_path_.find(full.string());
             if (it == by_path_.end()) return;
             e = it->second;
+            const auto& names = e->kind == ModelKind::LoRA ? lora_by_lname_ : ckpt_by_lname_;
+            const auto owner = names.find(to_lower(e->name));
+            owned_name = owner != names.end() && owner->second == e;
             by_path_.erase(it);
             // IDENTITY-CHECKED erases: two files can share a name or a hash
             // (a copy, a rename mid-scan), and dropping the index row for a
             // different, still-live entry un-indexed a model that was there.
-            if (e->kind == ModelKind::LoRA) erase_index_if(lora_by_lname_, to_lower(e->name), e);
-            else                            erase_index_if(ckpt_by_lname_, to_lower(e->name), e);
+            withdraw_name_locked(true, to_lower(e->name), e, promoted);
+            withdraw_name_locked(false, to_lower(e->name), e, promoted);
             if (!e->sha256.empty())      erase_index_if(by_sha256_, e->sha256, e);
             if (!e->sha256_data.empty()) erase_index_if(by_sha256_data_, e->sha256_data, e);
         }
-        if (EventBus* bus = bus_.load(std::memory_order_acquire))
-            bus->publish(ModelRemoved{std::string{}, std::string{}, e->name});
+        if (owned_name) {
+            if (EventBus* bus = bus_.load(std::memory_order_acquire))
+                bus->publish(ModelRemoved{std::string{}, std::string{}, e->name});
+        }
+        publish_name_promotions(promoted);
         spdlog::info("registry: live removal '{}' ({})", e->name, full.string());
         // A removal never enters the hash queue, so it would not otherwise reach
         // the drain point that refreshes the per-GPU model gates — a deleted
@@ -1131,6 +1195,8 @@ void ModelRegistry::watch_loop() {
     auto do_track_create = [&](const std::filesystem::path& full) {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(full, ec)) return;
+        std::optional<std::string> departed_name;
+        std::vector<ModelReady> promoted;
         {
             std::unique_lock lk(mu_);
             auto kit = by_path_.find(full.string());
@@ -1160,19 +1226,27 @@ void ModelRegistry::watch_loop() {
                                  "— re-hashing rather than serving the old identity",
                                  kit->second->name, kit->second->size_bytes,
                                  static_cast<std::uint64_t>(cur_sz));
+                const auto& names = kit->second->kind == ModelKind::LoRA
+                    ? lora_by_lname_ : ckpt_by_lname_;
+                const auto owner = names.find(to_lower(kit->second->name));
+                if (owner != names.end() && owner->second == kit->second)
+                    departed_name = kit->second->name;
                 if (!kit->second->sha256.empty())
                     erase_index_if(by_sha256_, kit->second->sha256, kit->second);
                 if (!kit->second->sha256_data.empty())
                     erase_index_if(by_sha256_data_, kit->second->sha256_data, kit->second);
-                if (kit->second->kind == ModelKind::LoRA)
-                    erase_index_if(lora_by_lname_, to_lower(kit->second->name), kit->second);
-                else
-                    erase_index_if(ckpt_by_lname_, to_lower(kit->second->name), kit->second);
+                withdraw_name_locked(true, to_lower(kit->second->name), kit->second, promoted);
+                withdraw_name_locked(false, to_lower(kit->second->name), kit->second, promoted);
                 by_path_.erase(kit);
                 spdlog::info("registry: '{}' changed after a failed hash — "
                              "will retry once it settles", full.stem().string());
             }
         }
+        if (departed_name) {
+            if (EventBus* bus = bus_.load(std::memory_order_acquire))
+                bus->publish(ModelRemoved{std::string{}, std::string{}, *departed_name});
+        }
+        publish_name_promotions(promoted);
         const auto sz = static_cast<std::uint64_t>(
             std::filesystem::file_size(full, ec));
         if (ec) return;
@@ -1596,6 +1670,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
 
         // Register in maps.
         bool name_taken = false;
+        std::vector<ModelReady> promoted;
         {
             std::unique_lock lock(mu_);
             // Another discovery path may have published while this scan read
@@ -1604,8 +1679,8 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             if (const auto prior = by_path_.find(de.path().string()); prior != by_path_.end()) {
                 const auto retired = prior->second;
                 if (retired->status != HashStatus::Failed) continue;
-                erase_index_if(lora_by_lname_, to_lower(retired->name), retired);
-                erase_index_if(ckpt_by_lname_, to_lower(retired->name), retired);
+                withdraw_name_locked(true, to_lower(retired->name), retired, promoted);
+                withdraw_name_locked(false, to_lower(retired->name), retired, promoted);
                 erase_index_if(by_sha256_, retired->sha256, retired);
                 erase_index_if(by_sha256_data_, retired->sha256_data, retired);
             }
@@ -1623,11 +1698,12 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 if (!e->sha256.empty())      by_sha256_[e->sha256] = e;
                 if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
             }
-            name_taken = !publish_name_locked(e);
+            name_taken = !publish_name_locked(e, promoted);
             // Unknown / ZImageVAE / ZImageTextEncoder kinds wait for the hasher
             // to classify; they go into by_path_ but aren't user-selectable by
             // short-name. The pipeline pulls them via first_zimage_vae() etc.
         }
+        publish_name_promotions(promoted);
         if (name_taken)
             spdlog::warn("registry: {} registered by path; another model owns its name",
                          de.path().string());
@@ -1815,6 +1891,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     // new snapshot; a removed/replaced entry cannot publish into its successor.
     auto fail_or_retry = [&] {
         bool retry = false;
+        std::optional<std::string> departed_name;
+        std::vector<ModelReady> promoted;
         {
             std::unique_lock lock(mu_);
             const auto live = by_path_.find(e->path.string());
@@ -1827,7 +1905,13 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                     ++e->hash_attempt;
                     e->status = HashStatus::Pending;
                 } else {
+                    const auto& names = e->kind == ModelKind::LoRA
+                        ? lora_by_lname_ : ckpt_by_lname_;
+                    const auto owner = names.find(to_lower(e->name));
+                    if (owner != names.end() && owner->second == e)
+                        departed_name = e->name;
                     e->status = HashStatus::Failed;
+                    publish_name_locked(e, promoted);
                     erase_index_if(by_sha256_, e->sha256, e);
                     erase_index_if(by_sha256_data_, e->sha256_data, e);
                 }
@@ -1835,10 +1919,18 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         }
         if (retry) { note_hash_enqueued(); q_cv_.notify_one(); }
         ready_cv_.notify_all();
+        // Failure can leave no Ready successor. Invalidate the retired name
+        // even then; the inventory consumer reconciles its current owner.
+        if (departed_name) {
+            if (EventBus* bus = bus_.load(std::memory_order_acquire))
+                bus->publish(ModelRemoved{std::string{}, std::string{}, *departed_name});
+        }
+        publish_name_promotions(promoted);
     };
 
     bool published = false;
     bool name_taken = false;
+    std::vector<ModelReady> promoted;
     try {
         const auto before = FileVersion::read(work.path);
         if (!before) throw std::runtime_error("source is missing or unreadable");
@@ -1900,7 +1992,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                 // Liveness, version validation and every Ready index change
                 // belong to one transaction. No stale second lock acquisition.
                 *e = std::move(committed);
-                name_taken = !publish_name_locked(e);
+                name_taken = !publish_name_locked(e, promoted);
                 by_sha256_[work.sha256] = e;
                 if (!work.sha256_data.empty()) by_sha256_data_[work.sha256_data] = e;
                 published = true;
@@ -1917,6 +2009,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         if (cache) cache->put(row);
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
             bus->publish(ModelReady{work.name, work.path.string()});
+        publish_name_promotions(promoted);
         if (hash_bulk_mode_.load(std::memory_order_relaxed))
             spdlog::debug("registry: hashed {} [{}]", work.path.string(), work.sha256.substr(0, 10));
         else
@@ -1951,25 +2044,35 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
     if (old_full == new_full) return true;
     ModelEntry moved;
     std::string old_name;
+    bool owned_old_name = false;
     bool name_taken = false;
     bool rehash = false;
+    std::vector<ModelReady> promoted;
     {
         std::unique_lock lock(mu_);
         const auto it = by_path_.find(old_full.string());
         if (it == by_path_.end()) return false;
         const auto e = it->second;
         old_name = e->name;
+        const auto old_lname = to_lower(old_name);
+        const auto& old_names = e->kind == ModelKind::LoRA ? lora_by_lname_ : ckpt_by_lname_;
+        const auto old_owner = old_names.find(old_lname);
+        owned_old_name = old_owner != old_names.end() && old_owner->second == e;
         if (const auto dup = by_path_.find(new_full.string());
             dup != by_path_.end() && dup->second != e) {
             const auto retired = dup->second;
-            erase_index_if(lora_by_lname_, to_lower(retired->name), retired);
-            erase_index_if(ckpt_by_lname_, to_lower(retired->name), retired);
+            withdraw_name_locked(true, to_lower(retired->name), retired, promoted);
+            withdraw_name_locked(false, to_lower(retired->name), retired, promoted);
             erase_index_if(by_sha256_, retired->sha256, retired);
             erase_index_if(by_sha256_data_, retired->sha256_data, retired);
             by_path_.erase(dup);
         }
-        erase_index_if(lora_by_lname_, to_lower(old_name), e);
-        erase_index_if(ckpt_by_lname_, to_lower(old_name), e);
+        // A directory move or case-only rename does not surrender logical
+        // ownership while its destination version is being verified.
+        if (old_lname != to_lower(new_full.stem().string())) {
+            withdraw_name_locked(true, old_lname, e, promoted);
+            withdraw_name_locked(false, old_lname, e, promoted);
+        }
         by_path_.erase(old_full.string());
         e->path = new_full;
         e->name = new_full.stem().string();
@@ -1996,7 +2099,7 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
 
         // The same incumbent policy governs immediate relocation, cached
         // discovery and the subsequent classified Ready publication.
-        name_taken = !publish_name_locked(e);
+        name_taken = !publish_name_locked(e, promoted);
         if (e->status == HashStatus::Ready) {
             if (!e->sha256.empty()) by_sha256_.try_emplace(e->sha256, e);
             if (!e->sha256_data.empty()) by_sha256_data_.try_emplace(e->sha256_data, e);
@@ -2022,10 +2125,17 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
                  old_full.string(), new_full.string(),
                  moved.status == HashStatus::Ready ? "verified identity retained" : "verification pending");
     if (old_name != moved.name) {
-        if (EventBus* bus = bus_.load(std::memory_order_acquire))
-            bus->publish(ModelRenamed{old_name, moved.name, moved.sha256,
-                                      moved.kind == ModelKind::LoRA});
+        if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
+            if (owned_old_name && !name_taken)
+                bus->publish(ModelRenamed{old_name, moved.name, moved.sha256,
+                                          moved.kind == ModelKind::LoRA});
+            else if (owned_old_name)
+                bus->publish(ModelRemoved{std::string{}, std::string{}, old_name});
+            if (!owned_old_name && !name_taken && moved.status == HashStatus::Ready)
+                bus->publish(ModelReady{moved.name, moved.path.string()});
+        }
     }
+    publish_name_promotions(promoted);
     return true;
 }
 
@@ -2040,6 +2150,7 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
     std::string new_name, sha256;               // captured under lock, used after
     FpRow moved_row;
     bool rehash = false;
+    std::vector<ModelReady> promoted;
     {
         std::unique_lock lock(mu_);                 // exclusive — re-keying maps
 
@@ -2074,7 +2185,7 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
         // Re-key the same owner; a changed version requires new proof before
         // the destination can be advertised under a content hash.
         by_path_.erase(old_path.string());
-        erase_index_if(lora_by_lname_, lold, e);   // only if it is still THIS entry's row
+        withdraw_name_locked(true, lold, e, promoted);
         e->path = new_path;
         e->name = new_path.stem().string();
         const auto destination_version = FileVersion::read(new_path);
@@ -2091,7 +2202,7 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
         }
         e->file_version = destination_version;
         by_path_[new_path.string()] = e;
-        publish_name_locked(e);  // destination was checked under this lock
+        publish_name_locked(e, promoted);  // destination was checked under this lock
 
         new_name = e->name;
         sha256   = e->sha256;
@@ -2118,6 +2229,7 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
     // so the event is published exactly once per rename.
     if (EventBus* bus = bus_.load(std::memory_order_acquire))
         bus->publish(ModelRenamed{std::string(old_stem), new_name, sha256, true});
+    publish_name_promotions(promoted);
 
     return RenameResult::Ok;
 }

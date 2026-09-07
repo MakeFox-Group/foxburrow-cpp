@@ -50,11 +50,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <map>
 #include <climits>
 #include <cstdlib>
 #include <mutex>
@@ -1141,29 +1143,26 @@ public:
 
     void on_added(const std::string& name) {
         std::lock_guard<std::mutex> lk(mu_);
-        added_.insert(name);
-        removed_.erase(name);
+        changed_.insert(name_key(name));
         dirty_ = true;
         cv_.notify_one();
     }
 
     void on_removed(const std::string& name) {
-        std::lock_guard<std::mutex> lk(mu_);
-        removed_.insert(name);
-        added_.erase(name);
-        dirty_ = true;
-        cv_.notify_one();
+        on_added(name);
     }
 
-    // An in-place rename (filename only; same content). Emitted as a `renamed`
-    // delta the bot ingests as a re-key — NOT a remove+add. Cross-cancel any
-    // pending add/remove for BOTH names so one event never double-emits.
+    // Keep both names dirty. Notifications can arrive after another registry
+    // transaction has promoted a contender or changed the destination owner.
+    // A rename is an optimization only while its identity still holds.
     void on_renamed(const std::string& old_name, const std::string& new_name,
-                    const std::string& sha256) {
+                    const std::string& sha256, bool is_lora) {
         std::lock_guard<std::mutex> lk(mu_);
-        added_.erase(old_name);   added_.erase(new_name);
-        removed_.erase(old_name); removed_.erase(new_name);
-        renamed_[new_name] = {old_name, sha256};   // keyed by new for dedup
+        const auto old_key = name_key(old_name);
+        const auto new_key = name_key(new_name);
+        changed_.insert(old_key);
+        changed_.insert(new_key);
+        if (is_lora) renamed_[new_key] = {old_key, sha256};
         dirty_ = true;
         cv_.notify_one();
     }
@@ -1173,10 +1172,15 @@ public:
 private:
     InventoryDeltaBroadcaster() = default;
 
+    static std::string name_key(std::string name) {
+        for (auto& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return name;
+    }
+
     void loop() {
         using namespace std::chrono_literals;
         for (;;) {
-            std::set<std::string> added, removed;
+            std::set<std::string> changed;
             std::map<std::string, std::pair<std::string, std::string>> renamed;
             {
                 std::unique_lock<std::mutex> lk(mu_);
@@ -1185,8 +1189,7 @@ private:
                 // Coalesce a burst (e.g. a batch file-drop) into one frame.
                 cv_.wait_for(lk, 300ms, [&] { return stop_; });
                 if (stop_) return;
-                added.swap(added_);
-                removed.swap(removed_);
+                changed.swap(changed_);
                 renamed.swap(renamed_);
                 dirty_ = false;
             }
@@ -1197,28 +1200,49 @@ private:
             try {
             auto& reg = dispatcher_->registry();
 
-            nlohmann::json add_arr = nlohmann::json::array();
-            for (const auto& name : added) {
-                if (removed.count(name)) continue;  // net-removed within the window
-                std::optional<ModelEntry> e = reg.find_checkpoint(name);
-                if (!e) e = reg.find_lora(name);
-                // Only user-visible, fully-hashed entries. Components
-                // (vae/text-encoder) miss both lookups; not-yet-Ready entries
-                // will re-announce on their own ModelReady.
-                if (!e || e->status != HashStatus::Ready) continue;
-                add_arr.push_back(entry_to_slim_json(*e));  // slim wire contract
+            // Events invalidate names; current registry ownership determines
+            // the delta. A late removal must never hide a promoted Ready owner.
+            struct Owners {
+                std::optional<ModelEntry> checkpoint;
+                std::optional<ModelEntry> lora;
+            };
+            std::map<std::string, Owners> current;
+            for (const auto& name : changed) {
+                current.emplace(name, Owners{reg.find_checkpoint(name), reg.find_lora(name)});
             }
-            nlohmann::json rm_arr = nlohmann::json::array();
-            for (const auto& name : removed) rm_arr.push_back(name);
 
             nlohmann::json renamed_arr = nlohmann::json::array();
+            std::set<std::string> rekeyed_from, rekeyed_to;
             for (const auto& [new_name, info] : renamed) {
+                const auto& old_owner = current.at(info.first);
+                const auto& new_owner = current.at(new_name).lora;
+                if (old_owner.checkpoint || old_owner.lora
+                    || !new_owner || new_owner->status != HashStatus::Ready || info.second.empty()
+                    || new_owner->sha256 != info.second)
+                    continue;
                 nlohmann::json r;
                 r["old_name"] = info.first;
-                r["new_name"] = new_name;
+                r["new_name"] = new_owner->name;
                 r["sha256"]   = info.second;
                 r["kind"]     = "lora";
                 renamed_arr.push_back(std::move(r));
+                rekeyed_from.insert(info.first);
+                rekeyed_to.insert(new_name);
+            }
+
+            nlohmann::json add_arr = nlohmann::json::array();
+            nlohmann::json rm_arr = nlohmann::json::array();
+            for (const auto& [name, owners] : current) {
+                const bool checkpoint_ready = owners.checkpoint
+                    && owners.checkpoint->status == HashStatus::Ready;
+                const bool lora_ready = owners.lora && owners.lora->status == HashStatus::Ready;
+                if (checkpoint_ready) add_arr.push_back(entry_to_slim_json(*owners.checkpoint));
+                if (lora_ready && !rekeyed_to.count(name))
+                    add_arr.push_back(entry_to_slim_json(*owners.lora));
+                // Removal is untyped on the wire; a Pending checkpoint cannot
+                // erase a Ready LoRA with the same stem (or vice versa).
+                if (!checkpoint_ready && !lora_ready && !rekeyed_from.count(name))
+                    rm_arr.push_back(name);  // Pending owners announce again at Ready.
             }
 
             if (add_arr.empty() && rm_arr.empty() && renamed_arr.empty()) continue;
@@ -1245,8 +1269,7 @@ private:
     bool stop_ = false;
     bool dirty_ = false;
     bool running_ = false;
-    std::set<std::string> added_;
-    std::set<std::string> removed_;
+    std::set<std::string> changed_;
     // new_name → {old_name, sha256}
     std::map<std::string, std::pair<std::string, std::string>> renamed_;
 };
@@ -7168,7 +7191,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         InventoryDeltaBroadcaster::get().on_removed(ev.label);
     });
     bus.subscribe<ModelRenamed>([](const ModelRenamed& ev) {
-        InventoryDeltaBroadcaster::get().on_renamed(ev.old_name, ev.new_name, ev.sha256);
+        InventoryDeltaBroadcaster::get().on_renamed(ev.old_name, ev.new_name, ev.sha256, ev.is_lora);
     });
     bus.subscribe<TransferDone>([](const TransferDone& ev) {
         nlohmann::json f;

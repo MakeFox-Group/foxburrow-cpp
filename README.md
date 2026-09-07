@@ -410,11 +410,14 @@ builds, tests, probes, or live validation were performed for these repairs;
 historical checks do not validate the repaired revision.
 
 [TOFIX.txt](TOFIX.txt) contains open work only. Corrected findings are removed
-with their repair commits; earlier evidence remains in Git history. No recorded
-findings or contract questions remain open after this repair pass. The
-[HTML manual](docs/html/index.html) describes current mechanisms and their
-limits without treating the historical audit as the current implementation
-or claiming runtime correctness.
+with their repair commits; earlier evidence remains in Git history. The
+[remediation re-audit](docs/html/remediation-audit.html) reviewed daemon
+`a741262` and makefoxbot `80fb5721` and found six regressions or integration
+gaps: VLM reload sources, registry name collisions, malformed fingerprint
+recovery, LoRA admission/residency identity, and two large-result delivery
+failures. Those findings remain open; this re-audit changed documentation only.
+The [HTML manual](docs/html/index.html) describes mechanisms and known limits
+without claiming build or runtime correctness.
 
 The repository includes focused diagnostic tools such as `vmm_check`,
 `layout_check`, and `fp8_layout_check`, plus WebSocket workload tooling under

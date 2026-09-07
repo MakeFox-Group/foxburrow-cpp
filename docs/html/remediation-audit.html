@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Foxburrow remediation re-audit</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<nav aria-label="Manual"><a href="index.html">Overview</a><a href="operations.html">Build and operation</a><a href="protocol.html">Protocol</a><a href="execution.html">Execution and memory</a><a href="cache.html">Cache and H2D</a><a href="../../TOFIX.txt">Open findings</a></nav>
+<main>
+<h1>Remediation re-audit · 7 September 2026</h1>
+<p class="note">Six confirmed source findings remain open: four HIGH and two MEDIUM. This review found regressions and incomplete integration in changes previously marked repaired. No implementation changes, builds, tests, probes, live jobs or service operations were performed during this re-audit. Findings and closure decisions are based on code reading and mental execution.</p>
+<h2>Scope and evidence</h2>
+<p>The review covers all 20 daemon remediation commits in <code>5126171..a741262</code> and the makefoxbot integration commit in <code>73f012a6..80fb5721</code>: 101 changed daemon files and three changed client files. Both repositories matched their remotes at review start. Relevant callers, retained audit evidence, design sections and dependency implementations were read alongside the changes.</p>
+<p>The <a href="../../TOFIX.txt">open ledger</a> contains exact source references, triggers, impact and repair directions for F056–F061. Earlier findings remain in Git history at <code>a589017</code>; the large-result follow-up was recorded at <code>c0ceec0</code>. Removing those original entries recorded a source-level repair of their stated failure paths, not proof that all resulting interactions were correct.</p>
+<h2>Confirmed findings</h2>
+<table><thead><tr><th>ID</th><th>Severity</th><th>Defect and consequence</th></tr></thead><tbody>
+<tr><td><a href="#f056">F056</a></td><td>HIGH</td><td>A content-identical VLM replacement reuses a master holding obsolete file versions; later device loads repeatedly fail.</td></tr>
+<tr><td><a href="#f057">F057</a></td><td>HIGH</td><td>Relocation preserves a logical-name incumbent, but the subsequent rehash overwrites it with another model.</td></tr>
+<tr><td><a href="#f058">F058</a></td><td>HIGH</td><td>Nested REST result scheduling can create two delivery tasks after one delivery claim.</td></tr>
+<tr><td><a href="#f059">F059</a></td><td>MEDIUM</td><td>Scheduler commitment and warm lookup still use the old LoRA identity, undercharging distinct bakes and overlooking reusable weights.</td></tr>
+<tr><td><a href="#f060">F060</a></td><td>MEDIUM</td><td>A malformed cached digest throws out of the directory walk and prevents discovery of later files.</td></tr>
+<tr><td><a href="#f061">F061</a></td><td>HIGH</td><td>REST retrieval waits behind unrelated UI work, allowing completed results to expire before the first GET.</td></tr>
+</tbody></table>
+<h3 id="f056">F056: source renewal must preserve content reuse</h3>
+<p>Load a caption model, then touch or byte-identically replace one of its shards or tokenizer files. The full digest still identifies the same contents. The pool therefore returns the existing VLM master, discarding the newly resolved source descriptor. That master retains its original file versions; a second-GPU load or device reload rejects them. A forever pool cannot reap this master, and an existing device residency prevents ordinary dead-master reaping too.</p>
+<p>Give the master an explicit synchronized interface for accepting a newly verified equal-content source, and snapshot it for each materialization. Keep the existing content key and valid resident copies. Changing the key merely to bypass stale metadata would sacrifice weight reuse.</p>
+<h3 id="f057">F057: logical-name ownership must survive verification</h3>
+<p>Suppose <code>/a/foo.safetensors</code> owns the name <code>foo</code>. Moving a different <code>/b/bar.safetensors</code> to <code>/c/foo.safetensors</code> initially preserves that owner and logs a collision. Rename now triggers file-version verification. Its Ready publication unconditionally assigns the name index, silently changing what <code>foo</code> resolves to. Use the same incumbent-preserving publication rule throughout relocation and rehash.</p>
+<h3 id="f058">F058: task publication is part of exactly-once delivery</h3>
+<p>The client schedules work inside <code>ConcurrentDictionary.AddOrUpdate</code> factories. Those factories can run repeatedly before a value is successfully installed. The new REST fetch also enqueues delivery from its own background task, creating a second producer for the same per-job chain.</p>
+<ol>
+<li>A completed tail T exists. The outer factory schedules fetch F, then pauses before replacing T.</li>
+<li>F downloads the result and claims delivery once. Its nested factory schedules delivery D1 against T.</li>
+<li>The outer dictionary update installs F. The nested update loses its comparison and retries, scheduling D2 after F.</li>
+<li>D1 and D2 both execute. The already-completed delivery claim does not guard these duplicate scheduled bodies; downstream sends use distinct Telegram random identifiers.</li>
+</ol>
+<p>Publish one inert work item under a per-job serialization boundary before starting it. Tail cleanup must also identify the tail it owns. The factory behavior is documented by <a href="https://learn.microsoft.com/en-us/dotnet/api/system.collections.concurrent.concurrentdictionary-2.addorupdate">Microsoft's AddOrUpdate reference</a>.</p>
+<h3 id="f059">F059: exact LoRA identity must reach admission and locality</h3>
+<p>The repaired bake keys distinguish ordered resolved contents and exact scales. Commitment accounting still uses a sorted, four-decimal signature. Two jobs with scales <code>0.50001</code> and <code>0.50002</code>, or opposite merge order, can hold different UNets while receiving shared-weight credit. As an illustrative accounting trace, two distinct models each requiring 5 GiB of weights and 2 GiB of workspace need 14 GiB, but the old shared identity can account for only 7 + 2 GiB.</p>
+<p>The opposite error affects locality: GPU-bake residency labels now use the resolved signature while warm lookup and stage labels use the canonical signature. Repeating the same resident bake loses its UNet credit and can be refused or routed to another card. Both errors can increase H2D and retries. Carry the same exact identity through requirements, commitments and residency lookup; unresolved requests must not receive sharing credit from rounded display labels. Fusion's own stack comparison was checked and compares ordered names and exact scales.</p>
+<h3 id="f060">F060: malformed cache data must become a miss</h3>
+<p>A v3 fingerprint row with matching file metadata but a malformed nonempty SHA-256 passes the scan's cache-hit condition. The new trusted identity-seeding function rejects its format and throws. The catch surrounds the whole directory scan, so this file and later files are skipped; reconciliation repeats the failure. Validate at the cache boundary and rehash that row without interrupting peer discovery.</p>
+<h3 id="f061">F061: retrieve output independently of progress edits</h3>
+<p>A sent Telegram progress RPC can remain pending while the vendored client reconnects all failed paths. The new REST download waits behind that progress task, even though the burrow connection remains healthy. With an outage longer than the daemon's default 120-second terminal retention, the result is reaped before the first GET. Retrieval then returns 404 and requeues inference. The earlier binary path retained received bytes and claimed delivery before waiting on those side effects.</p>
+<p>Start retrieval independently of UI and database work, retain exact attempt checks, and queue delivery after the complete bytes are received and accepted. Telegram availability must not determine whether already-completed inference survives.</p>
+<h2>Coverage and checked paths</h2>
+<table><thead><tr><th>Changed area</th><th>Review performed</th><th>Conclusion</th></tr></thead><tbody>
+<tr><td>Build policy and vendored edits</td><td>Shared warning settings, Sage3 language change and parameter cleanup, minimp4 control-flow and signedness edits, CMake source registration.</td><td>No additional source defect confirmed. Warning-clean compilation remains unverified.</td></tr>
+<tr><td>Allocator, VMM and streaming</td><td>Retirement event failure, quarantine, VA reuse, slot generations, owner/storage lifetimes, allocation rollback, raw pointer ownership and native DataPtr forwarding.</td><td>No additional source defect confirmed in reviewed paths.</td></tr>
+<tr><td>CUDA graph integration</td><td>Private-pool references, same-stream reuse, replay fences, dedicated stream ownership, capture exclusion and timeout rollback, deferred frees, failed capture cleanup, warmup and static I/O lifetime.</td><td>No additional source defect confirmed against the inspected LibTorch 2.13.0 interfaces.</td></tr>
+<tr><td>Jobs, runners and shutdown</td><td>State/error/timestamp publication, immutable attempts, stage namespaces, event order, runner enqueue transactions, failed scheduler withdrawal, CPU preparation and quiesce ownership.</td><td>No additional source defect confirmed. Checked admission lock ordering did not produce an inversion.</td></tr>
+<tr><td>Placement, fusion and tails</td><td>Pinned feasibility, per-destination tail validation, fused exception routing, member cancellation, ordered stack comparison and commitment accounting.</td><td>F059 remains open; no separate fusion stack-collapse defect confirmed.</td></tr>
+<tr><td>Weight and source identity</td><td>Complete file/tensor hashing, memoization, file-version validation, host reservation ownership, device publication, LoRA bake identity, changed family and auxiliary loaders.</td><td>F056 and F059 remain open. Clean SDXL materialization uses its retained host bag; it does not share the confirmed VLM reload failure.</td></tr>
+<tr><td>Registry and fingerprint persistence</td><td>Bounded metadata parsing, immutable worker attempts, relocation, Ready indexes and complete-row replacement/patch replay.</td><td>F057 and F060 remain open.</td></tr>
+<tr><td>HTTP and WebSocket</td><td>Finite scalar and overlap validation, authentication/body allocation ordering, queued plus active output budgets, atomic message pairs, fragmented writes, deadlines and buffer cancellation lifetime.</td><td>No additional server transport defect confirmed in these changes.</td></tr>
+<tr><td>Large-result client/server integration</td><td>Negotiation, exact epoch/revision, early claim publication, ETag and length checks, download cancellation/progress, conditional release, task scheduling and retention.</td><td>F058 and F061 remain open.</td></tr>
+<tr><td>Documentation</td><td>README and changed HTML chapters compared with the implementation and this review's findings.</td><td>Open-defect notices added; previous zero-open-findings statement withdrawn.</td></tr>
+</tbody></table>
+<h2>Limits</h2>
+<p>This is a review of the remediation changes and relevant interactions, not an exhaustive proof of every model equation, numerical kernel, route, third-party dependency or possible interleaving. GPU execution, driver behavior, memory capacity, performance and compilation were not exercised. LibTorch adapter conclusions use the recorded 2.13.0 source; CMake accepts newer versions whose compatibility is not established by this review.</p>
+<p>No fresh allocator or runner finding means that no additional failing path was substantiated in the inspected changes. It does not establish that those systems are defect-free. The six open entries require implementation work and another review of their effects.</p>
+</main><footer>Foxburrow · source review · 7 September 2026</footer>
+</body></html>

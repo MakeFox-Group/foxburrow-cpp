@@ -43,6 +43,7 @@ void set_stage_bus_event_bus(EventBus* bus) {
 // whole stage run; cleared after.
 namespace {
 thread_local std::string  t_load_job_id;
+thread_local std::uint64_t t_load_attempt_id = 0;
 thread_local std::string  t_load_stage_id;
 thread_local int          t_load_gpu_index = -1;
 thread_local bool         t_load_active    = false;
@@ -91,7 +92,8 @@ EventBus* current_event_bus() {
 
 }  // namespace
 
-void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index) {
+void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index, std::uint64_t attempt_id) {
+    t_load_attempt_id = attempt_id;
     t_load_job_id    = job_id;
     t_load_stage_id  = stage_id;
     t_load_gpu_index = gpu_index;
@@ -111,7 +113,12 @@ std::string stage_load_job_id() {
     return t_load_active ? t_load_job_id : std::string{};
 }
 
+std::uint64_t stage_load_attempt_id() {
+    return t_load_active ? t_load_attempt_id : 0;
+}
+
 void clear_stage_load_context() {
+    t_load_attempt_id = 0;
     t_load_active = false;
     t_load_job_id.clear();
     t_load_stage_id.clear();
@@ -227,7 +234,7 @@ LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> lo
     excl_h2d_snap_   = t_nested_h2d;
     if (EventBus* bus = current_event_bus()) {
         bus->publish(ComponentLoadStarted{t_load_stage_id, t_load_job_id, t_load_gpu_index,
-                                          StageKind::BAKE_LORA});
+                                          StageKind::BAKE_LORA, t_load_attempt_id});
     }
 }
 
@@ -322,7 +329,7 @@ ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)
     excl_alloc_snap_ = t_nested_alloc_ms;
     excl_h2d_snap_   = t_nested_h2d;
     if (EventBus* bus = current_event_bus()) {
-        bus->publish(ComponentLoadStarted{t_load_stage_id, t_load_job_id, t_load_gpu_index, kind_});
+        bus->publish(ComponentLoadStarted{t_load_stage_id, t_load_job_id, t_load_gpu_index, kind_, t_load_attempt_id});
     }
 }
 

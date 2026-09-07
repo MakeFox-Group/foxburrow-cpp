@@ -19,6 +19,7 @@
 #include "foxburrow/accept_gate.hpp"
 #include "foxburrow/tail_drain.hpp"
 #include "foxburrow/progress_bond.hpp"
+#include "foxburrow/owned_tasks.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -110,8 +111,8 @@ public:
     // The Prep branch keeps reading load_in_flight_ alone, so an accepted
     // job's own sdxl_load is never DEFERRED behind a warm at the lane; the slot
     // advert counts both so the bot sees a saturated disk. try_begin_warm()
-    // takes a permit (true) or declines (false); end_warm() releases it —
-    // WAKE FIRST, then decrement, for the same reason the prep threads do.
+    // takes a permit (true) or declines (false); end_warm() releases it.
+    // Admission and shutdown share mu_; stop waits for every granted permit.
     bool        try_begin_warm(bool job_origin);
     void        end_warm();
     std::size_t warm_in_flight() const { return warm_in_flight_.load(std::memory_order_relaxed); }
@@ -240,7 +241,7 @@ private:
     std::condition_variable  cv_;
     std::atomic<bool>        wake_pending_{false};
     std::atomic<bool>        tail_pending_{false};   // §S.2.4 a tail bucket is coalescing → loop() short-ticks (20ms) not the 5s reap
-    // Bounded off-GPU CPU LoRA-bake lane. bake_in_flight_ = bakes currently running on detached bake
+    // Bounded off-GPU CPU LoRA-bake lane. bake_in_flight_ = bakes currently running on owned bake
     // threads (the lane occupancy); bake_lane_limit_ = cpu_bake_slots (clamped >= 1). A bake-prep stage
     // dispatches only when in_flight < limit; otherwise it stays Ready and prep_pending_ arms a short-tick
     // so it's re-picked the instant a permit frees. in_flight is the source of truth the "cpu_bake" lane
@@ -255,6 +256,7 @@ private:
     std::atomic<std::size_t> warm_in_flight_{0};   // see try_begin_warm
     std::atomic<bool>        stop_{false};
     std::thread              thread_;
+    OwnedTasks               prep_tasks_;   // joined before runners and dependencies are destroyed
 
     // Event subscriptions held so we can unsubscribe at shutdown.
     SubscriberId sub_job_submitted_ = 0;

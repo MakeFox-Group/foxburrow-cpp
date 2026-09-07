@@ -33,8 +33,20 @@ std::string_view to_string(JobKind k) {
     }
 }
 
+namespace {
+std::uint64_t next_job_attempt() {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t next_result_revision() {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
+
 Job::Job(JobId id, JobKind kind, SchedulingClass sc)
-    : id_(std::move(id)), kind_(kind), sched_class_(sc) {
+    : id_(std::move(id)), attempt_id_(next_job_attempt()), kind_(kind), sched_class_(sc) {
     timings_.submitted_at = std::chrono::steady_clock::now();
     // SLA wait anchor defaults to the submit time (no back-date). The claim handler overrides it via
     // set_enqueued_ms_ago() when the bot supplies queued_ms_ago, so an un-back-dated job behaves exactly
@@ -52,9 +64,9 @@ void Job::add_hold(std::shared_ptr<void> h) {
     // nothing would release a late one until the destructor (reap ttl later).
     //
     // The state test runs UNDER mu_, and that ordering is the whole guarantee.
-    // set_state's terminal CAS happens first and release_holds_ then takes mu_;
-    // so either this push lands before release_holds_'s swap (and is released
-    // by it), or mu_ is acquired after that swap and the state read here is
+    // set_state publishes the terminal state and removes holds under mu_;
+    // so either this push lands before that swap and is released by it,
+    // or mu_ is acquired after that swap and the state read here is
     // already terminal. Testing the state before taking mu_ left a window in
     // which a prep thread finishing a read just as the job was cancelled pushed
     // a hold nobody released until ~Job at reap (~120 s), keeping one bag
@@ -94,58 +106,41 @@ void Job::release_holds_() {
 }
 
 bool Job::set_state(JobState s) {
-    // D#6 terminal guard: a terminal state (Cancelled / Failed / Done) is FINAL. A bot cancel that lands
-    // during the scheduler's decompose→admit or place→assign window sets Cancelled under WorkQueue::mu_,
-    // while THIS transition to a live state (Running/Assigned) runs OUTSIDE that lock. The CAS below lets
-    // the cancel win — a terminal state is never overwritten by a live one — and the driver checks the
-    // return to skip the now-moot admit/push. Without it, set_state(Running/Assigned) would clobber
-    // Cancelled → the job runs after the bot already got JobCancelled (lost cancel / double-run).
-    JobState cur = state_.load(std::memory_order_acquire);
-    for (;;) {
-        if (cur == JobState::Cancelled || cur == JobState::Failed || cur == JobState::Done) {
-            // Already terminal: an idempotent re-store of the SAME terminal state is a harmless no-op
-            // (return true so callers like on_job_complete's set_state(Done) still see success); any
-            // OTHER target — especially a live one — is refused so a terminal job can't be resurrected.
+    std::vector<std::shared_ptr<void>> released;
+    {
+        // Serialize competing writers and timing readers. Publishing an atomic
+        // state alone cannot protect speculative ordinary timestamp writes.
+        std::lock_guard lk(mu_);
+        const JobState cur = state_.load(std::memory_order_relaxed);
+        if (cur == JobState::Cancelled || cur == JobState::Failed || cur == JobState::Done)
             return cur == s;
-        }
-        // The stamp is written BEFORE the CAS (it has to be: the CAS is the
-        // release that publishes it), but RESTORED if the CAS fails -- so a
-        // transition the terminal guard then refuses no longer rewrites the
-        // job's timestamps from a thread holding no lock.
         const auto now = std::chrono::steady_clock::now();
-        std::chrono::steady_clock::time_point* stamp = nullptr;
         switch (s) {
-            case JobState::Assigned:  stamp = &timings_.assigned_at;  break;
-            case JobState::Running:   stamp = &timings_.started_at;   break;
+            case JobState::Assigned:  timings_.assigned_at = now;  break;
+            case JobState::Running:   timings_.started_at = now;   break;
             case JobState::Done:
             case JobState::Failed:
-            case JobState::Cancelled: stamp = &timings_.completed_at; break;
+            case JobState::Cancelled:
+                timings_.completed_at = now;
+                released.swap(holds_);
+                break;
             default: break;
         }
-        const auto prev_stamp = stamp ? *stamp : std::chrono::steady_clock::time_point{};
-        if (stamp) *stamp = now;
-        // Release-store state_ (the CAS IS the release): the timing writes must be published
-        // to any thread (the WorkQueue reaper) that reads completed_at after an acquire-load of state().
-        // For atomic jobs set_state(Done) runs on the runner thread OUTSIDE WorkQueue::mu_, so without
-        // this ordering the reaper could observe state()==Done with a stale (epoch) completed_at, compute
-        // a huge age, and reap the job before on_job_complete publishes JobDone — losing the result and
-        // hanging the client. On CAS failure `cur` is reloaded and the loop re-checks the terminal guard.
-        if (state_.compare_exchange_weak(cur, s,
-                std::memory_order_release, std::memory_order_acquire)) {
-            // THE TERMINAL DOOR. Every path that ends a job — on_job_complete,
-            // cancel, on_stage_failed, reap_stalled — goes through this CAS, so
-            // the host-cache holds are released exactly here (and in ~Job for a
-            // job that is destroyed without ever going terminal).
-            if (s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled)
-                release_holds_();
-            return true;
-        }
-        // CAS lost: undo the speculative stamp -- but ONLY if it is still ours.
-        // The winner (a cancel / reaper writing the same completed_at) may have
-        // stamped after us; writing prev_stamp (epoch) over its value is the
-        // reaper's huge-age misfire this function documents.
-        if (stamp && *stamp == now) *stamp = prev_stamp;
+        state_.store(s, std::memory_order_release);
     }
+    // Releasing the final reference can free GiB of host storage. Do that
+    // outside mu_, after the terminal transition prevents new holds.
+    return true;
+}
+
+JobTimings Job::timings() const {
+    std::lock_guard lk(mu_);
+    return timings_;
+}
+
+void Job::set_enqueued_ms_ago(std::int64_t ms) {
+    std::lock_guard lk(mu_);
+    timings_.enqueued_at = timings_.submitted_at - std::chrono::milliseconds(ms < 0 ? 0 : ms);
 }
 
 void Job::set_progress(double pct) {
@@ -175,12 +170,34 @@ JobResult Job::result() const {
 
 Job::ResultMeta Job::result_meta() const {
     std::lock_guard lk(mu_);
-    return ResultMeta{result_.content_type, result_.bytes.size()};
+    return ResultMeta{result_.content_type, result_.bytes.size(), result_.revision};
 }
 
 void Job::set_result(JobResult r) {
     std::lock_guard lk(mu_);
+    r.revision = r.bytes.empty() ? 0 : next_result_revision();
     result_ = std::move(r);
+}
+
+bool Job::renew_result_revision() {
+    std::lock_guard lk(mu_);
+    if (state_.load(std::memory_order_relaxed) != JobState::Done || result_.bytes.empty())
+        return false;
+    result_.revision = next_result_revision();
+    return true;
+}
+
+bool Job::release_result(std::uint64_t expected_revision) {
+    JobResult released;
+    {
+        std::lock_guard lk(mu_);
+        if (expected_revision == 0 || result_.revision != expected_revision
+            || state_.load(std::memory_order_relaxed) != JobState::Done)
+            return false;
+        released.bytes.swap(result_.bytes);
+        result_.revision = 0;
+    }
+    return true;
 }
 
 std::vector<std::shared_ptr<Stage>>
@@ -238,7 +255,7 @@ void TagJob::run(Lane& lane)
     r.content_type = "application/json";
     r.bytes.assign(body.begin(), body.end());
     set_result(std::move(r));
-    set_state(JobState::Done);
+    // The caller publishes completion after run returns; queued jobs use WorkQueue.
 }
 
 // ============================================================================
@@ -287,7 +304,7 @@ public:
         JobResult r;
         r.content_type = "application/json";
         r.bytes.assign(body.begin(), body.end());
-        WorkQueue::instance().on_job_complete(job_id(), std::move(r));
+        WorkQueue::instance().on_stage_job_complete(id(), std::move(r));
         set_state(StageState::Done);
     }
 private:
@@ -314,7 +331,7 @@ public:
         JobResult r;
         r.content_type = "image/png";
         r.bytes = std::move(png);
-        WorkQueue::instance().on_job_complete(job_id(), std::move(r));
+        WorkQueue::instance().on_stage_job_complete(id(), std::move(r));
         set_state(StageState::Done);
     }
 private:
@@ -344,7 +361,7 @@ public:
         JobResult r;
         r.content_type = "image/png";
         r.bytes        = std::move(result.png);
-        WorkQueue::instance().on_job_complete(job_id(), std::move(r));
+        WorkQueue::instance().on_stage_job_complete(id(), std::move(r));
         set_state(StageState::Done);
     }
 private:
@@ -576,7 +593,7 @@ void GenerateJob::run(Lane& lane)
     r.bytes = foxburrow::encode_png_rgb(img.width, img.height,
         std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
     set_result(std::move(r));
-    set_state(JobState::Done);
+    // The caller publishes completion after run returns; queued jobs use WorkQueue.
 }
 
 namespace {
@@ -624,7 +641,7 @@ void FusedGenerateJob::run(Lane& lane)
     auto* disp = dispatcher_for_generate();
     if (!disp) {
         for (auto& m : members_)
-            WorkQueue::instance().on_job_failed(m->id(), "FusedGenerateJob: no Dispatcher set");
+            WorkQueue::instance().on_job_failed(*m, "FusedGenerateJob: no Dispatcher set");
         set_state(JobState::Done);
         return;
     }
@@ -644,9 +661,9 @@ void FusedGenerateJob::run(Lane& lane)
                 r.content_type = "image/png";
                 r.bytes = foxburrow::encode_png_rgb(imgs[i].width, imgs[i].height,
                     std::span<const std::uint8_t>(imgs[i].rgb.data(), imgs[i].rgb.size()));
-                WorkQueue::instance().on_job_complete(members_[i]->id(), std::move(r));
+                WorkQueue::instance().on_job_complete(*members_[i], std::move(r));
             } else {
-                WorkQueue::instance().on_job_failed(members_[i]->id(),
+                WorkQueue::instance().on_job_failed(*members_[i],
                     "fused batch produced fewer images than members");
             }
         }
@@ -671,7 +688,7 @@ void FusedGenerateJob::run(Lane& lane)
                           "to another burrow")
             : std::string("fused generate failed: ") + e.what();
         for (auto& mem : members_)
-            WorkQueue::instance().on_job_failed(mem->id(), msg);
+            WorkQueue::instance().on_job_failed(*mem, msg);
     }
     set_state(JobState::Done);
 }

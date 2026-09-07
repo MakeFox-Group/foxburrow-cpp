@@ -39,6 +39,7 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
     if (!job) return;
     JobId id;
     JobKind kind;
+    std::uint64_t attempt_id = job->attempt_id();
     ModelRef primary;
     bool refloated = false;   // true => fresh re-submit DROPPED, live job preserved (no install, no publish)
     bool redeliver_done = false;   // true => existing job already Done w/ cached result; re-deliver it, no re-run
@@ -80,15 +81,19 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
             if (live) {
                 refloated = true;
             }
-            else if (st == JobState::Done && ex->second->result_meta().size > 0) {
+            else if (st == JobState::Done && ex->second->renew_result_revision()) {
                 // RESULT-STILL-CACHED RE-DELIVERY: the bot lost the original result_ready (its WS
                 // was torn down by a restart just as this job finished) and re-submitted the same
                 // id. The result is still on the (not-yet-reaped) Done job, so don't re-run it —
                 // re-deliver the cached result to the reclaiming session, which register_submitter
-                // already re-pointed. Drop the fresh job like a refloat; re-publish JobDone below.
+                // already re-pointed. Renew the delivery version while mu_
+                // excludes release_result: a delayed old acknowledgement must
+                // not erase the bytes before the queued redelivery reaches it.
+                // Drop the fresh job like a refloat; re-publish JobDone below.
                 refloated      = true;
                 redeliver_done = true;
                 done_bytes     = ex->second->result_meta().size;
+                attempt_id     = ex->second->attempt_id();
             }
         }
         if (!refloated)
@@ -96,13 +101,13 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
     }
     if (redeliver_done) {
         spdlog::info("[reclaim] job {} re-submit: re-delivering cached result ({} bytes), no re-run", id, done_bytes);
-        if (bus_) bus_->publish(JobDone{id, done_bytes});
+        if (bus_) bus_->publish(JobDone{id, done_bytes, -1.0, -1.0, attempt_id});
     }
     else if (refloated) {
         spdlog::info("[reclaim] job {} re-submit preserved live decomposed DAG (fresh job dropped)", id);
     }
     if (bus_ && !refloated) {
-        bus_->publish(JobSubmitted{id, static_cast<int>(kind)});
+        bus_->publish(JobSubmitted{id, static_cast<int>(kind), attempt_id});
         // Demand signal — every submission counts as 1.0 request for
         // the job's primary model. DemandTracker subscribes to
         // DemandUpdated and rolls it into its decay-weighted window;
@@ -121,6 +126,7 @@ void WorkQueue::cancel(const JobId& id) {
     std::vector<StageId> job_stage_ids;   // all of this job's minted ids → clear_stages
     std::vector<std::shared_ptr<Stage>> job_stages;   // → clear_input_cache
     bool job_was_present = false;
+    std::uint64_t attempt_id = 0;
     {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
@@ -135,8 +141,9 @@ void WorkQueue::cancel(const JobId& id) {
             if (cur == JobState::Done || cur == JobState::Failed || cur == JobState::Cancelled)
                 return;
         }
+        if (!it->second->set_state(JobState::Cancelled)) return;
         job_was_present = true;
-        it->second->set_state(JobState::Cancelled);
+        attempt_id = it->second->attempt_id();
         auto sit = stages_by_job_.find(id);
         if (sit != stages_by_job_.end()) {
             job_stage_ids = sit->second;   // copy: cleared on the StageBus after we drop mu_
@@ -173,45 +180,29 @@ void WorkQueue::cancel(const JobId& id) {
     // touch. A cancelled stage will never re-run, so the cache has no purpose.
     for (const auto& s : job_stages) if (s) s->clear_input_cache();
     if (bus && job_was_present) {
-        bus->publish(JobCancelled{id});
+        bus->publish(JobCancelled{id, attempt_id});
         for (const auto& sid : cascaded) {
             bus->publish(StageCancelled{sid, id});
         }
     }
 }
 
-bool WorkQueue::admit_stage_dag(const JobId& job_id,
+bool WorkQueue::admit_stage_dag(const Job& expected_attempt,
                                 std::vector<std::shared_ptr<Stage>> stages)
 {
     std::lock_guard lk(mu_);
-    // D#6: re-check the job's terminal state UNDER mu_ (cancel() also holds mu_, so this is race-free
-    // against it) — decompose() ran OUTSIDE the lock, so a bot cancel can have flipped the job to
-    // Cancelled in the meantime. Installing its stages + marking roots Ready here would run a cancelled
-    // job's DAG (and the caller's set_state(Running) would clobber Cancelled). Install nothing, signal
-    // the caller to skip the Running transition. cancel() already erased any stages_by_job_ index for it.
-    {
-        auto jit = jobs_.find(job_id);
-        if (jit != jobs_.end()) {
-            const JobState js = jit->second->state();
-            if (js == JobState::Cancelled || js == JobState::Failed || js == JobState::Done)
-                return false;
-        }
-    }
-    // POSITIONAL IDENTITY: a stage's index in `stages` IS its identity. Mint each id as
-    // job_id + "#" + index, then resolve every input/after OutputRef.producer_index → the producer's id.
-    // GENERATIONAL NAMESPACE. Positional ids alone are not unique across RE-admission:
-    // reap_stalled can fail a job whose stages are still executing (nothing interrupts
-    // the GpuRunner), the bot re-offers the same job_id, and re-decomposition would mint
-    // byte-identical ids ON TOP of the live records — wiping the Cancelled marker that
-    // the late-done guard in on_stage_complete depends on. The zombie's completion then
-    // lands on the FRESH record and stamps a stage Done that never ran (silently wrong or
-    // falsely-completed result). Bumping a per-job generation keeps every re-admission in
-    // its own id space, so the zombie resolves to its OWN (Cancelled) record and is
-    // correctly dropped. Generation 0 is byte-identical to the old format, so first
-    // admissions — the overwhelming majority — are unchanged on the wire and in logs.
+    const auto& job_id = expected_attempt.id();
+    auto jit = jobs_.find(job_id);
+    if (jit == jobs_.end() || jit->second.get() != &expected_attempt) return false;
+    const JobState js = jit->second->state();
+    if (js == JobState::Cancelled || js == JobState::Failed || js == JobState::Done)
+        return false;
+    // Position is the DAG-local identity. The immutable attempt ID prevents
+    // aliasing after retention cleanup erases admit_gen_: a cancelled runner
+    // may still finish long after its Job and stage records have been reaped.
     const std::uint32_t gen = admit_gen_[job_id]++;
-    const std::string id_prefix =
-        (gen == 0) ? job_id : (job_id + "~" + std::to_string(gen));
+    const std::string id_prefix = job_id + "~"
+        + std::to_string(expected_attempt.attempt_id()) + "." + std::to_string(gen);
     std::vector<StageId> index_to_id(stages.size());
     for (std::size_t i = 0; i < stages.size(); ++i) {
         index_to_id[i] = id_prefix + "#" + std::to_string(i);
@@ -244,6 +235,8 @@ bool WorkQueue::admit_stage_dag(const JobId& job_id,
         const auto& sid = s->id();
         StageBookkeeping bk;
         bk.stage = s;
+        bk.owner = jit->second;
+        bk.admission_generation = gen;
         stages_[sid] = std::move(bk);
         by_job.push_back(sid);
         // Pre-declare every output slot on the shared StageBus with
@@ -272,6 +265,22 @@ std::shared_ptr<Job> WorkQueue::get_job(const JobId& id) const {
     std::lock_guard lk(mu_);
     auto it = jobs_.find(id);
     return it == jobs_.end() ? nullptr : it->second;
+}
+
+std::shared_ptr<Job> WorkQueue::get_job_for_stage(const StageId& id) const {
+    std::lock_guard lk(mu_);
+    auto stage = stages_.find(id);
+    if (stage == stages_.end()) return nullptr;
+    auto owner = stage->second.owner.lock();
+    if (!owner) return nullptr;
+    auto current = jobs_.find(owner->id());
+    return current != jobs_.end() && current->second == owner ? owner : nullptr;
+}
+
+void WorkQueue::on_stage_job_complete(const StageId& id, JobResult result) {
+    // Retain the exact owner across the unlocked handoff. The completion door
+    // checks identity again under mu_, including replacement in this window.
+    if (auto owner = get_job_for_stage(id)) on_job_complete(*owner, std::move(result));
 }
 
 std::vector<std::shared_ptr<Job>> WorkQueue::list_jobs(
@@ -363,6 +372,9 @@ void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
         if (it == stages_.end()) return;
+        const auto owner = it->second.owner.lock();
+        const auto current = jobs_.find(it->second.stage->job_id());
+        if (!owner || current == jobs_.end() || current->second != owner) return;
         it->second.exec_gpu = gpu_index;   // record the GPU this stage runs on (consumer-locality)
         job_id = it->second.stage->job_id();
         op_tag = it->second.stage->op_tag();
@@ -390,12 +402,14 @@ int WorkQueue::job_running_exec_gpu(const JobId& job) const {
     return -1;
 }
 
-void WorkQueue::on_job_started(const JobId& id, int gpu_index) {
+void WorkQueue::on_job_started(const Job& expected_attempt, int gpu_index) {
+    const auto& id = expected_attempt.id();
     {
         std::lock_guard lk(mu_);
-        if (jobs_.find(id) == jobs_.end()) return;
+        auto it = jobs_.find(id);
+        if (it == jobs_.end() || it->second.get() != &expected_attempt) return;
     }
-    if (bus_) bus_->publish(JobAssigned{id, gpu_index});
+    if (bus_) bus_->publish(JobAssigned{id, gpu_index, expected_attempt.attempt_id()});
 }
 
 void WorkQueue::on_stage_complete(const StageId& id) {
@@ -405,6 +419,9 @@ void WorkQueue::on_stage_complete(const StageId& id) {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
         if (it == stages_.end()) return;
+        const auto owner = it->second.owner.lock();
+        const auto current = jobs_.find(it->second.stage->job_id());
+        if (!owner || current == jobs_.end() || current->second != owner) return;
         // LATE-DONE DROP (reap/cancel resurrection fix): a runner that was still executing when
         // reap_stalled (or cancel()/on_stage_failed's cascade) flipped this stage Cancelled/Failed —
         // and failed its DAG — may STILL report this stage Done afterwards. Both the reaper and this
@@ -453,6 +470,9 @@ bool WorkQueue::requeue_stage(const StageId& id) {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
         if (it == stages_.end()) return false;
+        const auto owner = it->second.owner.lock();
+        const auto current = jobs_.find(it->second.stage->job_id());
+        if (!owner || current == jobs_.end() || current->second != owner) return false;
         auto& st = *it->second.stage;
 
         // Never resurrect a stage the cancel / stall-watchdog / cascade path already
@@ -511,6 +531,7 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
     // full-resolution fp32 ESRGAN output).
     std::vector<std::shared_ptr<Stage>> job_stages;
     bool job_now_failed = false;
+    std::uint64_t attempt_id = 0;
     std::string err_copy;
     {
         std::lock_guard lk(mu_);
@@ -520,38 +541,16 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
         it->second.stage->set_state(StageState::Failed);
         job_id = it->second.stage->job_id();
 
-        // GENERATION FENCE, job-record edition. Stage ids are minted under a
-        // per-admission generation ("job#i" for gen 0, "job~G#i" after) exactly
-        // so a zombie from a prior run cannot alias the current run's stages —
-        // but the JOB record was left shared across generations, and that gap
-        // is a prod outage shape: a late stage-failure from generation G-1
-        // lands here AFTER the bot has re-claimed the same job_id and submit()
-        // installed a fresh Queued record for generation G. This function then
-        // (a) flipped that fresh record Failed, so admit_stage_dag refused the
-        // new DAG ("install nothing when terminal", D#6) and the job sat with
-        // no stages until the bot's 20 s orphan reconcile, and (b) CASCADED
-        // the failure onto generation G's freshly-minted stages and erased its
-        // decomposition index — killing the very run that was supposed to
-        // recover. Measured 2026-08-25: ~3% of all jobs eating a 20 s orphan
-        // cycle in steady state, and under a backlog flood (post-wedge
-        // restart, 13:55) nearly every re-queued job cycling repeatedly while
-        // users saw "Attempt 5 of 5" cancellations.
-        //
-        // The fence: a stage may terminalize the JOB, cascade, or drop the
-        // decomposition index ONLY if it belongs to the job's CURRENT
-        // generation. A stale stage still terminalizes ITSELF (its record, its
-        // state, its own retained inputs) and still publishes its StageFailed
-        // so lane bookkeeping releases — it just cannot reach across into a
-        // generation it does not own. Parsing the id is the honest source: the
-        // generation IS the id's namespace, admit_gen_ holds current+1.
-        std::uint32_t stage_gen = 0;
-        if (id.size() > job_id.size() && id[job_id.size()] == '~')
-            stage_gen = static_cast<std::uint32_t>(
-                std::strtoul(id.c_str() + job_id.size() + 1, nullptr, 10));
+        // A stage can affect only the immutable owner and admission that
+        // created it. Its ID is never recycled after metadata retention.
+        const auto stage_gen = it->second.admission_generation;
         std::uint32_t cur_gen = 0;
         if (auto g = admit_gen_.find(job_id); g != admit_gen_.end() && g->second > 0)
             cur_gen = g->second - 1;
-        const bool stale_gen = stage_gen < cur_gen;
+        const auto owner = it->second.owner.lock();
+        const auto current = jobs_.find(job_id);
+        const bool stale_gen = stage_gen < cur_gen || !owner
+            || current == jobs_.end() || current->second != owner;
         if (stale_gen) {
             spdlog::warn("[gen-fence] stale stage {} (generation {}) failed after "
                          "job {} was re-admitted at generation {} — terminalizing "
@@ -598,6 +597,7 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
                 j->second->set_state(JobState::Failed);
                 err_copy = j->second->error_message();
                 job_now_failed = true;
+                attempt_id = j->second->attempt_id();
                 // B2: drop this job's decomposition INDEX (mirroring cancel()/reap_terminal) so a later
                 // re-submit of the SAME job_id re-decomposes cleanly. Without it, jobs_needing_
                 // decomposition() skips the re-claimed (fresh Queued) job because the stale index still
@@ -639,7 +639,7 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
         }
         if (job_now_failed) {
             const ErrorClass ec = classify_error(err_copy);
-            bus->publish(JobFailed{job_id, std::move(err_copy), ec});
+            bus->publish(JobFailed{job_id, std::move(err_copy), ec, attempt_id});
         }
     }
 }
@@ -683,7 +683,8 @@ const char* rtt_family_name(const Job& j) {
 
 }  // namespace
 
-void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
+void WorkQueue::on_job_complete(const Job& expected_attempt, JobResult result) {
+    const auto& id = expected_attempt.id();
     std::size_t result_bytes = 0;
     EventBus* bus = nullptr;
     bool became_done = false;
@@ -710,14 +711,12 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
     {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
-        if (it == jobs_.end()) return;
-        // Idempotent only against a RACING terminal (a GpuOffline cancel/fail
-        // that already marked this job Failed/Cancelled) — do NOT skip on Done.
-        // Atomic jobs (upscale/bgremove/tag/caption — job.cpp run()) SELF-FINALISE
-        // to Done inside run() before the runner calls on_job_complete, so a
-        // "skip if already Done" guard would suppress the JobDone publish and the
-        // result would never reach the client (the ops ran but hung). Done here is
-        // the normal completion and MUST publish; set_state is idempotent.
+        if (it == jobs_.end() || it->second.get() != &expected_attempt) return;
+        // WorkQueue publishes queued atomic results only after run returns.
+        // An already-completed attempt keeps its current delivery version: a
+        // REST reader may have acknowledged it, or reclaim may have renewed
+        // it. A repeated callback must not reinstall bytes or invalidate tokens.
+        if (it->second->state() == JobState::Done) return;
         if (it->second->state() != JobState::Failed
             && it->second->state() != JobState::Cancelled) {
             it->second->set_result(std::move(result));
@@ -811,6 +810,7 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
     }
     if (bus && became_done) {
         JobDone done{id, result_bytes};
+        done.attempt_id = expected_attempt.attempt_id();
         if (rtt_log) {   // measured above — carry the queue/exec split onto the terminal job_event
             done.queue_ms = rtt_queue_ms;
             done.exec_ms  = rtt_exec_ms;
@@ -819,7 +819,8 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
     }
 }
 
-void WorkQueue::on_job_failed(const JobId& id, std::string error) {
+void WorkQueue::on_job_failed(const Job& expected_attempt, std::string error) {
+    const auto& id = expected_attempt.id();
     std::string err_copy;
     EventBus* bus = nullptr;
     foxburrow::StageBus* sb = nullptr;
@@ -829,7 +830,7 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
     {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
-        if (it == jobs_.end()) return;
+        if (it == jobs_.end() || it->second.get() != &expected_attempt) return;
         // Terminal-idempotent at BOTH the state set AND the publish: do not
         // overwrite an already-terminal job (a late GpuOffline must not flip a
         // completed/cancelled job to Failed) and only publish JobFailed when
@@ -838,8 +839,8 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
         if (it->second->state() != JobState::Failed
             && it->second->state() != JobState::Done
             && it->second->state() != JobState::Cancelled) {
+            if (!it->second->set_state(JobState::Failed)) return;
             it->second->set_error(error);
-            it->second->set_state(JobState::Failed);
             became_failed = true;
             auto sit = stages_by_job_.find(id);
             if (sit != stages_by_job_.end()) {
@@ -891,27 +892,22 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
     for (const auto& s : job_stages) if (s) s->clear_input_cache();
     if (bus && became_failed) {
         const ErrorClass ec = classify_error(err_copy);
-        bus->publish(JobFailed{id, std::move(err_copy), ec});
+        bus->publish(JobFailed{id, std::move(err_copy), ec, expected_attempt.attempt_id()});
     }
 }
 
-bool WorkQueue::release_result(const JobId& id) {
+bool WorkQueue::release_result(const JobId& id, std::uint64_t expected_revision) {
     EventBus* bus = nullptr;
-    bool existed = false;
+    std::uint64_t attempt_id = 0;
     {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
-        if (it == jobs_.end()) return false;
-        existed = true;
-        JobResult empty;
-        // Preserve content_type so a later /result poll sees something
-        // semantically correct (or 410 Gone via empty bytes check).
-        empty.content_type = it->second->result_meta().content_type;
-        it->second->set_result(std::move(empty));
+        if (it == jobs_.end() || !it->second->release_result(expected_revision)) return false;
+        attempt_id = it->second->attempt_id();
         bus = bus_;
     }
-    if (bus && existed) bus->publish(ResultReleased{id});
-    return existed;
+    if (bus) bus->publish(ResultReleased{id, attempt_id});
+    return true;
 }
 
 std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
@@ -945,8 +941,7 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
                 drained.push_back(std::move(sit->second));
                 stages_by_job_.erase(sit);
             }
-            admit_gen_.erase(it->first);   // job fully swept — its old stage ids are gone,
-                                           // so a future re-submit may restart at gen 0
+            admit_gen_.erase(it->first);   // a retry has a distinct immutable attempt namespace
             it = jobs_.erase(it);
             ++reaped;
         }
@@ -972,7 +967,8 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
         if (!orphan_sids.empty()) drained.push_back(std::move(orphan_sids));
     }
     // Drain the shared StageBus outside our lock (StageBus has its own).
-    // Safe: a job terminal for >= ttl has no Stage still publishing/taking.
+    // A late runner keeps its unique retired stage ID; clearing those slots
+    // cannot clear a retry's slots, and later publication to them is discarded.
     if (sb) {
         for (const auto& sids : drained) sb->clear_stages(sids);
     }
@@ -993,6 +989,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
     if (deadline <= std::chrono::seconds::zero()) return 0;
     struct Reaped {
         JobId                id;
+        std::uint64_t        attempt_id = 0;
         std::string          error;
         std::vector<StageId> stages;     // ids to clear_stages + StageCancel
         // …and the Stage objects, to release their take_or_cached input caches.
@@ -1131,6 +1128,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
 
             Reaped r;
             r.id    = id;
+            r.attempt_id = job->attempt_id();
             // Three DISTINCT states, said distinctly. `running_op` is empty both
             // when no stage ever started AND when the newest one has finished —
             // so reporting "no stage ever started" off that flag alone stamped
@@ -1145,6 +1143,9 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                                 + "s of admission")
                          : "stage '" + running_op + "' has been running > "
                            + std::to_string(effective.count()) + "s");
+            // Atomic runners can finish outside mu_. If their terminal won,
+            // do not cascade or publish a watchdog failure for completed work.
+            if (!job->set_state(JobState::Failed)) continue;
             // Cascade-cancel its not-yet-terminal Stages (mirrors cancel()).
             auto sit = stages_by_job_.find(id);
             if (sit != stages_by_job_.end()) {
@@ -1167,7 +1168,6 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                 r.stages = sit->second;   // copy: needed after we drop the lock
             }
             job->set_error(r.error);
-            job->set_state(JobState::Failed);     // stamps completed_at → reap_terminal cleans it later
             reaped.push_back(std::move(r));
         }
         // Release the decomposition index for every job just failed here. The terminal
@@ -1191,7 +1191,7 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
     if (bus) {
         for (auto& r : reaped) {
             const ErrorClass ec = classify_error(r.error);
-            bus->publish(JobFailed{r.id, r.error, ec});
+            bus->publish(JobFailed{r.id, r.error, ec, r.attempt_id});
             for (const auto& sid : r.stages) {
                 bus->publish(StageCancelled{sid, r.id});
             }

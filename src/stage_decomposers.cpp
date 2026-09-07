@@ -47,13 +47,11 @@ inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g)
     return g.params();
 }
 
-// Pull the GenerateJob shared_ptr off the WorkQueue. Stages don't hold
-// a direct ref to the Job to avoid a circular shared_ptr cycle — the
-// Job owns the Stages indirectly through stages_by_job_, and each
-// Stage looks the Job up by id.
+// Resolve the attempt bound at DAG admission. A stale stage must never read
+// parameters or publish output through a new job that reused the public ID.
 std::shared_ptr<GenerateJob> generate_job_for(const Stage& s)
 {
-    auto job = WorkQueue::instance().get_job(s.job_id());
+    auto job = WorkQueue::instance().get_job_for_stage(s.id());
     if (!job) {
         throw std::runtime_error(
             std::string("stage ") + s.id() +
@@ -401,24 +399,27 @@ public:
 
     // First stage in the chain creates; subsequent stages move state in
     // and out without holding the mu across long compute.
-    std::shared_ptr<SdxlBaseContext> get_or_create(const JobId& jid) {
+    std::shared_ptr<SdxlBaseContext> get_or_create(const std::shared_ptr<Job>& job) {
         std::lock_guard lk(mu_);
-        auto& slot = ctxs_[jid];
+        const auto state = job->state();
+        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
+            throw std::runtime_error("SDXL context requested by terminal attempt " + job->id());
+        auto& slot = ctxs_[job->attempt_id()];
         if (!slot) slot = std::make_shared<SdxlBaseContext>();
         return slot;
     }
-    std::shared_ptr<SdxlBaseContext> get(const JobId& jid) {
+    std::shared_ptr<SdxlBaseContext> get(std::uint64_t attempt_id) {
         std::lock_guard lk(mu_);
-        auto it = ctxs_.find(jid);
+        auto it = ctxs_.find(attempt_id);
         return it == ctxs_.end() ? nullptr : it->second;
     }
-    void release(const JobId& jid) {
+    void release(std::uint64_t attempt_id) {
         std::lock_guard lk(mu_);
-        ctxs_.erase(jid);
+        ctxs_.erase(attempt_id);
     }
 private:
     std::mutex mu_;
-    std::unordered_map<JobId, std::shared_ptr<SdxlBaseContext>> ctxs_;
+    std::unordered_map<std::uint64_t, std::shared_ptr<SdxlBaseContext>> ctxs_;
 };
 
 constexpr int kSlotSdxlPrompts   = 0;
@@ -518,7 +519,7 @@ public:
     // Nothing here is consumed. run() takes NO StageBus argument by name — it
     // never calls take() or publish() — and the stage declares no data input,
     // only a control `after` edge, which consumes nothing. Its one side effect
-    // is writing ctx->encoded into SdxlBaseContextRegistry keyed by job_id, and
+    // is writing ctx->encoded into SdxlBaseContextRegistry keyed by immutable attempt_id, and
     // re-encoding the same prompt from the same request is idempotent, so a
     // second attempt rewrites an identical value.
     //
@@ -540,7 +541,7 @@ public:
         // emptyCache before returning so the next-stage UNet load
         // on the same GPU isn't blocked.
         auto ctx = SdxlBaseContextRegistry::instance()
-                       .get_or_create(job_id());
+                       .get_or_create(generate_job_for(*this));
         try {
             ctx->encoded = pipe->encode_prompts_only(req);
         } catch (const NonFiniteConditioning&) {
@@ -637,7 +638,7 @@ public:
         // Reuse the prompts SdxlTextEncodeStage produced (CPU tensors; .to(device) inside the pipeline).
         // Empty encoded → regional / CLIP-LoRA path re-encodes locally.
         auto ctx = SdxlBaseContextRegistry::instance()
-                       .get_or_create(job_id());
+                       .get_or_create(generate_job_for(*this));
         const SDXLPipeline::EncodedPrompts* pre =
             ctx->encoded.pos_sequence.defined() ? &ctx->encoded : nullptr;
         try {
@@ -718,7 +719,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         (void)take_or_cached(bus, 0, torch::kCPU);
-        auto ctx = SdxlBaseContextRegistry::instance().get(job_id());
+        auto ctx = SdxlBaseContextRegistry::instance().get(generate_job_for(*this)->attempt_id());
         if (!ctx || !ctx->produced) {
             throw std::runtime_error(
                 "sdxl_vae_decode_final: no context for job " + job_id());
@@ -860,7 +861,7 @@ public:
         // Still publish a marker tensor so the StageBus dependency
         // chain wakes the next stage.
         auto ctx = SdxlBaseContextRegistry::instance()
-                       .get_or_create(job_id());
+                       .get_or_create(generate_job_for(*this));
         ctx->hires_upscaled = up;
         bus.publish(id(), kSlotImageBytes,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
@@ -914,7 +915,7 @@ public:
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto ctx = SdxlBaseContextRegistry::instance()
-                       .get_or_create(job_id());
+                       .get_or_create(generate_job_for(*this));
         // Pull upscaled image from upstream Esrgan stage's ctx slot.
         // Hand over the base TextEncode's prompts exactly as SdxlDenoiseStage
         // does: this phase never reads the conditioning, and without `pre`
@@ -982,7 +983,7 @@ public:
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         (void)take_or_cached(bus, 0, torch::kCPU);
-        auto ctx = SdxlBaseContextRegistry::instance().get_or_create(job_id());
+        auto ctx = SdxlBaseContextRegistry::instance().get_or_create(generate_job_for(*this));
         if (!ctx->x_final.defined()) {
             throw std::runtime_error(
                 "sdxl_hires_latent: base denoise produced no latent");
@@ -1043,9 +1044,9 @@ public:
         r.bytes = foxburrow::encode_png_rgb(
             img.width, img.height,
             std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        WorkQueue::instance().on_job_complete(*gj, std::move(r));
         // Release any cached per-job state from the four-stage chain.
-        SdxlBaseContextRegistry::instance().release(job_id());
+        SdxlBaseContextRegistry::instance().release(gj->attempt_id());
         set_state(StageState::Done);
     }
 };
@@ -1446,7 +1447,7 @@ public:
         r.bytes = foxburrow::encode_png_rgb(
             img.width, img.height,
             std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        WorkQueue::instance().on_job_complete(*gj, std::move(r));
         set_state(StageState::Done);
     }
 };
@@ -1683,7 +1684,7 @@ public:
         r.bytes = foxburrow::encode_png_rgb(
             img.width, img.height,
             std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        WorkQueue::instance().on_job_complete(*gj, std::move(r));
         set_state(StageState::Done);
     }
 };
@@ -1939,7 +1940,7 @@ public:
         r.bytes = foxburrow::encode_png_rgb(
             img.width, img.height,
             std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        WorkQueue::instance().on_job_complete(*gj, std::move(r));
         set_state(StageState::Done);
     }
 };
@@ -2808,7 +2809,7 @@ public:
         JobResult r;
         r.content_type = "video/mp4";
         r.bytes = pipe->stage_encode_video(req, geo_, clip);
-        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        WorkQueue::instance().on_job_complete(*gj, std::move(r));
         set_state(StageState::Done);
     }
 private:
@@ -2933,7 +2934,7 @@ public:
         // the encoder THIS job named -- see h3_text_resident_bytes.
         // Look the job up directly: generate_job_for THROWS when the parent has
         // left the queue, and a cost query must not throw into the scheduler.
-        auto gj = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job(job_id()));
+        auto gj = std::dynamic_pointer_cast<GenerateJob>(WorkQueue::instance().get_job_for_stage(id()));
         return foxburrow::h3_text_resident_bytes(
             g.device(), gj ? params_copy_for(*gj).text_encoder_override : std::string());
     }
@@ -3298,7 +3299,7 @@ public:
         JobResult r;
         r.content_type = "video/mp4";
         r.bytes = pipe->stage_encode_video(req, geo_, clip, wave);
-        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        WorkQueue::instance().on_job_complete(*gj, std::move(r));
         set_state(StageState::Done);
     }
 private:
@@ -3363,11 +3364,11 @@ void register_all_stage_decomposers() {
     reg.register_pipeline(std::make_shared<MinimaxH3StageDecomposer>());
 }
 
-void sdxl_release_base_context(const JobId& jid) {
+void sdxl_release_base_context(std::uint64_t attempt_id) {
     // SdxlBaseContextRegistry has internal linkage (anon namespace above)
     // but is visible here in the same TU. release() no-ops on missing ids,
     // so calling this on every terminal path (incl. non-SDXL jobs) is safe.
-    SdxlBaseContextRegistry::instance().release(jid);
+    SdxlBaseContextRegistry::instance().release(attempt_id);
 }
 
 }  // namespace foxburrow

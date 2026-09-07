@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -86,6 +87,7 @@ struct JobResult {
     // jobs' FinalizeStage writes here. Empty until Done.
     std::vector<std::uint8_t> bytes;
     std::string               content_type;   // "image/png", "application/json"
+    std::uint64_t             revision = 0;   // process-unique delivery version of stored nonempty bytes
 };
 
 struct JobTimings {
@@ -110,6 +112,7 @@ public:
 
     // Identity
     const JobId&     id()           const { return id_; }
+    std::uint64_t    attempt_id()   const { return attempt_id_; }
     JobKind          kind()         const { return kind_; }
     SchedulingClass  sched_class()  const { return sched_class_; }
 
@@ -126,7 +129,7 @@ public:
     // Cost (true value; for composite jobs derived from the DAG).
     virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;
 
-    // State (atomic atomic — observable from any thread).
+    // State is observable atomically; transitions and timing snapshots share mu_.
     JobState         state()        const { return state_.load(std::memory_order_acquire); }
     // Returns true if the transition was applied (or is an idempotent no-op onto the same state),
     // false if REFUSED because the job is already terminal (Cancelled/Failed/Done) — a terminal state
@@ -162,14 +165,12 @@ public:
     void             release_pin()       { home_gpu_ = -1; pin_firmed_ = false; }
     std::uint64_t    arm_gen()     const { return arm_gen_; }
     void             bump_arm_gen()      { ++arm_gen_; }
-    const JobTimings& timings()      const { return timings_; }
+    JobTimings       timings()      const;
     // SLA wait anchor: the bot sends queued_ms_ago (ms since the job entered its queue, preserved across
     // reclaims). Back-date enqueued_at off submitted_at so the scheduler's wait grows from the ORIGINAL
     // queue time across every reclaim, instead of resetting on each per-claim submit. Negative/garbage
     // clamps to "no wait" (enqueued_at == submitted_at).
-    void set_enqueued_ms_ago(std::int64_t ms) {
-        timings_.enqueued_at = timings_.submitted_at - std::chrono::milliseconds(ms < 0 ? 0 : ms);
-    }
+    void set_enqueued_ms_ago(std::int64_t ms);
 
     // HOST-CACHE HOLDS. A job keeps the pool's OWN handle (the SdxlCheckpointModel
     // master, never the inner Checkpoint pointer) to every checkpoint bag it
@@ -209,6 +210,11 @@ public:
     // result_meta(), which avoids copying the payload at all.
     JobResult        result()       const;
     void             set_result(JobResult r);
+    // Promise another delivery of cached Done bytes. A previous delivery's
+    // acknowledgement must not release this newly promised version.
+    bool             renew_result_revision();
+    // Release only the acknowledged delivery version of a completed job.
+    bool             release_result(std::uint64_t expected_revision);
 
     // Payload-free description of the result, taken under the same lock.
     // Used by listing endpoints that report content type and size for every
@@ -216,6 +222,7 @@ public:
     struct ResultMeta {
         std::string content_type;
         std::size_t size = 0;
+        std::uint64_t revision = 0;
     };
     ResultMeta       result_meta()  const;
 
@@ -228,6 +235,7 @@ public:
 
 private:
     JobId             id_;
+    const std::uint64_t attempt_id_;
     JobKind           kind_;
     SchedulingClass   sched_class_;
     std::atomic<JobState> state_{JobState::Queued};
@@ -242,7 +250,7 @@ private:
     std::string           error_;
     JobResult             result_;
     std::vector<std::shared_ptr<void>> holds_;   // host-cache holds, see add_hold
-    mutable std::mutex    mu_;   // protects error_ + result_ + holds_
+    mutable std::mutex    mu_;   // protects transitions + timings_ + error_ + result_ + holds_
     // Move the holds out under mu_ and drop them after — a multi-GiB host free
     // (when the pool has already forgotten the entry) must not run under mu_.
     void release_holds_();

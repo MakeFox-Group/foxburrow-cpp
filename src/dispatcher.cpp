@@ -1591,17 +1591,29 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
 }
 
 namespace {
-// Attach a pool handle to the job as a lifetime hold. A null/unknown job (already
-// reaped, or a path with no job — the warmer's own reads) just drops the handle.
-void hold_for_job(const std::string& job_id, const std::shared_ptr<ModelBase>& master) {
-    if (job_id.empty() || !master) return;
-    if (auto pj = WorkQueue::instance().get_job(job_id)) pj->add_hold(master);
+// Resolve once, BEFORE any disk read or bake. Stage callers must match their
+// immutable execution owner. Legacy callers outside an execution context keep
+// the public API's current-job semantics, but retain that exact object across
+// the operation instead of looking the reusable ID up after the work finishes.
+std::shared_ptr<Job> hold_owner_for(const std::string& job_id) {
+    if (job_id.empty()) return nullptr;
+    const auto context_job = stage_load_job_id();
+    const auto attempt = stage_load_attempt_id();
+    if (!context_job.empty() && (context_job != job_id || attempt == 0)) return nullptr;
+    auto job = WorkQueue::instance().get_job(job_id);
+    if (job && attempt != 0 && job->attempt_id() != attempt) return nullptr;
+    return job;
+}
+
+// A cancelled owner rejects late holds itself. Neither operation can attach to
+// or release a replacement job's working set after same-ID resubmission.
+void hold_for_job(const std::shared_ptr<Job>& job, const std::shared_ptr<ModelBase>& master) {
+    if (job && master) job->add_hold(master);
 }
 // Release one of a job's holds early (Job::drop_hold): the bag is no longer in
 // the job's working set and keeping it held only pins host bytes.
-void drop_hold_for_job(const std::string& job_id, const std::shared_ptr<ModelBase>& master) {
-    if (job_id.empty() || !master) return;
-    if (auto pj = WorkQueue::instance().get_job(job_id)) pj->drop_hold(master);
+void drop_hold_for_job(const std::shared_ptr<Job>& job, const std::shared_ptr<ModelBase>& master) {
+    if (job && master) job->drop_hold(master);
 }
 }  // namespace
 
@@ -1611,6 +1623,7 @@ void drop_hold_for_job(const std::string& job_id, const std::shared_ptr<ModelBas
 // touch any GPU — text_encode's prepare later hits the warm variant. No-op for non-SDXL / no-LoRA jobs.
 void Dispatcher::bake_loras_for(GenerateParams& req, const std::string& job_id)
 {
+    const auto holder = hold_owner_for(job_id);
     std::string model_name = req.model;
     if (model_name.empty()) {
         auto names = registry_->checkpoint_names();
@@ -1659,7 +1672,7 @@ void Dispatcher::bake_loras_for(GenerateParams& req, const std::string& job_id)
     // 0.10 and was otherwise the first thing out of the pool between this prep and text_encode.
     std::shared_ptr<ModelBase> master;
     (void)bake_sdxl_variant(base_path, clean_loader, stack, req.loras, torch::kCPU, &master);
-    hold_for_job(job_id, master);
+    hold_for_job(holder, master);
     // The CLEAN bag's hold (taken by the load prep / claim probe) existed to carry the bag from the
     // disk read to THIS bake. From here text_encode and denoise bind the BAKED variant only —
     // bake_loras_into_weights shares just the VAE with the clean bag, the UNet/CLIPs are fresh
@@ -1673,12 +1686,13 @@ void Dispatcher::bake_loras_for(GenerateParams& req, const std::string& job_id)
     if (master && ModelCache::initialised()) {
         const ContentKey clean_key = sdxl_checkpoint_pool_key(ModelFamily::SDXL, base_path, "");
         if (auto clean = ModelCache::system().pool_for(clean_key.type()).get(clean_key))
-            drop_hold_for_job(job_id, clean);
+            drop_hold_for_job(holder, clean);
     }
 }
 
 void Dispatcher::load_checkpoint_for(GenerateParams& req, const std::string& job_id)
 {
+    const auto holder = hold_owner_for(job_id);
     std::string model_name = req.model;
     if (model_name.empty()) {
         auto names = registry_->checkpoint_names();
@@ -1711,7 +1725,7 @@ void Dispatcher::load_checkpoint_for(GenerateParams& req, const std::string& job
     // to terminal — "the cache holds it" was the assumption that failed under thrash: with only the
     // pool's reference the bag's use_count was 1 and it was evicted between this prep and text_encode
     // (sucrose: 0.71 in-lane re-reads per job, 14.5 GPU-h/day of the 5090 on disk).
-    hold_for_job(job_id, load_checkpoint_pooled_master(ModelFamily::SDXL, base_path,
+    hold_for_job(holder, load_checkpoint_pooled_master(ModelFamily::SDXL, base_path,
                                                        /*bake_sig=*/"", clean_loader));
 }
 
@@ -1786,6 +1800,7 @@ void Dispatcher::wire_pool_eviction() {
 Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                                                     GenerateParams& req)
 {
+    const auto holder = hold_owner_for(stage_load_job_id());
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
         throw std::out_of_range("prepare_pipeline_for_generate: worker_index out of range");
     }
@@ -2066,7 +2081,6 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         // prep, an old bot's accepted-cold claim, an emergency_release). The
         // hold is idempotent with the prep's, and it is what keeps the bag from
         // being re-read between THIS stage and the next one.
-        const std::string holder = stage_load_job_id();
         auto clean_master = [&]() -> std::shared_ptr<const SDXLCheckpoint> {
             auto m = load_checkpoint_pooled_master(ModelFamily::SDXL, base_path,
                                                    /*bake_sig=*/"", clean_loader);

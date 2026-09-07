@@ -31,6 +31,8 @@ namespace foxburrow {
 // published).
 struct StageBookkeeping {
     std::shared_ptr<Stage> stage;
+    std::weak_ptr<Job> owner;   // immutable attempt that admitted this stage
+    std::uint32_t admission_generation = 0;
     // Counts of outputs (slot → published count). When a downstream
     // input's referenced slot has count > 0, the input is satisfied.
     std::unordered_map<int, int> published;
@@ -75,14 +77,15 @@ public:
     void cancel(const JobId& id);
 
     // ------- Stage admission (called by StageDecomposer::decompose) -------
-    // Returns false WITHOUT installing anything if the job went terminal (a cancel landed during the
-    // out-of-lock decompose() that precedes this call) — the caller then skips set_state(Running) so a
-    // cancelled composite is never resurrected + its stages never run (D#6). Returns true on success.
-    bool admit_stage_dag(const JobId& job_id,
+    // Returns false without installing anything if the exact attempt went
+    // terminal or was replaced while decompose ran outside the queue lock.
+    bool admit_stage_dag(const Job& expected_attempt,
                          std::vector<std::shared_ptr<Stage>> stages);
 
     // ------- Lookups -------
     std::shared_ptr<Job>   get_job(const JobId& id) const;
+    // Resolve the admitted owner, never a replacement with the same public ID.
+    std::shared_ptr<Job>   get_job_for_stage(const StageId& id) const;
     int                    stage_exec_gpu(const StageId& id) const;  // GPU a stage ran on; -1 if unknown
     // The lane a job's currently-RUNNING stage executes on; -1 when none is
     // running (between stages, pooled, not started). The torch victim filter
@@ -107,7 +110,7 @@ public:
     // Runner calls this just before invoking Stage::run so the
     // StageStarted catalog event fires with the actual execution GPU.
     void on_stage_started(const StageId& id, int gpu_index);
-    void on_job_started(const JobId& id, int gpu_index);
+    void on_job_started(const Job& expected_attempt, int gpu_index);
 
     // Called by the runner after Stage::run completes successfully.
     // Marks the stage Done, increments published counts for its
@@ -135,20 +138,22 @@ public:
 
     // Called by the runner after Job::run completes (atomic jobs) or
     // by the FinalizeStage's promotion path (composite jobs). Sets
-    // result + state and emits JobDone.
-    void on_job_complete(const JobId& id, JobResult result);
-    void on_job_failed(const JobId& id, std::string error);
+    // result + state and emits JobDone. Every callback must retain the original
+    // Job; reusable public IDs alone cannot authorize an asynchronous write.
+    void on_job_complete(const Job& expected_attempt, JobResult result);
+    void on_job_failed(const Job& expected_attempt, std::string error);
+    void on_stage_job_complete(const StageId& id, JobResult result);
 
     // Bot/REST acknowledges receipt of the result body. The daemon
     // frees `result.bytes` immediately (metadata stays for metadata_ttl
-    // so polling /jobs/<id> still works). Idempotent. Returns true iff
-    // the job existed.
-    bool release_result(const JobId& id);
+    // so polling /jobs/<id> still works). Returns true only when the exact
+    // completed result version was still present and was released.
+    bool release_result(const JobId& id, std::uint64_t expected_revision);
 
     // Reclaim terminal jobs (Done/Failed/Cancelled) whose completion is
     // older than `ttl`: erase the Job + its Stage bookkeeping from all
-    // three maps and drain the matching StageBus slots. A job terminal for
-    // >= ttl has no Stage still executing, so this is race-free. Driven
+    // three maps and drain the matching StageBus slots. Old runners may still
+    // finish after reaping; immutable stage IDs keep their callbacks stale. Driven
     // periodically by the SchedulerDriver. Returns the number of jobs
     // reaped. ttl <= 0 disables reaping (no-op). Without this the maps grow
     // once per request for the process lifetime.
@@ -249,11 +254,9 @@ private:
     std::unordered_map<StageId, StageBookkeeping>   stages_;
     // job_id → stage_ids in that job (for cascade-fail + cleanup)
     std::unordered_map<JobId, std::vector<StageId>> stages_by_job_;
-    // Per-job ADMISSION GENERATION. Bumped on every admit_stage_dag for a job_id so a
-    // re-admission mints stage ids in its own namespace and can never alias the live
-    // stages of a prior run (see admit_stage_dag). Generation 0 reproduces the original
-    // `job_id#i` format exactly. Erased with the job in reap_terminal — by then the old
-    // stage records are gone, so restarting at 0 cannot alias anything.
+    // Local admission generation distinguishes repeated DAG admissions. The
+    // immutable Job attempt ID is also embedded in every stage ID, so erasing
+    // this bounded bookkeeping at reap cannot alias a still-running old stage.
     std::unordered_map<JobId, std::uint32_t> admit_gen_;
 
     EventBus*               bus_       = nullptr;

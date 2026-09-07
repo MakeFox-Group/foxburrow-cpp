@@ -159,7 +159,7 @@ private:
     bool map_fresh_locked_() const;
     void prune_hints_locked_();
     void pump_once_(SchedulerDriver* drv);
-    void run_warm_(ModelEntry entry, std::string reason);
+    void run_warm_(ModelEntry entry, std::string reason, SchedulerDriver& driver);
     void queue_front_(const std::string& stem, const std::string& reason);
 
     Dispatcher& disp_;

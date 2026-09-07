@@ -362,11 +362,13 @@ struct LookaheadUpdated {
 struct JobSubmitted {
     std::string job_id;
     int         kind;          // JobKind
+    std::uint64_t attempt_id = 0;   // immutable local Job identity, not its reusable public ID
 };
 
 struct JobAssigned {
     std::string job_id;
     int         gpu_index;
+    std::uint64_t attempt_id = 0;   // immutable local Job identity, not its reusable public ID
 };
 
 struct JobDone {
@@ -377,17 +379,20 @@ struct JobDone {
     // reconnect-replay publish, which has no timings in hand) — omitted from the wire then.
     double queue_ms = -1.0;
     double exec_ms  = -1.0;
+    std::uint64_t attempt_id = 0;   // immutable local Job identity, not its reusable public ID
 };
 
 struct JobFailed {
     std::string job_id;
     std::string error;
     ErrorClass  error_class = ErrorClass::Unknown;
+    std::uint64_t attempt_id = 0;   // immutable local Job identity, not its reusable public ID
 };
 
 // User-initiated cancel between submission and the first Stage placing.
 struct JobCancelled {
     std::string job_id;
+    std::uint64_t attempt_id = 0;   // immutable local Job identity, not its reusable public ID
 };
 
 // Bot acknowledged receipt of a Job's result bytes (or the REST DELETE
@@ -395,6 +400,7 @@ struct JobCancelled {
 // metadata stays for the configured ttl.
 struct ResultReleased {
     std::string job_id;
+    std::uint64_t attempt_id = 0;   // immutable local Job identity, not its reusable public ID
 };
 
 struct StageReady {
@@ -411,7 +417,7 @@ struct StageAssigned {
 // §S.2 stage-pool-exec events. The driver publishes these from run_stage_pool_tick; the
 // credit-grant builder + bot-CLAIM reconcile (sibling units) subscribe. JobAssigned/StageAssigned
 // stay published too (the status/result consumers still read those).
-struct JobAccepted    { std::string job_id; int home_gpu; };
+struct JobAccepted    { std::string job_id; int home_gpu; std::uint64_t attempt_id = 0; };
 struct StageClaimed   { std::string stage_id; std::string job_id; int gpu_index; std::uint64_t attempt_epoch; };
 struct StageWithdrawn { std::string stage_id; std::string job_id; };
 struct TailDrainReady { std::string component_group; int home_gpu; };
@@ -435,6 +441,7 @@ struct ComponentLoadStarted {
     std::string job_id;
     int         gpu_index;
     StageKind   kind;    // LOAD_* — the live "loading <component>" label is derived from this
+    std::uint64_t attempt_id = 0;
 };
 
 // One completed, pure-compute timing record — emitted for every finished stage AND every component

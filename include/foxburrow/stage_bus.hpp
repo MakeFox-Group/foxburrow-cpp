@@ -40,13 +40,15 @@ void set_stage_bus_event_bus(EventBus* bus);
 // layer is itself job-agnostic). Nested loaders open a ComponentLoadScope, which shows "loading
 // <component>" live, records a LOAD_* timing row, and whose duration is subtracted from the parent
 // stage so the stage reports PURE compute. All are no-ops when no context is set.
-void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index);
+void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index, std::uint64_t attempt_id);
 void clear_stage_load_context();
 // The job the calling thread is running a stage for, "" outside a stage run. Lets a
 // job-agnostic path (prepare_pipeline_for_generate's checkpoint produce) attach a
 // job-lifetime hold to the master it just resolved without threading the id through
 // every signature between the stage and the pool.
 std::string stage_load_job_id();
+// Immutable owner of this execution context; zero outside a stage/job run.
+std::uint64_t stage_load_attempt_id();
 
 // UTC epoch milliseconds (system_clock). Wire format for queue_stages timestamps.
 std::int64_t now_utc_ms();

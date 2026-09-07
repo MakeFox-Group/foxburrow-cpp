@@ -396,6 +396,11 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
 PlacementDecision Scheduler::place(const Stage& stage,
                                    const std::set<int>& blocked_gpus,
                                    bool quiet) const {
+    auto job = WorkQueue::instance().get_job_for_stage(stage.id());
+    if (!job) return RejectReason{"stage owner is no longer current"};
+    const auto state = job->state();
+    if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
+        return RejectReason{"stage owner is terminal"};
     Schedulable s;
     s.quiet        = quiet;
     s.blocked_gpus = blocked_gpus;
@@ -413,15 +418,13 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // ?gpu=N query param sets pinned_gpu on the GenerateJob; for
     // composite Jobs, every Stage of that Job inherits the pin so
     // the whole DAG lands on a single GPU.
-    auto job = WorkQueue::instance().get_job(stage.job_id());
-    if (job) {
-        s.pinned_gpu = job->pinned_gpu();
-        // SLA wait: from enqueued_at (queue-entry, back-dated onto our clock), not per-claim submit —
-        // a stage of a re-claimed job inherits the parent's accumulated wait so Forcing escalates.
-        if (job->timings().enqueued_at.time_since_epoch().count() != 0)
-            s.wait_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - job->timings().enqueued_at).count();
-    }
+    // Retain the admitted owner across scoring; a same-ID retry cannot lend
+    // this stage its pin or SLA clock while placement is in progress.
+    s.pinned_gpu = job->pinned_gpu();
+    const auto enqueued_at = job->timings().enqueued_at;
+    if (enqueued_at.time_since_epoch().count() != 0)
+        s.wait_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - enqueued_at).count();
     if (Gpus::initialised() && Gpus::instance().lane_count() > 0) {
         s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance().card(0));
         s.vram_cost_for = [&stage](const Gpu& g) { return stage.expected_vram_cost(g); };

@@ -42,6 +42,13 @@ std::string lower_stem(std::string s) {
 // error class rather than looping on an ETA forever.
 constexpr auto kFailedHold = std::chrono::seconds(60);
 
+// A successful grant must survive every allocation/spawn failure on the pump
+// and must return to the same driver after a background read completes.
+struct WarmPermitGuard {
+    SchedulerDriver* driver;
+    ~WarmPermitGuard() { if (driver) driver->end_warm(); }
+};
+
 double ring_bytes_per_ms() {
     std::lock_guard lk(g_ring_mu);
     std::vector<double> rates;
@@ -555,6 +562,7 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
             // and walking the rest of the map would only repeat the same
             // decline at two stats per entry, every tick.
             if (!drv->try_begin_warm(job_origin)) return;
+            WarmPermitGuard permit{drv};
             bool retired = false;
             {
                 std::lock_guard lk(mu_);
@@ -586,17 +594,16 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
                 }
             }
             if (retired) {
-                // Give the permit back (outside mu_: end_warm wakes the driver
-                // under its own mutex) and try the next candidate.
-                drv->end_warm();
+                // The permit guard returns it outside mu_.
                 continue;
             }
-            ModelEntry e = *entry;
-            std::string reason = c.reason;
             try {
-                std::thread([this, e = std::move(e), reason = std::move(reason)]() mutable {
-                    run_warm_(std::move(e), std::move(reason));
+                ModelEntry e = *entry;
+                std::string reason = c.reason;
+                std::thread([this, drv, e = std::move(e), reason = std::move(reason)]() mutable {
+                    run_warm_(std::move(e), std::move(reason), *drv);
                 }).detach();
+                permit.driver = nullptr;   // the worker owns the granted permit
             } catch (const std::exception& ex) {
                 // No thread, no read: the permit and the in-flight mark must not
                 // outlive this failure. A leaked mark answers Loading to every
@@ -609,7 +616,6 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
                     inflight_.erase(entry->name);
                     failed_[entry->name] = std::chrono::steady_clock::now();
                 }
-                drv->end_warm();
                 spdlog::error("[host-warm] {} ({}): cannot start a read thread: {}",
                               entry->name, c.reason, ex.what());
                 return;
@@ -628,8 +634,8 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
     }
 }
 
-void HostWarmer::run_warm_(ModelEntry entry, std::string reason) {
-    auto* drv = scheduler_driver_instance();
+void HostWarmer::run_warm_(ModelEntry entry, std::string reason, SchedulerDriver& driver) {
+    WarmPermitGuard permit{&driver};
     const auto t0 = std::chrono::steady_clock::now();
     bool ok = false;
     try {
@@ -661,13 +667,12 @@ void HostWarmer::run_warm_(ModelEntry entry, std::string reason) {
                      entry.name, entry.size_bytes >> 20, ms,
                      ms > 0 ? (static_cast<double>(entry.size_bytes) / (1024.0 * 1024.0)) / (ms / 1000.0) : 0.0,
                      reason);
-    // Release the permit (wake first, then decrement — the drain in stop()
-    // gates on the counter). NOTHING after end_warm() touches this object, the
+    // Release the original granting driver's permit even if HTTP teardown
+    // cleared its global lookup. NOTHING after end_warm() touches this object, the
     // registry or the pool: once the counter drops, stop() may return and
     // teardown proceed while this detached thread is still running. The next
     // read is chained by the driver itself — end_warm()'s wake() re-ticks the
     // scheduler loop, and that tick pumps (SchedulerDriver::loop).
-    if (drv) drv->end_warm();
 }
 
 void HostWarmer::on_pool_insert(const ContentKey& k) {

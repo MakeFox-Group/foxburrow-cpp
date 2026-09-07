@@ -670,8 +670,14 @@ void SchedulerDriver::start() {
 }
 
 void SchedulerDriver::stop() {
-    stop_.store(true, std::memory_order_release);
-    wake();
+    {
+        // Serialize shutdown with granting background warm permits. A warm
+        // cannot pass the stop check and increment after the drain sees zero.
+        std::lock_guard lk(mu_);
+        stop_.store(true, std::memory_order_release);
+        wake_pending_.store(true, std::memory_order_release);
+        cv_.notify_all();
+    }
     if (thread_.joinable()) thread_.join();
     if (sub_job_submitted_) events_.unsubscribe(sub_job_submitted_);
     if (sub_stage_ready_)   events_.unsubscribe(sub_stage_ready_);
@@ -682,44 +688,26 @@ void SchedulerDriver::stop() {
     // callback before unsubscribe and run regardless of later detach).
     events_.flush();
     sub_job_submitted_ = sub_stage_ready_ = sub_gpu_ready_ = sub_gpu_online_ = 0;
-    // Drain the DETACHED CPU-prep threads (cold disk load / LoRA bake). They capture
-    // `this` and were never waited on, so a shutdown landing mid-prep left them running
-    // against a destroyed driver — a use-after-free on wake()/the in-flight counters.
-    // They are bounded (cpu_load_slots + cpu_bake_slots) and finite, so wait them out;
-    // cap the wait so a wedged prep can't block shutdown forever.
+    // Every prep owns a joinable thread. Never destroy its captured driver,
+    // stage bus, or runners merely because a disk read exceeded a deadline.
+    prep_tasks_.join();
     {
-        using namespace std::chrono;
-        const auto deadline = steady_clock::now() + seconds(30);
-        while (steady_clock::now() < deadline
-               && (load_in_flight_.load(std::memory_order_acquire) > 0
-                   || bake_in_flight_.load(std::memory_order_acquire) > 0
-                   || warm_in_flight_.load(std::memory_order_acquire) > 0)) {
-            std::this_thread::sleep_for(milliseconds(20));
-        }
-        const auto still = load_in_flight_.load(std::memory_order_acquire)
-                         + bake_in_flight_.load(std::memory_order_acquire)
-                         + warm_in_flight_.load(std::memory_order_acquire);
-        if (still > 0)
-            spdlog::warn("scheduler driver: {} CPU-prep thread(s) still running at "
-                         "shutdown after 30s — proceeding", still);
+        std::unique_lock lk(mu_);
+        cv_.wait(lk, [this] {
+            return warm_in_flight_.load(std::memory_order_acquire) == 0;
+        });
     }
     runners_.clear();   // joins each runner thread
 }
 
 bool SchedulerDriver::try_begin_warm(bool job_origin) {
+    std::lock_guard lk(mu_);
     // The global loader gate is the disk cap EVERY family's cold read shares
     // (VLM shards, ComponentModel materialise, taggers, the SDXL pool). The lane
     // counters alone cannot see those, so both are consulted — see the header.
     auto& gate = model_loader_gate();
     for (;;) {
-        // NO NEW WARM ONCE STOPPING. stop() joins the loop and then drains the
-        // in-flight counters, but a warm that finishes during that drain fires
-        // the pool's insert hook on its own thread, and that hook pumps — and
-        // the WS thread is still live (the server is torn down after the
-        // driver's drain) with its map/hint frames. Either could start the
-        // next read against a driver that is leaving: each one extends the
-        // drain by a full file, and past the 30 s cap a detached read is still
-        // walking the registry and the pool while main tears both down.
+        // Shutdown closes admission under the same mutex as this grant.
         if (stop_.load(std::memory_order_acquire)) return false;
         std::size_t warms = warm_in_flight_.load(std::memory_order_acquire);
         const std::size_t loads = load_in_flight_.load(std::memory_order_acquire);
@@ -786,10 +774,12 @@ bool SchedulerDriver::try_begin_warm(bool job_origin) {
 }
 
 void SchedulerDriver::end_warm() {
-    // WAKE FIRST, then release — stop()'s drain gates on the counter, so the
-    // driver must still see us as live while we touch its mu_/cv_.
-    wake();
+    // Keep the final counter decrement and notification under the drain's
+    // mutex. stop cannot pass the zero predicate until our last member access.
+    std::lock_guard lk(mu_);
     warm_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+    wake_pending_.store(true, std::memory_order_release);
+    cv_.notify_all();
 }
 
 void SchedulerDriver::wake() {
@@ -1009,7 +999,7 @@ void SchedulerDriver::loop() {
             if (gj) {
                 pipe = StageDecomposerRegistry::instance().for_family(gj->family());
                 if (!pipe) {
-                    wq.on_job_failed(j->id(),
+                    wq.on_job_failed(*j,
                         "no StageDecomposer registered for the job's family");
                     continue;
                 }
@@ -1024,7 +1014,7 @@ void SchedulerDriver::loop() {
                 // terminal state under mu_ and returns false (installing nothing) if a cancel landed in
                 // that window. Only promote to Running when the DAG was actually admitted — otherwise a
                 // cancelled composite would be clobbered back to Running with no live stages.
-                if (wq.admit_stage_dag(j->id(), std::move(stages))) {
+                if (wq.admit_stage_dag(*j, std::move(stages))) {
                     // Job moves from Queued to Running once stages are
                     // admitted; the JobDone event fires when the final
                     // stage marks the Job done. (set_state also refuses a
@@ -1032,7 +1022,7 @@ void SchedulerDriver::loop() {
                     j->set_state(JobState::Running);
                 }
             } catch (const std::exception& e) {
-                wq.on_job_failed(j->id(),
+                wq.on_job_failed(*j,
                     std::string("decompose failed: ") + e.what());
             }
         }
@@ -1088,12 +1078,12 @@ void SchedulerDriver::loop() {
                     spdlog::debug("scheduler: job {} cancelled during placement — skipping assign", j->id());
                     continue;
                 }
-                events_.publish(JobAssigned{j->id(), p->gpu_index});
+                events_.publish(JobAssigned{j->id(), p->gpu_index, j->attempt_id()});
                 if (p->gpu_index >= 0
                     && p->gpu_index < static_cast<int>(runners_.size())) {
                     runners_[p->gpu_index]->push(j);
                 } else {
-                    wq.on_job_failed(j->id(),
+                    wq.on_job_failed(*j,
                         "no runner for gpu " + std::to_string(p->gpu_index));
                 }
             } else if (auto* r = std::get_if<RejectReason>(&decision)) {
@@ -1110,7 +1100,7 @@ void SchedulerDriver::loop() {
                 // JobFailed{error_class} which the bot consumes to re-queue.
                 spdlog::warn("scheduler: job {} not placeable: {}",
                               j->id(), r->text);
-                wq.on_job_failed(j->id(), r->text);
+                wq.on_job_failed(*j, r->text);
             }
         }
 
@@ -1175,7 +1165,7 @@ void SchedulerDriver::loop() {
 // deferred). attempt_epoch = enqueued_epoch is an intra-burrow arbitration counter (which GPU pulls a
 // pooled stage); the bot's cross-host exactly-once / double-denoise fence is g_claim_fence (full
 // Epoch{gen,seq}). soft VRAM reservation: firm_pin marks the boundary.
-// Off-GPU CPU LoRA host-bake, run on a detached bake-lane thread (NOT a GpuRunner). Mirrors the GpuRunner
+// Off-GPU CPU LoRA host-bake, run on an owned bake-lane thread (NOT a GpuRunner). Mirrors the GpuRunner
 // stage body — load-context + timing + on_stage_complete (so the LOAD_LORA/BAKE_LORA rows fire and
 // text_encode is promoted) — but issues NO GPU calls (no set_busy / bump_pending / set_ready), so the home
 // card stays Idle during the bake and the scheduler fills it with unrelated work. The bake is pure CPU;
@@ -1183,7 +1173,9 @@ void SchedulerDriver::loop() {
 void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
     auto& wq = WorkQueue::instance();
     int home = 0;
-    if (auto pj = wq.get_job(s->job_id())) {
+    std::uint64_t attempt_id = 0;
+    if (auto pj = wq.get_job_for_stage(s->id())) {
+        attempt_id = pj->attempt_id();
         const int h = pj->home_gpu();
         if (h >= 0) home = h;
     }
@@ -1191,7 +1183,7 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
     // gpu_index = -1 (CPU sentinel) on the load-context + StageStarted so the LOAD_* / job_event /
     // queue_stages rows surface this work as "CPU" — a prep touches no card. `home` is used ONLY to
     // hand s->run a valid Gpu& for API symmetry (the bake/load is pure CPU and ignores it) + locality.
-    set_stage_load_context(s->job_id(), s->id(), -1);
+    set_stage_load_context(s->job_id(), s->id(), -1, attempt_id);
     set_stage_model(s->model_ref().label);
     // Honour the terminal refusal, as GpuRunner does. A cancel can flip this
     // stage terminal between placement and here; running it anyway burns a
@@ -1780,7 +1772,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // fails the WHOLE job, so a later sibling in this same snapshot may already be non-Ready / its job
         // terminal. Skip it, else we re-ACCEPT a dead job and churn admit/withdraw + spurious StageFailed.
         if (s->state() != StageState::Ready) continue;
-        auto pj = wq.get_job(s->job_id());
+        auto pj = wq.get_job_for_stage(s->id());
         if (!pj || pj->state() == JobState::Failed || pj->state() == JobState::Cancelled
                 || pj->state() == JobState::Done) continue;
         if (pj->home_gpu() < 0) {                       // §S.2.2 ACCEPT whole DAG -> one home GPU
@@ -1953,8 +1945,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 pj->set_home_gpu(dec.home_gpu);
                 if (dec.home_gpu >= 0 && dec.home_gpu < static_cast<int>(accept_pins_.size()))
                     ++accept_pins_[dec.home_gpu];   // §B2 immediate accept bump (no head->denoise gap)
-                events_.publish(JobAssigned{pj->id(), dec.home_gpu});
-                events_.publish(JobAccepted{pj->id(), dec.home_gpu});
+                events_.publish(JobAssigned{pj->id(), dec.home_gpu, pj->attempt_id()});
+                events_.publish(JobAccepted{pj->id(), dec.home_gpu, pj->attempt_id()});
             } else {
                 wq.on_stage_failed(s->id(), "accept: " + dec.reject_cause);
                 continue;
@@ -1968,7 +1960,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // clean-checkpoint disk load (op_tag "*_load" → cpu_load). Each is its own bounded lane:
                 // dispatch ONLY when in_flight < limit; otherwise leave the stage Ready (it reappears next
                 // tick) and arm a 20ms short-tick so it's re-picked the instant a permit frees — never the
-                // 5s reap. The prep runs on a detached thread that NEVER marks the card Busy (no set_busy/
+                // 5s reap. The prep runs on an owned thread that NEVER marks the card Busy (no set_busy/
                 // bump_pending/set_ready), so the home card reads Idle and the claim-drain + bot fill it
                 // with unrelated work. The completion wake() re-ticks so a deferred prep is picked up.
                 const bool is_load = s->op_tag().find("_load") != std::string::npos;
@@ -1985,9 +1977,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // back and re-queue the stage, or the lane permit leaks for the
                 // process life and the scheduler loop dies on the throw.
                 try {
-                std::thread([this, ps, is_load] {
+                prep_tasks_.start([this, ps, is_load] {
                     // Exception net: run_prep_on_cpu (disk load / LoRA bake) can throw. An
-                    // uncaught throw on a detached thread std::terminates the daemon AND
+                    // uncaught throw on a worker thread std::terminates the daemon AND
                     // skips the in_flight decrement below (leaking the lane permit forever).
                     // Fail the stage instead so the job doesn't wedge, then always release
                     // the permit + wake.
@@ -2000,19 +1992,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     } catch (...) {
                         try { WorkQueue::instance().on_stage_failed(ps->id(), "cpu-prep threw (unknown)"); } catch (...) {}
                     }
-                    // WAKE FIRST, then release the drain.
-                    //
-                    // stop()'s drain gates purely on these counters, so
-                    // decrementing before wake() let it observe zero and proceed
-                    // to runners_.clear() and main's teardown while this thread
-                    // was still entering wake() — which locks the driver's own
-                    // mu_ and notifies its cv_. Those are members of an object
-                    // about to be destroyed. Waking first means the counter is
-                    // still non-zero for the whole time we touch `this`, so the
-                    // drain cannot pass us.
+                    // The task remains owned until all member accesses finish.
                     wake();
                     (is_load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
-                }).detach();
+                });
                 } catch (const std::exception& te) {   // system_error from the thread, bad_alloc from the closure copy
                     in_flight.fetch_sub(1, std::memory_order_acq_rel);
                     s->set_state(StageState::Ready);   // back into ready_stages() for the next tick
@@ -2069,7 +2052,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     {
                         auto& hc = foxburrow::Gpus::instance().lane(home).card();
                         auto sfam = s->model_ref().family;
-                        if (auto gpj = wq.get_job(s->job_id()))
+                        if (auto gpj = wq.get_job_for_stage(s->id()))
                             if (const auto* gj =
                                     dynamic_cast<const foxburrow::GenerateJob*>(gpj.get()))
                                 sfam = gj->family();
@@ -2122,7 +2105,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // can cascade-fail the WHOLE job while its other stages are still pooled) or that is no longer
         // Ready — never place/run a dead stage (its latent may be freed → "proper Tensor but got None").
         if (ps.stage->state() != StageState::Ready) { ready_pool_.withdraw(ps.stage->id()); continue; }
-        if (auto cj0 = wq.get_job(ps.job_id);
+        if (auto cj0 = wq.get_job_for_stage(ps.stage->id());
             !cj0 || cj0->state() == JobState::Failed || cj0->state() == JobState::Cancelled
                  || cj0->state() == JobState::Done) {
             ready_pool_.withdraw(ps.stage->id());
@@ -2299,7 +2282,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // covers it and the limbo subtraction must stop.
             { std::lock_guard<std::mutex> lk(limbo_mu_); limbo_jobs_.erase(ps.job_id); }
             take_card(g, ps.job_id);   // exclusive: this job's current card; frees any it moved off of
-            if (auto cj = wq.get_job(ps.job_id)) {                      // soft -> hard at first CLAIM
+            if (auto cj = wq.get_job_for_stage(ps.stage->id())) {                      // soft -> hard at first CLAIM
                 const int h = cj->home_gpu();
                 if (cj->firm_pin() && h >= 0 && h < static_cast<int>(accept_pins_.size()))
                     --accept_pins_[h];   // §B2 first CLAIM firms the pin -> undo the accept bump
@@ -2495,8 +2478,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     tail_pending_.store(tail_grouper_.bucket_count() > 0, std::memory_order_release);
 }
 
-namespace { SchedulerDriver* g_sched_driver = nullptr; }
-void set_scheduler_driver_instance(SchedulerDriver* d) { g_sched_driver = d; }
-SchedulerDriver* scheduler_driver_instance() { return g_sched_driver; }
+namespace { std::atomic<SchedulerDriver*> g_sched_driver{nullptr}; }
+void set_scheduler_driver_instance(SchedulerDriver* d) { g_sched_driver.store(d, std::memory_order_release); }
+SchedulerDriver* scheduler_driver_instance() { return g_sched_driver.load(std::memory_order_acquire); }
 
 }  // namespace foxburrow

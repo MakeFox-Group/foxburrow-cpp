@@ -298,20 +298,24 @@ void GpuRunner::loop() {
         {
             std::string m, op;
             std::string load_job_id, load_stage_id;
+            std::uint64_t load_attempt_id = 0;
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 m = (*jp)->primary_model().label;
                 load_job_id = (*jp)->id();
+                load_attempt_id = (*jp)->attempt_id();
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 m = (*sp)->model_ref().label;
                 op = std::string((*sp)->op_tag());   // §S.3.1 predicted_free_ms key
                 load_stage_id = (*sp)->id();
                 load_job_id   = (*sp)->job_id();
+                if (auto owner = WorkQueue::instance().get_job_for_stage(load_stage_id))
+                    load_attempt_id = owner->attempt_id();
             }
             lane_.set_active_model(m);
             lane_.set_current_op(std::move(op));
             // Tag any model loads this stage triggers (checkpoint disk read / component H2D) with the
             // active job, so they surface as "loading <component>" job_events. Cleared in the finally.
-            set_stage_load_context(load_job_id, load_stage_id, lane_.index());
+            set_stage_load_context(load_job_id, load_stage_id, lane_.index(), load_attempt_id);
             // R2: publish this stage's identity + attempt stamps so
             // reserve_stage_run's structural-refusal terminal can request a
             // progress-guarded torch. Cleared with the load context below.
@@ -354,7 +358,7 @@ void GpuRunner::loop() {
             // entry that the terminal had just removed. Testing the return
             // covers every terminal and cannot drift from set_state's own rule.
             if ((*jp)->set_state(JobState::Running)) {
-                WorkQueue::instance().on_job_started((*jp)->id(), lane_.index());
+                WorkQueue::instance().on_job_started(**jp, lane_.index());
             } else {
                 spdlog::info("[gpu-{}] job {} went terminal before run-start "
                              "— skipping", lane_.index(), (*jp)->id());
@@ -435,7 +439,7 @@ void GpuRunner::loop() {
                 Gpu::Occupancy _occupancy(lane_.card(), job.id());
                 job.run(lane_);
                 WorkQueue::instance().on_job_complete(
-                    job.id(), JobResult{job.result()});
+                    job, JobResult{job.result()});
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 auto& stage = **sp;
                 const std::int64_t t0_wall = foxburrow::now_utc_ms();
@@ -963,7 +967,6 @@ void GpuRunner::loop() {
                 // stage frag check + any defrag run below; defrag takes the card out of rotation
                 // separately (set_defragging), and the set_ready() at the loop tail then no-ops.
                 lane_.set_ready();
-                const auto jid = stage.job_id();
                 WorkQueue::instance().on_stage_complete(stage.id());
                 // Per-card completed-job counter, attributed to the lane that ran
                 // the job's LAST stage. It is exported as gpus[].jobs_done and
@@ -973,7 +976,7 @@ void GpuRunner::loop() {
                 // fusion, off by default). The live stage path never touched it.
                 // Checked AFTER on_stage_complete, which is what may flip the job
                 // terminal.
-                if (auto j = WorkQueue::instance().get_job(jid);
+                if (auto j = WorkQueue::instance().get_job_for_stage(stage.id());
                     j && j->state() == JobState::Done)
                     lane_.note_job_completed();
             }
@@ -1086,7 +1089,7 @@ void GpuRunner::loop() {
                           lane_.index(), avail_kb >> 10, rss_kb >> 10);
             const char* reason = "host_capacity: host memory exhausted (std::bad_alloc)";
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                WorkQueue::instance().on_job_failed((*jp)->id(), reason);
+                WorkQueue::instance().on_job_failed(**jp, reason);
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 WorkQueue::instance().on_stage_failed((*sp)->id(), reason);
             }
@@ -1747,7 +1750,7 @@ void GpuRunner::loop() {
                 }
                 if (!requeued) {
                     if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                        WorkQueue::instance().on_job_failed((*jp)->id(), fail_msg);
+                        WorkQueue::instance().on_job_failed(**jp, fail_msg);
                     } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                         WorkQueue::instance().on_stage_failed((*sp)->id(), fail_msg);
                     }
@@ -1842,7 +1845,7 @@ void GpuRunner::loop() {
             spdlog::error("[gpu-{}] runner: work failed with unknown exception",
                           lane_.index());
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                WorkQueue::instance().on_job_failed((*jp)->id(), "unknown");
+                WorkQueue::instance().on_job_failed(**jp, "unknown");
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 WorkQueue::instance().on_stage_failed((*sp)->id(), "unknown");
             }

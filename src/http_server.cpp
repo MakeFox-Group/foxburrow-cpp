@@ -39,7 +39,12 @@
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/websocket.hpp>
-#include <poll.h>
+#include "foxburrow/socket_deadline.hpp"
+#include <boost/asio/executor_work_guard.hpp>
+#include "foxburrow/inbound_frame_budget.hpp"
+#include "foxburrow/delivery_token.hpp"
+#include <array>
+#include <openssl/rand.h>
 #include <spdlog/spdlog.h>
 
 #include <atomic>
@@ -106,6 +111,14 @@ namespace {
 // other path releases from the JobDone/JobFailed/JobCancelled handlers.
 
 
+// Serialize admission/routing with delayed delivery for the same reusable ID.
+// Bounded stripes avoid retaining a mutex per historical job. No inference or
+// model preparation runs under this guard.
+std::mutex& job_delivery_mutex(const std::string& id) {
+    static std::array<std::mutex, 256> locks;
+    return locks[std::hash<std::string>{}(id) % locks.size()];
+}
+
 // PULL/CREDIT redesign: burrow-local epoch fence. The highest attempt_epoch the
 // daemon has ACCEPTED per (bot) job_id, so a superseded re-claim (one carrying
 // an epoch <= what we already ran — a stale retransmit, or a reclaim that minted
@@ -146,8 +159,11 @@ void prune_claim_fence(const std::string& job_id) {
 // bot re-acks. Everything is idempotent. In-memory like the claim fence: a
 // daemon restart drops the outbox AND the jobs, and the bot's reconcile
 // (absent from active_jobs) already owns that case.
+const std::string& ws_instance_id();
 std::mutex g_term_outbox_mu;
+std::uint64_t g_terminal_revision = 0;
 struct TerminalRecord {
+    std::string terminal_token;
     std::string state;         // "done" / "failed" / "cancelled"
     std::string error;         // failed only
     std::string error_class;   // failed only
@@ -198,7 +214,9 @@ void outbox_note_terminal(const std::string& job_id, std::string state,
                      kTermOutboxCap, victim->first);
         g_term_outbox.erase(victim);
     }
-    g_term_outbox[job_id] = TerminalRecord{std::move(state), std::move(error),
+    g_term_outbox[job_id] = TerminalRecord{
+        foxburrow::delivery_token(ws_instance_id() + ":terminal", ++g_terminal_revision),
+        std::move(state), std::move(error),
                                            std::move(error_class),
                                            attempt.gen, attempt.seq};
 }
@@ -206,6 +224,15 @@ void outbox_note_terminal(const std::string& job_id, std::string state,
 void outbox_clear(const std::string& job_id) {
     std::lock_guard<std::mutex> lk(g_term_outbox_mu);
     g_term_outbox.erase(job_id);
+}
+
+bool outbox_acknowledge(const std::string& job_id, const std::string& token) {
+    if (token.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_term_outbox_mu);
+    const auto it = g_term_outbox.find(job_id);
+    if (it == g_term_outbox.end() || it->second.terminal_token != token) return false;
+    g_term_outbox.erase(it);
+    return true;
 }
 
 // Side map: job id → its CURRENTLY-active placements, keyed by stage id
@@ -608,28 +635,40 @@ private:
 
     // ---- read pump (runs on io_strand_) ----
     void do_read() {
+        if (read_pending_ || closed_ || !inbound_budget_.can_read()) return;
+        { std::lock_guard<std::mutex> lk(mu_); if (closing_) return; }
+        read_pending_ = true;
         ws_.async_read(rb_, asio::bind_executor(io_strand_,
             [self = shared_from_this()](beast::error_code ec, std::size_t) { self->on_read(ec); }));
     }
     void on_read(beast::error_code ec) {
+        read_pending_ = false;
         if (ec) { do_close(ec); return; }
         InFrame f;
         f.binary = ws_.got_binary();
         f.data   = beast::buffers_to_string(rb_.data());
         rb_.consume(rb_.size());
-        // Hand to the serial work strand (FIFO -> preserves the text->binary submit
-        // pairing) and re-arm the read immediately so I/O keeps flowing while a
-        // heavy handler runs off-thread.
-        asio::post(work_strand_, [self = shared_from_this(), f = std::move(f)]() mutable {
+        const auto bytes = f.data.size();
+        inbound_budget_.queued(bytes);
+        // FIFO preserves control/binary pairing. Capacity is returned only
+        // after the handler completes, and reads pause at the byte/frame bound.
+        asio::post(work_strand_, [self = shared_from_this(), f = std::move(f), bytes]() mutable {
             self->dispatch_frame(std::move(f));
+            asio::post(self->io_strand_, [self, bytes] {
+                self->inbound_budget_.finished(bytes);
+                self->do_read();
+            });
         });
         do_read();
     }
     // Catch-all wrapper so a throwing handler can't kill a work-pool thread.
     void dispatch_frame(InFrame f) {
+        { std::lock_guard<std::mutex> lk(mu_); if (closing_) return; }
         try { handle_frame(std::move(f)); }
         catch (const std::exception& e) {
             spdlog::warn("ws handler (session {}): {}", session_id_, e.what());
+        } catch (...) {
+            spdlog::warn("ws handler (session {}): unknown exception", session_id_);
         }
     }
     // The full message dispatch (defined out-of-line). Runs on work_strand_.
@@ -704,6 +743,8 @@ private:
     mutable std::mutex mu_;
     std::deque<OutboundFrame> outbound_;
     OutboundFrame writing_frame_{};
+    foxburrow::InboundFrameBudget inbound_budget_;
+    bool read_pending_ = false; // io_strand_-local
     bool writing_ = false;   // io_strand_-local
     bool closed_  = false;   // io_strand_-local
     std::unordered_set<std::string> subs_{"all"};   // default
@@ -1142,19 +1183,21 @@ private:
 //      command, not from the HTTP body.
 // ===========================================================================
 
-// Per-process stable identifier. Generated once at first call. Format is
-// "fxb-<8-hex>" — short, log-friendly, no PII; uniqueness is good enough
-// to disambiguate which daemon a WS client is talking to. The bot uses
-// this to scope its local mirror state per-burrow.
+// Per-process stable identifier with 128 random bits. It scopes client mirror
+// state and delivery revisions, whose counters restart in each new process.
 const std::string& ws_instance_id() {
     static const std::string id = []{
-        std::random_device rd;
-        std::mt19937_64 rng(rd());
-        std::uniform_int_distribution<std::uint64_t> pick;
-        char buf[24];
-        std::snprintf(buf, sizeof(buf), "fxb-%08lx",
-                      static_cast<unsigned long>(pick(rng) & 0xFFFFFFFFULL));
-        return std::string(buf);
+        std::array<unsigned char, 16> bytes{};
+        if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1)
+            throw std::runtime_error("cannot generate daemon instance identity");
+        constexpr char hex[] = "0123456789abcdef";
+        std::string value = "fxb-";
+        value.reserve(4 + 2 * bytes.size());
+        for (const auto byte : bytes) {
+            value.push_back(hex[byte >> 4]);
+            value.push_back(hex[byte & 0x0f]);
+        }
+        return value;
     }();
     return id;
 }
@@ -1352,6 +1395,7 @@ void ws_push_result_ready(WSSession& session,
     meta["ok"] = true;
 
     const auto& rr = j->result();
+    meta["result_token"] = foxburrow::delivery_token(ws_instance_id() + ":result", rr.revision);
     if (rr.content_type == "application/json") {
         meta["content_type"] = "application/json";
         try {
@@ -1672,6 +1716,8 @@ void ws_handle_submit(WSSession& session,
     // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
     job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
     const std::string id = job->id();
+    std::lock_guard delivery_lock(job_delivery_mutex(id));
+    outbox_clear(id);
     // Register THIS session as the submitter so result_ready routes
     // back point-to-point.
     WSManager::get().register_submitter(
@@ -2157,6 +2203,7 @@ void ws_handle_claim(WSSession& session,
     job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
     const std::string id = job->id();
 
+    std::lock_guard delivery_lock(job_delivery_mutex(id));
     // §7.2.2 ACCEPT phase ONLY. claim_ok answers the cheap provisional ACCEPT
     // (provisional pin + first-progress through the Head stages). The EXPENSIVE
     // denoise is committed LATER by a separate per-stage CLAIM CAS, fired when the
@@ -2222,6 +2269,7 @@ void ws_handle_claim(WSSession& session,
         id,
         std::const_pointer_cast<WSSession>(session.shared_from_this()),
         req_id);
+    outbox_clear(id);
     foxburrow::WorkQueue::instance().submit(job);
     // The job is taken HERE. A readiness hint registered for it on this burrow
     // (the bot's, or the one a refused claim registered) has done its work —
@@ -2810,6 +2858,7 @@ nlohmann::json StatusBroadcaster::build_snapshot() {
                 // unknown; the bot then relies on its ownership guards alone.
                 t["epoch_gen"] = rec.epoch_gen;
                 t["epoch_seq"] = rec.epoch_seq;
+                t["terminal_token"] = rec.terminal_token;
                 terms.push_back(std::move(t));
             }
             snap["terminal_jobs"] = std::move(terms);
@@ -3581,6 +3630,13 @@ std::optional<std::string> validate_models_ready(
     return std::nullopt;
 }
 
+// Each composed write gets one deadline, including partial socket writes.
+template <typename Message>
+void write_http(tcp::socket& socket, Message& message, beast::error_code& ec) {
+    foxburrow::SocketDeadline deadline(socket, std::chrono::seconds(kSocketIoTimeoutSeconds));
+    http::write(socket, message, ec);
+}
+
 // Stream a `PUT /api/v1/loras/<name>` body straight to a temp file in the
 // primary loras dir, then atomic-rename to "<name>.safetensors" so inotify
 // picks it up and hashes + advertises it. The body is pumped in chunks
@@ -3604,7 +3660,7 @@ bool handle_lora_upload(Dispatcher& dispatcher,
         auto r = make_json_response<http::string_body>(version, ka, body);
         r.result(st);
         r.prepare_payload();
-        http::write(socket, r, ec);
+        write_http(socket, r, ec);
     };
     auto err_json = [](const std::string& msg, const std::string& code) {
         nlohmann::json j;
@@ -3654,6 +3710,9 @@ bool handle_lora_upload(Dispatcher& dispatcher,
     std::vector<char> chunk(256 * 1024);
     std::uint64_t total = 0;
     bool io_failed = false;
+    {
+    // Large streamed uploads have a finite ten-minute operation budget.
+    foxburrow::SocketDeadline deadline(socket, std::chrono::minutes(10));
     while (!fp.is_done()) {
         fp.get().body().data = chunk.data();
         fp.get().body().size = chunk.size();
@@ -3664,6 +3723,7 @@ bool handle_lora_upload(Dispatcher& dispatcher,
         out.write(chunk.data(), static_cast<std::streamsize>(got));
         if (!out) { io_failed = true; break; }
         total += got;
+    }
     }
     out.flush();
     out.close();
@@ -3920,18 +3980,18 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         if (!ok) a["reason"] = reason;
         session->push_json(a);
     } else if (type == "ack_terminals") {
-        // The bot confirms it has PROCESSED these terminal_jobs entries (or
-        // determined they no longer apply) — drop them from the outbox so the
-        // status frames stop re-presenting them. Idempotent: acking an id that
-        // is already gone (or was cleared by a re-admission) is a no-op, so a
-        // lost ack simply repeats on the next frame. No reply frame needed —
-        // the next status frame's terminal_jobs (or its absence) IS the state.
-        if (auto ids = j.find("ids"); ids != j.end() && ids->is_array()) {
-            std::size_t n = 0;
-            for (const auto& x : *ids) {
-                if (x.is_string()) { outbox_clear(x.get<std::string>()); ++n; }
+        // Bare IDs cannot distinguish a delayed acknowledgement from a new
+        // attempt. Older clients retain entries until cleanup/reconnect rather
+        // than being allowed to erase a newer delivery record.
+        if (auto entries = j.find("entries"); entries != j.end() && entries->is_array()) {
+            for (const auto& entry : *entries) {
+                if (!entry.is_object()) continue;
+                const auto id = entry.find("id");
+                const auto token = entry.find("terminal_token");
+                if (id != entry.end() && id->is_string()
+                    && token != entry.end() && token->is_string())
+                    outbox_acknowledge(id->get<std::string>(), token->get<std::string>());
             }
-            spdlog::debug("[term-outbox] bot acked {} terminal(s)", n);
         }
     } else if (type == "rename_lora") {
         // Filename-only LoRA rename. The daemon owns the
@@ -4133,9 +4193,12 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // metadata_ttl so polling still works.
         const std::string jid =
             j.value("job_id", "");
-        const bool ok = !jid.empty() &&
-            foxburrow::WorkQueue::instance()
-                .release_result(jid);
+        std::optional<std::uint64_t> revision;
+        if (auto token = j.find("result_token"); token != j.end() && token->is_string())
+            revision = foxburrow::delivery_revision(ws_instance_id() + ":result",
+                                                    token->get<std::string>());
+        const bool ok = !jid.empty() && revision &&
+            foxburrow::WorkQueue::instance().release_result(jid, *revision);
         nlohmann::json a;
         a["type"]   = "ack";
         a["of"]     = "result_ack";
@@ -4285,6 +4348,12 @@ void WSSession::handle_frame(InFrame f) {
 void WSSession::finish_close() {
     if (closed_) return;
     closed_ = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        closing_ = true;
+        outbound_.clear();
+        pending_submit_.reset();
+    }
     beast::error_code ig;
     ws_.next_layer().close(ig);
     WSManager::get().remove(shared_from_this());
@@ -4294,7 +4363,8 @@ void handle_one_request(
     Dispatcher& dispatcher,
     EventBus&   events,
     tcp::socket socket,
-    const std::string& api_token)
+    const std::string& api_token,
+    const std::atomic<bool>& stopping)
 {
     // Tag connections with a monotonically increasing id so log lines can be
     // correlated across the accept→handle→respond path.
@@ -4304,13 +4374,11 @@ void handle_one_request(
     beast::flat_buffer buf;
     try {
         socket.set_option(tcp::no_delay(true));
-        // SO_KEEPALIVE: reap peers that vanished without a FIN (power cut, NAT
-        // rebind). NOT a request deadline — the idle deadline is the poll()
-        // below, and this comment used to claim an SO_RCVTIMEO that the code
-        // never sets and that was measured NOT to work here.
+        // Keepalive detects vanished peers; SocketDeadline bounds each composed
+        // read/write independently of kernel keepalive timing.
         socket.set_option(asio::socket_base::keep_alive(true));
 
-        for (;;) {
+        while (!stopping.load(std::memory_order_acquire)) {
             // Read the HEADER first so we can pick a body strategy per route.
             // Header limit lifted from default 8KB → 1 MiB so inpaint requests
             // carrying mask_b64 inline don't trip Beast's header-too-large check.
@@ -4322,41 +4390,12 @@ void handle_one_request(
             // accepts (the upload ceiling); the per-route parsers below re-impose
             // the real limits (64 MiB string_body for JSON/image routes).
             hparser.body_limit(16ULL * 1024 * 1024 * 1024);
-            // IDLE-CONNECTION DEADLINE, done with poll() rather than a socket
-            // option. read_header blocks with no deadline of its own, and this
-            // handler is SYNCHRONOUS on a fixed-size pool thread — so N peers
-            // that connect and send nothing park all N threads forever, taking
-            // the /ws upgrade route down with them (it needs a pool thread to
-            // reach ws.accept). That is the "burrow silently off the fleet while
-            // looking healthy" failure this pool was introduced to prevent, and
-            // it needs no authentication: auth is checked only after the header.
-            //
-            // SO_RCVTIMEO does NOT work here, and it is worth writing down why:
-            // asio's synchronous read maps EAGAIN to try_again and then waits in
-            // poll() with NO timeout before retrying, so the kernel deadline is
-            // swallowed by asio's own emulation. Measured both ways — with
-            // SO_RCVTIMEO set, and again after also clearing O_NONBLOCK — a
-            // silent connection was still open after 45 s each time.
-            // beast::tcp_stream::expires_after is not available either: its
-            // deadlines apply to ASYNC operations only.
-            //
-            // Polling before the header read covers the real vector (connect and
-            // say nothing) and also reaps idle keep-alive connections on later
-            // iterations of this loop. Once bytes are flowing the body read is
-            // bounded by the client actually sending.
+            // Bound the entire header, including a peer that stalls after one byte.
             {
-                ::pollfd pfd{};
-                pfd.fd     = socket.native_handle();
-                pfd.events = POLLIN;
-                const int pr = ::poll(&pfd, 1, kSocketIoTimeoutSeconds * 1000);
-                if (pr <= 0) {
-                    if (pr == 0)
-                        spdlog::debug("http conn {}: idle {}s with no request — closing",
-                                      conn_id, kSocketIoTimeoutSeconds);
-                    break;   // timeout or poll error → drop the connection
-                }
+                foxburrow::SocketDeadline deadline(socket,
+                    std::chrono::seconds(kSocketIoTimeoutSeconds));
+                http::read_header(socket, buf, hparser, ec);
             }
-            http::read_header(socket, buf, hparser, ec);
             if (ec == http::error::end_of_stream) {
                 spdlog::debug("http[{}]: end of stream, closing", conn_id);
                 break;
@@ -4381,7 +4420,7 @@ void handle_one_request(
                         auto r = make_error_response(hparser.get().version(), false,
                             http::status::unauthorized,
                             "missing or invalid API token", "unauthorized");
-                        http::write(socket, r, ec);
+                        write_http(socket, r, ec);
                         break;   // close (body not consumed)
                     }
                     const std::string name = rp.substr(kUploadPrefix.size());
@@ -4397,8 +4436,13 @@ void handle_one_request(
             // truncated; large enough for tagger/bgremove/img2img inline data).
             http::request_parser<http::string_body> parser(std::move(hparser));
             parser.body_limit(64ULL * 1024 * 1024);
-            http::read(socket, buf, parser, ec);
+            {
+                foxburrow::SocketDeadline deadline(socket,
+                    std::chrono::seconds(kSocketIoTimeoutSeconds));
+                http::read(socket, buf, parser, ec);
+            }
             auto& req = parser.get();
+            if (stopping.load(std::memory_order_acquire)) break;
             if (ec == http::error::end_of_stream) {
                 spdlog::debug("http[{}]: end of stream, closing", conn_id);
                 break;
@@ -4431,7 +4475,7 @@ void handle_one_request(
                         http::status::not_found,
                         "not found (this server only serves /api/v1/*)",
                         "not_found");
-                    http::write(socket, res, ec);
+                    write_http(socket, res, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -4457,7 +4501,7 @@ void handle_one_request(
                 r.set(http::field::content_type, "application/json");
                 r.body() = R"({"error":"missing or invalid API token","code":"unauthorized"})";
                 r.prepare_payload();
-                http::write(socket, r, ec);
+                write_http(socket, r, ec);
                 if (ec || !req.keep_alive()) break;
                 continue;
             }
@@ -4479,8 +4523,12 @@ void handle_one_request(
                     // Reasonable defaults: 64 MiB max frame so we can ship
                     // result blobs over WS if we ever want to; we don't
                     // today but the headroom is free.
-                    ws.read_message_max(64ULL * 1024 * 1024);
-                    ws.accept(req, ec);
+                    ws.read_message_max(foxburrow::InboundFrameBudget::max_frame_bytes);
+                    {
+                        foxburrow::SocketDeadline deadline(ws.next_layer(),
+                            std::chrono::seconds(kSocketIoTimeoutSeconds));
+                        ws.accept(req, ec);
+                    }
                     if (ec) {
                         spdlog::warn("ws accept: {}", ec.message());
                         return;
@@ -4496,6 +4544,7 @@ void handle_one_request(
                         nlohmann::json welcome;
                         welcome["type"]           = "welcome";
                         welcome["version"]        = "v1";
+                        welcome["delivery_ack_version"] = 2;
                         welcome["instance_id"]    = ws_instance_id();
                         welcome["session_id"]     = sid;
                         welcome["default_topics"] = nlohmann::json::array({"all"});
@@ -4710,7 +4759,7 @@ void handle_one_request(
 
             auto write_json = [&](const nlohmann::json& body) -> bool {
                 auto res = make_json_response<http::string_body>(req.version(), req.keep_alive(), body);
-                http::write(socket, res, ec);
+                write_http(socket, res, ec);
                 return !ec;
             };
 
@@ -4921,7 +4970,7 @@ void handle_one_request(
                     if (!entry) {
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::not_found, "no such lora", "not_found");
-                        http::write(socket, r, ec);
+                        write_http(socket, r, ec);
                         if (ec || !req.keep_alive()) break;
                         continue;
                     }
@@ -4932,7 +4981,7 @@ void handle_one_request(
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::internal_server_error,
                             "cannot open lora file", "io");
-                        http::write(socket, r, ec);
+                        write_http(socket, r, ec);
                         if (ec || !req.keep_alive()) break;
                         continue;
                     }
@@ -4945,7 +4994,7 @@ void handle_one_request(
                             "attachment; filename=\"" + name + ".safetensors\"");
                     res.keep_alive(req.keep_alive());
                     res.prepare_payload();
-                    http::write(socket, res, ec);
+                    write_http(socket, res, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -5068,7 +5117,7 @@ void handle_one_request(
                                     e["error_class"] = "wont_fit";
                                     r.body() = e.dump();
                                     r.prepare_payload();
-                                    http::write(socket, r, ec);
+                                    write_http(socket, r, ec);
                                     return;
                                 }
                             }
@@ -5088,7 +5137,11 @@ void handle_one_request(
                             // §U.7 service tier from the REST request (premium/free); absent => Premium.
                             j->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
                                 ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
-                            foxburrow::WorkQueue::instance().submit(j);
+                            {
+                                std::lock_guard delivery_lock(job_delivery_mutex(j->id()));
+                                outbox_clear(j->id());
+                                foxburrow::WorkQueue::instance().submit(j);
+                            }
                             while (std::chrono::steady_clock::now() < deadline) {
                                 const auto s = j->state();
                                 if (s == foxburrow::JobState::Done
@@ -5110,6 +5163,10 @@ void handle_one_request(
                                 e["status"] = (s == foxburrow::JobState::Failed
                                                ? "failed" : "timeout");
                                 e["error"]  = j->error_message();
+                                e["job_id"] = j->id();
+                                e["location"] = "/api/v1/jobs/" + j->id();
+                                r.set(http::field::location, "/api/v1/jobs/" + j->id());
+                                r.set("X-Job-Id", j->id());
                                 // EXPECTATIONS §8: error_class drives the
                                 // caller's retry vs fail-fast decision. WS
                                 // job_event already carries it; REST sync
@@ -5122,19 +5179,23 @@ void handle_one_request(
                                 }
                                 r.body() = json_dump(e);
                                 r.prepare_payload();
-                                http::write(socket, r, ec);
+                                write_http(socket, r, ec);
                                 return;
                             }
                             const auto& rr = j->result();
                             http::response<http::string_body> r{
                                 http::status::ok, req.version()};
                             r.set(http::field::server, "foxburrow-cpp");
+                            r.set(http::field::location, "/api/v1/jobs/" + j->id());
+                            r.set("X-Job-Id", j->id());
+                            r.set(http::field::etag, "\"" + foxburrow::delivery_token(
+                                ws_instance_id() + ":result", rr.revision) + "\"");
                             r.set(http::field::content_type,
                                   rr.content_type.empty() ? "application/octet-stream"
                                                           : rr.content_type);
                             r.body().assign(rr.bytes.begin(), rr.bytes.end());
                             r.prepare_payload();
-                            http::write(socket, r, ec);
+                            write_http(socket, r, ec);
                         };
 
                         std::vector<std::uint8_t> body_bytes(
@@ -5198,7 +5259,7 @@ void handle_one_request(
                                     r.set(http::field::content_type, "application/json");
                                     r.body() = R"({"error":"img2img requires binary attachment"})";
                                     r.prepare_payload();
-                                    http::write(socket, r, ec);
+                                    write_http(socket, r, ec);
                                     if (ec || !req.keep_alive()) break;
                                     continue;
                                 }
@@ -5230,7 +5291,7 @@ void handle_one_request(
                                     {"error", *why},
                                     {"code", "model_not_ready"}});   // *why embeds the model/LoRA name
                                 r.prepare_payload();
-                                http::write(socket, r, ec);
+                                write_http(socket, r, ec);
                                 if (ec || !req.keep_alive()) break;
                                 continue;
                             }
@@ -5309,7 +5370,7 @@ void handle_one_request(
                                     std::to_string(dispatcher.worker_count() == 0
                                         ? 0 : dispatcher.worker_count() - 1) + ")",
                                     "bad_param");
-                                http::write(socket, r, ec);
+                                write_http(socket, r, ec);
                                 if (ec || !req.keep_alive()) break;
                                 continue;
                             }
@@ -5342,7 +5403,7 @@ void handle_one_request(
                                         {"error_class", "op_denied"},
                                         {"status", "rejected"}}.dump();
                                     r.prepare_payload();
-                                    http::write(socket, r, ec);
+                                    write_http(socket, r, ec);
                                     if (ec || !req.keep_alive()) break;
                                     continue;
                                 }
@@ -5365,7 +5426,7 @@ void handle_one_request(
                     r.set(http::field::content_type, "text/plain");
                     r.body() = "unknown job kind: " + kind_str + "\n";
                     r.prepare_payload();
-                    http::write(socket, r, ec);
+                    write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -5374,6 +5435,8 @@ void handle_one_request(
             auto job_to_json = [](const foxburrow::Job& j) {
                 nlohmann::json out;
                 out["job_id"] = j.id();
+                out["result_token"] = foxburrow::delivery_token(
+                    ws_instance_id() + ":result", j.result_meta().revision);
                 out["kind"]   = std::string(foxburrow::to_string(j.kind()));
                 switch (j.state()) {
                     case foxburrow::JobState::Queued:    out["state"] = "queued"; break;
@@ -5455,7 +5518,7 @@ void handle_one_request(
                         " accepts POST; use GET /jobs/<id> to query an existing job",
                         "method_not_allowed");
                     r.set("Allow", "POST");
-                    http::write(socket, r, ec);
+                    write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -5464,7 +5527,7 @@ void handle_one_request(
                 if (!jp) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::not_found, "no such job", "no_such_job");
-                    http::write(socket, r, ec);
+                    write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -5473,11 +5536,19 @@ void handle_one_request(
                     // DELETE /jobs/<id>/result → release the result
                     // body (idempotent), keep metadata. 204 No Content.
                     if (want_result) {
-                        foxburrow::WorkQueue::instance().release_result(id);
+                        const auto token = req[http::field::if_match];
+                        std::string_view value(token.data(), token.size());
+                        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+                            value = value.substr(1, value.size() - 2);
+                        const auto revision = foxburrow::delivery_revision(
+                            ws_instance_id() + ":result", value);
+                        const bool released = revision &&
+                            foxburrow::WorkQueue::instance().release_result(id, *revision);
                         http::response<http::string_body> r{
-                            http::status::no_content, req.version()};
+                            released ? http::status::no_content : http::status::precondition_failed,
+                            req.version()};
                         r.prepare_payload();
-                        http::write(socket, r, ec);
+                        write_http(socket, r, ec);
                         if (ec || !req.keep_alive()) break;
                         continue;
                     }
@@ -5493,7 +5564,7 @@ void handle_one_request(
                             http::status::conflict,
                             "cannot cancel (already terminal)",
                             "cancel_too_late");
-                        http::write(socket, r, ec);
+                        write_http(socket, r, ec);
                         if (ec || !req.keep_alive()) break;
                         continue;
                     }
@@ -5504,7 +5575,7 @@ void handle_one_request(
                     r.body() = nlohmann::json{
                         {"job_id", id}, {"status", "cancelled"}}.dump();
                     r.prepare_payload();
-                    http::write(socket, r, ec);
+                    write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -5521,7 +5592,7 @@ void handle_one_request(
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::internal_server_error,
                         "job failed: " + jp->error_message(), "job_failed");
-                    http::write(socket, r, ec);
+                    write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -5530,7 +5601,7 @@ void handle_one_request(
                     auto res = make_json_response<http::string_body>(
                         req.version(), req.keep_alive(), j);
                     res.result(http::status::accepted);
-                    http::write(socket, res, ec);
+                    write_http(socket, res, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -5540,7 +5611,7 @@ void handle_one_request(
                         http::status::internal_server_error,
                         "result bytes empty despite state=done",
                         "result_empty");
-                    http::write(socket, r, ec);
+                    write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -5549,9 +5620,11 @@ void handle_one_request(
                 r.set(http::field::content_type,
                       rr.content_type.empty() ? "application/octet-stream"
                                               : rr.content_type);
+                r.set(http::field::etag, "\"" + foxburrow::delivery_token(
+                    ws_instance_id() + ":result", rr.revision) + "\"");
                 r.body() = rr.bytes;   // copy — job stays in queue
                 r.prepare_payload();
-                http::write(socket, r, ec);
+                write_http(socket, r, ec);
                 if (ec || !req.keep_alive()) break;
                 continue;
             }
@@ -6207,7 +6280,7 @@ void handle_one_request(
                         http::status::bad_request,
                         std::string("config reload failed: ") + e.what(),
                         "reload_failed");
-                    http::write(socket, r, ec);
+                    write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
@@ -6226,7 +6299,7 @@ void handle_one_request(
                     http::status::not_found,
                     "not found: " + std::string(req.method_string()) + " " + target,
                     "not_found");
-                http::write(socket, r, ec);
+                write_http(socket, r, ec);
             }
             if (ec || !req.keep_alive()) break;
 
@@ -6234,7 +6307,7 @@ void handle_one_request(
             catch (const BadParamError& bpe) {
                 auto r = make_error_response(req.version(), req.keep_alive(),
                     http::status::bad_request, bpe.what(), "bad_param");
-                http::write(socket, r, ec);
+                write_http(socket, r, ec);
                 if (ec || !req.keep_alive()) break;
                 continue;
             }
@@ -6253,24 +6326,14 @@ void handle_one_request(
 
 struct HttpServer::Impl {
     asio::io_context ioc;
+    asio::executor_work_guard<asio::io_context::executor_type> io_work{ioc.get_executor()};
     tcp::acceptor acceptor;
 
     // Dedicated pool for SYNCHRONOUS HTTP connection handling.
     //
-    // handle_one_request blocks in http::read_header for as long as a
-    // keep-alive connection stays open, and there is no socket read timeout.
-    // Run on the io_context threads (io_threads defaults to 4), a handful of
-    // ordinary idle clients — a browser, a pooled HttpClient, a Prometheus
-    // scraper, the web UI — consumed every thread. The bot's WebSocket session
-    // strand belongs to that SAME io_context, so its reads and writes could no
-    // longer be dispatched: no claim frames processed, no result_ready or
-    // heartbeat delivered, and async_accept unable to complete, i.e. the whole
-    // burrow silently off the fleet while looking healthy.
-    //
-    // Sync socket operations do not use the socket's executor, so servicing the
-    // connection from a pool thread is safe; the io_context outlives it and
-    // keeps only the acceptor and the WS sessions, which is what must stay
-    // responsive.
+    // Synchronous HTTP runs here while the io_context services connection
+    // deadlines, accepts and established WebSocket sessions. A partial request
+    // cannot occupy a worker past its operation deadline.
     asio::thread_pool http_pool;
     // Sockets accepted but not yet picked up by a pool thread. asio's task queue
     // is unbounded and accept() re-arms unconditionally, so this is the only
@@ -6497,10 +6560,12 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         return json_dump(f);   // replace-on-bad-UTF-8: a raw dump() threw inside the bus subscriber
     };
     bus.subscribe<JobSubmitted>([frame_for](const JobSubmitted& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id) return;
         // NEVER TWICE: a (re)admission of this id invalidates any buffered
         // terminal from a previous run — see the outbox note at the top.
         outbox_clear(ev.job_id);
-        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
@@ -6508,10 +6573,12 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobAssigned>([frame_for](const JobAssigned& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id) return;
         // Record the GPU this (atomic) job landed on so GpuOffline can fail it.
         // An atomic job has a single placement, keyed by its own id.
         note_job_gpu(ev.job_id, ev.job_id, ev.gpu_index);
-        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
@@ -6525,13 +6592,15 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // progress bar without per-denoise-step plumbing. `stage_id` is
     // "<job_id>.<op>"; we surface the op tag as the stage label.
     bus.subscribe<StageStarted>([frame_for, stage_progress_pct](const StageStarted& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job_for_stage(ev.stage_id);
+        if (!j) return;
         // Record the GPU this composite job's stage runs on. Composite jobs are
         // not pinned_gpu()-pinned, so this is how GpuOffline learns a Generate
         // job's CURRENT stage is on the downed card and must be failed (else its
         // slot leaks). Keyed by stage id so the entry can be dropped when this
         // stage finishes, leaving only live stages visible to jobs_on_gpu().
         note_job_gpu(ev.job_id, ev.stage_id, ev.gpu_index);
-        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         // The op TYPE rides the event (ev.op_tag) so the live label is independent of the stage_id
@@ -6552,7 +6621,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // so the bar holds at the prior stage's % (never 0, never jumps backward) — a byte-progress bar
     // would be a follow-up. The bot renders this as the live stage until the next StageStarted.
     bus.subscribe<ComponentLoadStarted>([frame_for](const ComponentLoadStarted& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id) return;
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
@@ -6661,12 +6732,14 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         forget_stage_gpu(ev.job_id, ev.stage_id);
     });
     bus.subscribe<JobDone>([frame_for](const JobDone& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id) return;
         // Terminal → release the job's admitted lane slot(s). No-op for jobs
         // that never admitted (e.g. WS tag, which releases inline).
         lane_release_job(ev.job_id);
         const auto term_epoch = fence_epoch(ev.job_id);   // BEFORE the prune
         prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
-        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
@@ -6705,6 +6778,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobFailed>([progress_forget](const JobFailed& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id) return;
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
         const auto term_epoch = fence_epoch(ev.job_id);   // BEFORE the prune
@@ -6713,7 +6789,6 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // reached frame_for's terminal branch — every failed job leaked one
         // progress-floor entry for the life of the process.
         progress_forget(ev.job_id);
-        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         // EXPECTATIONS.md §8 line 332: bot decides re-queue vs terminal
@@ -6740,11 +6815,13 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobCancelled>([frame_for](const JobCancelled& ev) {
+        std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id) return;
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
         const auto term_epoch = fence_epoch(ev.job_id);   // BEFORE the prune
         prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
-        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
@@ -6835,8 +6912,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             auto j = wq.get_job(id);
             if (j && j->decomposes()) {
                 wq.cancel(id);
-            } else {
-                wq.on_job_failed(id, "gpu " + std::to_string(ev.index)
+            } else if (j) {
+                wq.on_job_failed(*j, "gpu " + std::to_string(ev.index)
                                       + " went offline: " + ev.reason);
             }
         }
@@ -6969,13 +7046,15 @@ void HttpServer::stop() {
     // Clear the global the broadcaster reads, so nothing can re-acquire a
     // pointer to a driver that is about to unwind.
     set_scheduler_driver_instance(nullptr);
+    // Active HTTP operations need the I/O executor to deliver their deadlines.
+    // Stop queued work and drain active handlers BEFORE stopping that executor.
+    // Their keep-alive loops see stop_ and cannot start another request.
+    impl_->http_pool.stop();
+    impl_->http_pool.join();
+    impl_->io_work.reset();
     impl_->ioc.stop();
     for (auto& t : threads_) if (t.joinable()) t.join();
     threads_.clear();
-    // Drop connections still parked in the HTTP pool, then wait for its
-    // threads. stop() first so blocked handlers are not waited on forever.
-    impl_->http_pool.stop();
-    impl_->http_pool.join();
     if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
 }
 
@@ -7033,7 +7112,7 @@ void HttpServer::run() {
                        [this, sock = std::move(socket)]() mutable {
                 --impl_->http_queue_depth;   // dequeued: this one is ours now
                 try {
-                    handle_one_request(dispatcher_, events_, std::move(sock), api_token_);
+                    handle_one_request(dispatcher_, events_, std::move(sock), api_token_, stop_);
                 } catch (const std::exception& e) {
                     spdlog::error("http handler escaped: {}", e.what());
                 } catch (...) {

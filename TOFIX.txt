@@ -2,7 +2,8 @@ FOXBURROW AUDIT — FINDINGS AND COVERAGE
 Started: 2026-09-06
 Baseline: 033f22d (daemon source through 29041cf)
 Client baseline: makefoxbot 4afc5a49
-Status: IN PROGRESS. This is a cumulative audit, not a clean bill of health.
+Status: F001–F018 implemented; final integration reviewed from source only.
+        Broader audit coverage remains IN PROGRESS, not a clean bill of health.
 Scope: design, implementation, failure handling, performance/H2D, interfaces,
        configuration, build/install, diagnostics, tests, and documentation.
 Original audit constraint: source changes were excluded.
@@ -157,7 +158,11 @@ Fix direction: check every required step, stop on failure with the command and
 Validation: inject a failing executable for each step in a disposable fixture.
 
 F008 — HIGH — Late atomic-job callbacks can finish a different attempt
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Immutable Job attempt IDs now guard atomic callbacks, stage ownership,
+            load events and HTTP delivery effects. Stage IDs include the attempt
+            namespace even after retention cleanup. Dispatcher holds and SDXL
+            contexts retain the original owner. Duplicate completion is a no-op.
 Evidence: src/work_queue.cpp:38-105, 686-738, 822-843;
           src/gpu_runner.cpp:431-438, 1089, 1750, 1845.
 Trigger: cancel/fail an atomic job while its runner still holds it, submit a
@@ -173,7 +178,11 @@ Validation: barrier-controlled cancel, same-ID retry, late success and failure;
             verify the replacement job remains untouched in both cases.
 
 F009 — HIGH — Acknowledgements can erase a newer attempt's delivery state
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Result and terminal acknowledgements require exact delivery tokens scoped
+            to a 128-bit daemon instance identity. Cached result redelivery renews
+            its revision. makefoxbot captures tokens and compares deferred
+            terminal ownership under its mutation gate; REST deletion uses If-Match.
 Evidence: src/http_server.cpp:177-211, 3922-3937, 4129-4144;
           src/work_queue.cpp:898-914.
 Trigger: an acknowledgement for an earlier attempt arrives after the same ID
@@ -189,7 +198,11 @@ Validation: delayed and duplicated acknowledgements across same-ID retries,
             reconnects, and out-of-order completion/acknowledgement processing.
 
 F010 — HIGH — Partial HTTP requests can exhaust the connection worker pool
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Composed socket operations now have real shutdown deadlines: 30 seconds
+            for headers, ordinary bodies, responses and upgrades; ten minutes
+            for streamed LoRA bodies. The I/O executor stays alive through HTTP
+            draining so active deadlines can interrupt partial operations.
 Evidence: src/http_server.cpp:4320-4400 (handle_one_request).
 Trigger: enough peers send the first byte of an incomplete header and stall;
          incomplete ordinary request bodies provide another blocking path.
@@ -204,7 +217,11 @@ Validation: loopback peers stall after one byte, midway through headers and
             bodies, and during response reads; healthy requests still progress.
 
 F011 — HIGH — WebSocket input buffering has no aggregate backpressure
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Each session reserves capacity before reading: at most four queued or
+            processing messages and 128 MiB payload, with a 64 MiB message cap.
+            Completion returns capacity on the I/O strand. Closing sessions
+            discard queued handler effects and retained submission payloads.
 Evidence: src/http_server.cpp:607-636 (WSSession read/work handoff).
 Trigger: an authenticated session supplies frames faster than its serial
          work strand can process them, especially while a handler is slow.
@@ -219,7 +236,10 @@ Validation: block a handler while flooding valid maximum-sized frames; assert
             bounded memory and deterministic recovery/disconnection behavior.
 
 F012 — HIGH — Atomic state transitions do not synchronize job timestamps
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Job transitions and all timestamp reads/writes now share the Job mutex.
+            timings() returns a snapshot; terminal ownership prevents later
+            transitions and moves held model references out before freeing them.
 Evidence: src/job.cpp:96-150; include/foxburrow/job.hpp (timings accessor);
           src/work_queue.cpp (cancel and reap_terminal).
 Trigger: runner completion races with cancellation/failure of the same job.
@@ -235,7 +255,11 @@ Validation: host-only ThreadSanitizer stress of completion/cancel/failure and
             reaping, including a forced failed CAS and timestamp assertions.
 
 F013 — HIGH — Shutdown timeout can leave detached prep using a dead driver
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Scheduler CPU preparation uses owned joinable tasks. Shutdown closes
+            warm admission under the same lock as grants, joins preparation,
+            and drains every granted warm permit before destroying the driver.
+            A slow read may delay teardown; it no longer expires task ownership.
 Evidence: src/scheduler_driver.cpp:641-710, 1988-2015.
 Trigger: CPU prep remains active longer than the 30-second stop drain, and
          the driver is destroyed before the detached worker finishes.
@@ -333,7 +357,11 @@ Validation: sparse-file fixtures with huge advertised headers, excessive tensor
             counts and nesting; reject without allocating proportional memory.
 
 F018 — MEDIUM — REST timeout loses the handle to still-running work
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Accepted REST responses carry Location and X-Job-Id; timeout/failure
+            bodies include job_id and location. Successful responses carry the
+            result ETag for conditional deletion. Timeout leaves the original
+            job running; clients poll or cancel it instead of blindly resubmitting.
 Evidence: src/http_server.cpp:5083-5125.
 Trigger: synchronous generation takes longer than wait_timeout.
 Defect: the handler returns 504 while the queued job continues, but its error
@@ -391,3 +419,14 @@ and unresolved questions will be updated as each pass is completed.
 Probe limitation (batch 3): an isolated C++20 extraction of Job::set_state
 was prepared for ThreadSanitizer. Linking failed because the installed
 /usr/lib64/libtsan.so.2.0.0 is missing. No sanitizer result is claimed.
+
+Remediation review — 6 September 2026
+====================================
+All 18 recorded findings have implementation changes. Final review traced
+cancel/retry/late callback, stale ACK/reclaim, partial socket input, queued
+WebSocket frames, slow preparation shutdown, malformed metadata and direct
+weight-upload paths from source. No builds, tests, probes or live jobs were
+run after the user's source-only instruction. Earlier fixtures remain in the
+repository as historical work; they do not establish final integration health.
+The outstanding coverage above is broader audit work, not a claim that these
+18 changes establish correctness for every subsystem or workload.

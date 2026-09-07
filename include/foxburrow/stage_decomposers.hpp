@@ -21,6 +21,8 @@
 
 #include "foxburrow/stage_decomposer.hpp"
 
+#include <cstdint>
+
 namespace foxburrow {
 
 class SdxlStageDecomposer : public StageDecomposer {
@@ -85,7 +87,8 @@ void register_all_stage_decomposers();
 // held by the SDXL decomposer's process-lifetime registry. The happy path
 // frees it at FinalizeStage; the terminal JobFailed/JobCancelled handlers
 // call this so OOM / error / cancel paths free it too (else it leaks one
-// context per failed SDXL job). No-op for unknown / already-freed ids.
-void sdxl_release_base_context(const JobId& jid);
+// context per failed SDXL job). The immutable attempt ID prevents an old
+// terminal event from deleting a retry's context. Unknown IDs are a no-op.
+void sdxl_release_base_context(std::uint64_t attempt_id);
 
 }  // namespace foxburrow

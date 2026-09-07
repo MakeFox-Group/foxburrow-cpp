@@ -2568,10 +2568,10 @@ int main(int argc, char** argv) {
     // so OOM / error / cancel free it too (else one context leaks per failed
     // SDXL job). release() no-ops for non-SDXL / already-freed ids.
     bus.subscribe<foxburrow::JobFailed>([](const foxburrow::JobFailed& ev) {
-        foxburrow::sdxl_release_base_context(ev.job_id);
+        foxburrow::sdxl_release_base_context(ev.attempt_id);
     });
     bus.subscribe<foxburrow::JobCancelled>([](const foxburrow::JobCancelled& ev) {
-        foxburrow::sdxl_release_base_context(ev.job_id);
+        foxburrow::sdxl_release_base_context(ev.attempt_id);
     });
     // Wire StageBus to the event bus so cross-GPU handoffs publish
     // TransferDone (events.hpp).

@@ -15,9 +15,10 @@
 <p>Queue age and service-tier urgency are intended to bound residency preference so cold work can progress. Some cost inputs are measurements, some are configured/seeded estimates or proxies. The formula's existence does not establish starvation freedom or that it minimizes actual fleet H2D; candidate traces must be compared with subsequent uploads and evictions.</p>
 <p>Stage placement resolves and retains the admitted Job owner before reading its pin and queue-age snapshot. Missing or terminal owners are rejected. A replacement with the same public ID cannot lend its pin or urgency to an old stage while that stage is being scored.</p>
 <p>DAG admission stamps every stage with its owner's service tier and urgency budget. Scheduling metadata uses synchronized snapshots, including the home GPU used by destructive recovery. Retention cleanup compares immutable stage ownership against the current job, so repeatedly reusing a public ID does not retain older DAGs.</p>
+<p>An explicit GPU pin restricts the ordinary candidate loop and retains its feasibility gates. Fusion therefore checks each proposed width on the pinned card and can fall back to a narrower batch.</p>
 <h2>Known scheduling and job-lifetime defects</h2>
 <table><thead><tr><th>Finding</th><th>Current limitation</th></tr></thead><tbody>
-<tr><td>F041, F046</td><td>Pinned fusion candidates and grouped tail siblings bypass parts of feasibility checking.</td></tr>
+<tr><td>F046</td><td>Grouped tail siblings bypass individual feasibility checking.</td></tr>
 <tr><td>F042, F043</td><td>Fused execution can swallow a device fault before central recovery, and cancelling every public member does not stop the batch's loading, H2D and rendering.</td></tr>
 <tr><td>F047</td><td>An enqueue exception can end the scheduling thread.</td></tr>
 </tbody></table>

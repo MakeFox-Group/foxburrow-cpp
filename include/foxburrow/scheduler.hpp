@@ -147,6 +147,11 @@ public:
     // Same, but excluding cards committed to another job (see Schedulable::blocked_gpus).
     PlacementDecision place(const Stage& stage, const std::set<int>& blocked_gpus,
                             bool quiet = false) const;
+    // A grouped drain may reuse a chosen lane only after EACH member passes
+    // the ordinary placement gates there. This does not override a user pin.
+    PlacementDecision place_on(const Stage& stage, int gpu_index,
+                               const std::set<int>& blocked_gpus,
+                               bool quiet = false) const;
 
     // The shared scoring core. Public for tests; in production
     // called only by the two place() methods.

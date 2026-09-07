@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 17 confirmed source findings remain, plus 1 open question.
+Ledger: 16 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -188,21 +188,6 @@ Fix direction: give rings explicit live owner leases/generations and retire
                only that owner's uses. Concurrent owners need separate storage
                or a shared serialization lease; reference counting alone cannot
                stop simultaneous writes of different weights.
-
-F041 — MEDIUM — Pinned placement bypasses feasibility and fusion width fallback
-Status: CONFIRMED / SOURCE
-Evidence: src/scheduler.cpp:381,550–584;
-          src/scheduler_driver.cpp:872–955; src/job.cpp:654;
-          src/dispatcher.cpp:2192–2197.
-Trigger: fusion's widest candidate cannot fit, but a narrower batch could.
-Defect: the driver pins every candidate; the pinned placement branch returns
-        after basic card/power/operation/busy checks without the normal memory
-        feasibility gates. Expected cost is sampled but not used to reject it.
-Impact: the maximum width is admitted instead of shrinking; later reservation
-        or execution can fail, causing avoidable retries and memory churn.
-Fix direction: use the pin to restrict candidate cards, then apply required
-               feasibility checks before admission; preserve only documented
-               operation-specific overlap exceptions.
 
 F042 — HIGH — Fused execution swallows device faults before runner recovery
 Status: CONFIRMED / SOURCE

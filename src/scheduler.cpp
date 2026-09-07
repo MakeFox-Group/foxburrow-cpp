@@ -395,6 +395,18 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
     return place(stage, {});
 }
 
+PlacementDecision Scheduler::place_on(const Stage& stage, int gpu_index,
+                                      const std::set<int>& blocked_gpus,
+                                      bool quiet) const {
+    if (!Gpus::initialised() || gpu_index < 0
+        || gpu_index >= static_cast<int>(Gpus::instance().lane_count()))
+        return RejectReason{"grouped placement target out of range"};
+    auto excluded = blocked_gpus;
+    for (std::size_t i = 0; i < Gpus::instance().lane_count(); ++i)
+        if (static_cast<int>(i) != gpu_index) excluded.insert(static_cast<int>(i));
+    return place(stage, excluded, quiet);
+}
+
 PlacementDecision Scheduler::place(const Stage& stage,
                                    const std::set<int>& blocked_gpus,
                                    bool quiet) const {
@@ -550,7 +562,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         foxburrow::broker_instance().reconcile_keepers(now_ms, warm);
     }
 
-    // Honour explicit pin.
+    // Validate the pin's explicit configuration errors up front. A valid pin
+    // restricts the candidate set below; it never bypasses feasibility.
     if (sch.pinned_gpu) {
         const int idx = *sch.pinned_gpu;
         if (idx < 0 || idx >= static_cast<int>(gpus.lane_count())) {
@@ -571,20 +584,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             return RejectReason{"pinned_gpu cannot run op " + sch.op_tag
                                 + " (user pin; invalid for this op)"};
         }
-        // ONE TASK PER GPU (operator rule): a pinned stage runs only when its card
-        // is fully idle. The TAGGER ("tag") is the SOLE exception — it has a
-        // dedicated per-device MemPool and is allowed to overlap a busy GPU. Every
-        // other pinned op (generate/upscale/vlm/...) DEFERS (transient) until the
-        // pinned card frees, rather than running a second task on it concurrently.
-        if (sch.op_tag != "tag"
-            && (lane_g.busy_status() == Gpu::Busy::Busy || lane_g.pending_work() > 0)) {
-            return RejectReason{"pinned " + lane_tag(gpus, idx)
-                                + " busy (one-task-per-GPU; deferring)",
-                                /*transient=*/true};
-        }
-        Placement p;
-        p.gpu_index = idx;
-        return p;
     }
 
     Placement best;
@@ -867,6 +866,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // re-checks downstream (admit_activation + with_oom_recovery is the physical fence), so any
     // mis-score self-corrects on the next round. A per-candidate snapshot would only tighten cosmetics.
     for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
+        if (sch.pinned_gpu && static_cast<int>(i) != *sch.pinned_gpu) continue;
         auto& ln = gpus.lane(static_cast<int>(i));
         auto& g = ln.card();
         if (g.power_status() != Gpu::Power::Online) {

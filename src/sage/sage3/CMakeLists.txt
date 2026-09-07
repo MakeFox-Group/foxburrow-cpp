@@ -5,6 +5,22 @@
 # box with CUDA >= 12.8; at runtime foxburrow::sage3::available() gates on
 # an actual sm120/121 device.
 
+# VENDORED CODE IS EXEMPT FROM THE WARNING CONTRACT, and only this directory.
+#
+# SageAttention3 and CUTLASS are upstream sources we do not author and must not
+# edit. cmake/Warnings.cmake adds -Wall -Wextra -Wpedantic -Werror and
+# -Werror=all-warnings as a DIRECTORY property inherited here, which turns
+# their ordinary notes -- C++20 captures in a C++17 target, dozens of signed
+# conversions -- into hard build failures. Suppressing them one diagnostic
+# number at a time is a treadmill: each nvcc release finds more.
+#
+# Clearing the inherited COMPILE_OPTIONS for THIS directory keeps every warning
+# an error in our own sources, where the contract is meant to bite, and stops it
+# at the vendored boundary. The debuggability flags are re-added below because
+# they are ours, not the warning policy's.
+set_directory_properties(PROPERTIES COMPILE_OPTIONS "")
+add_compile_options($<$<CONFIG:Release>:-g1> $<$<CONFIG:Release>:-fno-omit-frame-pointer>)
+
 # Directory-scoped: strip -gencode/-arch tokens libtorch pushed into the
 # global CUDA flags. Shadowing the variable here does not affect the parent.
 string(REGEX REPLACE "-gencode[= ]arch=[^ ]+" "" _sage3_cuda_flags "${CMAKE_CUDA_FLAGS}")
@@ -46,7 +62,19 @@ target_compile_options(foxburrow_sage3 PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT16_CONVERSIONS__>
     $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT162_OPERATORS__>
     $<$<COMPILE_LANGUAGE:CUDA>:-U__CUDA_NO_BFLOAT162_CONVERSIONS__>
+    # 3357 "capturing structured bindings is a C++20 feature": SageAttention
+    # and CUTLASS are VENDORED and this target is pinned to C++17 on purpose,
+    # so upstream's C++20-isms are diagnosed here. The build contract's
+    # -Werror=all-warnings turns that note into a hard failure of code we do
+    # not author and must not edit. Suppressed for THIS target and THIS
+    # diagnostic only -- our own sources keep every warning as an error.
+    $<$<COMPILE_LANGUAGE:CUDA>:--diag-suppress=3357>
 )
+# The other half of the vendored exemption: CMAKE_COMPILE_WARNING_AS_ERROR is
+# a TARGET property, so clearing the directory's COMPILE_OPTIONS above does
+# not touch it and -Werror survived on its own.
+set_target_properties(foxburrow_sage3 PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
+
 target_compile_definitions(foxburrow_sage3 PRIVATE
     QBLKSIZE=128 KBLKSIZE=128 CTA256 DQINRMEM EXECMODE=0 NDEBUG
 )

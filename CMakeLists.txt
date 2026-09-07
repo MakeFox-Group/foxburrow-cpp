@@ -1,5 +1,16 @@
 cmake_minimum_required(VERSION 3.27)
 
+# CMP0167: the bundled FindBoost module is gone; Boost ships its own config.
+# Declared explicitly rather than left to default, because the build contract
+# in cmake/Warnings.cmake sets CMAKE_ERROR_DEPRECATED, which promotes the
+# "policy not set" notice to a hard configure failure -- the tree did not
+# configure at all until this was stated. NEW is the real fix, not a
+# suppression: Boost 1.90 installs BoostConfig.cmake, so find_package resolves
+# through the upstream config and keeps working when the module stays removed.
+if(POLICY CMP0167)
+    cmake_policy(SET CMP0167 NEW)
+endif()
+
 # CUDA toolchain MUST be configured before project(LANGUAGES CUDA), otherwise
 # CMake's CUDA compiler detection runs without nvcc on PATH and without an
 # arch list, then fails to identify the compiler. Both vars are repeated
@@ -448,7 +459,13 @@ add_library(foxburrow_core STATIC
     src/zimage_pipeline.cpp
 )
 target_include_directories(foxburrow_core PUBLIC include)
-target_include_directories(foxburrow_core PRIVATE third_party ${FDK_AAC_INCLUDE_DIR})
+# third_party as SYSTEM: vendored headers (minimp4, stb_image) are upstream
+# code we do not author, and the build contract's -Werror turns their
+# sign-compare / fallthrough / unused-variable diagnostics into hard
+# failures. SYSTEM silences the vendored headers WITHOUT downgrading a
+# single warning in our own sources, which is what the contract asks for.
+target_include_directories(foxburrow_core PRIVATE ${FDK_AAC_INCLUDE_DIR})
+target_include_directories(foxburrow_core SYSTEM PRIVATE third_party)
 target_link_libraries(foxburrow_core PUBLIC
     ${TORCH_LIBRARIES}
     ${TORCH_CUPTI_LIBRARY}

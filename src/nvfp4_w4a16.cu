@@ -219,7 +219,11 @@ __global__ void nvfp4_dequant_kernel(const unsigned char* __restrict__ wq,
 constexpr int BM = 64, BN = 64, BK = 64;
 constexpr int kTileThreads = 256;          // 16x16, each thread owns a 4x4 tile
 
-__global__ void __launch_bounds__(kTileThreads)
+// [[maybe_unused]]: the tiled variant is kept beside the shipping kernel as a
+// measured alternative, not dead code to delete -- but nothing dispatches to
+// it today, and the build contract turns "declared but never referenced"
+// into an error.
+[[maybe_unused]] __global__ void __launch_bounds__(kTileThreads)
 nvfp4_w4a16_tiled(const __nv_bfloat16* __restrict__ x,    // [M, K]
                   const unsigned char* __restrict__ wq,   // [N, K/2]
                   const unsigned char* __restrict__ ws,   // [N, K/16]

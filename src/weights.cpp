@@ -370,7 +370,9 @@ std::size_t reclaim_pinned_host(const char* why, bool force) noexcept try {
         lk.lock();
         if (generation.load(std::memory_order_acquire) != seen) return 1;
     } else {
-        lk.try_lock();
+        // try_lock() is [[nodiscard]]; owns_lock() below is the real test,
+        // so the result is discarded deliberately and said so.
+        (void)lk.try_lock();
         if (!lk.owns_lock()) return 0;      // another thread is already reclaiming
         const auto now = std::chrono::steady_clock::now();
         if (last.time_since_epoch().count() != 0 &&

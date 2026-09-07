@@ -122,7 +122,7 @@ ProfileStore::lookup_any(const std::string& stage, const std::string& family) co
     const std::string suffix = "/" + family + "/" + stage + "/";
     ProfileStats best{};
     bool found = false;
-    for (const std::string prefix : {std::string(), std::string("fleet:")}) {
+    for (const auto& prefix : {std::string(), std::string("fleet:")}) {
         for (const auto& [key, series] : by_key_) {
             // key is [fleet:]family/stage/bucket — match family/stage exactly.
             const std::string want = prefix + family + "/" + stage + "/";
@@ -148,7 +148,7 @@ std::size_t ProfileStore::max_feasible_pixels(const std::string& family,
                                               std::uint64_t budget) const {
     // (stage/bucket) -> p95, native keyspace shadowing fleet.
     std::unordered_map<std::string, std::uint64_t> p95_of;
-    for (const std::string prefix : {std::string(), std::string("fleet:")}) {
+    for (const auto& prefix : {std::string(), std::string("fleet:")}) {
         const std::string want = prefix + family + "/";
         for (const auto& [key, series] : by_key_) {
             if (key.rfind(want, 0) != 0) continue;
@@ -184,7 +184,7 @@ std::optional<ProfileStats>
 ProfileStore::worst_for_family(const std::string& family) const {
     ProfileStats best{};
     bool found = false;
-    for (const std::string prefix : {std::string(), std::string("fleet:")}) {
+    for (const auto& prefix : {std::string(), std::string("fleet:")}) {
         const std::string want = prefix + family + "/";
         for (const auto& [key, series] : by_key_) {
             if (key.rfind(want, 0) != 0) continue;

@@ -264,7 +264,12 @@ torch::Tensor swiglu_fused(const torch::Tensor& h, int64_t ffn)
         default: TORCH_CHECK(false, "swiglu_fused: unsupported dtype");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    auto sizes = hc.sizes().vec(); sizes.back() = ffn;
+    // sizes.back() only after proving there IS a back(): the compiler cannot
+    // see that a tensor always has at least one dimension, so under -Werror
+    // it reads the unguarded call as a possible index of -1.
+    auto sizes = hc.sizes().vec();
+    TORCH_CHECK(!sizes.empty(), "swiglu_fused: input has no dimensions");
+    sizes.back() = ffn;
     return out.view(sizes);
 }
 

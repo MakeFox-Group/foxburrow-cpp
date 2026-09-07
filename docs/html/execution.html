@@ -14,12 +14,12 @@
 <p>The scheduler filters candidates using capability/policy, card state, lane commitments and fit constraints. It estimates missing weight bytes by subtracting resident required payloads from the candidate footprint. It prices those uploads and input transfers, considers eviction cost, useful residency, throughput, keeper protection, waiting work and retention heat, and applies layout dwell to discourage rapid family rotation.</p>
 <p>Queue age and service-tier urgency are intended to bound residency preference so cold work can progress. Some cost inputs are measurements, some are configured/seeded estimates or proxies. The formula's existence does not establish starvation freedom or that it minimizes actual fleet H2D; candidate traces must be compared with subsequent uploads and evictions.</p>
 <p>Stage placement resolves and retains the admitted Job owner before reading its pin and queue-age snapshot. Missing or terminal owners are rejected. A replacement with the same public ID cannot lend its pin or urgency to an old stage while that stage is being scored.</p>
+<p>DAG admission stamps every stage with its owner's service tier and urgency budget. Scheduling metadata uses synchronized snapshots, including the home GPU used by destructive recovery. Retention cleanup compares immutable stage ownership against the current job, so repeatedly reusing a public ID does not retain older DAGs.</p>
 <h2>Known scheduling and job-lifetime defects</h2>
 <table><thead><tr><th>Finding</th><th>Current limitation</th></tr></thead><tbody>
-<tr><td>F031, F033</td><td>Repeated reuse of a public ID retains obsolete DAG records. Separately, unsynchronized home-GPU metadata can race destructive recovery selection.</td></tr>
-<tr><td>F041, F046, F049</td><td>Pinned fusion candidates and grouped tail siblings bypass parts of feasibility checking. Generate DAG admission also drops the owner's service tier/urgency budget, leaving stage defaults to govern placement.</td></tr>
+<tr><td>F041, F046</td><td>Pinned fusion candidates and grouped tail siblings bypass parts of feasibility checking.</td></tr>
 <tr><td>F042, F043</td><td>Fused execution can swallow a device fault before central recovery, and cancelling every public member does not stop the batch's loading, H2D and rendering.</td></tr>
-<tr><td>F047, F050</td><td>An enqueue exception can end the scheduling thread. Delayed lifecycle events for the same attempt can regress protocol state or remove terminal retry delivery, despite correct cross-attempt fencing.</td></tr>
+<tr><td>F047</td><td>An enqueue exception can end the scheduling thread.</td></tr>
 </tbody></table>
 <h2>Intermediate tensors</h2>
 <p>StageBus carries stage outputs and their placement/lifetime information. Consumers may reuse a tensor on its device or move it to the requested device. The inspected cross-GPU path stages through pinned host memory with blocking copies. That path deliberately pays a host round trip and is distinct from model-master upload.</p>

@@ -119,7 +119,7 @@ public:
     // §U.7 service tier (premium/free) — drives the urgency coupled-quad (premium
     // forces @30s, free @300s). Bot sets it from the user access level on submit;
     // defaults Premium (in-memory, no DB). Orthogonal to kind, so settable like pinned_gpu.
-    ServiceTier      service_tier() const { return service_tier_; }
+    ServiceTier      service_tier() const { return scheduling_snapshot().tier; }
 
     // The "primary model" the scheduler uses for routing / residency
     // scoring. Atomic jobs return their single model; composite jobs
@@ -136,21 +136,30 @@ public:
     // is final and can never be overwritten by a live one (D#6). Callers moving a job to a LIVE state
     // (Running/Assigned) check the return and skip the now-moot admit/push when it comes back false.
     bool             set_state(JobState s);
+    // Publish the failure reason and terminal state together, before dropping holds.
+    bool             fail(std::string error);
+    struct TerminalSnapshot {
+        JobState state;
+        std::string error;
+        JobTimings timings;
+    };
+    TerminalSnapshot terminal_snapshot() const;
     double           progress_pct() const { return progress_.load(std::memory_order_acquire); }
     void             set_progress(double pct);
     std::string      error_message() const;
     void             set_error(std::string msg);
-    std::optional<int> pinned_gpu() const { return pinned_gpu_; }
+    std::optional<int> pinned_gpu() const { return scheduling_snapshot().pinned_gpu; }
     void             set_pinned_gpu(int gpu_index);
-    void             set_service_tier(ServiceTier t) { service_tier_ = t; }
+    void             set_service_tier(ServiceTier t) { std::lock_guard lk(mu_); service_tier_ = t; }
 
     // §U.7 per-job forcing budget (ms of wait before this job force-places), sent by the bot as
     // urgency_budget_ms. How long a user may be left queued is a service promise the BOT owns, so
     // it travels with the job rather than being compiled in or set per-host in foxburrow.ini —
     // otherwise the SLA silently differs between burrows. Unset -> fall back to this daemon's
     // per-tier scheduler.urgency_*_budget_ms, so an older bot behaves exactly as before.
-    std::optional<double> urgency_budget_ms() const { return urgency_budget_ms_; }
+    std::optional<double> urgency_budget_ms() const { return scheduling_snapshot().urgency_budget_ms; }
     void set_urgency_budget_ms(double ms) {
+        std::lock_guard lk(mu_);
         if (ms > 0.0) urgency_budget_ms_ = ms;
     }
 
@@ -158,13 +167,23 @@ public:
     // (latent-locality; -1 = unpinned), the provisional-pin firm flag (soft at ACCEPT
     // -> hard at CLAIM, §7.2.2), and the arm-gen that keys the one-shot progress bond
     // (bumped on each re-float so a pre-switch reclaim rolls the un-consumed bond back).
-    int              home_gpu()    const { return home_gpu_; }
-    void             set_home_gpu(int g) { home_gpu_ = g; }
-    bool             pin_firmed()  const { return pin_firmed_; }
-    bool             firm_pin()          { bool was = pin_firmed_; pin_firmed_ = true; return !was; }   // §B2: true on accept->firm transition
-    void             release_pin()       { home_gpu_ = -1; pin_firmed_ = false; }
-    std::uint64_t    arm_gen()     const { return arm_gen_; }
-    void             bump_arm_gen()      { ++arm_gen_; }
+    struct SchedulingSnapshot {
+        JobState state;
+        std::optional<int> pinned_gpu;
+        ServiceTier tier;
+        std::optional<double> urgency_budget_ms;
+        int home_gpu;
+        bool pin_firmed;
+        std::uint64_t arm_gen;
+    };
+    SchedulingSnapshot scheduling_snapshot() const;
+    int              home_gpu()    const { return scheduling_snapshot().home_gpu; }
+    void             set_home_gpu(int g) { std::lock_guard lk(mu_); home_gpu_ = g; }
+    bool             pin_firmed()  const { return scheduling_snapshot().pin_firmed; }
+    bool             firm_pin()          { std::lock_guard lk(mu_); bool was = pin_firmed_; pin_firmed_ = true; return !was; }
+    void             release_pin()       { std::lock_guard lk(mu_); home_gpu_ = -1; pin_firmed_ = false; }
+    std::uint64_t    arm_gen()     const { return scheduling_snapshot().arm_gen; }
+    void             bump_arm_gen()      { std::lock_guard lk(mu_); ++arm_gen_; }
     JobTimings       timings()      const;
     // SLA wait anchor: the bot sends queued_ms_ago (ms since the job entered its queue, preserved across
     // reclaims). Back-date enqueued_at off submitted_at so the scheduler's wait grows from the ORIGINAL
@@ -250,7 +269,8 @@ private:
     std::string           error_;
     JobResult             result_;
     std::vector<std::shared_ptr<void>> holds_;   // host-cache holds, see add_hold
-    mutable std::mutex    mu_;   // protects transitions + timings_ + error_ + result_ + holds_
+    mutable std::mutex    mu_;   // protects transitions, scheduling metadata, timings, error, result, holds
+    bool transition_locked_(JobState s, std::vector<std::shared_ptr<void>>& released);
     // Move the holds out under mu_ and drop them after — a multi-GiB host free
     // (when the pool has already forgotten the entry) must not run under mu_.
     void release_holds_();

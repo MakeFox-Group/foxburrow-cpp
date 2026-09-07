@@ -95,6 +95,11 @@ using tcp = asio::ip::tcp;
 
 namespace {
 
+bool terminal_job_state(JobState state) noexcept {
+    return state == JobState::Done || state == JobState::Failed
+        || state == JobState::Cancelled;
+}
+
 // ===========================================================================
 // Lane admission occupancy (slot accounting).
 //
@@ -1371,9 +1376,10 @@ void ws_push_result_ready(WSSession& session,
     meta["req_id"] = info.req_id;
     meta["job_id"] = job_id;
     meta["kind"]   = std::string(foxburrow::to_string(j->kind()));
-    const auto state = j->state();
+    const auto terminal = j->terminal_snapshot();
+    const auto state = terminal.state;
     if (state == foxburrow::JobState::Failed) {
-        const std::string err = j->error_message();
+        const std::string& err = terminal.error;
         meta["ok"]    = false;
         meta["error"] = err;
         // E#32: carry error_class on result_ready too (job_event{failed} already does). The bot's
@@ -5147,7 +5153,8 @@ void handle_one_request(
                                 std::this_thread::sleep_for(
                                     std::chrono::milliseconds(20));
                             }
-                            const auto s = j->state();
+                            const auto terminal = j->terminal_snapshot();
+                            const auto s = terminal.state;
                             if (s != foxburrow::JobState::Done) {
                                 http::response<http::string_body> r{
                                     s == foxburrow::JobState::Failed
@@ -5159,7 +5166,7 @@ void handle_one_request(
                                 nlohmann::json e;
                                 e["status"] = (s == foxburrow::JobState::Failed
                                                ? "failed" : "timeout");
-                                e["error"]  = j->error_message();
+                                e["error"]  = terminal.error;
                                 e["job_id"] = j->id();
                                 e["location"] = "/api/v1/jobs/" + j->id();
                                 r.set(http::field::location, "/api/v1/jobs/" + j->id());
@@ -5171,7 +5178,7 @@ void handle_one_request(
                                 // the bot's retry logic.
                                 if (s == foxburrow::JobState::Failed) {
                                     const auto ec_str = foxburrow::to_string(
-                                        foxburrow::classify_error(j->error_message()));
+                                        foxburrow::classify_error(terminal.error));
                                     e["error_class"] = std::string(ec_str);
                                 }
                                 r.body() = json_dump(e);
@@ -5431,11 +5438,12 @@ void handle_one_request(
             // Helper: foxburrow::Job → JSON shape used by /jobs endpoints.
             auto job_to_json = [](const foxburrow::Job& j) {
                 nlohmann::json out;
+                const auto terminal = j.terminal_snapshot();
                 out["job_id"] = j.id();
                 out["result_token"] = foxburrow::delivery_token(
                     ws_instance_id() + ":result", j.result_meta().revision);
                 out["kind"]   = std::string(foxburrow::to_string(j.kind()));
-                switch (j.state()) {
+                switch (terminal.state) {
                     case foxburrow::JobState::Queued:    out["state"] = "queued"; break;
                     case foxburrow::JobState::Assigned:  out["state"] = "assigned"; break;
                     case foxburrow::JobState::Running:   out["state"] = "running"; break;
@@ -5445,12 +5453,12 @@ void handle_one_request(
                 }
                 out["progress"] = j.progress_pct();
                 if (auto p = j.pinned_gpu()) out["pinned_gpu"] = *p;
-                const auto& err = j.error_message();
+                const auto& err = terminal.error;
                 if (!err.empty()) out["error"] = err;
                 // Metadata only — this runs for EVERY job in the map, so
                 // copying each full payload here would be gratuitous.
                 const auto rm = j.result_meta();
-                if (j.state() == foxburrow::JobState::Done
+                if (terminal.state == foxburrow::JobState::Done
                     && !rm.content_type.empty()) {
                     out["content_type"] = rm.content_type;
                     out["content_length"] = rm.size;
@@ -5584,11 +5592,12 @@ void handle_one_request(
                 }
 
                 // /result — depends on state + result bytes.
-                const auto state = jp->state();
+                const auto terminal = jp->terminal_snapshot();
+                const auto state = terminal.state;
                 if (state == foxburrow::JobState::Failed) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::internal_server_error,
-                        "job failed: " + jp->error_message(), "job_failed");
+                        "job failed: " + terminal.error, "job_failed");
                     write_http(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
@@ -6559,10 +6568,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     bus.subscribe<JobSubmitted>([frame_for](const JobSubmitted& ev) {
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
-        if (!j || j->attempt_id() != ev.attempt_id) return;
-        // NEVER TWICE: a (re)admission of this id invalidates any buffered
-        // terminal from a previous run — see the outbox note at the top.
-        outbox_clear(ev.job_id);
+        if (!j || j->attempt_id() != ev.attempt_id
+            || j->state() != JobState::Queued) return;
+        // Admission already cleared the old outbox synchronously. A delayed
+        // lifecycle event must never clear this attempt's terminal record.
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
@@ -6572,7 +6581,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     bus.subscribe<JobAssigned>([frame_for](const JobAssigned& ev) {
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
-        if (!j || j->attempt_id() != ev.attempt_id) return;
+        if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
         // Record the GPU this (atomic) job landed on so GpuOffline can fail it.
         // An atomic job has a single placement, keyed by its own id.
         note_job_gpu(ev.job_id, ev.job_id, ev.gpu_index);
@@ -6591,7 +6600,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     bus.subscribe<StageStarted>([frame_for, stage_progress_pct](const StageStarted& ev) {
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job_for_stage(ev.stage_id);
-        if (!j) return;
+        if (!j || terminal_job_state(j->state())) return;
         // Record the GPU this composite job's stage runs on. Composite jobs are
         // not pinned_gpu()-pinned, so this is how GpuOffline learns a Generate
         // job's CURRENT stage is on the downed card and must be failed (else its
@@ -6620,7 +6629,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     bus.subscribe<ComponentLoadStarted>([frame_for](const ComponentLoadStarted& ev) {
         std::lock_guard delivery_lock(job_delivery_mutex(ev.job_id));
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
-        if (!j || j->attempt_id() != ev.attempt_id) return;
+        if (!j || j->attempt_id() != ev.attempt_id || terminal_job_state(j->state())) return;
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},

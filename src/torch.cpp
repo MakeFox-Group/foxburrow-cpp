@@ -183,11 +183,12 @@ std::size_t torch_card(int dev, const JobId& own_job,
         // home_gpu() is a LANE index; dev is a CUDA ORDINAL. Comparing them
         // raw killed jobs on the WRONG CARD on any split/multi-card host
         // (audit F3, critical). Map through the lane table, always.
-        const int h = j->home_gpu();
+        const auto scheduling = j->scheduling_snapshot();
+        const int h = scheduling.home_gpu;
         if (h < 0
             || h >= static_cast<int>(Gpus::instance().lane_count())
             || Gpus::instance().lane(h).card().cuda_index() != dev) continue;
-        const auto st = j->state();
+        const auto st = scheduling.state;
         if (st == JobState::Done || st == JobState::Failed
             || st == JobState::Cancelled) continue;
         // STALE-CHARGE PROTECTION (gate #3): a peer whose RUNNING stage

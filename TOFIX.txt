@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 30 confirmed source findings remain, plus 1 open question.
+Ledger: 25 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -154,20 +154,6 @@ Fix direction: own capture as an exception-safe session with explicit abort/end
                handling that balances stream capture, gates, and pool routing
                exactly once, including failures inside capture_end itself.
 
-F031 — MEDIUM — Reusing a public job ID prevents retired DAG reclamation
-Status: CONFIRMED / SOURCE
-Evidence: src/work_queue.cpp:168,203–205,240,608,736,874,959–964.
-Trigger: repeatedly cancel/fail/finish a DAG and resubmit the same public ID
-         before terminal retention expires, acknowledging retained results
-         after success when applicable.
-Defect: stages receive unique attempt-specific IDs, but orphan cleanup tests
-        only whether jobs_ contains their public job_id. A current replacement
-        therefore keeps every retired attempt's stage records alive.
-Impact: repeated retries accumulate obsolete graph state and enlarge scans
-        even though stale callbacks correctly reject the replacement owner.
-Fix direction: reap by immutable admitted owner and retention deadline; let
-               actual in-flight shared ownership preserve only live work.
-
 F032 — MEDIUM — Same-key load waiters reserve and evict host capacity twice
 Status: CONFIRMED / SOURCE
 Evidence: src/sdxl_components.cpp:1054–1061,1101;
@@ -182,20 +168,6 @@ Impact: useful host masters and their idle device copies are evicted needlessly,
 Fix direction: let the per-key producer own the capacity reservation and share
                its outcome with waiters; preserve reservation-before-disk-gate
                ordering without charging duplicate production work.
-
-F033 — HIGH — Home-GPU metadata races destructive recovery selection
-Status: CONFIRMED / SOURCE
-Evidence: include/foxburrow/job.hpp:161–165,246;
-          src/scheduler_driver.cpp:1623,1645,1945;
-          src/gpu_runner.cpp:1493; src/torch.cpp:181–189.
-Trigger: a driver assigns/releases a job's home GPU while another lane runs
-         torch recovery and reads a snapshot of retained Job pointers.
-Defect: home_gpu_ is a plain int read/written without shared synchronization;
-        retaining the Job object does not synchronize its scheduling fields.
-Impact: C++ data race and inconsistent peer selection during destructive
-        recovery. The repaired timestamp snapshot does not cover this field.
-Fix direction: synchronize metadata changes and obtain a coherent scheduling
-               snapshot, including related pin/home fields used by recovery.
 
 F034 — HIGH — Staging-ring CUDA failures still publish success and reuse buffers
 Status: CONFIRMED / SOURCE
@@ -389,35 +361,6 @@ Fix direction: explicitly own/drain quiesce tasks before their GPU/allocator
                dependencies are destroyed. This finding concerns the graceful
                teardown path, not the separate signal re-raise behavior.
 
-F049 — MEDIUM — Generate DAG admission drops service tier and urgency budget
-Status: CONFIRMED / SOURCE
-Evidence: src/scheduler_driver.cpp:1011; src/job.cpp:540–554;
-          include/foxburrow/stage.hpp:274–275; src/scheduler.cpp:415–416.
-Trigger: a Free-tier generation or a request with a supplied urgency budget is
-         decomposed through normal Generate DAG admission.
-Defect: the driver calls the pipeline decomposer directly, bypassing the Job
-        wrapper containing the stage tier/budget setters. Stages retain their
-        Premium/null defaults, which stage placement reads instead of the owner.
-Impact: actual client SLA and tier do not govern stage urgency/fairness; default
-        urgency can force unnecessary cold loads and undermine H2D policy.
-Fix direction: propagate scheduling metadata centrally during DAG admission,
-               using a consistent owner snapshot for every job kind.
-
-F050 — HIGH — Reordered events for the same attempt undo terminal delivery
-Status: CONFIRMED / SOURCE
-Evidence: src/work_queue.cpp:99–110,405–412;
-          src/http_server.cpp:6562–6603.
-Trigger: after submit installs the Job and unlocks, a driver tick finishes/fails
-         it before submit publishes JobSubmitted; likewise cancellation can
-         occur between on_job_started's identity check and event publication.
-Defect: HTTP handlers check attempt identity but accept obsolete lifecycle
-        transitions for that same attempt. A late JobSubmitted clears its
-        terminal outbox and broadcasts queued; late starts restore GPU routing.
-Impact: terminal retry delivery can be lost and clients see regressed state.
-        Per-ID serialization and cross-attempt fencing do not order publication.
-Fix direction: order/version lifecycle transitions and reject obsolete states;
-               remove delayed outbox clearing already performed at admission.
-
 F051 — HIGH — A stale FillPlan can overwrite a newer pinned slot occupant
 Status: CONFIRMED / SOURCE
 Evidence: include/foxburrow/cuda_arena.hpp:980–988;
@@ -465,22 +408,6 @@ Impact: cuMem operations can overlap capture despite the explicit zero-overlap
 Fix direction: acquire a real exclusive driver barrier before stream capture
                starts, drain existing claims, and balance its release on every
                exit. Logging the overlap is not an exclusion mechanism.
-
-F054 — MEDIUM — REST can observe failure before its reason is installed
-Status: CONFIRMED / SOURCE
-Evidence: src/work_queue.cpp:842–843; src/job.cpp:129–133;
-          src/http_server.cpp:5145–5177; include/foxburrow/events.hpp:289.
-Trigger: a synchronous HTTP waiter observes Failed between the queue's state
-         transition and its separate error-message update.
-Defect: set_state publishes terminal state and can release large host holds
-        before returning; set_error runs afterward. The HTTP handler retains
-        the Job and polls without the queue lock, then reads the error twice
-        to serialize its text and classification.
-Impact: REST can return an empty error classified Retryable even for a capacity,
-        invalid-parameter or device-fault failure; text and class can disagree.
-        The WebSocket failure event is published after the reason is installed.
-Fix direction: publish reason, terminal state and timestamp in one Job mutation,
-               release holds afterward, and serialize one coherent snapshot.
 
 Open question requiring caller confirmation
 ==========================================

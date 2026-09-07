@@ -111,26 +111,55 @@ bool Job::set_state(JobState s) {
         // Serialize competing writers and timing readers. Publishing an atomic
         // state alone cannot protect speculative ordinary timestamp writes.
         std::lock_guard lk(mu_);
-        const JobState cur = state_.load(std::memory_order_relaxed);
-        if (cur == JobState::Cancelled || cur == JobState::Failed || cur == JobState::Done)
-            return cur == s;
-        const auto now = std::chrono::steady_clock::now();
-        switch (s) {
-            case JobState::Assigned:  timings_.assigned_at = now;  break;
-            case JobState::Running:   timings_.started_at = now;   break;
-            case JobState::Done:
-            case JobState::Failed:
-            case JobState::Cancelled:
-                timings_.completed_at = now;
-                released.swap(holds_);
-                break;
-            default: break;
-        }
-        state_.store(s, std::memory_order_release);
+        if (!transition_locked_(s, released)) return false;
     }
     // Releasing the final reference can free GiB of host storage. Do that
     // outside mu_, after the terminal transition prevents new holds.
     return true;
+}
+
+bool Job::transition_locked_(JobState s, std::vector<std::shared_ptr<void>>& released) {
+    const JobState cur = state_.load(std::memory_order_relaxed);
+    if (cur == JobState::Cancelled || cur == JobState::Failed || cur == JobState::Done)
+        return cur == s;
+    const auto now = std::chrono::steady_clock::now();
+    switch (s) {
+        case JobState::Assigned: timings_.assigned_at = now; break;
+        case JobState::Running: timings_.started_at = now; break;
+        case JobState::Done:
+        case JobState::Failed:
+        case JobState::Cancelled:
+            timings_.completed_at = now;
+            released.swap(holds_);
+            break;
+        default: break;
+    }
+    state_.store(s, std::memory_order_release);
+    return true;
+}
+
+bool Job::fail(std::string error) {
+    std::vector<std::shared_ptr<void>> released;
+    {
+        std::lock_guard lk(mu_);
+        const auto cur = state_.load(std::memory_order_relaxed);
+        if (cur == JobState::Done || cur == JobState::Failed || cur == JobState::Cancelled)
+            return false;
+        error_ = std::move(error);
+        transition_locked_(JobState::Failed, released);
+    }
+    return true;
+}
+
+Job::TerminalSnapshot Job::terminal_snapshot() const {
+    std::lock_guard lk(mu_);
+    return {state_.load(std::memory_order_relaxed), error_, timings_};
+}
+
+Job::SchedulingSnapshot Job::scheduling_snapshot() const {
+    std::lock_guard lk(mu_);
+    return {state_.load(std::memory_order_relaxed), pinned_gpu_, service_tier_,
+            urgency_budget_ms_, home_gpu_, pin_firmed_, arm_gen_};
 }
 
 JobTimings Job::timings() const {
@@ -160,6 +189,7 @@ void Job::set_error(std::string msg) {
 }
 
 void Job::set_pinned_gpu(int gpu_index) {
+    std::lock_guard lk(mu_);
     pinned_gpu_ = gpu_index;
 }
 

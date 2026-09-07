@@ -362,18 +362,20 @@ Scheduler::Scheduler() = default;
 
 PlacementDecision Scheduler::place(const Job& job, bool quiet) const {
     Schedulable s;
+    const auto scheduling = job.scheduling_snapshot();
     s.job_id             = job.id();
     s.op_tag             = std::string(to_string(job.kind()));
     s.model_ref          = job.primary_model();
     s.sched_class        = job.sched_class();
-    s.tier               = job.service_tier();
-    s.urgency_budget_ms  = job.urgency_budget_ms();
-    s.pinned_gpu         = job.pinned_gpu();
+    s.tier               = scheduling.tier;
+    s.urgency_budget_ms  = scheduling.urgency_budget_ms;
+    s.pinned_gpu         = scheduling.pinned_gpu;
     // SLA wait: measure from enqueued_at (the bot's queue-entry time, back-dated onto our clock) so a
     // re-claimed job's wait grows monotonically and crosses into Forcing — not the per-claim submit.
-    if (job.timings().enqueued_at.time_since_epoch().count() != 0)
+    const auto enqueued_at = job.timings().enqueued_at;
+    if (enqueued_at.time_since_epoch().count() != 0)
         s.wait_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - job.timings().enqueued_at).count();
+            std::chrono::steady_clock::now() - enqueued_at).count();
     // expected_vram_cost is per-GPU; sample on the first online GPU as a
     // baseline AND hand the placer a re-query so mixed-arch boxes are priced
     // against the card actually being considered, not against GPU 0.
@@ -398,7 +400,8 @@ PlacementDecision Scheduler::place(const Stage& stage,
                                    bool quiet) const {
     auto job = WorkQueue::instance().get_job_for_stage(stage.id());
     if (!job) return RejectReason{"stage owner is no longer current"};
-    const auto state = job->state();
+    const auto scheduling = job->scheduling_snapshot();
+    const auto state = scheduling.state;
     if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
         return RejectReason{"stage owner is terminal"};
     Schedulable s;
@@ -420,7 +423,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // the whole DAG lands on a single GPU.
     // Retain the admitted owner across scoring; a same-ID retry cannot lend
     // this stage its pin or SLA clock while placement is in progress.
-    s.pinned_gpu = job->pinned_gpu();
+    s.pinned_gpu = scheduling.pinned_gpu;
     const auto enqueued_at = job->timings().enqueued_at;
     if (enqueued_at.time_since_epoch().count() != 0)
         s.wait_ms = std::chrono::duration<double, std::milli>(

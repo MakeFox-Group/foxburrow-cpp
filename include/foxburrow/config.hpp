@@ -5,20 +5,21 @@
 //   [server]      address, port, io_threads, hasher_threads, enabled
 //   [dirs]        checkpoints, loras, zimage, upscalers, vaes
 //   [tokenizers]  clip, qwen3
-//   [caches]      checkpoint_gib, lora_gib
+//   [cache-N]     size_gib, types, default, forever
+//   [caches]      max_parallel_loads, materialise_threads, staging_ring_count
 //   [defaults]    batch_window_ms, batch_max, vae_tile_batch,
-//                 vae_safety_margin_mib, max_input_edge, max_output_edge
+//                 cudnn_workspace_mib, max_input_edge, max_output_edge
 //   [vae]         sdxl, sd15, zimage — per-family default VAE override.
 //                 Value is either a bare stem (looked up in [dirs].vaes as
 //                 "<name>.safetensors") or an absolute path. Empty/missing =
 //                 use the checkpoint's embedded VAE.
-//   [GPU-<uuid>]  name, enabled, capabilities, vae_tile_batch,
-//                 vae_safety_margin_mib, batch_window_ms, batch_max,
+//   [GPU-<uuid>]  name, enabled, allow_ops, deny_capabilities, vae_tile_batch,
+//                 cudnn_workspace_mib, batch_window_ms, batch_max,
 //                 max_input_edge, max_output_edge
 //
 // GPU sections are keyed by the canonical CUDA UUID
 // (e.g. `GPU-1a2b3c4d-...`). At startup the daemon discovers all CUDA devices
-// via `cudaDeviceGetUuid` and matches each to a [GPU-<uuid>] section. Cards
+// via `cudaGetDeviceProperties` and matches each to a [GPU-<uuid>] section. Cards
 // without a section are NOT enabled. The master [server] enabled flag must be
 // `true` for the daemon to start at all (safety switch).
 

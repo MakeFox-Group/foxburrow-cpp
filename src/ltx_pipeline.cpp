@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 
 namespace foxburrow {
 
@@ -184,13 +185,29 @@ std::vector<double> ltx_sigmas(int steps, int64_t tokens,
     const double x1 = 1024.0, x2 = 4096.0;
     const double mm = (max_shift - base_shift) / (x2 - x1);
     const double b  = base_shift - mm * x1;
-    const double sigma_shift = static_cast<double>(tokens) * mm + b;
+    double sigma_shift = static_cast<double>(tokens) * mm + b;
+    if (!std::isfinite(sigma_shift)) {
+        // Finite configured shifts can overflow their intermediate difference
+        // or extrapolation. Preserve the normal calculation above exactly;
+        // evaluate only this exceptional path in the wider host type.
+        const long double slope = (static_cast<long double>(max_shift) - base_shift) / (x2 - x1);
+        const long double shifted = (static_cast<long double>(tokens) - x1) * slope + base_shift;
+        const long double limit = std::numeric_limits<double>::max();
+        sigma_shift = static_cast<double>(std::clamp(shifted, -limit, limit));
+    }
     const double es = std::exp(sigma_shift);
 
     for (int i = 0; i <= steps; ++i) {
         const double lin = 1.0 - static_cast<double>(i) / static_cast<double>(steps);
         // power == 1 in the reference, so the inner term is a plain (1/s - 1).
-        s.push_back(lin != 0.0 ? es / (es + (1.0 / lin - 1.0)) : 0.0);
+        if (lin == 0.0) { s.push_back(0.0); continue; }
+        if (lin == 1.0) { s.push_back(1.0); continue; }
+        const double odds = 1.0 / lin - 1.0;
+        // exp(shift)/(exp(shift)+odds) is a logistic ratio. When exp
+        // overflows, divide through by exp instead of forming inf/inf.
+        // Retain the ordinary expression so existing ladders do not change.
+        s.push_back(std::isfinite(es) ? es / (es + odds)
+                                     : 1.0 / (1.0 + std::exp(-sigma_shift) * odds));
     }
 
     if (stretch) {

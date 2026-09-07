@@ -1,16 +1,14 @@
 #include <cstring>
 #include "foxburrow/config.hpp"
 
-#include "foxburrow/model_registry.hpp"
-
-#include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <limits>
 #include <fstream>
 #include <mutex>
-#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -61,102 +59,6 @@ const std::map<std::string, std::set<std::string>>& op_groups() {
         {"caption",    {"vlm_caption"}},
     };
     return groups;
-}
-
-std::map<std::string, std::set<std::string>>
-model_groups_for(const ModelRegistry& registry) {
-    std::map<std::string, std::set<std::string>> out;
-    // Walk discovered checkpoints by kind.
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::SDXLCheckpoint)) {
-        out["sdxl_checkpoints"].insert(e.name);
-        // Sub-component aliases. Listing the checkpoint label covers all
-        // sub-components implicitly (see gpu_allows_model below), so
-        // sdxl_checkpoints expansion only needs the bare label.
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::SD15Checkpoint)) {
-        out["sd15_checkpoints"].insert(e.name);
-    }
-    // Z-Image components (one entry per ModelKind: DiT, VAE, TextEncoder).
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageDiT)) {
-        out["zimage_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageVAE)) {
-        out["zimage_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageTextEncoder)) {
-        out["zimage_components"].insert(e.name);
-    }
-    // Flux2 components (klein-9b-kv: DiT + BFL AE + Qwen3-8B).
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2DiT)) {
-        out["flux2_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2VAE)) {
-        out["flux2_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2TextEncoder)) {
-        out["flux2_components"].insert(e.name);
-    }
-    // Anima components (Cosmos-Predict2-2B: DiT + Qwen-Image VAE + Qwen3-0.6B).
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaDiT)) {
-        out["anima_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaVAE)) {
-        out["anima_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaTextEncoder)) {
-        out["anima_components"].insert(e.name);
-    }
-    // LTX-2.3 components (DiT + Gemma 3 12B + text projection + TAE). The DiT
-    // goes in FIRST because the bot picks FirstOrDefault() from this set as the
-    // checkpoint name to request.
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxDiT)) {
-        out["ltx_components"].insert(e.name);
-        // ...and again under a DiT-only key. The bot names ONE checkpoint per
-        // video job and takes the first element of the set it is given; these
-        // sets are sorted, so a mixed bag would hand it "gemma_3_12B_it_..."
-        // (which sorts before "ltx-2.3-...") as the checkpoint to generate with.
-        out["ltx_checkpoints"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTextEncoder)) {
-        out["ltx_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTextProjection)) {
-        out["ltx_components"].insert(e.name);
-    }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTAE)) {
-        out["ltx_components"].insert(e.name);
-    }
-    // MiniMax-H3 components. Same DiT-first rule as LTX: the bot takes the first
-    // element of a sorted set as the checkpoint to request, so the DiT gets its
-    // own key or a text-encoder name would win the sort.
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::H3DiT)) {
-        out["h3_components"].insert(e.name);
-        out["h3_checkpoints"].insert(e.name);
-    }
-    for (auto k : {ModelKind::H3TextEncoder, ModelKind::H3VideoVAE, ModelKind::H3AudioVAE}) {
-        for (const auto& e : registry.list_checkpoints_of_kind(k))
-            out["h3_components"].insert(e.name);
-    }
-    // LoRAs come from list_loras_of_arch, NOT list_checkpoints_of_kind: the
-    // latter walks ckpt_by_lname_, and a LoRA is never in that map (scan_directory
-    // routes kind==LoRA to lora_by_lname_, and process_entry erases the checkpoint
-    // entry when it reclassifies). Asking for ModelKind::LoRA there always returned
-    // nothing, so `out["loras"]` was never created — expand_into then kept the
-    // literal token and warned "not a known model or group", which made
-    // `deny_models = loras` deny nothing and `allow_models = loras` deny EVERYTHING.
-    // conf/foxburrow.ini.example ships both spellings.
-    for (const auto& e : registry.list_loras_of_arch("")) {
-        out["loras"].insert(e.name);
-    }
-    // Cache-discovered models (upscalers/taggers/bgremovers/vlms/
-    // standalone_vaes) live in their own caches and directories, not in the
-    // ModelRegistry, so this function cannot see them. They arrive through
-    // finalize_gpu_model_gates()'s `extra_groups` argument, which
-    // Dispatcher::finalize_model_gates() fills from the global caches and the
-    // configured vlm/vaes dirs. Do NOT reach for the global caches here: this
-    // function takes only a registry precisely so it stays testable and
-    // side-effect-free.
-    return out;
 }
 
 // Map a STAGE op_tag onto the canonical leaf op it actually executes.
@@ -486,114 +388,6 @@ bool has_main_lane_capability(const std::set<std::string>& caps) {
     return false;
 }
 
-void finalize_gpu_model_gates(
-    GpuConfig& g, const ModelRegistry& registry,
-    const std::map<std::string, std::set<std::string>>& extra_groups,
-    bool warn)
-{
-    auto groups = model_groups_for(registry);
-    // Fold in the non-registry rosters (upscalers/taggers/bgremovers/vlms/
-    // standalone_vaes). Merge rather than assign: a name discovered by both
-    // sources should not drop half its members.
-    for (const auto& [name, members] : extra_groups) {
-        groups[name].insert(members.begin(), members.end());
-    }
-
-    // DO NOT ADVERTISE AN ENGINE WHOSE WEIGHTS ARE NOT INSTALLED.
-    //
-    // capabilities_derived is built from OPS alone, which is right for families
-    // that share an op-set — but it means any burrow able to run the LTX leaf set
-    // plus vae_encode advertises "h3" whether or not it has a single H3 file. The
-    // bot then routes an H3 job there on the strength of the capability, and the
-    // claim fails with model_not_ready after the job has already been queued,
-    // charged and shown to the user.
-    //
-    // That is not hypothetical: every LTX burrow in the fleet satisfies the H3
-    // op-set, and only one of them has the 34 GiB of H3 weights.
-    //
-    // Scoped to h3 DELIBERATELY. The same argument applies to ltx and wan, but
-    // retro-fitting it to them is a behavioural change to families that are
-    // serving traffic right now, and it belongs in its own change with its own
-    // verification rather than riding along with a new engine.
-    // RESTORE FROM THE OP-DERIVED CAPTURE FIRST. This function runs repeatedly —
-    // at startup and again on every registry settle — and the subtraction below
-    // is destructive. Recomputing from a pristine copy is what makes it
-    // idempotent, and is the only reason a capability erased during the initial
-    // scan can come back once the registry has actually classified its files.
-    //
-    // Without it the first call decided permanently: a finalize landing mid-scan
-    // saw no H3 DiT, erased "h3", and left a card whose deny_capabilities removes
-    // everything else advertising caps={} — no lanes, and the bot terminalizing
-    // every H3 job with "no available worker can run h3 generation".
-    if (!g.caps_raw_captured) {
-        g.capabilities_op_derived = g.capabilities_derived;
-        g.caps_raw_captured = true;
-    } else {
-        g.capabilities_derived = g.capabilities_op_derived;
-    }
-
-    if (g.capabilities_derived.count("h3")
-        && registry.list_checkpoints_of_kind(ModelKind::H3DiT).empty()) {
-        g.capabilities_derived.erase("h3");
-        if (warn) {
-            spdlog::info("gpu '{}': not advertising 'h3' — the op-set allows it but "
-                         "no MiniMax-H3 DiT is installed ([dirs] h3)", g.name);
-        }
-    }
-    // Expansion is destructive, so it must always run against the ORIGINAL
-    // tokens. Capture them once; every later refresh re-expands from the
-    // capture rather than from the previous expansion's output.
-    if (!g.models_raw_captured) {
-        g.allow_models_raw    = g.allow_models;
-        g.deny_models_raw     = g.deny_models;
-        g.models_raw_captured = true;
-    }
-    auto expand_into = [&](std::set<std::string>& s,
-                           const std::set<std::string>& raw,
-                           const char* which) {
-        std::set<std::string> expanded;
-        for (const auto& tok : raw) {
-            auto git = groups.find(tok);
-            if (git != groups.end()) {
-                for (const auto& m : git->second) expanded.insert(m);
-                continue;
-            }
-            // Bare label — accept verbatim. Validation against the
-            // upscaler/tagger/bgremover/vlm caches happens at startup
-            // when those entries are walked; spurious labels just don't
-            // match anything (warned, not errored — the operator might
-            // not have been discovered yet but could appear at runtime
-            // via dir scan refresh).
-            expanded.insert(tok);
-        }
-        s = std::move(expanded);
-        // Sanity warning: any literal entry that doesn't match a
-        // known group AND doesn't appear in the registry's flat name
-        // lists is probably a typo.
-        //
-        // Only warned when `warn` is set, i.e. once the registry has settled.
-        // The first expansion runs before any file has been hashed, so on a box
-        // with no .fpcache EVERY entry is still Pending and every real token
-        // would be reported as unknown.
-        if (!warn) return;
-        for (const auto& m : s) {
-            if (groups.count(m) > 0) continue;
-            const auto dot = m.find('.');
-            const std::string base = (dot != std::string::npos)
-                ? m.substr(0, dot) : m;
-            const bool known =
-                registry.find_checkpoint(base).has_value()
-                || registry.find_lora(base).has_value();
-            if (!known) {
-                spdlog::warn("[GPU-{}] {}: '{}' is not a known model or group",
-                             g.uuid, which, m);
-            }
-        }
-    };
-    expand_into(g.allow_models, g.allow_models_raw, "allow_models");
-    expand_into(g.deny_models,  g.deny_models_raw,  "deny_models");
-}
-
 // ---------------------------------------------------------------------------
 // Tiny line-based INI parser. Section headers `[name]`, then `key = value`
 // lines. Comments start with `#` or `;`. Whitespace around keys and values
@@ -631,34 +425,53 @@ std::vector<std::string> split_csv(const std::string& s) {
     return out;
 }
 
-bool parse_bool(const std::string& v) {
-    auto lv = to_lower(trim(v));
-    return lv == "true" || lv == "yes" || lv == "1" || lv == "on";
+[[noreturn]] void invalid_scalar(const std::string& key, const std::string& value,
+                                  const std::string& expected) {
+    throw std::runtime_error("config: " + key + " expects " + expected + ", got '" + value + "'");
 }
 
-int parse_int(const std::string& v) {
-    return std::stoi(trim(v));
+bool parse_bool(const std::string& key, const std::string& value) {
+    const auto text = to_lower(trim(value));
+    if (text == "true" || text == "yes" || text == "1" || text == "on") return true;
+    if (text == "false" || text == "no" || text == "0" || text == "off") return false;
+    invalid_scalar(key, value, "true/false, yes/no, 1/0, or on/off");
 }
 
-// STRICT (round-6 audit): get_or<double> used to swallow every stod failure
-// and hand back the compiled default, so `sched_base_shift = O.80` booted
-// clean on the wrong ladder — the silent-default failure this parser exists
-// to prevent. Whole value must parse; names the key in the error.
-double parse_double(const std::string& key, const std::string& v) {
-    const std::string s = trim(v);
+int parse_int(const std::string& key, const std::string& value) {
+    const auto text = trim(value);
     std::size_t pos = 0;
-    double d = 0.0;
+    int number = 0;
     try {
-        d = std::stod(s, &pos);
+        number = std::stoi(text, &pos);
     } catch (const std::exception&) {
-        throw std::runtime_error("config: '" + key + "' expects a number, got '" + v + "'");
+        invalid_scalar(key, value, "an integer");
     }
-    if (pos != s.size())
-        throw std::runtime_error("config: '" + key + "' expects a number, got '" + v + "'");
-    return d;
+    if (pos != text.size()) invalid_scalar(key, value, "an integer");
+    return number;
 }
 
-using Section = std::unordered_map<std::string, std::string>;
+double parse_double(const std::string& key, const std::string& value) {
+    const auto text = trim(value);
+    std::size_t pos = 0;
+    double number = 0.0;
+    try {
+        number = std::stod(text, &pos);
+    } catch (const std::exception&) {
+        invalid_scalar(key, value, "a finite number");
+    }
+    if (pos != text.size() || !std::isfinite(number))
+        invalid_scalar(key, value, "a finite number");
+    return number;
+}
+
+struct Section {
+    std::string name;
+    std::unordered_map<std::string, std::string> values;
+
+    std::string qualified_key(const std::string& key) const {
+        return "[" + name + "] " + key;
+    }
+};
 using Ini = std::vector<std::pair<std::string, Section>>;  // ordered
 
 Ini parse_ini(const std::filesystem::path& path) {
@@ -672,9 +485,10 @@ Ini parse_ini(const std::filesystem::path& path) {
     std::string line;
     int lineno = 0;
     auto flush_section = [&]() {
-        if (!current_section.empty() || !current.empty()) {
+        if (!current_section.empty() || !current.values.empty()) {
+            current.name = current_section;
             ini.emplace_back(current_section, std::move(current));
-            current.clear();
+            current.values.clear();
         }
     };
     while (std::getline(f, line)) {
@@ -709,7 +523,7 @@ Ini parse_ini(const std::filesystem::path& path) {
                 }
             }
         }
-        current[k] = v;
+        current.values[k] = v;
     }
     flush_section();
     return ini;
@@ -738,36 +552,36 @@ T get_or(const Section& s, const std::string& key, T fallback);
 
 template <>
 std::string get_or<std::string>(const Section& s, const std::string& key, std::string fallback) {
-    auto it = s.find(key);
-    return (it == s.end()) ? std::move(fallback) : it->second;
+    auto it = s.values.find(key);
+    return (it == s.values.end()) ? std::move(fallback) : it->second;
 }
 template <>
 int get_or<int>(const Section& s, const std::string& key, int fallback) {
-    auto it = s.find(key);
-    return (it == s.end()) ? fallback : parse_int(it->second);
+    auto it = s.values.find(key);
+    return (it == s.values.end()) ? fallback : parse_int(s.qualified_key(key), it->second);
 }
 template <>
 bool get_or<bool>(const Section& s, const std::string& key, bool fallback) {
-    auto it = s.find(key);
-    return (it == s.end()) ? fallback : parse_bool(it->second);
+    auto it = s.values.find(key);
+    return (it == s.values.end()) ? fallback : parse_bool(s.qualified_key(key), it->second);
 }
 template <>
 double get_or<double>(const Section& s, const std::string& key, double fallback) {
-    auto it = s.find(key);
-    if (it == s.end()) return fallback;
-    return parse_double(key, it->second);
+    auto it = s.values.find(key);
+    if (it == s.values.end()) return fallback;
+    return parse_double(s.qualified_key(key), it->second);
 }
 
 std::optional<int> get_opt_int(const Section& s, const std::string& key) {
-    auto it = s.find(key);
-    if (it == s.end()) return std::nullopt;
-    return parse_int(it->second);
+    auto it = s.values.find(key);
+    if (it == s.values.end()) return std::nullopt;
+    return parse_int(s.qualified_key(key), it->second);
 }
 
 std::optional<bool> get_opt_bool(const Section& s, const std::string& key) {
-    auto it = s.find(key);
-    if (it == s.end()) return std::nullopt;
-    return parse_bool(it->second);
+    auto it = s.values.find(key);
+    if (it == s.values.end()) return std::nullopt;
+    return parse_bool(s.qualified_key(key), it->second);
 }
 
 // `max_parallel = ltx:1, anima:2` -> {{"ltx",1},{"anima",2}}.
@@ -778,8 +592,8 @@ std::optional<bool> get_opt_bool(const Section& s, const std::string& key) {
 std::map<std::string, int> parse_max_parallel(const Section& s,
                                               const std::string& where) {
     std::map<std::string, int> out;
-    auto it = s.find("max_parallel");
-    if (it == s.end()) return out;
+    auto it = s.values.find("max_parallel");
+    if (it == s.values.end()) return out;
     for (const auto& tok : split_csv(it->second)) {
         const auto colon = tok.find(':');
         if (colon == std::string::npos) {
@@ -791,7 +605,7 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
         const std::string val = tok.substr(colon + 1);
         // Trim; split_csv already strips the outer whitespace of each token.
         while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back()))) key.pop_back();
-        const int n = parse_int(val);
+        const int n = parse_int(s.qualified_key("max_parallel " + key), val);
         if (n < 0) {
             throw std::runtime_error(
                 "config: [" + where + "] max_parallel " + key +
@@ -800,6 +614,44 @@ std::map<std::string, int> parse_max_parallel(const Section& s,
         out[key] = n;
     }
     return out;
+}
+
+void validate_numeric_ranges(const Config& c) {
+    auto nonnegative = [](const std::string& key, double value) {
+        if (value < 0.0) invalid_scalar(key, std::to_string(value), "a value >= 0");
+    };
+    auto float_range = [](const std::string& key, double value, bool positive) {
+        if (value < 0.0 || value > std::numeric_limits<float>::max() ||
+            (positive && static_cast<float>(value) <= 0.0f))
+            invalid_scalar(key, std::to_string(value), positive ? "a positive finite float" : "a nonnegative finite float");
+    };
+    nonnegative("[caches] sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
+    for (const auto& [type, policy] : c.caches.type_policy)
+        nonnegative("[type-" + type + "] evict_priority", policy.evict_priority);
+    if (c.defaults.defrag_fragmentation_threshold < 0.0 ||
+        c.defaults.defrag_fragmentation_threshold > 1.0)
+        invalid_scalar("[defaults] defrag_fragmentation_threshold",
+                       std::to_string(c.defaults.defrag_fragmentation_threshold), "a fraction in [0,1]");
+    nonnegative("[defaults] frag_min_teardown_interval_s", c.defaults.frag_min_teardown_interval_s);
+    float_range("[sdxl] fp8_act_headroom", c.sdxl.fp8_act_headroom, true);
+    float_range("[anima] fp8_act_headroom", c.anima.fp8_act_headroom, true);
+    auto cache_ranges = [&](const std::string& section, const auto& config) {
+        float_range(section + " fbcache_threshold", config.fbcache_threshold, false);
+        nonnegative(section + " fbcache_warmup", config.fbcache_warmup);
+        nonnegative(section + " fbcache_max_consec_skips", config.fbcache_max_consec_skips);
+        if (config.fbcache_taylor_order < 0 || config.fbcache_taylor_order > 2)
+            invalid_scalar(section + " fbcache_taylor_order", std::to_string(config.fbcache_taylor_order), "0, 1, or 2");
+    };
+    cache_ranges("[anima]", c.anima);
+    cache_ranges("[minimax_h3]", c.minimax_h3);
+    cache_ranges("[ltx]", c.ltx);
+    nonnegative("[ltx] eta", c.ltx.eta);
+    if (c.ltx.sched_max_shift < c.ltx.sched_base_shift)
+        invalid_scalar("[ltx] sched_max_shift", std::to_string(c.ltx.sched_max_shift), "a value >= sched_base_shift");
+    if (c.ltx.sched_terminal < 0.0 || c.ltx.sched_terminal >= 1.0)
+        invalid_scalar("[ltx] sched_terminal", std::to_string(c.ltx.sched_terminal), "a fraction in [0,1)");
+    nonnegative("[scheduler] urgency_premium_budget_ms", c.scheduler.urgency_premium_budget_ms);
+    nonnegative("[scheduler] urgency_free_budget_ms", c.scheduler.urgency_free_budget_ms);
 }
 
 }  // namespace
@@ -838,19 +690,19 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     }
 
     if (auto* s = find_section(ini, "dirs")) {
-        if (auto it = s->find("cache"); it != s->end()) c.dirs.cache = it->second;
-        if (auto it = s->find("checkpoints"); it != s->end()) c.dirs.checkpoints = it->second;
-        if (auto it = s->find("loras");       it != s->end()) c.dirs.loras       = it->second;
-        if (auto it = s->find("zimage");      it != s->end()) c.dirs.zimage      = it->second;
-        if (auto it = s->find("flux2");       it != s->end()) c.dirs.flux2       = it->second;
-        if (auto it = s->find("anima");       it != s->end()) c.dirs.anima       = it->second;
-        if (auto it = s->find("ltx");         it != s->end()) c.dirs.ltx         = it->second;
-        if (auto it = s->find("h3");          it != s->end()) c.dirs.h3          = it->second;
-        if (auto it = s->find("upscalers");   it != s->end()) c.dirs.upscalers   = it->second;
-        if (auto it = s->find("taggers");     it != s->end()) c.dirs.taggers     = it->second;
-        if (auto it = s->find("bgremovers");  it != s->end()) c.dirs.bgremovers  = it->second;
-        if (auto it = s->find("vlm");         it != s->end()) c.dirs.vlm         = it->second;
-        if (auto it = s->find("vaes");        it != s->end()) c.dirs.vaes        = it->second;
+        if (auto it = s->values.find("cache"); it != s->values.end()) c.dirs.cache = it->second;
+        if (auto it = s->values.find("checkpoints"); it != s->values.end()) c.dirs.checkpoints = it->second;
+        if (auto it = s->values.find("loras");       it != s->values.end()) c.dirs.loras       = it->second;
+        if (auto it = s->values.find("zimage");      it != s->values.end()) c.dirs.zimage      = it->second;
+        if (auto it = s->values.find("flux2");       it != s->values.end()) c.dirs.flux2       = it->second;
+        if (auto it = s->values.find("anima");       it != s->values.end()) c.dirs.anima       = it->second;
+        if (auto it = s->values.find("ltx");         it != s->values.end()) c.dirs.ltx         = it->second;
+        if (auto it = s->values.find("h3");          it != s->values.end()) c.dirs.h3          = it->second;
+        if (auto it = s->values.find("upscalers");   it != s->values.end()) c.dirs.upscalers   = it->second;
+        if (auto it = s->values.find("taggers");     it != s->values.end()) c.dirs.taggers     = it->second;
+        if (auto it = s->values.find("bgremovers");  it != s->values.end()) c.dirs.bgremovers  = it->second;
+        if (auto it = s->values.find("vlm");         it != s->values.end()) c.dirs.vlm         = it->second;
+        if (auto it = s->values.find("vaes");        it != s->values.end()) c.dirs.vaes        = it->second;
         c.dirs.reconcile_minutes = get_or<int>(*s, "reconcile_minutes", c.dirs.reconcile_minutes);
     }
 
@@ -874,9 +726,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     }
 
     if (auto* s = find_section(ini, "tokenizers")) {
-        if (auto it = s->find("clip");  it != s->end()) c.tokenizers.clip  = it->second;
-        if (auto it = s->find("qwen3"); it != s->end()) c.tokenizers.qwen3 = it->second;
-        if (auto it = s->find("t5");    it != s->end()) c.tokenizers.t5    = it->second;
+        if (auto it = s->values.find("clip");  it != s->values.end()) c.tokenizers.clip  = it->second;
+        if (auto it = s->values.find("qwen3"); it != s->values.end()) c.tokenizers.qwen3 = it->second;
+        if (auto it = s->values.find("t5");    it != s->values.end()) c.tokenizers.t5    = it->second;
     }
 
     // ---- [cache-N] pools + [type-<name>] policy --------------------------
@@ -1053,7 +905,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // checkpoint_gib = 350, silently dropping it looks identical to it
         // working. Fail loudly and name the replacement instead.
         for (const char* dead : {"checkpoint_gib", "lora_gib", "vae_gib", "ltx_gib"}) {
-            if (s->find(dead) != s->end()) {
+            if (s->values.find(dead) != s->values.end()) {
                 throw std::runtime_error(
                     std::string("config: [caches] ") + dead + " is RETIRED — the file "
                     "caches it bounded are gone. Host budgets are now [cache-N] "
@@ -1099,7 +951,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // states the parser rejects them). Fail loudly and name the removal.
         for (const char* dead : {"vram_safety_margin_mib", "vram_fence_floor_mib",
                                  "vram_admission_mode", "vram_admission_defer", "vram_max_defers"}) {
-            if (s->find(dead) != s->end())
+            if (s->values.find(dead) != s->values.end())
                 throw std::runtime_error(
                     std::string("config: [defaults] ") + dead + " is RETIRED — the arena "
                     "allocator replaced the ledger/admission machinery it tuned. Remove this key.");
@@ -1137,10 +989,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.fp8_nan_trace_amax      = get_or<bool>(*s, "fp8_nan_trace_amax", c.defaults.fp8_nan_trace_amax);
         // RETIRED by the card-state machine — parsed so old INIs don't error,
         // warned so nobody expects them to act, read by nothing.
-        if (s->count("video_mode_dwell_ms"))
+        if (s->values.count("video_mode_dwell_ms"))
             spdlog::warn("[config] video_mode_dwell_ms is retired "
                          "(card-state machine); ignored");
-        if (s->count("video_oom_reclaim_ms"))
+        if (s->values.count("video_oom_reclaim_ms"))
             spdlog::warn("[config] video_oom_reclaim_ms is retired "
                          "(card-state machine); ignored");
         c.defaults.video_model_sticky_jobs = get_or<int>(*s, "video_model_sticky_jobs", c.defaults.video_model_sticky_jobs);
@@ -1283,17 +1135,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<int>(*s, "cpu_load_slots", c.scheduler.cpu_load_slots);
         c.scheduler.overprovision_slots =
             get_or<int>(*s, "overprovision_slots", c.scheduler.overprovision_slots);
-        {
-            auto v = get_or<std::string>(*s, "use_predicted_free_ms", "false");
-            c.scheduler.use_predicted_free_ms = (v == "true" || v == "1" || v == "on" || v == "yes");
-        }
-        {
-            auto on = [](const std::string& v) {
-                return v == "true" || v == "1" || v == "on" || v == "yes";
-            };
-            c.scheduler.cold_claim_refuse = on(get_or<std::string>(
-                *s, "cold_claim_refuse", c.scheduler.cold_claim_refuse ? "true" : "false"));
-        }
+        c.scheduler.use_predicted_free_ms = get_or<bool>(
+            *s, "use_predicted_free_ms", c.scheduler.use_predicted_free_ms);
+        c.scheduler.cold_claim_refuse = get_or<bool>(
+            *s, "cold_claim_refuse", c.scheduler.cold_claim_refuse);
         // SLA force budgets (ms): wait at which premium/free forces placement (no premium > 2 min,
         // no free > 5 min by default). Applied to the urgency broker at startup.
         c.scheduler.urgency_premium_budget_ms =
@@ -1331,7 +1176,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // exactly which file to edit (this is a single-installation
         // daemon, not a fleet of generic boxes), so a clean break is
         // worth more than a deprecation warning that nobody reads.
-        if (s.count("capabilities") > 0) {
+        if (s.values.count("capabilities") > 0) {
             throw std::runtime_error(
                 "[" + name + "]: 'capabilities' is retired. Replace with "
                 "allow_ops/deny_ops + allow_models/deny_models lists. See "
@@ -1411,43 +1256,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.gpus.push_back(std::move(g));
     }
 
+    validate_numeric_ranges(c);
     return c;
-}
-
-// ---------------------------------------------------------------------------
-// CUDA UUID lookup. Format the 16 raw bytes the same way nvidia-smi -L does:
-//   GPU-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX
-// ---------------------------------------------------------------------------
-
-std::string cuda_device_uuid(int device_index) {
-    // CUDA 13 removed the standalone `cudaDeviceGetUuid` runtime call; the
-    // canonical 16-byte UUID still lives in cudaDeviceProp::uuid.
-    cudaDeviceProp prop{};
-    auto err = cudaGetDeviceProperties(&prop, device_index);
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("cudaGetDeviceProperties: ") +
-                                 cudaGetErrorString(err));
-    }
-    const cudaUUID_t& u = prop.uuid;
-    auto hex2 = [](unsigned char b) {
-        static const char* h = "0123456789abcdef";
-        std::string s(2, ' ');
-        s[0] = h[(b >> 4) & 0xF];
-        s[1] = h[b & 0xF];
-        return s;
-    };
-    std::ostringstream os;
-    os << "GPU-";
-    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(u.bytes);
-    static const int section_sizes[] = {4, 2, 2, 2, 6};
-    int idx = 0;
-    for (int si = 0; si < 5; ++si) {
-        if (si > 0) os << '-';
-        for (int j = 0; j < section_sizes[si]; ++j) {
-            os << hex2(bytes[idx++]);
-        }
-    }
-    return os.str();
 }
 
 std::filesystem::path resolve_vae_path(const std::string& name_or_path,

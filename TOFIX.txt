@@ -17,14 +17,21 @@ HIGH: can lose work/data, break deployment, or make validation falsely pass.
 MEDIUM: materially incorrect behavior, avoidable cost, or maintainability risk.
 LOW: localized clarity or ergonomics issue.
 Line references refer to the baseline above; symbols remain useful after edits.
-Each FIXED entry records its implementation and actual validation below;
+Each FIXED or IMPLEMENTED entry records its implementation and review below;
 original evidence and proposed checks remain for historical context.
+Current validation constraint: source review and mental job-path simulation
+only. No further builds, tests, probes or live jobs after the user correction.
+Earlier completed checks are historical evidence, not validation of later edits.
 
 Confirmed findings
 ==================
 
 F001 — MEDIUM — The default build does not enforce warnings as errors
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Shared C++/CUDA/CMake warning-as-error policy covers all targets; removed
+            vendored SYSTEM hiding, fixed stb unused buffer at source, and
+            modernized CUTLASS header fetching. Final policy is source-reviewed
+            only; a complete warning-free daemon build is NOT established.
 Evidence: CMakeLists.txt:448-452, 490-491, 522-523 and other diagnostic targets;
           src/sage/sage3/CMakeLists.txt:38-46.
 Trigger: build the repository with its default CMake options.
@@ -58,7 +65,11 @@ Validation: exercise a root staging install in a disposable environment and
             assert no files/accounts outside DESTDIR change. Not run here.
 
 F003 — MEDIUM — INI boolean and integer parsing accepts malformed values
-Status: CONFIRMED / PROBE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Explicit boolean vocabulary and complete integer consumption now apply
+            to all INI scalar helper paths, with section/key/value in errors.
+            CPU parser is separate from registry/CUDA adapters. Earlier scalar
+            checks passed; final integration is source-reviewed only.
 Evidence: src/config.cpp:634-640, 744-751, 764-770.
 Trigger: a typo such as fp8 = tru or size_gib = 32garbage.
 Defect: every non-truthy string becomes false; stoi accepts a valid numeric
@@ -74,7 +85,10 @@ Fix direction: accept an explicit true/false vocabulary; require complete
 Validation: invalid spelling, suffixes, empty values, overflow, valid aliases.
 
 F004 — MEDIUM — Non-finite INI floating-point values reach runtime policy
-Status: CONFIRMED / PROBE (parsing); SOURCE (propagation)
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Reject non-finite scalars centrally, enforce numeric ranges/relationships,
+            and evaluate exceptional LTX sigma shifts without inf/inf. Manual
+            ladder and ordinary arithmetic retained. Final numeric edits untested.
 Evidence: src/config.cpp:647-658, 1258-1260; src/main.cpp:1079-1081;
           src/ltx_pipeline.cpp:168-203, 1898-1900.
 Trigger: e.g. [ltx] sched_base_shift = nan with a non-manual sigma ladder.
@@ -108,7 +122,11 @@ Fix direction: unexpected exits must fail; represent intentionally skipped
 Validation: aggregate statuses for 0, 1, 2, 3, 127, 139 and mixed runs.
 
 F006 — MEDIUM — Installed configuration example fails current validation
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Example now has an active 32 GiB default catch-all, current tokenizer
+            paths, optional VAE override, and no removed Wan/UMT5 guidance.
+            Budget is explicitly operator-sized; earlier parser/example check
+            passed before the no-testing instruction.
 Evidence: conf/foxburrow.ini.example:124-140, 770-777;
           src/config.cpp:881-946, 1360-1365; CMakeLists.txt:763.
 Trigger: follow the example's copy/edit instructions, enable the server and

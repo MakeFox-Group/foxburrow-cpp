@@ -60,6 +60,8 @@ endif()
 
 project(foxburrow LANGUAGES CXX CUDA)
 
+include(cmake/Warnings.cmake)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -385,6 +387,7 @@ add_library(foxburrow_core STATIC
     src/cuda_allocator.cpp
     src/size_class.cpp
     src/config.cpp
+    src/config_runtime.cpp
     src/png_writer.cpp
     src/pth_loader.cpp
     src/qwen3_encoder.cpp
@@ -445,11 +448,7 @@ add_library(foxburrow_core STATIC
     src/zimage_pipeline.cpp
 )
 target_include_directories(foxburrow_core PUBLIC include)
-# SYSTEM: third_party is vendored upstream code (stb_image.h et al). Marking it
-# SYSTEM suppresses -Wall/-Wextra diagnostics we cannot fix without diverging from
-# upstream (e.g. stb_image.h's unused `invalid_chunk`), so OUR warnings stay at zero
-# and are never drowned out by vendored noise.
-target_include_directories(foxburrow_core SYSTEM PRIVATE third_party ${FDK_AAC_INCLUDE_DIR})
+target_include_directories(foxburrow_core PRIVATE third_party ${FDK_AAC_INCLUDE_DIR})
 target_link_libraries(foxburrow_core PUBLIC
     ${TORCH_LIBRARIES}
     ${TORCH_CUPTI_LIBRARY}
@@ -487,10 +486,6 @@ set_property(TARGET foxburrow_core APPEND PROPERTY
 # spdlog::spdlog_header_only, and 2.12 bundled the matching fmt v11).
 target_compile_definitions(foxburrow_core PUBLIC FMT_HEADER_ONLY)
 
-target_compile_options(foxburrow_core PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
-
 # ── foxburrowd — the ONLY executable ────────────────────────────────────────
 # The test_*/smoke/inspect/bw_bench targets were removed: they had rotted against
 # the current APIs (stale PinnedSlotPool ctor, removed foxburrow::generate, changed
@@ -519,9 +514,11 @@ target_link_libraries(foxburrowd PRIVATE
     spdlog::spdlog_header_only
     Threads::Threads
 )
-target_compile_options(foxburrowd PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
+
+# Host-only configuration regression checks use the same parser as the daemon.
+add_executable(config_check tests/config_check.cpp src/config.cpp)
+target_include_directories(config_check PRIVATE include)
+target_link_libraries(config_check PRIVATE spdlog::spdlog_header_only)
 
 # layout_check — step-1 acceptance for the weight-slot layout table. READ-ONLY:
 # walks module skeletons, opens no file, creates no CUDA context, runs no
@@ -533,9 +530,6 @@ target_link_libraries(layout_check PRIVATE
     spdlog::spdlog_header_only
     Threads::Threads
 )
-target_compile_options(layout_check PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
 
 # hole_evict_check retired with plan_hole_evictions (WORKING_PLAN 2.11.a).
 
@@ -545,9 +539,6 @@ target_compile_options(layout_check PRIVATE
 add_executable(vmm_check tools/vmm_check.cpp src/vmm_driver.cpp src/vmm_space.cpp)
 target_include_directories(vmm_check PRIVATE include)
 target_link_libraries(vmm_check PRIVATE CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS} spdlog::spdlog_header_only)
-target_compile_options(vmm_check PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
 
 # vdn_bench — micro-benchmark for the VDN hybrid attention branch (h3_vdn.hpp):
 # per-section CUDA-event timing of one block against the dense attention it
@@ -563,9 +554,6 @@ target_link_libraries(st_roundtrip PRIVATE
     spdlog::spdlog_header_only
     Threads::Threads
 )
-target_compile_options(st_roundtrip PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
 
 # st_read_check — the parallel cold-read must be byte-identical to a plain
 # read. Compares every tensor against a single-pread ground truth at several
@@ -577,9 +565,6 @@ target_link_libraries(st_read_check PRIVATE
     spdlog::spdlog_header_only
     Threads::Threads
 )
-target_compile_options(st_read_check PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
 
 # ledger_check — acceptance for the Ledger core (redesign P1). HOST-ONLY: the
 # core is pure address arithmetic, no CUDA context, no files. Default target
@@ -587,9 +572,6 @@ target_compile_options(st_read_check PRIVATE
 # that rots.
 add_executable(ledger_check tools/ledger_check.cpp src/ledger.cpp src/reservation.cpp src/profile_store.cpp)
 target_include_directories(ledger_check PRIVATE include)
-target_compile_options(ledger_check PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
 
 # replay_harness — §10's replay verification core. HOST-ONLY: prod-shaped
 # stage traces (files or the built-in synthetic mixes) replay against the
@@ -597,9 +579,6 @@ target_compile_options(ledger_check PRIVATE
 # incident is a named regression. Default target so it cannot rot.
 add_executable(replay_harness tools/replay_harness.cpp src/ledger.cpp src/reservation.cpp)
 target_include_directories(replay_harness PRIVATE include)
-target_compile_options(replay_harness PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
 
 # fp8_scale_check — the per-output-channel fp8 weight scale must (a) reconstruct
 # the bf16 GEMM to within fp8's own error and (b) actually beat the per-tensor
@@ -610,9 +589,6 @@ target_link_libraries(fp8_scale_check PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads
-)
-target_compile_options(fp8_scale_check PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 # nvfp4_sdxl_probe — exploratory, not a guard: what NVFP4 would do for SDXL's
@@ -635,9 +611,6 @@ target_link_libraries(fp8_layout_check PRIVATE
     spdlog::spdlog_header_only
     Threads::Threads
 )
-target_compile_options(fp8_layout_check PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
 
 # ws_probe — is the working-set data the admission gate could read actually
 # real? HOST-ONLY (no CUDA, no torch): loads data/profiles and prints the
@@ -650,9 +623,6 @@ target_compile_options(fp8_layout_check PRIVATE
 # peaks. Anything that "just uses the measured number" must run this first.
 add_executable(ws_probe tools/ws_probe.cpp src/profile_store.cpp)
 target_include_directories(ws_probe PRIVATE include)
-target_compile_options(ws_probe PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
-)
 
 # convrot_check — the int8-ConvRot row quantiser's two kernels (whole-row smem
 # fast path vs the grouped large-K path) must be byte-identical, and both must
@@ -662,9 +632,6 @@ target_link_libraries(convrot_check PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads
-)
-target_compile_options(convrot_check PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 
@@ -690,7 +657,7 @@ target_link_libraries(foxburrow_core PUBLIC CUDA::cublas)
 #   bin/     foxburrowd + the acceptance/diagnostic tools
 #   lib64/   the libtorch shared objects the daemon links against
 #   conf/    settings.ini.example ONLY — never the live settings.ini
-#   assets/  the four tokenizers, which the daemon cannot start without
+#   assets/  the tokenizer files used by the configured model families
 #   data/    profile journal the daemon writes at runtime (created empty)
 #   logs/    daemon log destination (created empty)
 #
@@ -759,8 +726,8 @@ if(_FB_TORCH_SO)
     install(FILES ${_FB_TORCH_SO} DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()
 
-# Tokenizers. Not optional: the dispatcher loads CLIP BPE, Qwen3, T5 and UMT5 at
-# startup and refuses to come up without them.
+# Tokenizer assets for the supported model families. The live configuration
+# selects their paths.
 install(DIRECTORY assets/ DESTINATION assets)
 
 # EXAMPLE ONLY. The live settings.ini is operator state — copied in by hand

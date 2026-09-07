@@ -1,7 +1,7 @@
 # =============================================================================
 # foxburrow-cpp daemon configuration
 #
-# Copy this file to conf/foxburrow.ini (gitignored) — or anywhere on disk
+# Copy this file to conf/settings.ini in an installed tree, or anywhere on disk
 # and point the daemon at it via `foxburrowd --config <path>`. The daemon
 # refuses to start until [server] enabled = true.
 #
@@ -55,9 +55,6 @@ reconcile_minutes = 30
 # all four are classified by header inspection.
 # ltx         = /var/lib/foxburrow/models/ltx23
 #
-# Wan 2.2 TI2V-5B (video). One directory holding the DiT, wan2.2_vae.safetensors
-# and the umT5-XXL text encoder; all three are classified by header inspection.
-# wan         = /var/lib/foxburrow/models/wan
 # taggers     = /var/lib/foxburrow/models/taggers
 # bgremovers  = /var/lib/foxburrow/models/bgremovers
 # vlm         = /var/lib/foxburrow/models/vlm
@@ -77,7 +74,7 @@ reconcile_minutes = 30
 # (rather than deleted) because the plumbing is present and only the consuming
 # branch is missing; do not assume they work until that lands.
 [vae]
-sdxl   = sdxl-vae-fp16-fix
+# sdxl   = sdxl-vae-fp16-fix
 # sd15   =    (parsed, NOT honoured — see above)
 # zimage =    (parsed, NOT honoured — see above)
 # VAE compute dtype. The standalone fp16-fix VAE is fp16-safe (~2.4×
@@ -88,19 +85,15 @@ standalone_dtype = bf16
 embedded_dtype   = bf16
 
 [tokenizers]
+# Asset paths are relative to the installation or repository working directory.
 # CLIP-L + CLIP-G share this dir (vocab.json + merges.txt).
 # Also used by SD 1.5 when that pipeline lands.
-clip  = /var/lib/foxburrow/assets/tokenizer
+clip  = assets/tokenizer
 # Qwen3 tokenizer (tokenizer.json) — used by Z-Image.
-qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
+qwen3 = assets/qwen3_tokenizer
 # T5 unigram tokenizer (tokenizer.json) — used by Anima. Defaults to a
 # `t5_tokenizer` sibling of the qwen3 dir when unset.
-# t5   = /var/lib/foxburrow/assets/t5_tokenizer
-# umT5 unigram tokenizer (tokenizer.json) — used by Wan. A DIFFERENT vocab from
-# Anima's T5 (256384 vs 32100 pieces); defaults to an `umt5_tokenizer` sibling
-# of the qwen3 dir when unset.
-# umt5 = /var/lib/foxburrow/assets/umt5_tokenizer
-
+# t5   = assets/t5_tokenizer
 # ---- Cache pools ------------------------------------------------------------
 # Each [cache-N] is ONE system-RAM master store with its own budget and LRU. A
 # type masters in exactly one pool and can never be evicted by traffic from
@@ -130,14 +123,18 @@ qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
 # These are the ONLY host-cache budgets. checkpoint_gib / lora_gib / vae_gib /
 # ltx_gib are retired and declaring one is a fatal config error.
 #
-# [cache-1]
-# size_gib = 300
-# types    = sdxl, anima, sd15, zimage, flux2
-# default  = true          # absorbs upscale/bgremove/vlm/tag and any new family
-#
+# This active catch-all is a valid starting point. Size it for available host
+# RAM and the working set you intend to retain; 32 GiB is an example, not a
+# minimum or a process RSS limit. Leave RAM for live loads and the OS.
+[cache-1]
+size_gib = 32
+default  = true
+
+# Optional separate video pool. Uncomment the entire section to reserve an
+# independent budget; the catch-all above continues to own every other type.
 # [cache-2]
 # size_gib = 96
-# types    = ltx, wan
+# types    = ltx, h3
 #
 # A `forever` pool never evicts -- correct for a small, always-wanted set that
 # is cheap to hold and expensive to keep re-reading. Overflow is a hard error
@@ -191,22 +188,11 @@ max_parallel_loads = 2
 # Range 1-64.
 materialise_threads = 0
 
-# INITIAL pinned RAM to pre-allocate at startup for the checkpoint pool. The
-# pool warms this much fast, then grows ON DEMAND up to the pool budget as
-# models load (each grow pays one slot-sized cudaHostAlloc). Keeps startup
-# quick and host-RAM use proportional to demand instead of pinning the whole
-# budget upfront. 0 = warm the full budget (legacy). E.g. a 9-GPU box:
-
-# Per-NUMA-node pinned cache caps. Bilateral pinning (see ARCHITECTURE.md
-# §2.6) holds hot models on BOTH NUMA nodes so the scheduler can pick the
-# best GPU without paying cross-NUMA H2D. 0 = auto (half the legacy
-# checkpoint+lora+vae budget on each node). The PinnedSlotPool already
-# distributes slots across nodes; the mirror-policy controller wires these
-# knobs when bilateral pinning lands (Step 1.G.b).
-
-# Demand threshold (decay-weighted requests per 5-min half-life from
-# DemandTracker) above which a model is mirrored to the second NUMA node.
-# Hysteresis: drop the mirror when demand drops below threshold/2.
+# The model masters above are pageable. Only bounded H2D staging rings pin
+# host RAM; their buffers are reused after stream completion. Initial per-GPU
+# staging capacity is ring_count * buffer_mib, outside the host-master budget.
+# staging_ring_count = 8
+# staging_buffer_mib = 128
 
 # -----------------------------------------------------------------------------
 # Per-card defaults. Each [GPU-...] section may override any key listed below.
@@ -746,11 +732,9 @@ max_output_edge = 2048
 # routing Flux2 elsewhere. Validated at load — unknown caps hard-error.
 #   deny_capabilities = flux2, flux2_hires   # this card runs SDXL/Z-Image only
 # Known caps: sdxl, sdxl_hires, sd15, sd15_hires, zimage, zimage_hires,
-#             flux2, flux2_hires, anima, anima_hires, wan, ltx,
+#             flux2, flux2_hires, anima, anima_hires, h3, ltx,
 #             upscale, tag, tags, bgremove, vlm
-# (This list had drifted — it was missing zimage_hires, anima, anima_hires, wan,
-#  ltx and tags. The startup error now enumerates known_capabilities() itself, so
-#  the authoritative set is always what the daemon prints on a typo.)
+# The startup error enumerates known_capabilities() on an unknown spelling.
 
 # --- Example: small card reserved for ESRGAN/tag/bgremove only --------------
 # [GPU-3060-small-card-uuid-here]
@@ -775,12 +759,3 @@ max_output_edge = 2048
 #   gpu  — merge on the worker GPU (inline on the job's own busy card), then pull the baked weights back to
 #          host and cache identically. Set this on hosts too slow / low-core to CPU-bake.
 # bake_backend = cpu
-
-[wan]
-# Wan 2.2 TI2V-5B (video) family tunables.
-
-# Quantize the DiT's transformer-block linears to E4M3 on load (at::_scaled_mm).
-# Halves the resident DiT: 9.6 GiB fp16 -> 5.2 GiB fp8. That is what lets Wan
-# sample at full 1280x704x121f geometry on a 12-16 GiB card; with fp8 off the
-# weights alone leave no room for the ~5.3 GiB activation at that size.
-fp8 = true

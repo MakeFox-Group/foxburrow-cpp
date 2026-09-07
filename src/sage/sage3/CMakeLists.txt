@@ -15,11 +15,9 @@ FetchContent_Declare(cutlass_sage3
     GIT_REPOSITORY https://github.com/NVIDIA/cutlass.git
     GIT_TAG        v4.7.0
     GIT_SHALLOW    TRUE
+    SOURCE_SUBDIR include  # consume headers without configuring CUTLASS examples
 )
-FetchContent_GetProperties(cutlass_sage3)
-if(NOT cutlass_sage3_POPULATED)
-    FetchContent_Populate(cutlass_sage3)
-endif()
+FetchContent_MakeAvailable(cutlass_sage3)
 
 add_library(foxburrow_sage3 OBJECT
     api.cu

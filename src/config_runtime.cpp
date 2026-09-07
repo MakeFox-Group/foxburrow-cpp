@@ -1,0 +1,256 @@
+#include "foxburrow/config.hpp"
+#include "foxburrow/model_registry.hpp"
+
+#include <cuda_runtime.h>
+#include <spdlog/spdlog.h>
+
+#include <cctype>
+#include <sstream>
+#include <stdexcept>
+
+namespace foxburrow {
+
+std::map<std::string, std::set<std::string>>
+model_groups_for(const ModelRegistry& registry) {
+    std::map<std::string, std::set<std::string>> out;
+    // Walk discovered checkpoints by kind.
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::SDXLCheckpoint)) {
+        out["sdxl_checkpoints"].insert(e.name);
+        // Sub-component aliases. Listing the checkpoint label covers all
+        // sub-components implicitly (see gpu_allows_model below), so
+        // sdxl_checkpoints expansion only needs the bare label.
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::SD15Checkpoint)) {
+        out["sd15_checkpoints"].insert(e.name);
+    }
+    // Z-Image components (one entry per ModelKind: DiT, VAE, TextEncoder).
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageDiT)) {
+        out["zimage_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageVAE)) {
+        out["zimage_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageTextEncoder)) {
+        out["zimage_components"].insert(e.name);
+    }
+    // Flux2 components (klein-9b-kv: DiT + BFL AE + Qwen3-8B).
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2DiT)) {
+        out["flux2_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2VAE)) {
+        out["flux2_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2TextEncoder)) {
+        out["flux2_components"].insert(e.name);
+    }
+    // Anima components (Cosmos-Predict2-2B: DiT + Qwen-Image VAE + Qwen3-0.6B).
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaDiT)) {
+        out["anima_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaVAE)) {
+        out["anima_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaTextEncoder)) {
+        out["anima_components"].insert(e.name);
+    }
+    // LTX-2.3 components (DiT + Gemma 3 12B + text projection + TAE). The DiT
+    // goes in FIRST because the bot picks FirstOrDefault() from this set as the
+    // checkpoint name to request.
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxDiT)) {
+        out["ltx_components"].insert(e.name);
+        // ...and again under a DiT-only key. The bot names ONE checkpoint per
+        // video job and takes the first element of the set it is given; these
+        // sets are sorted, so a mixed bag would hand it "gemma_3_12B_it_..."
+        // (which sorts before "ltx-2.3-...") as the checkpoint to generate with.
+        out["ltx_checkpoints"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTextEncoder)) {
+        out["ltx_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTextProjection)) {
+        out["ltx_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTAE)) {
+        out["ltx_components"].insert(e.name);
+    }
+    // MiniMax-H3 components. Same DiT-first rule as LTX: the bot takes the first
+    // element of a sorted set as the checkpoint to request, so the DiT gets its
+    // own key or a text-encoder name would win the sort.
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::H3DiT)) {
+        out["h3_components"].insert(e.name);
+        out["h3_checkpoints"].insert(e.name);
+    }
+    for (auto k : {ModelKind::H3TextEncoder, ModelKind::H3VideoVAE, ModelKind::H3AudioVAE}) {
+        for (const auto& e : registry.list_checkpoints_of_kind(k))
+            out["h3_components"].insert(e.name);
+    }
+    // LoRAs come from list_loras_of_arch, NOT list_checkpoints_of_kind: the
+    // latter walks ckpt_by_lname_, and a LoRA is never in that map (scan_directory
+    // routes kind==LoRA to lora_by_lname_, and process_entry erases the checkpoint
+    // entry when it reclassifies). Asking for ModelKind::LoRA there always returned
+    // nothing, so `out["loras"]` was never created — expand_into then kept the
+    // literal token and warned "not a known model or group", which made
+    // `deny_models = loras` deny nothing and `allow_models = loras` deny EVERYTHING.
+    // conf/foxburrow.ini.example ships both spellings.
+    for (const auto& e : registry.list_loras_of_arch("")) {
+        out["loras"].insert(e.name);
+    }
+    // Cache-discovered models (upscalers/taggers/bgremovers/vlms/
+    // standalone_vaes) live in their own caches and directories, not in the
+    // ModelRegistry, so this function cannot see them. They arrive through
+    // finalize_gpu_model_gates()'s `extra_groups` argument, which
+    // Dispatcher::finalize_model_gates() fills from the global caches and the
+    // configured vlm/vaes dirs. Do NOT reach for the global caches here: this
+    // function takes only a registry precisely so it stays testable and
+    // side-effect-free.
+    return out;
+}
+
+
+void finalize_gpu_model_gates(
+    GpuConfig& g, const ModelRegistry& registry,
+    const std::map<std::string, std::set<std::string>>& extra_groups,
+    bool warn)
+{
+    auto groups = model_groups_for(registry);
+    // Fold in the non-registry rosters (upscalers/taggers/bgremovers/vlms/
+    // standalone_vaes). Merge rather than assign: a name discovered by both
+    // sources should not drop half its members.
+    for (const auto& [name, members] : extra_groups) {
+        groups[name].insert(members.begin(), members.end());
+    }
+
+    // DO NOT ADVERTISE AN ENGINE WHOSE WEIGHTS ARE NOT INSTALLED.
+    //
+    // capabilities_derived is built from OPS alone, which is right for families
+    // that share an op-set — but it means any burrow able to run the LTX leaf set
+    // plus vae_encode advertises "h3" whether or not it has a single H3 file. The
+    // bot then routes an H3 job there on the strength of the capability, and the
+    // claim fails with model_not_ready after the job has already been queued,
+    // charged and shown to the user.
+    //
+    // That is not hypothetical: every LTX burrow in the fleet satisfies the H3
+    // op-set, and only one of them has the 34 GiB of H3 weights.
+    //
+    // Scoped to h3 DELIBERATELY. The same argument applies to ltx and wan, but
+    // retro-fitting it to them is a behavioural change to families that are
+    // serving traffic right now, and it belongs in its own change with its own
+    // verification rather than riding along with a new engine.
+    // RESTORE FROM THE OP-DERIVED CAPTURE FIRST. This function runs repeatedly —
+    // at startup and again on every registry settle — and the subtraction below
+    // is destructive. Recomputing from a pristine copy is what makes it
+    // idempotent, and is the only reason a capability erased during the initial
+    // scan can come back once the registry has actually classified its files.
+    //
+    // Without it the first call decided permanently: a finalize landing mid-scan
+    // saw no H3 DiT, erased "h3", and left a card whose deny_capabilities removes
+    // everything else advertising caps={} — no lanes, and the bot terminalizing
+    // every H3 job with "no available worker can run h3 generation".
+    if (!g.caps_raw_captured) {
+        g.capabilities_op_derived = g.capabilities_derived;
+        g.caps_raw_captured = true;
+    } else {
+        g.capabilities_derived = g.capabilities_op_derived;
+    }
+
+    if (g.capabilities_derived.count("h3")
+        && registry.list_checkpoints_of_kind(ModelKind::H3DiT).empty()) {
+        g.capabilities_derived.erase("h3");
+        if (warn) {
+            spdlog::info("gpu '{}': not advertising 'h3' — the op-set allows it but "
+                         "no MiniMax-H3 DiT is installed ([dirs] h3)", g.name);
+        }
+    }
+    // Expansion is destructive, so it must always run against the ORIGINAL
+    // tokens. Capture them once; every later refresh re-expands from the
+    // capture rather than from the previous expansion's output.
+    if (!g.models_raw_captured) {
+        g.allow_models_raw    = g.allow_models;
+        g.deny_models_raw     = g.deny_models;
+        g.models_raw_captured = true;
+    }
+    auto expand_into = [&](std::set<std::string>& s,
+                           const std::set<std::string>& raw,
+                           const char* which) {
+        std::set<std::string> expanded;
+        for (const auto& tok : raw) {
+            auto git = groups.find(tok);
+            if (git != groups.end()) {
+                for (const auto& m : git->second) expanded.insert(m);
+                continue;
+            }
+            // Bare label — accept verbatim. Validation against the
+            // upscaler/tagger/bgremover/vlm caches happens at startup
+            // when those entries are walked; spurious labels just don't
+            // match anything (warned, not errored — the operator might
+            // not have been discovered yet but could appear at runtime
+            // via dir scan refresh).
+            expanded.insert(tok);
+        }
+        s = std::move(expanded);
+        // Sanity warning: any literal entry that doesn't match a
+        // known group AND doesn't appear in the registry's flat name
+        // lists is probably a typo.
+        //
+        // Only warned when `warn` is set, i.e. once the registry has settled.
+        // The first expansion runs before any file has been hashed, so on a box
+        // with no .fpcache EVERY entry is still Pending and every real token
+        // would be reported as unknown.
+        if (!warn) return;
+        for (const auto& m : s) {
+            if (groups.count(m) > 0) continue;
+            const auto dot = m.find('.');
+            const std::string base = (dot != std::string::npos)
+                ? m.substr(0, dot) : m;
+            const bool known =
+                registry.find_checkpoint(base).has_value()
+                || registry.find_lora(base).has_value();
+            if (!known) {
+                spdlog::warn("[GPU-{}] {}: '{}' is not a known model or group",
+                             g.uuid, which, m);
+            }
+        }
+    };
+    expand_into(g.allow_models, g.allow_models_raw, "allow_models");
+    expand_into(g.deny_models,  g.deny_models_raw,  "deny_models");
+}
+
+
+// ---------------------------------------------------------------------------
+// CUDA UUID lookup. Format the 16 raw bytes the same way nvidia-smi -L does:
+//   GPU-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX
+// ---------------------------------------------------------------------------
+
+std::string cuda_device_uuid(int device_index) {
+    // CUDA 13 removed the standalone `cudaDeviceGetUuid` runtime call; the
+    // canonical 16-byte UUID still lives in cudaDeviceProp::uuid.
+    cudaDeviceProp prop{};
+    auto err = cudaGetDeviceProperties(&prop, device_index);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string("cudaGetDeviceProperties: ") +
+                                 cudaGetErrorString(err));
+    }
+    const cudaUUID_t& u = prop.uuid;
+    auto hex2 = [](unsigned char b) {
+        static const char* h = "0123456789abcdef";
+        std::string s(2, ' ');
+        s[0] = h[(b >> 4) & 0xF];
+        s[1] = h[b & 0xF];
+        return s;
+    };
+    std::ostringstream os;
+    os << "GPU-";
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(u.bytes);
+    static const int section_sizes[] = {4, 2, 2, 2, 6};
+    int idx = 0;
+    for (int si = 0; si < 5; ++si) {
+        if (si > 0) os << '-';
+        for (int j = 0; j < section_sizes[si]; ++j) {
+            os << hex2(bytes[idx++]);
+        }
+    }
+    return os.str();
+}
+
+
+}  // namespace foxburrow

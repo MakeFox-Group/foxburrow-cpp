@@ -1114,7 +1114,7 @@ void GpuRunner::loop() {
                           lane_.index(), avail_kb >> 10, rss_kb >> 10);
             const char* reason = "host_capacity: host memory exhausted (std::bad_alloc)";
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                WorkQueue::instance().on_job_failed(**jp, reason);
+                (*jp)->on_execution_failed(reason);
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 WorkQueue::instance().on_stage_failed((*sp)->id(), reason);
             }
@@ -1775,7 +1775,7 @@ void GpuRunner::loop() {
                 }
                 if (!requeued) {
                     if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                        WorkQueue::instance().on_job_failed(**jp, fail_msg);
+                        (*jp)->on_execution_failed(fail_msg);
                     } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                         WorkQueue::instance().on_stage_failed((*sp)->id(), fail_msg);
                     }
@@ -1870,7 +1870,7 @@ void GpuRunner::loop() {
             spdlog::error("[gpu-{}] runner: work failed with unknown exception",
                           lane_.index());
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                WorkQueue::instance().on_job_failed(**jp, "unknown");
+                (*jp)->on_execution_failed("unknown");
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 WorkQueue::instance().on_stage_failed((*sp)->id(), "unknown");
             }

@@ -11,6 +11,7 @@
 #include "foxburrow/stage.hpp"
 #include "foxburrow/work_queue.hpp"   // FusedGenerateJob delivers members via on_job_complete
 #include "foxburrow/cost_model.hpp"   // §7.8.6 kSdxlUnetSeedBpp for N-wide fused VRAM cost
+#include "foxburrow/progress.hpp"
 
 #include <algorithm>
 
@@ -149,6 +150,10 @@ bool Job::fail(std::string error) {
         transition_locked_(JobState::Failed, released);
     }
     return true;
+}
+
+void Job::on_execution_failed(std::string error) {
+    WorkQueue::instance().on_job_failed(*this, std::move(error));
 }
 
 Job::TerminalSnapshot Job::terminal_snapshot() const {
@@ -668,59 +673,62 @@ std::size_t FusedGenerateJob::expected_vram_cost(const Gpu& g) const {
 
 void FusedGenerateJob::run(Lane& lane)
 {
+    // A retry can have fewer consumers than its first invocation. Keep an
+    // immutable per-invocation row mapping; removing one member mid-forward
+    // would change the meaning of the already-created batch tensor rows.
+    const auto live = [](const std::shared_ptr<GenerateJob>& member) {
+        const auto state = member->state();
+        return state != JobState::Done && state != JobState::Failed
+            && state != JobState::Cancelled;
+    };
+    std::vector<std::shared_ptr<GenerateJob>> selected;
+    selected.reserve(members_.size());
+    for (const auto& member : members_)
+        if (live(member)) selected.push_back(member);
+    ThreadStageHooks hooks{
+        [&selected, &live](int step, int total) {
+            if (total <= 0) return;
+            for (const auto& member : selected)
+                if (live(member)) member->set_progress(100.0 * step / total);
+        },
+        {},
+        [&selected, &live] {
+            return std::none_of(selected.begin(), selected.end(), live);
+        }};
+    throw_if_cancelled();
     auto* disp = dispatcher_for_generate();
-    if (!disp) {
-        for (auto& m : members_)
-            WorkQueue::instance().on_job_failed(*m, "FusedGenerateJob: no Dispatcher set");
-        set_state(JobState::Done);
-        return;
+    if (!disp) throw std::runtime_error("FusedGenerateJob: no Dispatcher set");
+    std::vector<GenerateParams> reqs;
+    reqs.reserve(selected.size());
+    for (const auto& member : selected) {
+        reqs.push_back(member->params());
     }
-    try {
-        std::vector<GenerateParams> reqs;
-        reqs.reserve(members_.size());
-        for (auto& m : members_) reqs.push_back(m->params());
-
-        // ONE batched UNet+VAE pass for the whole same-signature group.
-        auto imgs = disp->generate_batch_direct(lane.index(), reqs);
-
-        // Deliver each member's image to its own WS submitter (on_job_complete sets
-        // the result + publishes JobDone → result_ready).
-        for (std::size_t i = 0; i < members_.size(); ++i) {
-            if (i < imgs.size()) {
-                JobResult r;
-                r.content_type = "image/png";
-                r.bytes = foxburrow::encode_png_rgb(imgs[i].width, imgs[i].height,
-                    std::span<const std::uint8_t>(imgs[i].rgb.data(), imgs[i].rgb.size()));
-                WorkQueue::instance().on_job_complete(*members_[i], std::move(r));
-            } else {
-                WorkQueue::instance().on_job_failed(*members_[i],
-                    "fused batch produced fewer images than members");
-            }
-        }
-    } catch (const std::exception& e) {
-        // audit: generate_batch_direct (or a per-member encode) threw before all members got a
-        // terminal — the fused wrapper isn't in WorkQueue::jobs_, so GpuRunner's on_job_failed(fused_id)
-        // is a no-op and the members would sit Running until reap_stalled's 300s wall-clock (a 5-min
-        // user hang). Fail every member here (an already-terminal member is an idempotent no-op) so
-        // each gets a prompt terminal instead of stalling.
-        // NO JOB CAN BE NON-RETRYABLE (owner ruling): an OOM-shaped fused
-        // failure must bounce as CAPACITY (cooldown-armed re-route on the
-        // bot), not ride e.what() into oom_hard's cap-exempt hammer or an
-        // anonymous terminal the user sees.
-        const std::string m = e.what();
-        const bool oomish = m.find("out of memory") != std::string::npos
-                         || m.find("ALLOC_FAILED") != std::string::npos
-                         || m.find("alloc failed") != std::string::npos
-                         || m.find("cublasCreate") != std::string::npos;
-        const std::string msg = oomish
-            ? std::string("capacity: card could not seat this stage now "
-                          "(transient co-residency/fragmentation) — reassign "
-                          "to another burrow")
-            : std::string("fused generate failed: ") + e.what();
-        for (auto& mem : members_)
-            WorkQueue::instance().on_job_failed(*mem, msg);
+    if (!members_started_) {
+        members_started_ = true;
+        for (const auto& member : selected)
+            WorkQueue::instance().on_job_started(*member, lane.index());
+    }
+    throw_if_cancelled();
+    // Exceptions must reach the runner's OOM/fault classifier. Members remain
+    // live through local recovery and only the final failure is fanned out.
+    auto imgs = disp->generate_batch_direct(lane.index(), reqs);
+    if (imgs.size() != selected.size())
+        throw std::runtime_error("fused batch produced a different number of images than members");
+    for (std::size_t i = 0; i < selected.size(); ++i) {
+        if (!live(selected[i])) continue;
+        JobResult result;
+        result.content_type = "image/png";
+        result.bytes = foxburrow::encode_png_rgb(imgs[i].width, imgs[i].height,
+            std::span<const std::uint8_t>(imgs[i].rgb.data(), imgs[i].rgb.size()));
+        WorkQueue::instance().on_job_complete(*selected[i], std::move(result));
     }
     set_state(JobState::Done);
+}
+
+void FusedGenerateJob::on_execution_failed(std::string error) {
+    for (const auto& member : members_)
+        WorkQueue::instance().on_job_failed(*member, error);
+    fail(std::move(error));
 }
 
 }  // namespace foxburrow

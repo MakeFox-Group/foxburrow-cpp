@@ -3738,6 +3738,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                          const UpscalerAuxFinder& upscaler_aux_finder,
                          const std::vector<GenerateParams>& reqs_in)
 {
+    throw_if_cancelled();
     const int N = static_cast<int>(reqs_in.size());
     if (N == 0) return {};
     if (N == 1) {
@@ -3800,11 +3801,14 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                  N, reqs[0].width, reqs[0].height, reqs[0].steps);
 
     // ---------- Stage 1: text encoding for all N requests ----------
+    throw_if_cancelled();
     vram_hold = mgr.ensure_vram_for_stage(
         sdxl_clip_activation_reservation(mgr, /*batch=*/N),
         {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
     auto& clip_l = mgr.get_clip_l();
+    throw_if_cancelled();
     auto& clip_g = mgr.get_clip_g();
+    throw_if_cancelled();
 
     // GPU-SPLIT GUARD — the batch path mutates the same shared CLIP masters as
     // every other lane and had no guard at all. Taken unconditionally so a
@@ -3851,6 +3855,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     std::vector<EncodedSide> negs, poses;
     negs.reserve(N); poses.reserve(N);
     for (int i = 0; i < N; ++i) {
+        throw_if_cancelled();
         auto pos = encode_prompt(clip_l, clip_g, bpe, reqs[i].positive_prompt, device);
         auto neg = encode_prompt(clip_l, clip_g, bpe, reqs[i].negative_prompt, device);
         align_chunk_counts(pos, neg, clip_l, clip_g, bpe, device);
@@ -3993,6 +3998,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     clip_g_access = LoraScope{};
 
     // ---------- Stage 2: batched denoise ----------
+    throw_if_cancelled();
     vram_hold = mgr.ensure_vram_for_stage(
         sdxl_unet_activation_reservation(mgr, reqs[0].width, reqs[0].height,
                                          /*batch=*/N, /*hires=*/false),
@@ -4122,6 +4128,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     mgr.release_unet_handle();
 
     // ---------- Stage 3: batched VAE decode ----------
+    throw_if_cancelled();
     const int sdxl_tile_size = reqs[0].vae_tile_size > 0 ? reqs[0].vae_tile_size : 64;
     const int sdxl_tile_batch = std::max(1, reqs[0].vae_tile_batch);
     {
@@ -4145,6 +4152,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_vae1 - t_vae0).count());
 
     // ---------- Pack outputs ----------
+    throw_if_cancelled();
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
     auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();   // [N, 3, H, W]
     auto img_nhwc = img_u8.permute({0, 2, 3, 1}).contiguous();           // [N, H, W, 3]

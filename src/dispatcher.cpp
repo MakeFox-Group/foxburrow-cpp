@@ -29,6 +29,7 @@
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/video_preemption.hpp"  // step 1: stop advertising while clearing a card
 #include "foxburrow/work_queue.hpp"   // live_lane_counts: lane busy/queued truth
+#include "foxburrow/progress.hpp"
 #include "foxburrow/unet.hpp"
 #include "foxburrow/upscale_op.hpp"
 #include "foxburrow/bgremover_cache.hpp"
@@ -2177,6 +2178,7 @@ Dispatcher::generate_batch_direct(int worker_index,
                                   const std::vector<GenerateParams>& reqs)
 {
     if (reqs.empty()) return {};
+    throw_if_cancelled();
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
         throw std::out_of_range("generate_batch_direct: worker_index out of range");
     }
@@ -2190,6 +2192,7 @@ Dispatcher::generate_batch_direct(int worker_index,
     // mirrors the single path exactly (resolved_loras ends up identical -> no double at-output apply).
     std::vector<GenerateParams> r = reqs;   // mutable copy: enrich the real head
     Pipeline* pipe = prepare_pipeline_for_generate(worker_index, r[0]);
+    throw_if_cancelled();
     auto& g = Gpus::instance().lane(w->index);   // LOGICAL LANE (w->index); the card is g.card()
     g.set_busy();
     std::vector<GeneratedImage> imgs;

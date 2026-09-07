@@ -251,6 +251,9 @@ public:
     virtual std::vector<std::shared_ptr<Stage>>
         decompose(const StageDecomposerCtx& ctx);   // default: throw
     virtual void run(Lane& lane);                // default: throw
+    // The runner calls this only after recovery has chosen the final failure
+    // class. Transient execution wrappers fan it out to their public members.
+    virtual void on_execution_failed(std::string error);
 
 private:
     JobId             id_;
@@ -416,10 +419,12 @@ public:
     std::size_t expected_vram_cost(const Gpu& g) const override;
     bool decomposes() const override { return false; }
     void run(Lane& lane) override;
+    void on_execution_failed(std::string error) override;
 
 private:
     ModelFamily family_;
     std::vector<std::shared_ptr<GenerateJob>> members_;
+    bool members_started_ = false;   // runner-thread only, survives local OOM retry
 };
 
 }  // namespace foxburrow

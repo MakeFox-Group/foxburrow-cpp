@@ -652,17 +652,13 @@ Arena::LayoutView Arena::layout_view() const {
     {
         const std::size_t eff =
             st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-        // Lockstep with admissible_bytes(): the same base, the same vacant
-        // term (only what is STILL BACKED — the phantom-credit fix), and the
-        // same idle credit. This row is what the [fb-oom] line prints as
-        // `admissible=`, so a mirror that drifts here does not merely mislead
-        // a dashboard, it makes the instrument disagree with the allocator
-        // that refused the ask -- which is how the lactose refusals read as
-        // inexplicable for eighteen hours.
-        const std::size_t idle_lv =
-            st.committed_idle > st.idle_fenced ? st.committed_idle - st.idle_fenced : 0;
+        // This row is what the [fb-oom] line prints as `admissible=`, so a
+        // mirror that drifts here does not merely mislead a dashboard: it
+        // makes the instrument disagree with the allocator that refused the
+        // ask, which is how the lactose refusals read as inexplicable for
+        // eighteen hours. Hence the shared credit helper.
         v.admissible = (eff > st.va_live ? eff - st.va_live : 0)
-                     + std::max(std::min(vacant_bytes_, st.vacant_backed), idle_lv);
+                     + credit_locked_(st);
     }
     v.pending_free = pending_bytes_;
     v.poisoned     = poisoned_bytes_ + st.quarantined;
@@ -2469,18 +2465,23 @@ Arena::SwitchCost Arena::switch_cost(LayoutKey key, std::size_t bytes,
 
 std::size_t Arena::would_need(std::size_t bytes) const noexcept {
     if (!carved()) return 0;
-    std::lock_guard<std::mutex> lk(mu_);
 
     // Same denominator admissible_bytes() reports: what a new allocation can
     // get right now without eviction, from the space's ledger.
+    //
+    // THE SPACE'S LOCK FIRST, THEN OURS. This was the one site of the four
+    // that sampled stats() while already holding mu_, so it took the two
+    // locks in the opposite order to its siblings (layout_view says it in as
+    // many words: "The space's own numbers first — its lock, not ours").
+    // Nothing calls back from the space into the arena today, so it was not
+    // yet a deadlock; it was the inversion sitting there waiting for the
+    // first such callback to be added.
     const VmmSpace::Stats st = space_.stats();
+    std::lock_guard<std::mutex> lk(mu_);
     const std::size_t effwn =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
-    const std::size_t idle_wn =
-        st.committed_idle > st.idle_fenced ? st.committed_idle - st.idle_fenced : 0;
     const std::size_t have = (effwn > st.va_live ? effwn - st.va_live : 0)
-                           + std::max(std::min(vacant_bytes_, st.vacant_backed),
-                                      idle_wn);
+                           + credit_locked_(st);
                                               // lockstep with admissible_bytes
                                               // (squeeze + phantom-credit
                                               // derivation both included, and
@@ -3479,14 +3480,9 @@ std::size_t Arena::admissible_from(const VmmSpace::Stats& st) const noexcept {
     const std::size_t eff_af =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
     const std::size_t base_af = eff_af > st.va_live ? eff_af - st.va_live : 0;
-    // Lockstep with admissible_bytes(), including the idle credit — the whole
-    // point of this overload is that it answers the SAME question from a
-    // caller-supplied snapshot. A mirror that drifts is how admission and
-    // allocation come to disagree, which is the class these three sites exist
-    // to prevent.
-    const std::size_t idle_af =
-        st.committed_idle > st.idle_fenced ? st.committed_idle - st.idle_fenced : 0;
-    return base_af + std::max(std::min(vacant_bytes_, st.vacant_backed), idle_af);
+    // Same credit as admissible_bytes() — the whole point of this overload is
+    // that it answers the SAME question from a caller-supplied snapshot.
+    return base_af + credit_locked_(st);
 }
 
 std::size_t Arena::admissible_bytes() const noexcept {
@@ -3612,17 +3608,19 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // ("credit only what the space says is STILL RECLAIMABLE"), applied to
     // the larger set that rule was never extended to.
     //
-    // max(), not sum: a vacated slot span is itself mapped and unreferenced,
-    // so vacant_backed is a SUBSET of committed_idle and adding the two would
-    // count that backing twice -- the precise error D1 was.
+    // max(), not sum -- see credit_locked_. The two terms describe overlapping
+    // backing rather than one strictly containing the other: reclaim_span's
+    // pass, which vacant_backed mirrors, accepts a mapped un-quarantined
+    // granule without requiring refs==0, so a vacant span's edge granule
+    // shared with a live neighbour can be in vacant_backed and NOT in
+    // committed_idle. max is right whichever way they overlap; sum would
+    // credit shared backing twice, which is the D1 error.
     //
     // Direction of risk is toward FEWER evictions, not more. This function is
     // make_room's break test, so a larger answer makes the break fire sooner;
     // the failure it guards against (the 5090 eight-evictions bug) was the
     // ladder running too long, never too short.
-    const std::size_t idle_credit =
-        st.committed_idle > st.idle_fenced ? st.committed_idle - st.idle_fenced : 0;
-    return base + std::max(std::min(vacant_bytes_, st.vacant_backed), idle_credit);
+    return base + credit_locked_(st);
 }
 
 std::size_t Arena::max_contiguous_bytes() const noexcept {

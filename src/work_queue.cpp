@@ -36,6 +36,24 @@ void WorkQueue::attach_stage_bus(foxburrow::StageBus& bus) {
 }
 void WorkQueue::detach_stage_bus() { stage_bus_ = nullptr; }
 
+std::unique_lock<std::mutex> WorkQueue::acquire_admission() {
+    std::unique_lock lease(admission_mu_);
+    std::lock_guard lk(mu_);
+    if (!accepting_) throw QueueUnavailable();
+    return lease;
+}
+
+void WorkQueue::set_accepting(bool accepting) {
+    std::lock_guard admission(admission_mu_);
+    std::lock_guard lk(mu_);
+    accepting_ = accepting;
+}
+
+bool WorkQueue::accepting() const {
+    std::lock_guard lk(mu_);
+    return accepting_;
+}
+
 void WorkQueue::submit(std::shared_ptr<Job> job) {
     if (!job) return;
     JobId id;
@@ -47,6 +65,7 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
     std::size_t done_bytes = 0;
     {
         std::lock_guard lk(mu_);
+        if (!accepting_) throw QueueUnavailable();
         id      = job->id();
         kind    = job->kind();
         primary = job->primary_model();

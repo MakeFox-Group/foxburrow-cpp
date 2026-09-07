@@ -643,6 +643,10 @@ SchedulerDriver::~SchedulerDriver() {
 }
 
 void SchedulerDriver::start() {
+    std::lock_guard lk(mu_);
+    if (thread_.joinable()) return;
+    if (stop_.load(std::memory_order_acquire))
+        throw std::logic_error("scheduler driver cannot restart after stop");
     auto wake_now = [this](const auto&) { wake(); };
     sub_job_submitted_ = events_.subscribe<JobSubmitted>(wake_now);
     sub_stage_ready_   = events_.subscribe<StageReady>(wake_now);
@@ -656,16 +660,27 @@ void SchedulerDriver::start() {
     // is ever scheduled again), but there is a very useful difference between
     // dying loudly with a reason and dying silently.
     thread_ = std::thread([this] {
+        { std::lock_guard startup(mu_); }  // start() completes admission before any exit path
         try {
             loop();
         } catch (const std::exception& e) {
+            WorkQueue::instance().set_accepting(false);
+            healthy_.store(false, std::memory_order_release);
             spdlog::critical("scheduler driver: loop died with an unhandled "
                              "exception — NO further work will be scheduled: {}", e.what());
         } catch (...) {
+            WorkQueue::instance().set_accepting(false);
+            healthy_.store(false, std::memory_order_release);
             spdlog::critical("scheduler driver: loop died with a non-std exception "
                              "— NO further work will be scheduled");
         }
+        WorkQueue::instance().set_accepting(false);
+        healthy_.store(false, std::memory_order_release);
     });
+    // The loop begins by taking mu_. It cannot exit and close admission until
+    // this startup transaction has made the newly constructed thread visible.
+    healthy_.store(true, std::memory_order_release);
+    WorkQueue::instance().set_accepting(true);
     spdlog::info("scheduler driver: started ({} runners)", runners_.size());
 }
 
@@ -674,6 +689,8 @@ void SchedulerDriver::stop() {
         // Serialize shutdown with granting background warm permits. A warm
         // cannot pass the stop check and increment after the drain sees zero.
         std::lock_guard lk(mu_);
+        WorkQueue::instance().set_accepting(false);
+        healthy_.store(false, std::memory_order_release);
         stop_.store(true, std::memory_order_release);
         wake_pending_.store(true, std::memory_order_release);
         cv_.notify_all();
@@ -955,10 +972,13 @@ void SchedulerDriver::loop() {
                 if (!fused) continue;   // even width-2 won't fit → no fusion, decompose normally
 
                 for (auto& m : members) m->set_state(JobState::Running);  // leave decomposition
-                fused->set_state(JobState::Assigned);
+                if (!runners_[placed_gpu]->try_push(fused)) {
+                    for (auto& m : members) m->set_state(JobState::Queued);
+                    fusion_pending = true;
+                    continue;
+                }
                 spdlog::info("[batch] fusing {} can_batch generates on cuda:{} (op_cap={})",
                              members.size(), placed_gpu, op_cap);
-                runners_[placed_gpu]->push(std::move(fused));
             }
         }
         } catch (const std::exception& e) {
@@ -1070,18 +1090,13 @@ void SchedulerDriver::loop() {
         for (auto& j : atomic_pending) {
             auto decision = scheduler_.place(*j);
             if (auto* p = std::get_if<Placement>(&decision)) {
-                // D#6: place() ran outside the queue lock — a cancel can have flipped this job to
-                // Cancelled meanwhile. set_state refuses a terminal→Assigned overwrite; if it comes back
-                // false the job was cancelled, so do NOT publish JobAssigned or push it to a runner (that
-                // would run + deliver a job the bot already got JobCancelled for).
-                if (!j->set_state(JobState::Assigned)) {
-                    spdlog::debug("scheduler: job {} cancelled during placement — skipping assign", j->id());
-                    continue;
-                }
-                events_.publish(JobAssigned{j->id(), p->gpu_index, j->attempt_id()});
                 if (p->gpu_index >= 0
                     && p->gpu_index < static_cast<int>(runners_.size())) {
-                    runners_[p->gpu_index]->push(j);
+                    if (!runners_[p->gpu_index]->try_push(j)) {
+                        fusion_pending = true;
+                        continue;
+                    }
+                    events_.publish(JobAssigned{j->id(), p->gpu_index, j->attempt_id()});
                 } else {
                     wq.on_job_failed(*j,
                         "no runner for gpu " + std::to_string(p->gpu_index));
@@ -2014,8 +2029,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 // re-appears every tick and is enqueued into the grouper bucket repeatedly, and the
                 // flush then runs the SAME tail stage N times (the 2nd+ run hits the freed latent →
                 // "Expected a proper Tensor but got None"). Head/Atomic already do this on push.
-                s->set_state(StageState::Assigned);
                 tail_grouper_.enqueue(s, cg);
+                s->set_state(StageState::Assigned);
                 break;
             default:                                    // Atomic (single-stage whole-job): local-staple on home
                 if (home >= 0 && home < static_cast<int>(runners_.size())) {
@@ -2078,8 +2093,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         }
                     }
                     take_card(home, s->job_id());       // first GPU stage → this job holds its card for the whole pipeline
-                    s->set_state(StageState::Assigned);
-                    runners_[home]->push(s);
+                    if (!runners_[home]->try_push(s))
+                        prep_pending_.store(true, std::memory_order_release);
                 } else {                                // §S.2 Finding-5: unroutable home (gpu-count drift) ->
                     wq.on_stage_failed(s->id(),         // fail it, don't silently re-loop until the 300s watchdog.
                                        "stage-pool: unroutable home gpu " + std::to_string(home));
@@ -2278,17 +2293,23 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             && !active_job_[g].empty() && active_job_[g] != ps.job_id)
             continue;
         if (ready_pool_.try_claim(ps.stage->id(), ps.enqueued_epoch, g)) {
+            // The driver is the only claimant. Withdraw immediately, before
+            // any allocating bookkeeping or enqueue, so a failed admission
+            // remains Ready and can enter the pool again on the next tick.
+            ready_pool_.withdraw(ps.stage->id());
             // Out of limbo: it holds a card again, so normal card accounting
             // covers it and the limbo subtraction must stop.
             { std::lock_guard<std::mutex> lk(limbo_mu_); limbo_jobs_.erase(ps.job_id); }
             take_card(g, ps.job_id);   // exclusive: this job's current card; frees any it moved off of
+            if (!runners_[g]->try_push(ps.stage)) {
+                prep_pending_.store(true, std::memory_order_release);
+                continue;
+            }
             if (auto cj = wq.get_job_for_stage(ps.stage->id())) {                      // soft -> hard at first CLAIM
                 const int h = cj->home_gpu();
                 if (cj->firm_pin() && h >= 0 && h < static_cast<int>(accept_pins_.size()))
                     --accept_pins_[h];   // §B2 first CLAIM firms the pin -> undo the accept bump
             }
-            ps.stage->set_state(StageState::Assigned);
-            runners_[g]->push(ps.stage);
             // STAMP video model stickiness on the DiT dispatch (one per video job —
             // dit_sample is unique per job). A model switch opens a fresh batch
             // window; a same-model dispatch advances the count toward the cap.
@@ -2307,7 +2328,6 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             }
             events_.publish(StageAssigned{ps.stage->id(), ps.job_id, g});
             events_.publish(StageClaimed{ps.stage->id(), ps.job_id, g, ps.enqueued_epoch});
-            ready_pool_.withdraw(ps.stage->id());
         }
     }
 
@@ -2462,8 +2482,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 continue;
             }
             take_card(dst, s->job_id());
-            s->set_state(StageState::Assigned);
-            runners_[dst]->push(s);
+            if (!runners_[dst]->try_push(s)) {
+                s->set_state(StageState::Ready);
+                prep_pending_.store(true, std::memory_order_release);
+            }
         }
         if (tail_deferred)
             spdlog::debug("tail-drain: {} bucket stage(s) re-queued — lane {} is "

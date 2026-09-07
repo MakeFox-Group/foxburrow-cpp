@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -24,6 +25,11 @@ class StageBus;
 }
 
 namespace foxburrow {
+
+class QueueUnavailable final : public std::runtime_error {
+public:
+    QueueUnavailable() : std::runtime_error("scheduler unavailable (capacity)") {}
+};
 
 // Result of a Stage's output publication, looked up by downstream
 // stages via OutputRef. The bus stores actual tensors; this is the
@@ -73,6 +79,13 @@ public:
     void detach_stage_bus();
 
     // ------- Job submission (HTTP / WS / REST handlers) -------
+    // The driver owns admission. The check and submit installation share mu_,
+    // so a request racing a stopped driver cannot install another queued job.
+    // Hold only while publishing request metadata and calling submit. Closing
+    // admission waits for this transaction before rejecting later requests.
+    [[nodiscard]] std::unique_lock<std::mutex> acquire_admission();
+    void set_accepting(bool accepting);
+    bool accepting() const;
     void submit(std::shared_ptr<Job> job);
     void cancel(const JobId& id);
 
@@ -250,6 +263,8 @@ private:
     WorkQueue() = default;
 
     mutable std::mutex mu_;
+    std::mutex admission_mu_;
+    bool accepting_ = false;
     std::unordered_map<JobId, std::shared_ptr<Job>> jobs_;
     std::unordered_map<StageId, StageBookkeeping>   stages_;
     // job_id → stage_ids in that job (for cascade-fail + cleanup)

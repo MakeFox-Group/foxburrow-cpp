@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 15 confirmed source findings remain, plus 1 open question.
+Ledger: 14 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -222,21 +222,6 @@ Impact: an otherwise placeable tail can fail reservation or execution and cause
         extra transfer/retry costs because its lead fit a different budget.
 Fix direction: validate full feasibility per sibling before grouped dispatch;
                retain independently placeable tails when a group cannot fit.
-
-F047 — HIGH — Admission exception can permanently stop the scheduler thread
-Status: CONFIRMED / SOURCE
-Evidence: src/gpu_runner.cpp:105–108;
-          src/scheduler_driver.cpp:661–667,1077–1084,1133–1137,2291,2466.
-Trigger: an allocating runner inbox push throws, for example under host-memory
-         pressure, after the driver has marked work Assigned.
-Defect: admission has no local rollback/recovery. The exception reaches the
-        driver thread-entry catch, which logs and exits its only scheduling
-        loop. The same loop owns terminal/stalled reaping.
-Impact: the daemon and API remain alive while scheduling and watchdog work
-        stop; assigned work can be stranded and new jobs wait indefinitely.
-Fix direction: make assignment/enqueue transactional; recover or fail the
-               affected attempt. An unrecoverable driver exit must withdraw
-               admission and expose unhealthy service state.
 
 F053 — HIGH — Capture entry does not exclude already admitted cuMem operations
 Status: CONFIRMED / SOURCE

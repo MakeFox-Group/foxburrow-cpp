@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -76,25 +77,25 @@ GpuRunner::GpuRunner(Lane& lane, foxburrow::StageBus& bus)
           try {
               loop();
           } catch (const foxburrow::CancelledSignal&) {
-              // A cancel is a USER ACTION, never a card fault. This net exists for
-              // faults, and it responds by taking the GPU offline until a daemon
-              // restart -- so letting a cancel reach it costs the card and strands
-              // every queued job behind it. loop() absorbs cancels per work item
-              // now; this is the belt to that braces, so a future path that throws
-              // one from somewhere unguarded degrades into an ended runner rather
-              // than a dead GPU.
-              spdlog::warn("[gpu-{}] runner: cancel escaped to the thread entry — "
-                           "card stays ONLINE", lane_.index());
+              shutdown();   // close inbox admission before announcing the dead runner
+              // Ordinary cancellation is absorbed per work item in loop(). An
+              // escaped cancellation ends this runner, so its card must stop
+              // advertising execution capacity even though it is not poisoned.
+              spdlog::error("[gpu-{}] runner: cancel escaped to the thread entry; runner unavailable", lane_.index());
+              try { lane_.card().go_offline("runner thread exited after escaped cancellation"); } catch (...) {}
           } catch (const std::exception& e) {
+              shutdown();
               spdlog::critical("[gpu-{}] runner thread died with an unhandled "
                                "exception (card going offline, daemon survives): {}",
                                lane_.index(), e.what());
               try { lane_.card().go_offline("runner thread died"); } catch (...) {}
           } catch (...) {
+              shutdown();
               spdlog::critical("[gpu-{}] runner thread died with a non-std exception "
                                "(card going offline, daemon survives)", lane_.index());
               try { lane_.card().go_offline("runner thread died"); } catch (...) {}
           }
+          stop_.store(true, std::memory_order_release);
       }) {}
 
 GpuRunner::~GpuRunner() {
@@ -102,10 +103,31 @@ GpuRunner::~GpuRunner() {
     if (thread_.joinable()) thread_.join();
 }
 
-void GpuRunner::push(Work w) {
-    {
+bool GpuRunner::try_push(Work w) noexcept {
+    try {
         std::lock_guard lk(mu_);
-        inbox_.push(std::move(w));
+        if (stop_.load(std::memory_order_acquire)) return false;
+        inbox_.push_back(std::move(w));
+        // Assignment itself cannot precede the allocating operation. If it
+        // fails, erase exactly the newly appended item before releasing mu_.
+        bool assigned = false;
+        try {
+            assigned = std::visit([](const auto& item) {
+                if (!item) return false;
+                using Item = typename std::decay_t<decltype(item)>::element_type;
+                if constexpr (std::is_same_v<Item, Job>)
+                    return item->set_state(JobState::Assigned);
+                else
+                    return item->set_state(StageState::Assigned);
+            }, inbox_.back());
+        } catch (...) {
+            inbox_.pop_back();
+            return false;
+        }
+        if (!assigned) {
+            inbox_.pop_back();
+            return false;
+        }
         // bump_pending(+1) MUST happen INSIDE the lock, before the item becomes poppable. If it
         // ran after the unlock, the runner could pop the item and run bump_pending(-1) while the
         // counter is still 0 — and bump_pending clamps decrements at 0 (pending_work_ is unsigned),
@@ -113,8 +135,11 @@ void GpuRunner::push(Work w) {
         // with an empty inbox and busy=false, which makes one-task-per-GPU defer ALL placement
         // ("all capable GPUs have queued work") until a restart re-zeroes it. Atomic enqueue+inc.
         lane_.bump_pending(+1);
+    } catch (...) {
+        return false;
     }
     cv_.notify_one();
+    return true;
 }
 
 void GpuRunner::shutdown() {
@@ -284,7 +309,7 @@ void GpuRunner::loop() {
             if (inbox_.empty()
                 && stop_.load(std::memory_order_acquire)) return;
             w = std::move(inbox_.front());
-            inbox_.pop();
+            inbox_.pop_front();
             // Symmetric to push(): decrement INSIDE the lock, right after the pop. The matching
             // +1 was applied under this same lock before the item became poppable, so the counter
             // is guaranteed >= 1 here — the clamp-at-0 in bump_pending can never mask this -1.

@@ -20,7 +20,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <queue>
+#include <deque>
 #include <thread>
 #include <variant>
 
@@ -43,8 +43,10 @@ public:
 
     using Work = std::variant<std::shared_ptr<Job>, std::shared_ptr<Stage>>;
 
-    // Push work onto the runner's inbox. Wakes the runner thread.
-    void push(Work w);
+    // Allocate inbox storage and assign work under the same lock that makes
+    // it visible to the runner. Failure leaves its state and pending count
+    // unchanged; a terminal item is never admitted.
+    bool try_push(Work w) noexcept;
 
     // Cooperative shutdown. Drains current work then exits.
     void shutdown();
@@ -58,7 +60,7 @@ private:
     foxburrow::StageBus&    bus_;
     mutable std::mutex      mu_;
     std::condition_variable cv_;
-    std::queue<Work>        inbox_;
+    std::deque<Work>        inbox_;
     std::atomic<bool>       stop_{false};
     // (The per-runner `stages_in_flight_` counter is DELETED. Occupancy is a
     // property of the CARD, and this runner is single-threaded and synchronous,

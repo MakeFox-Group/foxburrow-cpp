@@ -54,6 +54,7 @@ public:
 
     void start();
     void stop();
+    bool healthy() const { return healthy_.load(std::memory_order_acquire); }
 
     Scheduler& scheduler() { return scheduler_; }
 
@@ -255,6 +256,7 @@ private:
     std::size_t              load_lane_limit_{2};
     std::atomic<std::size_t> warm_in_flight_{0};   // see try_begin_warm
     std::atomic<bool>        stop_{false};
+    std::atomic<bool>        healthy_{false};
     std::thread              thread_;
     OwnedTasks               prep_tasks_;   // joined before runners and dependencies are destroyed
 

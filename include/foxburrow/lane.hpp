@@ -76,7 +76,7 @@ public:
     // WAITING to execute. busy_status alone bounces between in-flight stages
     // and undercounts the true wait.
     std::size_t         pending_work() const { return pending_work_.load(std::memory_order_acquire); }
-    void                bump_pending(std::ptrdiff_t delta);
+    void                bump_pending(std::ptrdiff_t delta) noexcept;
 
     // Jobs whose FINAL stage completed on this lane. Exported as
     // gpus[].jobs_done / /api/v1/gpus.jobs_completed, which read a permanent 0

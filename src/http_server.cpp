@@ -353,6 +353,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
         auto it = lane_busy.find(key);
         return it == lane_busy.end() ? std::size_t{0} : it->second.busy;
     };
+    const bool accepting = foxburrow::WorkQueue::instance().accepting();
     auto& stats = foxburrow::global_traffic_stats();
     // `idle` is the gate's real admission term (idle GPUs that can take work
     // now); `free` is redefined to min(total-busy, idle) so the bot's mirror
@@ -381,6 +382,11 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
         // `free`, so `free` is supposed to be the honest already-committed-aware
         // number. The accept gate enforces the same sum as a hard cap; this just
         // stops the bot spending a round trip to be told no.
+        if (key != "tag" && !accepting) {
+            idle = 0;
+            ovp_resident = 0;
+            ovp_cold = 0;
+        }
         const std::size_t committed = busy + queued;
         const std::size_t occ_free = (total > committed) ? (total - committed)
                                                          : std::size_t{0};
@@ -488,8 +494,13 @@ nlohmann::json build_slots_v2_json(const std::map<int, foxburrow::Dispatcher::Op
     }
     return arr;
 }
+std::map<int, foxburrow::Dispatcher::Opening> admission_openings(
+        foxburrow::Dispatcher& dispatcher) {
+    if (!foxburrow::WorkQueue::instance().accepting()) return {};
+    return dispatcher.slot_openings();
+}
 nlohmann::json build_slots_v2_json(foxburrow::Dispatcher& dispatcher) {
-    return build_slots_v2_json(dispatcher.slot_openings());
+    return build_slots_v2_json(admission_openings(dispatcher));
 }
 
 // ===========================================================================
@@ -1781,6 +1792,12 @@ void ws_handle_submit(WSSession& session,
     // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
     job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
     const std::string id = job->id();
+    std::unique_lock<std::mutex> admission;
+    try {
+        admission = foxburrow::WorkQueue::instance().acquire_admission();
+    } catch (const foxburrow::QueueUnavailable& e) {
+        return err("wont_fit", e.what());
+    }
     std::lock_guard delivery_lock(job_delivery_mutex(id));
     outbox_clear(id);
     // Register THIS session as the submitter so result_ready routes
@@ -1791,6 +1808,7 @@ void ws_handle_submit(WSSession& session,
         req_id);
 
     foxburrow::WorkQueue::instance().submit(job);
+    admission.unlock();
 
     nlohmann::json ok;
     ok["type"]          = "submitted";
@@ -2267,6 +2285,12 @@ void ws_handle_claim(WSSession& session,
     // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
     job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
     const std::string id = job->id();
+    std::unique_lock<std::mutex> admission;
+    try {
+        admission = foxburrow::WorkQueue::instance().acquire_admission();
+    } catch (const foxburrow::QueueUnavailable& e) {
+        return err("wont_fit", e.what());
+    }
 
     std::lock_guard delivery_lock(job_delivery_mutex(id));
     // §7.2.2 ACCEPT phase ONLY. claim_ok answers the cheap provisional ACCEPT
@@ -2336,6 +2360,7 @@ void ws_handle_claim(WSSession& session,
         req_id);
     outbox_clear(id);
     foxburrow::WorkQueue::instance().submit(job);
+    admission.unlock();
     // The job is taken HERE. A readiness hint registered for it on this burrow
     // (the bot's, or the one a refused claim registered) has done its work —
     // drop it now rather than at its ttl, so it stops counting as drain demand
@@ -2579,8 +2604,9 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // and drain-rule cost per frame (the drain rule logs on every evaluation,
     // so a draining card printed twice), and the two could disagree within a
     // frame when a claim landed between them.
-    const auto frame_openings = dispatcher.slot_openings();
+    const auto frame_openings = admission_openings(dispatcher);
     out["slots_v2"] = build_slots_v2_json(frame_openings);
+    out["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
     out["tag_slots"] = dispatcher.total_for_kind("tag");
 
     nlohmann::json caps = nlohmann::json::array();
@@ -4679,6 +4705,7 @@ void handle_one_request(
                         // Same shape as status_update's slots.
                         welcome["slots"] = build_slots_json(dispatcher);
                         welcome["slots_v2"] = build_slots_v2_json(dispatcher);
+                        welcome["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
                         welcome["tag_slots"] = dispatcher.total_for_kind("tag");
                         // Per-GPU snapshot (incl. `idle` + resident model set)
                         // on connect too — the bot needs model-aware residency
@@ -5202,6 +5229,7 @@ void handle_one_request(
                             j->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
                                 ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
                             {
+                                auto admission = foxburrow::WorkQueue::instance().acquire_admission();
                                 std::lock_guard delivery_lock(job_delivery_mutex(j->id()));
                                 outbox_clear(j->id());
                                 foxburrow::WorkQueue::instance().submit(j);
@@ -6204,6 +6232,7 @@ void handle_one_request(
                 // is honest and verifiable, not just the WS path.
                 out["slots"] = build_slots_json(dispatcher);
     out["slots_v2"] = build_slots_v2_json(dispatcher);
+    out["scheduler_healthy"] = foxburrow::WorkQueue::instance().accepting();
     out["tag_slots"] = dispatcher.total_for_kind("tag");
                 // Per-kind capacity.
                 auto snap = global_traffic_stats().snapshot();
@@ -6371,6 +6400,13 @@ void handle_one_request(
             if (ec || !req.keep_alive()) break;
 
             }  // end Finding-A guard try
+            catch (const foxburrow::QueueUnavailable& e) {
+                auto r = make_error_response(req.version(), req.keep_alive(),
+                    http::status::service_unavailable, e.what(), "capacity");
+                write_http(socket, r, ec);
+                if (ec || !req.keep_alive()) break;
+                continue;
+            }
             catch (const BadParamError& bpe) {
                 auto r = make_error_response(req.version(), req.keep_alive(),
                     http::status::bad_request, bpe.what(), "bad_param");

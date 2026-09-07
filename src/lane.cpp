@@ -30,7 +30,7 @@ c10::cuda::CUDAStream Lane::stream() const {
                          static_cast<c10::DeviceIndex>(card_.cuda_index()));
 }
 
-void Lane::bump_pending(std::ptrdiff_t delta) {
+void Lane::bump_pending(std::ptrdiff_t delta) noexcept {
     if (delta >= 0) {
         pending_work_.fetch_add(static_cast<std::size_t>(delta),
                                 std::memory_order_acq_rel);

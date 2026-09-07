@@ -2371,9 +2371,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     }
 
     // §S.2.4 PLACE-NOW gate for the tail-flush: release a bucket the instant a free feasible card can
-    // take its lead — so a lone VAE on the just-idle producing card decodes immediately (zero gap), not
+    // take a live member — so a lone VAE on the just-idle producing card decodes immediately (zero gap), not
     // after the coalesce window. Coalescing still applies only when every card is busy. place() is pure
-    // (no claim), so the per-bucket place() in the flush below re-decides the actual dst.
+    // (no claim), so the flush below re-decides the first feasible member and its actual dst.
     // Cards another job currently holds are NOT candidates for a tail drain —
     // same rule the pooled claim-drain applies. Without this the gate reports
     // "placeable" against a held card, the bucket is flushed, and the fallback
@@ -2394,24 +2394,24 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // already holds the tail component — a VAE-warm sibling), NOT the denoise home. The small-VRAM
         // VAE-evict fix: don't reload/evict a UNet to decode locally when a peer has the VAE warm.
         Stage* lead = nullptr;
+        int dst = -1;
         for (auto& s : bucket) {
             if (!s) continue;
             const auto st = s->state();
             if (st == StageState::Done || st == StageState::Failed || st == StageState::Cancelled) continue;
-            lead = s.get(); break;
+            if (!lead) lead = s.get();
+            // A blocked or larger first sibling must not prevent another
+            // independently feasible tail in the component group from running.
+            auto decision = scheduler_.place(*s, blocked_for(s->job_id()));
+            if (auto* pl = std::get_if<Placement>(&decision);
+                pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size())
+                && card_free_for(pl->gpu_index, s->job_id())) {
+                lead = s.get();
+                dst = pl->gpu_index;
+                break;
+            }
         }
         if (!lead) continue;
-        // §one-active-job: a tail decode must not land on a card another job is mid-
-        // pipeline on. Take place()'s residency pick only if it is free for the lead's
-        // job; else fall back to the lead job's home. take_card (below) records the
-        // hold so later claims see the card owned — but ONLY when it is free for this
-        // job, so the tail never STEALS a card another job holds.
-        int dst = -1;
-        auto decision = scheduler_.place(*lead, blocked_for(lead->job_id()));
-        if (auto* pl = std::get_if<Placement>(&decision);
-            pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size())
-            && card_free_for(pl->gpu_index, lead->job_id()))
-            dst = pl->gpu_index;
         if (dst < 0) {
             // The lead job's home was the old fallback, but it is NOT necessarily
             // free — under load it is typically held by a third job, and the code
@@ -2442,10 +2442,26 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // so the retry is already scheduled.
             continue;
         }
-        if (dst >= 0 && dst < static_cast<int>(active_job_.size())
-            && card_free_for(dst, lead->job_id()))
-            take_card(dst, lead->job_id());   // this job owns the card it decodes on
-        events_.publish(TailDrainReady{component_group(lead->model_ref().label), dst});
+        // Validate the subgroup BEFORE its first enqueue makes this lane busy.
+        // Audio/video and encode/decode siblings share a component-group label
+        // but can differ in memory, edge policy, op permission and input cost.
+        // Each receives the full placement decision on dst, retaining its user
+        // pin. Only this job can own dst while its subgroup is in flight.
+        std::vector<std::shared_ptr<Stage>> fit_members;
+        fit_members.reserve(bucket.size());
+        for (const auto& s : bucket) {
+            if (!s || s->job_id() != lead->job_id()) continue;
+            const auto st = s->state();
+            if (st == StageState::Done || st == StageState::Failed
+                || st == StageState::Cancelled) continue;
+            auto decision = scheduler_.place_on(*s, dst, blocked_for(s->job_id()), /*quiet=*/true);
+            if (const auto* pl = std::get_if<Placement>(&decision); pl && pl->gpu_index == dst)
+                fit_members.push_back(s);
+        }
+        if (!fit_members.empty()) {
+            take_card(dst, lead->job_id());
+            events_.publish(TailDrainReady{component_group(lead->model_ref().label), dst});
+        }
         int tail_deferred = 0;
         for (auto& s : bucket) {
             if (!s) continue;
@@ -2454,29 +2470,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // freed -> "Expected a proper Tensor but got None" (same crash class as the tail-dup bug).
             const auto st = s->state();
             if (st == StageState::Done || st == StageState::Failed || st == StageState::Cancelled) continue;
-            // §one-active-job: the gate and the hold above were computed for the
-            // bucket LEAD only. A bucket is keyed by component_group() — the
-            // checkpoint label — so it routinely spans SEVERAL jobs; that is the
-            // whole point ("one load serves tails from every home"). Pushing a
-            // peer job's tail onto dst anyway ran its admission and eviction on a
-            // card another job owns and is mid-pipeline on — the exact interleave
-            // take_card exists to prevent, and the holder's unpinned UNet is
-            // evictable while it sits between stages — while that peer's OWN home
-            // card stayed held with nothing executing on it, keeping every other
-            // job off an idle card. Dispatch only jobs that can own dst; put the
-            // rest back exactly as the dst<0 branch does, so they retry on a later
-            // tick once the hold clears.
-            // The per-card OP-DENY gate lives only inside place(), which ran for
-            // the LEAD alone — so a bucket sibling could be dispatched to a card
-            // its own op is denied on. Concretely: canonical_gate_op maps
-            // *_hires_encode to vae_encode and *_vae_decode to vae_decode, both
-            // separately deniable, and AnimaHiresEncodeStage and
-            // AnimaVaeDecodeStage are both TailDrain under the SAME Anima label,
-            // so one job's hires_encode rode along on the other's decode. Needs
-            // an asymmetric fleet to bite, which is exactly the configuration a
-            // soak on a uniform box cannot produce.
-            if (!card_free_for(dst, s->job_id())
-                || !foxburrow::gpu_op_allowed(dst, s->op_tag())) {
+            // An unfit sibling stays grouped and is reconsidered independently
+            // on the next tick. A lead's placement never authorizes its peers.
+            if (std::find(fit_members.begin(), fit_members.end(), s) == fit_members.end()
+                || !card_free_for(dst, s->job_id())) {
                 tail_grouper_.enqueue(s, component_group(s->model_ref().label));
                 ++tail_deferred;
                 continue;
@@ -2489,7 +2486,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         if (tail_deferred)
             spdlog::debug("tail-drain: {} bucket stage(s) re-queued — lane {} is "
-                          "held by job {} or denies their op", tail_deferred, dst,
+                          "held by job {} or cannot admit their subgroup", tail_deferred, dst,
                           lead->job_id());
     }
 

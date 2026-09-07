@@ -16,12 +16,7 @@
 <p>Stage placement resolves and retains the admitted Job owner before reading its pin and queue-age snapshot. Missing or terminal owners are rejected. A replacement with the same public ID cannot lend its pin or urgency to an old stage while that stage is being scored.</p>
 <p>DAG admission stamps every stage with its owner's service tier and urgency budget. Scheduling metadata uses synchronized snapshots, including the home GPU used by destructive recovery. Retention cleanup compares immutable stage ownership against the current job, so repeatedly reusing a public ID does not retain older DAGs.</p>
 <p>An explicit GPU pin restricts the ordinary candidate loop and retains its feasibility gates. Fusion therefore checks each proposed width on the pinned card and can fall back to a narrower batch.</p>
-<h2>Known scheduling and job-lifetime defects</h2>
-<table><thead><tr><th>Finding</th><th>Current limitation</th></tr></thead><tbody>
-<tr><td>F046</td><td>Grouped tail siblings bypass individual feasibility checking.</td></tr>
-
-
-</tbody></table>
+<p>Tail groups select an independently feasible member as their lead. Before enqueue makes that lane busy, every same-job sibling passes full placement on the chosen lane, including its own pin, operation and memory constraints. Unfit siblings remain grouped for later independent placement; one sibling cannot authorize another.</p>
 <h2>Intermediate tensors</h2>
 <p>StageBus carries stage outputs and their placement/lifetime information. Consumers may reuse a tensor on its device or move it to the requested device. The inspected cross-GPU path stages through pinned host memory with blocking copies. That path deliberately pays a host round trip and is distinct from model-master upload.</p>
 <p>Producing a tensor does not make its storage safe to reclaim at the producer's stage boundary. Later consumers require both Tensor/DataPtr ownership and correct stream-use tracking. The retirement defects below show that those mechanisms are not complete guarantees. Current Lifetime::Job is not actively assigned: the enum's historical description must not be used as an explanation for StageBus lifetime.</p>

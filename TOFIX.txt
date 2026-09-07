@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 12 confirmed source findings remain, plus 1 open question.
+Ledger: 11 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -182,19 +182,6 @@ Impact: LoRAs lose architecture and disappear from typed inventories; split
         components can become Ready with Unknown kind and become unavailable.
 Fix direction: persist a complete validated classification snapshot or mark
                the destination row incomplete so startup rereads its header.
-
-F046 — MEDIUM — Tail grouping uses one sibling's placement for all siblings
-Status: CONFIRMED / SOURCE
-Evidence: src/scheduler_driver.cpp:2390–2394,2430–2466;
-          src/stage_decomposers.cpp:3160,3214,3345–3350.
-Trigger: an H3 audio/video tail bucket selects an audio lead that fits a card
-         while its video VAE sibling needs a different feasible destination.
-Defect: only the lead receives full placement. Siblings use the same destination
-        after occupancy/operation checks without individual memory feasibility.
-Impact: an otherwise placeable tail can fail reservation or execution and cause
-        extra transfer/retry costs because its lead fit a different budget.
-Fix direction: validate full feasibility per sibling before grouped dispatch;
-               retain independently placeable tails when a group cannot fit.
 
 F053 — HIGH — Capture entry does not exclude already admitted cuMem operations
 Status: CONFIRMED / SOURCE

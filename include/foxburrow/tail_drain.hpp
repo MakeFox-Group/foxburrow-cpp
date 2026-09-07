@@ -70,11 +70,11 @@ public:
         return out;
     }
 
-    // Like drainable(), but ALSO releases a bucket the instant `can_place(lead)` returns true — i.e. a
-    // free feasible card can take its lead stage NOW — even before the coalesce window elapses. So a lone
+    // Like drainable(), but ALSO releases a bucket the instant `can_place(member)` returns true — i.e. a
+    // free feasible card can take one of its stages NOW — even before the coalesce window elapses. So a lone
     // tail on the just-idle producing card drains with ZERO wait; coalescing still happens only while
     // every card is busy (the bucket keeps waiting, ripening by width/age). `can_place` is invoked on the
-    // bucket's first live (non-terminal) lead. Returns + REMOVES the released buckets.
+    // live members until one is placeable. Returns + REMOVES the released buckets.
     template <class CanPlace>
     std::vector<std::vector<std::shared_ptr<Stage>>>
     drainable_or_placeable(Clock::time_point now, CanPlace&& can_place) {
@@ -86,15 +86,13 @@ public:
             const double age_ms = std::chrono::duration<double, std::milli>(now - b.first_enqueue).count();
             bool flush = (b.stages.size() >= width_cap_ || age_ms >= coalesce_ms_);
             if (!flush) {
-                Stage* lead = nullptr;
                 for (auto& s : b.stages) {
                     if (!s) continue;
                     const auto st = s->state();
                     if (st == StageState::Done || st == StageState::Failed
                         || st == StageState::Cancelled) continue;
-                    lead = s.get(); break;
+                    if (can_place(*s)) { flush = true; break; }
                 }
-                flush = (lead && can_place(*lead));
             }
             if (flush) { out.push_back(std::move(b.stages)); it = buckets_.erase(it); }
             else ++it;

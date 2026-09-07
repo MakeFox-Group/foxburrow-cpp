@@ -102,7 +102,7 @@ struct BlockScaledConfig {
   template<class TiledMma, class TileShape_MNK>
   CUTE_HOST_DEVICE
   static constexpr auto
-  deduce_smem_layoutSFQ(TiledMma tiled_mma, TileShape_MNK tileshape_mnk) {
+  deduce_smem_layoutSFQ(TiledMma, TileShape_MNK) {
     
     using sSFQ_shapeK = decltype(prepend(make_shape(Blk_SF{}/Int<MMA_NSF>{}, size<2>(TileShape_MNK{}) / Int<SFVecSize>{} / Blk_SF{}), kBasicBlockShape{}));
     using sSFQ_shapeM = decltype(prepend(size<0>(TileShape_MNK{}) / Blk_MN{}, mnBasicBlockShape{}));
@@ -117,7 +117,7 @@ struct BlockScaledConfig {
   template<class TiledMma, class TileShape_MNK>
   CUTE_HOST_DEVICE
   static constexpr auto
-  deduce_smem_layoutSFKV(TiledMma tiled_mma, TileShape_MNK tileshape_mnk) {
+  deduce_smem_layoutSFKV(TiledMma, TileShape_MNK) {
   
     using sSFK_shapeK = decltype(prepend(make_shape(Blk_SF{}/Int<MMA_NSF>{}, size<2>(TileShape_MNK{}) / Int<SFVecSize>{} / Blk_SF{}), kBasicBlockShape{}));
     using sSFK_shapeN = decltype(prepend(size<1>(TileShape_MNK{}) / Blk_MN{}, mnBasicBlockShape{}));
@@ -132,7 +132,7 @@ struct BlockScaledConfig {
   template<class TiledMma, class TileShape_MNK>
   CUTE_HOST_DEVICE
   static constexpr auto
-  deduce_smem_layoutSFVt(TiledMma tiled_mma, TileShape_MNK tileshape_mnk) {
+  deduce_smem_layoutSFVt(TiledMma, TileShape_MNK) {
   
     using sSFVt_shapeK = decltype(prepend(make_shape(Blk_SF{}/Int<MMA_NSF>{}, size<2>(TileShape_MNK{}) / Int<SFVecSize>{} / Blk_SF{}), kBasicBlockShape{}));
     using sSFVt_shapeN = decltype(prepend(size<1>(TileShape_MNK{}) / Blk_MN{}, mnBasicBlockShape{}));

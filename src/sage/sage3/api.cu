@@ -194,7 +194,7 @@ void run_mha_fwd_dispatch_dtype(Flash_fwd_params &params, cudaStream_t stream) {
     }
 }
 
-void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream, bool force_split_kernel = false) {
+void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     BOOL_SWITCH(params.is_bf16, IsBF16, ([&] {
         run_mha_fwd_dispatch_dtype<IsBF16>(params, stream);
     }));
@@ -209,7 +209,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
         const at::Tensor &sfv,
         const at::Tensor &delta_s,
         int unpadded_k,
-        c10::optional<at::Tensor> &out_,             // batch_size x seqlen_q x num_heads x head_size
+        c10::optional<at::Tensor> &,                // reserved output argument; output is allocated below
         const float softmax_scale,
         bool is_causal, 
         bool per_block_mean,
@@ -284,7 +284,6 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
     
 
     auto softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
-    at::Tensor p;
 
     Flash_fwd_params params;
     set_params_fprop(params,
@@ -320,13 +319,6 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
     }
 
-    // at::Tensor out_padded = out;
-    // if (head_size_og % 8 != 0) {
-    //     out = out.index({"...", torch::indexing::Slice(torch::indexing::None, head_size_og)});
-    //     if (out_.has_value()) { out_.value().copy_(out); }
-    // }
-
-    // return {out, q_padded, k_padded, v_padded, out_padded, softmax_lse, p};
     // cudaDeviceSynchronize();
     // auto err = cudaGetLastError();
     // printf("%s\n", cudaGetErrorString(err));

@@ -459,13 +459,7 @@ add_library(foxburrow_core STATIC
     src/zimage_pipeline.cpp
 )
 target_include_directories(foxburrow_core PUBLIC include)
-# third_party as SYSTEM: vendored headers (minimp4, stb_image) are upstream
-# code we do not author, and the build contract's -Werror turns their
-# sign-compare / fallthrough / unused-variable diagnostics into hard
-# failures. SYSTEM silences the vendored headers WITHOUT downgrading a
-# single warning in our own sources, which is what the contract asks for.
-target_include_directories(foxburrow_core PRIVATE ${FDK_AAC_INCLUDE_DIR})
-target_include_directories(foxburrow_core SYSTEM PRIVATE third_party)
+target_include_directories(foxburrow_core PRIVATE third_party ${FDK_AAC_INCLUDE_DIR})
 target_link_libraries(foxburrow_core PUBLIC
     ${TORCH_LIBRARIES}
     ${TORCH_CUPTI_LIBRARY}

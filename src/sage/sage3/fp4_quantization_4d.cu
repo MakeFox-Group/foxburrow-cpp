@@ -133,7 +133,7 @@ struct PackedVec {
 template <uint32_t head_dim, uint32_t BLOCK_SIZE, bool permute, typename T>
 __global__ void scaled_fp4_quant_kernel(
     const T* input, uint8_t* output, uint8_t* output_sf,
-    int batch_size, int num_heads, int num_tokens,
+    int, int, int num_tokens,
     int stride_bz_input, int stride_h_input, int stride_seq_input,
     int stride_bz_output, int stride_h_output, int stride_seq_output,
     int stride_bz_output_sf, int stride_h_output_sf, int stride_seq_output_sf) {
@@ -260,7 +260,7 @@ __global__ void scaled_fp4_quant_kernel(
 template <uint32_t head_dim, uint32_t BLOCK_SIZE, typename T>
 __global__ void scaled_fp4_quant_trans_kernel(
     const T* input, uint8_t* output, uint8_t* output_sf,
-    int batch_size, int num_heads, int num_tokens,
+    int, int, int num_tokens,
     int stride_bz_input, int stride_h_input, int stride_seq_input,
     int stride_bz_output, int stride_h_output, int stride_d_output,
     int stride_bz_output_sf, int stride_h_output_sf, int stride_d_output_sf) {

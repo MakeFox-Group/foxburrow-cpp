@@ -944,7 +944,7 @@ static unsigned get_duration(const track_t *tr)
 static int write_pending_data(MP4E_mux_t *mux, track_t *tr)
 {
     // if have pending sample && have at least one sample in the index
-    if (tr->pending_sample.bytes > 0 && tr->smpl.bytes >= sizeof(sample_t))
+    if (tr->pending_sample.bytes > 0 && tr->smpl.bytes >= (int)sizeof(sample_t))
     {
         // Complete pending sample
         sample_t *smpl_desc;
@@ -1134,7 +1134,7 @@ int MP4E_put_sample(MP4E_mux_t *mux, int track_num, const void *data, int data_b
         if (!mux->sequential_mode_flag)
         {
             sample_t *smpl_desc;
-            if (tr->smpl.bytes < sizeof(sample_t))
+            if (tr->smpl.bytes < (int)sizeof(sample_t))
                 return MP4E_STATUS_NO_MEMORY; // write continuation, but there are no samples in the index
             // Accumulate size of the continuation in the sample descriptor
             smpl_desc = (sample_t*)(tr->smpl.data + tr->smpl.bytes) - 1;
@@ -2378,14 +2378,11 @@ exit_with_free:
             MP4E_set_pps(h->mux, h->mux_track_id, nal2 + 4, sizeof_nal - 4);
             h->need_pps = 0;
             break;
-        case 5:
-            if (h->need_sps)
-                goto exit_with_free;
-            h->need_idr = 0;
-            // flow through
         default:
             if (h->need_sps)
                 goto exit_with_free;
+            if (payload_type == 5)
+                h->need_idr = 0;
             if (!h->need_pps && !h->need_idr)
             {
                 bit_reader_t bs[1];
@@ -2419,14 +2416,11 @@ exit_with_free:
                 MP4E_set_pps(h->mux, h->mux_track_id, nal, sizeof_nal);
                 h->need_pps = 0;
                 break;
-            case 5:
-                if (h->need_sps)
-                    return MP4E_STATUS_BAD_ARGUMENTS;
-                h->need_idr = 0;
-                // flow through
             default:
                 if (h->need_sps)
                     return MP4E_STATUS_BAD_ARGUMENTS;
+                if (payload_type == 5)
+                    h->need_idr = 0;
                 if (!h->need_pps && !h->need_idr)
                 {
                     bit_reader_t bs[1];
@@ -2480,14 +2474,13 @@ static int minimp4_fgets(MP4D_demux_t *mp4)
 */
 static unsigned minimp4_read(MP4D_demux_t *mp4, int nb, int *eof_flag)
 {
-    uint32_t v = 0; int last_byte;
-    switch (nb)
+    uint32_t v = 0;
+    int last_byte = 0;
+    int remaining = (nb >= 1 && nb <= 4) ? nb : 1;
+    while (remaining--)
     {
-    case 4: v = (v << 8) | minimp4_fgets(mp4);
-    case 3: v = (v << 8) | minimp4_fgets(mp4);
-    case 2: v = (v << 8) | minimp4_fgets(mp4);
-    default:
-    case 1: v = (v << 8) | (last_byte = minimp4_fgets(mp4));
+        last_byte = minimp4_fgets(mp4);
+        v = (v << 8) | (uint32_t)last_byte;
     }
     if (last_byte < 0)
     {
@@ -2571,7 +2564,7 @@ int MP4D_open(MP4D_demux_t *mp4, int (*read_callback)(int64_t offset, void *buff
     unsigned i;
     MP4D_track_t *tr = NULL;
 
-    if (!mp4 || !read_callback)
+    if (!mp4 || !read_callback || file_size < 0)
     {
         TRACE(("\nERROR: invlaid arguments!"));
         return 0;
@@ -3115,6 +3108,8 @@ broken_android_meta_hack:
                 payload_bytes -= i;
                 break;
             }
+            TRACE(("[%c%c%c%c]  %d\n", box_name >> 24, box_name >> 16, box_name >> 8, box_name, (int)payload_bytes));
+            break;
 
         default:
             TRACE(("[%c%c%c%c]  %d\n", box_name >> 24, box_name >> 16, box_name >> 8, box_name, (int)payload_bytes));
@@ -3181,7 +3176,7 @@ broken_android_meta_hack:
         // if box is not envelope, just skip it
         if (i == NELEM(g_envelope_box))
         {
-            if (payload_bytes > file_size)
+            if (payload_bytes > (uint64_t)file_size)
             {
                 eof_flag = 1;
             } else

@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 7 confirmed source findings remain, plus 1 open question.
+Ledger: 6 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -32,21 +32,6 @@ atomic-callback, timestamp, HTTP-deadline or exact-acknowledgement fixes.
 
 Open findings
 =============
-
-F001 — MEDIUM — Vendored warning exemptions violate the build contract
-Status: CONFIRMED / SOURCE — regression in e778d93
-Evidence: CMakeLists.txt:459–468; src/sage/sage3/CMakeLists.txt:8–23,65–77;
-          cmake/Warnings.cmake:1–17; workspace AGENTS.md Build quality.
-Trigger: configure/build the current default targets.
-Defect: third_party is SYSTEM; Sage3 clears inherited compile options,
-        disables COMPILE_WARNING_AS_ERROR and suppresses diagnostic 3357.
-        The workspace explicitly forbids suppression and broad exemptions;
-        it grants no vendored-code exception. The shared policy still says
-        not to downgrade vendored directories, contradicting the overrides.
-Impact: diagnostics can pass or disappear in an enabled CUDA target and its
-        dependencies. The incoming build success does not satisfy this policy.
-Fix direction: resolve source/language-version warnings at their origin and
-               restore the shared policy at every target boundary.
 
 F025 — HIGH — Arena allocations have no graph-pool lifetime ownership
 Status: CONFIRMED / SOURCE

@@ -1343,7 +1343,7 @@ void ModelRegistry::watch_loop() {
                 // leave every file in it out of lora_by_lname_, so it would be
                 // in the registry but not selectable by name -- a subtler
                 // version of the same invisibility.
-                request_reconcile();
+                request_reconcile(std::chrono::milliseconds(1500));   // let in-flight MOVED_FROM/MOVED_TO pairs settle first
                 continue;
             }
             if (!is_dir && full.extension() != ".safetensors") continue;
@@ -1404,8 +1404,13 @@ void ModelRegistry::watch_loop() {
     }
 }
 
-void ModelRegistry::request_reconcile() {
-    { std::lock_guard<std::mutex> lk(reconcile_mu_); reconcile_requested_ = true; }
+void ModelRegistry::request_reconcile(std::chrono::milliseconds defer) {
+    {
+        std::lock_guard<std::mutex> lk(reconcile_mu_);
+        reconcile_requested_ = true;
+        const auto not_before = std::chrono::steady_clock::now() + defer;
+        if (not_before > reconcile_not_before_) reconcile_not_before_ = not_before;
+    }
     reconcile_cv_.notify_one();
 }
 
@@ -1423,6 +1428,17 @@ void ModelRegistry::reconcile_loop() {
             else                    reconcile_cv_.wait_for(lk, every, pred);
             if (stopping_.load(std::memory_order_acquire)) return;
             on_request = reconcile_requested_;
+            if (on_request) {
+                // Honour the deferral. Waiting on the condvar rather than
+                // sleeping keeps shutdown prompt, and a later request that
+                // pushes not_before further out is picked up because the
+                // predicate re-reads it.
+                reconcile_cv_.wait_until(lk, reconcile_not_before_, [this] {
+                    return stopping_.load(std::memory_order_acquire) ||
+                           std::chrono::steady_clock::now() >= reconcile_not_before_;
+                });
+                if (stopping_.load(std::memory_order_acquire)) return;
+            }
             reconcile_requested_ = false;
         }
         // Never race the boot walk over the same files: it is already reading
@@ -2103,13 +2119,27 @@ bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
         e->path = new_full;
         e->name = new_full.stem().string();
         const auto destination_version = FileVersion::read(new_full);
-        if (e->file_version != destination_version) {
+        // SAME INODE, SAME SIZE, SAME MTIME = SAME BYTES. A rename bumps ctime
+        // and nothing else: it never writes data, and a write that changed
+        // the content would have moved mtime. So a destination that differs
+        // from the captured version ONLY in ctime is the same file, and its
+        // digest is still proof of its bytes. Re-hashing it bought nothing
+        // and cost a 1.5 s advertisement gap per file, and a full re-hash of
+        // every bulk reorganisation (561 files on maltose at ~100/min).
+        // Anything else -- a different inode (mv'd over), a different mtime
+        // (rewritten in place), a different size -- still re-hashes below.
+        const bool same_bytes =
+            e->file_version && destination_version &&
+            e->file_version->device == destination_version->device &&
+            e->file_version->inode  == destination_version->inode &&
+            e->file_version->size   == destination_version->size &&
+            e->file_version->modified.tv_sec  == destination_version->modified.tv_sec &&
+            e->file_version->modified.tv_nsec == destination_version->modified.tv_nsec;
+        if (e->file_version != destination_version && !same_bytes) {
             erase_index_if(by_sha256_, e->sha256, e);
             erase_index_if(by_sha256_data_, e->sha256_data, e);
             e->sha256.clear();
             e->sha256_data.clear();
-            // A rename changes ctime. Its old digest is not proof of the
-            // destination bytes, even when size and mtime stayed the same.
             // Pending entries already have a queue item. A Hashing worker
             // captured the old path and must lose publication authority.
             rehash = e->status != HashStatus::Pending;

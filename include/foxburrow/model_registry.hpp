@@ -526,11 +526,23 @@ private:
     std::mutex                      reconcile_mu_;
     std::condition_variable         reconcile_cv_;
     bool                            reconcile_requested_ = false;
+    // Earliest time the pending request may run (see request_reconcile's
+    // `defer`). Guarded by reconcile_mu_; the latest request wins.
+    std::chrono::steady_clock::time_point reconcile_not_before_{};
     void reconcile_loop();
 public:
     // Ask for a sweep. Returns immediately; the work happens on the reconcile
     // thread. Safe to call from the watcher.
-    void request_reconcile();
+    //
+    // `defer` holds the sweep back for that long. A directory appearing under
+    // a watched root asks for one, but a file being MOVED into that directory
+    // is announced by an inotify MOVED_FROM/MOVED_TO pair that the watcher
+    // reconciles into an in-place relocation. If the sweep runs first it
+    // registers the destination path as a brand-new entry, the pair then
+    // falls apart into a removal plus a re-hash, and the model vanishes from
+    // advertisement for the length of the hash. Pairs settle within the
+    // 200 ms pairing window; a short deferral lets them.
+    void request_reconcile(std::chrono::milliseconds defer = std::chrono::milliseconds(0));
 private:
 
     // Hashing-progress accounting. Totals are cumulative for the daemon's

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cassert>
 #include <thread>
+#include <stdexcept>
 
 namespace fb {
 
@@ -3668,23 +3669,63 @@ void VmmSpace::unpin(Span s, std::uint8_t bits) noexcept {
     }
 }
 
-void VmmSpace::capture_gate_enter() noexcept {
-    // Take g_capture_mu so the gate rise and DriverClaim's gate test are ordered
-    // against each other: no claim can be created after the gate is up and then
-    // go unseen here. NO WAIT is added — see the DriverClaim note in the header
-    // for why a timed handshake is deliberately not shipped.
-    std::lock_guard<std::mutex> lk(g_capture_mu);
-    g_capture_owner.store(std::this_thread::get_id(), std::memory_order_release);
-    g_capture_gate.fetch_add(1, std::memory_order_acq_rel);
-    if (const int n = g_cumem_active.load(std::memory_order_acquire); n > 0)
-        spdlog::warn("[vmm] capture gate raised with {} cuMem batch(es) still in "
-                     "flight — a graph captured now may be invalidated", n);
+namespace {
+unsigned capture_sensitive_active = 0; // protected by g_capture_mu
+thread_local unsigned capture_sensitive_depth = 0;
+}
+
+VmmSpace::CaptureSensitiveClaim::CaptureSensitiveClaim() noexcept {
+    std::lock_guard lk(g_capture_mu);
+    if (capture_sensitive_depth == 0) {
+        if (g_capture_gate.load(std::memory_order_relaxed) != 0) return;
+        ++capture_sensitive_active;
+    }
+    ++capture_sensitive_depth;
+    held_ = true;
+}
+
+void VmmSpace::CaptureSensitiveClaim::release() noexcept {
+    if (!held_) return;
+    std::lock_guard lk(g_capture_mu);
+    held_ = false;
+    assert(capture_sensitive_depth > 0);
+    if (--capture_sensitive_depth == 0) {
+        assert(capture_sensitive_active > 0);
+        --capture_sensitive_active;
+        g_capture_cv.notify_all();
+    }
+}
+
+void VmmSpace::capture_gate_enter() {
+    std::unique_lock lk(g_capture_mu);
+    const auto owner = std::this_thread::get_id();
+    if (g_capture_owner.load(std::memory_order_relaxed) == owner) {
+        g_capture_gate.fetch_add(1, std::memory_order_release);
+        return;
+    }
+    if (capture_sensitive_depth != 0)
+        throw std::logic_error("capture cannot begin inside a driver/event batch");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    if (!g_capture_cv.wait_until(lk, deadline, [] {
+            return g_capture_gate.load(std::memory_order_relaxed) == 0;
+        }))
+        throw std::runtime_error("capture barrier timed out waiting for another capture");
+    g_capture_owner.store(owner, std::memory_order_release);
+    g_capture_gate.store(1, std::memory_order_release);
+    if (!g_capture_cv.wait_until(lk, deadline, [] { return capture_sensitive_active == 0; })) {
+        g_capture_owner.store(std::thread::id{}, std::memory_order_release);
+        g_capture_gate.store(0, std::memory_order_release);
+        g_capture_cv.notify_all();
+        throw std::runtime_error("capture barrier timed out draining driver/event batches");
+    }
 }
 
 void VmmSpace::capture_gate_exit() noexcept {
+    std::lock_guard lk(g_capture_mu);
+    assert(g_capture_owner.load(std::memory_order_relaxed) == std::this_thread::get_id());
+    assert(g_capture_gate.load(std::memory_order_relaxed) > 0);
     if (g_capture_gate.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         g_capture_owner.store(std::thread::id{}, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(g_capture_mu);
         g_capture_cv.notify_all();
     }
 }
@@ -4264,6 +4305,15 @@ std::size_t VmmSpace::live_bytes_at(std::uintptr_t p) const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     const auto it = live_spans_.find(p);
     return it == live_spans_.end() ? 0 : it->second;
+}
+
+std::optional<Span> VmmSpace::allocation_span(std::uintptr_t p) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = live_spans_.upper_bound(p);
+    if (it == live_spans_.begin()) return std::nullopt;
+    --it;
+    if (p - it->first >= it->second) return std::nullopt;
+    return Span{it->first, it->second};
 }
 
 std::vector<Span> VmmSpace::va_windows() const {

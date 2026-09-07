@@ -2,8 +2,8 @@ FOXBURROW — OPEN AUDIT FINDINGS
 Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
-Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 4 confirmed source findings remain, plus 1 open question.
+Status: recorded remediation COMPLETE by source review; open work only.
+Ledger: 0 confirmed findings and 0 contract questions remain open.
 
 Scope and evidence
 ------------------
@@ -20,95 +20,16 @@ Line references refer to the source baseline above. Finding IDs are stable.
 Reducing unnecessary weight H2D is a core requirement; a host-cache hit alone
 is not evidence that device transfers were avoided.
 
-Corrected original entries removed
-----------------------------------
-F002–F016 and F018 were re-read against their original failing paths and removed
-from the active ledger. This is source-level closure, not runtime validation.
-F001 was reopened for the incoming warning exemptions. Subsequent repair
-commits remove newly corrected entries from this open ledger.
-The old evidence and remediation record remain in Git history at a99289b.
-New findings below describe separate defects rather than relabeling corrected
-atomic-callback, timestamp, HTTP-deadline or exact-acknowledgement fixes.
-
 Open findings
 =============
+None. All 37 confirmed findings from this audit and the raw allocator ownership
+contract gap have source-level repairs. Corrected items were removed in their
+implementation commits. Their original evidence remains at a589017; the earlier
+original-finding record remains at a99289b.
 
-F025 — HIGH — Arena allocations have no graph-pool lifetime ownership
-Status: CONFIRMED / SOURCE
-Evidence: src/cuda_allocator.cpp:380–387,564–581,1103–1127;
-          src/cuda_arena.cpp:2739–2746; src/ltx_dit.cpp:1649–1679.
-Trigger: an enabled resident LTX CUDA graph retains addresses after the ordinary
-         tensor handles for capture-time intermediate allocations are destroyed.
-Defect: routing tags the allocation Pool but never passes pool identity into
-        Arena. The DataPtr uses normal freeing; pool lifecycle callbacks only
-        delegate to the stock allocator, which does not own these arena spans.
-Impact: normal retirement can reuse/unmap addresses still embedded in a graph;
-        a later replay can access unrelated or absent memory.
-Fix direction: implement per-device, per-pool ownership and graph lifetime
-               retention, releasing backing spans only after the owning pool
-               and its outstanding asynchronous uses are retired.
-
-F026 — HIGH — Ordinary retirement processing continues during graph capture
-Status: CONFIRMED / SOURCE
-Evidence: src/cuda_allocator.cpp:1090–1100; src/cuda_arena.cpp:2668,3386–3403;
-          PyTorch v2.13.0 CUDACachingAllocator.cpp:1596–1618,2287–2309,4080–4096.
-Trigger: allocation/free during capture encounters outstanding stream uses or
-         pending retirement events, including work from another lane.
-Defect: capture callbacks gate cuMem operations but do not defer arena frees
-        or event queries. deallocate can record capture nodes as retirement
-        events and allocate still processes pending events during capture.
-Impact: event processing can invalidate capture or fail to establish ordinary
-        completion before reuse. Pool ownership alone does not fix this path.
-Fix direction: explicitly defer capture-sensitive event insertion, queries,
-               and reclamation until safe post-capture processing; maintain
-               ownership meanwhile. See dependency evidence below.
-
-F030 — HIGH — Failed graph capture leaves capture gates and callbacks active
-Status: CONFIRMED / SOURCE; dependency behavior checked in tagged upstream source
-Evidence: src/ltx_dit.cpp:1649–1652,1676–1679;
-          src/vmm_space.cpp:1809–1846,3621–3640;
-          PyTorch v2.13.0 CUDAGraph.cpp:75–79,134–175,276–339.
-Trigger: forward_av throws after capture_begin but before capture_end.
-Defect: the catch only resets graph_. In the referenced dependency, reset and
-        destruction do not end that incomplete capture or balance allocator
-        markCaptureEnd/endAllocateToPool. The pool filter captures the destroyed
-        graph object, while the global cuMem gate remains raised.
-Impact: later allocation can call a dangling filter; memory commits on other
-        cards can time out as capture-gated. The stream can remain capturing
-        or capture-invalidated.
-Fix direction: own capture as an exception-safe session with explicit abort/end
-               handling that balances stream capture, gates, and pool routing
-               exactly once, including failures inside capture_end itself.
-
-F053 — HIGH — Capture entry does not exclude already admitted cuMem operations
-Status: CONFIRMED / SOURCE
-Evidence: src/vmm_space.cpp:3621–3632;
-          include/foxburrow/vmm_space.hpp:456–466,492–510;
-          PyTorch v2.13.0 CUDAGraph.cpp:134–145; WORKING_PLAN.txt section 2.8a.
-Trigger: another lane acquires a DriverClaim while capture depth is zero, then
-         capture begins before that claim's later map/unmap/access calls.
-Defect: capture_gate_enter increments the gate and only logs active driver
-        claims; an existing claim remains valid for its entire batch. Moreover,
-        the dependency invokes markCaptureBegin after cudaStreamBeginCapture.
-Impact: cuMem operations can overlap capture despite the explicit zero-overlap
-        design requirement, risking capture/driver failures under concurrency.
-Fix direction: acquire a real exclusive driver barrier before stream capture
-               starts, drain existing claims, and balance its release on every
-               exit. Logging the overlap is not an exclusion mechanism.
-
-Open question requiring caller confirmation
-==========================================
-F045 — Raw allocator interface routes arena pointers to the stock deallocator
-Status: CONTRACT GAP / CURRENT PRODUCTION CALLER NOT ESTABLISHED
-Evidence: src/cuda_allocator.cpp:380–387,786–790,924–925;
-          upstream c10/core/Allocator.h raw_allocate/raw_deallocate contract.
-The inherited raw_allocate dispatches through allocate, which may return an
-arena pointer, but raw_deleter returns the stock allocator's free function.
-getBaseAllocation also delegates unconditionally to stock. Direct use of this
-interface would violate ownership. No current inference call to the inherited
-raw allocation/free pair was established, so this is not counted as a confirmed
-reachable defect. Trace consumers and implement coherent adapter ownership
-before claiming the full allocator interface is supported.
+Closure means the identified failing path was changed and reviewed by reading
+code and mentally tracing ordinary, concurrent and exceptional job paths. It
+is not a claim that all possible defects are known or that execution was tested.
 
 Dependency evidence
 ===================

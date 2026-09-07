@@ -11,6 +11,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -1465,6 +1466,8 @@ std::size_t Arena::retire_ring_locked_(std::size_t i) noexcept {
     // Mid-write is the one moment it is genuinely unsafe to take even from
     // the owner: the walk that is filling this entry is still running.
     if (r.filling()) return 0;
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) { deferred_ring_retirement_ = true; return 0; }
     const Span sp = r.span();
     // Tracer rows go BEFORE the release: once release_span returns the VA a
     // concurrent alloc can be handed it and register new rows we would
@@ -1662,6 +1665,8 @@ void Arena::recompute_slot_bounds_locked_() noexcept {
 }
 
 std::size_t Arena::reap_free_slots_locked_(bool hard) noexcept {
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) return 0;
     // THE GUARD LIVES HERE, for every caller. mu_ is held, and abandon()
     // stores abandoned_ under mu_, so this load is exact: after an abandon no
     // reap records vacate events (cudaSetDevice / EventCreate / EventRecord)
@@ -1929,7 +1934,6 @@ std::size_t Arena::settle_pending() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (abandoned_.load(std::memory_order_relaxed)) return 0;
     if (!slot_fences_.empty()) sweep_slot_fences_locked_();
-    if (pending_blocks_.empty()) return 0;
     // NON-BLOCKING. This was cudaEventSynchronize, on the theory that reclaim
     // was failing because an eviction's frees were still parked behind events.
     //
@@ -1950,6 +1954,7 @@ std::size_t Arena::settle_wait() noexcept {
     if (!carved()) return 0;
     std::unique_lock<std::mutex> lk(mu_);
     if (abandoned_.load(std::memory_order_relaxed)) return 0;
+    (void)drain_pending_locked_(/*block=*/false);
     if (!slot_fences_.empty()) sweep_slot_fences_locked_();
     if (pending_blocks_.empty()) return 0;
     std::vector<cudaEvent_t> heads;
@@ -2006,6 +2011,9 @@ std::vector<Span> Arena::pending_spans() const noexcept {
         (void)base;
         out.push_back(Span{pb.base, pb.bytes});
     }
+    for (auto base = capture_deferred_head_; base != 0;
+         base = stream_uses_.at(base).next_deferred)
+        out.push_back(Span{base, space_.live_bytes_at(base)});
     return out;
 }
 
@@ -2599,6 +2607,8 @@ bool Arena::wait_events_(const std::vector<cudaEvent_t>& evs, int ms) noexcept {
                 // polling delay and the full wait remain outside the lock.
                 std::lock_guard<std::mutex> lk(mu_);
                 if (abandoned_.load(std::memory_order_relaxed)) return false;
+                VmmSpace::CaptureSensitiveClaim claim;
+                if (!claim) return false;
                 st = cudaEventQuery(e);
                 if (st != cudaSuccess && st != cudaErrorNotReady) {
                     cudaGetLastError();
@@ -2636,8 +2646,171 @@ bool Arena::wait_events_(const std::vector<cudaEvent_t>& evs, int ms) noexcept {
 //
 // The lock is DROPPED across every driver-call site (space commits, event
 // waits) — the 60-117 s denoise serialization lives in violating that.
+bool Arena::create_pool(PoolId id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed) || id == PoolId{}) return false;
+    auto [it, inserted] = private_pools_.try_emplace(id);
+    auto& pool = it->second;
+    if (inserted) pool.generation = next_pool_generation_++;
+    if ((!inserted && pool.use_count == 0) ||
+        pool.use_count == std::numeric_limits<int>::max()) return false;
+    ++pool.use_count;
+    return true;
+}
+
+bool Arena::release_pool(PoolId id) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return true;
+    auto it = private_pools_.find(id);
+    if (it == private_pools_.end() || it->second.use_count <= 0) return false;
+    --it->second.use_count;
+    return true;
+}
+
+int Arena::pool_use_count(PoolId id) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = private_pools_.find(id);
+    return it == private_pools_.end() ? 0 : it->second.use_count;
+}
+
+bool Arena::configure_pool(PoolId id, std::optional<bool> use_on_oom,
+                           bool no_split) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return true;
+    const auto it = private_pools_.find(id);
+    if (it == private_pools_.end()) return false;
+    if (use_on_oom.has_value()) it->second.use_on_oom = *use_on_oom;
+    // Blocks are retained whole; this policy never splits pool allocations.
+    it->second.no_split = it->second.no_split || no_split;
+    return true;
+}
+
+void Arena::record_pool_use(PoolId id, cudaStream_t stream) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return;
+    const auto it = private_pools_.find(id);
+    if (it == private_pools_.end()) return;
+    auto& streams = it->second.streams;
+    if (std::find(streams.begin(), streams.end(), stream) == streams.end())
+        streams.push_back(stream);
+}
+
+void Arena::retain_pool_resource(PoolId id, std::shared_ptr<void> resource) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed))
+        throw std::runtime_error("cannot retain a resource on an abandoned arena");
+    auto& pool = private_pools_.at(id);
+    for (auto* node = pool.resources; node != nullptr; node = node->next)
+        if (node->owner == resource) return;
+    pool.resources = new PoolResource{std::move(resource), pool.resources};
+}
+
+void Arena::retain_allocation_resource(std::uintptr_t base, std::shared_ptr<void> resource) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed))
+        throw std::runtime_error("cannot retain a resource on an abandoned arena");
+    auto& record = stream_uses_.at(base);
+    for (auto* node = record.resources; node != nullptr; node = node->next)
+        if (node->owner == resource) return;
+    record.resources = new PoolResource{std::move(resource), record.resources};
+}
+
+bool Arena::check_pool_live(PoolId id,
+                            const std::set<std::uintptr_t>& expected) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto pit = private_pools_.find(id);
+    if (pit == private_pools_.end()) return expected.empty();
+    if (expected.size() != pit->second.live_blocks) return false;
+    for (const auto base : expected) {
+        const auto it = pool_blocks_.find(base);
+        if (it == pool_blocks_.end() || it->second.pool != id || !it->second.live)
+            return false;
+    }
+    return true;
+}
+
+void Arena::empty_pool_cache(PoolId id) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return;
+    for (auto& [key, pool] : private_pools_)
+        if ((id == PoolId{} || id == key) && pool.use_count == 0) {
+            pool.release_cache = true;
+            pool_retirement_pending_ = true;
+        }
+    drain_pool_caches_locked_();
+}
+
+void Arena::drain_pool_caches_locked_() noexcept {
+    if (!pool_retirement_pending_) return;
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) return;
+    pool_retirement_pending_ = false;
+    for (auto pit = private_pools_.begin(); pit != private_pools_.end();) {
+        auto& pool = pit->second;
+        if (pool.use_count == 0 && pool.release_cache) pool_retirement_pending_ = true;
+        if (pool.use_count != 0 || pool.live_blocks != 0 || !pool.release_cache) {
+            ++pit;
+            continue;
+        }
+        for (auto bit = pool.blocks.begin(); bit != pool.blocks.end();) {
+            const auto base = *bit;
+            auto& block = pool_blocks_.at(base);
+            if (quarantined_locked_(base)) block.quarantined = true;
+            if (block.quarantined || block.retiring) { ++bit; continue; }
+            if (pending_blocks_.count(base) != 0 ||
+                stream_uses_.at(base).capture_deferred) { ++bit; continue; }
+            // The graph may have replayed long after the tensor's logical
+            // free. Fence every pool stream at final retirement, not merely
+            // the streams known when that temporary was first cached.
+            try {
+                auto& uses = stream_uses_.at(base).streams;
+                for (const auto stream : pool.streams)
+                    if (std::find(uses.begin(), uses.end(), stream) == uses.end())
+                        uses.push_back(stream);
+            } catch (...) {
+                // Metadata exhaustion cannot discard a completion obligation.
+                // Existing pool/block records retain refs without allocating.
+                block.quarantined = true;
+                poisoned_bytes_ += block.span.bytes;
+                ++bit;
+                continue;
+            }
+            // Keep pool resource ownership until this final completion proof
+            // retires. A failed record/query must retain the stream owner too.
+            block.retiring = true;
+            ++bit;
+            (void)deallocate_locked_(base);
+        }
+        if (pool.blocks.empty()) pit = private_pools_.erase(pit);
+        else ++pit;
+    }
+}
+
+bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
+    auto bit = pool_blocks_.find(base);
+    if (bit == pool_blocks_.end()) return false;
+    auto& block = bit->second;
+    if (!block.live) return true;
+    auto& pool = private_pools_.at(block.pool);
+    block.live = false;
+    --pool.live_blocks;
+    const auto uses = stream_uses_.find(base);
+    if (uses != stream_uses_.end() && uses->second.streams.size() == 1 &&
+        uses->second.streams.front() == block.stream) {
+        // Same-pool, same-stream reuse is ordered by CUDA submission and
+        // needs no host-queryable event, including during capture. Other
+        // streams require the ordinary deferred completion proof.
+        block.cached = true;
+    } else {
+        (void)deallocate_locked_(base);
+    }
+    drain_pool_caches_locked_();
+    return true;
+}
+
 Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
-                                std::uint32_t lane) noexcept {
+                                std::uint32_t lane, PoolId pool_id,
+                                cudaStream_t stream) noexcept {
     AllocOut out;
     if (!carved()) return out;                       // refused
     if (abandoned_.load(std::memory_order_acquire)) {
@@ -2659,10 +2832,40 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
 
     // 0. Reclaim deferred blocks whose streams have retired. Non-blocking: a
     //    cudaEventQuery per stream FRONT, and only when there are any.
-    if (!pending_blocks_.empty()) (void)drain_pending_locked_(/*block=*/false);
+    (void)drain_pending_locked_(/*block=*/false);
     //    ... and lift any vacate fences whose events fired, so the rungs
     //    below see the granules a finished stream just made harvestable.
     if (!slot_fences_.empty()) sweep_slot_fences_locked_();
+
+    std::uint64_t pool_generation = 0;
+    if (pool_id != PoolId{}) {
+        auto pit = private_pools_.find(pool_id);
+        if (pit == private_pools_.end() || pit->second.use_count == 0) return out;
+        auto& pool = pit->second;
+        pool_generation = pool.generation;
+        for (auto it = pool.by_size.lower_bound(bytes); it != pool.by_size.end(); ++it) {
+            auto& block = pool_blocks_.at(it->second);
+            if (!block.cached || block.live || block.quarantined) continue;
+            if (!block.ready && block.stream != stream) continue;
+            try {
+                auto& uses = stream_uses_.at(block.span.base).streams;
+                if (std::find(uses.begin(), uses.end(), stream) == uses.end())
+                    uses.push_back(stream);
+            } catch (...) {
+                out.error = std::current_exception();
+                return out;
+            }
+            block.live = true;
+            block.ready = false;
+            block.cached = false;
+            block.stream = stream;
+            ++pool.live_blocks;
+            out.fail = VmmSpace::Fail::ok;
+            out.span = block.span;
+            return out;
+        }
+        lt = Lifetime::Pool;
+    }
 
     if (lt == Lifetime::Weights || lt == Lifetime::Ring) {
         // Inside a streamed block, weights come from THE RING ENTRY for that
@@ -2731,14 +2934,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     //             that genuinely is not.
     //   workspace everything else.
     //
-    // WHAT THE POOL ROUTING BUYS, EXACTLY: VA locality, and nothing more. It
-    // does NOT keep a replayed graph's granules out of a harvest — band
-    // membership is not an exclusion, only refs != 0 and pins != 0 are, and the
-    // kPinPool bit that was supposed to carry this had no writer anywhere in
-    // the tree and is deleted (see VmmSpace::PinBits). So a Pool span whose
-    // DataPtr dies while the graph still replays is a ref==0 durable granule
-    // and Tier A can take it — same as before, now merely said out loud rather
-    // than warded off by a flag that never fired.
+    // Pool placement supplies locality. Private-pool ownership below retains
+    // the VMM allocation refs independently of DataPtr lifetime, which is the
+    // actual exclusion from harvest while a graph can still replay.
     //
     // Job is gone from the predicate: NOTHING IS EVER TAGGED Job (see the
     // enum), so it was a branch on a value that cannot occur.
@@ -2878,6 +3076,42 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     }
 
     const Span s = *got.span;
+    try {
+        auto [record, inserted] = stream_uses_.try_emplace(s.base);
+        (void)inserted;
+        record->second.streams.push_back(stream);
+    } catch (...) {
+        stream_uses_.erase(s.base);
+        (void)space_.release_span(s);
+        out.error = std::current_exception();
+        return out;
+    }
+    if (pool_id != PoolId{}) {
+        const auto pit = private_pools_.find(pool_id);
+        if (pit == private_pools_.end() || pit->second.generation != pool_generation ||
+            pit->second.use_count == 0) {
+            // The routing owner closed during the unlocked VMM allocation.
+            // No tensor or stream has seen this span, so return it directly.
+            (void)space_.release_span(s);
+            stream_uses_.erase(s.base);
+            return out;
+        }
+        auto& pool = pit->second;
+        try {
+            pool_blocks_.emplace(s.base,
+                PoolBlock{pool_id, s, stream, true, false, false, false, false});
+            pool.blocks.insert(s.base);
+            pool.by_size.emplace(s.bytes, s.base);
+            ++pool.live_blocks;
+        } catch (...) {
+            pool_blocks_.erase(s.base);
+            pool.blocks.erase(s.base);
+            (void)space_.release_span(s);
+            stream_uses_.erase(s.base);
+            out.error = std::current_exception();
+            return out;
+        }
+    }
     // THE LANE'S MEASURED WORKING SET — Transient AND Workspace.
     //
     // This counter is the ONLY input to lane_watermark(), which is the only
@@ -2903,9 +3137,16 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // profiled.
     if ((lt == Lifetime::Transient || lt == Lifetime::Workspace) &&
         lane < kMaxLanes) {
-        lane_live_[s.base] =
-            LaneLive{lane, s.bytes, /*logical_freed=*/false,
-                     /*workspace=*/lt == Lifetime::Workspace};
+        try {
+            lane_live_[s.base] =
+                LaneLive{lane, s.bytes, /*logical_freed=*/false,
+                         /*workspace=*/lt == Lifetime::Workspace};
+        } catch (...) {
+            stream_uses_.erase(s.base);
+            (void)space_.release_span(s);
+            out.error = std::current_exception();
+            return out;
+        }
         lane_logical_bytes_[lane] += s.bytes;
         // Peak of the LOGICAL series: true concurrent demand, not
         // allocation turnover under settle latency (see lane_watermark).
@@ -2943,7 +3184,7 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
         ++sstats_.recorded;
         return;
     }
-    auto& v = stream_uses_[base];
+    auto& v = stream_uses_[base].streams;
     if (std::find(v.begin(), v.end(), stream) == v.end()) v.push_back(stream);
     ++sstats_.recorded;
 }
@@ -3066,6 +3307,8 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
 // self-cleaning. Wiring this arm into the announcement is an owner call.
 void Arena::sweep_slot_fences_locked_() noexcept {
     if (abandoned_.load(std::memory_order_relaxed)) return;
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) return;
     if (slot_fences_.empty()) return;
     for (auto it = slot_fences_.begin(); it != slot_fences_.end(); ) {
         SlotFence& f = it->second;
@@ -3147,15 +3390,28 @@ void Arena::logical_release_locked_(std::uintptr_t base) noexcept {
 
 void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
     if (quarantined_locked_(base)) return;
+    if (auto it = pool_blocks_.find(base); it != pool_blocks_.end()) {
+        auto& block = it->second;
+        if (!block.retiring) {
+            block.ready = true;
+            block.cached = true;
+            return; // Pool ownership retains refs after the last tensor dies.
+        }
+        private_pools_.at(block.pool).blocks.erase(base);
+        pool_blocks_.erase(it);
+    }
     if (g_settle_notify != nullptr) g_settle_notify(device_, base);
     // A block that skipped the defer path (no stream uses) reaches the
     // logical decrement here; the flag makes the deallocate-then-settle
     // sequence decrement exactly once.
     lane_forget_locked_(base);
+    stream_uses_.erase(base);
     (void)space_.release_span(Span{base, 0});
 }
 
 bool Arena::quarantined_locked_(std::uintptr_t base) const noexcept {
+    if (auto record = stream_uses_.find(base); record != stream_uses_.end() &&
+        record->second.quarantined) return true;
     auto it = quarantined_spans_.upper_bound(base);
     if (it == quarantined_spans_.begin()) return false;
     --it;
@@ -3164,7 +3420,10 @@ bool Arena::quarantined_locked_(std::uintptr_t base) const noexcept {
 
 void Arena::quarantine_locked_(Span span) noexcept {
     if (span.bytes == 0 || quarantined_locked_(span.base)) return;
-    quarantined_spans_.emplace(span.base, span.bytes);
+    if (auto record = stream_uses_.find(span.base); record != stream_uses_.end())
+        record->second.quarantined = true;
+    else
+        quarantined_spans_.emplace(span.base, span.bytes);
     poisoned_bytes_ += span.bytes;
     lane_forget_locked_(span.base);
     // Retaining the VMM allocation keeps all of its granule refs and its VA.
@@ -3192,7 +3451,27 @@ void Arena::quarantine_locked_(Span span) noexcept {
 // unbounded number of driver round trips.
 std::size_t Arena::drain_pending_locked_(bool block) noexcept {
     if (abandoned_.load(std::memory_order_relaxed)) return 0;
-    if (pending_blocks_.empty()) return 0;
+    if (pending_blocks_.empty() && capture_deferred_head_ == 0 &&
+        !deferred_ring_retirement_ && !pool_retirement_pending_) return 0;
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) return 0;
+    while (capture_deferred_head_ != 0) {
+        const auto base = capture_deferred_head_;
+        auto& record = stream_uses_.at(base);
+        capture_deferred_head_ = record.next_deferred;
+        record.next_deferred = 0;
+        record.capture_deferred = false;
+        pending_bytes_ -= std::min(pending_bytes_, space_.live_bytes_at(base));
+        (void)deallocate_locked_(base);
+    }
+    if (deferred_ring_retirement_) {
+        deferred_ring_retirement_ = false;
+        for (std::size_t i = 0; i < rings_.size();) {
+            const auto before = rings_.size();
+            (void)retire_ring_locked_(i);
+            if (rings_.size() == before) ++i;
+        }
+    }
     std::size_t freed = 0;
 
     for (auto sit = pending_events_.begin(); sit != pending_events_.end(); ) {
@@ -3241,8 +3520,11 @@ std::size_t Arena::drain_pending_locked_(bool block) noexcept {
             if (bit == pending_blocks_.end()) continue;   // already released
             if (--bit->second.event_count > 0) continue;  // other streams pending
 
+            const auto pool_block = pool_blocks_.find(bit->second.base);
+            const bool retained_by_pool = pool_block != pool_blocks_.end() &&
+                                          !pool_block->second.retiring;
             release_immediate_locked_(bit->second.base);
-            freed += bit->second.bytes;
+            if (!retained_by_pool) freed += bit->second.bytes;
             pending_bytes_ -= std::min(pending_bytes_, bit->second.bytes);
             pending_blocks_.erase(bit);
         }
@@ -3252,6 +3534,7 @@ std::size_t Arena::drain_pending_locked_(bool block) noexcept {
         if (q.empty()) sit = pending_events_.erase(sit);
         else           ++sit;
     }
+    drain_pool_caches_locked_();
     return freed;
 }
 
@@ -3297,7 +3580,22 @@ Span Arena::abandon() noexcept {
     for (const auto& [b, f] : slot_fences_) { (void)b; events += f.events.size(); }
     pending_events_.clear();
     pending_blocks_.clear();
+    capture_deferred_head_ = 0;
+    deferred_ring_retirement_ = false;
+    pool_retirement_pending_ = false;
+    pool_blocks_.clear();
+    // Context-owned resource deleters may issue CUDA calls. Detach their
+    // already allocated ownership nodes; dead-context teardown is state-only.
+    for (auto& [id, pool] : private_pools_) {
+        (void)id;
+        pool.resources = nullptr;
+    }
+    private_pools_.clear();
     quarantined_spans_.clear();
+    for (auto& [base, record] : stream_uses_) {
+        (void)base;
+        record.resources = nullptr;
+    }
     stream_uses_.clear();
     filling_keys_.clear();
     filling_bases_.clear();
@@ -3348,6 +3646,7 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
 
     if (abandoned_.load(std::memory_order_relaxed)) return space_.owns(base);
     if (quarantined_locked_(base)) return true;
+    if (free_pool_block_locked_(base)) return true;
 
     // SLOT BYTES ARE NEVER RETURNED TO A BAND. This check must come first, and
     // getting it wrong is not a leak -- it is silent memory corruption.
@@ -3381,6 +3680,13 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
         return true;
     }
 
+    return deallocate_locked_(base);
+}
+
+bool Arena::deallocate_locked_(std::uintptr_t base) noexcept try {
+    if (abandoned_.load(std::memory_order_relaxed) || quarantined_locked_(base)) return true;
+    const auto record = stream_uses_.find(base);
+    if (record != stream_uses_.end() && record->second.capture_deferred) return true;
     // ALREADY ON ITS WAY OUT (r-ws ACC-5): a second deallocate of a base
     // parked behind stream events used to fall through to the immediate
     // path and release a span whose DMA had not retired — and once the VA
@@ -3388,11 +3694,25 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     // Handled means handled.
     if (pending_blocks_.count(base) > 0) return true;
 
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) {
+        if (record == stream_uses_.end()) return true; // No issued ordinary allocation.
+        record->second.capture_deferred = true;
+        record->second.next_deferred = capture_deferred_head_;
+        capture_deferred_head_ = base;
+        pending_bytes_ += space_.live_bytes_at(base);
+        logical_release_locked_(base);
+        return true;
+    }
+
     // DEFER if another stream has touched these bytes. The CPU being done with
     // a block says nothing about the copy stream that is still reading it.
     if (auto it = stream_uses_.find(base); it != stream_uses_.end()) {
-        std::vector<cudaStream_t> streams = std::move(it->second);
-        stream_uses_.erase(it);
+        std::vector<cudaStream_t> streams = std::move(it->second.streams);
+        if (streams.empty()) {
+            release_immediate_locked_(base);
+            return true;
+        }
 
         // The stored extent, from the space — never the caller's idea of it.
         const std::size_t bytes = space_.live_bytes_at(base);
@@ -3411,6 +3731,14 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
         // current device for anything.
         int prev = -1;
         if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
+        struct RestoreDevice {
+            int previous;
+            int owning;
+            ~RestoreDevice() {
+                if (previous >= 0 && previous != owning &&
+                    cudaSetDevice(previous) != cudaSuccess) (void)cudaGetLastError();
+            }
+        } restore{prev, device_};
         bool failed = false;
         if (prev != device_ && cudaSetDevice(device_) != cudaSuccess) {
             cudaGetLastError();
@@ -3437,8 +3765,6 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
             pending_events_[s].emplace_back(e, base);
             ++outstanding;
         }
-        if (prev >= 0 && prev != device_ && cudaSetDevice(prev) != cudaSuccess) cudaGetLastError();
-
         if (failed) {
             quarantine_locked_(Span{base, bytes});
             spdlog::error("[fb-alloc] dev={} span {:#x} quarantined: "
@@ -3455,14 +3781,20 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
         // concurrent demand rather than turnover (the physical counter
         // drops at release_immediate, when the events retire).
         logical_release_locked_(base);
-        pending_bytes_ += bytes;
         pending_blocks_[base] = PendingBlock{base, bytes, outstanding};
+        pending_bytes_ += bytes;
         ++sstats_.deferred;
         return true;
     }
 
     ++sstats_.immediate;
     release_immediate_locked_(base);
+    return true;
+} catch (...) {
+    // A partially published event queue has no pending-block identity yet,
+    // so sibling successes cannot release this allocation. Its preallocated
+    // record can quarantine the complete span without allocating host memory.
+    quarantine_locked_(Span{base, space_.live_bytes_at(base)});
     return true;
 }
 

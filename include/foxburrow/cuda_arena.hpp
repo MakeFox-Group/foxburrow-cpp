@@ -27,6 +27,7 @@
 #include "foxburrow/vmm_space.hpp"   // the VMM core the arena rides on
 
 #include <functional>
+#include <exception>
 #include <memory>
 
 // cudaStream_t / cudaEvent_t only — this header stays free of libtorch types so
@@ -712,10 +713,27 @@ public:
         VmmSpace::Fail      fail = VmmSpace::Fail::refused;
         VmmSpace::Reason    reason = VmmSpace::Reason::none;   // which terminal
         std::optional<Span> span;   // set iff fail == ok
+        std::exception_ptr error;   // host metadata failure, rethrown by binding
     };
+    using PoolId = std::pair<std::uint64_t, std::uint64_t>;
     [[nodiscard]] AllocOut allocate(std::size_t bytes, Lifetime lt,
-                                    std::uint32_t lane) noexcept;
+                                    std::uint32_t lane, PoolId pool = {},
+                                    cudaStream_t stream = nullptr) noexcept;
     bool                   deallocate(std::uintptr_t base) noexcept;
+    [[nodiscard]] std::optional<Span> allocation_span(std::uintptr_t p) const noexcept {
+        return space_.allocation_span(p);
+    }
+    bool create_pool(PoolId id);
+    bool release_pool(PoolId id) noexcept;
+    [[nodiscard]] int pool_use_count(PoolId id) const noexcept;
+    bool configure_pool(PoolId id, std::optional<bool> use_on_oom,
+                        bool no_split = false) noexcept;
+    void empty_pool_cache(PoolId id = {}) noexcept;
+    void record_pool_use(PoolId id, cudaStream_t stream);
+    void retain_pool_resource(PoolId id, std::shared_ptr<void> resource);
+    void retain_allocation_resource(std::uintptr_t base, std::shared_ptr<void> resource);
+    [[nodiscard]] bool check_pool_live(PoolId id,
+                                      const std::set<std::uintptr_t>& expected) const noexcept;
 
     // STREAM-ORDERED REUSE. Without this the arena is only correct for
     // single-stream work.
@@ -1041,8 +1059,8 @@ public:
     // `min_depth` is the caller's in-flight window (lookahead+1): a ring
     // shallower than it is refused HERE, at the bracket, not only at
     // ensure_ring — the ensure's answer is stale by the time this takes mu_
-    // (a peer can release the ring and re-carve the key shallower in the
-    // gap), and filling a shallower ring reuses an entry the forward pass is
+    // (the owner can retire in the gap), and filling a shallower ring reuses
+    // an entry the forward pass is
     // still reading. Refusal leaves the thread's bracket unset, which sends
     // this block to the bands — the documented safe direction, same as the
     // mid-fill refusal.
@@ -1062,7 +1080,7 @@ public:
     // ("releasing costs a re-carve rather than correctness") while the
     // definition forbade calling it -- a trap for whoever read only this
     // header. Wholesale ring reclaim needs owner-gone proof plus a
-    // copy-stream drain, which IS ~BlockPrefetcher -> release_ring below;
+    // copy/compute completion proof, supplied by release_ring below;
     // make_room's note (cuda_allocator.cpp) keeps the incident record.
 
     // Relinquish this owner's ring. Its storage refs and stream events keep
@@ -1510,10 +1528,30 @@ private:
     void        recompute_slot_bounds_locked_() noexcept;
 
     // ---- stream-ordered free ------------------------------------------------
-    // Streams that have touched a live block, keyed by its base. Only blocks
-    // that were actually recorded appear here, so single-stream traffic -- the
-    // overwhelming majority -- pays one hash lookup on free and nothing else.
-    std::unordered_map<std::uintptr_t, std::vector<cudaStream_t>> stream_uses_;
+    // Preallocated at ordinary-span publication. Stream uses, deferred-free
+    // linkage and resource ownership survive until the final completion proof.
+    struct PoolResource {
+        std::shared_ptr<void> owner;
+        PoolResource* next = nullptr;
+    };
+    struct StreamUse {
+        StreamUse() = default;
+        StreamUse(const StreamUse&) = delete;
+        StreamUse& operator=(const StreamUse&) = delete;
+        ~StreamUse() {
+            while (resources != nullptr) {
+                auto* node = resources;
+                resources = node->next;
+                delete node;
+            }
+        }
+        std::vector<cudaStream_t> streams;
+        PoolResource* resources = nullptr;
+        std::uintptr_t next_deferred = 0;
+        bool capture_deferred = false;
+        bool quarantined = false;
+    };
+    std::unordered_map<std::uintptr_t, StreamUse> stream_uses_;
     // ---- stream-ordered frees, the way the caching allocator does it -------
     //
     // A block freed while other streams may still be reading it cannot be
@@ -1550,6 +1588,48 @@ private:
     // Blocks awaiting their events, keyed by base. Small: only blocks that were
     // genuinely touched by a second stream ever land here.
     std::unordered_map<std::uintptr_t, PendingBlock> pending_blocks_;
+    // Capture exclusion forbids even recording a retirement event. Retain
+    // both the allocation refs and its complete stream set until admission.
+    std::uintptr_t capture_deferred_head_ = 0;
+    bool deferred_ring_retirement_ = false;
+    bool pool_retirement_pending_ = false;
+    struct PrivatePool {
+        PrivatePool() = default;
+        PrivatePool(const PrivatePool&) = delete;
+        PrivatePool& operator=(const PrivatePool&) = delete;
+        ~PrivatePool() {
+            while (resources != nullptr) {
+                auto* node = resources;
+                resources = node->next;
+                delete node;
+            }
+        }
+        std::uint64_t generation = 0;
+        int use_count = 0;
+        std::size_t live_blocks = 0;
+        bool release_cache = false;
+        bool use_on_oom = false;
+        bool no_split = false;
+        std::set<std::uintptr_t> blocks;
+        std::multimap<std::size_t, std::uintptr_t> by_size;
+        std::vector<cudaStream_t> streams;
+        PoolResource* resources = nullptr;
+    };
+    struct PoolBlock {
+        PoolId pool;
+        Span span;
+        cudaStream_t stream = nullptr;
+        bool live = true;
+        bool ready = false;
+        bool cached = false;
+        bool quarantined = false;
+        bool retiring = false;
+    };
+    std::uint64_t next_pool_generation_ = 1;
+    std::map<PoolId, PrivatePool> private_pools_;
+    std::unordered_map<std::uintptr_t, PoolBlock> pool_blocks_;
+    void drain_pool_caches_locked_() noexcept;
+    bool free_pool_block_locked_(std::uintptr_t base) noexcept;
     // Failed completion proofs retain their complete VMM spans until abandon.
     // Keep identity after removing pending_blocks_: successful sibling events
     // and late interior frees must never turn a quarantined span into free VA.
@@ -1582,6 +1662,7 @@ private:
     std::vector<cudaEvent_t> dead_events_;
     [[nodiscard]] cudaEvent_t take_event_locked_() noexcept;
     void        release_immediate_locked_(std::uintptr_t base) noexcept;
+    bool        deallocate_locked_(std::uintptr_t base) noexcept;
     std::size_t drain_pending_locked_(bool block) noexcept;
     bool wait_events_(const std::vector<cudaEvent_t>& events, int ms) noexcept;
 

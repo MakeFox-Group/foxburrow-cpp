@@ -48,13 +48,9 @@
 #include <string>
 #include <vector>
 
-// Forward-declared so the widely-included header doesn't pull in the full
-// <ATen/cuda/CUDAGraph.h>; LtxDiTImpl holds it via unique_ptr and its
-// destructor is already out-of-line (see ~LtxDiTImpl).
-namespace at { namespace cuda { struct CUDAGraph; } }
-
 namespace foxburrow {
 
+class CudaGraphSession;
 
 // Audio latent geometry, read from the dev checkpoint's own audio_vae config:
 //   sampling_rate 16000, stft hop_length 160, mel_bins 64, z_channels 8,
@@ -392,7 +388,7 @@ private:
     //  giving one job the other's RoPE time base.)
 
     // ---- CUDA-graph capture state for forward_av_graphed (opt-in, self-verifying) ----
-    std::unique_ptr<at::cuda::CUDAGraph> graph_;
+    std::unique_ptr<CudaGraphSession> graph_;
     bool graph_ready_    = false;        // captured AND verified against eager
     bool graph_disabled_ = false;        // toggle off / capture threw / verify failed → eager forever
     std::vector<int64_t> graph_x_shape_; // shape the graph was captured for (re-capture on change)
@@ -421,6 +417,9 @@ private:
     // captured kernels and control flow. So they must force a RE-CAPTURE.
     double  graph_frame_rate_  = 0.0;
     int64_t graph_cond_tokens_ = -1;
+    // Retain the stream through static-I/O frees even if capture failed before
+    // outputs were published and the session already released its pool.
+    std::shared_ptr<void> graph_stream_owner_;
     torch::Tensor g_x_, g_ax_, g_sig_;   // static graph INPUTS — overwritten in-place before each replay
     // The conditioning is captured BY POINTER into the graph, so it must live in
     // persistent buffers we own and refresh before every replay. Binding the caller's
@@ -429,6 +428,8 @@ private:
     // released) — the replay only ever refreshed x/ax/sigma.
     torch::Tensor g_ctx_, g_actx_, g_pos_;
     torch::Tensor g_v_out_, g_a_out_;    // captured graph OUTPUTS — read (and copied out) after each replay
+    void record_graph_io_use_();
+    void clear_graph_storage_();
     // One-time setup + capture; returns false if capture/verify failed (→ disabled).
     bool ltx_graph_try_capture_(const torch::Tensor& x, const torch::Tensor& ax,
                                 const torch::Tensor& v_context, const torch::Tensor& a_context,

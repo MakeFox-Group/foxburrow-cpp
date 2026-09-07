@@ -21,6 +21,7 @@
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_upsampler.hpp"
 #include "foxburrow/ltx_dit.hpp"
+#include "foxburrow/cuda_graph_session.hpp"
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
 #include "foxburrow/ltx_text.hpp"
@@ -294,6 +295,7 @@ int main(int argc, char** argv) {
     // retires: multi-GiB pending pools sitting "free in every sense except
     // the event has retired" while requests fell through to stock.
     static std::atomic<bool> g_reaper_stop{false};
+    std::atomic<bool> allocator_retirement_ready{false};
     // The reaper is the sole task producer. Declare its children first so
     // every early-return path joins the producer before draining children.
     foxburrow::OwnedTasks quiesce_tasks;
@@ -303,11 +305,13 @@ int main(int argc, char** argv) {
         std::thread t;
         ~ReaperGuard() { g_reaper_stop.store(true, std::memory_order_relaxed); if (t.joinable()) t.join(); }
     } event_reaper_guard;
-    event_reaper_guard.t = std::thread([&quiesce_tasks] {
+    event_reaper_guard.t = std::thread([&quiesce_tasks, &allocator_retirement_ready] {
         unsigned tick = 0;
         std::array<bool, fb::kMaxDevices> quiesce_started{};
         while (!g_reaper_stop.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (allocator_retirement_ready.load(std::memory_order_acquire))
+                foxburrow::CudaGraphSession::settle_retirement();
             const bool ab_tick = (++tick % 240) == 0;   // ~60 s
             // ONCE PER TICK, not once per device: stats() builds a vector
             // covering every ring, so calling it inside the device loop threw
@@ -318,7 +322,6 @@ int main(int argc, char** argv) {
             for (int d = 0; d < fb::kMaxDevices; ++d) {
                 if (auto* a = fb::FbCudaAllocator::instance().arena(d);
                     a != nullptr && a->carved()) {
-                    (void)a->settle_pending();
                     // SLOT-INVARIANT DETECTOR, on the minute tick (an error
                     // line per 250 ms would be spam; a violation is a
                     // permanent state, not a transient). Duplicate tenant
@@ -884,6 +887,7 @@ int main(int argc, char** argv) {
                           "silently running a different allocator than asked", m);
             return 2;
         }
+        allocator_retirement_ready.store(true, std::memory_order_release);
         return 0;
     };
 

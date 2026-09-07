@@ -179,6 +179,20 @@ public:
     bool checkPoolLiveAllocations(
         c10::DeviceIndex device, c10::MempoolId_t mempool_id,
         const std::unordered_set<void*>& expected_live_allocations) override;
+    // Session cleanup runs after stream capture has ended and the graph has
+    // reset. A retained warmup reference belongs to the caller, if present.
+    void abort_capture(c10::DeviceIndex device, c10::MempoolId_t id,
+                       int retained_references = 0,
+                       bool native_capture_marked = false) noexcept;
+    void record_pool_use(c10::DeviceIndex device, c10::MempoolId_t id,
+                         cudaStream_t stream);
+    void close_capture_routing(c10::DeviceIndex device, c10::MempoolId_t id,
+                               bool native_scope_may_be_open = false) noexcept;
+    void retain_pool_resource(c10::DeviceIndex device, c10::MempoolId_t id,
+                              std::shared_ptr<void> resource);
+    void retain_allocation_resource(void* ptr, std::shared_ptr<void> resource);
+    void retain_allocation_resource(c10::DataPtr& ptr, std::shared_ptr<void> resource);
+    void settle_after_capture() noexcept;
 
     // --- IPC ---------------------------------------------------------------
     tc::ShareableHandle   shareIpcHandle(void* ptr) override;
@@ -227,6 +241,10 @@ public:
 
 private:
     FbCudaAllocator() = default;
+    void settle_stock_pool_resources_() noexcept;
+    void settle_stock_allocations_() noexcept;
+    void request_stock_empty_(c10::MempoolId_t id);
+    void settle_stock_empty_() noexcept;
 
     std::array<Arena, kMaxDevices>       arenas_{};
     // Outcome metrics (see stock_stats).

@@ -8,7 +8,9 @@
 #include <spdlog/spdlog.h>
 #include <c10/util/Backtrace.h>
 
+#include <algorithm>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -28,83 +30,133 @@ int current_device() noexcept {
     return static_cast<int>(d);
 }
 
-// Shadow-mode interposition. Stock allocated the memory and owns the real
-// deleter; we wrap so a free is visible to the tracer WITHOUT changing who
-// actually frees or when. One heap node per allocation -- host-side only, and
-// only while shadow mode is on.
-struct Wrap {
-    void*             ptr          = nullptr;
-    void*             orig_ctx     = nullptr;
-    c10::DeleterFnPtr orig_deleter = nullptr;
-    int               device       = 0;
+// Keep foreign ownership out of DataPtr's context: c10::Allocator's inherited
+// raw_allocate requires context == data, and raw_deleter must be constant.
+struct StockAllocation {
+    StockAllocation() = default;
+    StockAllocation(c10::DataPtr data, int dev, bool trace)
+        : allocation(std::move(data)), device(dev), traced(trace) {}
+    StockAllocation(StockAllocation&&) noexcept = default;
+    StockAllocation& operator=(StockAllocation&&) noexcept = default;
+    StockAllocation(const StockAllocation&) = delete;
+    StockAllocation& operator=(const StockAllocation&) = delete;
+    ~StockAllocation() { allocation.clear(); }
+    c10::DataPtr allocation;
+    int device = 0;
+    bool traced = false;
+    std::vector<std::shared_ptr<void>> resources;
+    bool pending_release = false;
 };
+struct StockAllocations {
+    std::mutex mu;
+    std::unordered_map<void*, StockAllocation> live;
+};
+StockAllocations& stock_allocations() {
+    static auto* ledger = new StockAllocations();
+    return *ledger;
+}
 
 }  // namespace
 
-std::array<std::atomic<int>, kMaxDevices> g_pool_window{};
-
 namespace {
-// D37 SCOPING. g_pool_window is per-DEVICE, but a capture-to-pool window is
-// per-STREAM: torch hands beginAllocateToPool a filter that answers "does this
-// stream belong to the capture?", forwards it to the stock allocator, and our
-// own Transient->Pool promotion never consulted it. On a multi-lane card that
-// promoted every OTHER lane's unrelated scratch to Pool for the duration of a
-// tagger capture — and Pool is durable (a replayed graph reads those addresses
-// long after the capturing stage ended), so those transients became permanent
-// residents placed among the weights.
-//
-// One entry per OPEN window, so nesting and concurrent captures on one device
-// both work: promote iff SOME open window claims this stream. A null filter is
-// torch's "every stream on this device", which is the pre-existing behaviour
-// and stays exactly that.
-//
-// Guarded by a plain mutex rather than made lock-free: the read happens only
-// when the device's window counter is already non-zero, i.e. during a capture,
-// which is rare and short. The counter stays the fast-path gate.
 struct PoolWindow {
-    c10::MempoolId_t                     id{};
-    std::function<bool(cudaStream_t)>    filter;
+    c10::MempoolId_t id{};
+    std::thread::id owner;
+    std::recursive_mutex invocation_mu;
+    std::function<bool(cudaStream_t)> filter;
+    bool open = true;
 };
-std::mutex                       g_pool_filter_mu;
-std::vector<PoolWindow>          g_pool_filters[kMaxDevices];
+struct PoolRoutingState {
+    std::mutex mu;
+    std::array<std::atomic<int>, kMaxDevices> counts{};
+    std::vector<std::shared_ptr<PoolWindow>> windows[kMaxDevices];
+};
+auto* const routing_state = new PoolRoutingState();
+auto& g_pool_filter_mu = routing_state->mu;
+auto& g_pool_window = routing_state->counts;
+auto& g_pool_filters = routing_state->windows;
 
-// Called ONLY with g_pool_window[dev] > 0 already observed.
-bool pool_window_claims_stream(int dev, cudaStream_t s) noexcept {
-    // COPY OUT UNDER THE LOCK, EVALUATE OUTSIDE IT. `filter` is a
-    // std::function handed to us by torch; we do not own its body and cannot
-    // promise it never allocates. One that did would re-enter
-    // FbCudaAllocator::allocate, reach this function again (the counter is
-    // still up), and self-deadlock on a non-recursive mutex — a hang with no
-    // log line, inside a graph capture. Copying is a handful of shared_ptr
-    // bumps on a path only reached during a capture.
-    std::vector<std::function<bool(cudaStream_t)>> fns;
-    try {
+struct StockPoolResources {
+    struct Fence {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t event = nullptr;
+    };
+    struct Pool {
+        std::vector<std::shared_ptr<void>> resources;
+        std::vector<Fence> fences;
+        bool guarded = false;
+        bool poisoned = false;
+    };
+    std::mutex mu;
+    std::map<std::pair<c10::DeviceIndex, c10::MempoolId_t>,
+             Pool> owners;
+};
+StockPoolResources& stock_pool_resources() {
+    static auto* state = new StockPoolResources();
+    return *state;
+}
+struct StockCacheRequests {
+    std::mutex mu;
+    std::set<c10::MempoolId_t> pending;
+};
+StockCacheRequests& stock_cache_requests() {
+    static auto* state = new StockCacheRequests();
+    return *state;
+}
+
+c10::MempoolId_t pool_for_stream(int dev, cudaStream_t stream) {
+    if (g_pool_window[dev].load(std::memory_order_acquire) == 0) return {};
+    std::vector<std::shared_ptr<PoolWindow>> windows;
+    {
         std::lock_guard<std::mutex> lk(g_pool_filter_mu);
-        if (g_pool_filters[dev].empty()) {
-            // The caller sampled the counter as non-zero, but counter and
-            // filter list move TOGETHER under this mutex (begin/end), so an
-            // empty list here means the last window has ALREADY CLOSED — the
-            // caller's read simply lost the race. Re-read the counter under
-            // the lock and answer from the truth: promoting on this path
-            // minted one transient as Pool with zero windows open, i.e. a
-            // permanent resident placed among the weights (the old
-            // "conservative" true was conservative about the wrong hazard).
-            // The >0 arm is belt-and-suspenders: it cannot occur while both
-            // mutations share this lock, and if a future edit splits them,
-            // promoting is again the safe answer for a genuinely open window.
-            return g_pool_window[dev].load(std::memory_order_acquire) > 0;
-        }
-        fns.reserve(g_pool_filters[dev].size());
-        for (const auto& w : g_pool_filters[dev]) fns.push_back(w.filter);
-    } catch (...) {
-        // noexcept, and the copy is the only thing here that can throw. Host
-        // allocation failure takes the same conservative answer as an empty
-        // list rather than terminating the process.
-        return true;
+        windows = g_pool_filters[dev];
     }
-    for (const auto& f : fns)
-        if (!f || f(s)) return true;
-    return false;
+    // Evaluate on the allocating thread, newest accepting filter first.
+    // Closing a window waits for any invocation before destroying its
+    // callable: graph filters may contain a pointer to the graph object.
+    for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+        auto& window = **it;
+        std::lock_guard<std::recursive_mutex> lk(window.invocation_mu);
+        if (window.open && (!window.filter || window.filter(stream)))
+            return window.id;
+    }
+    return {};
+}
+
+bool close_pool_window(int dev, c10::MempoolId_t id) {
+    std::shared_ptr<PoolWindow> closing;
+    {
+        std::lock_guard<std::mutex> lk(g_pool_filter_mu);
+        auto& windows = g_pool_filters[dev];
+        for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+            if ((*it)->id != id || (*it)->owner != std::this_thread::get_id()) continue;
+            closing = *it;
+            windows.erase(std::next(it).base());
+            g_pool_window[dev].fetch_sub(1, std::memory_order_release);
+            break;
+        }
+    }
+    if (!closing) return false;
+    std::lock_guard<std::recursive_mutex> lk(closing->invocation_mu);
+    closing->open = false;
+    closing->filter = {};
+    return true;
+}
+
+struct CaptureRecord {
+    c10::DeviceIndex device;
+    c10::MempoolId_t pool;
+    bool gate = false;
+    bool stock = false;
+};
+thread_local std::vector<CaptureRecord> capture_records;
+
+c10::MempoolId_t current_thread_pool(int dev) {
+    std::lock_guard<std::mutex> lk(g_pool_filter_mu);
+    const auto& windows = g_pool_filters[dev];
+    for (auto it = windows.rbegin(); it != windows.rend(); ++it)
+        if ((*it)->owner == std::this_thread::get_id()) return (*it)->id;
+    return {};
 }
 }  // namespace
 
@@ -123,14 +175,13 @@ void FbCudaAllocator::set_use_slots(bool on) noexcept { g_use_slots = on; }
 bool FbCudaAllocator::use_slots() noexcept { return g_use_slots; }
 
 void FbCudaAllocator::install(AllocatorMode mode) {
+    FbCudaAllocator& self = instance();
+    if (tc::allocator.load(std::memory_order_acquire) == &self) return;
+    self.fallback_ = tc::allocator.load(std::memory_order_acquire);
     if (mode == AllocatorMode::Off) {
         spdlog::info("[fb-alloc] disabled ([defaults] fb_allocator = off)");
         return;
     }
-    FbCudaAllocator& self = instance();
-    if (self.fallback_ != nullptr) return;   // idempotent
-
-    self.fallback_ = tc::allocator.load(std::memory_order_acquire);
     if (self.fallback_ == nullptr) {
         spdlog::error("[fb-alloc] no stock allocator to forward to; NOT installing");
         return;
@@ -382,7 +433,7 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     a->record_use(sp.base,
                   at::cuda::getCurrentCUDAStream(
                       static_cast<c10::DeviceIndex>(dev)).stream());
-    return c10::DataPtr(sp.ptr(), sp.ptr(), &FbCudaAllocator::release_arena,
+    return c10::DataPtr(sp.ptr(), sp.ptr(), &FbCudaAllocator::release,
                         c10::Device(c10::DeviceType::CUDA,
                                     static_cast<c10::DeviceIndex>(dev)));
 }
@@ -552,27 +603,17 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
         const int dev = current_device();
         if (Arena* a = arena(dev)) {
             Lifetime lt = LifetimeScope::current();
-            // D37: inside a graph-capture pool window, a would-be transient
-            // is graph-private. Pool never resets at stage boundaries.
-            //
-            // SCOPED BY THE STREAM FILTER torch already handed us (see
-            // pool_window_claims_stream). The device counter alone promoted a
-            // peer lane's ordinary scratch into durable Pool memory whenever
-            // any lane on the card captured — and under band segregation that
-            // scratch would then be minted into the durable band, which is the
-            // opposite of what the promotion is for.
-            if (lt == Lifetime::Transient &&
-                g_pool_window[dev].load(std::memory_order_acquire) > 0 &&
-                pool_window_claims_stream(
-                    dev, at::cuda::getCurrentCUDAStream(
-                             static_cast<c10::DeviceIndex>(dev)).stream()))
-                lt = Lifetime::Pool;
+            const auto stream = at::cuda::getCurrentCUDAStream(
+                static_cast<c10::DeviceIndex>(dev)).stream();
+            const auto pool = pool_for_stream(dev, stream);
+            if (pool != c10::MempoolId_t{}) lt = Lifetime::Pool;
 
             // THE ARENA SERVES EVERY LIFETIME ON A CARVED DEVICE. The stock
             // fall-through is DELETED (WORKING_PLAN 2.11.a): on a card whose
             // budget covers ~everything, stock's remainder is a cliff, not a
             // net, and every historical stock-OOM storm walked off it.
-            auto out = a->allocate(n, lt, current_lane());
+            auto out = a->allocate(n, lt, current_lane(), pool, stream);
+            if (out.error) std::rethrow_exception(out.error);
             if (out.fail == VmmSpace::Fail::ok)
                 return wrap_serve(a, dev, lt, *out.span, n);
 
@@ -692,7 +733,8 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                                  "settled",
                                  dev, n >> 20, retired, reaped >> 20,
                                  settled >> 20);
-                    out = a->allocate(n, lt, current_lane());
+                    out = a->allocate(n, lt, current_lane(), pool, stream);
+                    if (out.error) std::rethrow_exception(out.error);
                     if (out.fail == VmmSpace::Fail::ok)
                         return wrap_serve(a, dev, lt, *out.span, n);
                     // A card that died BETWEEN the first ask and this retry
@@ -713,7 +755,8 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                 if (n >= (std::size_t(256) << 20)) {
                     if (const std::size_t waited = a->settle_wait_all();
                         waited > 0) {
-                        out = a->allocate(n, lt, current_lane());
+                        out = a->allocate(n, lt, current_lane(), pool, stream);
+                        if (out.error) std::rethrow_exception(out.error);
                         if (out.fail == VmmSpace::Fail::poisoned)   // same as above
                             TORCH_CHECK(false, "fb: device ", dev,
                                         " memory is poisoned (dying context) — job "
@@ -739,25 +782,26 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
     // Uncarved device (carve failed at boot, or Shadow/Off semantics):
     // stock serves, with the tracer wrap so the maps stay honest.
     c10::DataPtr d = fallback_->allocate(n);
-    if (!Tracer::instance().enabled() || d.get() == nullptr) return d;
-
     const int dev = current_device();
-    if (dev >= 0 && dev < kMaxDevices) {
+    const bool traced = Tracer::instance().enabled() && d.get() != nullptr;
+    if (traced && dev >= 0 && dev < kMaxDevices) {
         stock_falls_[dev].fetch_add(1, std::memory_order_relaxed);
         stock_bytes_[dev].fetch_add(n, std::memory_order_relaxed);
     }
     void* p       = d.get();
     const c10::Device device = d.device();
 
-    auto* w          = new Wrap();
-    w->ptr           = p;
-    w->device        = dev;
-    w->orig_deleter  = d.get_deleter();
-    w->orig_ctx      = d.release_context();
-
-    Tracer::instance().on_alloc(dev, current_lane(), LifetimeScope::current(),
-                                reinterpret_cast<std::uintptr_t>(p), n);
-    return c10::DataPtr(p, w, &FbCudaAllocator::release, device);
+    if (p != nullptr) {
+        auto& ledger = stock_allocations();
+        std::lock_guard<std::mutex> lk(ledger.mu);
+        TORCH_CHECK(ledger.live.find(p) == ledger.live.end(),
+                    "fb: stock allocator returned an already-live address");
+        ledger.live.emplace(p, StockAllocation{std::move(d), dev, traced});
+    }
+    if (traced)
+        Tracer::instance().on_alloc(dev, current_lane(), LifetimeScope::current(),
+                                    reinterpret_cast<std::uintptr_t>(p), n);
+    return c10::DataPtr(p, p, &FbCudaAllocator::release, device);
 }
 
 // Free path for pointers WE minted. Resolves by ADDRESS through the frozen
@@ -776,18 +820,11 @@ void FbCudaAllocator::release_arena(void* p) {
 }
 
 void FbCudaAllocator::release(void* ctx) {
-    if (ctx == nullptr) return;
-    auto* w = static_cast<Wrap*>(ctx);
-    Tracer::instance().on_free(w->device, reinterpret_cast<std::uintptr_t>(w->ptr));
-    if (w->orig_deleter != nullptr) w->orig_deleter(w->orig_ctx);
-    delete w;
+    instance().raw_delete(ctx);
 }
 
 c10::DeleterFnPtr FbCudaAllocator::raw_deleter() const {
-    // In shadow mode the DataPtrs we mint carry &release with a Wrap ctx. A
-    // caller that asks for the raw deleter and applies it to a raw pointer,
-    // however, is talking about stock's allocation, so hand back stock's.
-    return fallback_ != nullptr ? fallback_->raw_deleter() : nullptr;
+    return &FbCudaAllocator::release;
 }
 
 // Arena-served on carved devices (section 4), size resolved by address on
@@ -829,8 +866,11 @@ void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream)
             // out of the measurement — silently, in the under-measure
             // direction. The counter now takes Workspace as well; see the note
             // at that site.
-            const Lifetime lt = Lifetime::Workspace;
-            auto out = a->allocate(nbytes, lt, current_lane());
+            const auto pool = pool_for_stream(dev, stream);
+            const Lifetime lt = pool == c10::MempoolId_t{}
+                ? Lifetime::Workspace : Lifetime::Pool;
+            auto out = a->allocate(nbytes, lt, current_lane(), pool, stream);
+            if (out.error) std::rethrow_exception(out.error);
             if (out.fail == VmmSpace::Fail::ok) {
                 Tracer::instance().on_alloc(dev, current_lane(), lt,
                                             out.span->base, nbytes);
@@ -859,6 +899,28 @@ void FbCudaAllocator::raw_delete(void* ptr) {
     if (Arena* a = instance().table_.owner(addr)) {
         Tracer::instance().on_free(a->device(), addr);
         a->deallocate(addr);
+        return;
+    }
+    StockAllocation original;
+    VmmSpace::CaptureSensitiveClaim resource_claim;
+    {
+        auto& ledger = stock_allocations();
+        std::lock_guard<std::mutex> lk(ledger.mu);
+        const auto it = ledger.live.find(ptr);
+        if (it != ledger.live.end()) {
+            if (!it->second.resources.empty() && !resource_claim) {
+                it->second.pending_release = true;
+                return;
+            }
+            original = std::move(it->second);
+            ledger.live.erase(it);
+        }
+    }
+    if (original.allocation.get() != nullptr) {
+        if (original.traced) Tracer::instance().on_free(original.device, addr);
+        original.allocation.clear(); // Outside the ledger lock, before stream ownership drops.
+        original.resources.clear();
+        settle_stock_pool_resources_();
         return;
     }
     Tracer::instance().on_free(current_device(), addr);
@@ -922,6 +984,12 @@ bool FbCudaAllocator::isEnabled() const {
     return fallback_ != nullptr ? fallback_->isEnabled() : enabled_;
 }
 void* FbCudaAllocator::getBaseAllocation(void* ptr, size_t* size) {
+    if (Arena* a = table_.owner(reinterpret_cast<std::uintptr_t>(ptr))) {
+        const auto span = a->allocation_span(reinterpret_cast<std::uintptr_t>(ptr));
+        TORCH_CHECK(span.has_value(), "fb: no live arena allocation contains ", ptr);
+        if (size != nullptr) *size = span->bytes;
+        return span->ptr();
+    }
     return fallback_ != nullptr ? fallback_->getBaseAllocation(ptr, size) : ptr;
 }
 bool FbCudaAllocator::initialized() {
@@ -936,9 +1004,11 @@ void FbCudaAllocator::init(int device_count) {
 // space. The MemPool-id form releases that pool's tag first so its spans
 // become trimmable, then sweeps.
 void FbCudaAllocator::emptyCache(c10::MempoolId_t mempool_id) {
+    settle_stock_allocations_();
     if (g_mode == AllocatorMode::Own) {
         for (int d = 0; d < kMaxDevices; ++d) {
             if (Arena* a = arena(d)) {
+                a->empty_pool_cache(mempool_id);
                 const auto tr = a->empty_cache();
                 if (tr.pooled_released + tr.bytes_unmapped > 0)
                     spdlog::info("[fb-alloc] dev={} emptyCache: {} MiB of "
@@ -949,11 +1019,52 @@ void FbCudaAllocator::emptyCache(c10::MempoolId_t mempool_id) {
             }
         }
     }
-    if (fallback_ != nullptr) fallback_->emptyCache(mempool_id);
+    request_stock_empty_(mempool_id);
+    settle_stock_pool_resources_();
 }
 
 void FbCudaAllocator::emptyStockCache() {
-    if (fallback_ != nullptr) fallback_->emptyCache({0, 0});
+    settle_stock_allocations_();
+    request_stock_empty_({0, 0});
+    settle_stock_pool_resources_();
+}
+
+void FbCudaAllocator::request_stock_empty_(c10::MempoolId_t id) {
+    if (fallback_ == nullptr) return;
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) {
+        auto& requests = stock_cache_requests();
+        std::lock_guard<std::mutex> lk(requests.mu);
+        requests.pending.insert(id);
+        return;
+    }
+    fallback_->emptyCache(id);
+    settle_stock_empty_();
+}
+
+void FbCudaAllocator::settle_stock_empty_() noexcept {
+    if (fallback_ == nullptr) return;
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) return;
+    try {
+        auto& requests = stock_cache_requests();
+        for (;;) {
+            decltype(requests.pending)::node_type request;
+            {
+                std::lock_guard<std::mutex> lk(requests.mu);
+                if (requests.pending.empty()) break;
+                request = requests.pending.extract(requests.pending.begin());
+            }
+            try { fallback_->emptyCache(request.value()); }
+            catch (...) {
+                std::lock_guard<std::mutex> lk(requests.mu);
+                requests.pending.insert(std::move(request));
+                return;
+            }
+        }
+    } catch (...) {
+        // Outstanding request nodes remain owned for a later admitted sweep.
+    }
 }
 
 void FbCudaAllocator::recordStream(const c10::DataPtr& ptr, c10::Stream stream) {
@@ -978,7 +1089,13 @@ void FbCudaAllocator::recordStream(const c10::DataPtr& ptr, c10::cuda::CUDAStrea
             return;
         }
     }
-    if (fallback_ != nullptr) fallback_->recordStream(ptr, stream);
+    if (fallback_ != nullptr) {
+        auto& ledger = stock_allocations();
+        std::lock_guard<std::mutex> lk(ledger.mu);
+        const auto it = ledger.live.find(ptr.get());
+        fallback_->recordStream(it == ledger.live.end() ? ptr : it->second.allocation,
+                                stream);
+    }
 }
 // getDeviceStats from the VMM ledger (section 4). The gpu.cpp watchdog
 // arithmetic is rewritten against these same terms in the same commit:
@@ -1035,94 +1152,347 @@ tc::SnapshotInfo FbCudaAllocator::snapshot(c10::MempoolId_t mempool_id,
 
 void FbCudaAllocator::beginAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t id,
                                           std::function<bool(cudaStream_t)> filter) {
-    // D37: a capture-to-pool window is open on this device. Allocations made
-    // inside it are graph-private — they must NOT be served as stage-boundary
-    // -resettable transients (the graph replays against those addresses long
-    // after the stage that captured them ended). allocate() promotes
-    // Transient→Pool while the counter is nonzero.
-    if (device >= 0 && device < kMaxDevices) {
-        // THE FILTER AND THE COUNTER MOVE UNDER ONE LOCK. Recording the filter
-        // first and raising the counter after keeps "counter up ⇒ filter
-        // present", but it does not keep the converse: between the push_back
-        // and the fetch_add the new filter is already visible, so a promotion
-        // running inside an OUTER window (counter already non-zero, so the
-        // fast-path gate lets it through to the filter list) can match a window
-        // that has not opened yet. Taking the mutex across both makes the pair
-        // atomic to every reader. It costs nothing: pool_window_claims_stream
-        // is only reached once the counter is already non-zero, i.e. during a
-        // capture, which is rare and short.
-        std::lock_guard<std::mutex> lk(g_pool_filter_mu);
-        g_pool_filters[device].push_back({id, filter});
-        if (g_pool_window[device].fetch_add(1, std::memory_order_acq_rel) == 0)
-            spdlog::info("[fb-alloc] dev={} graph-capture pool window OPEN — "
-                         "transients on the CAPTURING stream(s) promoted to "
-                         "Pool lifetime (D37)",
-                         static_cast<int>(device));
+    TORCH_CHECK(device >= 0 && device < kMaxDevices && id != c10::MempoolId_t{},
+                "fb: invalid private pool routing scope");
+    auto window = std::make_shared<PoolWindow>();
+    window->id = id;
+    window->owner = std::this_thread::get_id();
+    window->filter = std::move(filter);
+    Arena* a = g_mode == AllocatorMode::Own ? arena(device) : nullptr;
+    if (a != nullptr) {
+        TORCH_CHECK(a->create_pool(id), "fb: cannot acquire private pool reference");
+    } else {
+        TORCH_CHECK(fallback_ != nullptr, "fb: no allocator for private pool");
+        fallback_->beginAllocateToPool(device, id, window->filter);
     }
-    if (fallback_ != nullptr) fallback_->beginAllocateToPool(device, id, std::move(filter));
-}
-void FbCudaAllocator::endAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t id) {
-    if (device >= 0 && device < kMaxDevices) {
-        // THE FILTER AND THE COUNTER MOVE UNDER ONE LOCK, as in begin.
-        // Dropping the counter first and erasing after leaves a window where a
-        // NESTED close (depth >= 2, so the counter is still non-zero) has
-        // retired its window but its filter is still in the list — a peer
-        // lane's ordinary scratch matches the just-closed window and is
-        // promoted to Pool. Under band segregation that is not a mis-tag any
-        // more: Pool routes to the durable band, so the block becomes a
-        // permanent resident among the weights. Same lock, both mutations.
+    try {
         std::lock_guard<std::mutex> lk(g_pool_filter_mu);
-        g_pool_window[device].fetch_sub(1, std::memory_order_acq_rel);
-        auto& v = g_pool_filters[device];
-        // The LAST entry with this id: nested begins on one id must unwind in
-        // reverse, and erasing the first would retire the outer window early.
-        for (auto it = v.rbegin(); it != v.rend(); ++it) {
-            if (it->id == id) { v.erase(std::next(it).base()); break; }
+        g_pool_filters[device].push_back(std::move(window));
+        g_pool_window[device].fetch_add(1, std::memory_order_release);
+    } catch (...) {
+        if (a != nullptr) {
+            (void)a->release_pool(id);
+            a->empty_pool_cache(id);
+        } else {
+            fallback_->endAllocateToPool(device, id);
+            fallback_->releasePool(device, id);
         }
+        throw;
     }
-    if (fallback_ != nullptr) fallback_->endAllocateToPool(device, id);
 }
-// REAL capture state (2.8.a): while ANY device is between begin and end,
-// the process-wide gate stops every thread's cuMem traffic — global-mode
-// capture outlaws potentially-unsafe calls on all threads, and a trim or a
-// commit during someone's capture is an invalidated graph at best. Forwarded
-// to stock too, which keeps its own bookkeeping for uncarved devices.
+
+void FbCudaAllocator::endAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t id) {
+    TORCH_CHECK(device >= 0 && device < kMaxDevices, "fb: invalid pool device");
+    TORCH_CHECK(close_pool_window(device, id), "fb: unmatched private pool routing end");
+    if (!(g_mode == AllocatorMode::Own && arena(device) != nullptr) && fallback_ != nullptr)
+        fallback_->endAllocateToPool(device, id);
+    // Routing ends here. Its reference belongs to the graph/caller until
+    // releasePool, and cached VAs remain owned by the private pool.
+}
+
 void FbCudaAllocator::markCaptureBegin(c10::DeviceIndex device) {
+    TORCH_CHECK(device >= 0 && device < kMaxDevices, "fb: invalid capture device");
+    capture_records.push_back(CaptureRecord{device, current_thread_pool(device), false, false});
+    auto& record = capture_records.back();
     VmmSpace::capture_gate_enter();
-    spdlog::info("[fb-alloc] dev={} CAPTURE BEGIN — process-wide cuMem gate "
-                 "up (depth includes every device)", static_cast<int>(device));
-    if (fallback_ != nullptr) fallback_->markCaptureBegin(device);
+    record.gate = true;
+    if (fallback_ != nullptr) {
+        fallback_->markCaptureBegin(device);
+        record.stock = true;
+    }
 }
+
 void FbCudaAllocator::markCaptureEnd(c10::DeviceIndex device) {
-    if (fallback_ != nullptr) fallback_->markCaptureEnd(device);
-    spdlog::info("[fb-alloc] dev={} CAPTURE END — cuMem gate lowered",
-                 static_cast<int>(device));
-    VmmSpace::capture_gate_exit();
+    auto it = std::find_if(capture_records.rbegin(), capture_records.rend(),
+                          [device](const CaptureRecord& record) { return record.device == device; });
+    TORCH_CHECK(it != capture_records.rend(), "fb: capture counter underflow");
+    if (it->stock && fallback_ != nullptr) {
+        fallback_->markCaptureEnd(device);
+        it->stock = false;
+    }
+    if (it->gate) {
+        VmmSpace::capture_gate_exit();
+        it->gate = false;
+    }
+    capture_records.erase(std::next(it).base());
 }
 
 void FbCudaAllocator::releasePool(c10::DeviceIndex device, c10::MempoolId_t id) {
+    if (g_mode == AllocatorMode::Own) {
+        if (Arena* a = arena(device)) {
+            TORCH_CHECK(a->release_pool(id), "fb: private pool reference underflow");
+            return;
+        }
+    }
     if (fallback_ != nullptr) fallback_->releasePool(device, id);
 }
+
 int FbCudaAllocator::getPoolUseCount(c10::DeviceIndex device, c10::MempoolId_t id) {
-    return fallback_ != nullptr ? fallback_->getPoolUseCount(device, id) : 0;
+    if (g_mode == AllocatorMode::Own)
+        if (Arena* a = arena(device)) return a->pool_use_count(id);
+    if (fallback_ == nullptr) return 0;
+    auto& resources = stock_pool_resources();
+    std::lock_guard<std::mutex> lk(resources.mu);
+    const auto it = resources.owners.find({device, id});
+    const int guard = it != resources.owners.end() && it->second.guarded ? 1 : 0;
+    return std::max(0, fallback_->getPoolUseCount(device, id) - guard);
 }
+
 void FbCudaAllocator::createOrIncrefPool(c10::DeviceIndex device, c10::MempoolId_t id,
                                          std::shared_ptr<tc::CUDAAllocator> allocator) {
+    if (g_mode == AllocatorMode::Own) {
+        if (Arena* a = arena(device)) {
+            TORCH_CHECK(!allocator, "fb: a private external allocator cannot own carved arena VA");
+            TORCH_CHECK(a->create_pool(id), "fb: cannot acquire private pool reference");
+            return;
+        }
+    }
     if (fallback_ != nullptr) fallback_->createOrIncrefPool(device, id, std::move(allocator));
 }
+
 void FbCudaAllocator::setUseOnOOM(c10::DeviceIndex device, c10::MempoolId_t id,
                                   bool use_on_oom) {
+    if (g_mode == AllocatorMode::Own) {
+        if (Arena* a = arena(device)) {
+            TORCH_CHECK(a->configure_pool(id, use_on_oom), "fb: unknown private pool");
+            return;
+        }
+    }
     if (fallback_ != nullptr) fallback_->setUseOnOOM(device, id, use_on_oom);
 }
+
 void FbCudaAllocator::setNoSplit(c10::DeviceIndex device, c10::MempoolId_t id) {
+    if (g_mode == AllocatorMode::Own) {
+        if (Arena* a = arena(device)) {
+            TORCH_CHECK(a->configure_pool(id, std::nullopt, true), "fb: unknown private pool");
+            return;
+        }
+    }
     if (fallback_ != nullptr) fallback_->setNoSplit(device, id);
 }
+
 bool FbCudaAllocator::checkPoolLiveAllocations(
     c10::DeviceIndex device, c10::MempoolId_t id,
     const std::unordered_set<void*>& expected) {
+    if (g_mode == AllocatorMode::Own) {
+        if (Arena* a = arena(device)) {
+            std::set<std::uintptr_t> addresses;
+            for (void* p : expected) addresses.insert(reinterpret_cast<std::uintptr_t>(p));
+            return a->check_pool_live(id, addresses);
+        }
+    }
     return fallback_ != nullptr
-             ? fallback_->checkPoolLiveAllocations(device, id, expected)
-             : true;
+        ? fallback_->checkPoolLiveAllocations(device, id, expected) : expected.empty();
+}
+
+void FbCudaAllocator::record_pool_use(c10::DeviceIndex device, c10::MempoolId_t id,
+                                      cudaStream_t stream) {
+    if (g_mode == AllocatorMode::Own)
+        if (Arena* a = arena(device)) { a->record_pool_use(id, stream); return; }
+    auto& resources = stock_pool_resources();
+    std::lock_guard<std::mutex> lk(resources.mu);
+    auto& pool = resources.owners.at({device, id});
+    for (const auto& fence : pool.fences) if (fence.stream == stream) return;
+    pool.fences.push_back(StockPoolResources::Fence{stream, nullptr});
+}
+
+void FbCudaAllocator::retain_pool_resource(c10::DeviceIndex device, c10::MempoolId_t id,
+                                           std::shared_ptr<void> resource) {
+    if (g_mode == AllocatorMode::Own) {
+        if (Arena* a = arena(device)) {
+            a->retain_pool_resource(id, std::move(resource));
+            return;
+        }
+    }
+    auto& state = stock_pool_resources();
+    std::lock_guard<std::mutex> lk(state.mu);
+    auto& pool = state.owners[{device, id}];
+    pool.resources.push_back(std::move(resource));
+    if (!pool.guarded) {
+        TORCH_CHECK(fallback_ != nullptr, "fb: missing native allocator for pool resource");
+        try {
+            fallback_->createOrIncrefPool(device, id, nullptr);
+            pool.guarded = true;
+        } catch (...) {
+            pool.resources.pop_back();
+            if (pool.resources.empty()) state.owners.erase({device, id});
+            throw;
+        }
+    }
+}
+
+void FbCudaAllocator::retain_allocation_resource(void* ptr, std::shared_ptr<void> resource) {
+    if (ptr == nullptr) return;
+    if (Arena* a = table_.owner(reinterpret_cast<std::uintptr_t>(ptr))) {
+        a->retain_allocation_resource(reinterpret_cast<std::uintptr_t>(ptr), std::move(resource));
+        return;
+    }
+    TORCH_CHECK(false, "fb: native allocation resource ownership requires its DataPtr");
+}
+
+void FbCudaAllocator::retain_allocation_resource(c10::DataPtr& ptr,
+                                                std::shared_ptr<void> resource) {
+    if (ptr.get() == nullptr) return;
+    if (table_.owner(reinterpret_cast<std::uintptr_t>(ptr.get())) != nullptr) {
+        retain_allocation_resource(ptr.get(), std::move(resource));
+        return;
+    }
+    const auto device = ptr.device();
+    void* const base = ptr.get();
+    auto& ledger = stock_allocations();
+    std::lock_guard<std::mutex> lk(ledger.mu);
+    auto [it, inserted] = ledger.live.try_emplace(base);
+    auto& allocation = it->second;
+    try {
+        if (std::find(allocation.resources.begin(), allocation.resources.end(), resource) ==
+            allocation.resources.end()) allocation.resources.push_back(std::move(resource));
+    } catch (...) {
+        if (inserted) ledger.live.erase(it);
+        throw;
+    }
+    if (inserted) {
+        allocation.device = device.index();
+        allocation.allocation = std::move(ptr);
+        ptr = c10::DataPtr(base, base, &FbCudaAllocator::release, device);
+    }
+}
+
+void FbCudaAllocator::settle_stock_allocations_() noexcept {
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) return;
+    try {
+        auto& ledger = stock_allocations();
+        for (;;) {
+            decltype(ledger.live)::node_type retiring;
+            {
+                std::lock_guard<std::mutex> lk(ledger.mu);
+                auto it = std::find_if(ledger.live.begin(), ledger.live.end(),
+                    [](const auto& entry) { return entry.second.pending_release; });
+                if (it == ledger.live.end()) break;
+                retiring = ledger.live.extract(it);
+            }
+            auto& allocation = retiring.mapped();
+            if (allocation.traced)
+                Tracer::instance().on_free(allocation.device,
+                    reinterpret_cast<std::uintptr_t>(allocation.allocation.get()));
+            // The node and its stream resources die only after the original
+            // native free has been admitted and can insert completion events.
+            allocation.allocation.clear();
+        }
+    } catch (...) {
+        // Leave unprocessed ownership records for the next non-capture settle.
+    }
+}
+
+void FbCudaAllocator::settle_stock_pool_resources_() noexcept {
+    if (fallback_ == nullptr) return;
+    VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) return;
+    try {
+        auto& state = stock_pool_resources();
+        std::lock_guard<std::mutex> lk(state.mu);
+        const std::unordered_set<void*> empty;
+        for (auto it = state.owners.begin(); it != state.owners.end();) {
+            const auto& [device, id] = it->first;
+            auto& pool = it->second;
+            if (pool.poisoned ||
+                fallback_->getPoolUseCount(device, id) != (pool.guarded ? 1 : 0) ||
+                !fallback_->checkPoolLiveAllocations(device, id, empty)) {
+                ++it;
+                continue;
+            }
+            c10::cuda::CUDAGuard device_guard(device);
+            bool ready = true;
+            for (auto& fence : pool.fences) {
+                if (fence.event == nullptr) {
+                    if (cudaEventCreateWithFlags(&fence.event, cudaEventDisableTiming) != cudaSuccess ||
+                        cudaEventRecord(fence.event, fence.stream) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        pool.poisoned = true;
+                        ready = false;
+                        break;
+                    }
+                }
+                const auto status = cudaEventQuery(fence.event);
+                if (status == cudaErrorNotReady) ready = false;
+                else if (status != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    pool.poisoned = true;
+                    ready = false;
+                    break;
+                }
+            }
+            if (!ready) { ++it; continue; }
+            // Only this guard prevents native OOM/cache sweeps from freeing
+            // the pool while replay work on another stream is still queued.
+            if (pool.guarded) {
+                fallback_->releasePool(device, id);
+                pool.guarded = false;
+            }
+            fallback_->emptyCache(id);
+            for (const auto& fence : pool.fences)
+                if (fence.event != nullptr) (void)cudaEventDestroy(fence.event);
+            it = state.owners.erase(it);
+        }
+    } catch (...) {
+        // Retain ownership until a later settle can prove native pool cleanup.
+    }
+}
+
+void FbCudaAllocator::settle_after_capture() noexcept {
+    if (VmmSpace::capture_gate_up()) return;
+    settle_stock_allocations_();
+    settle_stock_empty_();
+    for (int device = 0; device < kMaxDevices; ++device)
+        if (Arena* a = arena(device)) (void)a->settle_pending();
+    settle_stock_pool_resources_();
+}
+
+void FbCudaAllocator::close_capture_routing(c10::DeviceIndex device,
+                                            c10::MempoolId_t id,
+                                            bool native_scope_may_be_open) noexcept {
+    if (device < 0 || device >= kMaxDevices) return;
+    try {
+        const bool owns = g_mode == AllocatorMode::Own && arena(device) != nullptr;
+        while (close_pool_window(device, id))
+            if (!owns && fallback_ != nullptr) fallback_->endAllocateToPool(device, id);
+        if (native_scope_may_be_open && g_mode == AllocatorMode::Off && fallback_ != nullptr) {
+            try { fallback_->endAllocateToPool(device, id); } catch (...) {}
+        }
+    } catch (const std::exception& error) {
+        spdlog::error("[fb-alloc] capture routing cleanup failed: {}", error.what());
+    } catch (...) {
+        spdlog::error("[fb-alloc] capture routing cleanup failed");
+    }
+}
+
+void FbCudaAllocator::abort_capture(c10::DeviceIndex device, c10::MempoolId_t id,
+                                    int retained_references,
+                                    bool native_capture_marked) noexcept {
+    if (device < 0 || device >= kMaxDevices || id == c10::MempoolId_t{}) return;
+    try {
+        const bool owns = g_mode == AllocatorMode::Own && arena(device) != nullptr;
+        close_capture_routing(device, id);
+        for (auto it = capture_records.begin(); it != capture_records.end();) {
+            if (it->device != device || it->pool != id) { ++it; continue; }
+            if (it->stock && fallback_ != nullptr) {
+                try { fallback_->markCaptureEnd(device); }
+                catch (...) { spdlog::error("[fb-alloc] capture cleanup could not balance stock state"); }
+            }
+            if (it->gate) VmmSpace::capture_gate_exit();
+            it = capture_records.erase(it);
+        }
+        if (native_capture_marked && g_mode == AllocatorMode::Off && fallback_ != nullptr)
+            fallback_->markCaptureEnd(device);
+        const int keep = std::max(retained_references, 0);
+        while (getPoolUseCount(device, id) > keep) releasePool(device, id);
+        if (owns) arena(device)->empty_pool_cache(id);
+        else request_stock_empty_(id);
+    } catch (const std::exception& error) {
+        spdlog::error("[fb-alloc] capture pool cleanup failed: {}", error.what());
+    } catch (...) {
+        spdlog::error("[fb-alloc] capture pool cleanup failed");
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -105,14 +105,18 @@ struct ScopedTaggerPool {
         active = true;
     }
     ~ScopedTaggerPool() {
-        // noexcept by language rule: endAllocateToPool can throw (it touches the
-        // allocator's private-pool bookkeeping), and a throw escaping here aborts
-        // the daemon with no exception message. Swallow it — the worst case is the
-        // thread filter stays installed until the next forward re-installs it,
-        // which is far better than terminate().
+        // beginAllocateToPool takes a temporary pool reference; closing routing
+        // does not release it. The retained MemPool keeps its own base reference.
         try {
-            if (active) c10::cuda::CUDACachingAllocator::endAllocateToPool(dev, id);
-        } catch (...) {}
+            if (active) {
+                c10::cuda::CUDACachingAllocator::endAllocateToPool(dev, id);
+                c10::cuda::CUDACachingAllocator::releasePool(dev, id);
+            }
+        } catch (const std::exception& error) {
+            spdlog::error("tagger pool scope cleanup failed: {}", error.what());
+        } catch (...) {
+            spdlog::error("tagger pool scope cleanup failed");
+        }
     }
     ScopedTaggerPool(const ScopedTaggerPool&) = delete;
     ScopedTaggerPool& operator=(const ScopedTaggerPool&) = delete;

@@ -202,16 +202,10 @@ public:
     // same defect this change set deleted `large`, `large_id` and
     // `interior_takes` for.
     //
-    // THE CONSEQUENCE, STATED PLAINLY BECAUSE cuda_arena.cpp's band routing
-    // used to lean on it: Lifetime::Pool is routed to the DURABLE band on the
-    // argument that "a replayed graph reads those addresses long after the
-    // capturing stage ended". Band membership does not protect a granule from
-    // harvest — only refs != 0 or pins != 0 do — so that routing buys VA
-    // locality and nothing else. A Pool span whose DataPtr dies while its
-    // graph still replays was harvestable before this deletion and is
-    // harvestable after it; what changed is that the comment no longer claims
-    // otherwise. If that exposure needs closing, the fix is a real pin taken at
-    // the promotion site with a real release, added WITH its writer.
+    // Band membership supplies locality, not lifetime protection. Arena's
+    // private-pool ledger retains allocation refs after a tensor dies until
+    // pool references, live tensors and final replay fences have all retired.
+    // Those real refs provide the graph-pool exclusion from harvest.
     enum PinBits : std::uint8_t {
         kPinSpan = 1u << 2,   // slot/ring persistent span
     };
@@ -440,75 +434,62 @@ public:
     // Peers needing a commit wait on a bounded condvar; inside the capture
     // window itself alloc() fails cleanly rather than waiting (the capturing
     // thread must not block on itself).
-    static void capture_gate_enter() noexcept;
+    // Acquire before starting CUDA stream capture. New sensitive work is
+    // refused while existing driver/event batches drain with a bounded wait.
+    static void capture_gate_enter();
     static void capture_gate_exit() noexcept;
     [[nodiscard]] static bool capture_gate_up() noexcept;
 
-    // A CLAIM ON THE DRIVER. Constructing one asserts "this thread is about to
-    // issue cuMem calls"; it FAILS (operator bool == false) if the capture gate
-    // is up. WORKING_PLAN 2.8.a demands that NO cuMem call runs inside a capture
-    // window, and a bare capture_gate_up() test only NARROWS that — the gate was
-    // checked once per rung and the driver-call loops that followed were
-    // unguarded.
-    //
-    // It cannot simply be pushed narrower on the trim rungs: harvest_idle_locked_
-    // has already marked its granules unmapped and cleared their handles under
-    // mu_, and unmapped->mapped is precisely the illegal transition set_gstate_
-    // names as the classify race. So the claim is taken BEFORE the harvest and
-    // held across the disposition.
-    //
-    // NON-BLOCKING BY DESIGN. capture_gate_enter() does NOT wait on live claims:
-    // any such wait needs a timeout constant nobody has measured, and on expiry
-    // it would log-and-proceed anyway — buying no guarantee in exchange for a
-    // guessed constant. What this DOES buy is exposure dropping from "a whole
-    // rung or a whole trim" to "one driver-call batch already in flight when the
-    // gate rose", at zero wait cost.
-    //
-    // NEVER construct one while mu_ is held: the single lock order in this file
-    // is g_capture_mu -> mu_.
-    // NOW ALSO THE ABANDON FENCE (owner order, 2026-08-30: close the last
-    // race). The claim additionally holds the space's drv_gate_ SHARED for the
-    // batch; abandon() sets abandoned_ and then takes drv_gate_ EXCLUSIVE,
-    // which waits out exactly the batches already in flight and no more. A new
-    // claim taken after abandoned_ is set fails, so once abandon() returns,
-    // ZERO further cuMem calls can be issued on the space — the "up to one
-    // in-flight call per thread" residual is closed.
-    //
-    // THE ACCEPTED RISK, stated where it lives: abandon() now waits for
-    // in-flight driver calls to return, and on a poisoned context a driver
-    // call can in principle hang; the wait was previously refused for exactly
-    // that reason and the owner ordered it closed with that trade-off on the
-    // table. The exposure is bounded to calls already inside the driver at
-    // abandon time — and a cuMem call that never returns means the driver is
-    // dead and the process was lost regardless.
-    //
-    // LOCK ORDER: drv_gate_ (shared) -> g_capture_mu, and drv_gate_ -> mu_
-    // inside the batches. Nothing takes drv_gate_ while holding either. The
-    // gate is acquired BEFORE g_capture_mu so a claim blocked behind a pending
-    // abandon does not hold g_capture_mu and stall capture enter/exit.
+    class CaptureBarrier {
+    public:
+        CaptureBarrier() { capture_gate_enter(); }
+        ~CaptureBarrier() { capture_gate_exit(); }
+        CaptureBarrier(const CaptureBarrier&) = delete;
+        CaptureBarrier& operator=(const CaptureBarrier&) = delete;
+    };
+
+    // Nonblocking admission for driver calls and ordinary retirement events.
+    // A refused event claim must defer work, retaining ownership. Nested claims
+    // on one thread share the outer admission until the last claim releases.
+    class CaptureSensitiveClaim {
+    public:
+        CaptureSensitiveClaim() noexcept;
+        ~CaptureSensitiveClaim() noexcept { release(); }
+        CaptureSensitiveClaim(const CaptureSensitiveClaim&) = delete;
+        CaptureSensitiveClaim& operator=(const CaptureSensitiveClaim&) = delete;
+        explicit operator bool() const noexcept { return held_; }
+        void release() noexcept;
+    private:
+        bool held_ = false;
+    };
+
+    // Lock order: capture admission -> device driver gate -> space mutex.
+    // Capture waits before entering CUDA or acquiring arena ownership locks;
+    // abandonment drains the device gate without admitting new driver work.
     class DriverClaim {
     public:
-        explicit DriverClaim(VmmSpace& sp) noexcept : gate_(sp.drv_gate_) {
-            if (sp.abandoned()) { gate_.unlock(); return; }
-            std::lock_guard<std::mutex> lk(g_capture_mu);
-            if (g_capture_gate.load(std::memory_order_acquire) != 0) {
-                gate_.unlock();
-                return;
-            }
+        explicit DriverClaim(VmmSpace& sp) noexcept
+            : gate_(sp.drv_gate_, std::defer_lock) {
+            if (!capture_) return;
+            gate_.lock();
+            if (sp.abandoned()) { gate_.unlock(); capture_.release(); return; }
             g_cumem_active.fetch_add(1, std::memory_order_acq_rel);
             held_ = true;
         }
         ~DriverClaim() noexcept { release(); }
-        DriverClaim(const DriverClaim&)            = delete;
+        DriverClaim(const DriverClaim&) = delete;
         DriverClaim& operator=(const DriverClaim&) = delete;
         explicit operator bool() const noexcept { return held_; }
         void release() noexcept {
-            if (!held_) return;
-            held_ = false;
-            g_cumem_active.fetch_sub(1, std::memory_order_acq_rel);
-            gate_.unlock();
+            if (held_) {
+                held_ = false;
+                g_cumem_active.fetch_sub(1, std::memory_order_acq_rel);
+                gate_.unlock();
+            }
+            capture_.release();
         }
     private:
+        CaptureSensitiveClaim capture_;
         std::shared_lock<std::shared_mutex> gate_;
         bool held_ = false;
     };
@@ -779,6 +760,7 @@ public:
     // settles (pending accounting, tracer), and the stored extent is the
     // only honest source — never the caller's recollection of the ask.
     [[nodiscard]] std::size_t live_bytes_at(std::uintptr_t p) const noexcept;
+    [[nodiscard]] std::optional<Span> allocation_span(std::uintptr_t p) const noexcept;
 
     // The VA reservation windows (usually one; several when the reservation
     // assembled from disjoint chunks). Frozen after init, so callers may

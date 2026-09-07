@@ -11,7 +11,8 @@
 #include "foxburrow/runtime_tuning.hpp"   // [ltx] sage toggle
 #include "foxburrow/pinned_staging.hpp"
 #include <ATen/cuda/CUDAContext.h>
-#include <ATen/cuda/CUDAGraph.h>
+#include "foxburrow/cuda_graph_session.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAStream.h>
 
@@ -1588,6 +1589,28 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
 // ---- CUDA-graph capture for the resident forward_av (opt-in, self-verifying) --
 // The toggle (ltx_cuda_graph_enabled) comes from the [ltx] cuda_graph INI knob via
 // ltx_pipeline.hpp, set at startup — NOT an env var.
+void LtxDiTImpl::clear_graph_storage_() {
+    graph_ready_ = false;
+    for (auto* tensor : {&g_x_, &g_ax_, &g_sig_, &g_ctx_, &g_actx_,
+                         &g_pos_, &g_v_out_, &g_a_out_})
+        *tensor = torch::Tensor{};
+    graph_.reset();
+    graph_stream_owner_.reset();
+}
+
+void LtxDiTImpl::record_graph_io_use_() {
+    auto& allocator = fb::FbCudaAllocator::instance();
+    for (auto* tensor : {&g_x_, &g_ax_, &g_sig_, &g_ctx_, &g_actx_,
+                         &g_pos_, &g_v_out_, &g_a_out_}) {
+        if (tensor->defined() && tensor->is_cuda()) {
+            auto& data = tensor->storage().mutable_data_ptr();
+            allocator.retain_allocation_resource(data, graph_stream_owner_);
+            allocator.recordStream(data,
+                c10::cuda::getCurrentCUDAStream(tensor->device().index()));
+        }
+    }
+}
+
 bool LtxDiTImpl::ltx_graph_try_capture_(
         const torch::Tensor& x_in, const torch::Tensor& ax_in,
         const torch::Tensor& v_context, const torch::Tensor& a_context,
@@ -1630,34 +1653,39 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
         // capturing on a side stream, so the graph reads fully-materialised inputs.
         at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
 
-        // Capture requires a non-default stream; the allocator also keys its
-        // graph-private memory pool off the capturing stream.
-        auto stream = at::cuda::getStreamFromPool(/*isHighPriority=*/false, dev.index());
-        at::cuda::CUDAStreamGuard sguard(stream);
+        auto capture = std::make_unique<CudaGraphSession>();
+        graph_stream_owner_ = capture->stream_lifetime();
+        capture->on_capture_stream([&] {
+            record_graph_io_use_();
 
-        // Warm up so the caching allocator, cuDNN autotune, and the ONE-SHOT nvfp4
-        // native-vs-dequant verify all run BEFORE capture — capture forbids the
-        // syncs/first-touch allocations they perform.
-        for (int w = 0; w < 3; ++w) {
-            auto warm = forward_av(g_x_, g_ax_, g_ctx_, g_actx_, sigma, g_pos_,
-                                   frame_rate, cond_tokens, cond_sigma, g_sig_);
-            (void)warm;
-        }
-        stream.synchronize();
+            // Keep all three warmups: library setup and one-time numerical checks
+            // must finish before capture. Their pool backing is retained for it.
+            capture->with_pool_warmup([&] {
+                for (int w = 0; w < 3; ++w) {
+                    auto warm = forward_av(g_x_, g_ax_, g_ctx_, g_actx_, sigma, g_pos_,
+                                           frame_rate, cond_tokens, cond_sigma, g_sig_);
+                    (void)warm;
+                }
+                capture->synchronize();
+            });
 
-        graph_ = std::make_unique<at::cuda::CUDAGraph>();
-        graph_->capture_begin();
-        auto cap = forward_av(g_x_, g_ax_, g_ctx_, g_actx_, sigma, g_pos_,
-                              frame_rate, cond_tokens, cond_sigma, g_sig_);
-        graph_->capture_end();
-        g_v_out_ = cap.first;
-        g_a_out_ = cap.second;
-        stream.synchronize();
+            capture->capture_begin();
+            auto cap = forward_av(g_x_, g_ax_, g_ctx_, g_actx_, sigma, g_pos_,
+                                  frame_rate, cond_tokens, cond_sigma, g_sig_);
+            capture->capture_end();
+            g_v_out_ = cap.first;
+            g_a_out_ = cap.second;
+            capture->synchronize();
 
-        // Replay once and diff against the eager result for THIS step.
-        graph_->replay();
-        stream.synchronize();
-
+            // Replay once and diff against the eager result for THIS step.
+            record_graph_io_use_();
+            capture->replay();
+            capture->synchronize();
+        });
+        // Verification temporaries use the persistent lane stream. No ordinary
+        // allocator cache may retain blocks keyed to the session's short-lived
+        // stream after its private pool and IO owners have been released.
+        record_graph_io_use_();
         auto ev = eager_ref.first.to(torch::kFloat32);
         auto gv = g_v_out_.to(torch::kFloat32);
         const double diff = (gv - ev).abs().max().item<double>();
@@ -1666,17 +1694,21 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
         if (!std::isfinite(diff) || diff > tol) {
             spdlog::warn("[ltx-dit] CUDA-graph verify FAILED (max|delta|={:.4g} > tol {:.4g}) "
                          "-- disabling graph, staying eager.", diff, tol);
-            graph_.reset();
+            clear_graph_storage_();
             return false;
         }
         spdlog::info("[ltx-dit] CUDA graph captured + verified (max|delta|={:.4g}); "
                      "replaying the {}-block DiT step from one launch.",
                      diff, cfg_.num_layers);
+        graph_ = std::move(capture);
         return true;
     } catch (const std::exception& e) {
         spdlog::warn("[ltx-dit] CUDA-graph capture threw ({}) -- staying eager.", e.what());
-        graph_.reset();
+        clear_graph_storage_();
         return false;
+    } catch (...) {
+        clear_graph_storage_();
+        throw;
     }
 }
 
@@ -1716,8 +1748,7 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
                          // capturing job's temporal coords / conditioning split.
                          || frame_rate  != graph_frame_rate_
                          || cond_tokens != graph_cond_tokens_)) {
-        graph_ready_ = false;              // resolution / CFG batch / prompt shape changed → recapture
-        graph_.reset();
+        clear_graph_storage_();            // changed capture geometry requires new storage
     }
 
     if (!graph_ready_) {
@@ -1742,6 +1773,7 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     // Steady state: overwrite inputs in place, replay, return COPIES (the captured
     // output buffers are clobbered by the next replay).
     c10::cuda::CUDAGuard dguard(x_in.device().index());
+    record_graph_io_use_();
     g_x_.copy_(x_in,  /*non_blocking=*/true);
     g_ax_.copy_(ax_in, /*non_blocking=*/true);
     // Refresh the CONDITIONING too — the graph reads these buffers by pointer. Without

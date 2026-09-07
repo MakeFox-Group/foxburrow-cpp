@@ -348,20 +348,15 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
                 // Retry a previously refused claim without surrendering this
                 // owner's identity. An existing compatible ring is reused.
                 //
-                // GATED on the result (audit r5): a refused ensure — no room
-                // to re-carve, or a shallower ownerless leftover holds the
-                // key — must not be followed by begin_ring_block, which finds
-                // rings by KEY alone and would happily start filling the
-                // mismatched leftover (entry reuse inside the in-flight
-                // window: torn weights). No ring scope sends this block to
-                // the bands, the documented safe direction.
+                // Both calls validate this owner's layout and in-flight
+                // depth. A refused claim leaves the block on ordinary
+                // allocations; it never adopts another owner's storage.
                 if (arena->ensure_ring(ring_owner_, lay.hash,
                                        static_cast<std::uint32_t>(lookahead_ + 1),
                                        it->second, tenant_)) {
                     // min_depth = the same in-flight window the ensure asked
                     // for: the bracket re-checks it under ITS OWN mu_ hold,
-                    // closing the ensure→begin gap a peer's release+re-carve
-                    // can race through.
+                    // closing the ensure→begin gap with owner retirement.
                     if (arena->begin_ring_block(
                         ring_owner_, lay.hash, block_seq_,
                         static_cast<std::uint32_t>(lookahead_ + 1)))

@@ -1,51 +1,79 @@
-# Post-install: account, ownership, systemd unit.
-#
-# A real script file rather than an install(CODE "...") string — that form needs
-# every quote and every ${} escaped through two levels of CMake parsing, which is
-# how the first version shipped a syntax error that aborted the whole install.
-#
-# Root-only. Staging to an unprivileged prefix skips all of it with a message
-# instead of failing, so `cmake --install --prefix /tmp/stage` still works.
-
-set(FB_USER   "@FB_USER@")
-set(FB_UNIT   "@CMAKE_CURRENT_BINARY_DIR@/foxburrow.service")
+# Post-install owns account setup and the optional systemd integration.
+# DESTDIR installs write only staged files, even when invoked by root.
+set(FB_USER "@FB_USER@")
+set(FB_UNIT "@CMAKE_CURRENT_BINARY_DIR@/foxburrow.service")
 set(FB_PREFIX "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+set(FB_SYSTEMD_UNIT_DIR "@FB_SYSTEMD_UNIT_DIR@")
+set(FB_INSTALL_SYSTEMD_UNIT "@FB_INSTALL_SYSTEMD_UNIT@")
 
-execute_process(COMMAND id -u OUTPUT_VARIABLE _uid OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(NOT _uid STREQUAL "0")
-    message(STATUS "install: not root — skipping user creation, chown and unit install")
+function(fb_checked_process)
+    execute_process(COMMAND ${ARGV}
+        RESULT_VARIABLE _result OUTPUT_VARIABLE _stdout ERROR_VARIABLE _stderr)
+    if(NOT "${_result}" STREQUAL "0")
+        list(JOIN ARGV " " _command)
+        message(FATAL_ERROR "install: ${_command} failed (${_result})\n${_stdout}${_stderr}")
+    endif()
+endfunction()
+
+function(fb_install_unit)
+    if(NOT EXISTS "${FB_UNIT}")
+        message(FATAL_ERROR "install: missing configured unit ${FB_UNIT}")
+    endif()
+    set(_unit_dir "$ENV{DESTDIR}${FB_SYSTEMD_UNIT_DIR}")
+    file(MAKE_DIRECTORY "${_unit_dir}")
+    configure_file("${FB_UNIT}" "${_unit_dir}/foxburrow.service" COPYONLY)
+    message(STATUS "install: wrote ${_unit_dir}/foxburrow.service")
+endfunction()
+
+# Do not even probe host accounts or the service manager while packaging.
+if(NOT "$ENV{DESTDIR}" STREQUAL "")
+    if(FB_INSTALL_SYSTEMD_UNIT)
+        fb_install_unit()
+    endif()
+    message(STATUS "install: staged files only; account and service setup belongs to deployment")
     return()
 endif()
 
-# Account first: chown needs it. Group and user checked separately because a
-# group can outlive a removed user.
-execute_process(COMMAND getent group ${FB_USER} RESULT_VARIABLE _g OUTPUT_QUIET ERROR_QUIET)
-if(NOT _g EQUAL 0)
-    message(STATUS "install: creating group ${FB_USER}")
-    execute_process(COMMAND groupadd --system ${FB_USER})
+execute_process(COMMAND id -u RESULT_VARIABLE _id_result
+    OUTPUT_VARIABLE _uid ERROR_VARIABLE _id_error OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT "${_id_result}" STREQUAL "0")
+    message(FATAL_ERROR "install: id -u failed (${_id_result}): ${_id_error}")
 endif()
-execute_process(COMMAND id -u ${FB_USER} RESULT_VARIABLE _u OUTPUT_QUIET ERROR_QUIET)
-if(NOT _u EQUAL 0)
-    message(STATUS "install: creating user ${FB_USER}")
-    execute_process(COMMAND useradd --system --gid ${FB_USER}
-                            --home-dir ${FB_PREFIX} --shell /sbin/nologin ${FB_USER})
+if(NOT _uid STREQUAL "0")
+    message(STATUS "install: not root; skipping account, ownership and systemd setup")
+    return()
 endif()
 
-# Ownership, ONE DIRECTORY AT A TIME. Deliberately not a recursive chown of the
-# prefix: models/ lives under it and holds hundreds of thousands of files across
-# terabytes. Walking it would add minutes to every install and it is not ours.
-foreach(_d bin lib lib64 conf assets data logs)
-    if(EXISTS "${FB_PREFIX}/${_d}")
-        execute_process(COMMAND chown -R ${FB_USER}:${FB_USER} "${FB_PREFIX}/${_d}")
+execute_process(COMMAND getent group "${FB_USER}" RESULT_VARIABLE _group_result
+    OUTPUT_QUIET ERROR_VARIABLE _group_error)
+if("${_group_result}" STREQUAL "2")
+    fb_checked_process(groupadd --system "${FB_USER}")
+elseif(NOT "${_group_result}" STREQUAL "0")
+    message(FATAL_ERROR "install: getent group ${FB_USER} failed (${_group_result}): ${_group_error}")
+endif()
+execute_process(COMMAND id -u "${FB_USER}" RESULT_VARIABLE _user_result
+    OUTPUT_QUIET ERROR_VARIABLE _user_error)
+if("${_user_result}" STREQUAL "1")
+    fb_checked_process(useradd --system --gid "${FB_USER}"
+        --home-dir "${FB_PREFIX}" --shell /sbin/nologin "${FB_USER}")
+elseif(NOT "${_user_result}" STREQUAL "0")
+    message(FATAL_ERROR "install: id -u ${FB_USER} failed (${_user_result}): ${_user_error}")
+endif()
+
+# Deliberately exclude models/: it contains operator-owned model collections.
+foreach(_dir bin lib lib64 conf assets data logs)
+    if(EXISTS "${FB_PREFIX}/${_dir}")
+        fb_checked_process(chown -R "${FB_USER}:${FB_USER}" "${FB_PREFIX}/${_dir}")
     endif()
 endforeach()
-execute_process(COMMAND chown ${FB_USER}:${FB_USER} "${FB_PREFIX}")   # no -R
+fb_checked_process(chown "${FB_USER}:${FB_USER}" "${FB_PREFIX}")
 
-# Unit, overwritten on purpose so a deploy cannot leave a stale ExecStart
-# pointing at the previous layout.
-if(EXISTS "${FB_UNIT}")
-    message(STATUS "install: writing /etc/systemd/system/foxburrow.service")
-    configure_file("${FB_UNIT}" /etc/systemd/system/foxburrow.service COPYONLY)
-    execute_process(COMMAND systemctl daemon-reload)
-    message(STATUS "install: unit installed — 'systemctl restart foxburrow' to apply")
+# Non-systemd installations opt out at configure time. When enabled, reload
+# is required and its failure must make the installation fail.
+if(FB_INSTALL_SYSTEMD_UNIT)
+    fb_install_unit()
+    fb_checked_process(systemctl daemon-reload)
+    message(STATUS "install: unit installed; 'systemctl restart foxburrow' to apply")
+else()
+    message(STATUS "install: systemd integration disabled by FB_INSTALL_SYSTEMD_UNIT")
 endif()

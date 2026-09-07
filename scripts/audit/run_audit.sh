@@ -18,20 +18,20 @@
 
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-cd "$HERE/tests"
+cd "$HERE/tests" || exit 1
 
 # Pretty status icon for a numeric exit code.
 ICON(){ case "$1" in 0) echo "PASS ";; 1) echo "FUCKUP";; 2) echo "UNVRFY";; 3) echo "PARTL";; *) echo "?$1";; esac; }
 COLR(){ case "$1" in 0) echo 32;; 1) echo "1;31";; 2) echo 33;; 3) echo 35;; *) echo 37;; esac; }
 
 # Build the list of tests to run.
-declare -a all
+declare -a all=()
 for f in test_*.sh; do
     [ -f "$f" ] && all+=("$f")
 done
 
 if [ "$#" -gt 0 ]; then
-    declare -a filtered
+    declare -a filtered=()
     for f in "${all[@]}"; do
         # extract id from filename: test_1_1_gpu.sh → 1.1
         id=$(echo "$f" | sed -E 's/^test_([0-9]+)_([0-9]+)_.*/\1.\2/')
@@ -83,9 +83,15 @@ for id in $(printf '%s\n' "${!statuses[@]}" | sort -V); do
     printf "| %s | %s | %s |\n" "$id" "$status" "${summaries[$id]}"
 done
 
-# Final exit code: non-zero if any FUCKUP. PARTIAL/UNVERIFIED don't fail.
+# Failures and unexpected exits take precedence over incomplete verification.
+# Preserve skip/partial statuses instead of reporting incomplete work as passing.
 exit_code=0
 for rc in "${statuses[@]}"; do
-    [ "$rc" = "1" ] && exit_code=1
+    case "$rc" in
+        0) ;;
+        2) [ "$exit_code" != 1 ] && exit_code=2 ;;
+        3) [ "$exit_code" = 0 ] && exit_code=3 ;;
+        *) exit_code=1 ;;
+    esac
 done
-exit $exit_code
+exit "$exit_code"

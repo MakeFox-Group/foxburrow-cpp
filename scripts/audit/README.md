@@ -30,6 +30,11 @@ audit/
 The harness rolls these into the canonical AUDIT roll-up table you can
 paste into `docs/redesign/AUDIT.md`.
 
+The aggregate exits 0 only when every selected test passes. A failure or an
+unexpected child status (including a crash or missing executable) makes the
+aggregate exit 1. Otherwise any unverified test makes it exit 2; a run with
+partial checks and no unverified tests exits 3. Selecting no tests exits 2.
+
 ## Usage
 
 Run everything:

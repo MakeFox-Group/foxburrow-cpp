@@ -710,6 +710,11 @@ endif()
 # home directory this install exists to stop depending on. Verified with ldd on
 # a staged tree rather than assumed.
 set(FB_USER "makefoxbot" CACHE STRING "user:group that owns the installed tree and runs the unit")
+option(FB_INSTALL_SYSTEMD_UNIT "Install the service unit and reload systemd on a root live install" ON)
+set(FB_SYSTEMD_UNIT_DIR "/etc/systemd/system" CACHE PATH "Absolute systemd unit directory (DESTDIR is applied when staging)")
+if(NOT IS_ABSOLUTE "${FB_SYSTEMD_UNIT_DIR}")
+    message(FATAL_ERROR "FB_SYSTEMD_UNIT_DIR must be an absolute path")
+endif()
 
 # ONE RPATH FOR BOTH TREES, stamped at BUILD time.
 #

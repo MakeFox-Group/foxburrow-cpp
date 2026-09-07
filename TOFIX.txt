@@ -5,7 +5,8 @@ Client baseline: makefoxbot 4afc5a49
 Status: IN PROGRESS. This is a cumulative audit, not a clean bill of health.
 Scope: design, implementation, failure handling, performance/H2D, interfaces,
        configuration, build/install, diagnostics, tests, and documentation.
-Constraint: no source, configuration, build, or test code changes in this audit.
+Original audit constraint: source changes were excluded.
+Remediation authorized 2026-09-06: fix all findings, validate, commit and push.
 
 Reading guide
 -------------
@@ -16,7 +17,8 @@ HIGH: can lose work/data, break deployment, or make validation falsely pass.
 MEDIUM: materially incorrect behavior, avoidable cost, or maintainability risk.
 LOW: localized clarity or ergonomics issue.
 Line references refer to the baseline above; symbols remain useful after edits.
-Suggested fixes and validation are proposals only. Nothing has been fixed here.
+Each FIXED entry records its implementation and actual validation below;
+original evidence and proposed checks remain for historical context.
 
 Confirmed findings
 ==================
@@ -38,7 +40,10 @@ Validation: introduce a temporary warning in each compiler path; every build
             must fail. Remove the temporary changes after the check.
 
 F002 — HIGH — Root staging installs modify the real host
-Status: CONFIRMED / SOURCE
+Status: FIXED / HOST TESTS
+Resolution: DESTDIR exits before host probes/mutations and stages the optional unit under
+            DESTDIR. Live installs check required commands and allow an explicit
+            systemd opt-out. tests/test_install_and_audit.py passed.
 Evidence: cmake/post_install.cmake.in:12-18, 22-31, 46-49.
 Trigger: run a DESTDIR staging/package install as root.
 Defect: DESTDIR is applied to FB_PREFIX but not to account creation or the
@@ -86,7 +91,10 @@ Fix direction: reject non-finite values centrally, then validate each knob's
 Validation: NaN, infinities, overflow, and boundary tests through full config.
 
 F005 — HIGH — Audit runner reports success when a test crashes
-Status: CONFIRMED / PROBE
+Status: FIXED / HOST TESTS
+Resolution: Unexpected child exits fail aggregation; incomplete verification remains
+            nonzero, including an empty selection. 43 isolated exit combinations
+            passed in tests/test_install_and_audit.py.
 Evidence: scripts/audit/run_audit.sh:77-91.
 Trigger: any child test exits with 127 (missing command), 139 (segfault), or
          another unexpected nonzero status while no other child returns 1.
@@ -116,7 +124,10 @@ Validation: parse a fixture derived from the example with only documented
             operator substitutions; check every described key against code.
 
 F007 — MEDIUM — Post-install ignores account, ownership and reload failures
-Status: CONFIRMED / SOURCE
+Status: FIXED / HOST TESTS
+Resolution: Every required installer command and account probe is checked; failures
+            name the operation and abort. Disposable command-stub tests cover
+            id/getent/groupadd/useradd/chown/systemctl failure and success paths.
 Evidence: cmake/post_install.cmake.in:25, 30-31, 39, 42, 49-50.
 Trigger: groupadd/useradd/chown/systemctl returns nonzero during live install.
 Defect: execute_process results are not checked for these mutation commands;

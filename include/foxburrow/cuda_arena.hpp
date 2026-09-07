@@ -1529,6 +1529,12 @@ private:
     // Blocks awaiting their events, keyed by base. Small: only blocks that were
     // genuinely touched by a second stream ever land here.
     std::unordered_map<std::uintptr_t, PendingBlock> pending_blocks_;
+    // Failed completion proofs retain their complete VMM spans until abandon.
+    // Keep identity after removing pending_blocks_: successful sibling events
+    // and late interior frees must never turn a quarantined span into free VA.
+    std::map<std::uintptr_t, std::size_t> quarantined_spans_;
+    [[nodiscard]] bool quarantined_locked_(std::uintptr_t base) const noexcept;
+    void quarantine_locked_(Span span) noexcept;
     // Per-stream FIFO of (event, block base). Front-to-back, stop at not-ready.
     std::unordered_map<cudaStream_t,
                        std::deque<std::pair<cudaEvent_t, std::uintptr_t>>> pending_events_;

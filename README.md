@@ -380,8 +380,7 @@ reader. Historical evidence and remediation records remain in Git history.
 
 The active ledger also records separate defects in model identity and LoRA
 bake keys (F029, F035), avoidable eviction and subsequent H2D (F032), staging
-errors (F034), and allocator completion/streaming ownership (F019, F020,
-F039). Corrected findings are removed from the ledger with their repair
+errors (F034), and allocator streaming ownership (F039). Corrected findings are removed from the ledger with their repair
 commits. Remaining entries describe source paths, not reproduced failures. Scheduling can lose request
 urgency metadata (F049) or stop after an admission exception (F047), and
 reordered events for one attempt can erase terminal delivery state (F050).

@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 34 confirmed source findings remain, plus 1 open question.
+Ledger: 32 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -62,34 +62,6 @@ Impact: discovery can allocate hundreds of MiB per worker for tiny invalid
         files, or build oversized metadata before runtime validation occurs.
 Fix direction: use one bounded metadata/exact-read interface for classification
                and loading, validating file extent before buffer allocation.
-
-F019 — HIGH — Missing retirement fences are treated as completed GPU use
-Status: CONFIRMED / SOURCE
-Evidence: src/cuda_arena.cpp:3383–3408,3417; ring retirement:1519–1545.
-Trigger: a tensor/ring is retired while another stream still uses it, and
-         selecting the device or creating/recording one required event fails.
-Defect: deallocate skips failed event creation/recording, counts only successful
-        fences, and immediately releases when the count is zero. Ring release
-        also proceeds after incomplete vacate-event recording and drops its
-        owner record. A missing proof of completion is treated as no reader.
-Impact: address reuse or physical reclamation can race outstanding device work,
-        causing torn weights, corruption or illegal memory access.
-Fix direction: fail closed on any missing required fence; preserve a durable
-               quarantined retirement record until proof or device abandonment.
-
-F020 — HIGH — A successful sibling event can release a poisoned deferred block
-Status: CONFIRMED / SOURCE
-Evidence: src/cuda_arena.cpp:3198–3236;
-          include/foxburrow/cuda_arena.hpp:1524–1528 (PendingBlock).
-Trigger: a block has two pending stream events; the first errors and the
-         remaining event later reports success.
-Defect: the error path decrements event_count but stores no sticky poison state
-        when another event remains. The final success decrements to zero and
-        calls release_immediate_locked_, despite the earlier QUARANTINED log.
-Impact: a block with unproven completion returns to reuse; behavior depends
-        on which event is processed last.
-Fix direction: quarantine on the first failed fence or retain a sticky failed
-               state that every subsequent completion honors.
 
 F021 — HIGH — Hasher liveness check is separate from Ready publication
 Status: CONFIRMED / SOURCE

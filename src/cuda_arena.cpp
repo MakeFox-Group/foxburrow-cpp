@@ -1497,10 +1497,8 @@ void Arena::end_ring_block() noexcept {
 // ring entries when ~BlockPrefetcher drops them, and an unfenced release
 // put those granules on the vacate→harvest→cuMemUnmap path). On a normal
 // job-end teardown the events fire near-immediately and the next sweep
-// pools them — the fence costs nothing where nothing is in flight. Total
-// record failure releases UNFENCED with a warn rather than leaking the
-// ring for the process life (unlike a slot, nothing ever retries a ring
-// release — its owner is already gone).
+// pools them. If any required fence is missing, the arena retains the whole
+// span in quarantine after the prefetcher owner is gone.
 std::size_t Arena::release_ring(LayoutKey key) noexcept {
     if (!carved() || key == 0) return 0;
     std::lock_guard<std::mutex> lk(mu_);
@@ -1519,6 +1517,15 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
         space_.unpin(sp, VmmSpace::kPinSpan);
         bool degraded = false;
         std::vector<cudaEvent_t> evs = record_vacate_events_locked_(&degraded);
+        if (degraded) {
+            dead_events_.insert(dead_events_.end(), evs.begin(), evs.end());
+            quarantine_locked_(sp);
+            rings_.erase(rings_.begin() + static_cast<std::ptrdiff_t>(i));
+            spdlog::error("[fb-ring] dev={} key=0x{:x} quarantined {} MiB: "
+                          "a required retirement fence could not be recorded",
+                          device_, key, sp.bytes >> 20);
+            return 0;
+        }
         const bool ok = evs.empty()
             ? space_.release_span(sp)
             : space_.release_span_fenced(
@@ -1536,11 +1543,6 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
             if (f.span.bytes == 0) f.span = sp;
             else f.span.bytes = std::max(f.span.bytes, sp.bytes);
             f.events.insert(f.events.end(), evs.begin(), evs.end());
-        } else if (degraded) {
-            spdlog::warn("[fb-ring] dev={} key=0x{:x} released UNFENCED — "
-                         "vacate-fence events could not be recorded (driver "
-                         "distress); in-flight readers of this ring race the "
-                         "next harvest", device_, key);
         }
         rings_.erase(rings_.begin() + static_cast<std::ptrdiff_t>(i));
         spdlog::info("[fb-ring] dev={} key=0x{:x} released {} MiB (owner gone)",
@@ -2989,8 +2991,11 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
     streams.erase(std::unique(streams.begin(), streams.end()), streams.end());
     int prev = -1;
     if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
-    if (prev != device_ && cudaSetDevice(device_) != cudaSuccess)
+    if (prev != device_ && cudaSetDevice(device_) != cudaSuccess) {
         cudaGetLastError();
+        if (degraded != nullptr) *degraded = true;
+        return out;
+    }
     std::size_t failed = 0;
     for (cudaStream_t s : streams) {
         cudaEvent_t e = take_event_locked_();
@@ -3022,13 +3027,9 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
         if (degraded != nullptr) *degraded = true;
         // NEVER SILENT (audit r4): any failed record happens exactly in the
         // driver-distress regime the five prod context deaths occurred in,
-        // and the operator must be able to see it. What the caller does with
-        // `degraded` differs by retry-ability (audit r5): the slot reap arms
-        // KEEP the slot on any degraded record — partial or total — because
-        // a partial fence is missing a live stream and lifts early (the
-        // next reap retries); ring releases have no retry path (the owner
-        // is gone), so they arm the partial fence they got, or release
-        // unfenced on total failure, warned — the accepted residual.
+        // and the operator must be able to see it.
+        // Slot reaps keep the slot for a later retry. Ring release transfers
+        // the span to the arena's durable quarantine because its owner is gone.
         // Rate-limited: this runs under mu_.
         static std::atomic<std::uint64_t> n{0};
         const auto k = n.fetch_add(1, std::memory_order_relaxed);
@@ -3144,12 +3145,29 @@ void Arena::logical_release_locked_(std::uintptr_t base) noexcept {
 }
 
 void Arena::release_immediate_locked_(std::uintptr_t base) noexcept {
+    if (quarantined_locked_(base)) return;
     if (g_settle_notify != nullptr) g_settle_notify(device_, base);
     // A block that skipped the defer path (no stream uses) reaches the
     // logical decrement here; the flag makes the deallocate-then-settle
     // sequence decrement exactly once.
     lane_forget_locked_(base);
     (void)space_.release_span(Span{base, 0});
+}
+
+bool Arena::quarantined_locked_(std::uintptr_t base) const noexcept {
+    auto it = quarantined_spans_.upper_bound(base);
+    if (it == quarantined_spans_.begin()) return false;
+    --it;
+    return base - it->first < it->second;
+}
+
+void Arena::quarantine_locked_(Span span) noexcept {
+    if (span.bytes == 0 || quarantined_locked_(span.base)) return;
+    quarantined_spans_.emplace(span.base, span.bytes);
+    poisoned_bytes_ += span.bytes;
+    lane_forget_locked_(span.base);
+    // Retaining the VMM allocation keeps all of its granule refs and its VA.
+    // No free or reap can reach this span again before state-only abandon.
 }
 
 // Retire what the GPU has finished with, in O(retired) rather than O(pending).
@@ -3199,20 +3217,11 @@ std::size_t Arena::drain_pending_locked_(bool block) noexcept {
                     cudaGetLastError();
                     q.pop_front();
                     auto pit = pending_blocks_.find(base);
-                    if (pit != pending_blocks_.end() &&
-                        --pit->second.event_count <= 0) {
-                        poisoned_bytes_ += pit->second.bytes;
+                    if (pit != pending_blocks_.end()) {
+                        quarantine_locked_(Span{pit->second.base, pit->second.bytes});
                         pending_bytes_  -=
                             std::min(pending_bytes_, pit->second.bytes);
                         pending_blocks_.erase(pit);
-                        // The block leaves the pending flow for good, so it
-                        // must leave the lane index too (r-ws B2): its entry
-                        // is already logical_freed, and keeping it would
-                        // inflate the transient-live inventory for process
-                        // life and hide REAL residuals behind the drain
-                        // scan's freed-block skip. Bookkeeping only — the
-                        // span itself stays quarantined (no release_span).
-                        lane_forget_locked_(base);
                     }
                     spdlog::error(
                         "[fb-alloc] dev={} deferred-free event errored ({}): "
@@ -3286,6 +3295,7 @@ Span Arena::abandon() noexcept {
     for (const auto& [b, f] : slot_fences_) { (void)b; events += f.events.size(); }
     pending_events_.clear();
     pending_blocks_.clear();
+    quarantined_spans_.clear();
     slot_fences_.clear();   // vacate-fence events dropped unqueried, same rule
     event_pool_.clear();
     const std::size_t parked = pending_bytes_ + poisoned_bytes_;
@@ -3325,6 +3335,9 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     // and the GPU was still reading the bytes the heap re-served: 4 NaN
     // latents and a tripwire inside 7 jobs. The discipline is not optional.
     std::lock_guard<std::mutex> lk(mu_);
+
+    if (abandoned_.load(std::memory_order_relaxed)) return space_.owns(base);
+    if (quarantined_locked_(base)) return true;
 
     // SLOT BYTES ARE NEVER RETURNED TO A BAND. This check must come first, and
     // getting it wrong is not a leak -- it is silent memory corruption.
@@ -3382,10 +3395,15 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
         // current device for anything.
         int prev = -1;
         if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
-        if (prev != device_ && cudaSetDevice(device_) != cudaSuccess) cudaGetLastError();
+        bool failed = false;
+        if (prev != device_ && cudaSetDevice(device_) != cudaSuccess) {
+            cudaGetLastError();
+            failed = true;
+        }
         for (cudaStream_t s : streams) {
+            if (failed) break;
             cudaEvent_t e = take_event_locked_();
-            if (e == nullptr) continue;
+            if (e == nullptr) { failed = true; break; }
             if (cudaEventRecord(e, s) != cudaSuccess) {
                 cudaGetLastError();
                 // DESTROY, never pool — the same poison-pill rule as
@@ -3397,13 +3415,21 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
                 // stream fence the torn-weights class is held shut by.
                 dead_events_.push_back(e);   // recycled handle may be under a waiter's poll: retire (see dead_events_)
                 cudaGetLastError();
-                continue;
+                failed = true;
+                break;
             }
             pending_events_[s].emplace_back(e, base);
             ++outstanding;
         }
         if (prev >= 0 && prev != device_ && cudaSetDevice(prev) != cudaSuccess) cudaGetLastError();
 
+        if (failed) {
+            quarantine_locked_(Span{base, bytes});
+            spdlog::error("[fb-alloc] dev={} span {:#x} quarantined: "
+                          "a required retirement fence could not be recorded",
+                          device_, base);
+            return true;
+        }
         if (outstanding == 0) {            // nothing to wait on after all
             release_immediate_locked_(base);
             return true;

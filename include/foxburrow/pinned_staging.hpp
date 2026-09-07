@@ -158,8 +158,9 @@ private:
         // when the component in question has no instrumentation of its own
         // (H3's DiT has no builder, so it never emits a restore line at all).
         //
-        // Counting it here catches every engine at the one point they all pass
-        // through, including the streaming block prefetcher.
+        // These route counters cover this transport, including the streaming
+        // block prefetcher. Direct tensor weight uploads use H2DTransferScope
+        // for component/process totals and are outside the ring route census.
         std::atomic<std::uint64_t> bytes_direct{0};    // pinned source, straight DMA
         std::atomic<std::uint64_t> bytes_pageable{0};  // staged through this ring
         std::atomic<std::uint64_t> direct_xfers{0};

@@ -249,7 +249,12 @@ Validation: barrier-held prep exceeds the drain deadline, driver destruction
             occurs, then prep resumes; run under AddressSanitizer.
 
 F014 — MEDIUM — Startup warms a permanent header cache with no consumers
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: ModelSource now consumes the shared permanent versioned header cache.
+            File stamps include device/inode/size/mtime/ctime; replacements
+            invalidate lookup while existing referenced snapshots stay alive.
+            Excluded LoRAs reuse source-local versions without global retention.
+            Final snapshot-lifetime adjustment is source-reviewed only.
 Evidence: src/main.cpp:1041-1043; src/header_cache.cpp:62-112;
           include/foxburrow/model_source.hpp:101; repository-wide caller search.
 Trigger: startup with checkpoint/VAE directories containing safetensors files.
@@ -265,7 +270,12 @@ Validation: count physical header parses across startup and repeated sizing;
             replacing a file must yield current metadata rather than stale data.
 
 F015 — MEDIUM — H2D instrumentation misses active weight-upload paths
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: A shared weight-transfer scope records H3 embedding, vision and resident
+            decoder uploads plus Anima direct fills and the staging ring. Dtype
+            conversion precedes byte accounting. Counters explicitly mean
+            attempted bytes and host enqueue time, not completed device DMA.
+            No new synchronization or weight copy is added to same-dtype paths.
 Evidence: src/pinned_staging.cpp:153-184; src/stage.cpp:212;
           src/minimax_h3_text.cpp:277-294, 655-664;
           src/minimax_h3_pipeline.cpp:812-830;
@@ -285,7 +295,11 @@ Validation: reconcile a known cold load's tensors against reported bytes for
             each family, including direct copies, streaming, retries and hits.
 
 F016 — HIGH — Anima publishes modules with missing required parameters
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Anima validates the complete named-parameter/buffer shape manifest before
+            any module mutation or upload. Optional buffers require explicit
+            architecture declarations; missing required tensors reject the load.
+            Actual checkpoints/inference have not been exercised.
 Evidence: src/anima_pipeline.cpp:297-330, 516, 627.
 Trigger: a structurally readable checkpoint omits a named module parameter.
 Defect: load_resident logs and continues, then returns normally even when miss
@@ -301,7 +315,11 @@ Validation: remove each required tensor in a tiny fixture; loading must reject
             with its name, while explicitly optional tensors remain supported.
 
 F017 — MEDIUM — Safetensors header parsing has no metadata resource bound
-Status: CONFIRMED / SOURCE
+Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
+Resolution: Header length is bounded before allocation (100 MB), with SAX structure,
+            tensor-count, depth and rank bounds before the data buffer is read.
+            Tensor offset/shape validation precedes data allocation. Earlier
+            host checks covered helpers; final integrated loader is untested.
 Evidence: src/safetensors.cpp:290-303; src/header_cache.cpp:95-105.
 Trigger: a large file declares an enormous header length within its file size.
 Defect: the only length bound is total file size. A string of that length is

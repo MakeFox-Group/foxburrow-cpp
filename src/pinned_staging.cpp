@@ -1,5 +1,5 @@
 #include "foxburrow/pinned_staging.hpp"
-#include "foxburrow/io_meter.hpp"   // H2D phase accounting
+#include "foxburrow/h2d_transfer_scope.hpp"
 
 #include <chrono>
 
@@ -7,7 +7,6 @@
 #include "foxburrow/events.hpp"    // is_sticky_gpu_fault
 #include "foxburrow/shared_module_guard.hpp"   // poison_device on a sticky H2D fault
 #include "foxburrow/gpus.hpp"      // local sticky-fault exclusion
-#include "foxburrow/stage_bus.hpp" // add_component_h2d_bytes — per-component H2D tally
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -157,7 +156,7 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     // Per-component tally: every route out of this function (direct-pinned, ring-staged, and the
     // no-ring pageable fallback) is host->device traffic, so the calling thread's open
     // ComponentLoadScope diffs this counter to report ITS component's H2D bytes at fill end.
-    add_component_h2d_bytes(bytes);
+    H2DTransferScope transfer(bytes);
 
     // ALREADY PAGE-LOCKED? THEN THE RING IS PURE OVERHEAD -- DMA STRAIGHT FROM IT.
     //
@@ -176,12 +175,11 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     //
     // Detected, not assumed: cudaPointerGetAttributes reports the registration,
     // so a pageable caller still gets the ring and nothing regresses.
-    // H2D phase (io_meter). Every host->device upload in the daemon funnels
-    // through copy_h2d, so one scope here covers the whole fleet of callers.
+    // H2D phase (io_meter). Direct tensor weight uploads use the same accounting
+    // scope; the per-ring route counters below cover this transport alone.
     // Note this times the ENQUEUE plus whatever staging/synchronisation the
     // chosen path does, not the DMA's completion on the device — the ring
     // path blocks on its buffers, the direct path does not.
-    IoScope _io_h2d(IoPhase::H2D, static_cast<std::uint64_t>(bytes));
     {
         cudaPointerAttributes pa{};
         if (cudaPointerGetAttributes(&pa, src) == cudaSuccess

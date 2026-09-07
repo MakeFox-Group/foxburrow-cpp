@@ -14,7 +14,8 @@
 //   PIN   — cudaHostAlloc/cudaHostFree. Proportional to BYTES, not calls: the
 //           driver pins and maps every page. This is the phase the 2026-09-05
 //           granularity defect made pathological.
-//   H2D   — host to device, the upload itself.
+//   H2D   — attempted weight-upload bytes and host enqueue/staging/wait time.
+//           Retries count again; these are not completed-DMA profiler counters.
 //   D2H   — device to host, i.e. capturing a live module back into a master.
 //
 // Deliberately counters, not a tracing framework: two relaxed atomic adds per

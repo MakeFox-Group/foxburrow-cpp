@@ -133,6 +133,9 @@ public:
     // Total bytes of the source file (header + data).
     std::size_t file_size() const { return map_size_; }
 
+    // On-disk JSON index bytes, excluding its eight-byte length prefix.
+    std::size_t header_bytes() const { return header_bytes_; }
+
     // Number of tensor entries (excludes __metadata__).
     std::size_t tensor_count() const { return index_.size(); }
 
@@ -146,6 +149,7 @@ private:
                                                       bool read_data);
     bool header_only_ = false;
 
+    std::size_t header_bytes_ = 0;
     std::size_t map_size_ = 0;          // whole-file size (header + data), for file_size()
     bool host_registered_ = false;
 

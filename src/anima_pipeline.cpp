@@ -40,6 +40,8 @@
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/qwenimage_vae.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/weight_manifest.hpp"
+#include "foxburrow/weight_transfer.hpp"
 #include "foxburrow/sampler.hpp"                // sample()/parse_sampler/sampler_supported — flow-match reuse
 #include "foxburrow/stage_bus.hpp"              // stage_model_or, LoraBakeScope, ComponentLoadScope
 #include "foxburrow/stage_kind.hpp"             // StageKind::LOAD_DIT / LOAD_VAE / APPLY_LORA
@@ -291,42 +293,43 @@ static torch::Tensor anima_repaint_mask(const GenerateParams& req, const AnimaIn
 //  now shared as inpaint_common::masking_fill(..., clamp01=false): Anima images are in
 //  [-1,1], so the SDXL [0,1] clamp must NOT be applied here.)
 
-// Generic resident load: copy every named parameter from `file` (under `prefix`)
-// into GPU storage of `dtype`; non-float tensors keep their file dtype. Buffers
-// (rope tables etc. are computed, not stored) are only copied if present.
+// Fresh Anima Qwen3 and Cosmos modules require every named parameter. Their
+// RoPE tables are computed at execution time and are not registered weights.
+// Neither architecture currently declares optional registered buffers: a new
+// buffer is required unless the loader explicitly names it in this contract.
 int load_resident(torch::nn::Module& m, SafetensorsFile& file,
-                  const std::string& prefix, torch::Device device, c10::ScalarType dtype) {
+                  const std::string& prefix, torch::Device device, c10::ScalarType dtype,
+                  std::span<const std::string_view> optional_buffers = {}) {
     torch::NoGradGuard ng;
-    int n = 0, miss = 0;
-    std::size_t h2d_bytes = 0;   // device bytes this walk copied up (raw copy_ bypasses the ring tally)
-    for (auto& kv : m.named_parameters(/*recurse=*/true)) {
+    auto parameters = m.named_parameters(/*recurse=*/true);
+    auto buffers = m.named_buffers(/*recurse=*/true);
+    std::vector<WeightRequirement> manifest;
+    manifest.reserve(parameters.size() + buffers.size());
+    for (const auto& kv : parameters)
+        manifest.push_back({prefix + kv.key(), kv.value().sizes().vec(), true});
+    for (const auto& kv : buffers) {
+        const bool optional = std::find(optional_buffers.begin(), optional_buffers.end(),
+                                        kv.key()) != optional_buffers.end();
+        manifest.push_back({prefix + kv.key(), kv.value().sizes().vec(), !optional});
+    }
+    validate_weight_manifest(manifest, [&](const std::string& key) { return file.get(key); });
+
+    // Validation precedes every mutation and upload. A missing required tensor
+    // therefore cannot publish a partly initialized module or waste an H2D fill.
+    int n = 0;
+    for (auto& kv : parameters) {
         const std::string fkey = prefix + kv.key();
-        auto entry = file.get(fkey);
-        if (!entry) { spdlog::warn("[anima] missing param: {}", fkey); ++miss; continue; }
         auto cpu = file.materialize(fkey);
         const auto tdt = at::isFloatingType(cpu.scalar_type()) ? dtype : cpu.scalar_type();
-        std::vector<int64_t> sizes(entry->shape.begin(), entry->shape.end());
-        kv.value().set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
-        kv.value().data().copy_(cpu.to(tdt), /*non_blocking=*/true);
-        h2d_bytes += static_cast<std::size_t>(kv.value().nbytes());
+        kv.value().set_data(at::empty(cpu.sizes(), at::TensorOptions().device(device).dtype(tdt)));
+        copy_weight_tensor(kv.value().data(), cpu, /*non_blocking=*/true);
         ++n;
     }
-    for (auto& kv : m.named_buffers(/*recurse=*/true)) {
+    for (auto& kv : buffers) {
         const std::string fkey = prefix + kv.key();
-        auto entry = file.get(fkey);
-        if (!entry) continue;
-        kv.value().set_data(file.materialize(fkey).to(device));
-        h2d_bytes += static_cast<std::size_t>(kv.value().nbytes());
+        if (!file.get(fkey)) continue;  // only explicitly optional buffers can be absent
+        kv.value().set_data(upload_weight_tensor(file.materialize(fkey), device));
     }
-    // This walk copies with bare Tensor::copy_/.to(), which bypasses PinnedStagingRing::copy_h2d
-    // and so the per-thread H2D tally the ring feeds. Accrue what actually moved so the enclosing
-    // ComponentLoadScope's fill-end line reports this component's H2D bytes like everyone else's.
-    if (device.is_cuda()) add_component_h2d_bytes(h2d_bytes);
-    // A partial load IS published (flux2 / zimage do the same); an error-level
-    // line names it. Turning this into a throw needs the installed checkpoints'
-    // key sets verified against the module first, or one optional tensor fails
-    // every Anima job on the bundle.
-    if (miss) spdlog::error("[anima] {} missing params under '{}' — module published PARTIAL", miss, prefix);
     return n;
 }
 

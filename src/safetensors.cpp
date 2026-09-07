@@ -1,4 +1,5 @@
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/safetensors_metadata.hpp"
 #include "foxburrow/io_meter.hpp"   // disk-read phase accounting
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] cold-read threads/granularity
 
@@ -286,22 +287,10 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         }
     };
 
-    // Header length: 8 bytes little-endian u64.
-    std::uint64_t header_len = 0;
-    read_exact(&header_len, sizeof(header_len), 0);
-    if (header_len > self->map_size_ - 8) {
-        throw std::runtime_error("safetensors header length exceeds file size");
-    }
-
-    // Parse JSON header.
-    std::string header_buf(static_cast<std::size_t>(header_len), '\0');
-    read_exact(header_buf.data(), header_buf.size(), 8);
-    nlohmann::json header;
-    try {
-        header = nlohmann::json::parse(header_buf.begin(), header_buf.end());
-    } catch (const nlohmann::json::parse_error& e) {
-        throw std::runtime_error(std::string("safetensors header JSON parse error: ") + e.what());
-    }
+    auto parsed = read_safetensors_metadata(self->map_size_, read_exact);
+    const std::size_t header_len = parsed.bytes;
+    self->header_bytes_ = header_len;
+    auto& header = parsed.header;
 
     const auto t_after_header = std::chrono::steady_clock::now();
 
@@ -311,6 +300,81 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     // block-streamers all read RAM, never a page fault, never the disk.
     const std::size_t data_section_bytes =
         self->map_size_ - 8 - static_cast<std::size_t>(header_len);
+    // Validate the complete index before allocating or reading tensor storage.
+    // Unordered-map references survive rehash, so offsets can retain entries.
+    std::vector<std::pair<TensorEntry*, std::size_t>> offsets;
+    offsets.reserve(header.size());
+    self->index_.reserve(header.size());
+    for (auto it = header.begin(); it != header.end(); ++it) {
+        const std::string& key = it.key();
+
+        if (key == "__metadata__") {
+            if (it.value().is_object()) {
+                for (auto m = it.value().begin(); m != it.value().end(); ++m) {
+                    if (m.value().is_string()) {
+                        self->metadata_.emplace(m.key(), m.value().get<std::string>());
+                    }
+                }
+            }
+            continue;
+        }
+
+        const auto& v = it.value();
+        if (!v.contains("dtype") || !v.contains("shape") || !v.contains("data_offsets")) {
+            throw std::runtime_error("safetensors entry missing required fields: " + key);
+        }
+
+        TensorEntry e;
+        e.dtype = v.at("dtype").get<std::string>();
+
+        const auto& shape_json = v.at("shape");
+        e.shape.reserve(shape_json.size());
+        for (const auto& s : shape_json) {
+            e.shape.push_back(s.get<int64_t>());
+        }
+
+        const auto& offs = v.at("data_offsets");
+        if (!offs.is_array() || offs.size() != 2) {
+            throw std::runtime_error("safetensors data_offsets malformed for: " + key);
+        }
+        const auto start = offs[0].get<std::uint64_t>();
+        const auto end = offs[1].get<std::uint64_t>();
+        if (end < start || end > data_section_bytes) {
+            throw std::runtime_error("safetensors data_offsets out of range for: " + key);
+        }
+
+        // Header-only opens have NO data section, and a null-plus-offset
+        // pointer that looks valid is exactly the kind of thing that gets
+        // dereferenced later without anyone noticing. Keep it null so a
+        // misuse faults immediately instead of reading garbage.
+        e.data = nullptr;
+        e.bytes = static_cast<std::size_t>(end - start);
+
+        // Cross-check: expected size from dtype × shape == declared range.
+        const std::size_t elem_size = safetensors_dtype_size(e.dtype);
+        std::size_t elem_count = 1;
+        for (auto d : e.shape) {                       // audit: reject negative dims + guard overflow
+            if (d < 0)
+                throw std::runtime_error("safetensors: negative dim for " + key);
+            const std::size_t ud = static_cast<std::size_t>(d);
+            if (ud != 0 && elem_count > SIZE_MAX / ud)
+                throw std::runtime_error("safetensors: shape product overflow for " + key);
+            elem_count *= ud;
+        }
+        if (elem_size != 0 && elem_count != 0 && elem_count > SIZE_MAX / elem_size)
+            throw std::runtime_error("safetensors: size product overflow for " + key);
+        if (elem_size * elem_count != e.bytes) {
+            throw std::runtime_error(
+                "safetensors size mismatch for " + key + ": header says " +
+                std::to_string(e.bytes) + " bytes, dtype+shape implies " +
+                std::to_string(elem_size * elem_count));
+        }
+
+        auto [stored, fresh] = self->index_.emplace(key, std::move(e));
+        if (!fresh) throw std::runtime_error("duplicate safetensors tensor: " + key);
+        offsets.emplace_back(&stored->second, static_cast<std::size_t>(start));
+    }
+
     if (data_section_bytes > 0 && read_data) {
         // IF THIS ALLOCATION FAILS, THE BURROW IS NOT A BURROW. A model it was
         // just handed cannot be loaded, and there is no fallback that makes that
@@ -435,10 +499,12 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         read_exact(self->resident_buffer_, data_section_bytes,
                    static_cast<off_t>(8 + header_len));
     }
-    // Header-only: no buffer, and every entry's `data` below is computed
-    // relative to a null base -- an OFFSET wearing a pointer's type. Nothing
-    // may read through it; materialize() and friends check header_only_.
     self->data_section_ = static_cast<const std::byte*>(self->resident_buffer_);
+    if (self->data_section_ != nullptr)
+        for (const auto& [entry, offset] : offsets)
+            entry->data = self->data_section_ + offset;
+    // Header-only and empty data sections keep null pointers; no null-pointer
+    // arithmetic is needed to describe their offsets.
 
     // DONE WITH THE FILE. Closed here rather than at scope exit so the handle is
     // not held across index construction below.
@@ -463,75 +529,6 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                       ms(t_after_data   - t_start).count(),
                       self->map_size_ / (1024.0 * 1024.0),
                       read_ms > 0.0 ? (data_section_bytes / 1e6) / read_ms : 0.0);
-    }
-
-    self->index_.reserve(header.size());
-    for (auto it = header.begin(); it != header.end(); ++it) {
-        const std::string& key = it.key();
-
-        if (key == "__metadata__") {
-            if (it.value().is_object()) {
-                for (auto m = it.value().begin(); m != it.value().end(); ++m) {
-                    if (m.value().is_string()) {
-                        self->metadata_.emplace(m.key(), m.value().get<std::string>());
-                    }
-                }
-            }
-            continue;
-        }
-
-        const auto& v = it.value();
-        if (!v.contains("dtype") || !v.contains("shape") || !v.contains("data_offsets")) {
-            throw std::runtime_error("safetensors entry missing required fields: " + key);
-        }
-
-        TensorEntry e;
-        e.dtype = v.at("dtype").get<std::string>();
-
-        const auto& shape_json = v.at("shape");
-        e.shape.reserve(shape_json.size());
-        for (const auto& s : shape_json) {
-            e.shape.push_back(s.get<int64_t>());
-        }
-
-        const auto& offs = v.at("data_offsets");
-        if (!offs.is_array() || offs.size() != 2) {
-            throw std::runtime_error("safetensors data_offsets malformed for: " + key);
-        }
-        const auto start = offs[0].get<std::uint64_t>();
-        const auto end = offs[1].get<std::uint64_t>();
-        if (end < start || end > data_section_bytes) {
-            throw std::runtime_error("safetensors data_offsets out of range for: " + key);
-        }
-
-        // Header-only opens have NO data section, and a null-plus-offset
-        // pointer that looks valid is exactly the kind of thing that gets
-        // dereferenced later without anyone noticing. Keep it null so a
-        // misuse faults immediately instead of reading garbage.
-        e.data  = read_data ? self->data_section_ + start : nullptr;
-        e.bytes = static_cast<std::size_t>(end - start);
-
-        // Cross-check: expected size from dtype × shape == declared range.
-        const std::size_t elem_size = safetensors_dtype_size(e.dtype);
-        std::size_t elem_count = 1;
-        for (auto d : e.shape) {                       // audit: reject negative dims + guard overflow
-            if (d < 0)
-                throw std::runtime_error("safetensors: negative dim for " + key);
-            const std::size_t ud = static_cast<std::size_t>(d);
-            if (ud != 0 && elem_count > SIZE_MAX / ud)
-                throw std::runtime_error("safetensors: shape product overflow for " + key);
-            elem_count *= ud;
-        }
-        if (elem_size != 0 && elem_count != 0 && elem_count > SIZE_MAX / elem_size)
-            throw std::runtime_error("safetensors: size product overflow for " + key);
-        if (elem_size * elem_count != e.bytes) {
-            throw std::runtime_error(
-                "safetensors size mismatch for " + key + ": header says " +
-                std::to_string(e.bytes) + " bytes, dtype+shape implies " +
-                std::to_string(elem_size * elem_count));
-        }
-
-        self->index_.emplace(key, std::move(e));
     }
 
     // Label the home node: the resident buffer + post-math tensors were first-

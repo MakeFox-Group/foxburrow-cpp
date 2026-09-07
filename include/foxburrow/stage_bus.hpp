@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "foxburrow/stage_kind.hpp"
+#include "foxburrow/h2d_transfer_scope.hpp"
 
 #include <cstdint>
 
@@ -91,12 +92,9 @@ void emit_lora_apply_timing(const std::string& model);
 bool lora_read_gate_active();
 void add_lora_read_us(std::int64_t us);
 
-// Per-component H2D byte accumulator. PinnedStagingRing::copy_h2d — the one chokepoint every
-// engine's host->device weight traffic passes through — accrues each transfer's bytes here;
-// ComponentLoadScope snapshots the counter at ctor/dtor so its log line can say how many bytes
-// the component's fill actually moved (and the effective rate over the scope's wall), per
-// component, at fill end — not just the per-minute [h2d] census.
-void add_component_h2d_bytes(std::size_t bytes);
+// H2DTransferScope (included above) accounts for staging-ring and direct weight
+// upload attempts. ComponentLoadScope snapshots its thread-local byte counter;
+// load wall time also includes preparation and waits, not just transfer time.
 
 // Per-stage model override for the timing row; the gpu_runner sets it to the stage's gen model at
 // stage start, and single-purpose family stages (LTX/H3 text/VAE/DiT) re-set it inside their own

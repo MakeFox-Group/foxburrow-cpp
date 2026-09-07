@@ -1,4 +1,5 @@
 #include "foxburrow/minimax_h3_text.hpp"
+#include "foxburrow/weight_transfer.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 #include "foxburrow/nvfp4.hpp"
@@ -282,7 +283,7 @@ void MinimaxH3VisionImpl::load(const WeightSource& f, torch::Device device,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; spdlog::warn("[h3-vision] missing {}", key); return; }
-        dst.set_data(f.materialize(key).to(dt).to(device));
+        dst.set_data(upload_weight_tensor(f.materialize(key).to(dt), device));
         ++loaded;
     };
     {
@@ -291,7 +292,7 @@ void MinimaxH3VisionImpl::load(const WeightSource& f, torch::Device device,
         // produces, so it flattens straight into a matmul weight.
         auto w = f.materialize("visual.patch_embed.proj.weight");
         patch_proj->weight.set_data(
-            w.reshape({w.size(0), -1}).to(dtype).to(device));
+            upload_weight_tensor(w.reshape({w.size(0), -1}).to(dtype), device));
         put(patch_proj->bias, "visual.patch_embed.proj.bias", dtype);
         ++loaded;
     }
@@ -450,7 +451,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
     torch::NoGradGuard ng;
     // WEIGHTS, not Transient (section 0.1). This is the SINGLE LARGEST resident
     // object the fleet loads -- 14,956 MiB of Qwen3-VL text encoder -- and it
-    // builds its device tensors with per-tensor .to(device) (AWQ/NVFP4-packed
+    // builds its device tensors with per-tensor upload_weight_tensor (AWQ/NVFP4-packed
     // triples, so the uniform allocate_storage_on walk cannot reproduce the
     // file). That is a reason for its own loop and NO reason to inherit the
     // enclosing stage's lifetime.
@@ -468,7 +469,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
     auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
         auto e = f.get(key);
         if (!e) { ++missing; spdlog::warn("[h3-text] missing {}", key); return; }
-        dst.set_data(f.materialize(key).to(dt).to(device));
+        dst.set_data(upload_weight_tensor(f.materialize(key).to(dt), device));
     };
 
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -478,14 +479,14 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
         if (we && se && se2 && we->dtype == "U8") {
             const int64_t N = static_cast<int64_t>(we->shape[0]);
             const int64_t K = static_cast<int64_t>(we->shape[1]) * 2;
-            auto wq = f.materialize(base + ".weight").to(device);
+            auto wq = upload_weight_tensor(f.materialize(base + ".weight"), device);
             // UNSWIZZLE ONCE. The stored scale is in ComfyUI's cuBLAS tile
             // layout; the kernel wants [N, K/16] so it can index per element.
             auto sc = foxburrow::nvfp4_unswizzle_scale(
-                          f.materialize(base + ".weight_scale").to(device), N, K / 16)
+                          upload_weight_tensor(f.materialize(base + ".weight_scale"), device), N, K / 16)
                           .contiguous();
-            auto g2 = f.materialize(base + ".weight_scale_2")
-                          .to(torch::kFloat32).to(device);
+            auto g2 = upload_weight_tensor(f.materialize(base + ".weight_scale_2")
+                          .to(torch::kFloat32), device);
             l->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2));
             l->weight.set_data(at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
@@ -497,9 +498,9 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
             // channel. The stored weight is ALREADY rotated; the matching
             // activation rotation happens in the kernel.
             const int64_t gs = int8_convrot_group_of(f, base);
-            auto wq = f.materialize(base + ".weight").to(device);
-            auto sc = f.materialize(base + ".weight_scale")
-                          .to(torch::kFloat32).to(device);
+            auto wq = upload_weight_tensor(f.materialize(base + ".weight"), device);
+            auto sc = upload_weight_tensor(f.materialize(base + ".weight_scale")
+                          .to(torch::kFloat32), device);
             l->use_int8_convrot(std::move(wq), std::move(sc), gs);
             l->weight.set_data(at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
@@ -514,7 +515,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(const WeightSource& f,
         // activation; the layers that carry one are meaningless without it.
         if (f.get(base + ".pre_quant_scale")) {
             l->pre_quant_scale =
-                f.materialize(base + ".pre_quant_scale").to(dtype).to(device);
+                upload_weight_tensor(f.materialize(base + ".pre_quant_scale").to(dtype), device);
             ++awq;
         }
         if (l->bias.defined() && f.get(base + ".bias"))
@@ -652,10 +653,10 @@ void MinimaxH3TextEncoderImpl::load(const WeightSource& f, const std::filesystem
     // scale; the NVFP4 one ships int8 rows plus a per-row scale. Loading the
     // absent scale would throw, and defaulting it to 1.0 would be worse — it
     // would silently treat bf16 rows as if they had been quantised.
-    embed_weight_i8.set_data(f.materialize("model.embed_tokens.weight").to(device));
+    embed_weight_i8.set_data(upload_weight_tensor(f.materialize("model.embed_tokens.weight"), device));
     if (f.get("model.embed_tokens.weight_scale")) {
         embed_scale.set_data(
-            f.materialize("model.embed_tokens.weight_scale").to(torch::kFloat32).to(device));
+            upload_weight_tensor(f.materialize("model.embed_tokens.weight_scale").to(torch::kFloat32), device));
     } else {
         embed_scale.set_data(at::empty({0},
             at::TensorOptions().device(device).dtype(torch::kFloat32)));

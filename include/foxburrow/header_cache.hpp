@@ -1,5 +1,5 @@
 // header_cache — every safetensors INDEX, parsed once and held for the life of
-// the process.
+// the process, while the source file remains the same version.
 //
 // WHY. A header answers "what tensors, what shapes, what dtypes" — which is
 // every sizing question the daemon has, and the ones it currently answers by
@@ -42,7 +42,9 @@
 namespace foxburrow {
 
 // The parsed header for `path`, opened header-only on first ask and retained
-// thereafter. Returns nullptr if the file cannot be read. Paths under an
+// thereafter. Every lookup checks file identity, size, mtime and ctime; a changed
+// file replaces the cached version. Concurrent readers share one physical parse.
+// Returns nullptr if the file cannot be read. Paths under an
 // excluded directory are opened WITHOUT being retained, so callers need no
 // special case.
 std::shared_ptr<const SafetensorsFile> cached_header(
@@ -52,7 +54,7 @@ std::shared_ptr<const SafetensorsFile> cached_header(
 void header_cache_exclude(const std::filesystem::path& dir);
 
 // Parse and retain every *.safetensors header directly under `dir`. Returns how
-// many landed. Safe to call repeatedly; already-cached files are skipped.
+// many landed. Safe to call repeatedly; unchanged cached files are skipped.
 std::size_t warm_header_cache(const std::filesystem::path& dir);
 
 struct HeaderCacheStats {

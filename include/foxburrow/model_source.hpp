@@ -1,11 +1,14 @@
 #pragma once
 
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/header_cache.hpp"
+#include "foxburrow/versioned_file_cache.hpp"
 
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -89,17 +92,32 @@ public:
     }
 
 private:
-    // The cached header lives behind a shared cell so a ModelSource stays a
-    // plain copyable value (Bundle is passed by value); copies share one
-    // parse. Header-only: it holds no data bytes and no descriptor.
+    // The process cache owns current headers. Keep snapshots referenced by this
+    // value alive as well: header()/metadata() return references, which must
+    // survive a later lookup discovering an on-disk replacement. Copies share
+    // these holds; no cell performs its own parse or stores tensor bytes.
     struct Cell {
         std::mutex mu;
-        std::shared_ptr<SafetensorsFile> header;
+        std::optional<FileVersion> version;
+        std::vector<std::shared_ptr<const SafetensorsFile>> snapshots;
     };
-    std::shared_ptr<SafetensorsFile> hdr() const {
+    std::shared_ptr<const SafetensorsFile> hdr() const {
         std::lock_guard<std::mutex> lk(cell_->mu);
-        if (!cell_->header) cell_->header = SafetensorsFile::open_header(path_);
-        return cell_->header;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const auto before = FileVersion::read(path_);
+            if (!before) throw std::runtime_error("cannot read model header: " + path_.string());
+            // Excluded LoRA headers live only in the source value. Reuse that
+            // hold while unchanged instead of parsing/appending on every get().
+            if (!cell_->snapshots.empty() && cell_->version == before)
+                return cell_->snapshots.back();
+            auto header = cached_header(path_);
+            if (FileVersion::read(path_) != before) continue;
+            if (!header) throw std::runtime_error("cannot read model header: " + path_.string());
+            cell_->snapshots.push_back(header);
+            cell_->version = before;
+            return header;
+        }
+        throw std::runtime_error("model changed repeatedly while reading its header: " + path_.string());
     }
 
     std::filesystem::path path_;

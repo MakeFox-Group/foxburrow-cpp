@@ -1,0 +1,123 @@
+#pragma once
+
+#include <sys/stat.h>
+
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace foxburrow {
+
+// A cheap invalidation token, including replacement (device/inode), truncation
+// and in-place writes. ctime covers writes which restore the previous mtime.
+struct FileVersion {
+    dev_t device;
+    ino_t inode;
+    off_t size;
+    timespec modified;
+    timespec changed;
+
+    static std::optional<FileVersion> read(const std::filesystem::path& path) {
+        struct stat s{};
+        if (::stat(path.c_str(), &s) != 0 || !S_ISREG(s.st_mode)) return std::nullopt;
+        return FileVersion{s.st_dev, s.st_ino, s.st_size, s.st_mtim, s.st_ctim};
+    }
+    friend bool operator==(const FileVersion& a, const FileVersion& b) {
+        return a.device == b.device && a.inode == b.inode && a.size == b.size &&
+            a.modified.tv_sec == b.modified.tv_sec && a.modified.tv_nsec == b.modified.tv_nsec &&
+            a.changed.tv_sec == b.changed.tv_sec && a.changed.tv_nsec == b.changed.tv_nsec;
+    }
+};
+
+// Permanent residency for each current file version, with one concurrent load
+// per path. A replacement retires the cache's old value; readers holding a
+// shared_ptr continue to own their snapshot. There is no LRU or weight budget.
+template <typename Value>
+class VersionedFileCache {
+public:
+    struct Loaded {
+        std::shared_ptr<const Value> value;
+        std::size_t bytes = 0;
+    };
+    struct Stats { std::size_t files = 0; std::size_t bytes = 0; };
+
+    template <typename Loader>
+    std::shared_ptr<const Value> get(const std::filesystem::path& path, Loader&& loader) {
+        const auto canonical = std::filesystem::weakly_canonical(path);
+        std::shared_ptr<Cell> cell;
+        {
+            std::lock_guard lock(mu_);
+            bool excluded = false;
+            for (const auto& dir : excluded_) {
+                const auto relative = canonical.lexically_relative(dir);
+                if (!relative.empty() && *relative.begin() != "..") { excluded = true; break; }
+            }
+            if (!excluded) {
+                auto& stored = cells_[canonical.string()];
+                if (!stored) stored = std::make_shared<Cell>();
+                cell = stored;
+            }
+        }
+        if (!cell) return loader(canonical).value;
+
+        std::lock_guard lock(cell->mu);
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const auto before = FileVersion::read(canonical);
+            if (!before) { cell->loaded = {}; cell->version.reset(); return nullptr; }
+            if (cell->loaded.value && cell->version == before) return cell->loaded.value;
+            cell->loaded = {};
+            cell->version.reset();
+            auto loaded = loader(canonical);
+            if (FileVersion::read(canonical) != before) continue;
+            cell->loaded = std::move(loaded);
+            cell->version = before;
+            return cell->loaded.value;
+        }
+        throw std::runtime_error("file changed repeatedly while reading its header: " + canonical.string());
+    }
+
+    // Configure before warming. Existing entries under the directory are also
+    // removed, so adding an exclusion never leaves retained LoRA headers.
+    void exclude(const std::filesystem::path& directory) {
+        if (directory.empty()) return;
+        const auto canonical = std::filesystem::weakly_canonical(directory);
+        std::lock_guard lock(mu_);
+        excluded_.push_back(canonical);
+        for (auto it = cells_.begin(); it != cells_.end();) {
+            const auto relative = std::filesystem::path(it->first).lexically_relative(canonical);
+            if (!relative.empty() && *relative.begin() != "..") it = cells_.erase(it);
+            else ++it;
+        }
+    }
+
+    Stats stats() const {
+        std::vector<std::shared_ptr<Cell>> cells;
+        {
+            std::lock_guard lock(mu_);
+            for (const auto& [path, cell] : cells_) { (void)path; cells.push_back(cell); }
+        }
+        Stats result;
+        for (const auto& cell : cells) {
+            std::lock_guard lock(cell->mu);
+            if (cell->loaded.value) { ++result.files; result.bytes += cell->loaded.bytes; }
+        }
+        return result;
+    }
+
+private:
+    struct Cell {
+        std::mutex mu;
+        std::optional<FileVersion> version;
+        Loaded loaded;
+    };
+    mutable std::mutex mu_;
+    std::unordered_map<std::string, std::shared_ptr<Cell>> cells_;
+    std::vector<std::filesystem::path> excluded_;
+};
+
+}  // namespace foxburrow

@@ -129,7 +129,7 @@ Fix direction: repair destination name ownership after duplicate retirement
 
 F024 — HIGH — Request floating-point parsing admits NaN and infinity
 Status: CONFIRMED / SOURCE
-Evidence: src/http_server.cpp:3033–3039,3440,3457–3465,3508–3509;
+Evidence: src/http_server.cpp:3033–3039,3436,3451–3454,3501;
           src/pipeline.cpp:2892–2894,3100,3416–3418.
 Trigger: submit an otherwise valid request with cfg=nan/inf, or enable hires
          and supply hires_denoise=nan. WS string parameters use the same parser.
@@ -161,12 +161,449 @@ Fix direction: check the parsed Content-Length against the selected route's
                limit before body-reader initialization; retain incremental
                chunked limits and authenticate before accepting ordinary bodies.
 
-Coverage in progress
-====================
-Completed so far: original finding closure checks; incoming build/registry
-history; allocator retirement error paths; registry publication and persistence;
-HTTP scalar parsing, socket deadlines and parser body-limit state transitions.
-In progress: graph/pool ownership, fenced address reuse, host-cache/LoRA identity,
-H2D reservation behavior, stage-retention and scheduling metadata races, remaining
-API delivery and pipeline input boundaries. Further confirmed findings will be
-added as their caller traces finish. No runtime correctness claim is made.
+F025 — HIGH — Arena allocations have no graph-pool lifetime ownership
+Status: CONFIRMED / SOURCE
+Evidence: src/cuda_allocator.cpp:380–387,570–581,1103–1127;
+          src/cuda_arena.cpp:2739–2746; src/ltx_dit.cpp:1649–1679.
+Trigger: an enabled resident LTX CUDA graph retains addresses after the ordinary
+         tensor handles for capture-time intermediate allocations are destroyed.
+Defect: routing tags the allocation Pool but never passes pool identity into
+        Arena. The DataPtr uses normal freeing; pool lifecycle callbacks only
+        delegate to the stock allocator, which does not own these arena spans.
+Impact: normal retirement can reuse/unmap addresses still embedded in a graph;
+        a later replay can access unrelated or absent memory.
+Fix direction: implement per-device, per-pool ownership and graph lifetime
+               retention, releasing backing spans only after the owning pool
+               and its outstanding asynchronous uses are retired.
+
+F026 — HIGH — Ordinary retirement processing continues during graph capture
+Status: CONFIRMED / SOURCE
+Evidence: src/cuda_allocator.cpp:1090–1100; src/cuda_arena.cpp:2668,3386–3403;
+          PyTorch v2.13.0 CUDACachingAllocator.cpp:1596–1618,2287–2309,4080–4096.
+Trigger: allocation/free during capture encounters outstanding stream uses or
+         pending retirement events, including work from another lane.
+Defect: capture callbacks gate cuMem operations but do not defer arena frees
+        or event queries. deallocate can record capture nodes as retirement
+        events and allocate still processes pending events during capture.
+Impact: event processing can invalidate capture or fail to establish ordinary
+        completion before reuse. Pool ownership alone does not fix this path.
+Fix direction: explicitly defer capture-sensitive event insertion, queries,
+               and reclamation until safe post-capture processing; maintain
+               ownership meanwhile. See dependency evidence below.
+
+F028 — HIGH — WebSocket output has no byte budget or stalled-write deadline
+Status: CONFIRMED / SOURCE
+Evidence: src/http_server.cpp:562–577,678–741,1397–1414.
+Trigger: a subscribed client keeps its connection open but stops reading while
+         large image/video results continue to arrive.
+Defect: result payloads are copied into an outbound queue bounded only by about
+        1,024 frames. async_write has no operation deadline. Backlog closure
+        waits for the in-flight write and queue drain instead of aborting it.
+Impact: one session can retain many large result bodies and their active write
+        indefinitely; multiple slow sessions multiply host-memory pressure.
+Fix direction: account queued plus active bytes, enforce a result-size policy,
+               and cancel stalled writes/close without draining an over-budget
+               queue. Preserve control/binary pairing and replay semantics.
+
+F029 — HIGH — Approximate fingerprints authorize reuse of different weights
+Status: CONFIRMED / SOURCE
+Evidence: include/foxburrow/component_id.hpp:95–100;
+          include/foxburrow/content_key.hpp:65–67; src/lora_master.cpp:20–26;
+          include/foxburrow/weights.hpp:462–483;
+          src/sdxl_checkpoint_loader.cpp:439–442; src/lora.cpp:1700–1702;
+          src/dispatcher.cpp:1919–1956.
+Trigger: load two distinct same-family LoRAs with equal file size and preserved
+         mtime into the same pool; alternatively change only unsampled tensor
+         elements in a same-layout checkpoint/component.
+Defect: content_tag contains size and mtime, not path or a verified digest.
+        Its folded value becomes equality-authorizing ContentKey identity.
+        The separate sampled-payload identity hashes only the first 64 elements
+        of each tensor plus metadata, so different payloads also alias there.
+Impact: a cache hit can silently return the other model's master/components.
+        This is incorrect sharing, not a valid reduction in weight H2D.
+Fix direction: use verified full content/component identity for reuse; treat
+               stat tuples and samples only as hints requiring verification.
+
+F030 — HIGH — Failed graph capture leaves capture gates and callbacks active
+Status: CONFIRMED / SOURCE; dependency behavior checked in tagged upstream source
+Evidence: src/ltx_dit.cpp:1649–1652,1676–1679;
+          src/vmm_space.cpp:1809–1846,3621–3640;
+          PyTorch v2.13.0 CUDAGraph.cpp:75–79,134–175,276–339.
+Trigger: forward_av throws after capture_begin but before capture_end.
+Defect: the catch only resets graph_. In the referenced dependency, reset and
+        destruction do not end that incomplete capture or balance allocator
+        markCaptureEnd/endAllocateToPool. The pool filter captures the destroyed
+        graph object, while the global cuMem gate remains raised.
+Impact: later allocation can call a dangling filter; memory commits on other
+        cards can time out as capture-gated. The context can remain capturing.
+Fix direction: own capture as an exception-safe session with explicit abort/end
+               handling that balances stream capture, gates, and pool routing
+               exactly once, including failures inside capture_end itself.
+
+F031 — MEDIUM — Reusing a public job ID prevents retired DAG reclamation
+Status: CONFIRMED / SOURCE
+Evidence: src/work_queue.cpp:168,203–205,240,608,736,874,959–964.
+Trigger: repeatedly cancel/fail/finish a DAG and resubmit the same public ID
+         before terminal retention expires, acknowledging retained results
+         after success when applicable.
+Defect: stages receive unique attempt-specific IDs, but orphan cleanup tests
+        only whether jobs_ contains their public job_id. A current replacement
+        therefore keeps every retired attempt's stage records alive.
+Impact: repeated retries accumulate obsolete graph state and enlarge scans
+        even though stale callbacks correctly reject the replacement owner.
+Fix direction: reap by immutable admitted owner and retention deadline; let
+               actual in-flight shared ownership preserve only live work.
+
+F032 — MEDIUM — Same-key load waiters reserve and evict host capacity twice
+Status: CONFIRMED / SOURCE
+Evidence: src/sdxl_components.cpp:1054–1061,1101;
+          src/model_cache.cpp:355–377,487–497.
+Trigger: two concurrent misses for one cold SDXL checkpoint enter a pool sized
+         for two checkpoint bags that currently holds two idle bags.
+Defect: each caller reserves the entire file before entering the single-producer
+        latch. Each reservation can evict a different cached bag even though
+        only one new master is produced. Waiters retain duplicate reservations.
+Impact: useful host masters and their idle device copies are evicted needlessly,
+        causing avoidable disk loading and weight H2D on following jobs.
+Fix direction: let the per-key producer own the capacity reservation and share
+               its outcome with waiters; preserve reservation-before-disk-gate
+               ordering without charging duplicate production work.
+
+F033 — HIGH — Home-GPU metadata races destructive recovery selection
+Status: CONFIRMED / SOURCE
+Evidence: include/foxburrow/job.hpp:161–165,246;
+          src/scheduler_driver.cpp:1623,1645,1945;
+          src/gpu_runner.cpp:1493; src/torch.cpp:181–189.
+Trigger: a driver assigns/releases a job's home GPU while another lane runs
+         torch recovery and reads a snapshot of retained Job pointers.
+Defect: home_gpu_ is a plain int read/written without shared synchronization;
+        retaining the Job object does not synchronize its scheduling fields.
+Impact: C++ data race and inconsistent peer selection during destructive
+        recovery. The repaired timestamp snapshot does not cover this field.
+Fix direction: synchronize metadata changes and obtain a coherent scheduling
+               snapshot, including related pin/home fields used by recovery.
+
+F034 — HIGH — Staging-ring CUDA failures still publish success and reuse buffers
+Status: CONFIRMED / SOURCE
+Evidence: src/pinned_staging.cpp:37–50,129,285–310.
+Trigger: staging event creation, prior-use wait, H2D copy, or completion-event
+         recording fails while a loader is producing device weights.
+Defect: CUDA errors are logged, sometimes poisoning the card, but copying
+        continues and the ring entry returns to the free queue. A failed
+        record leaves no valid proof before the next CPU overwrite.
+Impact: the loader can publish incomplete weights, or reuse a pinned source
+        while DMA still reads it. Marking the GPU unhealthy does not unwind
+        the ongoing load or retire the affected staging buffer safely.
+Fix direction: propagate copy failure through materialization; quarantine
+               unproven buffers and release them only after completion or
+               explicit device abandonment. Check event construction too.
+
+F035 — HIGH — Baked LoRA cache keys omit content and collapse distinct requests
+Status: CONFIRMED / SOURCE
+Evidence: src/pipeline.cpp:158–167; src/dispatcher.cpp:1560–1574;
+          src/lora.cpp:505–519,1072–1094.
+Trigger: replace a LoRA under the same name; request distinct scales that round
+         to the same four decimals; or reverse plain/GLora application order.
+Defect: canonical_stack_sig sorts names and rounded scales. It contains no
+        resolved content identity or exact scale, and discards order even
+        though GLora updates depend on the current, already modified weight.
+Impact: a different requested bake reuses an old/incompatible host master and
+        its device copy, producing the wrong adaptation without a cache miss.
+Fix direction: key bakes by verified resolved content, exact accepted scale
+               representation and semantic application order; keep names as
+               display metadata. This is separate from source-key F029.
+
+F036 — HIGH — Vacate fences block physical harvest but permit address reuse
+Status: CONFIRMED / SOURCE
+Evidence: src/vmm_space.cpp:440 onward,1154–1190,2646,3236–3278,3368–3411;
+          src/cuda_arena.cpp ring/slot fenced retirement.
+Trigger: release a slot/ring while its vacate event is NotReady, then allocate
+         another durable span before the old device reader finishes.
+Defect: release_span_fenced immediately returns VA to the clean allocator.
+        Vacate guards constrain physical harvesting, not VA allocation or
+        refill. reclaim_span also ignores active guards and can erase one
+        covering the exact span before refilling it.
+Impact: a new owner can write the same mapped addresses while old work reads
+        them, without any cuMemUnmap operation or physical-page reclamation.
+Fix direction: withhold guarded VA from every allocation/refill path until
+               all prior readers finish, or establish explicit stream ordering
+               before transferring address ownership.
+
+F037 — HIGH — Request tile overlap overflows before the tiler clamps it
+Status: CONFIRMED / SOURCE
+Evidence: src/http_server.cpp:3472; src/pipeline.cpp:1333–1337;
+          src/sdxl_helpers.cpp:763–767; src/tiled_vae.cpp:258–278.
+Trigger: submit valid img2img input requiring tiled VAE encode, for example
+         1024-square input with tile_size 64, and tile_overlap=2147483647.
+Defect: the API accepts any int overlap. The encode path multiplies the
+        nonnegative overlap by eight in signed int before its degenerate
+        overlap clamp; this accepted value causes signed overflow.
+Impact: undefined arithmetic occurs inside an admitted GPU pipeline instead
+        of a parameter error, potentially corrupting tile geometry.
+Fix direction: validate overlap units/range at admission and use checked
+               conversions before multiplication at the tiler boundary.
+
+F038 — HIGH — Relocation races mutable ModelEntry path/name reads
+Status: CONFIRMED / SOURCE
+Evidence: src/model_registry.cpp:1634,1775–1778,1802,1812,1869,1887–1889,
+          1987,2094–2095,2291–2298.
+Trigger: move a model while its pending hash/classification work is running
+         or another caller prioritizes that work.
+Defect: relocation writes path/name under registry mu_, but workers read the
+        same std::filesystem::path/string without that lock; prioritize uses
+        only q_mu_. Retaining shared_ptr does not make fields immutable.
+Impact: C++ data races; different file opens in one classification operation
+        may also refer to different path versions.
+Fix direction: capture immutable work inputs and version under registry lock,
+               use them throughout I/O, and validate identity/version during
+               publication. Queue matching must follow the same convention.
+
+F039 — HIGH — Different streamed models share one active layout-keyed ring
+Status: CONFIRMED / SOURCE — independently traced through Z-Image callers
+Evidence: src/cuda_arena.cpp:1296–1335,1479–1545;
+          src/size_class.cpp:135–150; src/block_prefetcher.cpp:143,446–502,581–621;
+          src/s3_dit.cpp:961–978,1012,1055;
+          src/zimage_pipeline.cpp:645–651,695–720,1082–1083.
+Trigger: two distinct same-architecture Z-Image checkpoints with identical
+         tensor layouts execute on allowed parallel lanes of one GPU.
+Defect: distinct device copies have separate guards/prefetchers, but ensure_ring
+        shares storage by layout alone. The filling bracket ends before H2D;
+        both prefetchers start block_seq at zero and have independent streams
+        and events. Either destructor can release the shared ring afterward.
+Impact: different weights overwrite the same ring entries during peer copies
+        or compute. Same-checkpoint module locking does not cover this case.
+Fix direction: give rings explicit live owner leases/generations and retire
+               only that owner's uses. Concurrent owners need separate storage
+               or a shared serialization lease; reference counting alone cannot
+               stop simultaneous writes of different weights.
+
+F040 — HIGH — Device-copy publication exceptions strand waiters and accounting
+Status: CONFIRMED / SOURCE
+Evidence: include/foxburrow/model_base.hpp:978–1050;
+          device token creation: include/foxburrow/component_model.hpp:736.
+Trigger: materialization succeeds, but the subsequent copies_[device] insertion
+         throws on a host allocation while other callers wait for the load.
+Defect: only materialization is guarded by load-failure cleanup. Publication
+        erases the loading marker before an allocating map insertion, and
+        notification occurs afterward. No rollback owns the new copy's token.
+Impact: existing waiters can remain asleep indefinitely and accounting can
+        retain a device-copy registration that was never published.
+Fix direction: make publication transactional with a scope guard covering
+               marker cleanup, notification and device-token rollback, including
+               failures after successful materialization.
+
+F041 — MEDIUM — Pinned placement bypasses feasibility and fusion width fallback
+Status: CONFIRMED / SOURCE
+Evidence: src/scheduler.cpp:381,550–584;
+          src/scheduler_driver.cpp:872–955; src/job.cpp:654;
+          src/dispatcher.cpp:2192–2197.
+Trigger: fusion's widest candidate cannot fit, but a narrower batch could.
+Defect: the driver pins every candidate; the pinned placement branch returns
+        after basic card/power/operation/busy checks without the normal memory
+        feasibility gates. Expected cost is sampled but not used to reject it.
+Impact: the maximum width is admitted instead of shrinking; later reservation
+        or execution can fail, causing avoidable retries and memory churn.
+Fix direction: use the pin to restrict candidate cards, then apply required
+               feasibility checks before admission; preserve only documented
+               operation-specific overlap exceptions.
+
+F042 — HIGH — Fused execution swallows device faults before runner recovery
+Status: CONFIRMED / SOURCE
+Evidence: src/job.cpp:670–693; src/dispatcher.cpp:2196–2200;
+          src/gpu_runner.cpp:435–442,1806–1825.
+Trigger: fused generate_batch_direct throws a CUDA device fault such as an
+         illegal memory access.
+Defect: the batch wrapper catches std::exception, fails members, marks itself
+        Done and returns normally. The runner's central CUDA fault handler
+        never sees the exception or performs its poison/offline handling.
+Impact: the damaged card can remain schedulable until another observer detects
+        it, admitting further work into an already failed device context.
+Fix direction: preserve structured device-fault classification or rethrow
+               after idempotent member completion so centralized recovery runs.
+
+F043 — MEDIUM — Cancelling every fused member leaves full batch work running
+Status: CONFIRMED / SOURCE
+Evidence: src/work_queue.cpp:122–168; src/job.cpp:648–654;
+          src/gpu_runner.cpp:346–361,435–442,529 onward.
+Trigger: all public jobs in a queued/running fused batch are cancelled.
+Defect: cancellation changes the public members, not the transient wrapper.
+        The wrapper copies all member parameters without checking their state;
+        the atomic runner path has no aggregate member cancellation hook.
+Impact: model loading, H2D and rendering continue for a batch with no consumers,
+        occupying a lane until completion despite correct output suppression.
+Fix direction: omit terminal members before starting and cancel shared work
+               once every member is terminal, while preserving live members.
+
+F044 — HIGH — Move cache rows claim current classification without storing it
+Status: CONFIRMED / SOURCE
+Evidence: src/model_registry.cpp:1519–1526,1557,2143–2153,2376,2391.
+Trigger: move a LoRA/split model to a new directory with no prior fingerprint
+         row for its destination, then restart the registry.
+Defect: relocation saves a current classifier version plus hashes/stat data,
+        but omits kind, lora_arch, prediction flags and metadata. Startup trusts
+        that version and skips reclassification despite absent required fields.
+Impact: LoRAs lose architecture and disappear from typed inventories; split
+        components can become Ready with Unknown kind and become unavailable.
+Fix direction: persist a complete validated classification snapshot or mark
+               the destination row incomplete so startup rereads its header.
+
+F046 — MEDIUM — Tail grouping uses one sibling's placement for all siblings
+Status: CONFIRMED / SOURCE
+Evidence: src/scheduler_driver.cpp:2390–2394,2430–2466;
+          src/stage_decomposers.cpp:3160,3214,3345–3350.
+Trigger: an H3 audio/video tail bucket selects an audio lead that fits a card
+         while its video VAE sibling needs a different feasible destination.
+Defect: only the lead receives full placement. Siblings use the same destination
+        after occupancy/operation checks without individual memory feasibility.
+Impact: an otherwise placeable tail can fail reservation or execution and cause
+        extra transfer/retry costs because its lead fit a different budget.
+Fix direction: validate full feasibility per sibling before grouped dispatch;
+               retain independently placeable tails when a group cannot fit.
+
+F047 — HIGH — Admission exception can permanently stop the scheduler thread
+Status: CONFIRMED / SOURCE
+Evidence: src/gpu_runner.cpp:105–108;
+          src/scheduler_driver.cpp:661–667,1077–1084,1133–1137,2291,2466.
+Trigger: an allocating runner inbox push throws, for example under host-memory
+         pressure, after the driver has marked work Assigned.
+Defect: admission has no local rollback/recovery. The exception reaches the
+        driver thread-entry catch, which logs and exits its only scheduling
+        loop. The same loop owns terminal/stalled reaping.
+Impact: the daemon and API remain alive while scheduling and watchdog work
+        stop; assigned work can be stranded and new jobs wait indefinitely.
+Fix direction: make assignment/enqueue transactional; recover or fail the
+               affected attempt. An unrecoverable driver exit must withdraw
+               admission and expose unhealthy service state.
+
+F048 — HIGH — Detached device-quiesce tasks outlive shutdown dependencies
+Status: CONFIRMED / SOURCE
+Evidence: src/main.cpp:526–563,2721–2748; src/gpus.cpp:42–44.
+Trigger: a poison event starts a quiesce task shortly before graceful shutdown.
+Defect: the event reaper detaches the child task, which polls Gpus for up to
+        120 seconds and then accesses allocator/residency state. Shutdown joins
+        the reaper but owns no handle or completion count for its children.
+Impact: a child can still use those function-static objects as end-of-main
+        destruction tears them down. Repaired preparation-worker ownership
+        does not cover this separate task family.
+Fix direction: explicitly own/drain quiesce tasks before their GPU/allocator
+               dependencies are destroyed. This finding concerns the graceful
+               teardown path, not the separate signal re-raise behavior.
+
+F049 — MEDIUM — Generate DAG admission drops service tier and urgency budget
+Status: CONFIRMED / SOURCE
+Evidence: src/scheduler_driver.cpp:1011; src/job.cpp:540–554;
+          include/foxburrow/stage.hpp:274–275; src/scheduler.cpp:415–416.
+Trigger: a Free-tier generation or a request with a supplied urgency budget is
+         decomposed through normal Generate DAG admission.
+Defect: the driver calls the pipeline decomposer directly, bypassing the Job
+        wrapper containing the stage tier/budget setters. Stages retain their
+        Premium/null defaults, which stage placement reads instead of the owner.
+Impact: actual client SLA and tier do not govern stage urgency/fairness; default
+        urgency can force unnecessary cold loads and undermine H2D policy.
+Fix direction: propagate scheduling metadata centrally during DAG admission,
+               using a consistent owner snapshot for every job kind.
+
+F050 — HIGH — Reordered events for the same attempt undo terminal delivery
+Status: CONFIRMED / SOURCE
+Evidence: src/work_queue.cpp:99–110,405–412;
+          src/http_server.cpp:6562–6603.
+Trigger: after submit installs the Job and unlocks, a driver tick finishes/fails
+         it before submit publishes JobSubmitted; likewise cancellation can
+         occur between on_job_started's identity check and event publication.
+Defect: HTTP handlers check attempt identity but accept obsolete lifecycle
+        transitions for that same attempt. A late JobSubmitted clears its
+        terminal outbox and broadcasts queued; late starts restore GPU routing.
+Impact: terminal retry delivery can be lost and clients see regressed state.
+        Per-ID serialization and cross-attempt fencing do not order publication.
+Fix direction: order/version lifecycle transitions and reject obsolete states;
+               remove delayed outbox clearing already performed at admission.
+
+F051 — HIGH — A stale FillPlan can overwrite a newer pinned slot occupant
+Status: CONFIRMED / SOURCE
+Evidence: include/foxburrow/cuda_arena.hpp:980–988;
+          src/cuda_arena.cpp:774–783,1607–1663;
+          include/foxburrow/module_load.hpp:143–173.
+Trigger: A and B plan the same vacant compatible slot; A commits and completes
+         its fill, then becomes pinned/active before B commits its older plan.
+Defect: FillPlan has no reservation/generation. commit_fill validates key/base
+        and current filling/vacancy state but not the planned occupant/version,
+        pins or freshness. Once A leaves the CPU fill bracket, B's stale plan
+        passes and begins a replacement without an eviction obligation for A.
+Impact: B overwrites weights while A can be forwarding. The simultaneous-fill
+        guard does not protect against delayed plans after another fill ends.
+Fix direction: reserve ownership at planning or validate a generation/tenant
+               token atomically at commit, including current pins/freshness.
+
+F052 — HIGH — Arena fast paths can continue after device abandonment
+Status: CONFIRMED / SOURCE
+Evidence: src/cuda_arena.cpp:1445,1607,2654–2712,3272–3300,3318–3340,3364–3403;
+          src/main.cpp:538–550.
+Trigger: deallocation passes its abandoned_ precheck and pauses; dirty abandon
+         acquires the arena lock first, then the late free resumes.
+Defect: deallocate does not recheck after acquiring mu_. abandon retains stream
+        use records, so the late path can select the abandoned device and create/
+        record events. Allocation checks likewise precede its lock; ring/fill
+        mutation entry points lack a consistent abandonment guard.
+Impact: late operations can issue driver work against an abandoned context or
+        return dead slot/ring spans, defeating the required handled-dead path.
+Fix direction: validate abandonment under the mutation lock on every fast path;
+               disable fill routing and retire stream-use state atomically.
+
+F053 — HIGH — Capture entry does not exclude already admitted cuMem operations
+Status: CONFIRMED / SOURCE
+Evidence: src/vmm_space.cpp:3621–3632;
+          include/foxburrow/vmm_space.hpp:456–466,492–510;
+          PyTorch v2.13.0 CUDAGraph.cpp:134–145; WORKING_PLAN.txt section 2.8a.
+Trigger: another lane acquires a DriverClaim while capture depth is zero, then
+         capture begins before that claim's later map/unmap/access calls.
+Defect: capture_gate_enter increments the gate and only logs active driver
+        claims; an existing claim remains valid for its entire batch. Moreover,
+        the dependency invokes markCaptureBegin after cudaStreamBeginCapture.
+Impact: cuMem operations can overlap capture despite the explicit zero-overlap
+        design requirement, causing capture/driver failures under concurrency.
+Fix direction: acquire a real exclusive driver barrier before stream capture
+               starts, drain existing claims, and balance its release on every
+               exit. Logging the overlap is not an exclusion mechanism.
+
+Open question requiring caller confirmation
+==========================================
+F045 — Raw allocator interface routes arena pointers to the stock deallocator
+Status: CONTRACT GAP / CURRENT PRODUCTION CALLER NOT ESTABLISHED
+Evidence: src/cuda_allocator.cpp:380–387,786–790,924–925;
+          upstream c10/core/Allocator.h raw_allocate/raw_deallocate contract.
+The inherited raw_allocate dispatches through allocate, which may return an
+arena pointer, but raw_deleter returns the stock allocator's free function.
+getBaseAllocation also delegates unconditionally to stock. Direct use of this
+interface would violate ownership. No current inference call to the inherited
+raw allocation/free pair was established, so this is not counted as a confirmed
+reachable defect. Trace consumers and implement coherent adapter ownership
+before claiming the full allocator interface is supported.
+
+Dependency evidence
+===================
+Graph findings use the dependency version documented by this checkout and its
+tagged primary sources. Installed LibTorch implementation source was unavailable;
+this is source corroboration, not evidence from executing the installed binary.
+https://raw.githubusercontent.com/pytorch/pytorch/v2.13.0/aten/src/ATen/cuda/CUDAGraph.cpp
+https://raw.githubusercontent.com/pytorch/pytorch/v2.13.0/c10/cuda/CUDACachingAllocator.cpp
+https://raw.githubusercontent.com/pytorch/pytorch/v2.13.0/c10/core/Allocator.h
+HTTP F027 additionally uses the locally installed Boost 1.90 parser sources.
+
+Coverage and limits
+===================
+Source pass completed: original finding closure and incoming history; build,
+configuration and installation contracts; Job/WorkQueue ownership, retention and
+events; scheduler placement, fusion, pooled/tail dispatch and runner recovery;
+stage transfer ownership and shutdown; HTTP/WS parsing, buffering and delivery;
+registry classification, relocation, hashing and fingerprint persistence; cache
+identity, host reservations, device-copy publication, LoRA composition and H2D;
+allocator routing, streams/events, slots/rings, VMM reuse, graph capture, residency
+and device abandonment. Distinct-model ring sharing received an independent
+caller-path review. No additional StageBus transfer defect was confirmed in the
+examined ownership/rollback paths.
+Still outside a complete proof: every API route/parameter, all third-party code,
+every family-specific numerical kernel and quantization equation, dependency ABI,
+hardware/driver behavior and real capacity/performance. Historical plans include
+superseded claims; absent EXPECTATIONS.md/PLAN.md references cannot supply a
+current specification. The ledger establishes source failure paths, not an
+exhaustive defect inventory, a build result or runtime/numerical correctness.

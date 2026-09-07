@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 18 confirmed source findings remain, plus 1 open question.
+Ledger: 17 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -103,20 +103,6 @@ Impact: event processing can invalidate capture or fail to establish ordinary
 Fix direction: explicitly defer capture-sensitive event insertion, queries,
                and reclamation until safe post-capture processing; maintain
                ownership meanwhile. See dependency evidence below.
-
-F028 — HIGH — WebSocket output has no byte budget or stalled-write deadline
-Status: CONFIRMED / SOURCE
-Evidence: src/http_server.cpp:562–577,678–741,1397–1414.
-Trigger: a subscribed client keeps its connection open but stops reading while
-         large image/video results continue to arrive.
-Defect: result payloads are copied into an outbound queue bounded only by about
-        1,024 frames. async_write has no operation deadline. Backlog closure
-        waits for the in-flight write and queue drain instead of aborting it.
-Impact: one session can retain many large result bodies and their active write
-        indefinitely; multiple slow sessions multiply host-memory pressure.
-Fix direction: account queued plus active bytes, enforce a result-size policy,
-               and cancel stalled writes/close without draining an over-budget
-               queue. Preserve control/binary pairing and replay semantics.
 
 F029 — HIGH — Approximate fingerprints authorize reuse of different weights
 Status: CONFIRMED / SOURCE

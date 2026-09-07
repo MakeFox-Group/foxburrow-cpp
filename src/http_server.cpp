@@ -42,6 +42,7 @@
 #include "foxburrow/socket_deadline.hpp"
 #include <boost/asio/executor_work_guard.hpp>
 #include "foxburrow/inbound_frame_budget.hpp"
+#include "foxburrow/outbound_frame_budget.hpp"
 #include "foxburrow/delivery_token.hpp"
 #include <array>
 #include <openssl/rand.h>
@@ -546,7 +547,8 @@ public:
           dispatcher_(dispatcher),
           events_(events),
           io_strand_(asio::make_strand(ws_.get_executor())),
-          work_strand_(std::move(work_exec)) {}
+          work_strand_(std::move(work_exec)),
+          write_timer_(io_strand_) {}
 
     std::uint64_t session_id() const { return session_id_; }
 
@@ -566,24 +568,31 @@ public:
     // the attachment size, then expects the very next binary frame). The per-session
     // mutex + the single FIFO write pump keep the pair contiguous + in order.
     void push_text_then_binary(std::string text, std::string bin) {
-        bool kick = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (closing_) return;
-            if (outbound_.size() > 1022) {   // leave room for the pair
-                spdlog::warn("ws: session {} backlog at cap, closing", session_id_);
+            const auto limit = foxburrow::OutboundFrameBudget::max_bytes;
+            if (text.size() > limit || bin.size() > limit - text.size()
+                || !outbound_budget_.acquire(2, text.size() + bin.size())) {
+                spdlog::warn("ws: session {} output budget exceeded, closing", session_id_);
                 closing_ = true;
             } else {
-                outbound_.push_back(OutboundFrame{false, std::move(text)});
-                outbound_.push_back(OutboundFrame{true,  std::move(bin)});
-                kick = true;
+                const auto bytes = text.size() + bin.size();
+                const auto before = outbound_.size();
+                try {
+                    outbound_.push_back(OutboundFrame{false, std::move(text)});
+                    outbound_.push_back(OutboundFrame{true, std::move(bin)});
+                } catch (...) {
+                    while (outbound_.size() > before) outbound_.pop_back();
+                    outbound_budget_.release(2, bytes);
+                    closing_ = true;
+                }
             }
         }
-        if (kick) kick_writer();
+        kick_writer();
     }
 
-    // Request a graceful close (e.g. broadcaster backlog): the write pump drains
-    // the queue then tears the session down.
+    // Abort pending output; retained job results remain available for recovery.
     void mark_closing() {
         { std::lock_guard<std::mutex> lk(mu_); closing_ = true; }
         kick_writer();
@@ -682,48 +691,88 @@ private:
 
     // ---- write pump (runs on io_strand_) ----
     void push_frame(bool binary, std::string data) {
-        bool kick = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (closing_) return;
-            if (outbound_.size() > 1024) {
-                spdlog::warn("ws: session {} backlog > 1024 frames, closing", session_id_);
+            const auto bytes = data.size();
+            if (!outbound_budget_.acquire(1, bytes)) {
+                spdlog::warn("ws: session {} output budget exceeded, closing", session_id_);
                 closing_ = true;
             } else {
-                outbound_.push_back(OutboundFrame{binary, std::move(data)});
-                kick = true;
+                try {
+                    outbound_.push_back(OutboundFrame{binary, std::move(data)});
+                } catch (...) {
+                    outbound_budget_.release(1, bytes);
+                    closing_ = true;
+                }
             }
         }
-        if (kick) kick_writer();
+        kick_writer();
     }
     void kick_writer() {
         asio::post(io_strand_, [self = shared_from_this()]{ self->maybe_write(); });
     }
     void maybe_write() {   // io_strand_
-        if (writing_ || closed_) return;
+        if (closed_) return;
         bool have = false;
+        bool close = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!outbound_.empty()) {
+            close = closing_;
+            if (!close && !writing_ && !outbound_.empty()) {
                 writing_frame_ = std::move(outbound_.front());
                 outbound_.pop_front();
                 writing_ = have = true;
             }
         }
+        if (close) { finish_close(); return; }
         if (have) {
             ws_.binary(writing_frame_.binary);
-            // writing_frame_ is a member → its buffer outlives the async_write.
-            ws_.async_write(asio::buffer(writing_frame_.data), asio::bind_executor(io_strand_,
-                [self = shared_from_this()](beast::error_code ec, std::size_t) { self->on_write(ec); }));
+            writing_offset_ = 0;
+            write_chunk();
+        }
+    }
+
+    void release_writing_frame() {
+        std::lock_guard<std::mutex> lk(mu_);
+        outbound_budget_.release(1, writing_frame_.data.size());
+        writing_frame_ = {};
+        writing_ = false;
+    }
+
+    void write_chunk() { // io_strand_; one logical message stays contiguous
+        constexpr std::size_t chunk_bytes = 64 * 1024;
+        const auto remaining = writing_frame_.data.size() - writing_offset_;
+        const auto bytes = std::min(remaining, chunk_bytes);
+        const auto generation = ++write_generation_;
+        try {
+            write_timer_.expires_after(std::chrono::seconds(30));
+            write_timer_.async_wait([weak = weak_from_this(), generation](beast::error_code ec) {
+                if (auto self = weak.lock(); !ec && self && !self->closed_
+                    && self->writing_ && self->write_generation_ == generation)
+                    self->do_close(asio::error::timed_out);
+            });
+            ws_.async_write_some(bytes == remaining,
+                asio::buffer(writing_frame_.data.data() + writing_offset_, bytes),
+                asio::bind_executor(io_strand_,
+                    [self = shared_from_this()](beast::error_code ec, std::size_t written) {
+                        self->on_write(ec, written);
+                    }));
+        } catch (...) {
+            ++write_generation_;
+            release_writing_frame(); // initiation failed; no operation owns the buffer
+            do_close(asio::error::operation_aborted);
+        }
+    }
+
+    void on_write(beast::error_code ec, std::size_t written) { // io_strand_
+        ++write_generation_;
+        writing_offset_ += written;
+        if (!ec && !closed_ && writing_offset_ < writing_frame_.data.size()) {
+            write_chunk();
             return;
         }
-        // Queue drained. If a close was requested, finish the teardown now.
-        bool want_close;
-        { std::lock_guard<std::mutex> lk(mu_); want_close = closing_; }
-        if (want_close) finish_close();
-    }
-    void on_write(beast::error_code ec) {   // io_strand_
-        writing_ = false;
+        release_writing_frame();
         if (ec) { do_close(ec); return; }
         maybe_write();
     }
@@ -733,9 +782,7 @@ private:
         { std::lock_guard<std::mutex> lk(mu_); closing_ = true; }
         if (ec && ec != websocket::error::closed && ec != asio::error::operation_aborted)
             spdlog::debug("ws session {} closing: {}", session_id_, ec.message());
-        // Let any in-flight write finish (on_write -> maybe_write -> finish_close once
-        // the queue drains); otherwise finish immediately.
-        if (!writing_) finish_close();
+        finish_close(); // cancel stalled writes; their callbacks still own the active buffer
     }
     void finish_close();   // defined out-of-line (needs the complete WSManager)
 
@@ -745,10 +792,14 @@ private:
     EventBus&   events_;
     asio::any_io_executor io_strand_;   // holds make_strand(io-ctx exec)
     asio::any_io_executor work_strand_; // holds make_strand(handler-pool exec)
+    asio::steady_timer write_timer_;
     beast::flat_buffer rb_;
     mutable std::mutex mu_;
     std::deque<OutboundFrame> outbound_;
     OutboundFrame writing_frame_{};
+    foxburrow::OutboundFrameBudget outbound_budget_;
+    std::size_t writing_offset_ = 0;
+    std::uint64_t write_generation_ = 0;
     foxburrow::InboundFrameBudget inbound_budget_;
     bool read_pending_ = false; // io_strand_-local
     bool writing_ = false;   // io_strand_-local
@@ -1401,6 +1452,13 @@ void ws_push_result_ready(WSSession& session,
     }
     meta["ok"] = true;
 
+    // Refuse an oversized transport payload before copying the retained result.
+    // Its exact result token/REST endpoint remain available until acknowledgement.
+    if (j->result_meta().size > foxburrow::OutboundFrameBudget::max_bytes) {
+        spdlog::warn("ws: job {} result exceeds the 512 MiB output budget", job_id);
+        session.mark_closing();
+        return;
+    }
     const auto& rr = j->result();
     meta["result_token"] = foxburrow::delivery_token(ws_instance_id() + ":result", rr.revision);
     if (rr.content_type == "application/json") {
@@ -4362,9 +4420,12 @@ void WSSession::handle_frame(InFrame f) {
 void WSSession::finish_close() {
     if (closed_) return;
     closed_ = true;
+    ++write_generation_;
     {
         std::lock_guard<std::mutex> lk(mu_);
         closing_ = true;
+        for (const auto& frame : outbound_)
+            outbound_budget_.release(1, frame.data.size());
         outbound_.clear();
         pending_submit_.reset();
     }

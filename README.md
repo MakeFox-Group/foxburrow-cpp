@@ -415,7 +415,9 @@ with their repair commits; earlier evidence remains in Git history. The
 `a741262` and makefoxbot `80fb5721` and found six regressions or integration
 gaps: VLM reload sources, registry name collisions, malformed fingerprint
 recovery, LoRA admission/residency identity, and two large-result delivery
-failures. Those findings remain open; this re-audit changed documentation only.
+failures. All six have now been repaired and removed from the open ledger.
+The report preserves the original failure traces and records the repairs and
+their source review, including registry promotion and fused-job follow-ups.
 The [HTML manual](docs/html/index.html) describes mechanisms and known limits
 without claiming build or runtime correctness.
 

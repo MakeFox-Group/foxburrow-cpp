@@ -278,6 +278,10 @@ Resolution: ModelSource now consumes the shared permanent versioned header cache
             File stamps include device/inode/size/mtime/ctime; replacements
             invalidate lookup while existing referenced snapshots stay alive.
             Excluded LoRAs reuse source-local versions without global retention.
+            A missing captured path (ENOENT) may reuse its latest held metadata
+            for resident sizing; absent snapshots and other filesystem errors
+            still fail. Recreated paths resume version invalidation. Disk data
+            reads still open the captured path and propagate errors.
             Final snapshot-lifetime adjustment is source-reviewed only.
 Evidence: src/main.cpp:1041-1043; src/header_cache.cpp:62-112;
           include/foxburrow/model_source.hpp:101; repository-wide caller search.

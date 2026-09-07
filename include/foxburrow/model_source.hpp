@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -35,7 +36,9 @@ namespace foxburrow {
 // about it keeps a data section resident.
 //
 // The header is fetched lazily and cached, so a source that is only ever
-// compared or logged never touches the disk at all.
+// compared or logged never touches the disk at all. Once captured, metadata
+// remains usable for resident weights if the path disappears (ENOENT). Other
+// filesystem errors still fail, and an existing replacement refreshes metadata.
 class ModelSource {
 public:
     ModelSource() = default;
@@ -86,7 +89,8 @@ public:
     // module, a closure, or a Bundle: that is the retention this class exists
     // to end. If the read cannot fit in RAM the daemon evicts host masters to
     // make room (safetensors.cpp), because a model that cannot be loaded is a
-    // burrow that cannot work.
+    // burrow that cannot work. This always opens the captured path and
+    // propagates read errors, even if metadata survives a move or deletion.
     std::shared_ptr<SafetensorsFile> read() const {
         return SafetensorsFile::open(path_);
     }
@@ -104,8 +108,18 @@ private:
     std::shared_ptr<const SafetensorsFile> hdr() const {
         std::lock_guard<std::mutex> lk(cell_->mu);
         for (int attempt = 0; attempt < 3; ++attempt) {
-            const auto before = FileVersion::read(path_);
-            if (!before) throw std::runtime_error("cannot read model header: " + path_.string());
+            std::error_code error;
+            const auto before = FileVersion::read(path_, error);
+            if (!before) {
+                // A moved/deleted path does not invalidate captured geometry
+                // needed to size already-resident weights. Keep the version:
+                // if this path reappears, normal invalidation resumes below.
+                if (error == std::errc::no_such_file_or_directory &&
+                    !cell_->snapshots.empty())
+                    return cell_->snapshots.back();
+                throw std::runtime_error("cannot read model header: " +
+                                         path_.string() + ": " + error.message());
+            }
             // Excluded LoRA headers live only in the source value. Reuse that
             // hold while unchanged instead of parsing/appending on every get().
             if (!cell_->snapshots.empty() && cell_->version == before)

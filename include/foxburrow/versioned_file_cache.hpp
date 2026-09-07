@@ -2,12 +2,14 @@
 
 #include <sys/stat.h>
 
+#include <cerrno>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -22,10 +24,26 @@ struct FileVersion {
     timespec modified;
     timespec changed;
 
-    static std::optional<FileVersion> read(const std::filesystem::path& path) {
+    // Preserve stat failures so callers can distinguish a missing captured
+    // path from permission/I/O errors. Non-regular paths are invalid sources.
+    static std::optional<FileVersion> read(const std::filesystem::path& path,
+                                           std::error_code& error) {
         struct stat s{};
-        if (::stat(path.c_str(), &s) != 0 || !S_ISREG(s.st_mode)) return std::nullopt;
+        if (::stat(path.c_str(), &s) != 0) {
+            const int failure = errno;
+            error.assign(failure, std::generic_category());
+            return std::nullopt;
+        }
+        if (!S_ISREG(s.st_mode)) {
+            error = std::make_error_code(std::errc::invalid_argument);
+            return std::nullopt;
+        }
+        error.clear();
         return FileVersion{s.st_dev, s.st_ino, s.st_size, s.st_mtim, s.st_ctim};
+    }
+    static std::optional<FileVersion> read(const std::filesystem::path& path) {
+        std::error_code error;
+        return read(path, error);
     }
     friend bool operator==(const FileVersion& a, const FileVersion& b) {
         return a.device == b.device && a.inode == b.inode && a.size == b.size &&

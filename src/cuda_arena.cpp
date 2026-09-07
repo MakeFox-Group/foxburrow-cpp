@@ -652,10 +652,17 @@ Arena::LayoutView Arena::layout_view() const {
     {
         const std::size_t eff =
             st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
+        // Lockstep with admissible_bytes(): the same base, the same vacant
+        // term (only what is STILL BACKED — the phantom-credit fix), and the
+        // same idle credit. This row is what the [fb-oom] line prints as
+        // `admissible=`, so a mirror that drifts here does not merely mislead
+        // a dashboard, it makes the instrument disagree with the allocator
+        // that refused the ask -- which is how the lactose refusals read as
+        // inexplicable for eighteen hours.
+        const std::size_t idle_lv =
+            st.committed_idle > st.idle_fenced ? st.committed_idle - st.idle_fenced : 0;
         v.admissible = (eff > st.va_live ? eff - st.va_live : 0)
-                     + std::min(vacant_bytes_, st.vacant_backed);
-                       // vacant spans: only what is STILL BACKED (lockstep
-                       // with admissible_bytes — the phantom-credit fix)
+                     + std::max(std::min(vacant_bytes_, st.vacant_backed), idle_lv);
     }
     v.pending_free = pending_bytes_;
     v.poisoned     = poisoned_bytes_ + st.quarantined;
@@ -2469,8 +2476,11 @@ std::size_t Arena::would_need(std::size_t bytes) const noexcept {
     const VmmSpace::Stats st = space_.stats();
     const std::size_t effwn =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
+    const std::size_t idle_wn =
+        st.committed_idle > st.idle_fenced ? st.committed_idle - st.idle_fenced : 0;
     const std::size_t have = (effwn > st.va_live ? effwn - st.va_live : 0)
-                           + std::min(vacant_bytes_, st.vacant_backed);
+                           + std::max(std::min(vacant_bytes_, st.vacant_backed),
+                                      idle_wn);
                                               // lockstep with admissible_bytes
                                               // (squeeze + phantom-credit
                                               // derivation both included, and
@@ -3469,7 +3479,14 @@ std::size_t Arena::admissible_from(const VmmSpace::Stats& st) const noexcept {
     const std::size_t eff_af =
         st.budget > st.budget_squeeze ? st.budget - st.budget_squeeze : 0;
     const std::size_t base_af = eff_af > st.va_live ? eff_af - st.va_live : 0;
-    return base_af + std::min(vacant_bytes_, st.vacant_backed);
+    // Lockstep with admissible_bytes(), including the idle credit — the whole
+    // point of this overload is that it answers the SAME question from a
+    // caller-supplied snapshot. A mirror that drifts is how admission and
+    // allocation come to disagree, which is the class these three sites exist
+    // to prevent.
+    const std::size_t idle_af =
+        st.committed_idle > st.idle_fenced ? st.committed_idle - st.idle_fenced : 0;
+    return base_af + std::max(std::min(vacant_bytes_, st.vacant_backed), idle_af);
 }
 
 std::size_t Arena::admissible_bytes() const noexcept {
@@ -3560,7 +3577,52 @@ std::size_t Arena::admissible_bytes() const noexcept {
     // [fb-oom] instrument shows fence-blocked idle is what refuses asks, the
     // correction belongs in alloc()'s ladder, which consults neither of
     // these. Never here.
-    return base + std::min(vacant_bytes_, st.vacant_backed);
+    //
+    // IDLE COMMITTED GRANULES ARE CREDIT, and leaving them out is what made a
+    // half-empty card refuse work.
+    //
+    // base goes to zero the moment va_live exceeds the budget, which is not a
+    // pathology here -- VA is deliberately over-reserved, so on a busy card it
+    // is the NORMAL state. Once base is 0 the only credit left was
+    // vacant_backed, which counts vacated SLOT spans alone. Everything else
+    // that is mapped, unreferenced and immediately harvestable counted for
+    // nothing.
+    //
+    // Measured on lactose 2026-09-06 17:22:18, dev 0: a 1,272 MiB transient
+    // REFUSED while the same [fb-oom] line printed idle=9594 MiB,
+    // servable_now=10724 MiB, fenced=0 MiB, vacant_backed=0 MiB,
+    // admissible=0 MiB. Nine and a half gigabytes sitting mapped and idle,
+    // nothing fenced, and the card said it had nothing. Seventeen LTX DiT
+    // stages died that way in eighteen hours, each one torching the card
+    // first, and five jobs exhausted their re-queue budget and bounced.
+    //
+    // This is the term the note above says nothing in the tree answers --
+    // "bytes a harvest can take right now" as opposed to "bytes eviction can
+    // create" -- and the instrument it asks for is what produced the numbers
+    // in the paragraph above.
+    //
+    // WHY THIS IS NOT THE D1 PHANTOM CREDIT, which is the obvious objection.
+    // D1 credited vacant_bytes_: an ARENA-side counter that was incremented
+    // at vacate and never decremented when the space harvested the backing
+    // out from under it, so it drifted into a 46x over-report of memory that
+    // did not exist. This credits a figure the SPACE computes live under its
+    // own lock, from the granule map, at the moment of the call, and then
+    // subtracts the fenced subset -- so it can never name a granule a harvest
+    // would refuse. It is the same rule the vacant term was repaired with
+    // ("credit only what the space says is STILL RECLAIMABLE"), applied to
+    // the larger set that rule was never extended to.
+    //
+    // max(), not sum: a vacated slot span is itself mapped and unreferenced,
+    // so vacant_backed is a SUBSET of committed_idle and adding the two would
+    // count that backing twice -- the precise error D1 was.
+    //
+    // Direction of risk is toward FEWER evictions, not more. This function is
+    // make_room's break test, so a larger answer makes the break fire sooner;
+    // the failure it guards against (the 5090 eight-evictions bug) was the
+    // ladder running too long, never too short.
+    const std::size_t idle_credit =
+        st.committed_idle > st.idle_fenced ? st.committed_idle - st.idle_fenced : 0;
+    return base + std::max(std::min(vacant_bytes_, st.vacant_backed), idle_credit);
 }
 
 std::size_t Arena::max_contiguous_bytes() const noexcept {

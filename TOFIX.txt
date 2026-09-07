@@ -1,436 +1,172 @@
-FOXBURROW AUDIT — FINDINGS AND COVERAGE
-Started: 2026-09-06
-Baseline: 033f22d (daemon source through 29041cf)
-Client baseline: makefoxbot 4afc5a49
-Status: F001–F018 implemented; final integration reviewed from source only.
-        Broader audit coverage remains IN PROGRESS, not a clean bill of health.
-Scope: design, implementation, failure handling, performance/H2D, interfaces,
-       configuration, build/install, diagnostics, tests, and documentation.
-Original audit constraint: source changes were excluded.
-Remediation authorized 2026-09-06: fix all findings, validate, commit and push.
+FOXBURROW — OPEN AUDIT FINDINGS
+Audit date: 2026-09-07
+Source baseline: e778d93 (foxburrow main)
+Integration reference: makefoxbot 73f012a6
+Status: extensive source audit IN PROGRESS; this file contains open work only.
 
-Reading guide
--------------
-CONFIRMED / SOURCE: the trigger and failing path are visible in current code.
-CONFIRMED / PROBE: a controlled isolated reproduction also demonstrated it.
-OPEN QUESTION: not yet a defect; needs a caller trace or runtime evidence.
-HIGH: can lose work/data, break deployment, or make validation falsely pass.
-MEDIUM: materially incorrect behavior, avoidable cost, or maintainability risk.
-LOW: localized clarity or ergonomics issue.
-Line references refer to the baseline above; symbols remain useful after edits.
-Each FIXED or IMPLEMENTED entry records its implementation and review below;
-original evidence and proposed checks remain for historical context.
-Current validation constraint: source review and mental job-path simulation
-only. No further builds, tests, probes or live jobs after the user correction.
-Earlier completed checks are historical evidence, not validation of later edits.
+Scope and evidence
+------------------
+Read code, current call sites, design documents and repository history; trace
+jobs and concurrent interleavings mentally. No builds, tests, probes, live
+jobs, service changes or implementation edits are part of this audit.
+CONFIRMED / SOURCE means the failing path is visible in code, not reproduced.
+HIGH: incorrect output, unsafe memory reuse, lost work or serious availability.
+MEDIUM: incorrect policy, avoidable resource cost or significant maintenance risk.
+Line references refer to the source baseline above. Finding IDs are stable.
+Reducing unnecessary weight H2D is a core requirement; a host-cache hit alone
+is not evidence that device transfers were avoided.
 
-Confirmed findings
-==================
+Corrected original entries removed
+----------------------------------
+F002–F016 and F018 were re-read against their original failing paths and removed
+from the active ledger. This is source-level closure, not runtime validation.
+F001 is reopened for the incoming warning exemptions. F017 remains open for
+the registry parser that bypasses the repaired safetensors metadata reader.
+The old evidence and remediation record remain in Git history at a99289b.
+New findings below describe separate defects rather than relabeling corrected
+atomic-callback, timestamp, HTTP-deadline or exact-acknowledgement fixes.
 
-F001 — MEDIUM — The default build does not enforce warnings as errors
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Shared C++/CUDA/CMake warning-as-error policy covers all targets; removed
-            vendored SYSTEM hiding, fixed stb unused buffer at source, and
-            modernized CUTLASS header fetching. Final policy is source-reviewed
-            only; a complete warning-free daemon build is NOT established.
-Evidence: CMakeLists.txt:448-452, 490-491, 522-523 and other diagnostic targets;
-          src/sage/sage3/CMakeLists.txt:38-46.
-Trigger: build the repository with its default CMake options.
-Defect: warning flags apply only to GNU C++ compilations. No -Werror or
-        COMPILE_WARNING_AS_ERROR policy is set; CUDA and other C++ compilers
-        do not receive an equivalent policy. third_party is explicitly marked
-        SYSTEM to hide warnings. This conflicts with workspace build policy.
-Impact: a green build is not evidence of a warning-free build, and warning
-        regressions can ship. No actual compiler warning is asserted here.
-Fix direction: establish target-wide warning/error policies for supported
-               compilers and fix warning sources rather than suppress them.
-Validation: introduce a temporary warning in each compiler path; every build
-            must fail. Remove the temporary changes after the check.
+Open findings
+=============
 
-F002 — HIGH — Root staging installs modify the real host
-Status: FIXED / HOST TESTS
-Resolution: DESTDIR exits before host probes/mutations and stages the optional unit under
-            DESTDIR. Live installs check required commands and allow an explicit
-            systemd opt-out. tests/test_install_and_audit.py passed.
-Evidence: cmake/post_install.cmake.in:12-18, 22-31, 46-49.
-Trigger: run a DESTDIR staging/package install as root.
-Defect: DESTDIR is applied to FB_PREFIX but not to account creation or the
-        absolute /etc/systemd/system/foxburrow.service destination. The only
-        guard checks uid. It also calls the host's systemctl daemon-reload.
-Impact: preparing a package can create host accounts and replace the active
-        host's unit with a unit for the build's configured prefix.
-Fix direction: distinguish staging from live installation; stage the unit
-               inside the destination and reserve account/systemd mutations
-               for explicit live-install handling.
-Validation: exercise a root staging install in a disposable environment and
-            assert no files/accounts outside DESTDIR change. Not run here.
+F001 — MEDIUM — Vendored warning exemptions violate the build contract
+Status: CONFIRMED / SOURCE — regression in e778d93
+Evidence: CMakeLists.txt:459–468; src/sage/sage3/CMakeLists.txt:8–23,65–77;
+          cmake/Warnings.cmake:1–17; workspace AGENTS.md Build quality.
+Trigger: configure/build the current default targets.
+Defect: third_party is SYSTEM; Sage3 clears inherited compile options,
+        disables COMPILE_WARNING_AS_ERROR and suppresses diagnostic 3357.
+        The workspace explicitly forbids suppression and broad exemptions;
+        it grants no vendored-code exception. The shared policy still says
+        not to downgrade vendored directories, contradicting the overrides.
+Impact: diagnostics can pass or disappear in an enabled CUDA target and its
+        dependencies. The incoming build success does not satisfy this policy.
+Fix direction: resolve source/language-version warnings at their origin and
+               restore the shared policy at every target boundary.
 
-F003 — MEDIUM — INI boolean and integer parsing accepts malformed values
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Explicit boolean vocabulary and complete integer consumption now apply
-            to all INI scalar helper paths, with section/key/value in errors.
-            CPU parser is separate from registry/CUDA adapters. Earlier scalar
-            checks passed; final integration is source-reviewed only.
-Evidence: src/config.cpp:634-640, 744-751, 764-770.
-Trigger: a typo such as fp8 = tru or size_gib = 32garbage.
-Defect: every non-truthy string becomes false; stoi accepts a valid numeric
-        prefix without checking that the whole input was consumed.
-Impact: configuration mistakes silently change precision, feature switches,
-        capacity, or scheduling instead of producing a named error.
-Probe: extracted the current functions into a temporary C++20 program,
-       compiled with -Wall -Wextra -Werror. Results:
-         parse_bool("tru") = false
-         parse_int("32garbage") = 32
-Fix direction: accept an explicit true/false vocabulary; require complete
-               integer parsing and report section/key/value on rejection.
-Validation: invalid spelling, suffixes, empty values, overflow, valid aliases.
+F017 — HIGH — Registry discovery bypasses bounded safetensors metadata parsing
+Status: CONFIRMED / SOURCE — incomplete original remediation
+Evidence: src/model_registry.cpp:112–127,1775–1778;
+          include/foxburrow/safetensors_metadata.hpp.
+Trigger: discovery encounters a truncated file declaring a 256 MiB header,
+         or a structurally dense header accepted by the registry's own reader.
+Defect: read_safetensors_header allocates the declared length before checking
+        actual file extent, then builds a JSON DOM without the shared depth,
+        tensor-count/event or 100 MB header limits. SafetensorsFile's repaired
+        parser is not used by this classification path.
+Impact: discovery can allocate hundreds of MiB per worker for tiny invalid
+        files, or build oversized metadata before runtime validation occurs.
+Fix direction: use one bounded metadata/exact-read interface for classification
+               and loading, validating file extent before buffer allocation.
 
-F004 — MEDIUM — Non-finite INI floating-point values reach runtime policy
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Reject non-finite scalars centrally, enforce numeric ranges/relationships,
-            and evaluate exceptional LTX sigma shifts without inf/inf. Manual
-            ladder and ordinary arithmetic retained. Final numeric edits untested.
-Evidence: src/config.cpp:647-658, 1258-1260; src/main.cpp:1079-1081;
-          src/ltx_pipeline.cpp:168-203, 1898-1900.
-Trigger: e.g. [ltx] sched_base_shift = nan with a non-manual sigma ladder.
-Defect: stod accepts nan/inf; the parser checks consumption but not finiteness.
-        LTX scheduler values are copied to runtime tuning without validation
-        and enter the sigma construction arithmetic.
-Impact: invalid policy can produce non-finite sampling values instead of
-        being rejected at configuration time. Generated-output impact has
-        not been exercised on a GPU in this audit.
-Probe: both parse_double("sched_base_shift", "nan") and the "inf" variant
-       returned non-finite values without throwing.
-Fix direction: reject non-finite values centrally, then validate each knob's
-               legitimate range and relationships.
-Validation: NaN, infinities, overflow, and boundary tests through full config.
+F019 — HIGH — Missing retirement fences are treated as completed GPU use
+Status: CONFIRMED / SOURCE
+Evidence: src/cuda_arena.cpp:3383–3408,3417; ring retirement:1519–1545.
+Trigger: a tensor/ring is retired while another stream still uses it, and
+         selecting the device or creating/recording one required event fails.
+Defect: deallocate skips failed event creation/recording, counts only successful
+        fences, and immediately releases when the count is zero. Ring release
+        also proceeds after incomplete vacate-event recording and drops its
+        owner record. A missing proof of completion is treated as no reader.
+Impact: address reuse or physical reclamation can race outstanding device work,
+        causing torn weights, corruption or illegal memory access.
+Fix direction: fail closed on any missing required fence; preserve a durable
+               quarantined retirement record until proof or device abandonment.
 
-F005 — HIGH — Audit runner reports success when a test crashes
-Status: FIXED / HOST TESTS
-Resolution: Unexpected child exits fail aggregation; incomplete verification remains
-            nonzero, including an empty selection. 43 isolated exit combinations
-            passed in tests/test_install_and_audit.py.
-Evidence: scripts/audit/run_audit.sh:77-91.
-Trigger: any child test exits with 127 (missing command), 139 (segfault), or
-         another unexpected nonzero status while no other child returns 1.
-Defect: the summary prints ERROR-N, but the aggregate fails only for rc == 1.
-Impact: automation can treat broken or unexecuted validation as a green run.
-Probe: copied the unchanged runner to a temporary directory, supplied one
-       test_1_1_error.sh whose body was "exit 127". Summary: ERROR-127;
-       runner exit code: 0. No daemon or repository test was executed.
-Fix direction: unexpected exits must fail; represent intentionally skipped
-               and partial checks separately from successful verification.
-Validation: aggregate statuses for 0, 1, 2, 3, 127, 139 and mixed runs.
+F020 — HIGH — A successful sibling event can release a poisoned deferred block
+Status: CONFIRMED / SOURCE
+Evidence: src/cuda_arena.cpp:3198–3236; cuda_arena.hpp PendingBlock.
+Trigger: a block has two pending stream events; the first errors and the
+         remaining event later reports success.
+Defect: the error path decrements event_count but stores no sticky poison state
+        when another event remains. The final success decrements to zero and
+        calls release_immediate_locked_, despite the earlier QUARANTINED log.
+Impact: a block with unproven completion returns to reuse; behavior depends
+        on which event is processed last.
+Fix direction: quarantine on the first failed fence or retain a sticky failed
+               state that every subsequent completion honors.
 
-F006 — MEDIUM — Installed configuration example fails current validation
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Example now has an active 32 GiB default catch-all, current tokenizer
-            paths, optional VAE override, and no removed Wan/UMT5 guidance.
-            Budget is explicitly operator-sized; earlier parser/example check
-            passed before the no-testing instruction.
-Evidence: conf/foxburrow.ini.example:124-140, 770-777;
-          src/config.cpp:881-946, 1360-1365; CMakeLists.txt:763.
-Trigger: follow the example's copy/edit instructions, enable the server and
-         GPUs, and configure model paths without adding a new cache section.
-Defect: every [cache-N] definition is commented out, while the parser requires
-        at least one pool. The example also retains the removed Wan family
-        and UMT5 guidance; uncommenting the illustrated ltx,wan pool fails.
-Impact: the shipped installation template is not a reliable starting point.
-        README now explains this, but the delivered template is still stale.
-Fix direction: replace retired material and provide a valid minimal pool with
-               explicit sizing guidance; validate the example mechanically.
-Validation: parse a fixture derived from the example with only documented
-            operator substitutions; check every described key against code.
+F021 — HIGH — Hasher liveness check is separate from Ready publication
+Status: CONFIRMED / SOURCE
+Evidence: src/model_registry.cpp:1928–1945,1952–1981;
+          removal/replacement:1064–1075,1119–1127.
+Trigger: hashing passes its liveness check; the watcher removes/replaces the
+         entry before the hasher reacquires the registry mutex to publish.
+Defect: publication does not recheck by_path_ ownership in its own critical
+        section and repopulates name/hash maps with the retired ModelEntry.
+Impact: removed paths or obsolete weights become discoverable again. A ghost
+        can persist because later deletion returns early when by_path_ misses.
+Fix direction: validate immutable work identity and publish all Ready indexes
+               in the same locked transaction; snapshot outgoing events there.
 
-F007 — MEDIUM — Post-install ignores account, ownership and reload failures
-Status: FIXED / HOST TESTS
-Resolution: Every required installer command and account probe is checked; failures
-            name the operation and abort. Disposable command-stub tests cover
-            id/getent/groupadd/useradd/chown/systemctl failure and success paths.
-Evidence: cmake/post_install.cmake.in:25, 30-31, 39, 42, 49-50.
-Trigger: groupadd/useradd/chown/systemctl returns nonzero during live install.
-Defect: execute_process results are not checked for these mutation commands;
-        the final success-style message does not depend on their success.
-Impact: installation can finish with an unusable service account, unwritable
-        runtime directories, or a stale systemd manager view.
-Fix direction: check every required step, stop on failure with the command and
-               reason, and separate supported non-systemd installs explicitly.
-Validation: inject a failing executable for each step in a disposable fixture.
+F022 — HIGH — Fingerprint log replay restores flags removed by replacement
+Status: CONFIRMED / SOURCE
+Evidence: src/fp_cache.cpp:52–60,108–133;
+          src/model_registry.cpp:1524,1557,1918–1922.
+Trigger: replace a v-prediction checkpoint with an epsilon checkpoint at the
+         same basename, let the new fingerprint be saved, then restart.
+Defect: put replaces the complete in-memory row, but load merges later log
+        rows into earlier extras. Writers omit false v_pred/ztsnr and absent
+        metadata, so old true flags survive beside the new size/mtime/hash.
+Impact: restart changes classification of unchanged replacement bytes; the
+        wrong prediction mode can produce incorrect output. Removed metadata
+        and other omitted extras can also survive.
+Fix direction: distinguish complete replacement records from explicit extra
+               patches; replay full records by replacement with safe migration.
 
-F008 — HIGH — Late atomic-job callbacks can finish a different attempt
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Immutable Job attempt IDs now guard atomic callbacks, stage ownership,
-            load events and HTTP delivery effects. Stage IDs include the attempt
-            namespace even after retention cleanup. Dispatcher holds and SDXL
-            contexts retain the original owner. Duplicate completion is a no-op.
-Evidence: src/work_queue.cpp:38-105, 686-738, 822-843;
-          src/gpu_runner.cpp:431-438, 1089, 1750, 1845.
-Trigger: cancel/fail an atomic job while its runner still holds it, submit a
-         fresh job with the same ID, then let the old runner finish or throw.
-Defect: submit permits replacement of terminal jobs. Atomic completion and
-        failure callbacks carry only the reusable ID; WorkQueue looks up the
-        current object without checking the original object or attempt epoch.
-Impact: old output can complete the new job, or an old failure can fail it.
-        Unique stage-generation IDs do not protect the atomic callback path.
-Fix direction: require immutable attempt identity at every completion/failure
-               boundary and reject callbacks for superseded attempts.
-Validation: barrier-controlled cancel, same-ID retry, late success and failure;
-            verify the replacement job remains untouched in both cases.
+F023 — HIGH — Move/sweep collision can erase an unchanged model name
+Status: CONFIRMED / SOURCE
+Evidence: src/model_registry.cpp:2076–2097,2101–2115; find_lora:2041–2046.
+Trigger: a directory reconcile discovers newdir/foo.safetensors and its entry
+         owns name foo before relocation of olddir/foo.safetensors is handled.
+Defect: relocation retires the destination duplicate and removes its name
+        index. It then rekeys the moving entry but only restores name indexes
+        when the basename changes. A directory-only move skips that repair.
+Impact: the moved file remains indexed by path/hash while name lookup fails;
+        an otherwise present LoRA/checkpoint becomes unavailable to requests.
+Fix direction: repair destination name ownership after duplicate retirement
+               even when the stem is unchanged; preserve unrelated incumbents.
 
-F009 — HIGH — Acknowledgements can erase a newer attempt's delivery state
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Result and terminal acknowledgements require exact delivery tokens scoped
-            to a 128-bit daemon instance identity. Cached result redelivery renews
-            its revision. makefoxbot captures tokens and compares deferred
-            terminal ownership under its mutation gate; REST deletion uses If-Match.
-Evidence: src/http_server.cpp:177-211, 3922-3937, 4129-4144;
-          src/work_queue.cpp:898-914.
-Trigger: an acknowledgement for an earlier attempt arrives after the same ID
-         has been reused and a new terminal record or result is stored.
-Defect: ack_terminals clears by ID alone despite terminal records containing
-        epoch fields. result_ack likewise releases the current ID's bytes
-        without matching the attempt, result version, or terminal state.
-Impact: a delayed/repeated acknowledgement can delete unacknowledged new
-        output or stop retransmission of its terminal notification.
-Fix direction: acknowledge an immutable attempt/result identity; clear only
-               an exact matching stored record. Update makefoxbot together.
-Validation: delayed and duplicated acknowledgements across same-ID retries,
-            reconnects, and out-of-order completion/acknowledgement processing.
+F024 — HIGH — Request floating-point parsing admits NaN and infinity
+Status: CONFIRMED / SOURCE
+Evidence: src/http_server.cpp:3033–3039,3440,3457–3465,3508–3509;
+          src/pipeline.cpp:2892–2894,3100,3416–3418.
+Trigger: submit an otherwise valid request with cfg=nan/inf, or enable hires
+         and supply hires_denoise=nan. WS string parameters use the same parser.
+Defect: guarded_stof/stod verify consumption but not finiteness. Range clamps
+        do not reject NaN. Values reach tensor guidance arithmetic and the
+        hires float-to-integer schedule-index conversion.
+Impact: accepted work can create non-finite predictions or undefined numeric
+        conversion instead of returning a named parameter error. The fixed
+        INI parser does not protect request parameters.
+Fix direction: reject non-finite request scalars at the shared parsing boundary
+               and validate each parameter's semantic range before admission.
 
-F010 — HIGH — Partial HTTP requests can exhaust the connection worker pool
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Composed socket operations now have real shutdown deadlines: 30 seconds
-            for headers, ordinary bodies, responses and upgrades; ten minutes
-            for streamed LoRA bodies. The I/O executor stays alive through HTTP
-            draining so active deadlines can interrupt partial operations.
-Evidence: src/http_server.cpp:4320-4400 (handle_one_request).
-Trigger: enough peers send the first byte of an incomplete header and stall;
-         incomplete ordinary request bodies provide another blocking path.
-Defect: poll bounds only the wait for initial readability. Synchronous
-        read_header/read then have no complete-operation deadline. Header
-        parsing precedes authentication. A size cap is not a time bound.
-Impact: all HTTP workers can remain occupied indefinitely, preventing new
-        requests and WebSocket upgrades. Existing WebSocket I/O is separate.
-Fix direction: enforce header/body/write deadlines that cancel the actual
-               operation; retain size limits and bounded connection admission.
-Validation: loopback peers stall after one byte, midway through headers and
-            bodies, and during response reads; healthy requests still progress.
+F027 — HIGH — Ordinary HTTP Content-Length bypasses the advertised 64 MiB cap
+Status: CONFIRMED / SOURCE
+Evidence: src/http_server.cpp:4386–4397,4434–4442,4489–4495;
+          installed Boost 1.90 beast/http/impl/basic_parser.ipp:
+          finish_header:425–445, body0:130–138, parse_body:532–545;
+          beast/http/string_body.hpp reader::init:97–108.
+Trigger: send a non-upload request declaring a Content-Length above 64 MiB
+         and at most 16 GiB, then supply body bytes.
+Defect: read_header accepts Content-Length against 16 GiB. Moving that parsed
+        state to string_body and lowering body_limit afterward does not rerun
+        the fixed-length check. string_body reserves the accepted length and
+        fixed-length body parsing never consults the new limit. Ordinary auth
+        is checked only after this body read.
+Impact: an unauthenticated peer can reserve/buffer far beyond 64 MiB per worker;
+        the new time deadline does not bound bytes sent within that interval.
+Fix direction: check the parsed Content-Length against the selected route's
+               limit before body-reader initialization; retain incremental
+               chunked limits and authenticate before accepting ordinary bodies.
 
-F011 — HIGH — WebSocket input buffering has no aggregate backpressure
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Each session reserves capacity before reading: at most four queued or
-            processing messages and 128 MiB payload, with a 64 MiB message cap.
-            Completion returns capacity on the I/O strand. Closing sessions
-            discard queued handler effects and retained submission payloads.
-Evidence: src/http_server.cpp:607-636 (WSSession read/work handoff).
-Trigger: an authenticated session supplies frames faster than its serial
-         work strand can process them, especially while a handler is slow.
-Defect: each complete frame is copied into a posted closure and reads resume
-        immediately. There is no queued-message/byte budget at this handoff;
-        each queued closure retains both its payload and the session.
-Impact: process memory can grow beyond the per-frame limit. Disconnecting
-        does not itself discard the already-posted handler closures.
-Fix direction: account for queued bytes and operations, pause reads at a
-               bounded watermark, and define cancellation on session closure.
-Validation: block a handler while flooding valid maximum-sized frames; assert
-            bounded memory and deterministic recovery/disconnection behavior.
-
-F012 — HIGH — Atomic state transitions do not synchronize job timestamps
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Job transitions and all timestamp reads/writes now share the Job mutex.
-            timings() returns a snapshot; terminal ownership prevents later
-            transitions and moves held model references out before freeing them.
-Evidence: src/job.cpp:96-150; include/foxburrow/job.hpp (timings accessor);
-          src/work_queue.cpp (cancel and reap_terminal).
-Trigger: runner completion races with cancellation/failure of the same job.
-Defect: set_state writes ordinary time_point fields before the atomic CAS;
-        a competing terminal transition writes the same completed_at field.
-        The failed-CAS rollback also reads/writes that field without a lock.
-        Release/acquire on state does not serialize these competing writers.
-Impact: a C++ data race (undefined behavior), with unreliable terminal-age
-        accounting and result-reaping timing as practical consequences.
-Fix direction: publish state and timestamps through one synchronized state
-               record; readers must follow the same ownership convention.
-Validation: host-only ThreadSanitizer stress of completion/cancel/failure and
-            reaping, including a forced failed CAS and timestamp assertions.
-
-F013 — HIGH — Shutdown timeout can leave detached prep using a dead driver
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Scheduler CPU preparation uses owned joinable tasks. Shutdown closes
-            warm admission under the same lock as grants, joins preparation,
-            and drains every granted warm permit before destroying the driver.
-            A slow read may delay teardown; it no longer expires task ownership.
-Evidence: src/scheduler_driver.cpp:641-710, 1988-2015.
-Trigger: CPU prep remains active longer than the 30-second stop drain, and
-         the driver is destroyed before the detached worker finishes.
-Defect: stop logs and proceeds when counters remain nonzero. Detached prep
-        captures this and later invokes wake and decrements member counters.
-Impact: use-after-free during teardown; dependent resources may also already
-        be torn down. The timeout does not cancel or transfer worker ownership.
-Fix direction: retain/join workers or move their complete shared lifetime into
-               an owned execution context that outlives every task.
-Validation: barrier-held prep exceeds the drain deadline, driver destruction
-            occurs, then prep resumes; run under AddressSanitizer.
-
-F014 — MEDIUM — Startup warms a permanent header cache with no consumers
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: ModelSource now consumes the shared permanent versioned header cache.
-            File stamps include device/inode/size/mtime/ctime; replacements
-            invalidate lookup while existing referenced snapshots stay alive.
-            Excluded LoRAs reuse source-local versions without global retention.
-            A missing captured path (ENOENT) may reuse its latest held metadata
-            for resident sizing; absent snapshots and other filesystem errors
-            still fail. Recreated paths resume version invalidation. Disk data
-            reads still open the captured path and propagate errors.
-            Final snapshot-lifetime adjustment is source-reviewed only.
-Evidence: src/main.cpp:1041-1043; src/header_cache.cpp:62-112;
-          include/foxburrow/model_source.hpp:101; repository-wide caller search.
-Trigger: startup with checkpoint/VAE directories containing safetensors files.
-Defect: warm_header_cache parses and retains their headers, but its call is the
-        only caller of cached_header in the entire source/header tree. Actual
-        ModelSource sizing opens a different header through its own cell.
-Impact: duplicate startup I/O and permanently retained parsed metadata without
-        the advertised shared sizing-cache benefit. The dormant cache is also
-        keyed only by path and has no invalidation if it is later connected.
-Fix direction: choose one header identity/lifetime interface, make its callers
-               explicit, and include file-change invalidation before wiring it.
-Validation: count physical header parses across startup and repeated sizing;
-            replacing a file must yield current metadata rather than stale data.
-
-F015 — MEDIUM — H2D instrumentation misses active weight-upload paths
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: A shared weight-transfer scope records H3 embedding, vision and resident
-            decoder uploads plus Anima direct fills and the staging ring. Dtype
-            conversion precedes byte accounting. Counters explicitly mean
-            attempted bytes and host enqueue time, not completed device DMA.
-            No new synchronization or weight copy is added to same-dtype paths.
-Evidence: src/pinned_staging.cpp:153-184; src/stage.cpp:212;
-          src/minimax_h3_text.cpp:277-294, 655-664;
-          src/minimax_h3_pipeline.cpp:812-830;
-          src/anima_pipeline.cpp:320-324.
-Trigger: load H3 text embeddings/vision weights onto a device.
-Defect: those loaders call Tensor::to(device) directly without feeding the
-        ring's per-component counter or H2D IoScope. They run inside the text
-        ComponentLoadScope, so their transfer bytes are absent from its tally.
-        Anima's direct path manually repairs the component tally, demonstrating
-        that the common ring is not the asserted universal upload chokepoint.
-Impact: H2D metrics cannot be treated as complete weight-transfer totals, which
-        weakens validation of the primary goal of minimizing transfers. This
-        finding does not claim CUPTI-level measurements omit these transfers.
-Fix direction: use a shared transfer adapter/accounting contract and distinguish
-               attempted/enqueued bytes, completed DMA, and elapsed load time.
-Validation: reconcile a known cold load's tensors against reported bytes for
-            each family, including direct copies, streaming, retries and hits.
-
-F016 — HIGH — Anima publishes modules with missing required parameters
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Anima validates the complete named-parameter/buffer shape manifest before
-            any module mutation or upload. Optional buffers require explicit
-            architecture declarations; missing required tensors reject the load.
-            Actual checkpoints/inference have not been exercised.
-Evidence: src/anima_pipeline.cpp:297-330, 516, 627.
-Trigger: a structurally readable checkpoint omits a named module parameter.
-Defect: load_resident logs and continues, then returns normally even when miss
-        is nonzero. Both text and diffusion loaders call it without rejecting
-        the partial result. Missing buffers may be optional; named parameters
-        are not distinguished by an explicit optional-key contract here.
-Impact: an incomplete module reaches execution with constructor/default values
-        or wrong device storage, producing incorrect output or a later failure
-        instead of a precise load-time rejection.
-Fix direction: define required/optional keys per architecture and validate the
-               complete manifest before publishing a usable module.
-Validation: remove each required tensor in a tiny fixture; loading must reject
-            with its name, while explicitly optional tensors remain supported.
-
-F017 — MEDIUM — Safetensors header parsing has no metadata resource bound
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Header length is bounded before allocation (100 MB), with SAX structure,
-            tensor-count, depth and rank bounds before the data buffer is read.
-            Tensor offset/shape validation precedes data allocation. Earlier
-            host checks covered helpers; final integrated loader is untested.
-Evidence: src/safetensors.cpp:290-303; src/header_cache.cpp:95-105.
-Trigger: a large file declares an enormous header length within its file size.
-Defect: the only length bound is total file size. A string of that length is
-        allocated and then parsed into a second JSON representation before
-        tensor validation. Header-only discovery takes the same path.
-Impact: malformed model metadata can consume many GiB of RAM during discovery
-        or loading, outside the weight-pool budget, before it can be rejected.
-Fix direction: establish explicit supported metadata size/structure limits and
-               validate lengths before allocating the complete header.
-Validation: sparse-file fixtures with huge advertised headers, excessive tensor
-            counts and nesting; reject without allocating proportional memory.
-
-F018 — MEDIUM — REST timeout loses the handle to still-running work
-Status: IMPLEMENTED / SOURCE REVIEW — final changes untested
-Resolution: Accepted REST responses carry Location and X-Job-Id; timeout/failure
-            bodies include job_id and location. Successful responses carry the
-            result ETag for conditional deletion. Timeout leaves the original
-            job running; clients poll or cancel it instead of blindly resubmitting.
-Evidence: src/http_server.cpp:5083-5125.
-Trigger: synchronous generation takes longer than wait_timeout.
-Defect: the handler returns 504 while the queued job continues, but its error
-        body supplies neither job_id nor a location for subsequent inspection.
-Impact: callers cannot reliably reconcile the accepted job and may duplicate
-        expensive work by retrying; retained output can go uncollected.
-Fix direction: return stable attempt identity on acceptance and every timeout,
-               with documented polling/cancellation and idempotency semantics.
-Validation: force work past the wait deadline, recover the same result through
-            its returned handle, and retry without creating duplicate execution.
-
-Coverage ledger
-===============
-Batch 1 — build/configuration/install and audit harness:
-  Read: root CMake, Sage3 CMake, service and post-install templates, INI parser,
-        cache validation and GPU gates, example, audit runner/common helpers.
-  Verified: isolated scalar-parser probe; isolated audit-runner error probe.
-  Not run: complete build, live install, GPU inference, allocator stress.
-
-Batch 2 — protocol and job ownership (partial subsystem pass):
-  Read: HTTP connection and WS session pumps; claim/result/terminal handlers;
-        client acknowledgement methods; WorkQueue submit/cancel/completion/
-        release/reapers; Job transitions; runner atomic completion callbacks;
-        driver startup, stop and detached prep lifetime.
-  Verified: source interleavings only. No network flood, inference, sanitizer
-            integration run, or real service shutdown was performed.
-  Remaining within this pass: uploads/auth edge cases, all REST routes,
-        malformed payload validation, admission concurrency, client recovery.
-
-Batch 3 — scheduling/cache/loader cross-checks (partial subsystem pass):
-  Read: placement interfaces and cost/heat/resident-delta calculation; pool
-        single-flight publication, admission and eviction; host capture and
-        staging interfaces; header cache and ModelSource readers; safetensors
-        header/shape bounds; H3 text/vision loading; Anima resident loading;
-        allocator lifetime/recordStream and VMM release interfaces.
-  Checked: repository-wide header-cache callers and direct weight-copy paths.
-  Not yet verified: placement quality on fleet traces, eviction concurrency,
-        all loader/key variants, DMA totals against a device profiler, full
-        allocator implementation and custom-kernel numerical correctness.
-
-Next passes (not yet completed):
-  WorkQueue, event delivery, stages, lanes, scheduler and H2D economics.
-  Registry identity/invalidation, host pools, warming, file readers and bakes.
-  VMM/arena/shim, pin lifetimes, reclamation, capture, fault containment.
-  Image/video pipelines, auxiliary models, numerical paths and custom kernels.
-  Startup/shutdown/reload, telemetry, tools, tests and documentation consistency.
-
-Environment and limits
-======================
-Read-only GPU census: local RTX 5090, 32,607 MiB total, 32,032 MiB used when
-checked. No inference or allocator test was launched on that occupied card.
-The HTML manual under docs/html is developed alongside this ledger. Coverage
-and unresolved questions will be updated as each pass is completed.
-
-Probe limitation (batch 3): an isolated C++20 extraction of Job::set_state
-was prepared for ThreadSanitizer. Linking failed because the installed
-/usr/lib64/libtsan.so.2.0.0 is missing. No sanitizer result is claimed.
-
-Remediation review — 6 September 2026
-====================================
-All 18 recorded findings have implementation changes. Final review traced
-cancel/retry/late callback, stale ACK/reclaim, partial socket input, queued
-WebSocket frames, slow preparation shutdown, malformed metadata and direct
-weight-upload paths from source. No builds, tests, probes or live jobs were
-run after the user's source-only instruction. Earlier fixtures remain in the
-repository as historical work; they do not establish final integration health.
-The outstanding coverage above is broader audit work, not a claim that these
-18 changes establish correctness for every subsystem or workload.
+Coverage in progress
+====================
+Completed so far: original finding closure checks; incoming build/registry
+history; allocator retirement error paths; registry publication and persistence;
+HTTP scalar parsing, socket deadlines and parser body-limit state transitions.
+In progress: graph/pool ownership, fenced address reuse, host-cache/LoRA identity,
+H2D reservation behavior, stage-retention and scheduling metadata races, remaining
+API delivery and pipeline input boundaries. Further confirmed findings will be
+added as their caller traces finish. No runtime correctness claim is made.

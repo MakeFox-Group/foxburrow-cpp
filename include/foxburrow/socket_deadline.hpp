@@ -41,6 +41,13 @@ public:
         // Once this returns no callback may shut down a later operation.
         std::lock_guard lock(state_->mu);
         state_->armed = false;
+        // A progress writer can finish many chunks before cancelled timer
+        // callbacks run. Release the duplicate now; disarming under this
+        // mutex prevents any later callback from touching a reused descriptor.
+        if (state_->fd >= 0) {
+            ::close(state_->fd);
+            state_->fd = -1;
+        }
         // The timer's destructor cancels its wait without a throwing cancel API.
     }
     SocketDeadline(const SocketDeadline&) = delete;

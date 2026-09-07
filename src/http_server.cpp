@@ -562,6 +562,14 @@ public:
           write_timer_(io_strand_) {}
 
     std::uint64_t session_id() const { return session_id_; }
+    void set_result_rest_support(bool supported) {
+        std::lock_guard lock(mu_);
+        result_rest_supported_ = supported;
+    }
+    bool supports_result_rest() const {
+        std::lock_guard lock(mu_);
+        return result_rest_supported_;
+    }
 
     // Kick off the async read/write lifecycle. Call ONCE, after the session is
     // registered with WSManager and the welcome/inventory frames are queued.
@@ -818,6 +826,7 @@ private:
     std::unordered_set<std::string> subs_{"all"};   // default
     mutable std::optional<PendingSubmit> pending_submit_;   // mutable: has_pending_submit() clears an expired entry
     bool closing_ = false;   // mu_-protected
+    bool result_rest_supported_ = false; // negotiated by hello, mu_-protected
 };
 
 class WSManager {
@@ -885,16 +894,18 @@ public:
     struct SubmitterInfo {
         std::weak_ptr<WSSession> session;
         std::string              req_id;
+        foxburrow::Epoch          epoch{};
     };
 
     void register_submitter(const std::string& job_id,
                             const std::shared_ptr<WSSession>& s,
-                            std::string req_id)
+                            std::string req_id, foxburrow::Epoch epoch = {})
     {
         std::lock_guard<std::mutex> lk(submit_mu_);
         SubmitterInfo info;
         info.session = s;
         info.req_id  = std::move(req_id);
+        info.epoch   = epoch;
         submitters_[job_id] = std::move(info);
     }
 
@@ -1438,6 +1449,8 @@ void ws_push_result_ready(WSSession& session,
     meta["req_id"] = info.req_id;
     meta["job_id"] = job_id;
     meta["kind"]   = std::string(foxburrow::to_string(j->kind()));
+    meta["epoch_gen"] = info.epoch.gen;
+    meta["epoch_seq"] = info.epoch.seq;
     const auto terminal = j->terminal_snapshot();
     const auto state = terminal.state;
     if (state == foxburrow::JobState::Failed) {
@@ -1463,9 +1476,23 @@ void ws_push_result_ready(WSSession& session,
     }
     meta["ok"] = true;
 
-    // Refuse an oversized transport payload before copying the retained result.
-    // Its exact result token/REST endpoint remain available until acknowledgement.
-    if (j->result_meta().size > foxburrow::OutboundFrameBudget::max_bytes) {
+    const auto description = j->result_meta();
+    // A negotiated handoff describes retained bytes without duplicating them
+    // into the WS outbox. The client verifies this exact token/epoch before
+    // delivery and acknowledges only the fetched revision.
+    constexpr std::size_t kRestResultThreshold = 64ULL * 1024 * 1024;
+    if (description.content_type != "application/json" &&
+        description.size > kRestResultThreshold && session.supports_result_rest()) {
+        meta["transport"] = "rest";
+        meta["bytes"] = description.size;
+        meta["content_type"] = description.content_type.empty()
+            ? "application/octet-stream" : description.content_type;
+        meta["result_token"] = foxburrow::delivery_token(
+            ws_instance_id() + ":result", description.revision);
+        session.push_json(meta);
+        return;
+    }
+    if (description.size > foxburrow::OutboundFrameBudget::max_bytes) {
         spdlog::warn("ws: job {} result exceeds the 512 MiB output budget", job_id);
         session.mark_closing();
         return;
@@ -2357,7 +2384,7 @@ void ws_handle_claim(WSSession& session,
     WSManager::get().register_submitter(
         id,
         std::const_pointer_cast<WSSession>(session.shared_from_this()),
-        req_id);
+        req_id, attempt_epoch);
     outbox_clear(id);
     foxburrow::WorkQueue::instance().submit(job);
     admission.unlock();
@@ -3735,6 +3762,29 @@ void write_http(tcp::socket& socket, Message& message, beast::error_code& ec) {
     http::write(socket, message, ec);
 }
 
+// Large retained results may take longer than one ordinary response deadline.
+// Bound each progress operation while retaining the existing worker-pool cap.
+void write_http_result(tcp::socket& socket,
+                       http::response<http::vector_body<std::uint8_t>>& message,
+                       beast::error_code& ec, const std::atomic<bool>& stopping) {
+    http::response_serializer<http::vector_body<std::uint8_t>> serializer(message);
+    serializer.limit(64 * 1024);
+    while (!serializer.is_done()) {
+        if (stopping.load(std::memory_order_acquire)) {
+            ec = asio::error::operation_aborted;
+            return;
+        }
+        foxburrow::SocketDeadline deadline(socket,
+            std::chrono::seconds(kSocketIoTimeoutSeconds));
+        const auto bytes = http::write_some(socket, serializer, ec);
+        if (ec) return;
+        if (bytes == 0 && !serializer.is_done()) {
+            ec = asio::error::operation_aborted;
+            return;
+        }
+    }
+}
+
 // Stream a `PUT /api/v1/loras/<name>` body straight to a temp file in the
 // primary loras dir, then atomic-rename to "<name>.safetensors" so inotify
 // picks it up and hashes + advertises it. The body is pumped in chunks
@@ -3956,6 +4006,11 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         nlohmann::json p; p["type"] = "pong";
         session->push_json(p);
     } else if (type == "hello") {
+        const auto features = j.find("features");
+        session->set_result_rest_support(features != j.end() && features->is_array() &&
+            std::any_of(features->begin(), features->end(), [](const auto& feature) {
+                return feature.is_string() && feature == "result_rest_v1";
+            }));
         // ARCHITECTURE.md §11: handshake.
         // Log the client's identity + version so
         // the operator can see which bot is
@@ -4763,7 +4818,7 @@ void handle_one_request(
                         // bot may gate on buys nothing.
                         {
                             nlohmann::json feats = nlohmann::json::array(
-                                {"cache_map", "host_full", "host_cache", "readiness"});
+                                {"cache_map", "host_full", "host_cache", "readiness", "result_rest_v1"});
                             // hint / cold_model only where a hint read can
                             // actually START: a warm never takes the loader
                             // gate's last permit (accepted work never waits
@@ -5700,7 +5755,35 @@ void handle_one_request(
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
-                const auto& rr = jp->result();
+                const auto requested_token = req[http::field::if_match];
+                const bool has_precondition = req.find(http::field::if_match) != req.end();
+                std::string_view expected_token(requested_token.data(), requested_token.size());
+                if (expected_token.size() >= 2 && expected_token.front() == '"' &&
+                    expected_token.back() == '"')
+                    expected_token = expected_token.substr(1, expected_token.size() - 2);
+                const auto expected_revision = foxburrow::delivery_revision(
+                    ws_instance_id() + ":result", expected_token);
+                const auto matches = [&](std::uint64_t revision) {
+                    return !has_precondition ||
+                        (expected_revision && *expected_revision == revision);
+                };
+                if (!matches(jp->result_meta().revision)) {
+                    auto r = make_error_response(req.version(), req.keep_alive(),
+                        http::status::precondition_failed, "result revision changed", "result_changed");
+                    write_http(socket, r, ec);
+                    if (ec || !req.keep_alive()) break;
+                    continue;
+                }
+                auto rr = jp->result();
+                // The copied snapshot is authoritative if release or a renewed
+                // claim raced the cheap pre-copy version check.
+                if (!matches(rr.revision)) {
+                    auto r = make_error_response(req.version(), req.keep_alive(),
+                        http::status::precondition_failed, "result revision changed", "result_changed");
+                    write_http(socket, r, ec);
+                    if (ec || !req.keep_alive()) break;
+                    continue;
+                }
                 if (rr.bytes.empty()) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::internal_server_error,
@@ -5717,9 +5800,9 @@ void handle_one_request(
                                               : rr.content_type);
                 r.set(http::field::etag, "\"" + foxburrow::delivery_token(
                     ws_instance_id() + ":result", rr.revision) + "\"");
-                r.body() = rr.bytes;   // copy — job stays in queue
+                r.body() = std::move(rr.bytes); // Move the response snapshot; job keeps its result.
                 r.prepare_payload();
-                write_http(socket, r, ec);
+                write_http_result(socket, r, ec, stopping);
                 if (ec || !req.keep_alive()) break;
                 continue;
             }
@@ -6850,15 +6933,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                       /*stage=*/"", /*progress_pct=*/-1, ev.queue_ms, ev.exec_ms));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
-                // The submitter record is POPPED before delivery and there is no
-                // sweeper, no re-push and no HTTP result-fetch endpoint — this WS
-                // frame is the only delivery. EventBus::publish catches subscriber
-                // exceptions with an EMPTY body and no log, so a throw here
-                // (nlohmann type_error on a non-UTF-8 field, or bad_alloc on the
-                // full copy of a large binary result) lost a completed job's
-                // output with zero diagnostics, and skipped notify_dirty below.
-                // The bot's lease eventually re-runs it, so the cost is a
-                // redundant generation — but it should never be a silent one.
+                // The submitter is popped before this delivery attempt. Keep
+                // failure visible: retained bytes remain available for a new
+                // claim or exact-version REST retrieval, while this session
+                // may never receive its result_ready notification.
                 try {
                     ws_push_result_ready(*sp, *info, ev.job_id);
                 } catch (const std::exception& e) {

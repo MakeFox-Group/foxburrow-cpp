@@ -36,6 +36,9 @@ namespace foxburrow {
 
 struct SDXLCheckpoint;
 
+ComponentPayloadHash vae_residency_payload(const ComponentPayloadHash& weights,
+    const std::string& qualifier, c10::ScalarType dtype);
+
 // A handle to a loaded VAE. Both fields are valid for the lifetime of the
 // returned struct; the underlying AutoencoderKL is held by the cache (the
 // torch::nn module is internally reference-counted, so passing this around
@@ -125,6 +128,10 @@ public:
     void set_dtypes(c10::ScalarType standalone, c10::ScalarType embedded) {
         standalone_dtype_ = standalone;
         embedded_dtype_   = embedded;
+    }
+    c10::ScalarType effective_dtype(bool standalone,
+        std::optional<c10::ScalarType> override_dtype = std::nullopt) const {
+        return override_dtype.value_or(standalone ? standalone_dtype_ : embedded_dtype_);
     }
 
 private:

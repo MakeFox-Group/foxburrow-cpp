@@ -1,0 +1,66 @@
+#pragma once
+
+#include "foxburrow/content_digest.hpp"
+#include "foxburrow/pipeline.hpp"
+#include "foxburrow/stage_model_identity.hpp"
+
+#include <functional>
+#include <mutex>
+
+namespace foxburrow {
+
+class Job;
+class ModelBase;
+
+struct PreparedSdxlWeights {
+    FileContentIdentity base;
+    std::string label;
+    std::string stack_sig;
+    std::string request_sig;
+    bool gpu_bake = false;
+    bool baked = false;
+    bool embedded_vae = true;
+    std::string vae_commitment;
+    ModelSource verified_vae_source;
+    c10::ScalarType vae_dtype = c10::kFloat;
+    // Actual pool handles keep their allocations accounted for and prevent
+    // eviction between CPU preparation and the last consumer of this attempt.
+    std::shared_ptr<ModelBase> checkpoint_master;
+    std::shared_ptr<const SDXLCheckpoint> checkpoint;
+    std::vector<std::shared_ptr<ModelBase>> lora_masters;
+    std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack;
+};
+
+// Metadata survives for scheduling/diagnostics; all weight ownership belongs to
+// Job::add_hold and disappears at terminal transition (apart from active users).
+class PreparedSdxlModel final : public StageModelIdentity {
+public:
+    PreparedSdxlModel(std::uint64_t attempt, std::string label);
+    using Builder = std::function<std::shared_ptr<PreparedSdxlWeights>(
+        const std::shared_ptr<const PreparedSdxlWeights>&)>;
+    std::shared_ptr<const PreparedSdxlWeights> prepare(
+        Job& owner, bool cached_only, bool require_bake, const Builder& build);
+    std::shared_ptr<const PreparedSdxlWeights> snapshot() const;
+    std::string commitment() const;
+    ModelRef model_ref(const ModelRef& declared) const override;
+    std::vector<ContentKey> component_keys(
+        const std::vector<ModelSubkind>& components) const override;
+
+private:
+    const std::uint64_t attempt_;
+    std::mutex prepare_mu_;
+    mutable std::mutex mu_;
+    std::weak_ptr<PreparedSdxlWeights> weights_;
+    std::string label_;
+    std::string commitment_;
+    std::string stack_sig_;
+    bool gpu_bake_ = false;
+    bool baked_ = false;
+    SDXLCheckpointPayloads payloads_;
+};
+
+// Request equality guard: ordered names and exact accepted scale bits. This
+// guards a frozen attempt; it never authorizes sharing without resolved bytes.
+std::string lora_request_identity(const std::vector<LoraRequest>& requests);
+
+}  // namespace foxburrow

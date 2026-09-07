@@ -104,6 +104,7 @@ struct SDXLCheckpoint : Checkpoint {
     // weights), and the label/eviction machinery uses it to tag the variant
     // distinctly. NOT part of bytes() (a short string).
     std::string baked_lora_sig{};
+    std::string resolved_lora_sig{};  // exact ordered content identity used for residency labels
 
     // Total bytes held in RAM by this checkpoint's `Weights` -- what the whole
     // checkpoint costs, regardless of who else references a slice.

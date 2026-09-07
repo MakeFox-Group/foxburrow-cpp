@@ -2,6 +2,7 @@
 #include "foxburrow/cuda_allocator.hpp"   // emptyStockCache for the bake flushes
 #include "foxburrow/thread_guard.hpp"
 #include "foxburrow/lora_bake.hpp"
+#include "foxburrow/pipeline.hpp"
 
 #include "foxburrow/gpus.hpp"        // arena-true available_bytes for the bake budget
 #include "foxburrow/no_init_layers.hpp"
@@ -1702,6 +1703,7 @@ SDXLCheckpoint bake_loras_into_weights(
     baked.clip_g_payload = component_payload(*baked.clip_g);
     // VAE + metadata/flags/sha256/home_node/source_path: shared/copied verbatim.
     baked.baked_lora_sig = stack_signature;
+    baked.resolved_lora_sig = resolved_stack_sig(stack);
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
     const bool used_gpu = device.is_cuda() && bake_on_gpu();

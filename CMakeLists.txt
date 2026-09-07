@@ -308,6 +308,7 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
 add_library(foxburrow_core STATIC
     src/checksum.cpp
     src/content_digest.cpp
+    src/prepared_sdxl_model.cpp
     src/clip_g.cpp
     src/clip_l.cpp
     src/sdxl_component_owner.cpp

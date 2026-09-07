@@ -3,8 +3,8 @@ Audit date: 2026-09-07
 Source baseline: a741262 (foxburrow main)
 Integration baseline: makefoxbot 80fb5721 (master)
 Review range: foxburrow 5126171..a741262; makefoxbot 73f012a6..80fb5721
-Status: follow-up remediation IN PROGRESS; open work only.
-Ledger: 1 confirmed finding (MEDIUM), 0 contract questions.
+Status: follow-up remediation complete; open work only.
+Ledger: 0 confirmed findings, 0 contract questions.
 
 Scope and evidence
 ------------------
@@ -13,7 +13,7 @@ jobs and concurrent interleavings mentally. No builds, tests, probes, live
 jobs or service changes were part of the audit. Subsequent repairs are reviewed
 by source inspection and mental execution only, without builds or tests.
 Corrected entries are removed with their implementation commit; their original
-evidence remains in Git history at a589017.
+evidence remains in Git history at a589017 and d56b94e.
 CONFIRMED / SOURCE means the failing path is visible in code, not reproduced.
 HIGH: incorrect output, unsafe memory reuse, lost work or serious availability.
 MEDIUM: incorrect policy, avoidable resource cost or significant maintenance risk.
@@ -23,36 +23,18 @@ is not evidence that device transfers were avoided.
 
 Open findings
 =============
-F059 — MEDIUM — Scheduler accounting still uses the superseded LoRA identity
-Status: CONFIRMED / SOURCE — integration regression in 5e03ffa
-Evidence: src/scheduler_driver.cpp:401–405,443–476,499–506,1303–1314;
-          src/dispatcher.cpp:1567,2110; src/sdxl_components.cpp:199;
-          src/sdxl_component_owner.cpp:853–864;
-          src/stage_decomposers.cpp:1062–1066; src/residency.cpp:430.
-Trigger: concurrent same-checkpoint jobs whose LoRA scales round identically
-         (such as 0.50001 and 0.50002), reversed LoRA order, or a repeated GPU
-         bake that should receive credit for its resident weights.
-Defect: cache/mutation keys now distinguish exact ordered resolved contents,
-        but committed-slot deduplication still uses sorted, four-decimal
-        canonical_stack_sig. Distinct baked UNets receive shared-weight credit.
-        Conversely, warm credit and stage labels still hash the canonical
-        signature while GPU-bake residency labels hash the resolved signature,
-        so the exact same warm UNet no longer matches those lookups.
-Impact: parallel admission can omit an entire additional model's weights,
-        causing avoidable capacity failures/retries. A reusable warm bake can
-        instead be refused or routed away, losing residency and adding H2D.
-        Exact ordered fusion comparison itself was checked and does not merge
-        those differing request stacks.
-Fix direction: carry a shared resolved content identity through cache ownership,
-               commitment accounting, stage requirements and warm lookup. Before
-               resolution, grant no shared-weight credit from rounded labels.
+None. All six follow-up findings have been repaired and source-reviewed.
 
 Prior closure record
 --------------------
 The original 37 findings, raw allocator contract gap and large-result follow-up
 were removed during remediation. Original evidence remains at a589017; F055
 was recorded at c0ceec0. The earlier finding record remains at a99289b.
-This re-audit examines those repairs for residual defects and regressions.
+The re-audit found six residual defects/integration gaps, recorded at d56b94e.
+All six are now repaired; makefoxbot delivery repairs are in d1061b43.
+The repair record and subsequent source review are in
+docs/html/remediation-audit.html, including registry promotion, frozen model
+ownership, fused execution and VAE identity follow-ups.
 Source-level closure does not establish build or runtime correctness.
 
 Dependency evidence

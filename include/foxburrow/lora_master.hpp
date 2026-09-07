@@ -97,4 +97,9 @@ std::shared_ptr<const Weights> lora_master(const std::filesystem::path& path,
                                            const std::string& family_str,
                                            const std::string& name);
 
+// Preserve the pool owner through a job's preparation. cached_only never hashes,
+// reads tensor bytes or waits for an in-flight producer; a miss returns null.
+std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path& path,
+    const std::string& family_str, const std::string& name, bool cached_only = false);
+
 }  // namespace foxburrow

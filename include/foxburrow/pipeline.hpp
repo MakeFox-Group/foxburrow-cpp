@@ -18,6 +18,7 @@
 namespace foxburrow {
 
 class Weights;
+class PreparedSdxlModel;
 
 // ---------- Common request/response types (family-agnostic) ----------
 
@@ -92,6 +93,8 @@ struct GenerateParams {
     // ignored by Z-Image. Names are resolved by the dispatcher before pipeline.
     std::vector<LoraRequest> loras;
     std::vector<std::pair<std::shared_ptr<const Weights>, float>> resolved_loras;
+    // Internal per-attempt identity/ownership handoff; never serialized.
+    std::shared_ptr<PreparedSdxlModel> prepared_sdxl;
 
     int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
     int height = 1024;

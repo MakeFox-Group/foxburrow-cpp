@@ -7,6 +7,7 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/planner_shadow.hpp"
 #include "foxburrow/job.hpp"
+#include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/torch.hpp"             // R2 accept-path terminal
 #include "foxburrow/torch_ledger.hpp"
@@ -200,6 +201,19 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
 // torch can actually free — and that work would otherwise be LOST — may be
 // classified capacity.
 enum class AdmitRefusal { none, policy_cap, capacity, headroom, card_state };
+
+std::string committed_model_identity(const foxburrow::Job& job) {
+    if (const auto* generate = dynamic_cast<const foxburrow::GenerateJob*>(&job)) {
+        if (generate->params().prepared_sdxl)
+            return generate->params().prepared_sdxl->commitment();
+        // Other families have no pre-admission resolved bag handoff yet.
+        // Their request spelling must not authorize shared model capacity.
+        if (!generate->params().loras.empty())
+            return "unresolved:" + std::to_string(job.attempt_id());
+    }
+    return job.primary_model().label;
+}
+
 static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lane,
                               AdmitRefusal* why = nullptr) {
     if (why) *why = AdmitRefusal::none;
@@ -394,16 +408,13 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // and it may well be the same one behind "0 MiB of slot span returned".
     (void)0;
 
-    // Recorded for the per-type counting above and for /vram visibility. The
-    // BYTES are nominal now: nothing refuses on them, so an inexact figure
-    // costs nothing, and the model identity keeps same-checkpoint jobs from
-    // looking like separate residents.
-    std::string model = pj->primary_model().label;
-    std::string stack_sig;
-    if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
-        stack_sig = foxburrow::canonical_stack_sig(gj->params().loras);
-        if (!stack_sig.empty()) model += "#bake=" + stack_sig;
+    // Only resolved immutable contents authorize same-model weight credit.
+    // This optional warm lookup performs no tensor reads or materialisation.
+    if (auto* gj = dynamic_cast<foxburrow::GenerateJob*>(pj.get())) {
+        if (auto* dispatcher = foxburrow::dispatcher_for_generate())
+            dispatcher->try_prepare_sdxl_identity(*gj);
     }
+    std::string model = committed_model_identity(*pj);
     if (model.empty()) model = fam;
 
     // ---- HEADROOM GATE (owner requirement 2026-08-11) --------------------
@@ -491,16 +502,14 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
             std::size_t warm = 0, credit = 0, floor_ws = 0;
             if (!same_model && need > 0
                 && mm.samples >= foxburrow::kWsMinSamples) {
-                const std::string& plabel = pj->primary_model().label;
-                // The ONE label this job's whole stack registers under:
-                // bare when clean, baked_label (FNV hex) when LoRA'd — a
-                // baked job's clips and VAE are baked-labelled too, so
-                // exact-match is the entire rule (r-pw B2).
-                const std::string stack_label =
-                    stack_sig.empty()
-                        ? plabel
-                        : foxburrow::baked_label(plabel, stack_sig);
-                warm = card.warm_model_bytes(fam, stack_label);
+                const auto* generate = dynamic_cast<const foxburrow::GenerateJob*>(pj.get());
+                if (generate && generate->params().prepared_sdxl) {
+                    warm = card.warm_bytes(generate->params().prepared_sdxl->component_keys({
+                        foxburrow::ModelSubkind::SdxlUnet, foxburrow::ModelSubkind::SdxlClipL,
+                        foxburrow::ModelSubkind::SdxlClipG, foxburrow::ModelSubkind::SdxlVae}));
+                } else if (!generate || generate->params().loras.empty()) {
+                    warm = card.warm_model_bytes(fam, pj->primary_model().label);
+                }
                 floor_ws = std::min(need, mm.workspace_bytes);
                 credit = std::min(warm, need - floor_ws);
                 need -= credit;
@@ -1283,11 +1292,12 @@ void SchedulerDriver::recommit_on_take_(int lane, const JobId& job) {
     //    same-id resubmit path regenerate the double-charge — a bounced
     //    job's fresh life commits on card B at accept while card A's stale
     //    entry survives the sweeps (the id reads ALIVE), and the guard then
-    //    skipped the release for the job's entire second life. Only the
-    //    identity build is skippable; the move never is.
+    //    skipped the release for the job's entire second life. Refresh the
+    //    destination identity too: CPU preparation may have resolved it since
+    //    the original conservative commitment.
     auto& gpus = foxburrow::Gpus::instance();
     auto& dst  = gpus.lane(lane).card();
-    if (!dst.job_committed(job)) {
+    {
         auto pj = WorkQueue::instance().get_job(job);
         if (pj) {
             // Same identity derivation as the accept path
@@ -1300,14 +1310,10 @@ void SchedulerDriver::recommit_on_take_(int lane, const JobId& job) {
                 case foxburrow::JobKind::Caption:  fam = "vlm";      break;
                 default: break;
             }
-            std::string model = pj->primary_model().label;
+            std::string model = committed_model_identity(*pj);
             if (const auto* gj =
                     dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
                 fam = std::string(foxburrow::family_to_string(gj->family()));
-                if (const auto sig =
-                        foxburrow::canonical_stack_sig(gj->params().loras);
-                    !sig.empty())
-                    model += "#bake=" + sig;
             }
             if (!fam.empty()) {
                 if (model.empty()) model = fam;
@@ -1726,6 +1732,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     || pj->state() == JobState::Failed
                     || pj->state() == JobState::Cancelled;
                 if (dead) card.release_job(jid);
+                else if (const auto* generate = dynamic_cast<const GenerateJob*>(pj.get());
+                         generate && generate->params().prepared_sdxl) {
+                    // CPU prep publishes metadata before making its successor
+                    // Ready. Refresh already-owned commitments on this thread;
+                    // unresolved-to-exact can only reduce conservative charging.
+                    card.commit_job(jid, 0, "sdxl", committed_model_identity(*pj));
+                }
             }
         }
         // Torch-ledger reconcile (audit C8): a dead beneficiary must not

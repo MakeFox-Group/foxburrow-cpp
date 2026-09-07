@@ -4,6 +4,8 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/lora_master.hpp"
+#include "foxburrow/prepared_sdxl_model.hpp"
+#include "foxburrow/dtype.hpp"
 #include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
 
 #include "foxburrow/clip_g.hpp"
@@ -1581,9 +1583,9 @@ std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
                  .ptr_as<const VLMModel>();
 }
 
-// Build (or hit cache for) the SDXL baked-LoRA variant. `bake_dev` = where the merge matmuls run (the
-// worker GPU for the inline path, kCPU for the off-GPU prep lane). SHARED key (sdxl_baked_key_path) so
-// text_encode's prepare hits this variant WARM. The nested clean load takes its own single-flight latch.
+// Build or reuse the SDXL baked variant under its verified base/ordered-stack
+// content key. The nested clean load has its own single-flight latch; bake_dev
+// chooses where merge matmuls run.
 std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     const std::filesystem::path& base_path,
     SdxlCheckpointLoader clean_loader,
@@ -1653,6 +1655,165 @@ void drop_hold_for_job(const std::shared_ptr<Job>& job, const std::shared_ptr<Mo
 }
 }  // namespace
 
+void Dispatcher::try_prepare_sdxl_identity(GenerateJob& job) {
+    if (job.family() == ModelFamily::SDXL && job.params().prepared_sdxl)
+        (void)prepare_sdxl_identity(job.params(), job, true, false);
+}
+
+std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_for_execution(GenerateJob& job) {
+    if (job.family() != ModelFamily::SDXL) return nullptr;
+    auto prepared = prepare_sdxl_identity(job.params(), job, false, true);
+    if (!prepared) throw std::runtime_error("SDXL model could not be prepared: " + job.params().model);
+    return prepared;
+}
+
+std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
+    const GenerateParams& req, Job& owner, bool cached_only, bool require_bake) {
+    if (!req.prepared_sdxl) return nullptr;
+    const auto* generate = dynamic_cast<const GenerateJob*>(&owner);
+    if (!generate || generate->params().prepared_sdxl != req.prepared_sdxl ||
+        generate->params().model != req.model ||
+        generate->params().vae_override != req.vae_override ||
+        generate->params().vae_dtype != req.vae_dtype ||
+        lora_request_identity(generate->params().loras) != lora_request_identity(req.loras))
+        throw std::logic_error("SDXL preparation parameters differ from their owning attempt");
+    auto result = req.prepared_sdxl->prepare(owner, cached_only, require_bake,
+        [&](const std::shared_ptr<const PreparedSdxlWeights>& old) {
+        auto next = old ? std::make_shared<PreparedSdxlWeights>(*old)
+                        : std::make_shared<PreparedSdxlWeights>();
+        const auto pool_key = [](const FileContentIdentity& source, const std::string& sig) {
+            ContentKey key;
+            key.ref = {ModelFamily::SDXL, sig.empty() ? ModelSubkind::Unknown : ModelSubkind::Bake,
+                       source.path.stem().string()};
+            key.hash = payload_hash_of(source.sha256 + ":ckpt:" + sig);
+            return key;
+        };
+        if (!old) {
+            std::string name = req.model;
+            if (name.empty()) {
+                const auto names = registry_->checkpoint_names();
+                if (names.empty()) return std::shared_ptr<PreparedSdxlWeights>{};
+                name = names.front();
+            }
+            auto entry = registry_->find_checkpoint(name);
+            if (!entry) {
+                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                throw std::runtime_error("unknown checkpoint: " + name);
+            }
+            if (entry->status == HashStatus::Pending || entry->status == HashStatus::Hashing) {
+                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                registry_->prioritize(entry->path);
+                entry = registry_->await_ready(entry->path, std::chrono::minutes(5));
+            }
+            if (!entry || entry->status != HashStatus::Ready || family_of(entry->kind) != ModelFamily::SDXL) {
+                if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                throw std::runtime_error("SDXL checkpoint is not ready: " + name);
+            }
+            const auto source = cached_only ? known_file_content_identity(entry->path)
+                : std::optional<FileContentIdentity>{file_content_identity(entry->path)};
+            if (!source) return std::shared_ptr<PreparedSdxlWeights>{};
+            next->base = *source;
+            next->label = entry->name;
+            next->gpu_bake = bake_on_gpu();
+            next->request_sig = lora_request_identity(req.loras);
+            const std::string chosen = req.vae_override == "embedded" ? std::string{}
+                : !req.vae_override.empty() ? req.vae_override : config_.vae_sdxl_default;
+            next->embedded_vae = chosen.empty();
+            next->vae_commitment = "embedded";
+            std::optional<c10::ScalarType> requested_vae_dtype;
+            if (!req.vae_dtype.empty())
+                requested_vae_dtype = compute_dtype_from_string(req.vae_dtype, c10::kFloat);
+            next->vae_dtype = global_vae_cache().effective_dtype(!chosen.empty(), requested_vae_dtype);
+            if (!chosen.empty()) {
+                const auto path = resolve_vae_path(chosen, config_.vaes_dir);
+                ModelSource vae_source(path);
+                if (const auto known = vae_source.known_content_tag()) {
+                    next->vae_commitment = *known;
+                    next->verified_vae_source = std::move(vae_source);
+                } else {
+                    next->vae_commitment = "unresolved-vae:" + std::to_string(owner.attempt_id());
+                }
+            }
+            for (const auto& request : req.loras) {
+                auto lora = registry_->find_lora(request.name);
+                if (!lora) {
+                    if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                    throw std::runtime_error("unknown lora: " + request.name);
+                }
+                if (lora->status == HashStatus::Pending || lora->status == HashStatus::Hashing) {
+                    if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                    registry_->prioritize(lora->path);
+                    lora = registry_->await_ready(lora->path, std::chrono::minutes(2));
+                }
+                if (!lora || lora->status != HashStatus::Ready ||
+                    (!lora->lora_arch.empty() && lora->lora_arch != "sdxl")) {
+                    if (cached_only) return std::shared_ptr<PreparedSdxlWeights>{};
+                    throw std::runtime_error("SDXL lora is not ready or compatible: " + request.name);
+                }
+                auto master = lora_master_handle(lora->path, "sdxl", request.name, cached_only);
+                if (!master) return std::shared_ptr<PreparedSdxlWeights>{};
+                next->stack.emplace_back(master->bag(), request.scale);
+                next->lora_masters.push_back(std::move(master));
+            }
+            next->stack_sig = resolved_stack_sig(next->stack);
+            // A warm host bake can outlive the clean checkpoint. Reuse it
+            // directly instead of requiring or reloading the clean bag first.
+            if (!next->gpu_bake && !next->stack.empty()) {
+                const auto key = pool_key(next->base, next->stack_sig);
+                next->checkpoint_master = ModelCache::system().pool_for(key.type()).get(key);
+                next->baked = static_cast<bool>(next->checkpoint_master);
+            }
+            if (!next->checkpoint_master) {
+                const auto key = pool_key(next->base, "");
+                next->checkpoint_master = ModelCache::system().pool_for(key.type()).get(key);
+                if (!next->checkpoint_master && !cached_only) {
+                    auto loader = make_clean_sdxl_loader(next->base.path, config_.inference_dtype,
+                                                        next->embedded_vae);
+                    next->checkpoint_master = load_checkpoint_pooled_master(
+                        ModelFamily::SDXL, next->base.path, "", loader);
+                }
+            }
+            if (!next->checkpoint_master) return std::shared_ptr<PreparedSdxlWeights>{};
+            auto master = std::dynamic_pointer_cast<SdxlCheckpointModel>(next->checkpoint_master);
+            if (!master) throw std::logic_error("prepared SDXL checkpoint type mismatch");
+            next->checkpoint = std::dynamic_pointer_cast<const SDXLCheckpoint>(master->checkpoint());
+            if (!next->checkpoint || next->checkpoint->source_sha256 != next->base.sha256)
+                throw std::runtime_error("SDXL source changed during preparation: " + next->base.path.string());
+        }
+        if (require_bake && !next->gpu_bake && !next->baked && !next->stack.empty()) {
+            const auto key = pool_key(next->base, next->stack_sig);
+            auto& pool = ModelCache::system().pool_for(key.type());
+            const auto clean = next->checkpoint;
+            const auto stack = next->stack;
+            const auto display = canonical_stack_sig(req.loras);
+            std::vector<std::pair<std::string, std::size_t>> rows;
+            for (std::size_t i = 0; i < req.loras.size(); ++i)
+                rows.emplace_back(req.loras[i].name, stack[i].first->bytes());
+            auto master = pool.get_or_produce_gated(key,
+                [key, clean, stack, display, rows](ModelPool::GateRelease release) {
+                    release();
+                    LoraBakeScope scope(rows);
+                    auto baked = std::make_shared<const SDXLCheckpoint>(
+                        bake_loras_into_weights(*clean, stack, display, torch::kCPU));
+                    return std::make_shared<SdxlCheckpointModel>(key, std::move(baked));
+                }, clean->bytes());
+            next->checkpoint_master = master;
+            auto typed = std::dynamic_pointer_cast<SdxlCheckpointModel>(master);
+            if (!typed) throw std::logic_error("prepared SDXL bake type mismatch");
+            next->checkpoint = std::dynamic_pointer_cast<const SDXLCheckpoint>(typed->checkpoint());
+            next->baked = true;
+        }
+        if (next->baked) {
+            next->stack.clear();
+            next->lora_masters.clear();
+        }
+        return next;
+    });
+    if (!cached_only && !result)
+        throw std::runtime_error("SDXL model could not be prepared: " + req.model);
+    return result;
+}
+
 // CPU-only resolve + SDXL LoRA host-bake into the SDXLCheckpoint cache, run by the off-GPU bake prep
 // stage AHEAD of text_encode. Mirrors prepare_pipeline_for_generate's SDXL baked path (same resolve,
 // shared key + clean loader + bake helper) but bakes on the CPU and does NOT build the pipeline/bundle or
@@ -1660,6 +1821,10 @@ void drop_hold_for_job(const std::shared_ptr<Job>& job, const std::shared_ptr<Mo
 void Dispatcher::bake_loras_for(GenerateParams& req, const std::string& job_id)
 {
     const auto holder = hold_owner_for(job_id);
+    if (req.prepared_sdxl && holder) {
+        (void)prepare_sdxl_identity(req, *holder, false, true);
+        return;
+    }
     std::string model_name = req.model;
     if (model_name.empty()) {
         auto names = registry_->checkpoint_names();
@@ -1729,6 +1894,10 @@ void Dispatcher::bake_loras_for(GenerateParams& req, const std::string& job_id)
 void Dispatcher::load_checkpoint_for(GenerateParams& req, const std::string& job_id)
 {
     const auto holder = hold_owner_for(job_id);
+    if (req.prepared_sdxl && holder) {
+        (void)prepare_sdxl_identity(req, *holder, false, false);
+        return;
+    }
     std::string model_name = req.model;
     if (model_name.empty()) {
         auto names = registry_->checkpoint_names();
@@ -1842,12 +2011,16 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     }
     auto* w = workers_[worker_index].get();
 
-    // Model resolve. Hot path: consult the resolved-checkpoint cache FIRST so a
-    // gen does NOT take the registry lock once a model has been resolved — a
-    // no-LoRA prompt then never touches the registry (and the hasher's write
-    // storm can't stall it). find_checkpoint is hit only on a cache miss or a
-    // stale (file-removed) entry; only Ready checkpoints are cached.
-    std::string model_name = req.model;
+    auto prepared = req.prepared_sdxl ? req.prepared_sdxl->snapshot() : nullptr;
+    if (req.prepared_sdxl && holder)
+        prepared = prepare_sdxl_identity(req, *holder, false, true);
+    if (prepared && prepared->request_sig != lora_request_identity(req.loras))
+        throw std::logic_error("SDXL request changed after content preparation");
+
+    // Prepared SDXL execution uses its frozen source and label. Other callers
+    // consult the resolved-checkpoint cache before entering the registry;
+    // only Ready checkpoints enter that cache.
+    std::string model_name = prepared ? prepared->label : req.model;
     if (model_name.empty()) {
         auto names = registry_->checkpoint_names();
         if (names.empty()) throw std::runtime_error("no checkpoints in registry");
@@ -1858,7 +2031,14 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                    [](unsigned char c){ return std::tolower(c); });
 
     std::optional<ModelEntry> entry;
-    {
+    if (prepared) {
+        entry.emplace();
+        entry->name = prepared->label;
+        entry->path = prepared->base.path;
+        entry->kind = ModelKind::SDXLCheckpoint;
+        entry->status = HashStatus::Ready;
+    }
+    if (!entry) {
         std::lock_guard<std::mutex> lk(ckpt_resolve_mu_);
         auto it = ckpt_resolve_cache_.find(lname);
         if (it != ckpt_resolve_cache_.end()) {
@@ -1949,7 +2129,9 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
       : (family == ModelFamily::LTX)    ? "ltx"
       : (family == ModelFamily::MinimaxH3) ? "h3"
       : "sdxl";
-    {
+    if (prepared) {
+        req.resolved_loras = prepared->stack;
+    } else {
         std::vector<std::pair<std::shared_ptr<const Weights>, float>> loras_resolved;
         std::vector<LoraRequest> loras_kept;
         for (const auto& lreq : req.loras) {
@@ -2095,13 +2277,24 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         else                       chosen = config_.vae_sdxl_default;
         const bool want_embedded_vae = chosen.empty();
 
-        if (!chosen.empty()) {
+        if (prepared && prepared->verified_vae_source) {
+            bundle.vae = prepared->verified_vae_source;
+        } else if (!chosen.empty()) {
             auto path = resolve_vae_path(chosen, config_.vaes_dir);
             if (!path.empty() && std::filesystem::exists(path)) {
                 bundle.vae = ModelSource(path);
             }
         }
 
+        if (prepared) {
+            bundle.sdxl_ckpt = prepared->checkpoint;
+            if (prepared->gpu_bake) {
+                bundle.pending_bake_stack = prepared->stack;
+                bundle.pending_bake_sig = prepared->stack_sig;
+            } else if (prepared->baked) {
+                req.resolved_loras.clear();
+            }
+        } else {
         // Build (or hit cache for) the typed SDXLCheckpoint. Per user
         // directive, the cache key does NOT include `want_embedded_vae`
         // — first load fixes whether the embedded VAE is materialised;
@@ -2148,6 +2341,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             req.resolved_loras.clear();
         } else {
             bundle.sdxl_ckpt = clean_master();
+        }
         }
     }
     pipe->set_bundle(std::move(bundle));

@@ -1,4 +1,5 @@
 #include "foxburrow/job.hpp"
+#include "foxburrow/prepared_sdxl_model.hpp"
 
 #include "foxburrow/config.hpp"     // DefaultsConfig / GpuConfig
 #include "foxburrow/dispatcher.hpp"
@@ -482,6 +483,9 @@ GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
           (params.hires_upscale > 1.0 ? SchedulingClass::GenerateHires
                                       : SchedulingClass::Generate)),
       family_(family), params_(std::move(params)) {
+    // Every accepted life owns a fresh identity, including same-ID retries.
+    params_.prepared_sdxl = family_ == ModelFamily::SDXL
+        ? std::make_shared<PreparedSdxlModel>(attempt_id(), params_.model) : nullptr;
     // Z-Image / Flux2 "hires" = a single generate pass at the upscaled target
     // resolution (capability + direct large-gen; no separate ESRGAN +
     // re-denoise pass). Bake the upscale into width/height ONCE here so the
@@ -698,6 +702,22 @@ void FusedGenerateJob::run(Lane& lane)
     throw_if_cancelled();
     auto* disp = dispatcher_for_generate();
     if (!disp) throw std::runtime_error("FusedGenerateJob: no Dispatcher set");
+    // The wrapper is not a WorkQueue owner. Bind against each real member and
+    // retain snapshots across the forward, including a head cancelled mid-run.
+    std::vector<std::shared_ptr<const PreparedSdxlWeights>> prepared;
+    std::vector<std::shared_ptr<GenerateJob>> prepared_members;
+    for (const auto& member : selected) {
+        if (!live(member)) continue;
+        try {
+            auto weights = disp->prepare_sdxl_for_execution(*member);
+            prepared.push_back(std::move(weights));
+            prepared_members.push_back(member);
+        } catch (const CancelledSignal&) {
+            if (live(member)) throw;
+        }
+    }
+    selected = std::move(prepared_members);  // rows are fixed before any forward
+    throw_if_cancelled();
     std::vector<GenerateParams> reqs;
     reqs.reserve(selected.size());
     for (const auto& member : selected) {
@@ -711,6 +731,38 @@ void FusedGenerateJob::run(Lane& lane)
     throw_if_cancelled();
     // Exceptions must reach the runner's OOM/fault classifier. Members remain
     // live through local recovery and only the final failure is fanned out.
+    bool same_contents = true;
+    for (std::size_t i = 1; i < prepared.size(); ++i)
+        if (prepared[i] && prepared[0] &&
+            (prepared[i]->base.sha256 != prepared[0]->base.sha256 ||
+             prepared[i]->stack_sig != prepared[0]->stack_sig ||
+             prepared[i]->vae_dtype != prepared[0]->vae_dtype ||
+             prepared[i]->vae_commitment != prepared[0]->vae_commitment)) same_contents = false;
+    if (!same_contents) {
+        // A replacement between members' resolutions cannot change a frozen
+        // attempt. Run its own weights sequentially within the admitted lane.
+        for (std::size_t i = 0; i < selected.size(); ++i) {
+            const auto& member = selected[i];
+            if (!live(member)) continue;
+            ThreadStageHooks one_member{
+                [&member](int step, int total) {
+                    if (total > 0) member->set_progress(100.0 * step / total);
+                }, {}, [&member, &live] { return !live(member); }};
+            try {
+                const auto img = disp->generate_direct(lane.index(), reqs[i]);
+                if (!live(member)) continue;
+                JobResult result;
+                result.content_type = "image/png";
+                result.bytes = foxburrow::encode_png_rgb(img.width, img.height,
+                    std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
+                WorkQueue::instance().on_job_complete(*member, std::move(result));
+            } catch (const CancelledSignal&) {
+                if (live(member)) throw;
+            }
+        }
+        set_state(JobState::Done);
+        return;
+    }
     auto imgs = disp->generate_batch_direct(lane.index(), reqs);
     if (imgs.size() != selected.size())
         throw std::runtime_error("fused batch produced a different number of images than members");

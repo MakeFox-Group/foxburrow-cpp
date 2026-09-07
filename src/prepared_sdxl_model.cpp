@@ -1,0 +1,132 @@
+#include "foxburrow/prepared_sdxl_model.hpp"
+
+#include "foxburrow/job.hpp"
+#include "foxburrow/progress.hpp"
+#include "foxburrow/sdxl_components.hpp"
+#include "foxburrow/vae_cache.hpp"
+
+#include <bit>
+#include <cmath>
+#include <stdexcept>
+
+namespace foxburrow {
+
+std::string lora_request_identity(const std::vector<LoraRequest>& requests) {
+    ContentDigest digest;
+    digest.field("foxburrow-lora-request-v1");
+    digest.integer(requests.size());
+    for (const auto& request : requests) {
+        if (!std::isfinite(request.scale)) throw std::invalid_argument("non-finite LoRA scale");
+        digest.field(request.name);
+        digest.integer(std::bit_cast<std::uint32_t>(request.scale));
+    }
+    return digest.finish();
+}
+
+PreparedSdxlModel::PreparedSdxlModel(std::uint64_t attempt, std::string label)
+    : attempt_(attempt), label_(std::move(label)),
+      commitment_("sdxl:unresolved:" + std::to_string(attempt)) {}
+
+std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::snapshot() const {
+    std::lock_guard lock(mu_);
+    return weights_.lock();
+}
+
+std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
+    Job& owner, bool cached_only, bool require_bake, const Builder& build) {
+    if (owner.attempt_id() != attempt_)
+        throw std::logic_error("prepared SDXL identity belongs to another attempt");
+    std::unique_lock preparing(prepare_mu_, std::defer_lock);
+    if (cached_only) {
+        if (!preparing.try_lock()) return snapshot();
+    } else {
+        preparing.lock();
+    }
+    const auto state = owner.state();
+    if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) {
+        if (cached_only) return nullptr;
+        throw CancelledSignal{};
+    }
+    auto old = snapshot();
+    if (old && (!require_bake || old->baked || old->gpu_bake || old->stack.empty())) return old;
+    auto next = build(old);
+    if (!next) return old;
+    if (!next->checkpoint || !next->checkpoint_master ||
+        next->checkpoint->source_sha256 != next->base.sha256 ||
+        (next->baked ? next->checkpoint->resolved_lora_sig != next->stack_sig
+                     : resolved_stack_sig(next->stack) != next->stack_sig))
+        throw std::logic_error("prepared SDXL weights do not match their identity");
+    if (old && (old->base.sha256 != next->base.sha256 ||
+                old->stack_sig != next->stack_sig || old->request_sig != next->request_sig))
+        throw std::logic_error("prepared SDXL attempt changed content");
+    ContentDigest commitment;
+    commitment.field("foxburrow-sdxl-commit-v1");
+    commitment.field(next->base.sha256);
+    commitment.field(next->stack_sig);
+    commitment.field(next->vae_commitment);
+    commitment.integer(static_cast<std::uint64_t>(next->vae_dtype));
+    auto key = commitment.finish();
+    // All allocating metadata copies precede ownership publication.
+    std::string label = next->label;
+    std::string sig = next->stack_sig;
+    SDXLCheckpointPayloads payloads;
+    if (next->gpu_bake || next->baked || next->stack.empty()) {
+        payloads.unet = sdxl_unet_residency_payload(next->checkpoint->unet_payload,
+            next->gpu_bake ? next->stack_sig : std::string{});
+        payloads.clip_l = next->checkpoint->clip_l_payload;
+        payloads.clip_g = next->checkpoint->clip_g_payload;
+        if (next->embedded_vae)
+            payloads.vae = vae_residency_payload(next->checkpoint->vae_payload,
+                                               "embedded", next->vae_dtype);
+        else if (next->verified_vae_source)
+            payloads.vae = vae_residency_payload(
+                payload_hash_of(next->vae_commitment + ":vae"), "", next->vae_dtype);
+    }
+    owner.add_hold(next);
+    {
+        std::lock_guard lock(mu_);
+        weights_ = next;
+        label_.swap(label);
+        stack_sig_.swap(sig);
+        commitment_.swap(key);
+        gpu_bake_ = next->gpu_bake;
+        baked_ = next->baked;
+        payloads_ = payloads;
+    }
+    if (old) owner.drop_hold(std::const_pointer_cast<PreparedSdxlWeights>(old));
+    return next;
+}
+
+std::string PreparedSdxlModel::commitment() const {
+    std::lock_guard lock(mu_);
+    return commitment_;
+}
+
+ModelRef PreparedSdxlModel::model_ref(const ModelRef& declared) const {
+    std::lock_guard lock(mu_);
+    ModelRef out = declared;
+    out.label = ((baked_ && declared.subkind != ModelSubkind::SdxlVae) ||
+                 (gpu_bake_ && declared.subkind == ModelSubkind::SdxlUnet))
+        ? baked_label(label_, stack_sig_) : label_;
+    return out;
+}
+
+std::vector<ContentKey> PreparedSdxlModel::component_keys(
+    const std::vector<ModelSubkind>& components) const {
+    std::lock_guard lock(mu_);
+    std::vector<ContentKey> out;
+    for (const auto component : components) {
+        ComponentPayloadHash hash;
+        switch (component) {
+            case ModelSubkind::SdxlUnet: hash = payloads_.unet; break;
+            case ModelSubkind::SdxlClipL: hash = payloads_.clip_l; break;
+            case ModelSubkind::SdxlClipG: hash = payloads_.clip_g; break;
+            case ModelSubkind::SdxlVae: hash = payloads_.vae; break;
+            default: continue;
+        }
+        if (hash.valid()) out.push_back({ModelRef{ModelFamily::SDXL, component, label_}, hash});
+    }
+    return out;
+}
+
+}  // namespace foxburrow

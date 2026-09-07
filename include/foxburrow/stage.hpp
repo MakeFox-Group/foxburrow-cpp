@@ -20,6 +20,7 @@
 #include "foxburrow/lane.hpp"
 #include "foxburrow/model.hpp"
 #include "foxburrow/content_key.hpp"  // Stage::keep_set returns these
+#include "foxburrow/stage_model_identity.hpp"
 #include "foxburrow/job.hpp"        // SchedulingClass + JobId
 #include "foxburrow/stage_role.hpp" // StageRole + the classify_stage default
 #include "foxburrow/alloc_owner.hpp"  // Stage IS an allocation owner
@@ -97,7 +98,14 @@ public:
     // §U.7 per-job forcing budget, stamped from the parent Job alongside the tier.
     std::optional<double> urgency_budget_ms() const { return urgency_budget_ms_; }
     void            set_urgency_budget_ms(std::optional<double> ms) { urgency_budget_ms_ = ms; }
-    const ModelRef& model_ref()    const { return model_; }
+    ModelRef model_ref() const {
+        return model_identity_ ? model_identity_->model_ref(model_) : model_;
+    }
+    // Installed during decomposition, before the stage becomes observable.
+    void set_model_identity(std::shared_ptr<const StageModelIdentity> identity) {
+        model_identity_ = std::move(identity);
+    }
+    const std::shared_ptr<const StageModelIdentity>& model_identity() const { return model_identity_; }
 
     // Bus handshake — subclass populates these in its constructor.
     const std::vector<OutputRef>&  inputs()  const { return inputs_; }
@@ -274,6 +282,7 @@ private:
     ServiceTier     service_tier_ = ServiceTier::Premium;
     std::optional<double> urgency_budget_ms_{};   // §U.7 from parent job
     ModelRef        model_;
+    std::shared_ptr<const StageModelIdentity> model_identity_;
 
     std::vector<OutputRef>  inputs_;
     std::vector<OutputRef>  after_;     // control-only ordering deps — gated on producer Done, no bus take

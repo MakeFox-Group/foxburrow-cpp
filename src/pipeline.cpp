@@ -5055,6 +5055,7 @@ bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const G
     // VAE source must agree — the pipeline only binds one bundle per batch,
     // so different overrides can't be served together.
     if (a.vae_override != b.vae_override) return false;
+    if (a.vae_dtype != b.vae_dtype) return false;
     // DeepCache: sdxl_generate_batch_impl has NO feature-reuse branch — it never
     // builds a UNetCache — so a fused member silently runs at full cost with no
     // caching. DeepCache is an APPROXIMATION, so that is an output change, not

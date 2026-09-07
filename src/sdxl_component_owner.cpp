@@ -601,8 +601,8 @@ CLIPLEncoder& SDXLPipeline::get_clip_l() {
             throw std::runtime_error("SDXLPipeline::get_clip_l: no SDXLCheckpoint bound");
         std::string lbl = label_;
         double evp = 1.0;
-        if (!sdxl_ckpt_->baked_lora_sig.empty()) {
-            lbl = baked_label(label_, sdxl_ckpt_->baked_lora_sig);
+        if (!sdxl_ckpt_->resolved_lora_sig.empty()) {
+            lbl = baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
             evp = baked_evict_priority_;
         }
         // Identity is the checkpoint's CLIP-L payload, so two merges that ship
@@ -724,8 +724,8 @@ CLIPGEncoder& SDXLPipeline::get_clip_g() {
             throw std::runtime_error("SDXLPipeline::get_clip_g: no SDXLCheckpoint bound");
         std::string lbl = label_;
         double evp = 1.0;
-        if (!sdxl_ckpt_->baked_lora_sig.empty()) {
-            lbl = baked_label(label_, sdxl_ckpt_->baked_lora_sig);
+        if (!sdxl_ckpt_->resolved_lora_sig.empty()) {
+            lbl = baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
             evp = baked_evict_priority_;
         }
         const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipG, lbl},
@@ -856,6 +856,10 @@ SDXLUNet& SDXLPipeline::get_unet() {
         }
         if (!sdxl_ckpt_)
             throw std::runtime_error("SDXLPipeline::get_unet: no SDXLCheckpoint bound");
+        if (pending_bake_sig_.empty() && !sdxl_ckpt_->resolved_lora_sig.empty()) {
+            lbl = baked_label(label_, sdxl_ckpt_->resolved_lora_sig);
+            evp = baked_evict_priority_;
+        }
         // One master per (base weights, WHOLE stack). The clean UNet and every
         // distinct stack coexist and evict independently, so returning to a stack
         // that is still resident costs nothing.
@@ -1613,8 +1617,9 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // A variant change is no longer a reason to skip: with the right label the
     // by-name row IS the target variant, and pinning it cannot block the swap
     // (each stack is its own master; nothing is refilled in place).
-    const std::string unet_stage_label = pending_bake_sig_.empty()
-        ? label_ : baked_label(label_, pending_bake_sig_);
+    const std::string host_bake_sig = sdxl_ckpt_ ? sdxl_ckpt_->resolved_lora_sig : std::string{};
+    const std::string unet_stage_label = baked_label(label_,
+        pending_bake_sig_.empty() ? host_bake_sig : pending_bake_sig_);
     TenantId unet_by_name = kNoTenant;
     if (keep.count(ComponentKind::UNet) != 0) {
         auto& res = residency_of(device_.index());
@@ -1625,7 +1630,7 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
         // UNet on the fleet, the warm copy went through make_room unpinned
         // and displaced() logged a false DISPLACED every time.
         if (unet_by_name == kNoTenant && pending_bake_sig_.empty())
-            unet_by_name = res.token_for_tenant(unet_fp8_tenant(label_));
+            unet_by_name = res.token_for_tenant(unet_fp8_tenant(unet_stage_label));
         if (unet_by_name != kNoTenant && unet_by_name != tok_unet_)
             hard_active.insert(unet_by_name);
     }
@@ -1634,11 +1639,9 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     // their by-name row is the copy the getter will return, and their guard
     // branch below is non-fatal -- so this only turns a logged re-acquire into
     // a silent hit. Resolved by the same tenant naming each getter registers.
-    // Baked checkpoints register their encoders/VAE under baked_label(label_,
-    // sig), exactly as the UNet does above -- the bare label_ never matched
-    // them, so the by-name pin was a silent miss for every baked stack.
-    const std::string comp_label = (sdxl_ckpt_ && !sdxl_ckpt_->baked_lora_sig.empty())
-        ? baked_label(label_, sdxl_ckpt_->baked_lora_sig) : label_;
+    // Host-baked encoders use the exact stack label. VAE bytes are unchanged
+    // by the bake and retain their own cache identity and bare display label.
+    const std::string comp_label = baked_label(label_, host_bake_sig);
     // The VAE is NOT baked: get_vae() registers it under the bare label_.
     auto pin_by_name = [&](ComponentKind k, TenantId tok, const char* subkind) -> TenantId {
         if (keep.count(k) == 0) return kNoTenant;

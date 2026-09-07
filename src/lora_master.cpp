@@ -12,19 +12,21 @@
 
 namespace foxburrow {
 
-std::shared_ptr<const Weights> lora_master(const std::filesystem::path& path,
-                                           const std::string& family_str,
-                                           const std::string& name) {
+std::shared_ptr<LoraMasterModel> lora_master_handle(const std::filesystem::path& path,
+    const std::string& family_str, const std::string& name, bool cached_only) {
     // The full digest is cached by file version; the same verified bytes
     // share a master regardless of path or display name.
-    const auto identity = file_content_identity(path);
+    const auto known = cached_only ? known_file_content_identity(path)
+                                  : std::optional<FileContentIdentity>{file_content_identity(path)};
+    if (!known) return nullptr;
+    const auto& identity = *known;
     ContentKey key;
     key.ref  = ModelRef{family_from_string(family_str.c_str()), ModelSubkind::Lora,
                         path.filename().string()};
     key.hash = payload_hash_of(identity.sha256 + ":lora");
 
     auto& pool = ModelCache::system().pool_for(key.type());
-    auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
+    auto produce = [&]() -> std::shared_ptr<ModelBase> {
         // THE ONLY READ. Gated like every other cold file read; the file is a
         // local here and dies before this lambda returns -- the master owns
         // its bytes (capture_file_to_host clones every tensor).
@@ -37,16 +39,25 @@ std::shared_ptr<const Weights> lora_master(const std::filesystem::path& path,
         identity.require_current();
         auto f = SafetensorsFile::open(path, identity.version);
         Weights bag = capture_file_to_host(*f, "", "lora:" + name, torch::kBFloat16);
+        // A later cached-only scheduler lookup must never start this RAM walk.
+        (void)bag.content_payload();
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t0).count();
         spdlog::info("[lora] '{}' read into RAM: {:.0f} MiB in {:.0f} ms (pool '{}')",
                      name, bag.bytes() / (1024.0 * 1024.0), ms, key.type().name());
         return std::make_shared<LoraMasterModel>(key, name, std::move(bag));
-    });
+    };
+    auto base = cached_only ? pool.get(key) : pool.get_or_produce(key, produce);
+    if (!base) return nullptr;
     auto m = std::dynamic_pointer_cast<LoraMasterModel>(base);
     if (!m) throw std::runtime_error("lora_master: key collision on " + key.describe());
     m->touch();
-    return m->bag();
+    return m;
+}
+
+std::shared_ptr<const Weights> lora_master(const std::filesystem::path& path,
+    const std::string& family_str, const std::string& name) {
+    return lora_master_handle(path, family_str, name)->bag();
 }
 
 }  // namespace foxburrow

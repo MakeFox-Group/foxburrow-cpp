@@ -24,6 +24,12 @@
 
 namespace foxburrow {
 
+ComponentPayloadHash vae_residency_payload(const ComponentPayloadHash& weights,
+    const std::string& qualifier, c10::ScalarType dtype) {
+    if (!weights.valid()) return {};
+    return payload_hash_of(weights.digest.hex() + ":" + qualifier + ":" +
+                           std::to_string(static_cast<int>(dtype)));
+}
 
 
 namespace {
@@ -38,9 +44,7 @@ LoadedVAE VAECache::get(const ModelSource& weights,
 {
     // Resolve the compute dtype: per-request override wins, else the
     // configured default for this prefix (standalone vs embedded).
-    const c10::ScalarType vae_dtype = dtype_override.has_value()
-        ? *dtype_override
-        : (prefix.empty() ? standalone_dtype_ : embedded_dtype_);
+    const c10::ScalarType vae_dtype = effective_dtype(prefix.empty(), dtype_override);
 
     return load_or_get_internal(
         /*identity=*/ identity_of(weights),
@@ -70,9 +74,7 @@ LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ck
     // Embedded VAE always carries the SDXLCheckpoint's "embedded" qualifier
     // and uses the embedded_dtype_ default (standalone_dtype_ is for
     // override VAE files only).
-    const c10::ScalarType vae_dtype = dtype_override.has_value()
-        ? *dtype_override
-        : embedded_dtype_;
+    const c10::ScalarType vae_dtype = effective_dtype(false, dtype_override);
     if (!ckpt || !ckpt->vae) {
         throw std::runtime_error(
             "VAECache::get_embedded: SDXLCheckpoint has no embedded VAE "
@@ -317,8 +319,7 @@ LoadedVAE VAECache::load_or_get_internal(
     }
     ContentKey ckey;
     ckey.ref  = ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, label};
-    ckey.hash = payload_hash_of(payload.digest.hex() + ":" + qualifier + ":" +
-                                std::to_string(static_cast<int>(vae_dtype)));
+    ckey.hash = vae_residency_payload(payload, qualifier, vae_dtype);
 
     auto& gpu = Gpus::instance().card(device.index());
     auto master = ModelCache::system().pool_for(ckey.type()).get_or_produce(

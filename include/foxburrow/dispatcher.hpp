@@ -37,6 +37,9 @@ namespace foxburrow {
 
 class Weights;
 class HostWarmer;
+class Job;
+class GenerateJob;
+struct PreparedSdxlWeights;
 
 // One-job-per-GPU dispatcher.
 //
@@ -175,6 +178,10 @@ public:
     // `job_id` (when given) takes a job-lifetime HOLD on the clean bag — this is what makes the
     // "never evict a master a running job holds" rule true between the prep and the GPU stages.
     void load_checkpoint_for(GenerateParams& req, const std::string& job_id = {});
+    // Scheduler-only warm lookup: no file-content reads, waits or materialisation.
+    void try_prepare_sdxl_identity(GenerateJob& job);
+    // Fused wrappers prepare against each real member's ownership boundary.
+    std::shared_ptr<const PreparedSdxlWeights> prepare_sdxl_for_execution(GenerateJob& job);
 
     // HOST WARMER — the bot's cache map + readiness hints (host_warmer.hpp).
     HostWarmer& host_warmer() { return *warmer_; }
@@ -395,13 +402,11 @@ public:
     // the card really is the only way to the ledger.
 
 private:
-    // sdxl_baked_key_path is GONE. It synthesised a "<stem>#bake=<hex>" sibling
-    // path to key baked variants, which existed only because Cache<T>'s key was
-    // a path. The pool keys by content -- (base payload, canonical stack sig) --
-    // so there is nothing left to fake.
-    //
-    // Clean-load path is still SHARED by prepare_pipeline_for_generate (inline
-    // GPU bake) and bake_loras_for (off-GPU prep bake) so they cannot drift.
+    std::shared_ptr<const PreparedSdxlWeights> prepare_sdxl_identity(
+        const GenerateParams& req, Job& owner, bool cached_only, bool require_bake);
+    // Clean loading is shared by preparation and direct execution. Baked pool
+    // keys combine verified base content with the exact ordered LoRA identity;
+    // no synthetic file path or rounded display signature authorizes reuse.
     SdxlCheckpointLoader make_clean_sdxl_loader(
         std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae);
     // `master_out` (optional) receives the pool's handle to the baked bag, for

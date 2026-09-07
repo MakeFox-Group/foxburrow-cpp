@@ -10,6 +10,7 @@
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/job.hpp"
+#include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
@@ -90,11 +91,8 @@ ensure_zimage_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 
 // ---- Stage::keep_set() helpers ------------------------------------------
 //
-// A keep-set is CONTENT, so building one means resolving each component's
-// §7.6.2 payload. For SDXL those come from the .fpcache without loading the
-// checkpoint, which is what lets a stage answer while placement is still
-// choosing a card. An unloaded checkpoint yields invalid hashes; those match
-// nothing resident, which is the correct answer rather than a guess.
+// SDXL preparation publishes exact component payloads. A pending identity
+// supplies no credit; placement never reads a checkpoint or guesses a bake.
 //
 // Stages with no components to keep return {} — they still have to SAY so,
 // because keep_set() is pure virtual precisely to stop a new stage silently
@@ -102,42 +100,21 @@ ensure_zimage_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 enum class SdxlComp : std::uint8_t { Unet, ClipL, ClipG, Vae };
 
 std::vector<foxburrow::ContentKey>
-sdxl_keep_keys(const foxburrow::ModelRef& m, std::initializer_list<SdxlComp> comps)
+sdxl_keep_keys(const Stage& stage, std::initializer_list<SdxlComp> comps)
 {
-    std::vector<foxburrow::ContentKey> out;
-    auto* disp = dispatcher_for_generate();
-    if (!disp || m.label.empty()) return out;
-    // STRIP THE BAKE SUFFIX BEFORE THE REGISTRY LOOKUP.
-    //
-    // A LoRA'd job's stage label is "<stem>#bake=<hex>" (baked_label), but
-    // find_checkpoint keys on the BARE STEM -- so the lookup missed for every
-    // baked job and sdxl_keep_keys returned {}. An empty keep set does not fail
-    // loudly; it just means the UNet/CLIP a LoRA'd denoise is about to run on
-    // are unpinned and can be evicted mid-forward.
-    //
-    // The payloads we want are the CLEAN checkpoint's regardless: the ledger
-    // entries for a baked variant carry the same component payloads (the bake
-    // sig lives in the key and the label, not in the per-component hashes).
-    std::string stem = m.label;
-    if (const auto hash = stem.find("#bake="); hash != std::string::npos)
-        stem.resize(hash);
-    const auto p = disp->sdxl_payloads_for(stem);
-    auto add = [&](const foxburrow::ComponentPayloadHash& h, foxburrow::ModelSubkind sk) {
-        if (!h.valid()) return;             // never loaded → cannot be resident
-        foxburrow::ContentKey k;
-        k.ref  = foxburrow::ModelRef{m.family, sk, m.label};
-        k.hash = h;
-        out.push_back(k);
-    };
-    for (auto c : comps) {
-        switch (c) {
-            case SdxlComp::Unet:  add(p.unet,   foxburrow::ModelSubkind::SdxlUnet);  break;
-            case SdxlComp::ClipL: add(p.clip_l, foxburrow::ModelSubkind::SdxlClipL); break;
-            case SdxlComp::ClipG: add(p.clip_g, foxburrow::ModelSubkind::SdxlClipG); break;
-            case SdxlComp::Vae:   add(p.vae,    foxburrow::ModelSubkind::SdxlVae);   break;
+    if (const auto& identity = stage.model_identity()) {
+        std::vector<ModelSubkind> kinds;
+        for (auto component : comps) {
+            switch (component) {
+                case SdxlComp::Unet: kinds.push_back(ModelSubkind::SdxlUnet); break;
+                case SdxlComp::ClipL: kinds.push_back(ModelSubkind::SdxlClipL); break;
+                case SdxlComp::ClipG: kinds.push_back(ModelSubkind::SdxlClipG); break;
+                case SdxlComp::Vae: kinds.push_back(ModelSubkind::SdxlVae); break;
+            }
         }
+        return identity->component_keys(kinds);
     }
-    return out;
+    return {};
 }
 
 // KEEP-SET KEYS BY REFERENCE — "pin MY components", the question a keep set asks.
@@ -493,7 +470,7 @@ public:
 class SdxlTextEncodeStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return sdxl_keep_keys(model_ref(), {SdxlComp::ClipL, SdxlComp::ClipG});
+        return sdxl_keep_keys(*this, {SdxlComp::ClipL, SdxlComp::ClipG});
     }
     SdxlTextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m,
                         int /*consumers*/, int width, int height,
@@ -596,7 +573,7 @@ public:
     // saves this stage nothing -- which is exactly the over-credit the
     // label-only warmth scorer used to hand out.
     std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return sdxl_keep_keys(model_ref(), {SdxlComp::Unet});
+        return sdxl_keep_keys(*this, {SdxlComp::Unet});
     }
     SdxlDenoiseStage(JobId jid, SchedulingClass sc, ModelRef m,
                      OutputRef te_ref, std::optional<OutputRef> latent_ref,
@@ -695,7 +672,7 @@ private:
 class SdxlVaeDecodeFinalStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return sdxl_keep_keys(model_ref(), {SdxlComp::Vae});
+        return sdxl_keep_keys(*this, {SdxlComp::Vae});
     }
     SdxlVaeDecodeFinalStage(JobId jid, SchedulingClass sc, ModelRef m,
                             OutputRef dep_ref, int consumers,
@@ -879,7 +856,7 @@ private:
 class SdxlVaeEncodeHiresStage : public Stage {
 public:
     std::vector<ContentKey> keep_set(const Gpu&) const override {
-        return sdxl_keep_keys(model_ref(), {SdxlComp::Vae});
+        return sdxl_keep_keys(*this, {SdxlComp::Vae});
     }
     // `te_ref` (round-6 audit): this stage READS ctx->encoded (the pre-encoded
     // prompts, to skip the local CLIP encode) while SdxlTextEncodeStage
@@ -1057,13 +1034,9 @@ std::vector<std::shared_ptr<Stage>>
 SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const auto& g  = as_generate(job);
     const auto& jid = ctx.job_id;
-    // Baked-LoRA variants get a stack-encoded label so the scheduler's residency
-    // bonus / evict-protect only match same-stack jobs (clean → bare stem).
-    const std::string label =
-        baked_label(g.params().model,
-                    g.params().loras.empty()
-                        ? std::string{}
-                        : canonical_stack_sig(g.params().loras));
+    // Decomposition only wires the identity provider. Warm lookup and cold
+    // preparation happen outside this combinatorial operation.
+    const std::string label = g.params().model;
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::SDXL, sk, label};
     };
@@ -1077,6 +1050,8 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // be topological — every producer before its consumers — which admit lints.
     std::vector<std::shared_ptr<Stage>> stages;
     auto push = [&](std::shared_ptr<Stage> s) {
+        if (s->model_ref().family == ModelFamily::SDXL)
+            s->set_model_identity(g.params().prepared_sdxl);
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
@@ -1162,7 +1137,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         // independent root: the control `after` edge orders the read behind
         // the write (round-6).
         const int veh = push(std::make_shared<SdxlVaeEncodeHiresStage>(
-            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
             OutputRef{esrgan, kSlotImageBytes},
             /*te_ref=*/OutputRef{te, kSlotSdxlPrompts},
             /*consumers=*/1, hw, hh));
@@ -1223,7 +1198,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             OutputRef{vd, kSlotSdxlImage},
             /*consumers=*/1, w, h));
         veh = push(std::make_shared<SdxlVaeEncodeHiresStage>(
-            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
             OutputRef{esrgan, kSlotImageBytes},
             /*te_ref=*/std::nullopt,   // transitively ordered: te -> dn -> vd -> esrgan
             /*consumers=*/1, hw, hh));

@@ -36,6 +36,11 @@ class Weights;
 
 class Gpu;
 
+// One spelling for the residency payload of a GPU-baked UNet. Host-baked
+// checkpoints supply their actual changed payload with an empty GPU signature.
+ComponentPayloadHash sdxl_unet_residency_payload(
+    const ComponentPayloadHash& clean, const std::string& gpu_bake_sig);
+
 // One master per (payload, dtype) for a single encoder slot.
 template <class Encoder>
 class ClipModel final : public Model<Encoder> {

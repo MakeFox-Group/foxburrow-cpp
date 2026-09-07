@@ -188,6 +188,12 @@ template class ClipStore<CLIPGEncoder>;
 // ---------------------------------------------------------------------------
 // UNet
 
+ComponentPayloadHash sdxl_unet_residency_payload(
+    const ComponentPayloadHash& clean, const std::string& gpu_bake_sig) {
+    if (!clean.valid() || gpu_bake_sig.empty()) return clean;
+    return payload_hash_of(clean.digest.hex() + ":bake:" + gpu_bake_sig);
+}
+
 ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
                             const std::string& bake_sig,
                             c10::ScalarType dtype,
@@ -927,10 +933,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // clean payload -- the eviction planner groups by payload and would
         // believe dropping one frees both. Clean keeps the raw checkpoint
         // payload so existing §7.6.2 content matching is unchanged.
-        re.payload        = bake_sig_.empty()
-                          ? unet_payload_
-                          : payload_hash_of(unet_payload_.digest.hex() +
-                                            ":bake:" + bake_sig_);
+        re.payload        = sdxl_unet_residency_payload(unet_payload_, bake_sig_);
         re.evict_priority = evict_priority_;
         std::weak_ptr<SDXLUNet> weak = model;
         // weak_from_this(), not `this` — the pool can now reap a master, so a raw

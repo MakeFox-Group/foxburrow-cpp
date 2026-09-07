@@ -2415,7 +2415,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             if (!lead) lead = s.get();
             // A blocked or larger first sibling must not prevent another
             // independently feasible tail in the component group from running.
-            auto decision = scheduler_.place(*s, blocked_for(s->job_id()));
+            //
+            // QUIET, like tail_can_place above: this is a probe over the
+            // siblings, up to width_cap of them per bucket per tick, and the
+            // dispatch below re-places the chosen lead with logging. Left
+            // loud, a bucket whose first N-1 members were transiently
+            // infeasible printed N placement lines every tick for as long as
+            // it persisted -- the busiest moments got the noisiest logs.
+            auto decision = scheduler_.place(*s, blocked_for(s->job_id()), /*quiet=*/true);
             if (auto* pl = std::get_if<Placement>(&decision);
                 pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size())
                 && card_free_for(pl->gpu_index, s->job_id())) {

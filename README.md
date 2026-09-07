@@ -165,12 +165,13 @@ static binary. No model weights are downloaded by the build.
 ## Configure and run
 
 Use an explicit `--config` path. The checked-in
-[INI example](conf/foxburrow.ini.example) contains useful tuning descriptions,
-but also stale material: all host-pool definitions are commented out, it
-still describes Wan/UMT5, and it omits newer settings. It cannot be copied
-unchanged into a working installation. [src/config.cpp](src/config.cpp)
-defines accepted keys and validation; [config.hpp](include/foxburrow/config.hpp)
-contains the default values, though some surrounding comments are historical.
+[INI example](conf/foxburrow.ini.example) supplies an active 32 GiB default
+host pool and current tokenizer settings. Size the pool for available RAM,
+set model paths and enabled GPU UUIDs, and enable the server before use.
+[src/config.cpp](src/config.cpp) defines accepted keys and validation;
+[config.hpp](include/foxburrow/config.hpp) contains the default values.
+Boolean spellings, full integer values, finite floating-point values, and
+numeric ranges are validated with named configuration errors.
 
 For a basic SDXL setup, create `conf/foxburrow.ini` along these lines. Replace
 the checkpoint path and GPU UUID, and choose a host-cache budget appropriate
@@ -284,10 +285,13 @@ kind, and parameters. Input bytes follow the JSON command as a binary
 message when `payload_bytes` is nonzero. The daemon answers with a claim
 result or refusal, then emits job events and `result_ready`. Binary outputs
 follow their result metadata; JSON results are inline. Clients acknowledge
-received results with `result_ack`. Unacknowledged terminal records are
-repeated in `terminal_jobs` until `ack_terminals`; attempt epochs protect
-reassigned work from stale messages. This state is in memory, not a durable
-job queue across daemon restarts.
+received results with `result_ack`, echoing the `result_token` from that
+result. Terminal records repeat in `terminal_jobs` until `ack_terminals`
+echoes each `{id, terminal_token}` in its `entries` array. The daemon advertises
+`delivery_ack_version=2` and requires exact tokens; deploy the corresponding
+makefoxbot client update with it. Attempt ownership and delivery revisions
+protect reused IDs from late callbacks and acknowledgements. This state is
+in memory and is lost when the daemon restarts.
 
 `demand`, `cache_map`, and readiness `hint` messages let makefoxsrv coordinate
 pending work and host warming. The current cold-checkpoint claim gate is
@@ -323,8 +327,12 @@ curl --fail --show-error --get \
 The current REST submission handler waits for completion and returns the
 result body. `wait_timeout` is in milliseconds, defaults to 60,000, and is
 clamped to 1–120,000. `wait=true` does not select an asynchronous/synchronous
-mode. A timeout does not cancel the submitted job, so do not blindly resubmit
-it. For asynchronous correlation and long-running work, use WebSocket.
+mode. Accepted responses carry `X-Job-Id` and a `Location` for polling;
+timeout/failure bodies also include `job_id` and `location`. A timeout leaves
+the job running: poll that handle or request cancellation before deciding
+whether to resubmit. Successful result responses include an `ETag`; echo it
+in `If-Match` when deleting `/api/v1/jobs/<id>/result`. For asynchronous
+submission and long-running work, use WebSocket.
 REST image-input operations take image bytes in the body and parameters in
 the query string, rather than the WebSocket JSON envelope.
 
@@ -355,6 +363,12 @@ contain superseded mechanisms and should not be treated as current setup
 instructions or proof that a feature works. The API blueprint, scheduler
 guide, and model README linked by the previous README are absent from this
 checkout.
+
+The 6 September remediation implements the 18 findings in [TOFIX.txt](TOFIX.txt).
+Final changes received source review and mental job-path simulation only,
+following the instruction to stop testing. Earlier isolated checks are
+recorded separately; no complete daemon or final client build is established.
+The [HTML manual](docs/html/index.html) describes the updated contracts.
 
 The repository includes focused diagnostic tools such as `vmm_check`,
 `layout_check`, and `fp8_layout_check`, plus WebSocket workload tooling under

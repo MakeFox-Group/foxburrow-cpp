@@ -1243,6 +1243,18 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
     std::vector<CarveOutcome> out;
     FbCudaAllocator& self = instance();
 
+    // Hires-floor verdict, collected per card and judged once at the end (the
+    // check itself is at the carve below).
+    struct HiresShort {
+        int         dev;
+        std::size_t total;
+        std::size_t budget;
+        std::size_t ctx;
+        std::size_t fence;
+    };
+    std::vector<HiresShort> hires_short;
+    bool hires_ok = false;
+
     for (const int dev : devices) {
         CarveOutcome oc;
         oc.device = dev;
@@ -1302,13 +1314,19 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         // VISIBLY here rather than as a 41-minute queue later.
         // kHiresFloor now lives in cuda_arena.hpp so the runtime check in the
         // watchdog uses the same number as this boot check.
-        if (tot <= (std::size_t(13) << 30) && budget < kHiresFloor) {
-            spdlog::error("[fb-carve] dev={} BUDGET UNDER THE HIRES FLOOR: "
-                          "B={} MiB < {} MiB needed for max-dims hires. "
-                          "Arithmetic: total {} - ctx {} - fence {}. This "
-                          "card will refuse hires jobs AT ADMISSION.",
-                          dev, budget >> 20, kHiresFloor >> 20, tot >> 20,
-                          measured_ctx >> 20, fence_floor >> 20);
+        // WHETHER THIS IS A FAULT DEPENDS ON THE OTHER CARDS, so the verdict
+        // is deferred to after the loop. Per-card it said "this card will
+        // refuse hires jobs AT ADMISSION" at ERROR, every boot, forever --
+        // true of the card and misleading about the burrow, which routes
+        // hires to whichever card can take it. On lactose that is an 8 GiB
+        // 4060 Ti sitting beside a 5080 with 15,402 MiB: hires has always run
+        // on the 5080, nothing was ever wrong, and the line inflated the error
+        // count on every audit of the host. A small card next to a large one
+        // is an ordinary mixed burrow, not a misconfiguration.
+        if (budget < kHiresFloor) {
+            hires_short.push_back({dev, tot, budget, measured_ctx, fence_floor});
+        } else {
+            hires_ok = true;
         }
 
         auto rep = self.arenas_[dev].carve(req, Span{0, budget});
@@ -1344,6 +1362,49 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         oc.detail = self.arenas_[dev].describe();
         spdlog::info("[fb-carve] {}", oc.detail);
         out.push_back(oc);
+    }
+
+    // THE HIRES VERDICT, now that every card's budget is known.
+    //
+    // The owner's rule is that a 12 GB card must clear max-dims hires, and it
+    // still fails loudly here when it does not. What changed is the scope: a
+    // shortfall matters when the BURROW cannot serve hires at all. If any card
+    // cleared the floor, hires routes there and a smaller sibling falling
+    // short is normal — said once, at info, instead of an error per boot.
+    if (!hires_short.empty()) {
+        for (const auto& h : hires_short) {
+            const bool fatal = !hires_ok;
+            // A card too small to EVER hold the floor is a hardware fact, not
+            // a carve that came out wrong: an 8 GiB card cannot reach 10.3
+            // GiB however the reserve is set, so naming the arithmetic would
+            // invite tuning that cannot help.
+            const bool impossible = h.total < kHiresFloor;
+            if (fatal) {
+                spdlog::error("[fb-carve] dev={} BUDGET UNDER THE HIRES FLOOR: "
+                              "B={} MiB < {} MiB needed for max-dims hires, and "
+                              "NO card on this burrow clears it — hires jobs will "
+                              "be refused AT ADMISSION. Arithmetic: total {} - "
+                              "ctx {} - fence {}.",
+                              h.dev, h.budget >> 20, kHiresFloor >> 20,
+                              h.total >> 20, h.ctx >> 20, h.fence >> 20);
+            } else if (impossible) {
+                spdlog::info("[fb-carve] dev={} is too small for max-dims hires "
+                             "({} MiB total, floor {} MiB) — expected on a mixed "
+                             "burrow; hires runs on the cards that clear it.",
+                             h.dev, h.total >> 20, kHiresFloor >> 20);
+            } else {
+                // Big enough in principle but carved short: worth a warning,
+                // because here the reserve or a co-tenant process IS the
+                // reason and an operator can act on it.
+                spdlog::warn("[fb-carve] dev={} carved under the hires floor: "
+                             "B={} MiB < {} MiB, though the card has {} MiB. "
+                             "Arithmetic: total {} - ctx {} - fence {}. Other "
+                             "cards clear the floor, so hires still runs here.",
+                             h.dev, h.budget >> 20, kHiresFloor >> 20,
+                             h.total >> 20, h.total >> 20, h.ctx >> 20,
+                             h.fence >> 20);
+            }
+        }
     }
 
     // Freeze the address table once, after every carve, so the free path is

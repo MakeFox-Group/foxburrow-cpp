@@ -4,7 +4,7 @@ Source baseline: a741262 (foxburrow main)
 Integration baseline: makefoxbot 80fb5721 (master)
 Review range: foxburrow 5126171..a741262; makefoxbot 73f012a6..80fb5721
 Status: follow-up remediation IN PROGRESS; open work only.
-Ledger: 3 confirmed findings (2 HIGH, 1 MEDIUM), 0 contract questions.
+Ledger: 1 confirmed finding (MEDIUM), 0 contract questions.
 
 Scope and evidence
 ------------------
@@ -23,30 +23,6 @@ is not evidence that device transfers were avoided.
 
 Open findings
 =============
-F058 — HIGH — REST result offload can schedule duplicate user deliveries
-Status: CONFIRMED / SOURCE — integration regression in makefoxbot 80fb5721
-Evidence (makefoxbot): src/makefoxsrv/cs/FoxBurrowWorker.cs:678–708,1713–1774,
-                      3521–3555; src/makefoxsrv/cs/FoxQueue.cs:2294–2333;
-                      src/makefoxsrv/cs/FoxSendQueue.cs:267–283,494,608–671;
-                      src/makefoxsrv/cs/FoxTelegram.cs:438.
-Trigger: cached large-result handoff with a completed per-job side-effect tail.
-         The REST task starts before its AddOrUpdate factory result is installed.
-Defect: the existing dictionary factories start tasks/continuations, and the
-        new REST task enqueues delivery from a second thread. Let the old tail
-        be T. The outer factory starts fetch F, pauses before publication; F
-        downloads and the nested factory schedules delivery D1 behind T. The
-        outer call publishes F; the nested compare/update loses and retries,
-        scheduling D2 behind F. Both scheduled delivery tasks execute. The
-        delivery claim ran once before enqueueing and cannot guard these copies.
-Impact: duplicate image persistence, queueing and user sends. Send/SendBurrowResult
-        do not claim again, and Telegram sends mint distinct random IDs.
-Fix direction: publish one inert work node under a narrow per-job serialization
-               boundary before starting it. Do not schedule work inside retryable
-               dictionary factories; cleanup must remove only its owned tail.
-Dependency evidence: Microsoft documents that AddOrUpdate factories can run
-                     multiple times outside the dictionary's internal locks:
-https://learn.microsoft.com/en-us/dotnet/api/system.collections.concurrent.concurrentdictionary-2.addorupdate
-
 F059 — MEDIUM — Scheduler accounting still uses the superseded LoRA identity
 Status: CONFIRMED / SOURCE — integration regression in 5e03ffa
 Evidence: src/scheduler_driver.cpp:401–405,443–476,499–506,1303–1314;
@@ -70,32 +46,6 @@ Impact: parallel admission can omit an entire additional model's weights,
 Fix direction: carry a shared resolved content identity through cache ownership,
                commitment accounting, stage requirements and warm lookup. Before
                resolution, grant no shared-weight credit from rounded labels.
-
-F061 — HIGH — Slow UI work can expire a large result before retrieval starts
-Status: CONFIRMED / SOURCE — integration regression in makefoxbot 80fb5721
-Evidence (makefoxbot): src/makefoxsrv/cs/FoxBurrowWorker.cs:701–708,3521–3563;
-                      src/makefoxsrv/cs/FoxQueue.cs:1861–1865;
-                      src/makefoxsrv/cs/FoxTelegram.cs:546–558;
-                      src/wtelegramclient-multipath/src/Client.cs:1357–1404,3093.
-Evidence (foxburrow): include/foxburrow/config.hpp:938;
-                     src/work_queue.cpp:948–986; src/http_server.cpp:5675–5681.
-Trigger: a previously sent Telegram progress edit loses all transport paths
-         while the burrow connection remains healthy. A binary result over
-         64 MiB completes during a Telegram outage exceeding the configured
-         terminal retention window (120 seconds by default).
-Defect: REST retrieval is queued behind the per-job UI/DB side-effect tail.
-        That progress RPC has no deadline; the vendored reconnect loop can
-        leave its promise pending until connectivity returns. No GET or
-        download progress occurs while the earlier UI operation is blocked.
-Impact: the daemon reaps the completed result before the first GET. Eventual
-        retrieval returns 404 and the client requeues inference. The previous
-        binary path claimed and retained received bytes before waiting for UI
-        side effects, so the new handoff couples output survival to Telegram
-        availability and can force unnecessary regeneration and H2D.
-Fix direction: give retrieval an independent transport lifetime, capture and
-               revalidate exact attempt ownership, then queue delivery after
-               the complete bytes have been received and delivery is claimed.
-               Do not let progress edits delay fetching retained output.
 
 Prior closure record
 --------------------

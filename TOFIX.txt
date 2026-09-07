@@ -4,7 +4,7 @@ Source baseline: a741262 (foxburrow main)
 Integration baseline: makefoxbot 80fb5721 (master)
 Review range: foxburrow 5126171..a741262; makefoxbot 73f012a6..80fb5721
 Status: remediation re-audit IN PROGRESS; open work only.
-Ledger: 1 confirmed finding and 0 contract questions remain open.
+Ledger: 5 confirmed findings and 0 contract questions remain open.
 
 Scope and evidence
 ------------------
@@ -41,6 +41,83 @@ Fix direction: refresh a master's source through an explicit synchronized
                equal-content replacement interface and take an immutable source
                snapshot per materialisation. Preserve the content key and valid
                device copies so refreshing metadata does not cause extra H2D.
+
+F057 — HIGH — Relocation rehash steals an unrelated model's logical name
+Status: CONFIRMED / SOURCE — regression in c98efa5
+Evidence: src/model_registry.cpp:1907–1913,1943–1956,1988–2015,2035–2037.
+Trigger: /a/foo.safetensors owns the logical name foo. Externally rename a
+         different /b/bar.safetensors to /c/foo.safetensors while both files
+         remain registered. Applies to checkpoints and LoRAs of the same kind.
+Defect: relocate_path preserves the unrelated incumbent and logs the conflict,
+        then queues the newly required version verification. Ready publication
+        subsequently assigns the name index unconditionally to the moved entry.
+Impact: a request for the established name silently resolves different model
+        bytes after the background worker finishes, despite the collision rule.
+Fix direction: centralize conditional name publication and use the same
+               incumbent-preserving rule in relocation and Ready publication;
+               conflicting entries can remain addressable by path and hash.
+
+F058 — HIGH — REST result offload can schedule duplicate user deliveries
+Status: CONFIRMED / SOURCE — integration regression in makefoxbot 80fb5721
+Evidence (makefoxbot): src/makefoxsrv/cs/FoxBurrowWorker.cs:678–708,1713–1774,
+                      3521–3555; src/makefoxsrv/cs/FoxQueue.cs:2294–2333;
+                      src/makefoxsrv/cs/FoxSendQueue.cs:267–283,494,608–671;
+                      src/makefoxsrv/cs/FoxTelegram.cs:438.
+Trigger: cached large-result handoff with a completed per-job side-effect tail.
+         The REST task starts before its AddOrUpdate factory result is installed.
+Defect: the existing dictionary factories start tasks/continuations, and the
+        new REST task enqueues delivery from a second thread. Let the old tail
+        be T. The outer factory starts fetch F, pauses before publication; F
+        downloads and the nested factory schedules delivery D1 behind T. The
+        outer call publishes F; the nested compare/update loses and retries,
+        scheduling D2 behind F. Both scheduled delivery tasks execute. The
+        delivery claim ran once before enqueueing and cannot guard these copies.
+Impact: duplicate image persistence, queueing and user sends. Send/SendBurrowResult
+        do not claim again, and Telegram sends mint distinct random IDs.
+Fix direction: publish one inert work node under a narrow per-job serialization
+               boundary before starting it. Do not schedule work inside retryable
+               dictionary factories; cleanup must remove only its owned tail.
+Dependency evidence: Microsoft documents that AddOrUpdate factories can run
+                     multiple times outside the dictionary's internal locks:
+https://learn.microsoft.com/en-us/dotnet/api/system.collections.concurrent.concurrentdictionary-2.addorupdate
+
+F059 — MEDIUM — Scheduler accounting still uses the superseded LoRA identity
+Status: CONFIRMED / SOURCE — integration regression in 5e03ffa
+Evidence: src/scheduler_driver.cpp:401–405,443–476,499–506,1303–1314;
+          src/dispatcher.cpp:1567,2110; src/sdxl_components.cpp:199;
+          src/sdxl_component_owner.cpp:853–864;
+          src/stage_decomposers.cpp:1062–1066; src/residency.cpp:430.
+Trigger: concurrent same-checkpoint jobs whose LoRA scales round identically
+         (such as 0.50001 and 0.50002), reversed LoRA order, or a repeated GPU
+         bake that should receive credit for its resident weights.
+Defect: cache/mutation keys now distinguish exact ordered resolved contents,
+        but committed-slot deduplication still uses sorted, four-decimal
+        canonical_stack_sig. Distinct baked UNets receive shared-weight credit.
+        Conversely, warm credit and stage labels still hash the canonical
+        signature while GPU-bake residency labels hash the resolved signature,
+        so the exact same warm UNet no longer matches those lookups.
+Impact: parallel admission can omit an entire additional model's weights,
+        causing avoidable capacity failures/retries. A reusable warm bake can
+        instead be refused or routed away, losing residency and adding H2D.
+        Exact ordered fusion comparison itself was checked and does not merge
+        those differing request stacks.
+Fix direction: carry a shared resolved content identity through cache ownership,
+               commitment accounting, stage requirements and warm lookup. Before
+               resolution, grant no shared-weight credit from rounded labels.
+
+F060 — MEDIUM — A malformed fingerprint digest aborts the directory scan
+Status: CONFIRMED / SOURCE — regression in 5e03ffa
+Evidence: src/fp_cache.cpp:49–80; src/model_registry.cpp:904–913,1382–1388,
+          1543–1552; src/content_digest.cpp:154–159.
+Trigger: a persisted v3 fingerprint row has matching size, mtime and FileVersion,
+         but its nonempty sha256 is not a lowercase 64-digit hexadecimal digest.
+Defect: the row loader accepts the string and scan_directory treats nonempty as
+        sufficient validation. The new verified-identity seed routine throws;
+        exception handling surrounds the directory walk, not the individual row.
+Impact: this file and later files in the walk are absent from discovery. The
+        next reconciliation encounters the same cache row and aborts again.
+Fix direction: validate digest syntax at the cache boundary and treat malformed
+               rows as misses, queueing full verification without aborting peers.
 
 Prior closure record
 --------------------

@@ -3,8 +3,8 @@ Audit date: 2026-09-07
 Source baseline: a741262 (foxburrow main)
 Integration baseline: makefoxbot 80fb5721 (master)
 Review range: foxburrow 5126171..a741262; makefoxbot 73f012a6..80fb5721
-Status: remediation re-audit COMPLETE by source review; open work only.
-Ledger: 6 confirmed findings (4 HIGH, 2 MEDIUM), 0 contract questions.
+Status: follow-up remediation IN PROGRESS; open work only.
+Ledger: 5 confirmed findings (3 HIGH, 2 MEDIUM), 0 contract questions.
 
 Scope and evidence
 ------------------
@@ -23,25 +23,6 @@ is not evidence that device transfers were avoided.
 
 Open findings
 =============
-F056 — HIGH — Content-identical VLM replacement strands the cached reload source
-Status: CONFIRMED / SOURCE — regression in 5e03ffa
-Evidence: src/dispatcher.cpp:1396–1399,1414,1433–1451,1504,1540–1553;
-          src/content_digest.cpp:192–200; src/model_cache.cpp:529–551,565–568.
-Trigger: load a caption model, then touch or byte-identically replace a shard
-         or tokenizer. Subsequently load that model on a second GPU or reload
-         a device copy after eviction.
-Defect: the freshly resolved directory has the same content key, so the pool
-        returns the existing VlmModel and discards the new source descriptor.
-        That master permanently retains the original FileVersions. Its next
-        materialise() rejects those stale versions despite unchanged bytes.
-Impact: valid captions repeatedly fail to reload. A forever pool never reaps
-        the master, requiring restart or changed contents to escape the entry.
-        A resident copy also prevents ordinary dead-master reaping.
-Fix direction: refresh a master's source through an explicit synchronized
-               equal-content replacement interface and take an immutable source
-               snapshot per materialisation. Preserve the content key and valid
-               device copies so refreshing metadata does not cause extra H2D.
-
 F057 — HIGH — Relocation rehash steals an unrelated model's logical name
 Status: CONFIRMED / SOURCE — regression in c98efa5
 Evidence: src/model_registry.cpp:1907–1913,1943–1956,1988–2015,2035–2037.

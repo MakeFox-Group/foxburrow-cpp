@@ -1388,15 +1388,30 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
 
 namespace {
 
-// The VLM master: one per (directory, model name), with the card it runs on as
-// a DeviceCopy underneath rather than part of the identity. Same shape as the
-// upscaler and bgremover, and it lives in the same [cache-3] forever pool.
+// One VLM master per verified directory contents and caption backend. Source
+// locations/versions can change without discarding its reusable device copies.
+// The master lives in the same [cache-3] forever pool as the other auxiliaries.
 class VlmModel final : public Model<VLMModel> {
 public:
     VlmModel(ContentKey key, DirectoryContentIdentity source, std::string name,
              bool is_qwen)
-        : Model<VLMModel>(std::move(key)), source_(std::move(source)),
+        : Model<VLMModel>(std::move(key)),
+          source_(std::make_shared<const DirectoryContentIdentity>(std::move(source))),
           name_(std::move(name)), is_qwen_(is_qwen) {}
+
+    // A content-key hit can arrive through a new path or byte-identical file
+    // replacement. Publish its verified source without invalidating residency.
+    void refresh_source(DirectoryContentIdentity source, bool is_qwen) {
+        auto next = std::make_shared<const DirectoryContentIdentity>(std::move(source));
+        std::lock_guard lock(source_mu_);
+        if (is_qwen != is_qwen_ || next->file_set != source_->file_set ||
+            next->sha256 != source_->sha256)
+            throw std::logic_error("vlm: source refresh changes model content");
+        // Validate under the publication lock: an earlier resolver delayed by
+        // another request must not overwrite its replacement with stale versions.
+        next->require_current();
+        source_.swap(next);
+    }
 
     // NO HOST MASTER, and this one cannot have one even in principle -- it is
     // not a deferral.
@@ -1425,19 +1440,23 @@ protected:
         // phase. Model::on()'s latch only serialises the SAME model on the SAME
         // card, so this gate is still what bounds cold reads across cards.
         auto gate = model_loader_gate().acquire();
+        // Select after waiting for the gate so intervening refreshes are visible.
+        // Retain one immutable manifest across tokenizer/shard reads and checks;
+        // another card may publish a newer source while this load is in flight.
+        const auto source = source_snapshot();
 
         std::shared_ptr<JoyCaption>        jc;
         std::shared_ptr<Qwen25VLCaptioner> qc;
         std::size_t total_bytes = 0;
         std::string subkind;
-        source_.require_current();
-        const auto verify_shards = [this](const auto& shards) {
+        source->require_current();
+        const auto verify_shards = [&source](const auto& shards) {
             for (const auto& shard : shards)
-                source_.require_member(shard->path(), shard->source_version());
-            source_.require_current();
+                source->require_member(shard->path(), shard->source_version());
+            source->require_current();
         };
         if (is_qwen_) {
-            auto ss = Qwen25VLCaptioner::open_shards(source_.root, &source_);
+            auto ss = Qwen25VLCaptioner::open_shards(source->root, source.get());
             verify_shards(ss.shards);
             gate.release();
             c10::cuda::CUDAGuard cg(device);
@@ -1447,7 +1466,7 @@ protected:
             total_bytes = std::size_t{20} << 30;
             subkind = "qwen25vl";
         } else {
-            auto ss = JoyCaption::open_shards(source_.root, &source_);
+            auto ss = JoyCaption::open_shards(source->root, source.get());
             verify_shards(ss.shards);
             gate.release();
             c10::cuda::CUDAGuard cg(device);
@@ -1501,7 +1520,13 @@ protected:
     }
 
 private:
-    DirectoryContentIdentity source_;
+    std::shared_ptr<const DirectoryContentIdentity> source_snapshot() {
+        std::lock_guard lock(source_mu_);
+        return source_;
+    }
+
+    std::mutex source_mu_;
+    std::shared_ptr<const DirectoryContentIdentity> source_;
     std::string           name_;
     bool                  is_qwen_ = false;
 };
@@ -1546,6 +1571,9 @@ std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
         key, [&]() -> std::shared_ptr<ModelBase> {
             return std::make_shared<VlmModel>(key, source, mname, is_qwen);
         });
+    auto vlm_master = std::dynamic_pointer_cast<VlmModel>(master);
+    if (!vlm_master) throw std::logic_error("vlm: content key belongs to another model type");
+    vlm_master->refresh_source(source, is_qwen);
     // copy_on: on() releases the master's lock at return, so even this single
     // expression reads ptr_as through a reference an eviction may already have
     // erased. A caption runs for seconds, so the owning handle matters twice over.

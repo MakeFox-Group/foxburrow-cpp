@@ -198,12 +198,14 @@ private:
     //
     // A layout hash is stable across cycles and shared by every block of the
     // same shape, so it is the right key; there just has to be one per shape.
-    // Absent from the map = no ring for that shape (the arena could not place
-    // one), and the loader falls back to ordinary band allocations.
+    // The map retains requested shapes after allocation refusal so later
+    // blocks can retry, and so destruction relinquishes every acquired ring.
+    // The owner ID distinguishes independent prefetchers with equal layouts.
     //
     // Keyed as the underlying integer type so this header pulls in no allocator
     // dependency.
     std::string        tenant_;   // component these rings belong to; may be empty
+    const std::uint64_t ring_owner_;
     std::unordered_map<std::uint64_t, std::size_t> ring_bytes_;
     std::uint64_t      block_seq_ = 0;
     std::optional<at::cuda::CUDAStream> copy_stream_;  // lazy: needs a CUDA context

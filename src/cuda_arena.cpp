@@ -1285,131 +1285,58 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     return p;
 }
 
-bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes,
-                        const std::string& tenant) {
-    // key != 0 is an INVARIANT, not a convenience: t_ring_filling == 0 is
-    // the not-filling sentinel, and end_ring_block matches rings by key —
-    // a ring carved at key 0 would make the refused/no-op bracket's
-    // end_ring_block spuriously end_block() it. release_ring already
-    // refuses key 0; refuse it at the mint too.
-    if (!carved() || key == 0 || depth == 0 || entry_bytes == 0) return false;
-    if (abandoned_.load(std::memory_order_acquire)) return false;
+bool Arena::ensure_ring(RingOwner owner, LayoutKey key, std::uint32_t depth,
+                        std::size_t entry_bytes, const std::string& tenant) {
+    if (!carved() || owner == 0 || key == 0 || depth == 0 || entry_bytes == 0)
+        return false;
+    if (entry_bytes > std::numeric_limits<std::size_t>::max() - (kSlotAlign - 1))
+        return false;
+    const std::size_t entry = align_up(entry_bytes, kSlotAlign);
+    if (entry > std::numeric_limits<std::size_t>::max() / depth) return false;
+    const std::size_t want = entry * depth;
     std::unique_lock<std::mutex> lk(mu_);
     if (abandoned_.load(std::memory_order_relaxed)) return false;
-    for (auto& r : rings_) {
-        if (r.key() != key) continue;
-        // NEVER ADOPT A SHALLOWER RING (audit r5). Entry reuse distance is
-        // the ring's OWN depth (begin_block indexes block % depth) and the
-        // caller's in-flight window is the depth it asked for (lookahead+1):
-        // fewer entries than the window lets a fill overwrite an entry the
-        // forward pass is still reading — torn weights / NaN, no crash, the
-        // black-frame class. Reachable only through an ownerless leftover: a
-        // live owner always asks with the depth it carved, but the
-        // prefetcher dtor's timeout arm deliberately keeps rings a wedged
-        // copy stream may still be writing, and the successor's
-        // headroom-derived depth is LIKELY larger (the eviction that killed
-        // the owner freed bytes). Releasing the leftover here would re-open
-        // the unmap-under-write class the keep exists to close, so REFUSE
-        // instead: the caller streams from the bands (correct, slower), and
-        // the leftover stands until a depth<= successor adopts it or the
-        // process restarts. An oversized ENTRY ask needs no twin guard —
-        // bump() returns nullopt for a block that outgrows its entry and
-        // that region falls back to a band.
-        if (r.depth() < depth) {
-            // RATE-LIMITED (audit r6): the prefetcher re-claims the ring per
-            // BLOCK, so a standing leftover repeats this refusal for every
-            // streamed block of every job of the layout — one line per block
-            // is log spam in exactly the wedged regime the operator is
-            // reading the log in.
-            static std::atomic<std::uint64_t> n{0};
-            const auto k = n.fetch_add(1, std::memory_order_relaxed);
-            if (k < 8 || (k & 0xFFu) == 0)
-                spdlog::warn("[fb-ring] dev={} key=0x{:x} exists at depth {} < "
-                             "requested {} — NOT adopted (ownerless leftover); "
-                             "caller falls back to band streaming "
-                             "(occurrence {})",
-                             device_, key, r.depth(), depth, k + 1);
+    const auto existing = [&]() -> RingSlot* {
+        for (auto& ring : rings_)
+            if (ring.owner() == owner && ring.key() == key) return &ring;
+        return nullptr;
+    };
+    const auto compatible = [&](RingSlot& ring) {
+        if (ring.retiring() || ring.depth() < depth || ring.entry_bytes() < entry)
             return false;
-        }
-        // Idempotent, but adopt a tenant if this call supplies one and the ring
-        // is still anonymous. The ring is claimed lazily on the first block,
-        // which can happen before the owner has a name to give.
-        if (r.tenant().empty() && !tenant.empty()) r.set_tenant(tenant);
+        if (ring.tenant().empty() && !tenant.empty()) ring.set_tenant(tenant);
         return true;
-    }
+    };
+    if (auto* ring = existing()) return compatible(*ring);
 
-    const std::size_t want = align_up(entry_bytes, kSlotAlign) * depth;
-    // Ring spans are persistent VA and go in the DURABLE band, like slots.
-    // Before the split, ring teardown freed VA in the same list weight slots
-    // were carving from, so a ring's death could hole the weights run. It
-    // cannot now: the hole lands in durable's list, which only durable asks
-    // search — and rings ARE durable, so the reuse is exact rather than
-    // accidental.
-    //
-    // The commit runs driver calls — drop mu_ around it; ensure_ring is
-    // idempotent, so a racing double-carve of one key resolves by the re-check
-    // below and the loser returns its span.
-    lk.unlock();
-    auto got = space_.alloc(want, VmmSpace::Band::durable);
-    lk.lock();
-    if (abandoned_.load(std::memory_order_relaxed)) return false;
-    if (got.fail != VmmSpace::Fail::ok) {
-        if (reap_free_slots_locked_() > 0) {
-            lk.unlock();
-            got = space_.alloc(want, VmmSpace::Band::durable);
-            lk.lock();
-        }
-    }
-    if (got.fail == VmmSpace::Fail::va_exhausted) {
-        // Vacant spans hold VA; only VA pressure justifies destroying them.
-        if (reap_free_slots_locked_(/*hard=*/true) > 0) {
-            lk.unlock();
-            got = space_.alloc(want, VmmSpace::Band::durable);
-            lk.lock();
-        }
-    }
-    if (got.fail != VmmSpace::Fail::ok ||
-        abandoned_.load(std::memory_order_relaxed)) return false;
-    for (auto& r : rings_) {
-        if (r.key() != key) continue;
-        // Another lane carved this ring while the lock was down. Keep
-        // theirs; give ours back (unpinned — it never was).
-        //
-        // SAME DEPTH GUARD AS THE FIRST LOOP (audit r6): the winner's depth
-        // is ITS caller's headroom-derived ask, which can differ from ours —
-        // two lanes configuring one layout race exactly this window, and
-        // adopting a shallower winner here re-opens the entry-reuse tear
-        // (fill overwrites an entry the forward's in-flight window is still
-        // reading) that the first loop's refusal closes. Decide and adopt
-        // the tenant NOW, while the reference is valid: rings_ is a vector
-        // and the unlock below lets a peer emplace (reallocate) or release
-        // (compact) it, so `r` must not be touched after the gap.
-        const std::uint32_t theirs = r.depth();
-        const bool too_shallow = theirs < depth;
-        if (!too_shallow && r.tenant().empty() && !tenant.empty())
-            r.set_tenant(tenant);
-        Span mine = *got.span;
+    // Commit outside the arena lock. Different owners keep different spans;
+    // a repeated claim by this owner resolves its own winner after the gap.
+    const auto allocate = [&]() {
         lk.unlock();
-        (void)space_.release_span(mine);
+        auto result = space_.alloc(want, VmmSpace::Band::durable);
         lk.lock();
-        if (abandoned_.load(std::memory_order_relaxed)) return false;
-        if (too_shallow) {
-            spdlog::warn("[fb-ring] dev={} key=0x{:x} raced a peer carve that "
-                         "won at depth {} < requested {} — ours released, "
-                         "theirs NOT adopted; caller falls back to band "
-                         "streaming",
-                         device_, key, theirs, depth);
-            return false;
-        }
-        return true;
+        return result;
+    };
+    auto got = allocate();
+    if (abandoned_.load(std::memory_order_relaxed)) return false;
+    if (got.fail != VmmSpace::Fail::ok && reap_free_slots_locked_() > 0)
+        got = allocate();
+    if (abandoned_.load(std::memory_order_relaxed)) return false;
+    if (got.fail == VmmSpace::Fail::va_exhausted &&
+        reap_free_slots_locked_(/*hard=*/true) > 0)
+        got = allocate();
+    if (abandoned_.load(std::memory_order_relaxed) ||
+        got.fail != VmmSpace::Fail::ok) return false;
+    if (auto* ring = existing()) {
+        (void)space_.release_span(*got.span); // never served; no device reader
+        return compatible(*ring);
     }
-    auto span = got.span;
-    space_.pin(*span, VmmSpace::kPinSpan);
-    rings_.emplace_back(key, *span, depth, align_up(entry_bytes, kSlotAlign));
+    space_.pin(*got.span, VmmSpace::kPinSpan);
+    rings_.emplace_back(owner, key, *got.span, depth, entry);
     rings_.back().set_tenant(tenant);
-    spdlog::info("[fb-ring] dev={} key=0x{:x} depth={} entry={} MiB total={} MiB "
-                 "tenant={}",
-                 device_, key, depth, entry_bytes >> 20, span->bytes >> 20,
+    spdlog::info("[fb-ring] dev={} owner={} key=0x{:x} depth={} entry={} MiB "
+                 "total={} MiB tenant={}",
+                 device_, owner, key, depth, entry >> 20, got.span->bytes >> 20,
                  tenant.empty() ? "<unattributed>" : tenant.c_str());
     return true;
 }
@@ -1446,14 +1373,15 @@ std::size_t Arena::ring_bytes_for_tenant(const std::string& tenant) const noexce
 // This did not reproduce at one lane per card, which is the only configuration
 // the streaming path had ever run in.
 thread_local LayoutKey t_ring_filling = 0;
+thread_local RingOwner t_ring_owner = 0;
 
-void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index,
+bool Arena::begin_ring_block(RingOwner owner, LayoutKey key, std::uint64_t block_index,
                              std::uint32_t min_depth) noexcept {
-    if (!carved()) return;
+    if (!carved() || t_ring_filling != 0) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    if (abandoned_.load(std::memory_order_relaxed)) return;
+    if (abandoned_.load(std::memory_order_relaxed)) return false;
     for (auto& r : rings_)
-        if (r.key() == key) {
+        if (r.owner() == owner && r.key() == key && !r.retiring()) {
             // DEPTH GUARD AT THE BRACKET (audit r6): ensure_ring's refusal
             // runs under a DIFFERENT mu_ hold, so its answer is stale here —
             // a peer releasing this ring and re-carving the key shallower in
@@ -1470,7 +1398,7 @@ void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index,
                                  "swapped shallower since ensure); block "
                                  "streams from the bands (occurrence {})",
                                  device_, key, r.depth(), min_depth, k + 1);
-                return;
+                return false;
             }
             // ONE WRITER PER RING, for the same reason a slot has one filler.
             // active_ and bump_[active_] are per-RING state: a second lane
@@ -1484,18 +1412,27 @@ void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index,
             // bands: a real allocation instead of a free ring entry, for that
             // block only. The Lifetime::Ring guard still stops it claiming a
             // weight slot, so there is nowhere unsafe for it to land.
-            if (r.filling()) return;
+            if (r.filling()) return false;
             r.begin_block(block_index);
             t_ring_filling = key;
-            return;
+            t_ring_owner = owner;
+            return true;
         }
+    return false;
 }
 
 void Arena::end_ring_block() noexcept {
     if (!carved()) return;
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto& r : rings_) if (r.key() == t_ring_filling) r.end_block();
+    for (std::size_t i = 0; i < rings_.size(); ++i) {
+        auto& ring = rings_[i];
+        if (ring.owner() != t_ring_owner || ring.key() != t_ring_filling) continue;
+        ring.end_block();
+        if (ring.retiring() && ring.storage_refs() == 0) (void)retire_ring_locked_(i);
+        break;
+    }
     t_ring_filling = 0;
+    t_ring_owner = 0;
 }
 
 // Ring releases carry the SAME vacate fence as slot reaps (audit r4: rings
@@ -1506,58 +1443,68 @@ void Arena::end_ring_block() noexcept {
 // job-end teardown the events fire near-immediately and the next sweep
 // pools them. If any required fence is missing, the arena retains the whole
 // span in quarantine after the prefetcher owner is gone.
-std::size_t Arena::release_ring(LayoutKey key) noexcept {
-    if (!carved() || key == 0) return 0;
+std::size_t Arena::release_ring(RingOwner owner, LayoutKey key,
+                               std::optional<cudaStream_t> copy_stream) noexcept {
+    if (!carved() || owner == 0 || key == 0) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     if (abandoned_.load(std::memory_order_relaxed)) return 0;
     for (std::size_t i = 0; i < rings_.size(); ++i) {
         auto& r = rings_[i];
-        if (r.key() != key) continue;
-        // Mid-write is the one moment it is genuinely unsafe to take even from
-        // the owner: the walk that is filling this entry is still running.
-        if (r.filling()) return 0;
-        const Span sp = r.span();
-        // Tracer rows go BEFORE the release: once release_span returns the VA a
-        // concurrent alloc can be handed it and register new rows we would
-        // then erase. (On a rolled-back release the rows are simply gone from
-        // the trace -- an under-report, diagnostics only.)
-        Tracer::instance().on_free_range(device_, sp.base, sp.end());
-        space_.unpin(sp, VmmSpace::kPinSpan);
-        bool degraded = false;
-        std::vector<cudaEvent_t> evs = record_vacate_events_locked_(&degraded);
-        if (degraded) {
-            dead_events_.insert(dead_events_.end(), evs.begin(), evs.end());
-            quarantine_locked_(sp);
-            rings_.erase(rings_.begin() + static_cast<std::ptrdiff_t>(i));
-            spdlog::error("[fb-ring] dev={} key=0x{:x} quarantined {} MiB: "
-                          "a required retirement fence could not be recorded",
-                          device_, key, sp.bytes >> 20);
-            return 0;
-        }
-        const bool ok = evs.empty()
-            ? space_.release_span(sp)
-            : space_.release_span_fenced(
-                  sp, "ring:" + std::to_string(key));
-        if (!ok) {
-            for (cudaEvent_t e : evs) event_pool_.push_back(e);
-            space_.pin(sp, VmmSpace::kPinSpan);
-            return 0;
-        }
-        // The settle (shadow admission) only now that the span is actually
-        // given up: it used to fire before a release that can roll back.
-        if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
-        if (!evs.empty()) {
-            auto& f = slot_fences_[sp.base];
-            if (f.span.bytes == 0) f.span = sp;
-            else f.span.bytes = std::max(f.span.bytes, sp.bytes);
-            f.events.insert(f.events.end(), evs.begin(), evs.end());
-        }
-        rings_.erase(rings_.begin() + static_cast<std::ptrdiff_t>(i));
-        spdlog::info("[fb-ring] dev={} key=0x{:x} released {} MiB (owner gone)",
-                     device_, key, sp.bytes >> 20);
-        return sp.bytes;
+        if (r.owner() != owner || r.key() != key) continue;
+        if (copy_stream) r.record_use(*copy_stream);
+        r.retire();
+        return retire_ring_locked_(i);
     }
     return 0;
+}
+
+std::size_t Arena::retire_ring_locked_(std::size_t i) noexcept {
+    auto& r = rings_[i];
+    if (!r.retiring() || r.storage_refs() != 0) return 0;
+    const LayoutKey key = r.key();
+    // Mid-write is the one moment it is genuinely unsafe to take even from
+    // the owner: the walk that is filling this entry is still running.
+    if (r.filling()) return 0;
+    const Span sp = r.span();
+    // Tracer rows go BEFORE the release: once release_span returns the VA a
+    // concurrent alloc can be handed it and register new rows we would
+    // then erase. (On a rolled-back release the rows are simply gone from
+    // the trace -- an under-report, diagnostics only.)
+    Tracer::instance().on_free_range(device_, sp.base, sp.end());
+    space_.unpin(sp, VmmSpace::kPinSpan);
+    bool degraded = false;
+    std::vector<cudaEvent_t> evs = record_vacate_events_locked_(&degraded, &r.streams());
+    if (degraded) {
+        dead_events_.insert(dead_events_.end(), evs.begin(), evs.end());
+        quarantine_locked_(sp);
+        rings_.erase(rings_.begin() + static_cast<std::ptrdiff_t>(i));
+        spdlog::error("[fb-ring] dev={} key=0x{:x} quarantined {} MiB: "
+                      "a required retirement fence could not be recorded",
+                      device_, key, sp.bytes >> 20);
+        return 0;
+    }
+    const bool ok = evs.empty()
+        ? space_.release_span(sp)
+        : space_.release_span_fenced(
+              sp, "ring:" + std::to_string(key));
+    if (!ok) {
+        for (cudaEvent_t e : evs) event_pool_.push_back(e);
+        space_.pin(sp, VmmSpace::kPinSpan);
+        return 0;
+    }
+    // The settle (shadow admission) only now that the span is actually
+    // given up: it used to fire before a release that can roll back.
+    if (g_settle_span != nullptr) g_settle_span(device_, sp.base, sp.bytes);
+    if (!evs.empty()) {
+        auto& f = slot_fences_[sp.base];
+        if (f.span.bytes == 0) f.span = sp;
+        else f.span.bytes = std::max(f.span.bytes, sp.bytes);
+        f.events.insert(f.events.end(), evs.begin(), evs.end());
+    }
+    rings_.erase(rings_.begin() + static_cast<std::ptrdiff_t>(i));
+    spdlog::info("[fb-ring] dev={} key=0x{:x} released {} MiB (owner gone)",
+                 device_, key, sp.bytes >> 20);
+    return sp.bytes;
 }
 
 // release_unused_rings() lived here and is DELETED (r4 vacate-fence audit).
@@ -1576,8 +1523,9 @@ bool Arena::ring_filling() const noexcept {
 std::size_t Arena::ring_bytes_for(LayoutKey key) const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& r : rings_) if (r.key() == key) return r.capacity();
-    return 0;
+    std::size_t bytes = 0;
+    for (const auto& r : rings_) if (r.key() == key) bytes += r.capacity();
+    return bytes;
 }
 
 // WHICH SLOT THIS THREAD IS FILLING IS PER-THREAD, like the lifetime, the
@@ -2722,7 +2670,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // turns a streamed forward's ~283,000 alloc/free pairs into zero.
         if (t_ring_filling != 0) {
             for (auto& r : rings_) {
-                if (r.key() != t_ring_filling || !r.filling()) continue;
+                if (r.owner() != t_ring_owner || r.key() != t_ring_filling ||
+                    !r.filling() || r.retiring()) continue;
                 if (auto s = r.bump(bytes)) { out.fail = VmmSpace::Fail::ok; out.span = s; return out; }
                 // ENTRY EXHAUSTED MID-BLOCK: part of the block is in the ring
                 // entry, the remainder would land outside with a different
@@ -2988,6 +2937,12 @@ void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
             if (base >= lo && base < lo + sl.span().bytes) return;
         }
     }
+    for (auto& ring : rings_) {
+        if (!ring.owns(base)) continue;
+        ring.record_use(stream);
+        ++sstats_.recorded;
+        return;
+    }
     auto& v = stream_uses_[base];
     if (std::find(v.begin(), v.end(), stream) == v.end()) v.push_back(stream);
     ++sstats_.recorded;
@@ -3022,18 +2977,13 @@ cudaEvent_t Arena::take_event_locked_() noexcept {
 // serialisation class. Device-guarded for the same reason deallocate is —
 // the reap runs on whichever thread needed room.
 std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
-        bool* degraded) noexcept {
+        bool* degraded, const std::vector<cudaStream_t>* extra) noexcept {
     std::vector<cudaEvent_t> out;
-    // The two early returns below are the ONE silent unfenced arm left
-    // (audit r5): empty-and-not-degraded means the caller vacates plain.
-    // That is correct exactly because no lane stream exists — no lister
-    // (standalone tools own their whole context) or a lister that lists
-    // nothing (before lane bring-up) means nothing can have enqueued a
-    // kernel against these bytes. If lane streams ever stop being the
-    // complete reader set, these returns must set *degraded instead.
-    if (g_lane_stream_lister == nullptr) return out;
+    // Slot retirement includes every lane. Ring retirement additionally
+    // supplies its recorded copy/compute uses, including private streams.
     std::vector<cudaStream_t> streams;
-    g_lane_stream_lister(device_, streams);
+    if (g_lane_stream_lister != nullptr) g_lane_stream_lister(device_, streams);
+    if (extra != nullptr) streams.insert(streams.end(), extra->begin(), extra->end());
     if (streams.empty()) return out;
     // Unsplit cards report the default stream once per lane — dedupe so the
     // fence carries one event per distinct stream.
@@ -3423,7 +3373,13 @@ bool Arena::deallocate(std::uintptr_t base) noexcept {
     // next begin_block resetting that entry's cursor. An individual free inside
     // a ring entry has nothing to do -- and routing it to a band would hand the
     // band a block it never issued.
-    for (const auto& r : rings_) if (r.owns(base)) return true;
+    for (std::size_t i = 0; i < rings_.size(); ++i) {
+        auto& r = rings_[i];
+        if (!r.owns(base)) continue;
+        r.release_storage();
+        if (r.retiring() && r.storage_refs() == 0) (void)retire_ring_locked_(i);
+        return true;
+    }
 
     // ALREADY ON ITS WAY OUT (r-ws ACC-5): a second deallocate of a base
     // parked behind stream events used to fall through to the immediate

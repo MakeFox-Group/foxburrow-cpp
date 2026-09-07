@@ -16,139 +16,30 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <chrono>
-#include <cstdlib>
-#include <thread>
+#include <atomic>
 
 namespace foxburrow {
 
 namespace {
-
+std::atomic<std::uint64_t> next_ring_owner{1};
 }  // namespace
 
 BlockPrefetcher::BlockPrefetcher(torch::Device device, c10::ScalarType inference_dtype)
-    : device_(device), dtype_(inference_dtype) {}
+    : device_(device), dtype_(inference_dtype),
+      ring_owner_(next_ring_owner.fetch_add(1, std::memory_order_relaxed)) {}
 
-// GIVE THE RINGS BACK HERE, and only here.
-//
-// The prefetcher dies with the module whose blocks it streams -- it is a member
-// of the DiT/encoder impl, so the component store dropping that module destroys
-// this. At that moment, and at no earlier one, the tensors pointing into these
-// ring entries are gone.
-//
-// That is the whole difference from the reclaim this replaces. A reclaiming
-// thread could only ask "is anyone filling this ring right now", which is true
-// for the few milliseconds of a block walk and false for the rest of a job --
-// so it freed spans a CACHED module was still reading, another family allocated
-// over them, and the next job sampled through somebody else's weights. Nan down
-// the step ladder and a black PNG at HTTP 200.
-//
-// Ownership answers the question the flag could not. Without this the rings are
-// simply never returned: four of them held 3,744 MiB of an 11.8 GiB card, which
-// is what made Flux2 OOM once the unsafe reclaim was removed.
+// Relinquish this owner's rings. The arena keeps their storage references and
+// records copy/compute retirement events; destruction never waits for the GPU.
 BlockPrefetcher::~BlockPrefetcher() {
     if (!device_.is_cuda() || ring_bytes_.empty()) return;
     auto* arena = fb::FbCudaAllocator::instance().arena(device_.index());
     if (arena == nullptr) return;
-    // Retire OUR OWN copy stream before the rings go back. release_ring's
-    // vacate fence covers the LANE streams' readers, but the H2D writes into
-    // ring entries run on this prefetcher's private copy stream — a torched
-    // job can die with a prefetch mid-flight, and an unmapped granule under
-    // that copy is the same context-death class. DEADLINE-BOUNDED, never a
-    // bare cudaStreamSynchronize (r-dc Q1c / bounded_event_wait doctrine):
-    // this destructor runs on the evicting or unwinding thread of exactly
-    // the cards that get into trouble, and on a wedged-but-not-errored
-    // device (driver starvation — kernels queued for minutes, no sticky
-    // error) an unbounded sync here wedges that thread with it, which is
-    // the 8-of-9-lanes shape. Event + 2000 ms poll, the same bound every
-    // other wait in the tree uses. Outcomes:
-    //   fired       — copies landed; release the rings (the normal path).
-    //   query error — the DEVICE said the event errored: positive evidence
-    //                 of a dying context (the sweep's D52 shape). Release
-    //                 anyway, matching the old sync's error arm — queued
-    //                 work on a faulted context does not execute, and the
-    //                 fence/sweep/abandon chain owns what follows.
-    //   create/record failure — NO EVIDENCE either way: we never got to ask
-    //                 the stream. This is NOT proof of a dying context —
-    //                 event creation fails exactly in the driver-distress
-    //                 regime this dtor runs in (the reasoning that makes the
-    //                 reap arms keep the slot on ANY degraded vacate
-    //                 record), a failed cudaSetDevice above cascades here
-    //                 too, and a torch exists to SAVE the card, so the
-    //                 queued fills may well still execute. Releasing on no
-    //                 evidence is the same bet as releasing unfenced. Treat
-    //                 it exactly like the timeout arm: keep the rings. On a
-    //                 genuinely dying card the keep costs nothing — abandon
-    //                 writes the span off either way.
-    //   timeout     — an H2D write may still be IN FLIGHT and no fence
-    //                 covers the copy stream (the vacate fence's events
-    //                 live on the LANE streams), so releasing would re-open
-    //                 the unmap-under-write death class. SKIP the release:
-    //                 the rings stay carved and pinned; ensure_ring is
-    //                 idempotent, so the next same-layout job adopts them,
-    //                 and on a card this wedged the bytes were not coming
-    //                 back anyway.
-    // RAW device guard, not c10's CUDAGuard: this is a destructor on a card
-    // that may be in trouble, and CUDAGuard THROWS on a failed set-device —
-    // a terminate() in unwind. Same swallow-and-restore shape as the
-    // arena's record_vacate_events_locked_.
-    if (copy_stream_.has_value()) {
-        int prev = -1;
-        if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; cudaGetLastError(); }
-        const int want = static_cast<int>(device_.index());
-        if (prev != want && cudaSetDevice(want) != cudaSuccess)
-            cudaGetLastError();
-        bool timed_out   = false;
-        bool no_evidence = false;   // create/record failed: could not measure
-        cudaEvent_t e = nullptr;
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming)
-            != cudaSuccess) {
-            cudaGetLastError();
-            e = nullptr;
-            no_evidence = true;   // see the outcomes note: keep, don't bet
-        } else if (cudaEventRecord(e, copy_stream_->stream())
-                   != cudaSuccess) {
-            cudaGetLastError();
-            no_evidence = true;   // same no-evidence arm
-        } else {
-            const auto deadline = std::chrono::steady_clock::now()
-                                + std::chrono::milliseconds(2000);
-            for (;;) {
-                const cudaError_t st = cudaEventQuery(e);
-                if (st == cudaSuccess) break;
-                if (st != cudaErrorNotReady) { cudaGetLastError(); break; }
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    timed_out = true;
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
-            }
-        }
-        // A failing destroy latches the thread's sticky error — clear it,
-        // like every other failure arm in this dtor.
-        if (e != nullptr) { (void)cudaEventDestroy(e); cudaGetLastError(); }
-        if (prev >= 0 && prev != want && cudaSetDevice(prev) != cudaSuccess)
-            cudaGetLastError();
-        if (timed_out || no_evidence) {
-            spdlog::warn("BlockPrefetcher[{}]: copy-stream drain {} — rings "
-                         "NOT released (an in-flight H2D write has no fence; "
-                         "the next same-layout job re-adopts them via "
-                         "ensure_ring)",
-                         device_.str(),
-                         timed_out ? "hit the 2000 ms deadline"
-                                   : "could not be measured (event "
-                                     "create/record failed)");
-            return;
-        }
-    }
-    std::size_t freed = 0;
+    const std::optional<cudaStream_t> copy = copy_stream_
+        ? std::optional<cudaStream_t>(copy_stream_->stream()) : std::nullopt;
     for (const auto& [key, bytes] : ring_bytes_) {
         (void)bytes;
-        freed += arena->release_ring(key);
+        (void)arena->release_ring(ring_owner_, key, copy);
     }
-    if (freed > 0)
-        spdlog::info("BlockPrefetcher[{}]: released {} MiB of ring span on drop",
-                     device_.str(), freed >> 20);
 }
 
 void BlockPrefetcher::configure(std::filesystem::path file, KeyMapper mapper) {
@@ -303,10 +194,8 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& loaded_block, int r
     const auto lay = foxburrow::module_layout(loaded_block, dtype_);
     const auto depth = static_cast<std::uint32_t>(lookahead_ + 1);
     const std::size_t entry = std::max<std::size_t>(lay.bytes, 1);
-    if (arena->ensure_ring(lay.hash, depth, entry, tenant_)) {
-        ring_bytes_[lay.hash] = entry;
-    } else {
-        ring_bytes_.erase(lay.hash);
+    ring_bytes_[lay.hash] = entry;
+    if (!arena->ensure_ring(ring_owner_, lay.hash, depth, entry, tenant_)) {
         spdlog::warn("BlockPrefetcher[{}]: no ring for layout 0x{:x} "
                      "({} x {} MiB) — streaming from the bands instead",
                      device_.str(), lay.hash, depth, entry >> 20);
@@ -456,11 +345,8 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
             const auto lay = foxburrow::module_layout(block, dtype_);
             auto it = ring_bytes_.find(lay.hash);
             if (it != ring_bytes_.end()) {
-                // RE-CLAIM, every block. The ring can be released underneath us
-                // -- it is idle memory between jobs and the reclaim ladder is
-                // entitled to take it (plan section 0.3) -- so asking again is
-                // what makes that safe. ensure_ring is idempotent: when the ring
-                // is still there this is a lock and a scan over a few entries.
+                // Retry a previously refused claim without surrendering this
+                // owner's identity. An existing compatible ring is reused.
                 //
                 // GATED on the result (audit r5): a refused ensure — no room
                 // to re-carve, or a shallower ownerless leftover holds the
@@ -469,17 +355,17 @@ void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
                 // mismatched leftover (entry reuse inside the in-flight
                 // window: torn weights). No ring scope sends this block to
                 // the bands, the documented safe direction.
-                if (arena->ensure_ring(lay.hash,
+                if (arena->ensure_ring(ring_owner_, lay.hash,
                                        static_cast<std::uint32_t>(lookahead_ + 1),
                                        it->second, tenant_)) {
                     // min_depth = the same in-flight window the ensure asked
                     // for: the bracket re-checks it under ITS OWN mu_ hold,
                     // closing the ensure→begin gap a peer's release+re-carve
                     // can race through.
-                    arena->begin_ring_block(
-                        lay.hash, block_seq_,
-                        static_cast<std::uint32_t>(lookahead_ + 1));
-                    _ring.a = arena;
+                    if (arena->begin_ring_block(
+                        ring_owner_, lay.hash, block_seq_,
+                        static_cast<std::uint32_t>(lookahead_ + 1)))
+                        _ring.a = arena;
                 }
             }
         }

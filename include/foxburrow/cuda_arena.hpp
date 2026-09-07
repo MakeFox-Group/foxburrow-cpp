@@ -309,6 +309,7 @@ inline constexpr int kMaxDevices = 16;
 // the hash IS the structural identity, and it is computed from the module the
 // loader is about to fill, so nothing has to be plumbed down to reach it.
 using LayoutKey = std::uint64_t;
+using RingOwner = std::uint64_t;
 
 struct DrainReport {
     std::size_t   residual_bytes  = 0;
@@ -335,9 +336,20 @@ public:
     // old inline cursor on real zimage streaming IS the cursor now. This
     // class keeps what a model can't own: the span, the key, the tenant.
     RingSlot() = default;
-    RingSlot(LayoutKey key, Span span, std::uint32_t depth, std::size_t entry_bytes) noexcept
-        : key_(key), span_(span), model_(depth, entry_bytes) {}
+    RingSlot(RingOwner owner, LayoutKey key, Span span, std::uint32_t depth,
+             std::size_t entry_bytes) noexcept
+        : owner_(owner), key_(key), span_(span), model_(depth, entry_bytes) {}
 
+    [[nodiscard]] RingOwner owner() const noexcept { return owner_; }
+    [[nodiscard]] bool retiring() const noexcept { return retiring_; }
+    void retire() noexcept { retiring_ = true; }
+    [[nodiscard]] std::size_t storage_refs() const noexcept { return storage_refs_; }
+    void release_storage() noexcept { if (storage_refs_ > 0) --storage_refs_; }
+    void record_use(cudaStream_t stream) {
+        for (const auto seen : streams_) if (seen == stream) return;
+        streams_.push_back(stream);
+    }
+    [[nodiscard]] const std::vector<cudaStream_t>& streams() const noexcept { return streams_; }
     [[nodiscard]] LayoutKey     key()   const noexcept { return key_; }
     [[nodiscard]] Span          span()  const noexcept { return span_; }
     [[nodiscard]] std::uint32_t depth() const noexcept { return model_.depth(); }
@@ -377,14 +389,19 @@ public:
     [[nodiscard]] std::optional<Span> bump(std::size_t bytes) noexcept {
         const auto off = model_.bump(bytes);
         if (!off) return std::nullopt;
+        ++storage_refs_;
         return Span{span_.base + *off, align_up(bytes)};
     }
 
 private:
+    RingOwner                owner_ = 0;
     LayoutKey                key_ = 0;
     Span                     span_{};
     foxburrow::RingModel     model_{0, 0};
     std::string              tenant_;
+    std::size_t              storage_refs_ = 0;
+    bool                     retiring_ = false;
+    std::vector<cudaStream_t> streams_;
 };
 
 class WeightSlot {
@@ -999,16 +1016,15 @@ public:
 
     // ---- block streaming, for any component -------------------------------
     //
-    // Claim (or reuse) a ring for `key`, sized depth x entry_bytes. Idempotent:
-    // asking twice for the same layout returns the existing ring, so a streamed
-    // component costs its ring ONCE for the life of the process rather than per
-    // job. Returns false when the arena cannot find the span, and the caller
+    // Claim (or reuse) this owner's ring for `key`, sized depth x entry_bytes.
+    // Different owners never share writable storage, even for equal layouts.
+    // Returns false when the arena cannot find the span, and the caller
     // falls back to ordinary band allocations -- slower, but correct.
     // `tenant` names the component these entries belong to -- see
     // RingSlot::tenant(). Empty is allowed and means "unattributed": the ring
     // still works, it just does not show up in the per-tenant accounting, so a
     // reclaim that evicts its owner will under-count what it got back.
-    bool ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_bytes,
+    bool ensure_ring(RingOwner owner, LayoutKey key, std::uint32_t depth, std::size_t entry_bytes,
                      const std::string& tenant = {});
 
     // Ring bytes held on behalf of one tenant. Zero when it holds none.
@@ -1030,8 +1046,9 @@ public:
     // still reading. Refusal leaves the thread's bracket unset, which sends
     // this block to the bands — the documented safe direction, same as the
     // mid-fill refusal.
-    void begin_ring_block(LayoutKey key, std::uint64_t block_index,
-                          std::uint32_t min_depth) noexcept;
+    [[nodiscard]] bool begin_ring_block(RingOwner owner, LayoutKey key,
+                                        std::uint64_t block_index,
+                                        std::uint32_t min_depth) noexcept;
     void end_ring_block() noexcept;
 
     [[nodiscard]] std::size_t ring_bytes_for(LayoutKey key) const noexcept;
@@ -1048,7 +1065,8 @@ public:
     // copy-stream drain, which IS ~BlockPrefetcher -> release_ring below;
     // make_room's note (cuda_allocator.cpp) keeps the incident record.
 
-    // Give back ONE ring, named by its layout. Returns bytes freed.
+    // Relinquish this owner's ring. Its storage refs and stream events keep
+    // the span alive until neither host handles nor device work can use it.
     //
     // THIS is how a ring becomes reclaimable, and the caller is the only thing
     // that can safely say so: the BlockPrefetcher that created it, from its
@@ -1058,9 +1076,10 @@ public:
     // reclaiming on that basis handed live weights to another family and
     // returned black frames at HTTP 200.
     //
-    // The prefetcher dies with the module whose blocks it streams. At that
-    // moment, and not before, the tensors referencing these entries are gone.
-    std::size_t release_ring(LayoutKey key) noexcept;
+    // Module tensor members may be destroyed after their prefetcher member.
+    // Their DataPtr releases complete the owner handoff under the arena lock.
+    std::size_t release_ring(RingOwner owner, LayoutKey key,
+                            std::optional<cudaStream_t> copy_stream = {}) noexcept;
 
     // ---- reclaim: making room instead of refusing ------------------------
     //
@@ -1484,6 +1503,7 @@ private:
         return -1;
     }
     std::size_t reap_free_slots_locked_(bool hard = false) noexcept;
+    std::size_t retire_ring_locked_(std::size_t index) noexcept;
     std::size_t vacant_bytes_ = 0;  // sum of vacant slot spans, guarded by mu_
     // Precondition for recarve(): the weights/middle pair holds nothing.
     [[nodiscard]] bool weight_split_movable_locked_() const noexcept;
@@ -1593,7 +1613,8 @@ private:
     // unfenced (audit r4: the silent all-fail arm restored the pre-fix
     // vacate→harvest→unmap behaviour in exactly the regime that kills).
     [[nodiscard]] std::vector<cudaEvent_t>
-    record_vacate_events_locked_(bool* degraded = nullptr) noexcept;
+    record_vacate_events_locked_(bool* degraded = nullptr,
+                                const std::vector<cudaStream_t>* extra = nullptr) noexcept;
     void sweep_slot_fences_locked_() noexcept;
 
     // Bounding interval over every slot span, so the free path can skip the

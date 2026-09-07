@@ -299,6 +299,22 @@ public:
     // On RenameResult::Ok, a ModelRenamed is published on the bus (if attached)
     // so the WS layer emits a `renamed` inventory_delta — fired exactly once,
     // whether the caller is the WS command or the inotify cookie path.
+    // A file that MOVED, by full path, with its identity intact.
+    //
+    // rename_lora_by_stem cannot express this: it builds the destination as
+    // old_path.parent_path() / new_stem, so the directory is structurally
+    // fixed and a move BETWEEN directories is inexpressible. Given one, it
+    // either refused (the "new" name is already its own) or re-keyed a path
+    // that does not exist, leaving the entry advertised with a path pointing
+    // at a file that is gone -- jobs then failed at open(). Reorganising 561
+    // LoRAs on maltose broke 27 models exactly that way.
+    //
+    // Content is unchanged, so the hash, status and sha maps are all kept and
+    // NOTHING is queued for hashing. Returns false if the old path is not
+    // known, in which case the caller should treat the arrival as a new file.
+    bool relocate_path(const std::filesystem::path& old_full,
+                       const std::filesystem::path& new_full);
+
     RenameResult rename_lora_by_stem(std::string_view old_stem,
                                      std::string_view new_stem,
                                      bool do_disk_rename);

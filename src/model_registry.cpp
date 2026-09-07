@@ -1219,6 +1219,18 @@ void ModelRegistry::watch_loop() {
                 if (pit != pending_moves.end()) {
                     const std::filesystem::path old_path = pit->second.old_path;
                     pending_moves.erase(pit);
+
+                    // BY PATH FIRST. Both full paths are in hand from the two
+                    // events, so the move can be applied exactly as it
+                    // happened -- including a move to another DIRECTORY,
+                    // which the stem-based path below cannot express at all
+                    // and which used to leave the entry pointing at a file
+                    // that no longer exists.
+                    if (relocate_path(old_path, full)) {
+                        settling.erase(full.string());
+                        continue;
+                    }
+
                     // Same-cookie pair → a rename. Try an in-place re-key (LoRAs
                     // only, must be Ready); the new file is already on disk.
                     // rename_lora_by_stem publishes ModelRenamed itself on Ok.
@@ -2006,6 +2018,68 @@ std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const 
     auto it = lora_by_lname_.find(lname);
     if (it == lora_by_lname_.end()) return std::nullopt;
     return *it->second;
+}
+
+bool ModelRegistry::relocate_path(const std::filesystem::path& old_full,
+                                  const std::filesystem::path& new_full)
+{
+    std::shared_ptr<ModelEntry> e;
+    std::string old_name, new_name;
+    {
+        std::unique_lock lock(mu_);
+        auto it = by_path_.find(old_full.string());
+        if (it == by_path_.end()) return false;      // never knew it — treat as new
+        e = it->second;
+        old_name = e->name;
+        new_name = new_full.stem().string();
+
+        // Re-key the path. This is the whole point: the entry keeps its
+        // identity (sha, status, kind, arch) and only its location changes.
+        by_path_.erase(it);
+        e->path = new_full;
+        e->name = new_name;
+        by_path_[new_full.string()] = e;
+
+        // Name maps only move when the NAME actually changed; a pure
+        // directory move leaves them exactly as they were.
+        if (to_lower(old_name) != to_lower(new_name)) {
+            auto& idx = (e->kind == ModelKind::LoRA) ? lora_by_lname_ : ckpt_by_lname_;
+            erase_index_if(idx, to_lower(old_name), e);
+            idx[to_lower(new_name)] = e;
+        }
+    }
+
+    // CARRY THE FINGERPRINT TO THE NEW DIRECTORY. The cache is per-directory,
+    // so a moved file has no row where it now lives and the next restart
+    // re-hashes it -- 536 files after one reorganisation on maltose, two
+    // hours of pointless work for content that never changed. Writing the row
+    // here costs one appended line.
+    if (e->status == HashStatus::Ready && !e->sha256.empty()) {
+        if (FpCache* c = cache_for_dir(new_full.parent_path())) {
+            FpRow r;
+            r.file     = new_full.filename().string();
+            r.size     = e->size_bytes;
+            r.mtime_ns = e->mtime_ns;
+            r.sha256   = e->sha256;
+            r.extras["v"] = "2";
+            r.extras["cv"] = kClassifierVersion;
+            if (!e->sha256_data.empty()) r.extras["sha256_data"] = e->sha256_data;
+            c->put(r);
+        }
+    }
+
+    spdlog::info("registry: '{}' moved {} -> {} (identity kept, no re-hash)",
+                 new_name, old_full.parent_path().string(),
+                 new_full.parent_path().string());
+
+    // Tell subscribers only when the NAME changed; a relocation is invisible
+    // to anything that addresses a model by name, which is everything.
+    if (old_name != new_name) {
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(ModelRenamed{old_name, new_name, e->sha256,
+                                      e->kind == ModelKind::LoRA});
+    }
+    return true;
 }
 
 RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,

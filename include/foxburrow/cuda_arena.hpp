@@ -395,9 +395,9 @@ public:
     // unable to say which free list may hand it out again.
     enum class Home : std::uint8_t { Weights, Middle };
 
-    WeightSlot() = default;
+    WeightSlot() noexcept : gen_(next_gen()) {}
     WeightSlot(LayoutKey key, Span span, Home home) noexcept
-        : key_(key), span_(span), home_(home) {}
+        : key_(key), span_(span), gen_(next_gen()), home_(home) {}
 
     [[nodiscard]] Home        home() const noexcept { return home_; }
     [[nodiscard]] LayoutKey   key() const noexcept { return key_; }
@@ -985,6 +985,7 @@ public:
         std::size_t slot_bytes = 0;
         std::uintptr_t base    = 0;
         LayoutKey   key        = 0;
+        std::uint64_t generation = 0;
     };
     [[nodiscard]] std::optional<FillPlan> plan_fill(LayoutKey key,
                                                     std::size_t bytes,
@@ -1562,6 +1563,7 @@ private:
     [[nodiscard]] cudaEvent_t take_event_locked_() noexcept;
     void        release_immediate_locked_(std::uintptr_t base) noexcept;
     std::size_t drain_pending_locked_(bool block) noexcept;
+    bool wait_events_(const std::vector<cudaEvent_t>& events, int ms) noexcept;
 
     // ---- vacate fences (slot spans) ----------------------------------------
     // Slot spans are exempt from record_use/deallocate stream tracking BY

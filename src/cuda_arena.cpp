@@ -16,10 +16,6 @@
 
 namespace fb {
 
-// Deadline-bounded event wait (WORKING_PLAN 2.7.c); defined ahead of the
-// allocation path below, used by every surviving event wait in this file.
-static bool bounded_event_wait(const std::vector<cudaEvent_t>& evs, int ms);
-
 // ---------------------------------------------------------------------------
 // Lifetime
 // ---------------------------------------------------------------------------
@@ -848,6 +844,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     std::unique_lock<std::mutex> lk(mu_);
 
     // ONE FILLER PER SLOT AT A TIME.
+    if (abandoned_.load(std::memory_order_relaxed)) return std::nullopt;
     //
     // A slot has ONE bump cursor. begin_fill resets it and every bump() advances
     // it, so two lanes filling the same layout at once interleave their walks:
@@ -939,6 +936,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
                          "({} MiB, 0 driver calls)", device_, key,
                          vsp.bytes >> 20);
         } else {
+            if (space_.span_fenced(vsp)) return std::nullopt;
             (void)space_.release_span(vsp);
             if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
             slots_.erase(slots_.begin() + idx);
@@ -1030,6 +1028,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         lk.unlock();
         got = space_.alloc(want, VmmSpace::Band::durable);
         lk.lock();
+        if (abandoned_.load(std::memory_order_relaxed)) return std::nullopt;
         if (got.fail != VmmSpace::Fail::ok) {
             // Budget pressure: return empty slots' spans to the space and
             // retry once. reap under mu_, commit outside it. Soft reap:
@@ -1051,6 +1050,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             }
         }
         if (got.fail == VmmSpace::Fail::ok) {
+            if (abandoned_.load(std::memory_order_relaxed)) return std::nullopt;
             space_.pin(*got.span, VmmSpace::kPinSpan);
             slots_.emplace_back(key, *got.span, WeightSlot::Home::Weights);
             idx = static_cast<int>(slots_.size()) - 1;
@@ -1089,6 +1089,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
                                  "re-reclaimed post-carve ({} MiB, 0 driver "
                                  "calls)", device_, key, vsp.bytes >> 20);
                 } else {
+                    if (space_.span_fenced(vsp)) return std::nullopt;
                     (void)space_.release_span(vsp);
                     if (vacant_bytes_ >= vsp.bytes) vacant_bytes_ -= vsp.bytes;
                     slots_.erase(slots_.begin() + idx);
@@ -1277,6 +1278,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
     p.slot       = idx;
     p.slot_bytes = sl.capacity();
     p.base       = sl.span().base;
+    p.generation = sl.generation();
     p.resident   = false;
     p.refill     = sl.occupied();
     if (p.refill) p.must_evict = sl.tenant();
@@ -1293,6 +1295,7 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
     if (!carved() || key == 0 || depth == 0 || entry_bytes == 0) return false;
     if (abandoned_.load(std::memory_order_acquire)) return false;
     std::unique_lock<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return false;
     for (auto& r : rings_) {
         if (r.key() != key) continue;
         // NEVER ADOPT A SHALLOWER RING (audit r5). Entry reuse distance is
@@ -1349,6 +1352,7 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
     lk.unlock();
     auto got = space_.alloc(want, VmmSpace::Band::durable);
     lk.lock();
+    if (abandoned_.load(std::memory_order_relaxed)) return false;
     if (got.fail != VmmSpace::Fail::ok) {
         if (reap_free_slots_locked_() > 0) {
             lk.unlock();
@@ -1364,7 +1368,8 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
             lk.lock();
         }
     }
-    if (got.fail != VmmSpace::Fail::ok) return false;
+    if (got.fail != VmmSpace::Fail::ok ||
+        abandoned_.load(std::memory_order_relaxed)) return false;
     for (auto& r : rings_) {
         if (r.key() != key) continue;
         // Another lane carved this ring while the lock was down. Keep
@@ -1387,6 +1392,7 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
         lk.unlock();
         (void)space_.release_span(mine);
         lk.lock();
+        if (abandoned_.load(std::memory_order_relaxed)) return false;
         if (too_shallow) {
             spdlog::warn("[fb-ring] dev={} key=0x{:x} raced a peer carve that "
                          "won at depth {} < requested {} — ours released, "
@@ -1445,6 +1451,7 @@ void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index,
                              std::uint32_t min_depth) noexcept {
     if (!carved()) return;
     std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return;
     for (auto& r : rings_)
         if (r.key() == key) {
             // DEPTH GUARD AT THE BRACKET (audit r6): ensure_ring's refusal
@@ -1502,6 +1509,7 @@ void Arena::end_ring_block() noexcept {
 std::size_t Arena::release_ring(LayoutKey key) noexcept {
     if (!carved() || key == 0) return 0;
     std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return 0;
     for (std::size_t i = 0; i < rings_.size(); ++i) {
         auto& r = rings_[i];
         if (r.key() != key) continue;
@@ -1562,7 +1570,7 @@ std::size_t Arena::release_ring(LayoutKey key) noexcept {
 bool Arena::ring_filling() const noexcept {
     // No lock: this is THIS thread's own bracket state. Taking mu_ here would
     // also deadlock the allocate path, which asks while already holding it.
-    return carved() && t_ring_filling != 0;
+    return carved() && !abandoned_.load(std::memory_order_acquire) && t_ring_filling != 0;
 }
 
 std::size_t Arena::ring_bytes_for(LayoutKey key) const noexcept {
@@ -1608,6 +1616,7 @@ thread_local std::uintptr_t t_filling_base = 0;
 
 bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed) || tenant.empty()) return false;
     // RESOLVE BY SPAN BASE, NOT BY KEY. There are now several slots per layout,
     // so slot_index_(key) — first match — would begin_fill on a slot the plan
     // never chose: the bump cursor of one model's slot reset while another
@@ -1635,6 +1644,10 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
         return false;
     }
     auto& sl = slots_[static_cast<std::size_t>(idx)];
+    // The plan may outlive another complete fill, a rename, or a recarve at
+    // the same address. Only the exact observed occupant can be replaced.
+    if (sl.generation() != plan.generation || sl.tenant() != plan.must_evict ||
+        sl.pins() != 0 || sl.fresh_unpinned()) return false;
     // THE SAME RE-CHECK plan_fill MAKES (audit F2), here too: the lock was down
     // between plan and commit while the caller evicted plan.must_evict, and a
     // concurrent soft reap can VACATE this slot in that window — unoccupied,
@@ -1646,11 +1659,10 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
         const Span vsp = sl.span();
         if (!space_.reclaim_span(vsp)) {
             spdlog::warn("[fb-slot] commit_fill REFUSED: base {:#x} was vacated in the "
-                         "plan/commit gap and its granules are gone — this fill takes "
+                         "plan/commit gap and is not yet reclaimable — this fill takes "
                          "the band path", plan.base);
-            // The slot stays vacant (not erased as the two plan_fill arms do):
-            // the next plan_fill / allocate on this key reaches one of those
-            // arms and cleans it up; vacant credit is clamped by vacant_backed.
+            // Keep a fenced slot's address for later identity reuse. A later
+            // plan discards it only if its backing was actually harvested.
             return false;
         }
         space_.pin(vsp, VmmSpace::kPinSpan);
@@ -1967,6 +1979,7 @@ std::size_t Arena::reap_free_slots(bool hard) noexcept {
 std::size_t Arena::settle_pending() noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return 0;
     if (!slot_fences_.empty()) sweep_slot_fences_locked_();
     if (pending_blocks_.empty()) return 0;
     // NON-BLOCKING. This was cudaEventSynchronize, on the theory that reclaim
@@ -1988,6 +2001,7 @@ std::size_t Arena::settle_pending() noexcept {
 std::size_t Arena::settle_wait() noexcept {
     if (!carved()) return 0;
     std::unique_lock<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return 0;
     if (!slot_fences_.empty()) sweep_slot_fences_locked_();
     if (pending_blocks_.empty()) return 0;
     std::vector<cudaEvent_t> heads;
@@ -2000,7 +2014,7 @@ std::size_t Arena::settle_wait() noexcept {
         // Deadline-bounded (2.7.c): an event on a dying context never fires,
         // and the unbounded sync here is the lane-wedge shape. On timeout the
         // caller simply recovers less; nothing blocks forever.
-        (void)bounded_event_wait(heads, 2000);
+        (void)wait_events_(heads, 2000);
         lk.lock();
     }
     return drain_pending_locked_(/*block=*/false);
@@ -2138,6 +2152,7 @@ std::uint64_t Arena::generation_at(std::uintptr_t base) const noexcept {
 std::uintptr_t Arena::pin_tenant(const std::string& tenant, bool policy) noexcept {
     if (!carved() || tenant.empty()) return 0;
     std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return 0;
     for (auto& sl : slots_)
         if (sl.occupied() && sl.tenant() == tenant) {
             sl.pin(policy);
@@ -2159,6 +2174,7 @@ std::uintptr_t Arena::pin_tenant(const std::string& tenant, bool policy) noexcep
 void Arena::unpin_slot_at(std::uintptr_t base, bool policy) noexcept {
     if (!carved() || base == 0) return;
     std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return;
     for (auto& sl : slots_)
         if (sl.span().base == base) {
             if (sl.pins() == 0) {
@@ -2228,6 +2244,7 @@ std::size_t Arena::audit_slot_invariants(
 void Arena::unpin_tenant(const std::string& tenant, bool policy) noexcept {
     if (!carved() || tenant.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) return;
     for (auto& sl : slots_)
         if (sl.occupied() && sl.tenant() == tenant) {
             sl.unpin(policy);
@@ -2621,15 +2638,37 @@ Arena::CarveReport Arena::recarve(const CarveRequest& req) {
 // 9 lane threads on one host wedged with the GPUs at 0%. On timeout the
 // caller fails its single allocation to the runner ladder instead.
 // Returns true when every event retired inside the deadline.
-static bool bounded_event_wait(const std::vector<cudaEvent_t>& evs, int ms) {
+bool Arena::wait_events_(const std::vector<cudaEvent_t>& evs, int ms) noexcept {
     const auto deadline = std::chrono::steady_clock::now()
                         + std::chrono::milliseconds(ms);
     bool all = true;
     for (cudaEvent_t e : evs) {
         for (;;) {
-            const cudaError_t st = cudaEventQuery(e);
+            cudaError_t st;
+            {
+                // Only one nonblocking query is inside the lock. Abandon
+                // cannot publish between this check and the CUDA call; the
+                // polling delay and the full wait remain outside the lock.
+                std::lock_guard<std::mutex> lk(mu_);
+                if (abandoned_.load(std::memory_order_relaxed)) return false;
+                st = cudaEventQuery(e);
+                if (st != cudaSuccess && st != cudaErrorNotReady) {
+                    cudaGetLastError();
+                    for (const auto& [stream, queue] : pending_events_) {
+                        (void)stream;
+                        for (const auto& [event, base] : queue) {
+                            if (event != e) continue;
+                            auto pending = pending_blocks_.find(base);
+                            if (pending == pending_blocks_.end()) continue;
+                            quarantine_locked_(Span{base, pending->second.bytes});
+                            pending_bytes_ -= std::min(pending_bytes_, pending->second.bytes);
+                            pending_blocks_.erase(pending);
+                        }
+                    }
+                    return false;
+                }
+            }
             if (st == cudaSuccess) break;
-            if (st != cudaErrorNotReady) { cudaGetLastError(); break; }
             if (std::chrono::steady_clock::now() >= deadline) { all = false; break; }
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
@@ -2664,6 +2703,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     }
     if (bytes == 0) return out;
     std::unique_lock<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed)) {
+        out.fail = VmmSpace::Fail::poisoned;
+        out.reason = VmmSpace::Reason::poisoned;
+        return out;
+    }
 
     // 0. Reclaim deferred blocks whose streams have retired. Non-blocking: a
     //    cudaEventQuery per stream FRONT, and only when there are any.
@@ -2857,7 +2901,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (waits.empty()) break;
             lk.unlock();
             const auto pw0 = std::chrono::steady_clock::now();
-            const bool all_done = bounded_event_wait(waits, 2000);
+            const bool all_done = wait_events_(waits, 2000);
             // Billed to the vram-wait overlay: up to 2 x 2000 ms of real
             // stall on the busiest allocation path, previously invisible
             // (read as compute with every overlay 0 — the same unmeasurable
@@ -2873,6 +2917,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         }
     }
 
+    if (abandoned_.load(std::memory_order_relaxed)) {
+        out.fail = VmmSpace::Fail::poisoned;
+        out.reason = VmmSpace::Reason::poisoned;
+        return out;
+    }
     if (got.fail != VmmSpace::Fail::ok) {
         out.fail   = got.fail;
         out.reason = got.reason;
@@ -2921,6 +2970,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
 void Arena::record_use(std::uintptr_t base, cudaStream_t stream) noexcept {
     if (!carved()) return;
     std::lock_guard<std::mutex> lk(mu_);
+    if (abandoned_.load(std::memory_order_relaxed) || quarantined_locked_(base)) return;
     ++sstats_.attempted;
     // Slot bytes are never handed back block-by-block, so a stream recorded
     // against one has nothing to defer -- the slot's whole span is reclaimed at
@@ -3065,6 +3115,7 @@ std::vector<cudaEvent_t> Arena::record_vacate_events_locked_(
 // can unmap them and the card is faulting anyway), just not
 // self-cleaning. Wiring this arm into the announcement is an owner call.
 void Arena::sweep_slot_fences_locked_() noexcept {
+    if (abandoned_.load(std::memory_order_relaxed)) return;
     if (slot_fences_.empty()) return;
     for (auto it = slot_fences_.begin(); it != slot_fences_.end(); ) {
         SlotFence& f = it->second;
@@ -3190,6 +3241,7 @@ void Arena::quarantine_locked_(Span span) noexcept {
 // the lock is device-wide, it is that the critical section never contains an
 // unbounded number of driver round trips.
 std::size_t Arena::drain_pending_locked_(bool block) noexcept {
+    if (abandoned_.load(std::memory_order_relaxed)) return 0;
     if (pending_blocks_.empty()) return 0;
     std::size_t freed = 0;
 
@@ -3296,6 +3348,14 @@ Span Arena::abandon() noexcept {
     pending_events_.clear();
     pending_blocks_.clear();
     quarantined_spans_.clear();
+    stream_uses_.clear();
+    filling_keys_.clear();
+    filling_bases_.clear();
+    slots_.clear();
+    rings_.clear();
+    band_pins_.clear();
+    vacant_bytes_ = 0;
+    recompute_slot_bounds_locked_();
     slot_fences_.clear();   // vacate-fence events dropped unqueried, same rule
     event_pool_.clear();
     const std::size_t parked = pending_bytes_ + poisoned_bytes_;

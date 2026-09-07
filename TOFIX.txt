@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 24 confirmed source findings remain, plus 1 open question.
+Ledger: 21 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -199,22 +199,6 @@ Fix direction: key bakes by verified resolved content, exact accepted scale
                representation and semantic application order; keep names as
                display metadata. This is separate from source-key F029.
 
-F036 — HIGH — Vacate fences block physical harvest but permit address reuse
-Status: CONFIRMED / SOURCE
-Evidence: src/vmm_space.cpp:440 onward,1154–1190,2646,3236–3278,3368–3411;
-          src/cuda_arena.cpp ring/slot fenced retirement.
-Trigger: release a slot/ring while its vacate event is NotReady, then allocate
-         another durable span before the old device reader finishes.
-Defect: release_span_fenced immediately returns VA to the clean allocator.
-        Vacate guards constrain physical harvesting, not VA allocation or
-        refill. reclaim_span also ignores active guards and can erase one
-        covering the exact span before refilling it.
-Impact: a new owner can write the same mapped addresses while old work reads
-        them, without any cuMemUnmap operation or physical-page reclamation.
-Fix direction: withhold guarded VA from every allocation/refill path until
-               all prior readers finish, or establish explicit stream ordering
-               before transferring address ownership.
-
 F038 — HIGH — Relocation races mutable ModelEntry path/name reads
 Status: CONFIRMED / SOURCE
 Evidence: src/model_registry.cpp:1634,1775–1778,1802,1812,1869,1887–1889,
@@ -346,38 +330,6 @@ Impact: the daemon and API remain alive while scheduling and watchdog work
 Fix direction: make assignment/enqueue transactional; recover or fail the
                affected attempt. An unrecoverable driver exit must withdraw
                admission and expose unhealthy service state.
-
-F051 — HIGH — A stale FillPlan can overwrite a newer pinned slot occupant
-Status: CONFIRMED / SOURCE
-Evidence: include/foxburrow/cuda_arena.hpp:980–988;
-          src/cuda_arena.cpp:774–783,1607–1663;
-          include/foxburrow/module_load.hpp:143–173.
-Trigger: A and B plan the same initially unoccupied compatible slot; A commits
-         and completes its fill, then becomes pinned/active before B commits
-         its older plan.
-Defect: FillPlan has no reservation/generation. commit_fill validates key/base
-        and current filling/vacancy state but not the planned occupant/version,
-        pins or freshness. Once A leaves the CPU fill bracket, B's stale plan
-        passes and begins a replacement without an eviction obligation for A.
-Impact: B overwrites weights while A can be forwarding. The simultaneous-fill
-        guard does not protect against delayed plans after another fill ends.
-Fix direction: reserve ownership at planning or validate a generation/tenant
-               token atomically at commit, including current pins/freshness.
-
-F052 — HIGH — Arena fast paths can continue after device abandonment
-Status: CONFIRMED / SOURCE
-Evidence: src/cuda_arena.cpp:1445,1607,2654–2712,3272–3300,3318–3340,3364–3403;
-          src/main.cpp:538–550.
-Trigger: deallocation passes its abandoned_ precheck and pauses; dirty abandon
-         acquires the arena lock first, then the late free resumes.
-Defect: deallocate does not recheck after acquiring mu_. abandon retains stream
-        use records, so the late path can select the abandoned device and create/
-        record events. Allocation checks likewise precede its lock; ring/fill
-        mutation entry points lack a consistent abandonment guard.
-Impact: late operations can issue driver work against an abandoned context or
-        return dead slot/ring spans, defeating the required handled-dead path.
-Fix direction: validate abandonment under the mutation lock on every fast path;
-               disable fill routing and retire stream-use state atomically.
 
 F053 — HIGH — Capture entry does not exclude already admitted cuMem operations
 Status: CONFIRMED / SOURCE

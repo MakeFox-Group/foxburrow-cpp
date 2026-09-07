@@ -393,10 +393,8 @@ public:
     // trim/empty_cache/span eviction unmap.
     // Returns false for an address this space does not own.
     bool release_span(Span s) noexcept;
-    // release_span + a VACATE FENCE registered atomically under the same mu_
-    // hold (see idle_span's fence parameters — this is the hard-reap twin).
-    // Using release_span and a separate fence call instead leaves a window
-    // where a concurrent harvest takes the granules unfenced.
+    // Retire a span behind a vacate fence. Both physical harvest and VA reuse
+    // remain excluded until lift_vacate_fence proves every reader completed.
     bool release_span_fenced(Span s, std::string fence_label) noexcept;
     // Vacancy (reap survival): drop a span's granule refs to IDLE without
     // giving back its VA. Granules stay mapped (lazy decommit) and become
@@ -423,10 +421,11 @@ public:
     // The guard record itself survives (un-fenced) for the [unmap-audit]
     // window and is pruned ~30 s after the vacate.
     void lift_vacate_fence(std::uintptr_t base) noexcept;
-    // Re-take an idled span with ZERO driver calls. false ⇒ some granule is
-    // no longer GState::mapped (harvest/trim took it, or mid-drain); the
-    // caller must release_span and re-carve. Two-pass: verify, then re-ref.
+    // Re-take an idled span with ZERO driver calls. Refuse until every old
+    // reader retired and every granule is mapped and healthy. A fenced span
+    // should keep its identity for a later reclaim rather than being recarved.
     bool reclaim_span(Span s) noexcept;
+    [[nodiscard]] bool span_fenced(Span s) const noexcept;
 
     // ---- pins / exclusion set --------------------------------------------
 
@@ -1294,6 +1293,8 @@ private:
     };
     static constexpr std::int64_t kVacateAuditWindowMs = 30'000;
     std::map<std::uintptr_t, VacateGuard> vacate_guards_;   // guarded by mu_
+    [[nodiscard]] bool span_fenced_locked_(Span s) const noexcept;
+    void release_retired_va_locked_() noexcept;
     std::size_t fenced_guard_count_ = 0;                    // guarded by mu_
     // Largest (hi - lo) any guard has ever had while the map is non-empty:
     // bounds vacate_fence_blocks_locked_'s descending walk (a guard whose key
@@ -1388,6 +1389,10 @@ private:
 
     // Live spans, by base — release_span/owns resolve exact extents here.
     std::map<std::uintptr_t, std::size_t>        live_spans_;
+    // Released owners whose VA cannot yet be reused. These remain charged in
+    // va_live_bytes_ until the final covering fence lifts; granule refs have
+    // already moved to the fenced idle state.
+    std::map<std::uintptr_t, std::size_t>        retiring_spans_;
     // Spans idled by idle_span (vacancy) and not yet reclaimed. release_span
     // MUST NOT re-decrement an idled span's granule refs: a granule shared
     // with a live neighbour at a mid-granule split would go to zero twice —

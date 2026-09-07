@@ -3261,7 +3261,6 @@ bool VmmSpace::release_span_(Span s, bool vacate_fence,
     if (it == live_spans_.end()) return false;
     const std::size_t bytes = it->second;   // STORED extent, never the ask
     live_spans_.erase(it);
-    va_live_bytes_ -= bytes;
     const std::uintptr_t lo = s.base & ~(gran_ - 1);
     const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
     bool freed_idle = false;
@@ -3285,7 +3284,6 @@ bool VmmSpace::release_span_(Span s, bool vacate_fence,
     // See va_give_clean_locked_ for why (a recycled quarantined VA took the
     // device offline on every same-size ask), and note it is the ONE
     // give-back path — the three sites inside alloc() call it too.
-    va_give_clean_locked_(s.base, bytes);
     // The fenced variant (hard reap of a not-yet-vacant slot): the guard is
     // registered under the SAME mu_ hold that dropped the refs, so no
     // harvest can see these granules unfenced. A hard reap of an
@@ -3295,6 +3293,12 @@ bool VmmSpace::release_span_(Span s, bool vacate_fence,
     if (vacate_fence)
         register_vacate_guard_locked_(s.base, bytes, /*fenced=*/true,
                                       std::move(label));
+    if (span_fenced_locked_(Span{s.base, bytes})) {
+        retiring_spans_.emplace(s.base, bytes);
+    } else {
+        va_live_bytes_ -= bytes;
+        va_give_clean_locked_(s.base, bytes);
+    }
     // Newly idle granules are harvest material for the ladder's trims.
     // Bump the epoch and notify idle_cv_ ONLY — commit_cv_'s
     // peer-nappers are waiting on publishes, not frees, and herd-waking
@@ -3390,6 +3394,7 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
     auto it = live_spans_.find(s.base);
     if (it == live_spans_.end()) return false;
     const std::size_t bytes = it->second;
+    if (span_fenced_locked_(Span{s.base, bytes})) return false;
     const std::uintptr_t lo = s.base & ~(gran_ - 1);
     const std::uintptr_t hi = align_up_(s.base + bytes, gran_);
     // Pass 1 — VERIFY before touching anything: every granule still mapped.
@@ -3520,6 +3525,7 @@ void VmmSpace::lift_vacate_fence(std::uintptr_t base) noexcept {
     const bool was_fenced = it->second.fenced;
     if (was_fenced && fenced_guard_count_ > 0) --fenced_guard_count_;
     it->second.fenced = false;   // record stays for the audit window
+    release_retired_va_locked_();
     prune_vacate_guards_locked_(steady_ms_());
     // The granules this fence was withholding are harvestable NOW. This
     // bump-and-notify was written to wake rungs parked in bounded idle waits
@@ -3529,6 +3535,31 @@ void VmmSpace::lift_vacate_fence(std::uintptr_t base) noexcept {
     if (was_fenced) {
         ++idle_epoch_;
         idle_cv_.notify_all();
+    }
+}
+
+bool VmmSpace::span_fenced_locked_(Span s) const noexcept {
+    if (fenced_guard_count_ == 0) return false;
+    for (const auto& [base, guard] : vacate_guards_) {
+        (void)base;
+        if (guard.fenced && guard.lo < s.end() && s.base < guard.hi)
+            return true;
+    }
+    return false;
+}
+
+bool VmmSpace::span_fenced(Span s) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return span_fenced_locked_(s);
+}
+
+void VmmSpace::release_retired_va_locked_() noexcept {
+    for (auto it = retiring_spans_.begin(); it != retiring_spans_.end();) {
+        const Span span{it->first, it->second};
+        if (span_fenced_locked_(span)) { ++it; continue; }
+        va_live_bytes_ -= span.bytes;
+        va_give_clean_locked_(span.base, span.bytes);
+        it = retiring_spans_.erase(it);
     }
 }
 
@@ -3893,6 +3924,7 @@ void VmmSpace::abandon() noexcept {
     // territory, so nothing here can answer a band question afterwards.
     for (auto& c : chunks_) { c.dur_hw = c.base; c.ws_lw = c.base + c.bytes; }
     live_spans_.clear();
+    retiring_spans_.clear();
     vacant_spans_.clear();
     // Vacate guards die with the tables: nothing can unmap on an abandoned
     // space (the gate guarantees zero further cuMem calls), so a standing
@@ -4055,9 +4087,11 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.va_unassigned          = unassigned_bytes_locked_();
     st.va_largest_durable     = band_largest_va_locked_(Band::durable);
     st.va_largest_workspace   = band_largest_va_locked_(Band::workspace);
-    // vacant_backed: reclaim_span Pass 1, verbatim, per vacant span. Any
-    // divergence from that predicate re-opens the phantom credit in a new
-    // spelling. Cost: |vacant_spans_| is one entry per vacant slot; the
+    // Backing available after outstanding vacate fences retire. Admission and
+    // eviction use this predictive credit; only reclaim_span checks current
+    // fence readiness. Withholding the credit here would make every freshly
+    // fenced eviction appear to free zero bytes and evict further warm models.
+    // Cost: |vacant_spans_| is one entry per vacant slot; the
     // granule sweep above already walks every granule, so this is strictly
     // cheaper than what the function does today, under the same mu_ hold.
     std::size_t vbacked = 0;

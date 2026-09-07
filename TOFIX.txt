@@ -1,9 +1,9 @@
 FOXBURROW — OPEN AUDIT FINDINGS
 Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
-Integration reference: makefoxbot 73f012a6
-Status: original remediation complete; integration follow-up IN PROGRESS.
-Ledger: 1 integration finding and 0 contract questions remain open.
+Integration baseline: makefoxbot 73f012a6; repaired client: 80fb5721
+Status: recorded remediation COMPLETE by source review; open work only.
+Ledger: 0 confirmed findings and 0 contract questions remain open.
 
 Scope and evidence
 ------------------
@@ -22,23 +22,11 @@ is not evidence that device transfers were avoided.
 
 Open findings
 =============
-All 37 confirmed findings from the original audit and the raw allocator
-ownership contract gap have source-level repairs. Corrected items were removed in their
-implementation commits. Their original evidence remains at a589017; the earlier
+None. The original 37 confirmed findings, the raw allocator ownership contract
+gap and the large-result integration follow-up have source-level repairs.
+Corrected items were removed with their repairs. Original evidence remains at
+a589017; the integration follow-up was recorded at c0ceec0. The earlier
 original-finding record remains at a99289b.
-
-F055 — HIGH — Bounded WebSocket delivery strands oversized client results
-Status: CONFIRMED / SOURCE; found during repair integration
-Evidence: src/http_server.cpp result sender at c7334fb; makefoxsrv result recovery
-          at makefoxbot 73f012a6.
-Trigger: a completed result and its metadata exceed the session output budget.
-Defect: the bounded sender closes the connection while retaining the result,
-        but makefoxsrv has no automatic REST result fallback. Reconnecting and
-        reclaiming the same completed job attempts the same oversized delivery.
-Impact: otherwise valid large results cannot complete automatic delivery.
-Fix direction: provide a bounded retained-result handoff and client retrieval
-               that verifies daemon instance, result revision and claim owner
-               before publishing bytes or acknowledging release.
 
 Closure means the identified failing path was changed and reviewed by reading
 code and mentally tracing ordinary, concurrent and exceptional job paths. It
@@ -54,7 +42,7 @@ unavailable; this is source corroboration, not evidence from executing the binar
 https://raw.githubusercontent.com/pytorch/pytorch/v2.13.0/aten/src/ATen/cuda/CUDAGraph.cpp
 https://raw.githubusercontent.com/pytorch/pytorch/v2.13.0/c10/cuda/CUDACachingAllocator.cpp
 https://raw.githubusercontent.com/pytorch/pytorch/v2.13.0/c10/core/Allocator.h
-HTTP F027 additionally uses the locally installed Boost 1.90 parser sources.
+The HTTP body-bound review additionally uses the locally installed Boost 1.90 parser sources.
 
 Coverage and limits
 ===================

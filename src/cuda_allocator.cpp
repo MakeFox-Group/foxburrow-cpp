@@ -840,8 +840,9 @@ void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream)
     const int dev = current_device();
     if (g_mode == AllocatorMode::Own && nbytes > 0) {
         if (Arena* a = arena(dev)) {
-            // ALWAYS Workspace, never the ambient scope. This entry point is
-            // the cuDNN/cuBLAS/cuBLASLt door: everything that arrives here is
+            // Workspace outside a private pool, regardless of ambient scope.
+            // Active pool ownership takes precedence for graph retention.
+            // This entry point is the cuDNN/cuBLAS/cuBLASLt door: everything that arrives here is
             // library scratch, disposable by definition, and it is requested
             // from inside whatever LifetimeScope the calling code left on the
             // stack. A cuDNN benchmark workspace asked for during a weight

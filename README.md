@@ -320,13 +320,17 @@ protect reused IDs from late callbacks and acknowledgements. This state is
 in memory and is lost when the daemon restarts.
 
 Each WebSocket session bounds queued and active output together to 512 MiB
-and 1,024 messages. Metadata and its binary result reserve space as a pair;
-output progresses in 64 KiB fragments with a 30-second deadline per fragment.
-A result that cannot fit the session budget closes that connection without
-acknowledging the retained result. Tools can retrieve retained bytes through
-`GET /api/v1/jobs/<id>/result`, but makefoxsrv does not currently fall back to
-REST automatically. See the [protocol manual](docs/html/protocol.html) for
-input limits, recovery, and result retention.
+and 1,024 messages. Binary results over 64 MiB use a retained-result REST
+handoff when the client opts into `result_rest_v1` in `hello`. The updated
+makefoxsrv fetches the exact revision and checks its accepted claim epoch
+before delivery; it then releases that revision with `If-Match`. Deploy both
+repository updates to use this path. Older clients retain the bounded
+WebSocket path.
+
+WebSocket output and retained-result downloads progress in 64 KiB chunks
+with a 30-second progress deadline. A stalled or exhausted connection closes
+without acknowledging retained bytes. See the [protocol manual](docs/html/protocol.html)
+for negotiation, input limits, recovery, and result retention.
 
 `demand`, `cache_map`, and readiness `hint` messages let makefoxsrv coordinate
 pending work and host warming. The current cold-checkpoint claim gate is
@@ -406,8 +410,8 @@ builds, tests, probes, or live validation were performed for these repairs;
 historical checks do not validate the repaired revision.
 
 [TOFIX.txt](TOFIX.txt) contains open work only. Corrected findings are removed
-with their repair commits; earlier evidence remains in Git history. Remaining
-entries distinguish confirmed source defects from open questions. The
+with their repair commits; earlier evidence remains in Git history. No recorded
+findings or contract questions remain open after this repair pass. The
 [HTML manual](docs/html/index.html) describes current mechanisms and their
 limits without treating the historical audit as the current implementation
 or claiming runtime correctness.

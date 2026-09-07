@@ -2,8 +2,8 @@ FOXBURROW — OPEN AUDIT FINDINGS
 Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
-Status: recorded remediation COMPLETE by source review; open work only.
-Ledger: 0 confirmed findings and 0 contract questions remain open.
+Status: original remediation complete; integration follow-up IN PROGRESS.
+Ledger: 1 integration finding and 0 contract questions remain open.
 
 Scope and evidence
 ------------------
@@ -22,10 +22,23 @@ is not evidence that device transfers were avoided.
 
 Open findings
 =============
-None. All 37 confirmed findings from this audit and the raw allocator ownership
-contract gap have source-level repairs. Corrected items were removed in their
+All 37 confirmed findings from the original audit and the raw allocator
+ownership contract gap have source-level repairs. Corrected items were removed in their
 implementation commits. Their original evidence remains at a589017; the earlier
 original-finding record remains at a99289b.
+
+F055 — HIGH — Bounded WebSocket delivery strands oversized client results
+Status: CONFIRMED / SOURCE; found during repair integration
+Evidence: src/http_server.cpp result sender at c7334fb; makefoxsrv result recovery
+          at makefoxbot 73f012a6.
+Trigger: a completed result and its metadata exceed the session output budget.
+Defect: the bounded sender closes the connection while retaining the result,
+        but makefoxsrv has no automatic REST result fallback. Reconnecting and
+        reclaiming the same completed job attempts the same oversized delivery.
+Impact: otherwise valid large results cannot complete automatic delivery.
+Fix direction: provide a bounded retained-result handoff and client retrieval
+               that verifies daemon instance, result revision and claim owner
+               before publishing bytes or acknowledging release.
 
 Closure means the identified failing path was changed and reviewed by reading
 code and mentally tracing ordinary, concurrent and exceptional job paths. It

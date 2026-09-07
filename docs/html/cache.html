@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Foxburrow Cache ownership and H2D</title><link rel="stylesheet" href="style.css"></head><body><nav aria-label="Manual"><a href="index.html">Overview</a><a href="operations.html">Build and operation</a><a href="protocol.html">Protocol</a><a href="execution.html">Execution and memory</a><a href="cache.html">Cache and H2D</a><a href="../../TOFIX.txt">Audit findings</a></nav><main><h1>Cache ownership and H2D</h1>
-<p class="note">Source baseline: <code>e778d93</code>, reviewed 7 September 2026. The original metadata and weight-validation findings are now closed by source review. Final integration and this audit received source reading and mental execution review only. Historical checks do not validate this baseline; no build, test or runtime validation is claimed.</p>
+<p class="note">Historical audit baseline: <code>e778d93</code>. Repairs reviewed 7 September 2026 by source reading and mental execution only. No builds, tests, probes or live validation were performed. Historical checks do not validate these repairs.</p>
 <h2>Three distinct forms of reuse</h2>
 <table><thead><tr><th>Available resource</th><th>Work avoided</th><th>Work still required</th></tr></thead><tbody>
 <tr><td>Compatible weights already on the selected GPU</td><td>Disk read and weight H2D</td><td>Execution and any missing representations/scratch</td></tr>

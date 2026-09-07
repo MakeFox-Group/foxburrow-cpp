@@ -104,25 +104,38 @@ ready work; `Scheduler` chooses placements; `GpuRunner` executes it on lanes
 associated with physical cards. Cross-GPU placement is within one daemon;
 makefoxsrv routes whole jobs between hosts.
 
-`ModelCache` contains named host-RAM pools of materialized masters, intended
-to use content identity. Each model type belongs to one pool. Concurrent
-requests for the same missing master share its production, while a separate
-loader gate limits concurrent cold file loads. Device copies can be discarded
-while their host master remains available. Device-copy policy selects shared or
-private copies; shared mutable modules use per-copy guards. Those guards do
-not establish isolation for different modules that use the same arena ring.
-The current audit found incorrect cache identities and incomplete streaming
-ownership; see the review status below.
+`ModelCache` contains named host-RAM pools of materialized masters. Each model
+type belongs to one pool. File identities cover all file bytes; component
+identities cover tensor names, dtypes, shapes, and complete payloads. Verified
+digests are reused for unchanged file versions, so warm queries do not hash
+gigabytes again. LoRA bake identities preserve resolved weight contents,
+application order, and exact scales. Display names are not weight identity.
+
+Concurrent requests for the same missing master share its production, while a
+separate loader gate limits concurrent cold file loads. Only the SDXL producer
+reserves the cold-load estimate; warm hits and waiting callers do not trigger
+duplicate reservations or evictions. Device copies can be discarded while
+their host master remains available. Device-copy policy selects shared or
+private copies, and shared mutable modules use per-copy guards. A warm lookup
+adopts the actual retained device copy to avoid another upload.
+
+`ModelSource` is an immutable execution snapshot of a file version. Metadata,
+content identity, and cold reads must describe that version. Retained headers
+can still size resident weights after a move or replacement, but cold reads
+continue opening the captured path and fail if its version changed. A new
+source resolves a replacement; the shared header cache invalidates changed
+files without retaining their tensor bytes.
 
 `FbCudaAllocator` routes libtorch allocations on managed cards through
 `Arena` and `VmmSpace`, with CUDA driver calls behind `VmmDriver`. The current
 allocator reserves virtual address space and commits physical memory on
 demand. Durable allocations and workspace use separate granule territories
 whose boundary moves with demand. Slots and rings support weight reuse and
-streaming; stream fences are intended to govern reuse and reclamation. The
-audit found paths that reuse memory without complete ownership or completion
-proof. A watchdog reconciles driver pressure and can return backing memory
-to the driver.
+streaming; their ownership and stream-completion fences govern when storage
+may be reused. A watchdog reconciles driver pressure and can return backing
+memory to the driver. The [execution manual](docs/html/execution.html) and
+[open ledger](TOFIX.txt) describe allocation and graph-capture lifetime work;
+these mechanisms have not received runtime validation for the current repairs.
 
 The scheduler also uses image/draining/video card modes to coordinate heavy
 video work with image traffic. Older plans for unrestricted image/video
@@ -166,9 +179,10 @@ the default, with optimization, line information, frame pointers, and LTO
 when supported. The executable uses shared libraries; it is not a standalone
 static binary. No model weights are downloaded by the build.
 
-Warnings must remain errors under the workspace build contract. The current
-revision exempts vendored headers and the SageAttention3 target from parts
-of that policy; this is the reopened F001 defect, not an approved exception.
+Warnings remain errors under the shared build policy, including vendored
+headers and the SageAttention3 target. Warning sources must be corrected
+without suppressions or target exemptions. The policy has been reviewed in
+source; a warning-clean build of these repairs has not been established.
 
 ## Configure and run
 
@@ -229,9 +243,13 @@ complete model installation.
 The checkpoint/LoRA registry discovers and hashes files in the background,
 walking checkpoints before LoRAs. It publishes ready inventory incrementally
 and watches for filesystem changes. It maintains full-file and data-section
-SHA-256 identities and per-directory `.fpcache` files. A listening API does
-not mean the entire catalog is ready; missing directories are logged and
-skipped. Check inventory and startup logs before sending work.
+SHA-256 identities and per-directory `.fpcache` files. Workers publish a ready
+identity only while they own the current file-version attempt. A move or
+replacement that changes the recorded version requires full verification;
+legacy fingerprint formats also require verification before reuse. Discovery
+and loading use the same bounded safetensors metadata parser. A listening
+API does not mean the entire catalog is ready; missing directories are
+logged and skipped. Check inventory and startup logs before sending work.
 
 ```sh
 ./build/foxburrowd --config conf/foxburrow.ini
@@ -301,6 +319,15 @@ makefoxbot client update with it. Attempt ownership and delivery revisions
 protect reused IDs from late callbacks and acknowledgements. This state is
 in memory and is lost when the daemon restarts.
 
+Each WebSocket session bounds queued and active output together to 512 MiB
+and 1,024 messages. Metadata and its binary result reserve space as a pair;
+output progresses in 64 KiB fragments with a 30-second deadline per fragment.
+A result that cannot fit the session budget closes that connection without
+acknowledging the retained result. Tools can retrieve retained bytes through
+`GET /api/v1/jobs/<id>/result`, but makefoxsrv does not currently fall back to
+REST automatically. See the [protocol manual](docs/html/protocol.html) for
+input limits, recovery, and result retention.
+
 `demand`, `cache_map`, and readiness `hint` messages let makefoxsrv coordinate
 pending work and host warming. The current cold-checkpoint claim gate is
 SDXL-specific and feature-advertised; it is not a universal prerequisite
@@ -352,7 +379,7 @@ Start with these sources when extending the documentation:
 | --- | --- |
 | Startup and configuration | [main.cpp](src/main.cpp), [config.cpp](src/config.cpp), [service template](conf/foxburrow.service.in) |
 | HTTP/WS behavior | [http_server.cpp](src/http_server.cpp), [error classes](include/foxburrow/events.hpp) |
-| Discovery and model identity | [model_registry.cpp](src/model_registry.cpp), [content_key.hpp](include/foxburrow/content_key.hpp) |
+| Discovery and model identity | [model_registry.cpp](src/model_registry.cpp), [content_digest.hpp](include/foxburrow/content_digest.hpp), [content_key.hpp](include/foxburrow/content_key.hpp), [model_source.hpp](include/foxburrow/model_source.hpp) |
 | Host masters and device copies | [model_cache.cpp](src/model_cache.cpp), [model_base.hpp](include/foxburrow/model_base.hpp), [host_warmer.cpp](src/host_warmer.cpp) |
 | Jobs and placement | [work_queue.cpp](src/work_queue.cpp), [stage_decomposers.cpp](src/stage_decomposers.cpp), [scheduler_driver.cpp](src/scheduler_driver.cpp), [scheduler.cpp](src/scheduler.cpp) |
 | Execution and memory | [gpu_runner.cpp](src/gpu_runner.cpp), [cuda_allocator.cpp](src/cuda_allocator.cpp), [cuda_arena.cpp](src/cuda_arena.cpp), [vmm_space.cpp](src/vmm_space.cpp) |
@@ -372,22 +399,18 @@ instructions or proof that a feature works. The API blueprint, scheduler
 guide, and model README linked by the previous README are absent from this
 checkout.
 
-The 7 September 2026 audit uses daemon `e778d93` and makefoxbot `73f012a6`.
-Source review closed and removed 16 original findings (F002–F016 and F018)
-from [TOFIX.txt](TOFIX.txt). F001 regressed through incoming warning exemptions;
-the later metadata repair routes registry discovery through the shared bounded
-reader. Historical evidence and remediation records remain in Git history.
+The audit's historical baseline is daemon `e778d93`, with makefoxbot
+`73f012a6` as its integration reference. Repairs made afterward were reviewed
+on 7 September 2026 through source reading and mental execution only. No
+builds, tests, probes, or live validation were performed for these repairs;
+historical checks do not validate the repaired revision.
 
-The active ledger also records separate defects in model identity and LoRA
-bake keys (F029, F035) and allocator streaming ownership (F039). Corrected findings are removed from the ledger with their repair
-commits. Remaining entries describe source paths, not reproduced failures. Scheduling can still stop after an admission exception (F047).
-The linked ledger contains their triggers and the remaining findings.
-
-Final integration and this audit received source reading and mental execution
-review only. Historical checks do not validate this baseline; no build, test
-or runtime validation is claimed. The
-[HTML manual](docs/html/index.html) separates intended mechanisms from these
-known defects.
+[TOFIX.txt](TOFIX.txt) contains open work only. Corrected findings are removed
+with their repair commits; earlier evidence remains in Git history. Remaining
+entries distinguish confirmed source defects from open questions. The
+[HTML manual](docs/html/index.html) describes current mechanisms and their
+limits without treating the historical audit as the current implementation
+or claiming runtime correctness.
 
 The repository includes focused diagnostic tools such as `vmm_check`,
 `layout_check`, and `fp8_layout_check`, plus WebSocket workload tooling under

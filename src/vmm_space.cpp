@@ -1421,7 +1421,13 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             const auto k = n.fetch_add(1, std::memory_order_relaxed);
             if (k < 16 || (k & 0x3Fu) == 0) {
                 std::lock_guard<std::mutex> lk(mu_);
-                spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET after {} "
+                const auto& hr = last_harvest_reject_;
+            spdlog::warn("[vmm] dev={} harvest scanned {} granule(s), took none: "
+                         "not_mapped={} refs={} pins={} quarantined={} fenced={} "
+                         "wrong_band={} excluded={}",
+                         device_, hr.scanned, hr.not_mapped, hr.refs, hr.pins,
+                         hr.quarantine, hr.fenced, hr.band, hr.excluded);
+            spdlog::warn("[vmm] dev={} REFUSED {} MiB: BUDGET after {} "
                              "self-trims and {} reclaim round(s) — committed={} "
                              "MiB inflight={} MiB pool={} MiB stash={} MiB "
                              "(all {} MiB) need_new={} MiB short_now={} MiB "
@@ -2495,6 +2501,7 @@ std::size_t VmmSpace::harvest_idle_locked_(
     TierMask tiers,
     std::vector<std::pair<std::uintptr_t,
                           CUmemGenericAllocationHandle>>& out) noexcept {
+    last_harvest_reject_ = HarvestReject{};   // per-scan, read on an empty result
     // Candidates are ref==0 MAPPED granules with no pins and no quarantine —
     // the same exclusion set trim honours (2.6.c) — MINUS the caller's own
     // pinned retry window (see the header): those granules are idle only
@@ -2650,6 +2657,18 @@ std::size_t VmmSpace::harvest_idle_locked_(
                 (in_band || in_gap) &&
                 !(ex_hi > ex_lo && va >= ex_lo && va < ex_hi);
             if (!usable) {
+                // Attribute the rejection. First matching term wins, in the
+                // order the predicate evaluates, so the count reads as "what
+                // stopped it" rather than "what else was also true".
+                auto& hr = last_harvest_reject_;
+                ++hr.scanned;
+                if (gr.state != GState::mapped)      ++hr.not_mapped;
+                else if (gr.refs != 0)               ++hr.refs;
+                else if (gr.pins != 0)               ++hr.pins;
+                else if (gr.quarantined)             ++hr.quarantine;
+                else if (fence_blocked)              ++hr.fenced;
+                else if (!(in_band || in_gap))       ++hr.band;
+                else                                 ++hr.excluded;
                 if (vb != 0) {
                     // The CAUSE decides the vacancy's fate (see VacSpan): a
                     // granule reclaim_span would reject condemns the slot

@@ -1429,6 +1429,27 @@ private:
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
     }
+    // WHY THE LAST HARVEST FOUND NOTHING.
+    //
+    // The census and the harvest disagreed on lactose: [fb-oom] reported
+    // 3410 MiB idle in the workspace band with nothing fenced, while the
+    // harvest returned zero victims and the ask was refused on budget, 22,000
+    // times. The two predicates differ by three terms, and no log line said
+    // which one bit. These counters are written by every harvest scan and
+    // printed when it comes up empty, so the next occurrence names the term
+    // instead of inviting another round of inference.
+    struct HarvestReject {
+        std::size_t not_mapped = 0;   // GState != mapped
+        std::size_t refs       = 0;   // still referenced by a live span
+        std::size_t pins       = 0;   // pinned
+        std::size_t quarantine = 0;   // withheld after a driver error
+        std::size_t fenced     = 0;   // under a live vacate fence
+        std::size_t band       = 0;   // wrong band, and not in the gap
+        std::size_t excluded   = 0;   // inside the ask's own retry window
+        std::size_t scanned    = 0;
+    };
+    HarvestReject last_harvest_reject_{};
+
     std::size_t   quarantined_bytes_ = 0;
     std::uint64_t lru_clock_ = 0;
     std::atomic<std::uint64_t> va_calls_{0};

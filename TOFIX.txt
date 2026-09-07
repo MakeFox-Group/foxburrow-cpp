@@ -1,9 +1,10 @@
 FOXBURROW — OPEN AUDIT FINDINGS
 Audit date: 2026-09-07
-Source baseline: e778d93 (foxburrow main)
-Integration baseline: makefoxbot 73f012a6; repaired client: 80fb5721
-Status: recorded remediation COMPLETE by source review; open work only.
-Ledger: 0 confirmed findings and 0 contract questions remain open.
+Source baseline: a741262 (foxburrow main)
+Integration baseline: makefoxbot 80fb5721 (master)
+Review range: foxburrow 5126171..a741262; makefoxbot 73f012a6..80fb5721
+Status: remediation re-audit IN PROGRESS; open work only.
+Ledger: 1 confirmed finding and 0 contract questions remain open.
 
 Scope and evidence
 ------------------
@@ -22,15 +23,32 @@ is not evidence that device transfers were avoided.
 
 Open findings
 =============
-None. The original 37 confirmed findings, the raw allocator ownership contract
-gap and the large-result integration follow-up have source-level repairs.
-Corrected items were removed with their repairs. Original evidence remains at
-a589017; the integration follow-up was recorded at c0ceec0. The earlier
-original-finding record remains at a99289b.
+F056 — HIGH — Content-identical VLM replacement strands the cached reload source
+Status: CONFIRMED / SOURCE — regression in 5e03ffa
+Evidence: src/dispatcher.cpp:1396–1399,1414,1433–1451,1504,1540–1553;
+          src/content_digest.cpp:192–200; src/model_cache.cpp:529–551,565–568.
+Trigger: load a caption model, then touch or byte-identically replace a shard
+         or tokenizer. Subsequently load that model on a second GPU or reload
+         a device copy after eviction.
+Defect: the freshly resolved directory has the same content key, so the pool
+        returns the existing VlmModel and discards the new source descriptor.
+        That master permanently retains the original FileVersions. Its next
+        materialise() rejects those stale versions despite unchanged bytes.
+Impact: valid captions repeatedly fail to reload. The configured forever pool
+        never reaps the master; a resident copy also prevents ordinary reaping.
+        Restarting or changing model contents is required to escape that entry.
+Fix direction: refresh a master's source through an explicit synchronized
+               equal-content replacement interface and take an immutable source
+               snapshot per materialisation. Preserve the content key and valid
+               device copies so refreshing metadata does not cause extra H2D.
 
-Closure means the identified failing path was changed and reviewed by reading
-code and mentally tracing ordinary, concurrent and exceptional job paths. It
-is not a claim that all possible defects are known or that execution was tested.
+Prior closure record
+--------------------
+The original 37 findings, raw allocator contract gap and large-result follow-up
+were removed during remediation. Original evidence remains at a589017; F055
+was recorded at c0ceec0. The earlier finding record remains at a99289b.
+This re-audit examines those repairs for residual defects and regressions.
+Source-level closure does not establish build or runtime correctness.
 
 Dependency evidence
 ===================

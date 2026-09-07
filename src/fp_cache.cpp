@@ -19,6 +19,17 @@ namespace {
 std::string safe_dump(const nlohmann::json& j) {
     return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
+
+nlohmann::json record_json(const FpRow& row, bool patch = false) {
+    nlohmann::json j{{"format", 2}, {"op", patch ? "patch" : "replace"},
+                     {"file", row.file}, {"extras", row.extras}};
+    if (!patch) {
+        j["size"] = row.size;
+        j["mtime_ns"] = row.mtime_ns;
+        j["sha256"] = row.sha256;
+    }
+    return j;
+}
 }  // namespace
 
 FpCache::FpCache(std::filesystem::path dir) : dir_(std::move(dir)) {
@@ -31,6 +42,7 @@ void FpCache::load() {
     std::ifstream f(cache_path_);
     if (!f) return;
     std::size_t parsed_lines = 0;   // vs rows_.size() → how much of the log is stale
+    bool migrated = false;
     std::string line;
     while (std::getline(f, line)) {
         if (line.empty()) continue;
@@ -49,18 +61,30 @@ void FpCache::load() {
                 }
             }
             if (r.file.empty()) continue;
-            auto it = rows_.find(r.file);
-            if (it == rows_.end()) {
-                rows_.emplace(r.file, std::move(r));
+            bool patch;
+            if (j.contains("format")) {
+                if (j.at("format") != 2) continue;
+                const auto op = j.value("op", "");
+                if (op != "patch" && op != "replace") continue;
+                patch = op == "patch";
             } else {
-                // merge fields: later rows update earlier ones
-                if (r.size)     it->second.size = r.size;
-                if (r.mtime_ns) it->second.mtime_ns = r.mtime_ns;
-                if (!r.sha256.empty()) it->second.sha256 = r.sha256;
-                for (auto& [k, v] : r.extras) it->second.extras[k] = v;
+                // Legacy full rows omitted empty fields; extra-only records
+                // were patches. Previously compacted files may already contain
+                // merged stale flags, so require header reclassification once.
+                patch = !j.contains("size") && !j.contains("mtime_ns") &&
+                        !j.contains("sha256");
+                r.extras.erase("cv");
+                migrated = true;
             }
-        } catch (const nlohmann::json::parse_error&) {
-            // skip malformed line
+            if (!patch) {
+                rows_[r.file] = std::move(r);
+            } else {
+                auto& target = rows_[r.file];
+                target.file = r.file;
+                for (const auto& [k, v] : r.extras) target.extras[k] = v;
+            }
+        } catch (const nlohmann::json::exception&) {
+            // Skip malformed/truncated records and invalid field types.
         }
         ++parsed_lines;
     }
@@ -90,7 +114,7 @@ void FpCache::load() {
             ++it;
         }
     }
-    if (pruned || parsed_lines > rows_.size() * 2) {
+    if (migrated || pruned || parsed_lines > rows_.size() * 2) {
         const std::size_t before = parsed_lines;
         rewrite_all_locked();
         spdlog::info("fpcache {}: compacted {} log line(s) -> {} live row(s)",
@@ -105,17 +129,7 @@ std::optional<FpRow> FpCache::get(const std::string& filename) const {
     return it->second;
 }
 
-void FpCache::append_line_locked(const FpRow& row) {
-    nlohmann::json j;
-    j["file"] = row.file;
-    if (row.size)     j["size"] = row.size;
-    if (row.mtime_ns) j["mtime_ns"] = row.mtime_ns;
-    if (!row.sha256.empty()) j["sha256"] = row.sha256;
-    if (!row.extras.empty()) {
-        nlohmann::json e = nlohmann::json::object();
-        for (auto& [k, v] : row.extras) e[k] = v;
-        j["extras"] = e;
-    }
+void FpCache::append_line_locked(const FpRow& row, bool patch) {
     // Ensure dir exists.
     std::error_code ec;
     std::filesystem::create_directories(dir_, ec);
@@ -124,7 +138,7 @@ void FpCache::append_line_locked(const FpRow& row) {
         spdlog::warn("fp_cache: cannot open {} for append", cache_path_.string());
         return;
     }
-    f << safe_dump(j) << "\n";
+    f << safe_dump(record_json(row, patch)) << "\n";
 }
 
 void FpCache::put(const FpRow& row) {
@@ -145,17 +159,7 @@ void FpCache::rewrite_all_locked() {
             return;
         }
         for (const auto& [_, row] : rows_) {
-            nlohmann::json j;
-            j["file"] = row.file;
-            if (row.size)     j["size"] = row.size;
-            if (row.mtime_ns) j["mtime_ns"] = row.mtime_ns;
-            if (!row.sha256.empty()) j["sha256"] = row.sha256;
-            if (!row.extras.empty()) {
-                nlohmann::json e = nlohmann::json::object();
-                for (auto& [k, v] : row.extras) e[k] = v;
-                j["extras"] = e;
-            }
-            f << safe_dump(j) << "\n";
+            f << safe_dump(record_json(row)) << "\n";
         }
     }
     std::filesystem::rename(tmp, cache_path_, ec);
@@ -192,13 +196,13 @@ void FpCache::set_extra(const std::string& filename, const std::string& key,
         r.file = filename;
         r.extras[key] = value;
         rows_[filename] = r;
-        append_line_locked(r);
+        append_line_locked(r, true);
     } else {
         it->second.extras[key] = value;
         FpRow patch;
         patch.file = filename;
         patch.extras[key] = value;
-        append_line_locked(patch);
+        append_line_locked(patch, true);
     }
 }
 

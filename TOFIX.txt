@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 32 confirmed source findings remain, plus 1 open question.
+Ledger: 30 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -24,8 +24,8 @@ Corrected original entries removed
 ----------------------------------
 F002–F016 and F018 were re-read against their original failing paths and removed
 from the active ledger. This is source-level closure, not runtime validation.
-F001 is reopened for the incoming warning exemptions. F017 remains open for
-the registry parser that bypasses the repaired safetensors metadata reader.
+F001 was reopened for the incoming warning exemptions. Subsequent repair
+commits remove newly corrected entries from this open ledger.
 The old evidence and remediation record remain in Git history at a99289b.
 New findings below describe separate defects rather than relabeling corrected
 atomic-callback, timestamp, HTTP-deadline or exact-acknowledgement fixes.
@@ -48,21 +48,6 @@ Impact: diagnostics can pass or disappear in an enabled CUDA target and its
 Fix direction: resolve source/language-version warnings at their origin and
                restore the shared policy at every target boundary.
 
-F017 — HIGH — Registry discovery bypasses bounded safetensors metadata parsing
-Status: CONFIRMED / SOURCE — incomplete original remediation
-Evidence: src/model_registry.cpp:112–127,1775–1778;
-          include/foxburrow/safetensors_metadata.hpp.
-Trigger: discovery encounters a truncated file declaring a 256 MiB header,
-         or a structurally dense header accepted by the registry's own reader.
-Defect: read_safetensors_header allocates the declared length before checking
-        actual file extent, then builds a JSON DOM without the shared depth,
-        tensor-count/event or 100 MB header limits. SafetensorsFile's repaired
-        parser is not used by this classification path.
-Impact: discovery can allocate hundreds of MiB per worker for tiny invalid
-        files, or build oversized metadata before runtime validation occurs.
-Fix direction: use one bounded metadata/exact-read interface for classification
-               and loading, validating file extent before buffer allocation.
-
 F021 — HIGH — Hasher liveness check is separate from Ready publication
 Status: CONFIRMED / SOURCE
 Evidence: src/model_registry.cpp:1928–1945,1952–1981;
@@ -75,21 +60,6 @@ Impact: removed paths or obsolete weights become discoverable again. A ghost
         can persist because later deletion returns early when by_path_ misses.
 Fix direction: validate immutable work identity and publish all Ready indexes
                in the same locked transaction; snapshot outgoing events there.
-
-F022 — HIGH — Fingerprint log replay restores flags removed by replacement
-Status: CONFIRMED / SOURCE
-Evidence: src/fp_cache.cpp:52–60,108–133;
-          src/model_registry.cpp:1524,1557,1918–1922.
-Trigger: replace a v-prediction checkpoint with an epsilon checkpoint at the
-         same basename, let the new fingerprint be saved, then restart.
-Defect: put replaces the complete in-memory row, but load merges later log
-        rows into earlier extras. Writers omit false v_pred/ztsnr and absent
-        metadata, so old true flags survive beside the new size/mtime/hash.
-Impact: restart changes classification of unchanged replacement bytes; the
-        wrong prediction mode can produce incorrect output. Removed metadata
-        and other omitted extras can also survive.
-Fix direction: distinguish complete replacement records from explicit extra
-               patches; replay full records by replacement with safe migration.
 
 F023 — HIGH — Move/sweep collision can erase an unchanged model name
 Status: CONFIRMED / SOURCE

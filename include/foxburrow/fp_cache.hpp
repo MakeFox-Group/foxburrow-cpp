@@ -22,8 +22,9 @@ struct FpRow {
 };
 
 // Loads and writes a per-directory .fpcache file. Format: JSON Lines, one
-// row per file. Multiple rows for the same `file` merge (last write wins per
-// field). Append-on-write so partial state survives a crash.
+// record per line. Complete rows replace all prior fields; explicitly tagged
+// extra patches update only their named extras. Append-on-write preserves
+// complete earlier records after an interrupted final write.
 class FpCache {
 public:
     explicit FpCache(std::filesystem::path dir);
@@ -63,7 +64,7 @@ public:
     std::filesystem::path dir() const { return dir_; }
 
 private:
-    void append_line_locked(const FpRow& row);
+    void append_line_locked(const FpRow& row, bool patch = false);
     void rewrite_all_locked();
 
     std::filesystem::path dir_;

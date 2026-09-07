@@ -2,6 +2,7 @@
 
 #include "foxburrow/checksum.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/safetensors_metadata.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -109,36 +110,26 @@ std::int64_t file_mtime_ns(const std::filesystem::path& p) {
 
 // Read the JSON header of a safetensors file without mapping the data section.
 // Returns parsed JSON; empty object on failure.
-nlohmann::json read_safetensors_header(const std::filesystem::path& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return nlohmann::json::object();
-    std::uint64_t header_len = 0;
-    f.read(reinterpret_cast<char*>(&header_len), 8);
-    if (!f || header_len == 0 || header_len > (256ULL * 1024 * 1024)) {
-        return nlohmann::json::object();
-    }
-    std::string buf;
-    buf.resize(header_len);
-    f.read(buf.data(), static_cast<std::streamsize>(header_len));
-    if (!f) return nlohmann::json::object();
+nlohmann::json read_safetensors_header(const std::filesystem::path& path,
+                                      std::uint64_t& header_span) {
+    header_span = 0;
     try {
-        return nlohmann::json::parse(buf);
-    } catch (...) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) return nlohmann::json::object();
+        const auto end = f.tellg();
+        if (end < std::streampos(0)) return nlohmann::json::object();
+        auto metadata = read_safetensors_metadata(
+            static_cast<std::uint64_t>(static_cast<std::streamoff>(end)),
+            [&f](void* dst, std::size_t bytes, std::uint64_t offset) {
+                f.seekg(static_cast<std::streamoff>(offset));
+                if (!f.read(static_cast<char*>(dst), static_cast<std::streamsize>(bytes)))
+                    throw std::runtime_error("short safetensors metadata read");
+            });
+        header_span = 8 + metadata.bytes;
+        return std::move(metadata.header);
+    } catch (const std::exception&) {
         return nlohmann::json::object();
     }
-}
-
-// Bytes before the data section: the 8-byte header length prefix plus the
-// header itself. Every data_offsets pair in the header is relative to the end
-// of this span, so it is what a declared tensor end has to be measured from.
-// Returns 0 if the file cannot be read as safetensors at all.
-std::uint64_t header_span_bytes(const std::filesystem::path& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return 0;
-    std::uint64_t header_len = 0;
-    f.read(reinterpret_cast<char*>(&header_len), 8);
-    if (!f || header_len == 0 || header_len > (256ULL * 1024 * 1024)) return 0;
-    return 8 + header_len;
 }
 
 // Pull the first integer in a "[a,b,c]" JSON shape list. Helper for cheap
@@ -1775,7 +1766,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                   e->name, e->size_bytes / 1048576.0, e->path.string());
 
     // Inspect safetensors header (fast — just reads first N MB at most).
-    auto header = read_safetensors_header(e->path);
+    std::uint64_t hdr_bytes = 0;
+    auto header = read_safetensors_header(e->path, hdr_bytes);
     if (!header.is_object() || header.empty()) {
         {
             std::unique_lock lock(mu_);
@@ -1809,8 +1801,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             if (!d.is_array() || d.size() != 2 || !d[1].is_number_unsigned()) continue;
             need = std::max(need, d[1].get<std::uint64_t>());
         }
-        const std::uint64_t hdr_bytes = header_span_bytes(e->path);
-        if (!fec && need && hdr_bytes && actual < hdr_bytes + need) {
+        if (fec || hdr_bytes > actual || need > actual - hdr_bytes) {
             {
                 std::unique_lock lock(mu_);
                 e->status = HashStatus::Failed;
@@ -1820,9 +1811,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             // retries Failed entries, so a file that was merely mid-copy is
             // picked up again once it stops growing.
             spdlog::warn("registry: '{}' TRUNCATED — {} bytes on disk, header "
-                         "declares {} — refusing to hash a partial file (still "
+                         "declares {} data bytes — refusing to hash a partial file (still "
                          "copying?); will retry on the next sweep",
-                         e->name, actual, hdr_bytes + need);
+                         e->name, actual, need);
             return;
         }
     }

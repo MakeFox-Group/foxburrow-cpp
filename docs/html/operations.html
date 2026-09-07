@@ -38,7 +38,7 @@ default = true</code></pre>
 <h2>Paths, cards, and startup readiness</h2>
 <p>Run from a known working directory with an explicit <code>--config</code> path. Relative tokenizer paths and runtime output locations depend on that directory. GPU UUIDs come from <code>nvidia-smi -L</code>. Startup selects enabled matching UUIDs, and missing configured cards are reported. The process's CUDA ordinals may be renumbered after this selection; UUIDs are the stable operator identity.</p>
 <p>Registry discovery and hashing run in the background. Checkpoints are walked before LoRAs. Missing model directories are logged and skipped, and ready models are published incrementally. Listening on the API port does not establish model readiness or workload feasibility. Inspect the inventory and capabilities before routing work.</p>
-<p>The current audit records registry metadata-limit bypass (F017), publication/path races (F021, F038), stale fingerprint extras (F022), and name-index loss after a move/reconcile collision (F023). The registry's intended readiness and identity mechanisms do not make live file replacement/movement safe in every path; see <a href="cache.html">cache and discovery details</a>.</p>
+<p>The current audit records registry publication/path races (F021, F038) and name-index loss after a move/reconcile collision (F023). The registry's intended readiness and identity mechanisms do not make live file replacement/movement safe in every path; see <a href="cache.html">cache and discovery details</a>.</p>
 <h2>Installed layout</h2>
 <pre><code>/usr/foxburrow/
   bin/foxburrowd

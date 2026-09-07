@@ -375,7 +375,7 @@ checkout.
 The 7 September 2026 audit uses daemon `e778d93` and makefoxbot `73f012a6`.
 Source review closed and removed 16 original findings (F002–F016 and F018)
 from [TOFIX.txt](TOFIX.txt). F001 regressed through incoming warning exemptions;
-F017 remains open because registry discovery bypasses the repaired metadata
+the later metadata repair routes registry discovery through the shared bounded
 reader. Historical evidence and remediation records remain in Git history.
 
 The active ledger also records separate defects in model identity and LoRA

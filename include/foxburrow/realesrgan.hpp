@@ -19,6 +19,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -70,7 +71,8 @@ TORCH_MODULE(RRDBNet);
 // Build + load an RRDBNet from a .pth state dict on disk. Inspects
 // conv_first.weight shape to pick scale=2 vs scale=4. Always returns on CPU
 // in fp32; caller `.to(device).to(dtype)` after.
-RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path);
+RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path,
+                              std::optional<FileVersion> expected_version = std::nullopt);
 
 // Tile-based forward — runs the net on overlapping `tile_size`-input-pixel
 // tiles to bound activation memory. tile_pad is the overlap on each edge that

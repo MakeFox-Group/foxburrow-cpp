@@ -41,12 +41,15 @@ namespace foxburrow {
 // null/incomplete the loader computes them from the materialised Weights (the
 // caller then persists them). Either way the returned checkpoint's *_payload
 // fields are populated.
+// `source_identity` binds cached payloads and disk bytes to one verified file;
+// when omitted, the loader resolves the full file digest before reading.
 SDXLCheckpoint load_sdxl_checkpoint(
     const std::filesystem::path& path,
     c10::ScalarType target_dtype,
     bool want_embedded_vae,
     std::function<void()> release_disk_gate = {},
-    const SDXLCheckpointPayloads* cached_payloads = nullptr);
+    const SDXLCheckpointPayloads* cached_payloads = nullptr,
+    std::optional<FileContentIdentity> source_identity = std::nullopt);
 
 // Set the worker-thread count load_sdxl_checkpoint's phase-2 fans out
 // to. Read once per load_sdxl_checkpoint call. 0 = auto (min(8,

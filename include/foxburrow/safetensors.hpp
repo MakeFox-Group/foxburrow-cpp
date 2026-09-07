@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/versioned_file_cache.hpp"
+
 #include <torch/torch.h>
 
 #include <cstddef>
@@ -37,7 +39,9 @@ struct TensorEntry {
 // lifetime management requires non-public construction.
 class SafetensorsFile : public std::enable_shared_from_this<SafetensorsFile> {
 public:
-    static std::shared_ptr<SafetensorsFile> open(const std::filesystem::path& path);
+    static std::shared_ptr<SafetensorsFile> open(
+        const std::filesystem::path& path,
+        std::optional<FileVersion> expected_version = std::nullopt);
     // HEADER ONLY: parse the index and metadata, read NO tensor data. For the
     // callers that only need sizes, keys, dtypes or __metadata__ -- sizing a
     // resident set, probing an architecture, choosing a checkpoint. open()
@@ -142,11 +146,13 @@ public:
     // The path the file was opened from. Used by callers that need a
     // stable identifier (e.g. cache keys keyed by source file).
     const std::filesystem::path& path() const { return source_path_; }
+    const FileVersion& source_version() const { return source_version_; }
 
 private:
     SafetensorsFile() = default;
     static std::shared_ptr<SafetensorsFile> open_impl(const std::filesystem::path& path,
-                                                      bool read_data);
+                                                      bool read_data,
+                                                      std::optional<FileVersion> expected_version);
     bool header_only_ = false;
 
     std::size_t header_bytes_ = 0;
@@ -155,6 +161,7 @@ private:
 
     std::string debug_name_;
     std::filesystem::path source_path_;
+    FileVersion source_version_{};
 
     // THE data section: filled by one pread() pass in open(), owned here, freed
     // in the destructor. Every TensorEntry::data points into it. Always set for

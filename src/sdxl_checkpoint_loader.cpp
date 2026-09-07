@@ -83,7 +83,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
     c10::ScalarType target_dtype,
     bool want_embedded_vae,
     std::function<void()> release_disk_gate,
-    const SDXLCheckpointPayloads* cached_payloads)
+    const SDXLCheckpointPayloads* cached_payloads,
+    std::optional<FileContentIdentity> source_identity)
 {
     using clk = std::chrono::steady_clock;
     auto ms_since = [](clk::time_point a) {
@@ -112,7 +113,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // per-tensor `ready_` entries we built. Nothing the loader returns
     // retains a handle.
     const auto t_open_begin = clk::now();
-    auto file = SafetensorsFile::open(path);
+    const auto identity = source_identity ? *source_identity : file_content_identity(path);
+    auto file = SafetensorsFile::open(path, identity.version);
     const auto t_open_end = clk::now();
     spdlog::info("sdxl_checkpoint[{}]:   stage1 open+parse  = {} ms ({} keys, {} MiB on disk)",
                  stem,
@@ -135,6 +137,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // set in stage 3; the rest default. Only home_node + source_path need setting now.
     out.home_node   = home;
     out.source_path = path;
+    out.source_version = file->source_version();
+    out.source_sha256 = identity.sha256;
     if (want_embedded_vae) {
         out.vae = std::make_shared<Weights>(component_tenant(stem, "vae"),
                                             kPrefixVae, target_dtype, home);
@@ -433,13 +437,13 @@ SDXLCheckpoint load_sdxl_checkpoint(
         out.vae_payload    = cached_payloads->vae;   // zero if cache had no embedded VAE
         // Edge case: the cache was written for a load WITHOUT the embedded VAE, but
         // this load materialised one — fill just that component's payload.
-        if (out.vae && !out.vae_payload.valid()) out.vae_payload = sampled_payload(*out.vae);
+        if (out.vae && !out.vae_payload.valid()) out.vae_payload = component_payload(*out.vae);
         spdlog::info("sdxl_checkpoint[{}]:   stage5 payload-hash = cached", stem);
     } else {
-        out.unet_payload   = sampled_payload(*out.unet);
-        out.clip_l_payload = sampled_payload(*out.clip_l);
-        out.clip_g_payload = sampled_payload(*out.clip_g);
-        if (out.vae) out.vae_payload = sampled_payload(*out.vae);
+        out.unet_payload   = component_payload(*out.unet);
+        out.clip_l_payload = component_payload(*out.clip_l);
+        out.clip_g_payload = component_payload(*out.clip_g);
+        if (out.vae) out.vae_payload = component_payload(*out.vae);
         spdlog::info("sdxl_checkpoint[{}]:   stage5 payload-hash = {} ms (computed)",
                      stem, ms_since(t_payload_begin));
     }

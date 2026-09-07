@@ -465,7 +465,7 @@ void AnimaPipeline::set_bundle(Bundle bundle) {
     // cold-reloading the ~6 GB stack per generation. Only a genuine model switch
     // invalidates. (This compared shared_ptr identity of per-job SafetensorsFile
     // objects, which the dispatcher minted fresh every submission -- so `same` was
-    // never true and every job cold-reloaded. ModelSource compares by path.)
+    // never true and every job cold-reloaded. ModelSource compares captured file versions.)
     const auto& cur = impl_->bundle;
     const bool same = cur.primary      == bundle.primary
                    && cur.vae          == bundle.vae
@@ -506,7 +506,7 @@ Qwen3Model& AnimaPipeline::load_qwen() {
         // stage_model_or(...) so the registry entry's label == the stage's
         // model_ref.label and the scheduler's resident-weight credit fires.
         const auto payload = payload_hash_of(
-            content_tag(impl_->bundle.text_encoder->path()) + ":qwen");
+            impl_->bundle.text_encoder->content_tag() + ":qwen");
         auto loaded = qwen_module_cache().get(
             payload, impl_->device, impl_->dtype, "qwen3",
             stage_model_or("Anima-Qwen3"), /*evict_priority=*/1.0,
@@ -559,9 +559,7 @@ AnimaDiT& AnimaPipeline::load_dit(
 
     // LoRA-stack signature — deterministic over (content, scale), so an identical stack
     // hits the SAME baked variant. "" = clean DiT.
-    std::string lora_sig;
-    for (const auto& [f, s] : loras)
-        if (f) lora_sig += f->label() + "@" + std::to_string(s) + ";";
+    const std::string lora_sig = resolved_stack_sig(loras);
 
     // Already holding the DiT for this exact stack (warm) → reuse.
     if (impl_->dit_loaded && impl_->dit_lora_sig == lora_sig) return impl_->dit;
@@ -591,7 +589,7 @@ AnimaDiT& AnimaPipeline::load_dit(
     // of the same stack reuses the already-baked module (no re-bake).
     const std::string tag = std::string("anima_dit")
                           + (lora_sig.empty() ? std::string() : (":lora:" + lora_sig));
-    const auto payload = payload_hash_of(content_tag(impl_->bundle.primary->path()) + ":" + tag);
+    const auto payload = payload_hash_of(impl_->bundle.primary->content_tag() + ":" + tag);
 
     // HOST MASTER (plan §2). The DiT -- clean or baked -- now keeps its post-math
     // weights in the shared [cache-N] pool through the generic ComponentModel
@@ -728,7 +726,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
         // The Wan2.1 VAE is ALWAYS fp32 — key the cache on kFloat32 so it never
         // collides with a hypothetical bf16 entry of the same file.
         const auto payload = payload_hash_of(
-            content_tag(impl_->bundle.vae->path()) + ":vae");
+            impl_->bundle.vae->content_tag() + ":vae");
         auto loaded = anima_vae_cache().get(
             payload, impl_->device, torch::kFloat32, "anima_vae",
             stage_model_or("Anima-VAE"), /*evict_priority=*/1.0,
@@ -841,7 +839,7 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     // factors: exactly the window the scope exists to close.
     LoraScope qwen_access(impl_->qwen_mu, impl_->qwen_sig,
                           req.resolved_loras.empty() ? std::string{}
-                                                     : canonical_stack_sig(req.loras));
+                                                     : resolved_stack_sig(req.resolved_loras));
     struct TeLoraClearGuard {
         AnimaPipeline::Impl* impl;
         ~TeLoraClearGuard() {
@@ -1138,7 +1136,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         qwen_reencode_access = LoraScope(
             impl_->qwen_mu, impl_->qwen_sig,
             req.resolved_loras.empty() ? std::string{}
-                                       : canonical_stack_sig(req.loras));
+                                       : resolved_stack_sig(req.resolved_loras));
         if (qwen_reencode_access.needs_apply()) {
             foxburrow::clear_loras(*q);    // drop anything an aborted prior job left
             te_reencode_guard.impl = impl_.get();   // arm BEFORE attaching (throw-safe revert)

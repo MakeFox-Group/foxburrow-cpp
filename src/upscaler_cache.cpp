@@ -2,6 +2,7 @@
 #include "foxburrow/residency.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 
+#include "foxburrow/content_digest.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
 
@@ -38,10 +39,10 @@ public:
     // flag also leaked sideways: a master first created pinned for cuda:0
     // registered pinned=true on cuda:1.
     using PinPredicate = std::function<bool(int cuda_index)>;
-    UpscalerModel(ContentKey key, std::filesystem::path path,
+    UpscalerModel(ContentKey key, FileContentIdentity source,
                   std::string label, PinPredicate pinned)
         : Model<RRDBNet>(std::move(key)),
-          path_(std::move(path)), label_(std::move(label)), pinned_(std::move(pinned)) {}
+          source_(std::move(source)), label_(std::move(label)), pinned_(std::move(pinned)) {}
 
     // host_bytes() now comes from Model<RRDBNet>'s default -- master_.bytes().
 
@@ -61,7 +62,7 @@ public:
     // is trivial next to a re-read plus a re-convert.
     void produce_host_master() {
         if (master()) return;
-        RRDBNet net = build_rrdbnet_from_pth(path_);   // CPU fp32
+        RRDBNet net = build_rrdbnet_from_pth(source_.path, source_.version);   // CPU fp32
         // Capture the architecture so phase B can rebuild without the file.
         arch_ = Arch{net->scale_, net->num_feat_,
                      static_cast<int>(net->body->size()), net->num_grow_ch_};
@@ -184,7 +185,7 @@ private:
     // while the file is open, because HostWeights holds WEIGHTS, not structure.
     struct Arch { int scale = 4, num_feat = 64, num_block = 23, num_grow_ch = 32; };
 
-    std::filesystem::path path_;
+    FileContentIdentity source_;
     std::string           label_;
     PinPredicate          pinned_;
     Arch                  arch_{};
@@ -291,8 +292,10 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
     // The device copy is what the registry tracks, and its token is what the
     // callers' keep-sets use, so nothing above this line changes.
     auto& gpu = Gpus::instance().card(device.index());
-    const ContentKey key = ContentKey::of_file(
-        ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name}, path);
+    const auto source = file_content_identity(path);
+    ContentKey key;
+    key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name};
+    key.hash = payload_hash_of(source.sha256 + ":" + std::string(to_string(key.ref.subkind)));
 
     // §6: "Model<Module>::produce opens, converts, closes." The host master is
     // filled HERE, inside the producer, not lazily on first materialise --
@@ -306,7 +309,7 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
     // exactly one thread runs this.
     auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
         key, [&]() -> std::shared_ptr<ModelBase> {
-            auto m = std::make_shared<UpscalerModel>(key, path, name, pin_pred);
+            auto m = std::make_shared<UpscalerModel>(key, source, name, pin_pred);
             auto gate_token = model_loader_gate().acquire();
             m->produce_host_master();
             return m;

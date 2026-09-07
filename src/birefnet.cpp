@@ -440,9 +440,10 @@ BiRefNet build_birefnet_structure(torch::Device device, c10::ScalarType dtype)
 }
 
 LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
-                              torch::Device device, c10::ScalarType dtype)
+                              torch::Device device, c10::ScalarType dtype,
+                              std::optional<FileVersion> expected_version)
 {
-    auto wf = SafetensorsFile::open(weights_path);
+    auto wf = SafetensorsFile::open(weights_path, expected_version);
 
     // Bracket the on-device materialisation with the caching allocator's
     // per-process allocated_bytes; floor with the exact storage footprint.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/versioned_file_cache.hpp"
+
 // Llama 3 / 3.1 tokenizer — tiktoken-style BPE over the GPT-2 byte-level
 // alphabet, loaded from HuggingFace tokenizer.json (vocab=128256, 256
 // special tokens, BPE merges over the byte-level marker characters).
@@ -39,7 +41,8 @@
 namespace foxburrow {
 
 struct Llama3Tokenizer {
-    static Llama3Tokenizer load(const std::filesystem::path& tokenizer_json_path);
+    static Llama3Tokenizer load(const std::filesystem::path& tokenizer_json_path,
+                                std::optional<FileVersion> expected_version = std::nullopt);
 
     // Encode UTF-8 text into token ids. Special-token strings embedded in
     // the input (e.g. "<|begin_of_text|>") are recognized verbatim.

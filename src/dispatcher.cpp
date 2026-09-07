@@ -942,20 +942,18 @@ namespace {
 // produce(), released when the master publishes.
 
 // §7.6.2 .fpcache-persisted per-component payloads, keyed by component + load dtype
-// + the file's size/mtime. The size/mtime tag (foxburrow::content_tag, shared with
-// the Z-Image / Flux2 VAE caches) means an IN-PLACE checkpoint replacement (same
-// filename, different bytes) yields a NEW key, so the stale content-derived payload
-// is never reused — which, with the content-addressed CLIP cache live, would
-// otherwise serve the WRONG CLIP (#7/#13). An fp8-vs-bf16 load of the same file is
-// also a different key. Orphaned old-tag keys are harmless cruft.
+// + the verified full-file digest. The versioned namespace excludes historical
+// sampled payloads. Distinct load dtypes have separate entries; names and
+// timestamps do not authorize reuse of component bytes.
 std::string payload_key(const char* comp, c10::ScalarType dt, const std::string& ctag) {
-    return std::string("fox_pl_") + comp + "_" + std::to_string(static_cast<int>(dt))
+    return std::string("fox_pl_full_v1_") + comp + "_" + std::to_string(static_cast<int>(dt))
          + "_" + ctag;
 }
 SDXLCheckpointPayloads read_cached_payloads(ModelRegistry& reg,
                                             const std::filesystem::path& path,
-                                            c10::ScalarType dt) {
-    const std::string ctag = content_tag(path);
+                                            c10::ScalarType dt,
+                                            const std::string& verified_tag = {}) {
+    const std::string ctag = verified_tag.empty() ? content_tag(path) : verified_tag;
     auto rd = [&](const char* comp) {
         auto v = reg.file_extra(path, payload_key(comp, dt, ctag));
         return v ? payload_from_hex(*v) : ComponentPayloadHash{};
@@ -971,8 +969,8 @@ SDXLCheckpointPayloads payloads_for_path(ModelRegistry& reg,
     return read_cached_payloads(reg, path, dt);
 }
 void persist_payloads(ModelRegistry& reg, const std::filesystem::path& path,
-                      c10::ScalarType dt, const SDXLCheckpoint& ck) {
-    const std::string ctag = content_tag(path);
+                      c10::ScalarType dt, const SDXLCheckpoint& ck,
+                      const std::string& ctag) {
     reg.set_file_extra(path, payload_key("unet",   dt, ctag), ck.unet_payload.digest.hex());
     reg.set_file_extra(path, payload_key("clip_l", dt, ctag), ck.clip_l_payload.digest.hex());
     reg.set_file_extra(path, payload_key("clip_g", dt, ctag), ck.clip_g_payload.digest.hex());
@@ -1367,21 +1365,23 @@ Pipeline* ensure_pipeline(WorkerT* w,
 SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
     std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae)
 {
-    return [this, base_path, target_dtype, want_embedded_vae](
+    const auto identity = file_content_identity(base_path);
+    return [this, base_path, target_dtype, want_embedded_vae, identity](
                std::function<void()> release_gate) {
+        identity.require_current();
         // §7.6.2 read persisted per-component payloads from the .fpcache so a cold reload / restart skips
         // recomputation; persist on a miss.
         SDXLCheckpointPayloads cached =
-            read_cached_payloads(*registry_, base_path, target_dtype);
+            read_cached_payloads(*registry_, base_path, target_dtype, identity.sha256);
         const bool had = cached.complete();
         auto ck = std::make_shared<const SDXLCheckpoint>(
             load_sdxl_checkpoint(base_path, target_dtype, want_embedded_vae,
                                  std::move(release_gate),
-                                 had ? &cached : nullptr));
+                                 had ? &cached : nullptr, identity));
         // Persist on a miss OR when this load materialised an embedded VAE the cache lacked — else the VAE
         // payload would recompute on every load forever (#14/#15). persist is idempotent.
         if (!had || (ck->vae_payload.valid() && !cached.vae.valid()))
-            persist_payloads(*registry_, base_path, target_dtype, *ck);
+            persist_payloads(*registry_, base_path, target_dtype, *ck, identity.sha256);
         return ck;
     };
 }
@@ -1393,9 +1393,9 @@ namespace {
 // upscaler and bgremover, and it lives in the same [cache-3] forever pool.
 class VlmModel final : public Model<VLMModel> {
 public:
-    VlmModel(ContentKey key, std::filesystem::path root, std::string name,
+    VlmModel(ContentKey key, DirectoryContentIdentity source, std::string name,
              bool is_qwen)
-        : Model<VLMModel>(std::move(key)), root_(std::move(root)),
+        : Model<VLMModel>(std::move(key)), source_(std::move(source)),
           name_(std::move(name)), is_qwen_(is_qwen) {}
 
     // NO HOST MASTER, and this one cannot have one even in principle -- it is
@@ -1430,8 +1430,15 @@ protected:
         std::shared_ptr<Qwen25VLCaptioner> qc;
         std::size_t total_bytes = 0;
         std::string subkind;
+        source_.require_current();
+        const auto verify_shards = [this](const auto& shards) {
+            for (const auto& shard : shards)
+                source_.require_member(shard->path(), shard->source_version());
+            source_.require_current();
+        };
         if (is_qwen_) {
-            auto ss = Qwen25VLCaptioner::open_shards(root_);
+            auto ss = Qwen25VLCaptioner::open_shards(source_.root, &source_);
+            verify_shards(ss.shards);
             gate.release();
             c10::cuda::CUDAGuard cg(device);
             auto uniq = Qwen25VLCaptioner::build_from_shards(std::move(ss), device);
@@ -1440,7 +1447,8 @@ protected:
             total_bytes = std::size_t{20} << 30;
             subkind = "qwen25vl";
         } else {
-            auto ss = JoyCaption::open_shards(root_);
+            auto ss = JoyCaption::open_shards(source_.root, &source_);
+            verify_shards(ss.shards);
             gate.release();
             c10::cuda::CUDAGuard cg(device);
             auto uniq = JoyCaption::build_from_shards(std::move(ss), device);
@@ -1493,7 +1501,7 @@ protected:
     }
 
 private:
-    std::filesystem::path root_;
+    DirectoryContentIdentity source_;
     std::string           name_;
     bool                  is_qwen_ = false;
 };
@@ -1527,18 +1535,16 @@ std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
     const bool is_qwen = lc.find("qwen") != std::string::npos;
     const std::filesystem::path load_root = is_qwen ? (root / mname) : root;
 
-    // Identity is (directory, name) -- NOT the device, which is the whole point
-    // of the migration. content_tag() cannot carry it alone: these models are
-    // DIRECTORIES of shards and file_size() fails on a directory, so the tag
-    // degenerates to the dir mtime. The path string is what keeps two models
-    // under one root distinct.
+    // Directory manifests cover every source file with verified full digests.
+    // Device, display name and absolute location do not identify the bytes.
+    const auto source = directory_content_identity(load_root, DirectoryFileSet::CaptionShards);
     ContentKey key;
     key.ref  = ModelRef{ModelFamily::Unknown, ModelSubkind::Vlm, mname};
-    key.hash = payload_hash_of(load_root.string() + ":vlm:" + content_tag(load_root));
+    key.hash = payload_hash_of(source.sha256 + (is_qwen ? ":qwen25vl" : ":joycaption"));
 
     auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
         key, [&]() -> std::shared_ptr<ModelBase> {
-            return std::make_shared<VlmModel>(key, load_root, mname, is_qwen);
+            return std::make_shared<VlmModel>(key, source, mname, is_qwen);
         });
     // copy_on: on() releases the master's lock at return, so even this single
     // expression reads ptr_as through a reference an eviction may already have
@@ -1558,7 +1564,8 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     torch::Device bake_dev,
     std::shared_ptr<ModelBase>* master_out)
 {
-    const std::string sig = canonical_stack_sig(loras);
+    const std::string sig = resolved_stack_sig(stack);
+    const std::string display_sig = canonical_stack_sig(loras);
     // One (name, delta bytes) per LoRA → one short per-LoRA LOAD_LORA/BAKE_LORA row each (never the
     // joined stack), so the bot's queue_stages.model varchar(128) can't overflow at any stack size.
     // stack[i] is the resolved SafetensorsFile for loras[i] (the callers build them in lockstep).
@@ -1572,7 +1579,7 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     // Bake subkind gives it the sdxl-bakes evict priority (was `ephemeral`).
     auto master = load_checkpoint_pooled_master(
         ModelFamily::SDXL, base_path, sig,
-        [base_path, clean_loader, stack, sig, bake_dev, lora_rows](
+        [base_path, clean_loader, stack, display_sig, bake_dev, lora_rows](
                 std::function<void()> release_gate) {
             release_gate();    // nested clean load takes its own gate
             auto clean = std::static_pointer_cast<const SDXLCheckpoint>(
@@ -1583,7 +1590,7 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
             // read got its own LOAD_LORA row inside lora_master.) On the bake thread.
             LoraBakeScope bake_scope(lora_rows);
             return std::make_shared<const SDXLCheckpoint>(
-                bake_loras_into_weights(*clean, stack, sig, bake_dev));
+                bake_loras_into_weights(*clean, stack, display_sig, bake_dev));
         });   // evict-before-clean now comes from the sdxl-bakes type priority
     if (!master) return nullptr;
     if (master_out) *master_out = master;
@@ -2100,7 +2107,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             // are never doubled.
             bundle.sdxl_ckpt          = clean_master();
             bundle.pending_bake_stack = req.resolved_loras;
-            bundle.pending_bake_sig   = canonical_stack_sig(req.loras);
+            bundle.pending_bake_sig   = resolved_stack_sig(req.resolved_loras);
         } else if (!req.resolved_loras.empty()) {
             // CPU host bake (unchanged): a whole baked SDXLCheckpoint variant, cached host-side. For an
             // inline gen the bake runs here on w->device; for a baked-LoRA job the off-GPU prep stage

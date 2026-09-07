@@ -1,4 +1,5 @@
 #include "foxburrow/qwen3_tokenizer.hpp"
+#include "foxburrow/content_digest.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -57,12 +58,11 @@ static std::string utf8_encode(std::uint32_t cp) {
     return s;
 }
 
-Qwen3Tokenizer Qwen3Tokenizer::load(const std::filesystem::path& tokenizer_json_path) {
-    std::ifstream f(tokenizer_json_path);
-    if (!f) throw std::runtime_error("can't open tokenizer.json: " + tokenizer_json_path.string());
-
-    nlohmann::json j;
-    f >> j;
+Qwen3Tokenizer Qwen3Tokenizer::load(const std::filesystem::path& tokenizer_json_path,
+                                  std::optional<FileVersion> expected_version) {
+    const auto version = expected_version ? expected_version : FileVersion::read(tokenizer_json_path);
+    if (!version) throw std::runtime_error("can't open tokenizer.json: " + tokenizer_json_path.string());
+    const auto j = nlohmann::json::parse(read_versioned_text(tokenizer_json_path, *version));
 
     Qwen3Tokenizer t;
 

@@ -496,7 +496,7 @@ struct ZImagePipeline::Impl {
         // the fuller note at the Flux2 sibling.
         const int prefetch_depth = dit_prefetch_depth;
         const auto payload = payload_hash_of(
-            content_tag(bundle.text_encoder->path()) + ":qwen");
+            bundle.text_encoder->content_tag() + ":qwen");
         auto loaded = qwen_module_cache().get(
             payload, device, inference_dtype, "qwen3",
             stage_model_or("Qwen3-4B"), /*evict_priority=*/1.0,
@@ -643,7 +643,7 @@ struct ZImagePipeline::Impl {
         // or the streaming source dangles.
         const int prefetch_depth = dit_prefetch_depth;
         const auto payload = payload_hash_of(
-            content_tag(bundle.primary->path()) + ":dit");
+            bundle.primary->content_tag() + ":dit");
         auto loaded = zimage_dit_cache().get(
             payload, device, inference_dtype, "s3_dit",
             stage_model_or("S3-DiT"), /*evict_priority=*/1.0,
@@ -734,7 +734,7 @@ struct ZImagePipeline::Impl {
         // to ONE refcounted GPU copy. src_pin = the bundle's VAE SafetensorsFile so the
         // raw source can't dangle while the module is cached. The Flux VAE loads fp32.
         const auto payload = payload_hash_of(
-            content_tag(bundle.vae->path()) + ":vae");
+            bundle.vae->content_tag() + ":vae");
         auto loaded = zimage_vae_cache().get(
             payload, device, c10::kFloat, "vae",
             stage_model_or("Z-Image VAE"), /*evict_priority=*/1.0,
@@ -786,7 +786,7 @@ void ZImagePipeline::set_bundle(Bundle bundle) {
     // This used to compare shared_ptr identity of per-job SafetensorsFile
     // objects, and the dispatcher minted fresh ones every submission -- so
     // the fast path could never fire and every job paid the tax it describes.
-    // ModelSource compares by path, so it fires when it should.
+    // ModelSource compares captured file versions, so replacements invalidate too.
     const bool same =
         bundle.primary      == impl_->bundle.primary &&
         bundle.vae          == impl_->bundle.vae &&

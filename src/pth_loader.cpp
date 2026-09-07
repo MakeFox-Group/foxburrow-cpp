@@ -3,16 +3,82 @@
 #include <ATen/ATen.h>
 #include <caffe2/serialize/inline_container.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace foxburrow {
 
 namespace {
+
+// Keep the ZIP reader on the exact descriptor whose version authorized the
+// cache key. Reopening a path after a loader-gate wait can read another model.
+class VersionedPthReader final : public caffe2::serialize::ReadAdapterInterface {
+public:
+    VersionedPthReader(const std::filesystem::path& path,
+                       std::optional<FileVersion> expected)
+        : path_(path) {
+        fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0)
+            throw std::system_error(errno, std::generic_category(), "open(" + path_.string() + ")");
+        try {
+            const auto version = FileVersion::read_descriptor(fd_);
+            if (!version || !std::in_range<std::size_t>(version->size) ||
+                (expected && version != expected))
+                throw std::runtime_error("pth source differs from resolved content: " + path_.string());
+            version_ = *version;
+        } catch (...) {
+            ::close(fd_);
+            fd_ = -1;
+            throw;
+        }
+    }
+    ~VersionedPthReader() override { if (fd_ >= 0) ::close(fd_); }
+    VersionedPthReader(const VersionedPthReader&) = delete;
+    VersionedPthReader& operator=(const VersionedPthReader&) = delete;
+
+    std::size_t size() const override { return static_cast<std::size_t>(version_.size); }
+    std::size_t read(std::uint64_t position, void* buffer, std::size_t bytes,
+                     const char*) const override {
+        if (position > size() || bytes > size() - static_cast<std::size_t>(position))
+            throw std::runtime_error("pth read exceeds source size: " + path_.string());
+        auto* output = static_cast<char*>(buffer);
+        std::size_t done = 0;
+        while (done < bytes) {
+            const auto chunk = std::min<std::size_t>(bytes - done, 1U << 20);
+            const auto count = ::pread(fd_, output + done, chunk,
+                                       static_cast<off_t>(position + done));
+            if (count < 0) {
+                if (errno == EINTR) continue;
+                throw std::system_error(errno, std::generic_category(), "read(" + path_.string() + ")");
+            }
+            if (count == 0)
+                throw std::runtime_error("pth source truncated while reading: " + path_.string());
+            done += static_cast<std::size_t>(count);
+        }
+        return done;
+    }
+    void require_unchanged() const {
+        if (FileVersion::read_descriptor(fd_) != version_ || FileVersion::read(path_) != version_)
+            throw std::runtime_error("pth source changed while reading: " + path_.string());
+    }
+
+private:
+    std::filesystem::path path_;
+    FileVersion version_{};
+    int fd_ = -1;
+};
 
 // ---------------------------------------------------------------------------
 // Mini pickle interpreter for `torch.save(state_dict, ...)` files.
@@ -731,9 +797,11 @@ void collect_tensors(const c10::IValue& v,
 }  // namespace
 
 std::unordered_map<std::string, torch::Tensor>
-load_pth_state_dict(const std::filesystem::path& path)
+load_pth_state_dict(const std::filesystem::path& path,
+                    std::optional<FileVersion> expected_version)
 {
-    caffe2::serialize::PyTorchStreamReader reader(path.string());
+    const auto source = std::make_shared<VersionedPthReader>(path, expected_version);
+    caffe2::serialize::PyTorchStreamReader reader(source);
 
     // Pull data.pkl. PyTorchStreamReader auto-strips the top-level archive
     // prefix (e.g. "archive/") so we ask for the bare "data.pkl" record.
@@ -748,6 +816,7 @@ load_pth_state_dict(const std::filesystem::path& path)
                        pkl.size(), std::move(read_cb));
     interp.run();
     auto root = interp.final_value();
+    source->require_unchanged();
 
     std::unordered_map<std::string, torch::Tensor> out;
     if (root.isGenericDict()) {

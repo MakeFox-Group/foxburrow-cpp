@@ -508,15 +508,12 @@ std::uint64_t h3_fnv1a(const std::vector<std::uint8_t>& b) {
 
 }  // namespace
 
-std::string h3_text_cache_key(const GenerateParams& req) {
-    // content_tag is size+mtime of the encoder file, so replacing or editing the
+std::string h3_text_cache_key(const GenerateParams& req, const ModelSource& source) {
+    // content_tag is the cached full digest of the encoder file, so changing the
     // encoder invalidates every entry. The encoder ACTUALLY USED, override
     // included: with per-request text encoders, keying on the default would
     // hand a prompt encoded by one model to a job that asked for the other.
-    const std::filesystem::path te = req.text_encoder_override.empty()
-        ? h3_text_path()
-        : h3_text_dir() / req.text_encoder_override;
-    std::string k = content_tag(te);
+    std::string k = source.content_tag();
     k += '\x1f';
     k += req.positive_prompt;
     k += '\x1f';
@@ -699,7 +696,13 @@ MinimaxH3Pipeline::MinimaxH3Pipeline(torch::Device device, c10::ScalarType dtype
     : device_(device), dtype_(dtype) {}
 MinimaxH3Pipeline::~MinimaxH3Pipeline() = default;
 
-void MinimaxH3Pipeline::set_bundle(Bundle bundle) { bundle_ = std::move(bundle); }
+void MinimaxH3Pipeline::set_bundle(Bundle bundle) {
+    if (bundle_.text_encoder != bundle.text_encoder) release_text();
+    if (bundle_.primary != bundle.primary) release_dit();
+    if (bundle_.vae != bundle.vae) release_vvae();
+    if (bundle_.audio_vae != bundle.audio_vae) release_avae();
+    bundle_ = std::move(bundle);
+}
 
 void MinimaxH3Pipeline::invalidate_loaded() {
     unload_text(); unload_dit(); unload_vvae(); unload_avae();
@@ -772,7 +775,7 @@ MinimaxH3Pipeline::geometry_for(const GenerateParams& req) {
 MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
     const ModelSource ts = bundle_.text_encoder ? bundle_.text_encoder
                                                 : ModelSource(h3_text_path());
-    const auto payload = payload_hash_of(content_tag(ts.path()) + ":h3_text");
+    const auto payload = payload_hash_of(ts.content_tag() + ":h3_text");
     // THE PIPELINE HANDLE IS NOT A RESIDENCY ANSWER — ask the store, and refresh
     // the token AND the guard from the live copy. A stale token pins something
     // that no longer identifies the entry, so the pin protects nothing; a stale
@@ -780,6 +783,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
     // exists to stop cross-lane corruption silently does nothing.
     if (const auto warm = h3_text_cache().resident_copy(payload, device_, dtype_, lane_slot());
         text_ && warm.valid()) {
+        text_ = warm.as<MinimaxH3TextEncoder>();
         text_token_ = warm.token();
         text_payload_ = payload;
         text_mu_    = warm.mutation_mu_ptr();
@@ -899,8 +903,9 @@ void MinimaxH3Pipeline::unload_text() {
     {
         const ModelSource ts = bundle_.text_encoder ? bundle_.text_encoder
                                                     : ModelSource(h3_text_path());
-        const auto want = payload_hash_of(content_tag(ts.path()) + ":h3_text");
-        h3_text_cache().drop(want, device_, dtype_);
+        const auto tag = ts.known_content_tag();
+        const auto want = tag ? payload_hash_of(*tag + ":h3_text") : ComponentPayloadHash{};
+        if (want.valid()) h3_text_cache().drop(want, device_, dtype_);
         if (text_payload_ != ComponentPayloadHash{} && text_payload_ != want)
             h3_text_cache().drop(text_payload_, device_, dtype_);   // stale lane memory
         text_payload_ = ComponentPayloadHash{};
@@ -934,8 +939,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
 
     // Identity of the LoRA stack this job wants, used only to decide whether the
     // loaded module's stack has to be re-applied.
-    std::string lkey;
-    for (const auto& lr : req.loras) lkey += "#" + lr.name + "@" + std::to_string(lr.scale);
+    const std::string lkey = resolved_stack_sig(req.resolved_loras);
 
     // PAYLOAD IS THE WEIGHTS, NOT THE LORA STACK.
     //
@@ -949,7 +953,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     //
     // The LoRA is applied to the loaded module below instead, and cleared when
     // the stack changes -- which is what clear_loras() exists for.
-    const auto payload = payload_hash_of(content_tag(ds.path()) + ":h3_dit");
+    const auto payload = payload_hash_of(ds.content_tag() + ":h3_dit");
 
     // ACTIVATION THIS JOB WILL ACTUALLY NEED, from its own geometry. Same rule
     // and same reason as LTX's job_act_bytes (ltx_pipeline.cpp): whether the
@@ -1047,6 +1051,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
 
     if (const auto warm = h3_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
         dit_ && warm.valid()) {
+        dit_ = warm.as<MinimaxH3DiT>();
         dit_token_ = warm.token();
         dit_payload_ = payload;
         dit_mu_    = warm.mutation_mu_ptr();
@@ -1440,8 +1445,9 @@ void MinimaxH3Pipeline::unload_dit() {
     // Bundle-derived payload, not only this lane's memory — see unload_text.
     {
         const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(h3_dit_path());
-        const auto want = payload_hash_of(content_tag(ds.path()) + ":h3_dit");
-        h3_dit_cache().drop(want, device_, dtype_);
+        const auto tag = ds.known_content_tag();
+        const auto want = tag ? payload_hash_of(*tag + ":h3_dit") : ComponentPayloadHash{};
+        if (want.valid()) h3_dit_cache().drop(want, device_, dtype_);
         if (dit_payload_ != ComponentPayloadHash{} && dit_payload_ != want)
             h3_dit_cache().drop(dit_payload_, device_, dtype_);
         dit_payload_ = ComponentPayloadHash{};
@@ -1462,9 +1468,10 @@ void MinimaxH3Pipeline::release_dit() {
 
 MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
     const ModelSource vs = bundle_.vae ? bundle_.vae : ModelSource(h3_video_vae_path());
-    const auto payload = payload_hash_of(content_tag(vs.path()) + ":h3_vvae");
+    const auto payload = payload_hash_of(vs.content_tag() + ":h3_vvae");
     if (const auto warm = h3_vvae_cache().resident_copy(payload, device_, dtype_, lane_slot());
         vvae_ && warm.valid()) {
+        vvae_ = warm.as<MinimaxH3VideoVAE>();
         vvae_token_ = warm.token();
         vvae_payload_ = payload;
         vvae_mu_    = warm.mutation_mu_ptr();
@@ -1540,8 +1547,9 @@ void MinimaxH3Pipeline::unload_vvae() {
     // Bundle-derived payload, not only this lane's memory — see unload_text.
     {
         const ModelSource vs = bundle_.vae ? bundle_.vae : ModelSource(h3_video_vae_path());
-        const auto want = payload_hash_of(content_tag(vs.path()) + ":h3_vvae");
-        h3_vvae_cache().drop(want, device_, dtype_);
+        const auto tag = vs.known_content_tag();
+        const auto want = tag ? payload_hash_of(*tag + ":h3_vvae") : ComponentPayloadHash{};
+        if (want.valid()) h3_vvae_cache().drop(want, device_, dtype_);
         if (vvae_payload_ != ComponentPayloadHash{} && vvae_payload_ != want)
             h3_vvae_cache().drop(vvae_payload_, device_, dtype_);
         vvae_payload_ = ComponentPayloadHash{};
@@ -1551,9 +1559,10 @@ void MinimaxH3Pipeline::unload_vvae() {
 MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
     const ModelSource as = bundle_.audio_vae ? bundle_.audio_vae
                                              : ModelSource(h3_audio_vae_path());
-    const auto payload = payload_hash_of(content_tag(as.path()) + ":h3_avae");
+    const auto payload = payload_hash_of(as.content_tag() + ":h3_avae");
     if (const auto warm = h3_avae_cache().resident_copy(payload, device_, dtype_, lane_slot());
         avae_ && warm.valid()) {
+        avae_ = warm.as<MinimaxH3AudioVAE>();
         avae_token_ = warm.token();
         avae_payload_ = payload;
         avae_mu_    = warm.mutation_mu_ptr();
@@ -1603,8 +1612,9 @@ void MinimaxH3Pipeline::unload_avae() {
     {
         const ModelSource as = bundle_.audio_vae ? bundle_.audio_vae
                                                  : ModelSource(h3_audio_vae_path());
-        const auto want = payload_hash_of(content_tag(as.path()) + ":h3_avae");
-        h3_avae_cache().drop(want, device_, dtype_);
+        const auto tag = as.known_content_tag();
+        const auto want = tag ? payload_hash_of(*tag + ":h3_avae") : ComponentPayloadHash{};
+        if (want.valid()) h3_avae_cache().drop(want, device_, dtype_);
         if (avae_payload_ != ComponentPayloadHash{} && avae_payload_ != want)
             h3_avae_cache().drop(avae_payload_, device_, dtype_);
         avae_payload_ = ComponentPayloadHash{};
@@ -1634,7 +1644,10 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     //
     // Keyed on the encoder's own content tag as well, so swapping text_encoder
     // invalidates every entry rather than serving embeddings from the old model.
-    const std::string cache_key = h3_text_cache_key(req);
+    const ModelSource source = bundle_.text_encoder ? bundle_.text_encoder
+                                                    : ModelSource(h3_text_path());
+    if (!bundle_.text_encoder) bundle_.text_encoder = source;
+    const std::string cache_key = h3_text_cache_key(req, source);
     if (const auto hit = h3_text_emb_lookup(cache_key); hit) {
         spdlog::info("[h3-text] embedding cache HIT — skipped encoder load + encode");
         return {hit->states.to(device_), hit->tags.to(device_)};

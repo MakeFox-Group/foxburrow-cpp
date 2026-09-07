@@ -304,10 +304,9 @@ std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
     const SdxlCheckpointLoader&  loader);
 
 // The pool key a checkpoint masters under: (family, clean-or-bake subkind, stem)
-// + digest(content_tag(path) + ":ckpt:" + bake_sig). content_tag is size+mtime
-// (two stats, no read), so a claim-time probe can build the exact key the
-// produce will insert under and ask the pool get()/producing() without touching
-// the file. Was an anonymous helper; exposed for the host warmer + claim gate.
+// + digest(full_file_digest + ":ckpt:" + resolved_bake_sig). Verified file
+// digests are memoized by file version, so unchanged warm probes perform no
+// model-data reads. Exposed for the host warmer + claim gate.
 ContentKey sdxl_checkpoint_pool_key(ModelFamily family,
                                     const std::filesystem::path& base_path,
                                     const std::string& bake_sig);

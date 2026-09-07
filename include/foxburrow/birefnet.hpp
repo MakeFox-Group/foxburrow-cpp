@@ -22,6 +22,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -177,7 +178,8 @@ BiRefNet build_birefnet_structure(torch::Device device,
 
 LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
                               torch::Device device,
-                              c10::ScalarType dtype = c10::kHalf);
+                              c10::ScalarType dtype = c10::kHalf,
+                              std::optional<FileVersion> expected_version = std::nullopt);
 
 // ---------- Preprocessing / postprocessing ----------
 

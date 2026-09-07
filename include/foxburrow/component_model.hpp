@@ -1075,11 +1075,9 @@ private:
     {
         ComponentPayloadHash base = payload;
         if (!base.valid()) {
-            // No content handle -- fall back to the source PATH so distinct
-            // sources still get distinct masters rather than colliding into
-            // one. This used to be the pointer of a per-job SafetensorsFile,
-            // which changed on every submission and so never matched itself.
-            base = payload_hash_of(src.string() + ":" + subkind);
+            if (src.empty())
+                throw std::invalid_argument("component cache requires verified content identity");
+            base = payload_hash_of(content_tag(src) + ":" + subkind);
         }
         ContentKey k;
         // The ref carries the FAMILY, which is what ModelType::of() reads to

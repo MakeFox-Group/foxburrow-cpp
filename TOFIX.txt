@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 6 confirmed source findings remain, plus 1 open question.
+Ledger: 4 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -63,25 +63,6 @@ Fix direction: explicitly defer capture-sensitive event insertion, queries,
                and reclamation until safe post-capture processing; maintain
                ownership meanwhile. See dependency evidence below.
 
-F029 — HIGH — Approximate fingerprints authorize reuse of different weights
-Status: CONFIRMED / SOURCE
-Evidence: include/foxburrow/component_id.hpp:95–100;
-          include/foxburrow/content_key.hpp:65–67; src/lora_master.cpp:20–26;
-          include/foxburrow/weights.hpp:462–483;
-          src/sdxl_checkpoint_loader.cpp:439–442; src/lora.cpp:1700–1702;
-          src/dispatcher.cpp:1919–1956.
-Trigger: load two distinct same-family LoRAs with equal file size and preserved
-         mtime into the same pool; alternatively change only unsampled tensor
-         elements in a same-layout checkpoint/component.
-Defect: content_tag contains size and mtime, not path or a verified digest.
-        Its folded value becomes equality-authorizing ContentKey identity.
-        The separate sampled-payload identity hashes only the first 64 elements
-        of each tensor plus metadata, so different payloads also alias there.
-Impact: a cache hit can silently return the other model's master/components.
-        This is incorrect sharing, not a valid reduction in weight H2D.
-Fix direction: use verified full content/component identity for reuse; treat
-               stat tuples and samples only as hints requiring verification.
-
 F030 — HIGH — Failed graph capture leaves capture gates and callbacks active
 Status: CONFIRMED / SOURCE; dependency behavior checked in tagged upstream source
 Evidence: src/ltx_dit.cpp:1649–1652,1676–1679;
@@ -98,21 +79,6 @@ Impact: later allocation can call a dangling filter; memory commits on other
 Fix direction: own capture as an exception-safe session with explicit abort/end
                handling that balances stream capture, gates, and pool routing
                exactly once, including failures inside capture_end itself.
-
-F035 — HIGH — Baked LoRA cache keys omit content and collapse distinct requests
-Status: CONFIRMED / SOURCE
-Evidence: src/pipeline.cpp:158–167; src/dispatcher.cpp:1560–1574;
-          src/lora.cpp:505–519,1072–1094.
-Trigger: replace a LoRA under the same name; request distinct scales that round
-         to the same four decimals; or reverse plain/GLora application order.
-Defect: canonical_stack_sig sorts names and rounded scales. It contains no
-        resolved content identity or exact scale, and discards order even
-        though GLora updates depend on the current, already modified weight.
-Impact: a different requested bake reuses an old/incompatible host master and
-        its device copy, producing the wrong adaptation without a cache miss.
-Fix direction: key bakes by verified resolved content, exact accepted scale
-               representation and semantic application order; keep names as
-               display metadata. This is separate from source-key F029.
 
 F053 — HIGH — Capture entry does not exclude already admitted cuMem operations
 Status: CONFIRMED / SOURCE

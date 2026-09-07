@@ -48,7 +48,7 @@ LoadedVAE VAECache::get(const ModelSource& weights,
         device,
         std::move(label),
         vae_dtype,
-        /*src_path=*/ weights.path(),
+        /*source=*/ weights,
         /*ckpt_pin=*/ nullptr,
         // BY VALUE, not by reference. The master STORES this closure and
         // re-invokes it every time the device copy is re-materialised after an
@@ -85,7 +85,7 @@ LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ck
         device,
         std::move(label),
         vae_dtype,
-        /*src_path=*/ {},
+        /*source=*/ {},
         /*ckpt_pin=*/ ckpt,
         [vae_bag](AutoencoderKL& model, torch::Device dev, c10::ScalarType dt) {
             return vae_bag->load_into(*model, dev, dt);
@@ -291,7 +291,7 @@ LoadedVAE VAECache::load_or_get_internal(
     torch::Device device,
     std::string label,
     c10::ScalarType vae_dtype,
-    const std::filesystem::path& src_path,
+    const ModelSource& source,
     std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
     const VaeLoadFn& loader)
 {
@@ -308,12 +308,12 @@ LoadedVAE VAECache::load_or_get_internal(
     ComponentPayloadHash payload;
     if (ckpt_pin && ckpt_pin->vae_payload.valid()) {
         payload = ckpt_pin->vae_payload;
-    } else if (!src_path.empty()) {
-        payload = payload_hash_of(content_tag(src_path) + ":vae");
+    } else if (ckpt_pin && ckpt_pin->vae) {
+        payload = component_payload(*ckpt_pin->vae);
+    } else if (!source.empty()) {
+        payload = payload_hash_of(source.content_tag() + ":vae");
     } else {
-        // No content handle (shouldn't happen) -- fall back to the identity
-        // string so distinct sources still get distinct masters.
-        payload = payload_hash_of(identity);
+        throw std::invalid_argument("VAE cache requires verified content identity");
     }
     ContentKey ckey;
     ckey.ref  = ModelRef{ModelFamily::SDXL, ModelSubkind::VaeOverride, label};

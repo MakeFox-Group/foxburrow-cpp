@@ -287,7 +287,7 @@ struct Flux2Pipeline::Impl {
         // purpose. Do not add a builder here expecting a win.
         const int prefetch_depth = dit_prefetch_depth;
         const auto payload = payload_hash_of(
-            content_tag(bundle.text_encoder->path()) + ":qwen");
+            bundle.text_encoder->content_tag() + ":qwen");
         auto loaded = qwen_module_cache().get(
             payload, device, inference_dtype, "qwen3",
             stage_model_or("Qwen3-8B"), /*evict_priority=*/1.0,
@@ -389,7 +389,7 @@ struct Flux2Pipeline::Impl {
         // the Flux2DiTStreamingSource installed below holds a RAW SafetensorsFile* into
         // it, so the pin MUST be that shared_ptr or the streaming source dangles.
         const auto payload = payload_hash_of(
-            content_tag(bundle.primary->path()) + ":dit");
+            bundle.primary->content_tag() + ":dit");
         auto loaded = flux2_dit_cache().get(
             payload, device, inference_dtype, "flux2_dit",
             stage_model_or("Flux2 DiT"), /*evict_priority=*/1.0,
@@ -480,7 +480,7 @@ struct Flux2Pipeline::Impl {
         // to ONE refcounted GPU copy. src_pin = the bundle's VAE SafetensorsFile so the
         // raw source can't dangle while the module is cached. The Flux2 VAE loads fp32.
         const auto payload = payload_hash_of(
-            content_tag(bundle.vae->path()) + ":vae");
+            bundle.vae->content_tag() + ":vae");
         auto loaded = flux2_vae_cache().get(
             payload, device, torch::kFloat32, "vae",
             stage_model_or("Flux2 VAE"), /*evict_priority=*/1.0,

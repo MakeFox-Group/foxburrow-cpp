@@ -40,12 +40,14 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace foxburrow {
 
-struct LoraRequest;   // pipeline.hpp
+class Weights;
 
 struct ContentKey {
     // DESCRIPTIVE, not identifying. `label` is whatever the requester called
@@ -63,7 +65,8 @@ struct ContentKey {
     // An INVALID (zero) hash identifies nothing, so those fall back to the
     // descriptive ref -- otherwise every unhashed model would collide into one.
     friend bool operator==(const ContentKey& a, const ContentKey& b) noexcept {
-        if (!a.hash.valid() || !b.hash.valid()) return a.ref == b.ref;
+        if (a.hash.valid() != b.hash.valid()) return false;
+        if (!a.hash.valid()) return a.ref == b.ref;
         return a.hash == b.hash;
     }
 
@@ -104,7 +107,7 @@ struct ContentKey {
     // weights, different key, own pool entry and own eviction priority.
     // Replaces the "<stem>#bake=<hex>" path convention.
     [[nodiscard]] static ContentKey of_bake(const ContentKey& base,
-                                            const std::vector<LoraRequest>&);
+        const std::vector<std::pair<std::shared_ptr<const Weights>, float>>&);
 };
 
 struct ContentKeyHash {

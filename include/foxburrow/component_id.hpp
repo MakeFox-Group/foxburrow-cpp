@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/content_digest.hpp"
+
 // component_id.hpp — the THREE distinct identities the scheduler keys on
 // (spec §7.6.2, code-design "two content hashes are distinct and must not be
 // unified"). Conflating any two is a correctness bug:
@@ -8,7 +10,7 @@
 //                        Stable across byte-identical reloads; drives routing
 //                        affinity + the keeper-lease's per-logical-M record.
 //   ComponentPayloadHash — RESIDENCY identity. A content hash over the actual
-//                        model bytes (BLAKE3). Two components with the same
+//                        model bytes (SHA-256). Two components with the same
 //                        LogicalId but different bytes (e.g. fp8 vs bf16 variant)
 //                        are DIFFERENT residents. Drives the switch-cost
 //                        component-delta + the VRAM ledger residency key.
@@ -25,7 +27,7 @@
 
 namespace foxburrow {
 
-// 128-bit content digest (we carry the low 128 bits of BLAKE3/sha256; the full
+// 128-bit content digest (we carry the low 128 bits of SHA-256; the full
 // digest is overkill for an in-process residency/delivery key and 128 bits makes
 // the struct trivially hashable + comparable).
 struct Digest128 {
@@ -43,7 +45,7 @@ struct LogicalId {
     [[nodiscard]] bool empty() const noexcept { return value.empty(); }
 };
 
-// Residency identity (BLAKE3 over the component's on-disk/in-VRAM payload bytes).
+// Residency identity (SHA-256 over the complete component payload).
 struct ComponentPayloadHash {
     Digest128 digest;
     friend bool operator==(const ComponentPayloadHash&, const ComponentPayloadHash&) = default;
@@ -58,9 +60,8 @@ struct ResultContentKey {
 };
 
 // FNV-1a 128-bit-ish fold for an in-process content key. NOT a cryptographic
-// hash; the residency/delivery keys only need collision-resistance within a
-// process lifetime, and the real model-bytes BLAKE3 is computed by the loader
-// (this folds that digest's bytes, or any byte span, into a Digest128).
+// hash. Retained for legacy result/affinity keys; model ownership uses the
+// cryptographic payload_hash_of and full Weights digests below.
 inline Digest128 fold_digest(std::string_view bytes) noexcept {
     auto fnv = [](std::string_view s, std::uint64_t seed) noexcept {
         std::uint64_t h = seed;
@@ -82,22 +83,11 @@ inline std::string Digest128::hex() const {
     return out;
 }
 
-inline ComponentPayloadHash payload_hash_of(std::string_view component_bytes_or_digest) noexcept {
-    return ComponentPayloadHash{fold_digest(component_bytes_or_digest)};
-}
-
-// Size/mtime fingerprint of a source file — the SAME helper the dispatcher uses
-// to derive the .fpcache-persisted SDXL component payload key (§7.6.2). An
-// in-place file replacement (same path, different bytes) yields a NEW tag, so a
-// content-addressed cache keyed off it never serves a stale module. Used by the
-// Z-Image / Flux2 VAE caches (which lack a precomputed BLAKE3 payload) to mint a
-// stable residency key: payload_hash_of(content_tag(path) + ":vae").
+// Full verified content, memoized by replacement/write-aware file version.
+// Paths and timestamps invalidate the memo; they never identify model bytes.
 inline std::string content_tag(const std::filesystem::path& path) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(path, ec);
-    const auto mt = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
-    return std::to_string(static_cast<unsigned long long>(ec ? 0 : sz)) + "_"
-         + std::to_string(static_cast<long long>(mt));
+    return std::filesystem::is_directory(path)
+        ? directory_content_identity(path).sha256 : file_content_identity(path).sha256;
 }
 
 // Inverse of Digest128::hex() — parse 32 hex chars back to a digest (for the
@@ -120,6 +110,13 @@ inline Digest128 digest_from_hex(std::string_view s) noexcept {
 }
 inline ComponentPayloadHash payload_from_hex(std::string_view s) noexcept {
     return ComponentPayloadHash{digest_from_hex(s)};
+}
+
+inline ComponentPayloadHash payload_hash_of(std::string_view component_bytes_or_digest) {
+    ContentDigest digest;
+    digest.field("foxburrow-payload-v1");
+    digest.field(component_bytes_or_digest);
+    return payload_from_hex(digest.finish().substr(32));
 }
 
 inline ResultContentKey result_key_of(std::string_view latent_bytes, std::string_view stage_group) noexcept {

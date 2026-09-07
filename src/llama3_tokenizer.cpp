@@ -1,4 +1,5 @@
 #include "foxburrow/llama3_tokenizer.hpp"
+#include "foxburrow/content_digest.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -62,14 +63,14 @@ static std::string utf8_encode_cp(std::uint32_t cp) {
 // ---------------------------------------------------------------------------
 
 Llama3Tokenizer Llama3Tokenizer::load(
-    const std::filesystem::path& tokenizer_json_path)
+    const std::filesystem::path& tokenizer_json_path,
+    std::optional<FileVersion> expected_version)
 {
-    std::ifstream f(tokenizer_json_path);
-    if (!f) {
+    const auto version = expected_version ? expected_version : FileVersion::read(tokenizer_json_path);
+    if (!version) {
         throw std::runtime_error("Llama3Tokenizer: can't open " + tokenizer_json_path.string());
     }
-    nlohmann::json j;
-    f >> j;
+    const auto j = nlohmann::json::parse(read_versioned_text(tokenizer_json_path, *version));
 
     Llama3Tokenizer t;
 

@@ -27,6 +27,8 @@
 
 namespace foxburrow {
 
+struct DirectoryContentIdentity;
+
 struct JoyCaptionOptions {
     int    max_new_tokens = 256;
     double temperature    = 0.6;
@@ -57,7 +59,8 @@ public:
         std::vector<std::shared_ptr<SafetensorsFile>> shards;
         Llama3Tokenizer                               tok;
     };
-    static ShardSet open_shards(const std::filesystem::path& model_dir);
+    static ShardSet open_shards(const std::filesystem::path& model_dir,
+                               const DirectoryContentIdentity* source = nullptr);
     static std::unique_ptr<JoyCaption> build_from_shards(
         ShardSet&& shards, torch::Device device);
 

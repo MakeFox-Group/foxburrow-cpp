@@ -171,9 +171,9 @@ public:
         torch::Device device,
         std::string label,
         c10::ScalarType vae_dtype,
-        // Content handle for the override flavour (path -> content_tag).
+        // Captured content source for the override flavour.
         // Empty for embedded. Nothing is pinned by this.
-        const std::filesystem::path& src_path,
+        const ModelSource& source,
         std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
         const VaeLoadFn& loader);
 

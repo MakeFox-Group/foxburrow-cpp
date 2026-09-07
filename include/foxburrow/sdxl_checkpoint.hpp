@@ -69,7 +69,7 @@ struct SDXLCheckpoint : Checkpoint {
     // byte-identical (the common stock-CLIP case), so a checkpoint switch only
     // transfers the components whose content isn't already resident. An fp8 vs
     // bf16 variant of the same logical component correctly hashes APART. Computed
-    // once from the CPU Weights at load (sampled_payload); zero until then.
+    // once from all CPU tensor bytes at load (component_payload); zero until then.
     ComponentPayloadHash unet_payload{};
     ComponentPayloadHash clip_l_payload{};
     ComponentPayloadHash clip_g_payload{};
@@ -94,6 +94,8 @@ struct SDXLCheckpoint : Checkpoint {
 
     // The path the loader was given. Used for diagnostics + the cache key.
     std::filesystem::path source_path;
+    FileVersion source_version{};  // exact opened file version behind the host bytes
+    std::string source_sha256;      // full source identity, preserved across byte-identical moves/copies
 
     // Non-empty iff this is a BAKED variant: the canonical LoRA-stack signature
     // (sorted "name:scale|…") merged into unet/clip_l/clip_g by

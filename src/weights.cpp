@@ -1,5 +1,7 @@
 #include "foxburrow/weights.hpp"
 
+#include "foxburrow/content_digest.hpp"
+
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/io_meter.hpp"   // pin/D2H phase accounting
 
@@ -298,11 +300,18 @@ struct SlabPacker {
 
 }  // namespace
 
+struct Weights::DigestCache {
+    std::once_flag once;
+    std::atomic<bool> read_started{false};
+    ComponentPayloadHash payload;
+};
+
 Weights::Weights(std::string label,
                  std::string prefix,
                  c10::ScalarType dtype,
                  int home_node)
-    : label_(std::move(label)),
+    : digest_cache_(std::make_shared<DigestCache>()),
+      label_(std::move(label)),
       prefix_(std::move(prefix)),
       dtype_(dtype),
       home_node_(home_node)
@@ -640,11 +649,13 @@ void Weights::insert(std::string stripped_key, torch::Tensor cpu_tensor) {
         throw std::invalid_argument(
             "Weights::insert(" + stripped_key + "): tensor must be on CPU");
     }
+    invalidate_digest();
     params_.emplace(std::move(stripped_key), std::move(cpu_tensor));
 }
 
 void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
                         c10::ScalarType to) {
+    invalidate_digest();
     std::size_t n = 0, before = 0, after = 0;
     std::size_t refused = 0;
     // SIZE THE CONVERSIONS AND TAKE ONE MORE SLAB FOR THEM. The retyped
@@ -732,9 +743,47 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
 }
 
 void Weights::finalize() {
+    invalidate_digest();
     std::size_t total = 0;
     for (const auto& [_, t] : params_) total += static_cast<std::size_t>(t.nbytes());
     bytes_ = total;
+}
+
+void Weights::invalidate_digest() {
+    // Mutators run only before publication. A copied bag shares immutable
+    // tensors and may share its digest until either copy is changed.
+    if (!digest_cache_ || !digest_cache_.unique() ||
+        digest_cache_->read_started.load(std::memory_order_relaxed))
+        digest_cache_ = std::make_shared<DigestCache>();
+}
+
+ComponentPayloadHash Weights::content_payload() const {
+    const auto cache = digest_cache_;
+    if (!cache) throw std::logic_error("cannot hash moved-from weights");
+    cache->read_started.store(true, std::memory_order_relaxed);
+    std::call_once(cache->once, [&] {
+        ContentDigest digest;
+        digest.field("foxburrow-weights-v1");
+        auto names = keys();
+        std::sort(names.begin(), names.end());
+        digest.integer(names.size());
+        for (const auto& name : names) {
+            const auto& tensor = params_.at(name);
+            if (!tensor.defined() || !tensor.device().is_cpu())
+                throw std::runtime_error("cannot hash non-CPU weights: " + name);
+            digest.field(name);
+            digest.integer(static_cast<std::uint64_t>(tensor.scalar_type()));
+            digest.integer(static_cast<std::uint64_t>(tensor.dim()));
+            for (const auto dimension : tensor.sizes())
+                digest.integer(static_cast<std::uint64_t>(dimension));
+            const auto contiguous = tensor.contiguous();
+            const auto size = static_cast<std::size_t>(contiguous.nbytes());
+            digest.integer(size);
+            digest.bytes(contiguous.data_ptr(), size);
+        }
+        cache->payload = payload_from_hex(digest.finish().substr(32));
+    });
+    return cache->payload;
 }
 
 const torch::Tensor* Weights::get(std::string_view stripped_key) const {

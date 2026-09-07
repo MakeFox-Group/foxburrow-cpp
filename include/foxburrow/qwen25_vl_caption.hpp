@@ -22,6 +22,8 @@
 
 namespace foxburrow {
 
+struct DirectoryContentIdentity;
+
 class Qwen25VLCaptioner {
 public:
     static std::unique_ptr<Qwen25VLCaptioner> load(
@@ -33,7 +35,8 @@ public:
         Qwen3Tokenizer                                tok;
         std::filesystem::path                         dir;
     };
-    static ShardSet open_shards(const std::filesystem::path& model_dir);
+    static ShardSet open_shards(const std::filesystem::path& model_dir,
+                               const DirectoryContentIdentity* source = nullptr);
     static std::unique_ptr<Qwen25VLCaptioner> build_from_shards(
         ShardSet&& shards, torch::Device device);
 

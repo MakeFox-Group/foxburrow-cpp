@@ -1697,9 +1697,9 @@ SDXLCheckpoint bake_loras_into_weights(
     sanitize_baked_component(*baked.unet,   *clean.unet,   stack_signature);
     sanitize_baked_component(*baked.clip_l, *clean.clip_l, stack_signature);
     sanitize_baked_component(*baked.clip_g, *clean.clip_g, stack_signature);
-    baked.unet_payload   = sampled_payload(*baked.unet);
-    baked.clip_l_payload = sampled_payload(*baked.clip_l);
-    baked.clip_g_payload = sampled_payload(*baked.clip_g);
+    baked.unet_payload   = component_payload(*baked.unet);
+    baked.clip_l_payload = component_payload(*baked.clip_l);
+    baked.clip_g_payload = component_payload(*baked.clip_g);
     // VAE + metadata/flags/sha256/home_node/source_path: shared/copied verbatim.
     baked.baked_lora_sig = stack_signature;
     const double ms = std::chrono::duration<double, std::milli>(

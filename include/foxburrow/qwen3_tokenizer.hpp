@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/versioned_file_cache.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -24,7 +26,8 @@ namespace foxburrow {
 //   For the Z-Image pipeline the raw prompt is passed unwrapped — the
 //   pipeline knows how to format if needed.
 struct Qwen3Tokenizer {
-    static Qwen3Tokenizer load(const std::filesystem::path& tokenizer_json_path);
+    static Qwen3Tokenizer load(const std::filesystem::path& tokenizer_json_path,
+                               std::optional<FileVersion> expected_version = std::nullopt);
 
     // Encode a UTF-8 prompt into Qwen3 token ids. No special tokens prepended.
     std::vector<int64_t> encode(const std::string& text) const;

@@ -1,5 +1,6 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/qwen25_vl_caption.hpp"
+#include "foxburrow/content_digest.hpp"
 
 #include "foxburrow/image_io.hpp"
 
@@ -88,10 +89,12 @@ Qwen25VLCaptioner::Qwen25VLCaptioner(Qwen25Model llm, Qwen25VLVision vision,
       device_(dev) {}
 
 Qwen25VLCaptioner::ShardSet
-Qwen25VLCaptioner::open_shards(const fs::path& model_dir) {
+Qwen25VLCaptioner::open_shards(const fs::path& model_dir, const DirectoryContentIdentity* source) {
     ShardSet out;
     out.dir = model_dir;
-    out.tok = Qwen3Tokenizer::load(model_dir / "tokenizer.json");
+    out.tok = Qwen3Tokenizer::load(model_dir / "tokenizer.json",
+        source ? std::optional<FileVersion>{source->member_version(model_dir / "tokenizer.json")}
+               : std::nullopt);
 
     std::vector<fs::path> shard_paths;
     for (auto& entry : fs::directory_iterator(model_dir)) {
@@ -105,7 +108,8 @@ Qwen25VLCaptioner::open_shards(const fs::path& model_dir) {
     if (shard_paths.empty())
         throw std::runtime_error("Qwen25VL: no model-*.safetensors in " + model_dir.string());
     for (const auto& p : shard_paths) {
-        out.shards.push_back(SafetensorsFile::open(p));
+        out.shards.push_back(SafetensorsFile::open(p,
+            source ? std::optional<FileVersion>{source->member_version(p)} : std::nullopt));
         spdlog::info("Qwen25VL: opened shard {} ({} tensors, {} MiB)",
                      p.filename().string(), out.shards.back()->tensor_count(),
                      out.shards.back()->file_size() / (1024 * 1024));

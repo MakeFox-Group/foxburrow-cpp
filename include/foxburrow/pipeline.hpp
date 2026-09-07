@@ -32,10 +32,15 @@ struct LoraRequest {
     float scale = 1.0f;
 };
 
-// Canonical signature of a LoRA stack: sorted "name:scale" entries joined by
-// '|' (deterministic, order-independent — additive LoRA merge commutes). Empty
-// stack → "". Keys baked checkpoint variants + their residency labels.
+// Advisory/display signature retained for inventory and routing compatibility.
+// Names and rounded scales never authorize a cached bake or shared mutation.
 std::string canonical_stack_sig(const std::vector<LoraRequest>& loras);
+
+// Identity of the actual ordered merge: full resolved tensor contents and
+// exact float scale bits. Empty stack -> ""; missing masters/non-finite scales
+// fail before any sharing decision or mutation.
+std::string resolved_stack_sig(
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack);
 
 // Residency/cache label for a checkpoint stem + (optional) baked stack:
 //   empty sig → stem                     (clean; byte-identical today)

@@ -2,6 +2,7 @@
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope / WeightTenantScope
 #include "foxburrow/residency.hpp"    // component_tenant
 
+#include "foxburrow/content_digest.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
@@ -16,13 +17,12 @@
 
 namespace foxburrow {
 
-// The bgremover master. Same shape as the upscaler: one per model directory,
+// The bgremover master. Same shape as the upscaler: one per weight file,
 // held in the [cache-3] forever pool, with the per-card BiRefNet as a
 // DeviceCopy underneath.
 //
-// Note the unit of caching is a DIRECTORY (config.json + model.safetensors +
-// preprocessor_config.json), not a single file -- which is why identity comes
-// from ContentKey::of_file on that path rather than from a file digest.
+// The fixed BiRefNet architecture and preprocessing consume only the resolved
+// model.safetensors. Bind its full digest to the descriptor used by the loader.
 class BgremoverModel final : public Model<LoadedBiRefNet> {
 public:
     // `pinned` is a PREDICATE over the target card, not a bool snapshot —
@@ -33,9 +33,9 @@ public:
     // unpinned, and a master first created pinned for one card registered
     // pinned=true on another.
     using PinPredicate = std::function<bool(int cuda_index)>;
-    BgremoverModel(ContentKey key, std::filesystem::path path, std::string label,
+    BgremoverModel(ContentKey key, FileContentIdentity source, std::string label,
                    c10::ScalarType dtype, PinPredicate pinned)
-        : Model<LoadedBiRefNet>(std::move(key)), path_(std::move(path)),
+        : Model<LoadedBiRefNet>(std::move(key)), source_(std::move(source)),
           label_(std::move(label)), dtype_(dtype), pinned_(std::move(pinned)) {}
 
     // host_bytes() now comes from Model<LoadedBiRefNet>'s default: master_.bytes().
@@ -55,7 +55,7 @@ public:
     // produce.
     void produce_host_master() {
         if (master()) return;
-        LoadedBiRefNet cpu = build_birefnet(path_, torch::kCPU, dtype_);
+        LoadedBiRefNet cpu = build_birefnet(source_.path, torch::kCPU, dtype_, source_.version);
         // dtype_ here so load_into takes its matched-dtype fast path (one
         // staged byte copy) instead of converting per tensor on every card.
         auto w = std::make_shared<Weights>(label_, /*prefix=*/"",
@@ -151,7 +151,7 @@ protected:
     }
 
 private:
-    std::filesystem::path path_;
+    FileContentIdentity source_;
     std::string           label_;
     c10::ScalarType       dtype_;
     PinPredicate          pinned_;
@@ -237,8 +237,10 @@ std::shared_ptr<LoadedBiRefNet> BgremoverCache::get(const std::string& name, tor
     }
 
     auto& gpu = Gpus::instance().card(device.index());
-    const ContentKey key = ContentKey::of_file(
-        ModelRef{ModelFamily::Unknown, ModelSubkind::Bgremover, name}, path);
+    const auto source = file_content_identity(path);
+    ContentKey key;
+    key.ref = ModelRef{ModelFamily::Unknown, ModelSubkind::Bgremover, name};
+    key.hash = payload_hash_of(source.sha256 + ":" + std::string(to_string(key.ref.subkind)));
 
     // §6: produce opens, converts, closes. Filling the host master HERE (inside
     // the producer) rather than on first materialise is what lets ModelPool
@@ -247,7 +249,7 @@ std::shared_ptr<LoadedBiRefNet> BgremoverCache::get(const std::string& name, tor
     // single-flight per key, so exactly one thread runs it.
     auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
         key, [&]() -> std::shared_ptr<ModelBase> {
-            auto m = std::make_shared<BgremoverModel>(key, path, name, dtype, pin_pred);
+            auto m = std::make_shared<BgremoverModel>(key, source, name, dtype, pin_pred);
             auto gate_token = model_loader_gate().acquire();
             m->produce_host_master();
             return m;

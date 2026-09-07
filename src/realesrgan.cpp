@@ -148,8 +148,9 @@ torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x_in) {
 
 // ---------- Loader ----------
 
-RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path) {
-    auto sd = load_pth_state_dict(path);
+RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path,
+                              std::optional<FileVersion> expected_version) {
+    auto sd = load_pth_state_dict(path, expected_version);
     auto it = sd.find("conv_first.weight");
     if (it == sd.end()) {
         throw std::runtime_error("rrdbnet: missing conv_first.weight in " + path.string());

@@ -311,9 +311,11 @@ constexpr const char* kDitFileNvfp4 = "sulphur-2-ltx-2.3-distill-nvfp4.safetenso
 constexpr const char* kDitFileFp8   = "sulphur-2-ltx-2.3-distill-fp8.safetensors";
 
 std::string lora_key(const GenerateParams& req) {
-    std::string k;
-    for (const auto& lr : req.loras) k += "#" + lr.name + "@" + std::to_string(lr.scale);
-    return k;
+    return resolved_stack_sig(req.resolved_loras);
+}
+
+ComponentPayloadHash ltx_text_payload(const ModelSource& gemma, const ModelSource& projection) {
+    return payload_hash_of(gemma.content_tag() + ":" + projection.content_tag() + ":ltx_text");
 }
 
 }  // namespace
@@ -586,7 +588,13 @@ LtxPipeline::LtxPipeline(torch::Device device, c10::ScalarType inference_dtype)
 
 LtxPipeline::~LtxPipeline() = default;
 
-void LtxPipeline::set_bundle(Bundle bundle) { bundle_ = std::move(bundle); }
+void LtxPipeline::set_bundle(Bundle bundle) {
+    if (bundle_.text_encoder != bundle.text_encoder ||
+        bundle_.text_projection != bundle.text_projection) unload_text();
+    if (bundle_.primary != bundle.primary) { unload_conn(); unload_dit(); }
+    if (bundle_.vae != bundle.vae) unload_tae();
+    bundle_ = std::move(bundle);
+}
 
 // Stock-only. The banded-era rationale ("still counts as device_used and will
 // OOM the next component's load") no longer holds: under VMM the dropped
@@ -739,10 +747,11 @@ LtxTextEncoder& LtxPipeline::load_text() {
                                                 : ModelSource(ltx_gemma_path());
     const ModelSource ps = bundle_.text_projection ? bundle_.text_projection
                                                    : ModelSource(ltx_proj_path());
-    const auto payload = payload_hash_of(content_tag(gs.path()) + ":ltx_text");
+    const auto payload = ltx_text_payload(gs, ps);
     // Store, not handle — see load_conn().
     if (const auto warm = ltx_text_cache().resident_copy(payload, device_, dtype_, lane_slot());
         text_ && warm.valid()) {
+        text_ = warm.as<LtxTextEncoder>();
         text_token_ = warm.token();
         text_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
     } else if (text_) {
@@ -805,7 +814,7 @@ LtxConnector& LtxPipeline::load_conn() {
     // "tracked=0 | UNTRACKED-live=14719 MiB" in the OOM diagnostic meant).
     // Releasing explicitly, in stage order, is what makes the DAG fit.
     const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(ltx_dit_path());
-    const auto payload = payload_hash_of(content_tag(ds.path()) + ":ltx_conn");
+    const auto payload = payload_hash_of(ds.content_tag() + ":ltx_conn");
     // THE PIPELINE HANDLE IS NOT A RESIDENCY ANSWER.
     //
     // `if (!conn_)` trusted this lane's local holder. The STORE owns residency,
@@ -827,6 +836,7 @@ LtxConnector& LtxPipeline::load_conn() {
     // for why a stale token makes pin_hold a no-op.
     if (const auto warm = ltx_conn_cache().resident_copy(payload, device_, dtype_, lane_slot());
         conn_ && warm.valid()) {
+        conn_ = warm.as<LtxConnector>();
         conn_token_ = warm.token();
         conn_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
     } else if (conn_) {
@@ -875,11 +885,12 @@ void LtxPipeline::unload_conn() {
 // size and runs in the same stage, so it shares the connector's retention.
 LtxConnector& LtxPipeline::load_audio_conn() {
     const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(ltx_dit_path());
-    const auto payload = payload_hash_of(content_tag(ds.path()) + ":ltx_aconn");
+    const auto payload = payload_hash_of(ds.content_tag() + ":ltx_aconn");
     // Store, not handle — see load_conn(). This one was evicted in the same
     // sweep as the video connector on job 30890266.
     if (const auto warm = ltx_audio_conn_cache().resident_copy(payload, device_, dtype_, lane_slot());
         aconn_ && warm.valid()) {
+        aconn_ = warm.as<LtxConnector>();
         aconn_token_ = warm.token();
         aconn_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
     } else if (aconn_) {
@@ -1052,7 +1063,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         unload_text(); unload_conn(); unload_tae();
         const ModelSource ds = bundle_.primary ? bundle_.primary : ModelSource(ltx_dit_path());
         auto loras = req.resolved_loras;
-        const auto payload = payload_hash_of(content_tag(ds.path()) + ":ltx_dit" + key);
+        const auto payload = payload_hash_of(ds.content_tag() + ":ltx_dit" + key);
 
         // Activation the DiT will actually need at THIS job's geometry (tokens × ~200 KiB — the
         // same calibration as kLtxDitGateBpp / ltx_dit_activation_bytes). The resident-vs-stream
@@ -1339,10 +1350,11 @@ bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
 LtxLatentUpsampler& LtxPipeline::load_ups() {
     const ModelSource us(g_ltx_dir / kUpsFile);
-    const auto payload = payload_hash_of(content_tag(us.path()) + ":ltx_ups");
+    const auto payload = payload_hash_of(us.content_tag() + ":ltx_ups");
     // Store, not handle — see load_conn().
     if (const auto warm = ltx_ups_cache().resident_copy(payload, device_, dtype_, lane_slot());
         ups_ && warm.valid()) {
+        ups_ = warm.as<LtxLatentUpsampler>();
         ups_token_ = warm.token();
     } else if (ups_) {
         unload_ups();
@@ -1383,7 +1395,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     unload_text(); unload_conn(); unload_dit(); unload_ups();
 
     const ModelSource vs = bundle_.vae ? bundle_.vae : ModelSource(ltx_vae_path());
-    const auto payload = payload_hash_of(content_tag(vs.path()) + ":ltx_vae");
+    const auto payload = payload_hash_of(vs.content_tag() + ":ltx_vae");
     // Store, not handle — see load_conn(). This is the same defect that made a
     // VAE_DECODE complete in 35 ms with no reload on job 30886666.
     // ...AND REFRESH THE TOKEN FROM THAT COPY.
@@ -1412,6 +1424,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     // so it ran entirely on this path.
     if (const auto warm = ltx_vae_cache().resident_copy(payload, device_, dtype_, lane_slot());
         tae_ && warm.valid()) {
+        tae_ = warm.as<LtxVideoVAE>();
         tae_token_ = warm.token();          // authoritative, per re-materialise
         tae_mu_    = warm.mutation_mu_ptr();
     } else if (tae_) {
@@ -1504,8 +1517,10 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // encoder it is making room for -- a ~9 GiB cold reload to satisfy itself.
     const ModelSource gf_adm = bundle_.text_encoder ? bundle_.text_encoder
                                                     : ModelSource(ltx_gemma_path());
+    const ModelSource pf_adm = bundle_.text_projection ? bundle_.text_projection
+                                                      : ModelSource(ltx_proj_path());
     const DeviceCopy warm_text = ltx_text_cache().resident_copy(
-        payload_hash_of(content_tag(gf_adm->path()) + ":ltx_text"), device_, dtype_,
+        ltx_text_payload(gf_adm, pf_adm), device_, dtype_,
         lane_slot());
     ltx_ensure_vram(device_,
                     warm_text.valid()

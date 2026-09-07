@@ -1012,7 +1012,12 @@ std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
     // warm_baked distinguishes them from the VALUE's baked_lora_sig, never from
     // the key, so synthesising a "<stem>#bake=<hex>" label would buy nothing and
     // add a place the wire format could drift.
-    const ContentKey key = sdxl_checkpoint_pool_key(family, base_path, bake_sig);
+    const auto identity = file_content_identity(base_path);
+    ContentKey key;
+    key.ref = ModelRef{family,
+                      bake_sig.empty() ? ModelSubkind::Unknown : ModelSubkind::Bake,
+                      base_path.stem().string()};
+    key.hash = payload_hash_of(identity.sha256 + ":ckpt:" + bake_sig);
 
     auto& pool = ModelCache::system().pool_for(key.type());
 
@@ -1050,7 +1055,12 @@ std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
                 cold_scope.emplace(StageKind::LOAD_CHECKPOINT,
                                    base_path.stem().string());
             const auto t_read0 = std::chrono::steady_clock::now();
+            identity.require_current();
             auto ck = loader(std::move(release));
+            const auto sdxl = std::dynamic_pointer_cast<const SDXLCheckpoint>(ck);
+            if (!sdxl || sdxl->source_sha256 != identity.sha256)
+                throw std::runtime_error("checkpoint loader returned different source content: " +
+                                         base_path.string());
             // ONE SAMPLE PER REAL READ into the cold-read ETA ring, whoever
             // triggered it (a job's prep, a claim kick, a map prefetch). The
             // clean load is the disk read; a bake producer's time is the merge,

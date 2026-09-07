@@ -1,6 +1,7 @@
 #include "foxburrow/model_registry.hpp"
 
 #include "foxburrow/checksum.hpp"
+#include "foxburrow/content_digest.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/safetensors_metadata.hpp"
 
@@ -1548,6 +1549,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             if (size_mtime_match && schema_ok && !row->sha256.empty()) {
                 // A complete digest at this exact file version is reusable.
                 e->sha256 = row->sha256;
+                remember_file_content_identity(e->path, *e->file_version, e->sha256);
                 auto sd = row->extras.find("sha256_data");
                 if (sd != row->extras.end()) e->sha256_data = sd->second;
                 auto md = row->extras.find("metadata");    if (md != row->extras.end()) e->metadata_json = md->second;
@@ -1888,6 +1890,7 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         }
         if (FileVersion::read(work.path) != before)
             throw std::runtime_error("source changed while reading");
+        remember_file_content_identity(work.path, *before, work.sha256);
         work.status = HashStatus::Ready;
         auto row = fingerprint_row(work);
         ModelEntry committed = work;

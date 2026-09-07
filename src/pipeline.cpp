@@ -33,6 +33,7 @@
 #include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -153,8 +154,7 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
 }
 }  // namespace
 
-// Canonical signature of a LoRA stack: sorted "name:scale" joined by '|'.
-// Order-independent (additive LoRA merge commutes), 4-dp scale. Empty → "".
+// Advisory wire/display value only; exact ownership uses resolved_stack_sig.
 std::string canonical_stack_sig(const std::vector<LoraRequest>& loras) {
     if (loras.empty()) return {};
     std::vector<std::string> parts;
@@ -171,6 +171,21 @@ std::string canonical_stack_sig(const std::vector<LoraRequest>& loras) {
         sig += parts[i];
     }
     return sig;
+}
+
+std::string resolved_stack_sig(
+    const std::vector<std::pair<std::shared_ptr<const Weights>, float>>& stack) {
+    if (stack.empty()) return {};
+    ContentDigest digest;
+    digest.field("foxburrow-lora-stack-v1");
+    digest.integer(stack.size());
+    for (const auto& [weights, scale] : stack) {
+        if (!weights || !std::isfinite(scale))
+            throw std::invalid_argument("LoRA stack requires resolved weights and finite scales");
+        digest.field(weights->content_payload().digest.hex());
+        digest.integer(std::bit_cast<std::uint32_t>(scale));
+    }
+    return digest.finish();
 }
 
 std::string baked_label(const std::string& stem, const std::string& sig) {
@@ -615,7 +630,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // occur, or the next lane would take the shared path against clean weights.
     const std::string unet_at_output_sig =
         (!req.resolved_loras.empty() && !mgr.has_pending_bake())
-            ? canonical_stack_sig(req.loras) : std::string{};
+            ? resolved_stack_sig(req.resolved_loras) : std::string{};
     // ENGAGED WHERE THE COPY EXISTS, not here. access_unet() reads the guard and
     // applied-sig that get_unet() cached on the manager, and get_unet() is lazy —
     // only the denoise stage calls it, ~780 lines below. Acquiring the scope here
@@ -813,7 +828,7 @@ GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
             // `!resolved_loras.empty()` is what let a clean request encode
             // against another request's conditioning.
             const std::string clip_sig = req.resolved_loras.empty()
-                ? std::string{} : canonical_stack_sig(req.loras);
+                ? std::string{} : resolved_stack_sig(req.resolved_loras);
             clip_l_access = mgr.access_clip_l(clip_sig);
             clip_g_access = mgr.access_clip_g(clip_sig);
             // PER-ENCODER. CLIP-L and CLIP-G are separate copies with separate
@@ -3816,7 +3831,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // Both scopes are function-scope locals: they must outlive the ENCODE below,
     // not just the apply, or another lane can rewrite the weights mid-encode.
     const std::string batch_clip_sig = reqs[0].resolved_loras.empty()
-        ? std::string{} : canonical_stack_sig(reqs[0].loras);
+        ? std::string{} : resolved_stack_sig(reqs[0].resolved_loras);
     LoraScope clip_l_access = mgr.access_clip_l(batch_clip_sig);
     LoraScope clip_g_access = mgr.access_clip_g(batch_clip_sig);
     // Measure what the at-output factors cost on-device so the VRAM ledger can
@@ -4029,7 +4044,7 @@ sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
     // or the deltas double.
     const std::string batch_unet_sig =
         (!reqs[0].resolved_loras.empty() && !mgr.has_pending_bake())
-            ? canonical_stack_sig(reqs[0].loras) : std::string{};
+            ? resolved_stack_sig(reqs[0].resolved_loras) : std::string{};
     LoraScope batch_unet_access = mgr.access_unet(batch_unet_sig);
     if (batch_unet_access.needs_apply()) {
         foxburrow::clear_loras(*unet);  // apply exactly this batch's set
@@ -4321,7 +4336,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     // independent applied-sigs, and mutating one because the other needed it
     // would write through a shared_lock.
     const std::string clip_sig = req.resolved_loras.empty()
-        ? std::string{} : canonical_stack_sig(req.loras);
+        ? std::string{} : resolved_stack_sig(req.resolved_loras);
     LoraScope clip_l_access = (*this).access_clip_l(clip_sig);
     LoraScope clip_g_access = (*this).access_clip_g(clip_sig);
     const std::size_t lora_before = allocated_bytes_on((*this).device());

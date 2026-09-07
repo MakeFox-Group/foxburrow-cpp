@@ -48,16 +48,18 @@ namespace {
 
 }  // namespace
 
-std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path) {
-    return open_impl(path, /*read_data=*/true);
+std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path,
+                                                    std::optional<FileVersion> expected_version) {
+    return open_impl(path, /*read_data=*/true, expected_version);
 }
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open_header(const std::filesystem::path& path) {
-    return open_impl(path, /*read_data=*/false);
+    return open_impl(path, /*read_data=*/false, std::nullopt);
 }
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesystem::path& path,
-                                                            bool read_data) {
+                                                            bool read_data,
+                                                            std::optional<FileVersion> expected_version) {
     auto self = std::shared_ptr<SafetensorsFile>(new SafetensorsFile());
     self->header_only_ = !read_data;
     self->debug_name_ = path.filename().string();
@@ -86,9 +88,11 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         ~FdCloser() { if (fd >= 0) ::close(fd); }
     } fd_closer{fd};
 
-    struct stat st{};
-    if (::fstat(fd, &st) < 0) throw_errno("fstat");
-    self->map_size_ = static_cast<std::size_t>(st.st_size);
+    const auto version = FileVersion::read_descriptor(fd);
+    if (!version || (expected_version && version != expected_version))
+        throw std::runtime_error("safetensors source differs from resolved content: " + path.string());
+    self->source_version_ = *version;
+    self->map_size_ = static_cast<std::size_t>(version->size);
 
     if (self->map_size_ < 8) {
         throw std::runtime_error("File too small to be a safetensors archive: " + path.string());
@@ -508,6 +512,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
 
     // DONE WITH THE FILE. Closed here rather than at scope exit so the handle is
     // not held across index construction below.
+    if (FileVersion::read_descriptor(fd) != version || FileVersion::read(path) != version)
+        throw std::runtime_error("safetensors source changed while reading: " + path.string());
     ::close(fd);
     fd_closer.fd = -1;
 

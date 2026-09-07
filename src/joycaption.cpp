@@ -1,4 +1,5 @@
 #include "foxburrow/joycaption.hpp"
+#include "foxburrow/content_digest.hpp"
 
 #include "foxburrow/cuda_arena.hpp"   // LifetimeScope -- weights are not Transient
 
@@ -33,13 +34,15 @@ JoyCaption::JoyCaption(SigLIP2Vision vision, LlavaProjector proj,
 // materialise() runs this under the global disk-loader gate, then releases the
 // permit before build_from_shards (the parallel-safe GPU phase).
 JoyCaption::ShardSet JoyCaption::open_shards(
-    const std::filesystem::path& model_dir)
+    const std::filesystem::path& model_dir, const DirectoryContentIdentity* source)
 {
     namespace fs = std::filesystem;
 
     ShardSet out;
     // 1. Tokenizer.
-    out.tok = Llama3Tokenizer::load(model_dir / "tokenizer.json");
+    out.tok = Llama3Tokenizer::load(model_dir / "tokenizer.json",
+        source ? std::optional<FileVersion>{source->member_version(model_dir / "tokenizer.json")}
+               : std::nullopt);
 
     // 2. Discover + open safetensors shards.
     std::vector<fs::path> shard_paths;
@@ -57,7 +60,8 @@ JoyCaption::ShardSet JoyCaption::open_shards(
         throw std::runtime_error("JoyCaption: no model-*.safetensors in " + model_dir.string());
     }
     for (const auto& p : shard_paths) {
-        out.shards.push_back(SafetensorsFile::open(p));
+        out.shards.push_back(SafetensorsFile::open(p,
+            source ? std::optional<FileVersion>{source->member_version(p)} : std::nullopt));
         spdlog::info("JoyCaption: opened shard {} ({} tensors, {} MiB)",
                      p.filename().string(),
                      out.shards.back()->tensor_count(),

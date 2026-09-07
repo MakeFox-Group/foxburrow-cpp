@@ -3,6 +3,7 @@
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/header_cache.hpp"
 #include "foxburrow/versioned_file_cache.hpp"
+#include "foxburrow/content_digest.hpp"
 
 #include <filesystem>
 #include <memory>
@@ -35,14 +36,16 @@ namespace foxburrow {
 // loader returns. Nothing about a ModelSource keeps a file open, and nothing
 // about it keeps a data section resident.
 //
-// The header is fetched lazily and cached, so a source that is only ever
-// compared or logged never touches the disk at all. Once captured, metadata
-// remains usable for resident weights if the path disappears (ENOENT). Other
-// filesystem errors still fail, and an existing replacement refreshes metadata.
+// Construction captures a file version with stat; headers and content hashes
+// are lazy. This is an immutable execution snapshot: metadata, identity and
+// bytes must describe that version. A retained header remains usable after a
+// move or replacement; a source with no retained header fails if its file
+// changed. New ModelSource values discover replacements through HeaderCache.
 class ModelSource {
 public:
     ModelSource() = default;
-    explicit ModelSource(std::filesystem::path p) : path_(std::move(p)) {}
+    explicit ModelSource(std::filesystem::path p)
+        : path_(std::move(p)), captured_version_(FileVersion::read(path_)) {}
 
     // Present iff a path was set. Mirrors the shared_ptr truthiness the
     // Bundle members had, so `if (bundle.vae)` reads as before.
@@ -51,13 +54,38 @@ public:
 
     const std::filesystem::path& path() const noexcept { return path_; }
 
-    // Identity: two sources are the same file. This is what Pipeline::
+    // Identity: two sources captured the same file version. Pipeline::
     // set_bundle compares to decide "same bundle as last job".
     friend bool operator==(const ModelSource& a, const ModelSource& b) noexcept {
-        return a.path_ == b.path_;
+        return a.path_ == b.path_ && a.captured_version_ == b.captured_version_;
     }
     friend bool operator!=(const ModelSource& a, const ModelSource& b) noexcept {
         return !(a == b);
+    }
+
+    // Content belongs to the source version captured with this bundle. A
+    // later replacement must resolve a new source instead of reading new
+    // bytes into a device copy whose key described the previous file.
+    std::string content_tag() const {
+        std::lock_guard lock(cell_->mu);
+        if (cell_->content_sha256) return *cell_->content_sha256;
+        const auto identity = file_content_identity(path_);
+        if (!captured_version_ || identity.version != captured_version_)
+            throw std::runtime_error("model source changed after capture: " + path_.string());
+        cell_->content_sha256 = identity.sha256;
+        return identity.sha256;
+    }
+
+    // Eviction may inspect an old resident source after its path disappeared.
+    // Reuse captured identity, or a current verified cache hit; never hash
+    // model bytes merely to ask whether an unheld component can be dropped.
+    std::optional<std::string> known_content_tag() const {
+        std::lock_guard lock(cell_->mu);
+        if (cell_->content_sha256) return cell_->content_sha256;
+        const auto identity = known_file_content_identity(path_);
+        if (!identity || identity->version != captured_version_) return std::nullopt;
+        cell_->content_sha256 = identity->sha256;
+        return cell_->content_sha256;
     }
 
     // ---- HEADER API (cheap; no tensor bytes are ever read) ----------------
@@ -92,49 +120,43 @@ public:
     // burrow that cannot work. This always opens the captured path and
     // propagates read errors, even if metadata survives a move or deletion.
     std::shared_ptr<SafetensorsFile> read() const {
-        return SafetensorsFile::open(path_);
+        if (!captured_version_)
+            throw std::runtime_error("model source was unavailable at capture: " + path_.string());
+        return SafetensorsFile::open(path_, captured_version_);
     }
 
 private:
-    // The process cache owns current headers. Keep snapshots referenced by this
-    // value alive as well: header()/metadata() return references, which must
-    // survive a later lookup discovering an on-disk replacement. Copies share
-    // these holds; no cell performs its own parse or stores tensor bytes.
+    // The process cache owns current headers; this source retains exactly its
+    // captured snapshot. Copies share the hold so returned references survive
+    // replacement in the process cache. No source stores tensor bytes.
     struct Cell {
         std::mutex mu;
-        std::optional<FileVersion> version;
-        std::vector<std::shared_ptr<const SafetensorsFile>> snapshots;
+        std::optional<std::string> content_sha256;
+        std::shared_ptr<const SafetensorsFile> header;
     };
     std::shared_ptr<const SafetensorsFile> hdr() const {
         std::lock_guard<std::mutex> lk(cell_->mu);
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            std::error_code error;
-            const auto before = FileVersion::read(path_, error);
-            if (!before) {
-                // A moved/deleted path does not invalidate captured geometry
-                // needed to size already-resident weights. Keep the version:
-                // if this path reappears, normal invalidation resumes below.
-                if (error == std::errc::no_such_file_or_directory &&
-                    !cell_->snapshots.empty())
-                    return cell_->snapshots.back();
-                throw std::runtime_error("cannot read model header: " +
-                                         path_.string() + ": " + error.message());
-            }
-            // Excluded LoRA headers live only in the source value. Reuse that
-            // hold while unchanged instead of parsing/appending on every get().
-            if (!cell_->snapshots.empty() && cell_->version == before)
-                return cell_->snapshots.back();
-            auto header = cached_header(path_);
-            if (FileVersion::read(path_) != before) continue;
-            if (!header) throw std::runtime_error("cannot read model header: " + path_.string());
-            cell_->snapshots.push_back(header);
-            cell_->version = before;
-            return header;
+        std::error_code error;
+        const auto current = FileVersion::read(path_, error);
+        if (!current) {
+            if (error == std::errc::no_such_file_or_directory && cell_->header)
+                return cell_->header;
+            throw std::runtime_error("cannot read model header: " +
+                                     path_.string() + ": " + error.message());
         }
-        throw std::runtime_error("model changed repeatedly while reading its header: " + path_.string());
+        if (cell_->header) return cell_->header;
+        if (!captured_version_ || current != captured_version_)
+            throw std::runtime_error("model source changed before header capture: " + path_.string());
+        auto header = cached_header(path_);
+        if (!header || header->source_version() != captured_version_ ||
+            FileVersion::read(path_) != captured_version_)
+            throw std::runtime_error("model source changed during header capture: " + path_.string());
+        cell_->header = std::move(header);
+        return cell_->header;
     }
 
     std::filesystem::path path_;
+    std::optional<FileVersion> captured_version_;
     std::shared_ptr<Cell> cell_ = std::make_shared<Cell>();
 };
 

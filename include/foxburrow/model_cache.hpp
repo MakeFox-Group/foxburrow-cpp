@@ -69,10 +69,13 @@ public:
     // splits into a serial disk-read phase and a parallel CPU phase calls it
     // between the two, so the gate does not hold other cold loads through work
     // that is safe to run concurrently. Idempotent.
+    // Only the winning producer reserves estimated_host_bytes, before taking
+    // the disk permit. The reservation retires before actual bytes are inserted.
     using GateRelease   = std::function<void()>;
     using GatedProducer = std::function<std::shared_ptr<ModelBase>(GateRelease)>;
     std::shared_ptr<ModelBase> get_or_produce_gated(const ContentKey&,
-                                                    const GatedProducer&);
+                                                    const GatedProducer&,
+                                                    std::size_t estimated_host_bytes = 0);
 
     // Would admitting `bytes` exceed the budget with nothing evictable? This is
     // what "a forever pool that fills is a hard error" actually calls -- a pool

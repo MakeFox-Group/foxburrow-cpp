@@ -67,6 +67,9 @@ public:
     // ordered on `stream`). The per-chunk host memcpy is synchronous, but each
     // DMA is enqueued and overlapped with the next chunk's memcpy. Returns once
     // all chunks are enqueued on `stream`; the caller syncs `stream` as usual.
+    // A staging CUDA failure throws and quarantines the device's staging
+    // buffers. Their pinned storage is retained without reuse for the process
+    // lifetime, because a failed completion event cannot prove DMA is finished.
     void copy_h2d(void* dst, const void* src, std::size_t bytes,
                   cudaStream_t stream, int device_index);
 
@@ -122,6 +125,7 @@ private:
         // immediate cudaEventSynchronize, serializing memcpy against DMA.
         std::deque<std::size_t>   free;
         bool                      alloc_failed = false;
+        std::atomic<bool>         transfer_failed{false};
         int                       numa_node    = -1;
 
         // ---- utilisation counters (lock-free, monotonic) --------------------

@@ -695,12 +695,13 @@ std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
 }
 
 std::shared_ptr<ModelBase> ModelPool::get_or_produce_gated(
-    const ContentKey& key, const GatedProducer& gp) {
+    const ContentKey& key, const GatedProducer& gp, std::size_t estimated_host_bytes) {
     if (!gp) return nullptr;
     // Delegate so there is ONE single-flight implementation. The permit is
     // acquired inside this lambda, i.e. inside the section that only the
     // winning producer runs -- parked callers hold nothing.
-    return get_or_produce(key, [&gp]() -> std::shared_ptr<ModelBase> {
+    return get_or_produce(key, [this, &gp, estimated_host_bytes]() -> std::shared_ptr<ModelBase> {
+        auto reservation = reserve_host(estimated_host_bytes);
         auto token = model_loader_gate().acquire();
         return gp([&token] { token.release(); });   // idempotent early release
     });

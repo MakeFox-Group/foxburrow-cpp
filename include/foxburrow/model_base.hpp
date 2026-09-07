@@ -36,6 +36,7 @@ namespace foxburrow { bool residency_row_alive(int device, std::uint64_t token);
 #include <memory>
 #include <string>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -822,6 +823,10 @@ public:
         bool erased = false;
         {
             std::lock_guard<std::mutex> lk(copies_mu_);
+            // A loading slot already owns its publication node. Neither an
+            // eviction nor a just-registered token may erase it before commit.
+            for (const auto& slot : loading_)
+                if (slot.card == cuda_index) return false;
             // HANDOUT IN FLIGHT => DECLINE (the publish->adopt window). The
             // refcount test the hooks run sees the INNER holder, which a
             // caller only takes once copy_on() has RETURNED — so between
@@ -1026,26 +1031,31 @@ private:
             dropped_stale = true;   // hook runs below, OUTSIDE copies_mu_ (drop_copy's invariant)
         }
 
+        // Allocate every publication resource before materialisation can
+        // register GPU bytes. Other cards may rehash the map while unlocked;
+        // the node remains owned until this load commits or rolls back.
+        copies_.try_emplace(idx);
+        std::optional<DeviceCopy> made;
         loading_.insert(idx);
         lk.unlock();
-        if (dropped_stale) on_copy_dropped(g.cuda_index());
-        DeviceCopy made;
         try {
-            made = materialise(g);
+            if (dropped_stale) on_copy_dropped(g.cuda_index());
+            made.emplace(materialise(g));
         } catch (...) {
             // A throwing load must not strand every waiter on this card.
             lk.lock();
+            copies_.erase(idx);
             loading_.erase(idx);
             loading_cv_.notify_all();
             throw;
         }
         lk.lock();
-        loading_.erase(idx);
-        DeviceCopy& slot = copies_[idx];
-        slot = std::move(made);
+        DeviceCopy& slot = copies_.find(idx)->second;
+        slot = std::move(*made);  // shared ownership moves; no allocation
         // Only the materialising caller's handout carries fresh=true; latch
         // waiters resume above and take the warm-hit path, which clears it.
         slot.set_fresh(true);
+        loading_.erase(idx);
         loading_cv_.notify_all();
         return slot;
     }

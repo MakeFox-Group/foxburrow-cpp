@@ -15,6 +15,8 @@
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <stdexcept>
+#include <string>
 
 namespace foxburrow {
 
@@ -72,6 +74,13 @@ void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) 
     } catch (...) { /* never let health bookkeeping throw out of the copy path */ }
 }
 
+[[noreturn]] void throw_staging_cuda_error(int device_index, const char* what,
+                                          cudaError_t error) {
+    note_staging_cuda_error(device_index, what, error);
+    throw std::runtime_error(std::string("pinned_staging: ") + what + ": " +
+                             cudaGetErrorString(error));
+}
+
 }  // namespace
 
 PinnedStagingRing& PinnedStagingRing::instance() {
@@ -123,10 +132,24 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
                         if (dr->bufs[j].ptr) cudaFreeHost(dr->bufs[j].ptr);
                     }
                     dr->bufs.clear();
+                    dr->free.clear();
                     dr->alloc_failed = true;
                     break;
                 }
-                cudaEventCreateWithFlags(&dr->bufs[i].ev, cudaEventDisableTiming);
+                if (auto error = cudaEventCreateWithFlags(&dr->bufs[i].ev, cudaEventDisableTiming);
+                    error != cudaSuccess) {
+                    // Startup has not submitted any DMA, so these resources
+                    // have no asynchronous owner and may be released now.
+                    for (auto& b : dr->bufs) {
+                        if (b.ev) cudaEventDestroy(b.ev);
+                        if (b.ptr) cudaFreeHost(b.ptr);
+                    }
+                    dr->bufs.clear();
+                    dr->free.clear();
+                    dr->alloc_failed = true;
+                    note_staging_cuda_error(static_cast<int>(dev), "cudaEventCreateWithFlags", error);
+                    break;
+                }
                 dr->free.push_back(i);
             }
         }
@@ -157,6 +180,9 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     // no-ring pageable fallback) is host->device traffic, so the calling thread's open
     // ComponentLoadScope diffs this counter to report ITS component's H2D bytes at fill end.
     H2DTransferScope transfer(bytes);
+    DeviceRing* drp = ring_for(device_index);
+    if (drp && drp->transfer_failed.load(std::memory_order_acquire))
+        throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
 
     // ALREADY PAGE-LOCKED? THEN THE RING IS PURE OVERHEAD -- DMA STRAIGHT FROM IT.
     //
@@ -205,7 +231,6 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         cudaGetLastError();   // a pageable pointer sets an error here; clear it
     }
 
-    DeviceRing* drp = ring_for(device_index);
     if (!drp || drp->alloc_failed || drp->bufs.empty()) {
         // No staging buffers for this device: direct (pageable, slow) copy.
         if (auto e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
@@ -265,6 +290,20 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     auto* d = static_cast<std::byte*>(dst);
     const auto* s = static_cast<const std::byte*>(src);
     std::size_t off = 0;
+    struct FailureGuard {
+        DeviceRing& ring;
+        bool complete = false;
+        ~FailureGuard() {
+            if (complete) return;
+            // Missing completion proof forbids both reuse and freeing. Wake
+            // other borrowers so exhausting the ring cannot strand waiters.
+            {
+                std::lock_guard<std::mutex> lk(ring.mu);
+                ring.transfer_failed.store(true, std::memory_order_release);
+            }
+            ring.cv.notify_all();
+        }
+    } failure{dr};
     while (off < bytes) {
         const std::size_t n = std::min(buf_bytes_, bytes - off);
 
@@ -272,7 +311,11 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         {
             std::unique_lock<std::mutex> lk(dr.mu);
             if (dr.free.empty()) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
-            dr.cv.wait(lk, [&] { return !dr.free.empty(); });
+            dr.cv.wait(lk, [&] {
+                return dr.transfer_failed.load(std::memory_order_acquire) || !dr.free.empty();
+            });
+            if (dr.transfer_failed.load(std::memory_order_acquire))
+                throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
             idx = dr.free.front();   // FIFO: oldest buffer, DMA most likely done
             dr.free.pop_front();
         }
@@ -283,7 +326,7 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             // the depth is right (see DeviceRing's counters).
             const auto t0 = std::chrono::steady_clock::now();
             if (auto e = cudaEventSynchronize(b.ev); e != cudaSuccess)
-                note_staging_cuda_error(device_index, "cudaEventSynchronize", e);
+                throw_staging_cuda_error(device_index, "cudaEventSynchronize", e);
             const auto dt = std::chrono::steady_clock::now() - t0;
             dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
             dr.ev_block_ns.fetch_add(
@@ -298,9 +341,9 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         std::memcpy(b.ptr, s + off, n);                                      // pageable -> pinned
         if (auto e = cudaMemcpyAsync(d + off, b.ptr, n, cudaMemcpyHostToDevice, stream);
             e != cudaSuccess)
-            note_staging_cuda_error(device_index, "cudaMemcpyAsync", e);
+            throw_staging_cuda_error(device_index, "cudaMemcpyAsync", e);
         if (auto e = cudaEventRecord(b.ev, stream); e != cudaSuccess)
-            note_staging_cuda_error(device_index, "cudaEventRecord", e);
+            throw_staging_cuda_error(device_index, "cudaEventRecord", e);
         b.ev_pending = true;
 
         {
@@ -310,6 +353,7 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         dr.cv.notify_one();
         off += n;
     }
+    failure.complete = true;
 }
 
 

@@ -1016,32 +1016,11 @@ std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
 
     auto& pool = ModelCache::system().pool_for(key.type());
 
-    // PRE-COMMIT the budget before producing. This is the one produce in the
-    // tree that builds multi-GiB HOST bytes (a materialised bag; a bake takes
-    // ~2.1 s), so it is the one where two concurrent cold loads of DIFFERENT
-    // keys would each measure a budget neither had spent and overshoot by a
-    // whole checkpoint. Every other master materialises onto the DEVICE and
-    // charges the pool nothing, so reserving there would promise bytes that
-    // never arrive.
-    //
-    // The file size is the estimate: it is what the bag is built FROM, it is
-    // free to read (the path is already in hand), and it is the honest
-    // direction to be wrong in — over-reserving briefly costs an eviction,
-    // under-reserving costs the overshoot this exists to prevent. The real,
-    // measured bytes replace it at insert; this is only a placeholder for the
-    // produce window.
-    // ONLY ON A MISS. reserve_host EVICTS to make room, so reserving
-    // unconditionally could evict the very master the next line is about to
-    // return -- turning a warm hit into a cold multi-GiB reload, under exactly
-    // the pressure where that hurts most, and churning the pool on every
-    // repeat request for a checkpoint it already holds.
-    //
-    // The probe races (a peer can produce or evict in the gap), and both
-    // outcomes are benign: a reservation that turns out unnecessary and is
-    // released a moment later, or a produce that admits itself through
-    // evict_to_fit_ at insert as it always did. get() does not bump LRU, so
-    // probing cannot distort recency either.
-    ModelPool::HostReservation hold;
+    // The pool's single producer reserves the file-size estimate before the
+    // disk gate. Same-key waiters and warm hits must not reserve or evict.
+    std::error_code size_error;
+    const auto file_bytes = std::filesystem::file_size(base_path, size_error);
+    const std::size_t estimate = size_error ? 0 : static_cast<std::size_t>(file_bytes);
     // MISS PATH → meter it. Both the producer's multi-second disk read/bake AND a peer's
     // single-flight WAIT on that produce used to bill as the calling stage's pure compute —
     // three concurrent sdxl_text_encode rows billed 38.9-41.4 s of "compute" with every overlay 0,
@@ -1053,9 +1032,6 @@ std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
     std::optional<ComponentLoadScope> miss_scope;
     if (!pool.get(key)) {
         miss_scope.emplace(StageKind::LOAD_CHECKPOINT, base_path.stem().string());
-        std::error_code ec;
-        const auto file_bytes = std::filesystem::file_size(base_path, ec);
-        hold = pool.reserve_host(ec ? 0 : static_cast<std::size_t>(file_bytes));
     }
 
     auto master = pool.get_or_produce_gated(
@@ -1087,20 +1063,8 @@ std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_read0).count());
             }
-            // DROP THE PRE-COMMIT NOW, before the insert charges the real bytes.
-            //
-            // The reservation exists to stop two concurrent cold produces from
-            // both measuring a budget neither has spent. Once THIS produce has
-            // its bytes, its own reservation has done its job -- and holding it
-            // across the insert makes evict_to_fit_ count this checkpoint TWICE
-            // (once as pending_, once as `incoming`), evicting roughly 2x the bag
-            // it needed to. The bake path nests these, which made it 3x.
-            //
-            // Peers' reservations stay in pending_, which is the part that
-            // actually matters.
-            hold = ModelPool::HostReservation{};
             return std::make_shared<SdxlCheckpointModel>(key, std::move(ck));
-        });
+        }, estimate);
     return master;
 }
 

@@ -3,7 +3,7 @@ Audit date: 2026-09-07
 Source baseline: e778d93 (foxburrow main)
 Integration reference: makefoxbot 73f012a6
 Status: remediation IN PROGRESS; this file contains open work only.
-Ledger: 21 confirmed source findings remain, plus 1 open question.
+Ledger: 18 confirmed source findings remain, plus 1 open question.
 
 Scope and evidence
 ------------------
@@ -154,36 +154,6 @@ Fix direction: own capture as an exception-safe session with explicit abort/end
                handling that balances stream capture, gates, and pool routing
                exactly once, including failures inside capture_end itself.
 
-F032 — MEDIUM — Same-key load waiters reserve and evict host capacity twice
-Status: CONFIRMED / SOURCE
-Evidence: src/sdxl_components.cpp:1054–1061,1101;
-          src/model_cache.cpp:355–377,487–497.
-Trigger: two concurrent misses for one cold SDXL checkpoint enter a pool sized
-         for two checkpoint bags that currently holds two idle bags.
-Defect: each caller reserves the entire file before entering the single-producer
-        latch. Each reservation can evict a different cached bag even though
-        only one new master is produced. Waiters retain duplicate reservations.
-Impact: useful host masters and their idle device copies are evicted needlessly,
-        causing avoidable disk loading and weight H2D on following jobs.
-Fix direction: let the per-key producer own the capacity reservation and share
-               its outcome with waiters; preserve reservation-before-disk-gate
-               ordering without charging duplicate production work.
-
-F034 — HIGH — Staging-ring CUDA failures still publish success and reuse buffers
-Status: CONFIRMED / SOURCE
-Evidence: src/pinned_staging.cpp:37–50,129,285–310.
-Trigger: staging event creation, prior-use wait, H2D copy, or completion-event
-         recording fails while a loader is producing device weights.
-Defect: CUDA errors are logged, sometimes poisoning the card, but copying
-        continues and the ring entry returns to the free queue. A failed
-        record leaves no valid proof before the next CPU overwrite.
-Impact: the loader can publish incomplete weights, or reuse a pinned source
-        while DMA still reads it. Marking the GPU unhealthy does not unwind
-        the ongoing load or retire the affected staging buffer safely.
-Fix direction: propagate copy failure through materialization; quarantine
-               unproven buffers and release them only after completion or
-               explicit device abandonment. Check event construction too.
-
 F035 — HIGH — Baked LoRA cache keys omit content and collapse distinct requests
 Status: CONFIRMED / SOURCE
 Evidence: src/pipeline.cpp:158–167; src/dispatcher.cpp:1560–1574;
@@ -232,21 +202,6 @@ Fix direction: give rings explicit live owner leases/generations and retire
                only that owner's uses. Concurrent owners need separate storage
                or a shared serialization lease; reference counting alone cannot
                stop simultaneous writes of different weights.
-
-F040 — HIGH — Device-copy publication exceptions strand waiters and accounting
-Status: CONFIRMED / SOURCE
-Evidence: include/foxburrow/model_base.hpp:978–1050;
-          device token creation: include/foxburrow/component_model.hpp:736.
-Trigger: materialization succeeds, but the subsequent copies_[device] insertion
-         throws on a host allocation while other callers wait for the load.
-Defect: only materialization is guarded by load-failure cleanup. Publication
-        erases the loading marker before an allocating map insertion, and
-        notification occurs afterward. No rollback owns the new copy's token.
-Impact: existing waiters can remain asleep indefinitely and accounting can
-        retain a device-copy registration that was never published.
-Fix direction: make publication transactional with a scope guard covering
-               marker cleanup, notification and device-token rollback, including
-               failures after successful materialization.
 
 F041 — MEDIUM — Pinned placement bypasses feasibility and fusion width fallback
 Status: CONFIRMED / SOURCE

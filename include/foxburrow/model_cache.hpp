@@ -37,7 +37,11 @@ using PoolId = std::string;
 class ModelPool {
 public:
     using Producer = std::function<std::shared_ptr<ModelBase>()>;
-    using OnEvict  = std::function<void(const ContentKey&)>;
+    // (victim, incoming): `incoming` is the key whose admission forced this
+    // eviction (evict_to_fit_'s `keep`), or nullptr when nothing was being
+    // admitted (emergency release). The warmer needs the pair to tell a
+    // victim its OWN forecast read displaced from one a job load displaced.
+    using OnEvict  = std::function<void(const ContentKey&, const ContentKey*)>;
 
     ModelPool(PoolId id, std::size_t size_bytes, bool forever);
 

@@ -1,6 +1,7 @@
 #include "foxburrow/host_warmer.hpp"
 
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/gpus.hpp"   // video_state: forecasts defer while a card samples video
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/model_type.hpp"
@@ -186,6 +187,14 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
         if (family_of(entry->kind) == ModelFamily::SDXL) prefetch.push_back(entry->name);
         ++ack.accepted;
     }
+    // The SET the bot wants, order-blind. Compared below against the previous
+    // map's: only a change of membership releases the forecast-displaced
+    // stems (see map_displaced_). The bot re-sends on every re-ORDER, and a
+    // re-order of the same set is exactly the input that rotated the pool.
+    std::vector<std::string> set;
+    set.reserve(prefetch.size());
+    for (const auto& s : prefetch) set.push_back(lower_stem(s));
+    std::sort(set.begin(), set.end());
     {
         std::lock_guard lk(mu_);
         map_seq_    = seq;
@@ -196,6 +205,10 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
         rank_of_    = std::move(rank);
         weight_of_  = std::move(weight);
         map_unknown_.clear();   // a fresh map may name stems the registry has since learned
+        if (set != map_set_) {
+            map_set_ = std::move(set);
+            map_displaced_.clear();
+        }
     }
     pump();
     return ack;
@@ -456,6 +469,19 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
                 && ei.key.ref.subkind == ModelSubkind::Unknown)
                 warm_labels.insert(ei.key.ref.label);
     }
+    // VIDEO FIRST. A forecast read is a 6-7 GiB pinned host read (a
+    // cudaHostAlloc of the whole file, then the disk) and it is nobody's job.
+    // With a card on this host sampling video, that read is pure interference
+    // with accepted work the owner ranks first: measured on glucose, an H3
+    // sample with the warmer reading beside it ran at 4.5 s per step; the
+    // same recipe with the warmer quiet, 1.6 s. Forecasts wait for the card
+    // to leave video state (the scheduler tick re-pumps within 5 s of that);
+    // a claim/hint read is on behalf of a real job and is never deferred.
+    bool video_busy = false;
+    if (Gpus::initialised()) {
+        for (Gpu* g : Gpus::instance().all())
+            if (g && g->video_state() != Gpu::CardVideoState::Image) { video_busy = true; break; }
+    }
     // Bounded: each iteration either starts one read or returns.
     for (int guard = 0; guard < 64; ++guard) {
         std::vector<Pending> cands;
@@ -464,10 +490,10 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
             prune_hints_locked_();
             for (const auto& p : pending_)
                 if (!inflight_.count(p.stem)) cands.push_back(p);
-            if (map_fresh_locked_()) {
+            if (map_fresh_locked_() && !video_busy) {
                 for (const auto& s : prefetch_) {
                     if (warm_labels.count(s) || inflight_.count(s) || failed_recently_locked_(s)
-                        || map_unknown_.count(s)) continue;
+                        || map_unknown_.count(s) || map_displaced_.count(lower_stem(s))) continue;
                     bool queued = false;
                     for (const auto& p : pending_) if (p.stem == s) { queued = true; break; }
                     if (queued) continue;
@@ -702,12 +728,30 @@ void HostWarmer::on_pool_insert(const ContentKey& k) {
     pump();
 }
 
-void HostWarmer::on_pool_evict(const ContentKey&) {
+void HostWarmer::on_pool_evict(const ContentKey& k, const ContentKey* incoming) {
     // Called UNDER THE POOL MUTEX (from evict_to_fit_'s on_evict_). pump()
     // re-enters the pool (get / producing / can_admit), so it must NOT run
     // here — the next scheduler tick (<= 5 s, usually 20 ms) re-pumps, and a
-    // read that could not fit is re-checked then. Nothing else to do: the
-    // pending FIFO already holds what is wanted.
+    // read that could not fit is re-checked then. The pending FIFO already
+    // holds what is wanted. Taking mu_ here is the one permitted order
+    // (pool mu_ -> warmer mu_).
+    //
+    // Record a wanted clean bag that one of OUR forecast reads displaced. The
+    // attribution is exact: `incoming` is the key being admitted, and it is
+    // a forecast of ours iff its stem is in flight here with reason "map". A
+    // job load (claim/hint/in-lane) displacing a wanted bag is the ordinary
+    // case and records nothing -- the warmer is meant to put that one back.
+    if (incoming == nullptr) return;
+    if (k.ref.family != ModelFamily::SDXL || k.ref.subkind != ModelSubkind::Unknown) return;
+    std::lock_guard lk(mu_);
+    const auto inf = inflight_.find(incoming->ref.label);
+    if (inf == inflight_.end() || inf->second.reason != "map") return;
+    const std::string victim = lower_stem(k.ref.label);
+    if (!rank_of_.count(victim)) return;          // not wanted: nothing to converge on
+    if (map_displaced_.insert(victim).second)
+        spdlog::info("[host-warm] '{}' displaced by forecast '{}' — not re-warmed by a "
+                     "forecast until the map's set changes",
+                     k.ref.label, incoming->ref.label);
 }
 
 nlohmann::json HostWarmer::snapshot_json() const {

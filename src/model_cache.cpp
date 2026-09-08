@@ -377,7 +377,7 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             map_.erase(m);
         }
         lru_.erase(victim);
-        if (on_evict_) on_evict_(k);
+        if (on_evict_) on_evict_(k, keep);
     }
 }
 
@@ -448,7 +448,7 @@ std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
                      "{} MiB of {} MiB target freed",
                      id_, victim_key.describe(), victim->host_bytes() >> 20,
                      freed >> 20, want_bytes >> 20);
-        if (on_evict_) on_evict_(victim_key);
+        if (on_evict_) on_evict_(victim_key, nullptr);
         // The master itself dies when `victim` goes out of scope here -- OUTSIDE
         // the pool lock, so its destructor (device drops, Weights free) cannot
         // deadlock against a concurrent get_or_produce.

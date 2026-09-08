@@ -130,7 +130,11 @@ public:
     // single-flight latch for the whole read.
     void pump();
     void on_pool_insert(const ContentKey& k);
-    void on_pool_evict(const ContentKey& k);
+    // `incoming` = the key whose admission evicted `k` (nullptr for an
+    // emergency release). A wanted bag evicted to admit one of the warmer's
+    // OWN forecast reads is recorded as displaced for this map SET -- see
+    // map_displaced_.
+    void on_pool_evict(const ContentKey& k, const ContentKey* incoming);
 
     // status_update.host_cache
     nlohmann::json snapshot_json() const;
@@ -182,6 +186,19 @@ private:
     // last inventory): skipped by the map walk until the next set_cache_map,
     // instead of one registry lookup per stem on every scheduler tick.
     std::unordered_set<std::string>                      map_unknown_;
+    // NO ROTATION. A forecast read for rank r may evict a wanted bag of a
+    // worse rank; that bag is still in the map, so the next pump wanted it
+    // back, and the bot's rates re-order the ranks every tick -- so it fit
+    // again beside a re-shuffled set and evicted another wanted bag, which
+    // then wanted back in... glucose read one 6.6 GiB checkpoint every ~10 s
+    // for 13 minutes (79 reads, 26 distinct stems) while H3 sampled on the
+    // same box at a third of sucrose's speed. A stem a forecast displaced is
+    // not re-warmed by a forecast until the map's SET of stems changes (a
+    // re-ORDER of the same set is not a change), or a job asks for it. Each
+    // stem is displaced at most once per set, so a saturated map converges
+    // on the best-ranked subset that fits and then reads nothing.
+    std::unordered_set<std::string>                      map_displaced_;
+    std::vector<std::string>                             map_set_;   // sorted lower-cased SDXL stems of the current map
     std::size_t reads_done_ = 0;
     double      reads_ms_   = 0.0;
     // pump() serialisation (under mu_): one runner, and a flag the runner

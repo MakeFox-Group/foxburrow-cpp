@@ -1959,7 +1959,8 @@ void Dispatcher::wire_pool_eviction() {
     // so it lives in its own pool bucket and needs its own hook.
     for (ModelRole role : {ModelRole::Checkpoint, ModelRole::Bake}) {
         auto& pool = ModelCache::system().pool_for(ModelType{ModelFamily::SDXL, role});
-        pool.set_on_evict([drop = pipeline_drop_, this](const ContentKey& k) {
+        pool.set_on_evict([drop = pipeline_drop_, this](const ContentKey& k,
+                                                          const ContentKey* incoming) {
                 drop(std::filesystem::path(k.ref.label));
                 // (The derived-master sweep that used to follow is GONE. It existed because
                 // UnetStore/ClipStore only ever INSERTED, so three immortal
@@ -1974,7 +1975,7 @@ void Dispatcher::wire_pool_eviction() {
                 // take only their own locks (pool mu_ -> warmer mu_ is the one
                 // permitted order; the warmer never calls the pool while locked).
                 fire_status_dirty();
-                warmer_->on_pool_evict(k);
+                warmer_->on_pool_evict(k, incoming);
             });
         // A landed host load flips warm_models on the very next frame instead of
         // up to 5 s late — the ETA-timed re-offer must not bounce off a stale

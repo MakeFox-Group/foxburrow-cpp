@@ -484,15 +484,18 @@ std::size_t ModelCache::emergency_release(std::size_t want_bytes) {
     return freed;
 }
 
-ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes) {
+ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
+                                                   const ContentKey* incoming) {
     if (bytes == 0 || max_bytes_ == 0) return {};
     std::unique_lock lk(mu_);
     // Make room for the promise the same way an insert would. A forever pool
     // never evicts, so there is nothing to make room WITH — the reservation
     // is still recorded so a future host-pool admission term can see the
     // in-flight bytes (would_overflow exists for that but has NO callers
-    // today — deep-audit HP-2).
-    if (!forever_) evict_to_fit_(bytes, lk);
+    // today — deep-audit HP-2). THIS is where a warm read's victims fall,
+    // not the insert below (by then the room is made), so the incoming key
+    // travels with it or the evict callback never learns the displacer.
+    if (!forever_) evict_to_fit_(bytes, lk, incoming);
     pending_ += bytes;
     return HostReservation{this, bytes};
 }
@@ -623,7 +626,7 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
                     " MiB). Raise its size_gib or move a type out of it."));
                 made.reset();
             } else {
-                evict_to_fit_(bytes, lk);
+                evict_to_fit_(bytes, lk, &key);
                 lru_.push_front(key);
                 map_.emplace(key, Entry{made, lru_.begin()});
                 made->touch();
@@ -700,8 +703,8 @@ std::shared_ptr<ModelBase> ModelPool::get_or_produce_gated(
     // Delegate so there is ONE single-flight implementation. The permit is
     // acquired inside this lambda, i.e. inside the section that only the
     // winning producer runs -- parked callers hold nothing.
-    return get_or_produce(key, [this, &gp, estimated_host_bytes]() -> std::shared_ptr<ModelBase> {
-        auto reservation = reserve_host(estimated_host_bytes);
+    return get_or_produce(key, [this, &gp, &key, estimated_host_bytes]() -> std::shared_ptr<ModelBase> {
+        auto reservation = reserve_host(estimated_host_bytes, &key);
         auto token = model_loader_gate().acquire();
         return gp([&token] { token.release(); });   // idempotent early release
     });

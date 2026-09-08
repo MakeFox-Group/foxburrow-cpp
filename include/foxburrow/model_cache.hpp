@@ -167,7 +167,10 @@ public:
         ModelPool*  pool_  = nullptr;
         std::size_t bytes_ = 0;
     };
-    [[nodiscard]] HostReservation reserve_host(std::size_t bytes);
+    // `incoming` = the key the reservation is making room FOR, forwarded to
+    // the evict callback so a victim can be attributed to its displacer.
+    [[nodiscard]] HostReservation reserve_host(std::size_t bytes,
+                                               const ContentKey* incoming = nullptr);
 
     void erase(const ContentKey&);
     // Trim to budget NOW, optionally protecting one key.

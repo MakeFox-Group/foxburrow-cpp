@@ -1026,15 +1026,11 @@ void ModelRegistry::start() {
         // back to calling names unknown.
         discovery_done_.store(true, std::memory_order_release);
 
-        // Tell the WS layer the catalogue is whole so every connected bot gets
-        // the complete snapshot in one go. Cache-hit entries never publish
-        // ModelReady (that is a post-hash event), so without this a bot that
-        // connected during the walk would only ever learn the LoRA tier
-        // through a reconnect.
-        if (EventBus* bus = bus_.load(std::memory_order_acquire))
-            bus->publish(RegistryInventorySettled{"discovery"});
-
-        // THE GATES SETTLE HERE TOO. finalize_model_gates runs once at startup,
+        // THE GATES SETTLE HERE TOO -- and BEFORE the WS push below, which is
+        // asynchronous and reads each card's capabilities on its own thread:
+        // published first it could carry the pre-settle set (an "h3" a
+        // weightless burrow is about to lose) to every bot for the session.
+        // finalize_model_gates runs once at startup,
         // before this walk has reached anything, and is refreshed only when the
         // hash queue drains. On a warm box the walk is ALL cache hits -- the
         // h3 DiTs on glucose are "fpcache hit" in 0.0 ms -- so nothing is ever
@@ -1045,6 +1041,14 @@ void ModelRegistry::start() {
         // enabled on NO worker", and the bot cancelled every H3 job with
         // "No available worker can run h3 generation".
         fire_inventory_settled();
+
+        // Tell the WS layer the catalogue is whole so every connected bot gets
+        // the complete snapshot in one go. Cache-hit entries never publish
+        // ModelReady (that is a post-hash event), so without this a bot that
+        // connected during the walk would only ever learn the LoRA tier
+        // through a reconnect.
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(RegistryInventorySettled{"discovery"});
     });
 
     // Filesystem-watch on configured dirs. Live ModelDiscovered /
@@ -1919,15 +1923,24 @@ void ModelRegistry::report_hash_progress() {
         prog_running_ = false;
         hash_bulk_mode_.store(false, std::memory_order_relaxed);
         settled = true;
+    }
+    }   // progress_mu_ released
+
+    if (settled) {
+        // GATES FIRST, THEN THE PUSH. fire_inventory_settled runs the model
+        // gate recompute synchronously on this thread; the bus publish only
+        // enqueues for the WS thread, and that thread reads each card's
+        // capabilities when it assembles the inventory head. Published
+        // first, the push raced the recompute and could carry the pre-settle
+        // capability set to every bot -- for a burrow with no H3 weights,
+        // an "h3" it was about to lose, kept by the bot for the session.
+        fire_inventory_settled();
         // A bulk hashing/reclassification pass just drained: everything it
         // touched is Ready now. One full snapshot to every bot beats the
         // thousands of per-model deltas they were assembling it from.
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
             bus->publish(RegistryInventorySettled{"hashing"});
     }
-    }   // progress_mu_ released
-
-    if (settled) fire_inventory_settled();
 }
 
 void ModelRegistry::set_on_inventory_settled(std::function<void()> cb) {

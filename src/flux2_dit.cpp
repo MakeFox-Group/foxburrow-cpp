@@ -53,7 +53,10 @@ torch::Tensor rope_axis(const torch::Tensor& pos, int dim, int theta) {
     // Stack: [cos, -sin, sin, cos] along last dim, then reshape to (..., 2, 2).
     auto stacked = torch::stack({cos_t, -sin_t, sin_t, cos_t}, -1);
     auto sizes = stacked.sizes().vec();
-    // Last dim is 4 → split into (2, 2).
+    // Last dim is 4 → split into (2, 2). The check is also what tells the
+    // compiler the vector is non-empty: without it GCC 15.3 reads back() as
+    // a possible index of -1 under -Warray-bounds (carbohydrate).
+    TORCH_CHECK(!sizes.empty(), "flux2 rope: stacked tensor has no dimensions");
     sizes.back() = 2;
     sizes.push_back(2);
     return stacked.reshape(sizes).to(torch::kFloat32);
@@ -84,6 +87,7 @@ std::pair<torch::Tensor, torch::Tensor> apply_rope(
     auto xk_shape = xk.sizes().vec();
     auto reshape_for_rope = [](const torch::Tensor& x) {
         auto s = x.sizes().vec();
+        TORCH_CHECK(!s.empty(), "apply_rope: tensor has no dimensions");
         const int64_t last = s.back();
         TORCH_CHECK(last % 2 == 0, "apply_rope: last dim must be even");
         s.back() = last / 2;

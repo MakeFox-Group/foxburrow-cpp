@@ -117,6 +117,7 @@ at::Tensor fp8_scaled_linear(const at::Tensor& x_bf16,
 
     // Restore original leading dims.
     auto out_sizes = orig_sizes;
+    TORCH_CHECK(!out_sizes.empty(), "fp8 linear: input has no dimensions");
     out_sizes.back() = N;
     return out.reshape(out_sizes);
 }

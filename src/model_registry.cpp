@@ -1020,10 +1020,12 @@ void ModelRegistry::start() {
         } catch (...) {
             spdlog::error("registry: discovery aborted on a non-std exception");
         }
-        // The guard above publishes completion on the way out, thrown or not;
-        // from here a lookup miss is a REAL miss and the dispatcher goes back
-        // to calling names unknown.
-        //
+        // Completion is stored HERE, before anything below observes it, and
+        // the guard stores it again on the way out (a throw above lands there
+        // too). From here a lookup miss is a REAL miss and the dispatcher goes
+        // back to calling names unknown.
+        discovery_done_.store(true, std::memory_order_release);
+
         // Tell the WS layer the catalogue is whole so every connected bot gets
         // the complete snapshot in one go. Cache-hit entries never publish
         // ModelReady (that is a post-hash event), so without this a bot that
@@ -1031,6 +1033,18 @@ void ModelRegistry::start() {
         // through a reconnect.
         if (EventBus* bus = bus_.load(std::memory_order_acquire))
             bus->publish(RegistryInventorySettled{"discovery"});
+
+        // THE GATES SETTLE HERE TOO. finalize_model_gates runs once at startup,
+        // before this walk has reached anything, and is refreshed only when the
+        // hash queue drains. On a warm box the walk is ALL cache hits -- the
+        // h3 DiTs on glucose are "fpcache hit" in 0.0 ms -- so nothing is ever
+        // hashed and the drain never comes. The startup pass had already
+        // decided "no MiniMax-H3 DiT installed" against a registry that had
+        // not looked yet, and with no refresh that verdict stood for the life
+        // of the process: every boot since 03:55 logged "capability 'h3' is
+        // enabled on NO worker", and the bot cancelled every H3 job with
+        // "No available worker can run h3 generation".
+        fire_inventory_settled();
     });
 
     // Filesystem-watch on configured dirs. Live ModelDiscovered /
@@ -1917,8 +1931,16 @@ void ModelRegistry::report_hash_progress() {
 }
 
 void ModelRegistry::set_on_inventory_settled(std::function<void()> cb) {
-    std::lock_guard lk(settled_mu_);
-    on_inventory_settled_ = std::move(cb);
+    {
+        std::lock_guard lk(settled_mu_);
+        on_inventory_settled_ = std::move(cb);
+    }
+    // The walk runs on its own thread from the constructor, and main registers
+    // this callback after constructing the Dispatcher. A warm walk over a
+    // small tree finishes in well under a second, so it can settle BEFORE the
+    // callback exists -- and then no settle is ever delivered to it. Deliver
+    // the one that already happened. (Outside the lock: fire takes it.)
+    if (discovery_complete()) fire_inventory_settled();
 }
 
 void ModelRegistry::fire_inventory_settled() {

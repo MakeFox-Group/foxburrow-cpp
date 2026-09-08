@@ -153,7 +153,15 @@ void finalize_gpu_model_gates(
         g.capabilities_derived = g.capabilities_op_derived;
     }
 
+    // ONLY ONCE THE REGISTRY CAN ANSWER. Discovery runs in the background and
+    // this function runs before it has reached [dirs] h3; an empty answer then
+    // means "not looked yet", not "not installed". Erasing on it handed a bot
+    // that connected in that window a welcome without h3 -- and a bot only
+    // reads capabilities from welcome, so the verdict outlived the scan. Until
+    // the walk is whole the op-derived set stands; the settle that follows
+    // the walk re-runs this with a registry that knows.
     if (g.capabilities_derived.count("h3")
+        && registry.discovery_complete()
         && registry.list_checkpoints_of_kind(ModelKind::H3DiT).empty()) {
         g.capabilities_derived.erase("h3");
         if (warn) {

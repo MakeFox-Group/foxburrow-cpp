@@ -1787,8 +1787,11 @@ int main(int argc, char** argv) {
     // startup window, with warnings off (every real token would look unknown),
     // then refresh on each registry settle below.
     dispatcher.finalize_model_gates(/*warn=*/false);
-    // The refresh. Fires when the hash queue drains — the cold-start scan and
-    // every hot-drop batch — and on live removal. Without it a group alias
+    // The refresh. Fires when the discovery walk completes (a warm box hashes
+    // nothing, so this is the only settle it ever sees), when the hash queue
+    // drains — the cold-start scan and every hot-drop batch — and on live
+    // removal. Registering after a walk that already finished delivers that
+    // settle immediately. Without it a group alias
     // resolved once, against an empty catalog, and stayed wrong until restart:
     // `allow_models = sdxl_checkpoints` denied every model on the card, and a
     // hot-dropped model was never added to an existing allow set.

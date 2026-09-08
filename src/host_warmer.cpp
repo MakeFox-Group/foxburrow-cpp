@@ -206,6 +206,14 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
         weight_of_  = std::move(weight);
         map_unknown_.clear();   // a fresh map may name stems the registry has since learned
         if (set != map_set_) {
+            // Membership changed: say by how much, so a map whose SET churns
+            // on every send (which would re-open the rotation this guards
+            // against) is visible from the log rather than inferred.
+            std::size_t added = 0, gone = 0;
+            for (const auto& s : set)      if (!std::binary_search(map_set_.begin(), map_set_.end(), s)) ++added;
+            for (const auto& s : map_set_) if (!std::binary_search(set.begin(), set.end(), s)) ++gone;
+            spdlog::info("[host-warm] map set changed: {} stem(s) (+{} -{}) — forecast-displaced list ({}) cleared",
+                         set.size(), added, gone, map_displaced_.size());
             map_set_ = std::move(set);
             map_displaced_.clear();
         }
@@ -741,13 +749,21 @@ void HostWarmer::on_pool_evict(const ContentKey& k, const ContentKey* incoming) 
     // a forecast of ours iff its stem is in flight here with reason "map". A
     // job load (claim/hint/in-lane) displacing a wanted bag is the ordinary
     // case and records nothing -- the warmer is meant to put that one back.
-    if (incoming == nullptr) return;
     if (k.ref.family != ModelFamily::SDXL || k.ref.subkind != ModelSubkind::Unknown) return;
     std::lock_guard lk(mu_);
-    const auto inf = inflight_.find(incoming->ref.label);
-    if (inf == inflight_.end() || inf->second.reason != "map") return;
     const std::string victim = lower_stem(k.ref.label);
-    if (!rank_of_.count(victim)) return;          // not wanted: nothing to converge on
+    const auto vr = rank_of_.find(victim);
+    const auto inf = incoming ? inflight_.find(incoming->ref.label) : inflight_.end();
+    // Every clean-bag eviction is named, with its displacer: one line per
+    // 6+ GiB event, and the only way to tell a rotation from honest churn
+    // (a job's own checkpoint pushing a forecast out) after the fact.
+    spdlog::info("[host-pool] clean bag '{}' (wanted rank {}) evicted to admit '{}' ({})",
+                 k.ref.label, vr == rank_of_.end() ? 0 : vr->second,
+                 incoming ? incoming->ref.label : "-",
+                 inf != inflight_.end() ? inf->second.reason : "job");
+    if (incoming == nullptr) return;
+    if (inf == inflight_.end() || inf->second.reason != "map") return;
+    if (vr == rank_of_.end()) return;             // not wanted: nothing to converge on
     if (map_displaced_.insert(victim).second)
         spdlog::info("[host-warm] '{}' displaced by forecast '{}' — not re-warmed by a "
                      "forecast until the map's set changes",

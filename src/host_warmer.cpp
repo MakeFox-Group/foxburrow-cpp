@@ -782,7 +782,13 @@ void HostWarmer::on_pool_evict(const ContentKey& k, const ContentKey* incoming) 
         map_displaced_.erase(victim);
         return;
     }
-    if (vr == rank_of_.end()) return;             // not wanted: nothing to converge on
+    // WANTED OR NOT. A victim outside the current map is the flapping case,
+    // not the harmless one: lactose's fifth slot alternated between two
+    // models, so the bag that had just dropped out was evicted as unwanted
+    // (rank 0), flipped back in on the next send, and was read again --
+    // 38 reads of 11 stems in twelve minutes with zero marks. The mark goes
+    // on any clean bag a forecast displaces; if the bot wants it back, a
+    // job will say so.
     if (map_displaced_.insert(victim).second)
         spdlog::info("[host-warm] '{}' displaced by forecast '{}' — not re-warmed by a "
                      "forecast until the map's set changes",

@@ -1721,6 +1721,15 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     // writes a complete v3 row itself, and writing here too
                     // would append a second line for the same file.
                     if (migrate) cache->put(fingerprint_row(*e));
+                    // ANNOUNCE IT NOW. A cache hit is Ready the instant it is
+                    // scanned, but only process_entry ever published
+                    // ModelReady, so a connected bot learned nothing about a
+                    // 35,000-file tier until the whole walk finished. The WS
+                    // coalescer turns these into large inventory_delta
+                    // blocks as the walk proceeds (owner: "start sending the
+                    // inventory as it finds it, in large blocks").
+                    if (EventBus* bus = bus_.load(std::memory_order_acquire))
+                        bus->publish(ModelReady{e->name, de.path().string()});
                 }
                 // else: e->sha256 is set (re-hash skipped) but cached_ready stays false → the entry
                 // is queued for process_entry, which re-classifies from the header only.

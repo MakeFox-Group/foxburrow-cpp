@@ -1208,9 +1208,25 @@ private:
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&] { return dirty_ || stop_; });
                 if (stop_) return;
-                // Coalesce a burst (e.g. a batch file-drop) into one frame.
+                // Coalesce a burst into one frame. 300 ms is right for a
+                // single file drop. A discovery walk adds hundreds of names a
+                // second for a minute and a half, and 300 ms slivers of that
+                // are exactly the trickle the bot was churning through -- so
+                // while names keep arriving, keep collecting, up to 3 s or
+                // 5,000 names per frame. Large blocks, still prompt.
                 cv_.wait_for(lk, 300ms, [&] { return stop_; });
                 if (stop_) return;
+                {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    std::size_t last = changed_.size();
+                    while (!stop_ && changed_.size() < 5000 &&
+                           std::chrono::steady_clock::now() - t0 < 3s) {
+                        cv_.wait_for(lk, 300ms, [&] { return stop_; });
+                        if (changed_.size() == last) break;   // burst over
+                        last = changed_.size();
+                    }
+                    if (stop_) return;
+                }
                 changed.swap(changed_);
                 renamed.swap(renamed_);
                 dirty_ = false;

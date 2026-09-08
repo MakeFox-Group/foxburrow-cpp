@@ -1681,12 +1681,30 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 const auto kind = row->extras.find("kind");
                 const auto parsed_kind = kind == row->extras.end()
                     ? std::optional<ModelKind>{} : cached_kind(kind->second);
+                // A v3 row is complete by construction: the new writer stores
+                // every flag explicitly, so a missing one means a damaged row.
+                // A MIGRATED v2 row was written by the old writer, which only
+                // stored v_pred/ztsnr when true and metadata when non-empty --
+                // on maltose not one of 35,858 rows carries v_pred or ztsnr,
+                // and 250 lack metadata. Demanding them sent every migrated
+                // file back through a header read: no full hash, but on a
+                // 16 MiB-recordsize dataset with primarycache=metadata each
+                // header read pulls a full record, which is the 970-second
+                // startup class this whole effort exists to prevent. Absent
+                // means false/empty for a legacy row, exactly as the old
+                // reader took it.
+                const bool flags_complete = migrate ||
+                    (row->extras.contains("metadata") &&
+                     row->extras.contains("v_pred") && row->extras.contains("ztsnr"));
                 if (classifier_current && parsed_kind &&
-                    row->extras.contains("lora_arch") && row->extras.contains("metadata") &&
-                    row->extras.contains("v_pred") && row->extras.contains("ztsnr")) {
+                    row->extras.contains("lora_arch") && flags_complete) {
+                    const auto flag = [&](const char* k) {
+                        const auto it2 = row->extras.find(k);
+                        return it2 != row->extras.end() && it2->second == "1";
+                    };
                     e->kind = *parsed_kind;
-                    e->sdxl_v_pred = row->extras.at("v_pred") == "1";
-                    e->sdxl_ztsnr = row->extras.at("ztsnr") == "1";
+                    e->sdxl_v_pred = flag("v_pred");
+                    e->sdxl_ztsnr = flag("ztsnr");
                     e->lora_arch = row->extras.at("lora_arch");
                     e->status = HashStatus::Ready;
                     cached_ready = true;

@@ -206,16 +206,26 @@ HostWarmer::MapAck HostWarmer::set_cache_map(std::uint64_t seq, int ttl_ms,
         weight_of_  = std::move(weight);
         map_unknown_.clear();   // a fresh map may name stems the registry has since learned
         if (set != map_set_) {
-            // Membership changed: say by how much, so a map whose SET churns
-            // on every send (which would re-open the rotation this guards
-            // against) is visible from the log rather than inferred.
+            // Membership changed: say by how much. The displaced marks are
+            // NOT cleared here. The first cut cleared them on any set change,
+            // and lactose showed why that is wrong: with K=5 the bot's fifth
+            // slot flips between two near-equal models ~200 times an hour
+            // (+1 -1 every send), every flip cleared the marks, and the pool
+            // rotated exactly as before -- 2,117 forecast evictions and
+            // 2,268 checkpoint reads in a day for 1,554 SDXL jobs. A mark
+            // now outlives the map: it is lifted only when the stem lands in
+            // the pool again (on_pool_insert) or a JOB evicts it
+            // (on_pool_evict), so forecast reads are bounded by the number of
+            // distinct stems the bot ever names, however often it re-orders
+            // or re-draws the boundary. Marks are never pruned by set
+            // membership: a stem that leaves and re-enters at the boundary
+            // is the flapping case itself.
             std::size_t added = 0, gone = 0;
             for (const auto& s : set)      if (!std::binary_search(map_set_.begin(), map_set_.end(), s)) ++added;
             for (const auto& s : map_set_) if (!std::binary_search(set.begin(), set.end(), s)) ++gone;
-            spdlog::info("[host-warm] map set changed: {} stem(s) (+{} -{}) — forecast-displaced list ({}) cleared",
+            spdlog::info("[host-warm] map set changed: {} stem(s) (+{} -{}) — {} forecast-displaced mark(s) kept",
                          set.size(), added, gone, map_displaced_.size());
             map_set_ = std::move(set);
-            map_displaced_.clear();
         }
     }
     pump();
@@ -732,6 +742,9 @@ void HostWarmer::on_pool_insert(const ContentKey& k) {
         // until the next frame. run_warm_'s own erase is then a no-op; its
         // bookkeeping (reads_done_, failed_) is untouched.
         inflight_.erase(k.ref.label);
+        // Resident again, by whatever route: a later forecast displacement
+        // re-marks it; nothing older than this insert should.
+        map_displaced_.erase(lower_stem(k.ref.label));
     }
     pump();
 }
@@ -762,7 +775,13 @@ void HostWarmer::on_pool_evict(const ContentKey& k, const ContentKey* incoming) 
                  incoming ? incoming->ref.label : "-",
                  inf != inflight_.end() ? inf->second.reason : "job");
     if (incoming == nullptr) return;
-    if (inf == inflight_.end() || inf->second.reason != "map") return;
+    if (inf == inflight_.end() || inf->second.reason != "map") {
+        // A JOB pushed it out. Restoring a wanted bag behind a job's own
+        // checkpoint is the honest churn the warmer exists for, bounded by
+        // job arrivals -- so a job eviction lifts any forecast mark.
+        map_displaced_.erase(victim);
+        return;
+    }
     if (vr == rank_of_.end()) return;             // not wanted: nothing to converge on
     if (map_displaced_.insert(victim).second)
         spdlog::info("[host-warm] '{}' displaced by forecast '{}' — not re-warmed by a "

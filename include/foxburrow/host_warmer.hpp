@@ -193,10 +193,12 @@ private:
     // then wanted back in... glucose read one 6.6 GiB checkpoint every ~10 s
     // for 13 minutes (79 reads, 26 distinct stems) while H3 sampled on the
     // same box at a third of sucrose's speed. A stem a forecast displaced is
-    // not re-warmed by a forecast until the map's SET of stems changes (a
-    // re-ORDER of the same set is not a change), or a job asks for it. Each
-    // stem is displaced at most once per set, so a saturated map converges
-    // on the best-ranked subset that fits and then reads nothing.
+    // not re-warmed by a forecast again: the mark outlives every re-order
+    // and re-draw of the map (lactose flipped its K=5 boundary ~200x/hour)
+    // and is lifted only when the stem lands in the pool again or a JOB
+    // evicts it. Forecast reads are therefore bounded by the number of
+    // distinct stems the bot ever names, and a saturated map converges on
+    // the best-ranked subset that fits and then reads nothing.
     std::unordered_set<std::string>                      map_displaced_;
     std::vector<std::string>                             map_set_;   // sorted lower-cased SDXL stems of the current map
     std::size_t reads_done_ = 0;

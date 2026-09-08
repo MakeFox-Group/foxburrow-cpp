@@ -888,6 +888,28 @@ public:
         for (auto& s : sinks) s->push_text(frame);
     }
 
+    // Re-send the FULL inventory snapshot (inventory + inventory_loras pages +
+    // inventory_done) to every status subscriber -- the same set a session
+    // gets right after `welcome`. Used when the registry settles, so a bot
+    // that connected before discovery or during a reclassification pass gets
+    // the whole catalogue in one message set instead of assembling it from
+    // per-model deltas at the burrow's classification rate.
+    std::size_t push_inventory_all(foxburrow::Dispatcher& dispatcher) {
+        void ws_push_inventory(WSSession& session, foxburrow::Dispatcher& dispatcher);
+        std::vector<std::shared_ptr<WSSession>> sinks;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto it = sessions_.begin(); it != sessions_.end(); ) {
+                auto sp = it->lock();
+                if (!sp) { it = sessions_.erase(it); continue; }
+                if (sp->subscribed_to("status")) sinks.push_back(sp);
+                ++it;
+            }
+        }
+        for (auto& s : sinks) ws_push_inventory(*s, dispatcher);
+        return sinks.size();
+    }
+
     // Track which session submitted which job (and the client's req_id),
     // so when the job completes we can deliver the result point-to-point
     // back to that specific session. HTTP-submitted jobs never register,
@@ -7222,15 +7244,14 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["path"] = ev.path;
         WSManager::get().broadcast({"status"}, f);
     });
-    bus.subscribe<ModelDiscovered>([](const ModelDiscovered& ev) {
-        nlohmann::json f;
-        f["type"]    = "model_discovered";
-        f["family"]  = ev.family;
-        f["subkind"] = ev.subkind;
-        f["label"]   = ev.label;
-        f["path"]    = ev.path;
-        WSManager::get().broadcast({"status"}, f);
-    });
+    // model_discovered is NOT broadcast per model any more. The bot ignores
+    // the frame (see the note on ModelReady below), and the LoRA tier landing
+    // published 35,796 of them into every session's outbound queue at once --
+    // which is exactly what tripped the per-session output budget on maltose
+    // at 20:39:44 and closed the bot's session mid-startup. The catalogue
+    // reaches the bot through the inventory snapshot (RegistryInventorySettled)
+    // and per-file inventory_delta frames instead.
+    bus.subscribe<ModelDiscovered>([](const ModelDiscovered&) {});
     bus.subscribe<ModelRemoved>([](const ModelRemoved& ev) {
         nlohmann::json f;
         f["type"]    = "model_removed";
@@ -7250,6 +7271,14 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     });
     bus.subscribe<ModelRenamed>([](const ModelRenamed& ev) {
         InventoryDeltaBroadcaster::get().on_renamed(ev.old_name, ev.new_name, ev.sha256, ev.is_lora);
+    });
+    // The catalogue settled (discovery walk done, or a hashing pass drained):
+    // hand every connected bot the whole thing at once. This is what makes
+    // "all LoRAs known at startup" true again now that the daemon listens
+    // before discovery finishes.
+    bus.subscribe<RegistryInventorySettled>([this](const RegistryInventorySettled& ev) {
+        const auto n = WSManager::get().push_inventory_all(dispatcher_);
+        spdlog::info("ws: full inventory re-pushed to {} session(s) after {}", n, ev.reason);
     });
     bus.subscribe<TransferDone>([](const TransferDone& ev) {
         nlohmann::json f;

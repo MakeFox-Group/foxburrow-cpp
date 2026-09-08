@@ -548,6 +548,17 @@ struct ModelReady {
     std::string path;
 };
 
+// THE REGISTRY HAS SETTLED: the discovery walk finished, or a hashing /
+// reclassification pass drained. The WS layer answers by re-pushing the FULL
+// inventory snapshot to every connected bot as one message set, instead of
+// the bot piecing 35,000 LoRAs together from per-model deltas at whatever
+// rate the burrow happens to classify them. The old serial startup never
+// needed this because a bot could not connect before discovery had finished;
+// the background scan made that ordering go away.
+struct RegistryInventorySettled {
+    std::string reason;     // "discovery" | "hashing"
+};
+
 // Published when a name owner moves and also owns its destination name.
 // A changed file version clears sha256 until verification. The WS layer uses
 // a LoRA re-key only while the old name is unowned and the Ready destination

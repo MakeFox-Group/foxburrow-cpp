@@ -1023,6 +1023,14 @@ void ModelRegistry::start() {
         // The guard above publishes completion on the way out, thrown or not;
         // from here a lookup miss is a REAL miss and the dispatcher goes back
         // to calling names unknown.
+        //
+        // Tell the WS layer the catalogue is whole so every connected bot gets
+        // the complete snapshot in one go. Cache-hit entries never publish
+        // ModelReady (that is a post-hash event), so without this a bot that
+        // connected during the walk would only ever learn the LoRA tier
+        // through a reconnect.
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(RegistryInventorySettled{"discovery"});
     });
 
     // Filesystem-watch on configured dirs. Live ModelDiscovered /
@@ -1888,6 +1896,11 @@ void ModelRegistry::report_hash_progress() {
         prog_running_ = false;
         hash_bulk_mode_.store(false, std::memory_order_relaxed);
         settled = true;
+        // A bulk hashing/reclassification pass just drained: everything it
+        // touched is Ready now. One full snapshot to every bot beats the
+        // thousands of per-model deltas they were assembling it from.
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(RegistryInventorySettled{"hashing"});
     }
     }   // progress_mu_ released
 

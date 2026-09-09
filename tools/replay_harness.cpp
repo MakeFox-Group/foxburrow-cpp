@@ -133,8 +133,9 @@ struct SimCard {
         // frag_drops. The INVARIANT is sum-consistency: the book granted,
         // so the ledger's free_total must have covered the ask.
         if (!fit) {
-            const bool sum_ok = led.free_total() + [&]{ std::uint64_t got=0;
-                for (const auto& x : exts) got += x.len; return got; }() >= e.ws;
+            std::uint64_t granted_here = 0;
+            for (const auto& x : exts) granted_here += x.len;
+            const bool sum_ok = led.free_total() + granted_here >= e.ws;
             if (!sum_ok && g_fail < 3)
                 std::fprintf(stderr,
                     "  [debug] %s/%s ws=%llu MiB free_total=%llu MiB "

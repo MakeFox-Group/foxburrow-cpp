@@ -503,20 +503,58 @@ bool reconstruct_lora(const WeightSource& lora, const std::string& stem,
         return finalize(at::kron(w1, w2), aor);
     }
 
-    // ---- GLora (new variant): D = (W @ a1 @ a2) + (b1 @ b2). 2-D only ----
+    // ---- GLora, both LyCORIS layouts. 2-D only ----
+    // NEW (a1 [in,r], a2 [r,in], b1 [out,r], b2 [r,in]):
+    //     D = (W @ a1) @ a2 + b1 @ b2
+    // OLD (a1 [r,in], a2 [in,r], b1 [r,in], b2 [out,r]) -- what lycoris.kohya
+    // "algo": "glora" writes today, and what ComfyUI's weight_adapter/glora.py
+    // calls old_glora:
+    //     D = (W @ a2) @ a1 + b2 @ b1
+    // Only the NEW form was implemented, so every module of an OLD-layout file
+    // hit at::mm(W [768x768], a1 [24x768]) and threw "mat1 and mat2 shapes
+    // cannot be multiplied" out of encode_prompts_only -- four of one user's
+    // jobs on 2026-09-08 with haiz-illustriousXL_v01_V1-CAME (rank 24). The
+    // layout is read off a1: its INPUT axis is the one matching W's, and the
+    // other is the rank. A file matching neither is skipped, not thrown on.
     if (has(stem + ".a1.weight") && has(stem + ".b1.weight")) {
         if (!is2d) return false;
         auto a1 = mat(stem + ".a1.weight").flatten(1);
         auto a2 = mat(stem + ".a2.weight").flatten(1);
         auto b1 = mat(stem + ".b1.weight").flatten(1);
         auto b2 = mat(stem + ".b2.weight").flatten(1);
+        const int64_t in_dim = target.size(1), out_dim = target.size(0);
+        const bool old_layout = a1.dim() == 2 && a1.size(1) == in_dim && a1.size(0) != in_dim;
+        const bool new_layout = a1.dim() == 2 && a1.size(0) == in_dim;
+        if (!old_layout && !new_layout) {
+            spdlog::warn("lora: {}: GLoRA a1 {}x{} matches neither layout for a {}x{} weight — module skipped",
+                         stem, a1.size(0), a1.size(1), out_dim, in_dim);
+            return false;
+        }
+        const int64_t rank = old_layout ? a1.size(0) : a2.size(0);
+        // Every factor must agree with the layout before any mm, so a malformed
+        // file degrades to a skipped module with a named reason, never a throw.
+        const bool shapes_ok = old_layout
+            ? (a2.size(0) == in_dim && a2.size(1) == rank &&
+               b1.size(0) == rank && b1.size(1) == in_dim &&
+               b2.size(0) == out_dim && b2.size(1) == rank)
+            : (a1.size(1) == rank && a2.size(1) == in_dim &&
+               b1.size(0) == out_dim && b1.size(1) == rank &&
+               b2.size(0) == rank && b2.size(1) == in_dim);
+        if (!shapes_ok) {
+            spdlog::warn("lora: {}: GLoRA factors disagree ({} layout: a1 {}x{} a2 {}x{} b1 {}x{} b2 {}x{} for a {}x{} weight) — module skipped",
+                         stem, old_layout ? "old" : "new",
+                         a1.size(0), a1.size(1), a2.size(0), a2.size(1),
+                         b1.size(0), b1.size(1), b2.size(0), b2.size(1), out_dim, in_dim);
+            return false;
+        }
         float aor = 1.0f;
         if (has(stem + ".alpha")) {
             float a = host_scalar(stem + ".alpha");
-            const float r = static_cast<float>(a2.size(0));
-            if (r > 0.0f) aor = a / r;
+            if (rank > 0) aor = a / static_cast<float>(rank);
         }
         auto Wf = target.to(torch::kFloat32);
+        if (old_layout)
+            return finalize(at::mm(at::mm(Wf, a2), a1) + at::mm(b2, b1), aor);
         return finalize(at::mm(at::mm(Wf, a1), a2) + at::mm(b1, b2), aor);
     }
 

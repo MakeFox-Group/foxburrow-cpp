@@ -2261,7 +2261,9 @@ void VmmSpace::abandon() noexcept {
 // accounting
 // ---------------------------------------------------------------------------
 
-std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner) {
+std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner,
+                                        std::string execution, std::size_t execution_limit) {
+    if (execution.empty()) throw std::logic_error("external allocation has no execution owner");
     if (!bytes || !initialised() || abandoned()) return 0;
     if (bytes > SIZE_MAX - (gran_ - 1))
         throw std::overflow_error("external allocation size overflow");
@@ -2273,10 +2275,18 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner) {
         const auto ceiling = budget();
         const auto external = external_bytes_.load(std::memory_order_relaxed);
         if (charge > ceiling || external > ceiling - charge) return 0;
+        std::size_t execution_bytes = 0;
+        for (const auto& [held_id, held] : external_allocations_) {
+            (void)held_id;
+            if (held.execution == execution) execution_bytes += held.bytes;
+        }
+        // Each external allocation consumes its already-admitted execution
+        // envelope. Concurrent callbacks cannot spend that envelope twice.
+        if (charge > execution_limit || execution_bytes > execution_limit - charge) return 0;
         if (next_external_id_ == UINT64_MAX)
             throw std::overflow_error("external allocation identity exhausted");
         id = ++next_external_id_;
-        external_allocations_.emplace(id, ExternalAllocation{id, charge, std::move(owner)});
+        external_allocations_.emplace(id, ExternalAllocation{id, charge, std::move(owner), std::move(execution)});
         external_bytes_.store(external + charge, std::memory_order_relaxed);
     }
     // Publishing the debit FIRST prevents a parallel VMM commit from taking
@@ -2317,6 +2327,19 @@ void VmmSpace::release_external(std::uint64_t id) noexcept {
     if (found == external_allocations_.end()) return;
     external_bytes_.fetch_sub(found->second.bytes, std::memory_order_relaxed);
     external_allocations_.erase(found);
+}
+
+VmmSpace::ExecutionCapacity VmmSpace::execution_capacity() const {
+    std::lock_guard lock(mu_);
+    ExecutionCapacity result;
+    const auto physical = budget();
+    result.ceiling = physical - std::min(physical, failed_release_bytes_.load(std::memory_order_relaxed));
+    result.external.reserve(external_allocations_.size());
+    for (const auto& [id, allocation] : external_allocations_) {
+        (void)id;
+        result.external.push_back(allocation);
+    }
+    return result;
 }
 
 std::vector<VmmSpace::ExternalAllocation> VmmSpace::external_allocations() const {

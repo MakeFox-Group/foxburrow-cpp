@@ -20,6 +20,7 @@
 #pragma once
 
 #include "foxburrow/residency.hpp"
+#include "foxburrow/vmm_space.hpp"
 #include "foxburrow/cpu_meter.hpp"
 #include "foxburrow/model_family.hpp"   // card_accepts_family
 #include <shared_mutex>
@@ -207,6 +208,7 @@ public:
     bool try_claim_stage(const Stage& stage, const std::string& family, std::string& reason);
     void release_stage_claim(const std::string& stage);
     bool resize_stage_claim(const std::string& stage, std::size_t bytes);
+    [[nodiscard]] std::size_t stage_external_capacity(const std::string& stage) const;
     [[nodiscard]] bool stage_claimed(const std::string& stage) const;
     [[nodiscard]] std::size_t stage_claim_headroom() const;
     [[nodiscard]] std::vector<std::string> active_stage_jobs() const;
@@ -627,7 +629,7 @@ private:
     std::atomic<bool> last_video_streamed_{false};  // see note_video_streamed — a streamed DiT leaves nothing to hold the card for
     mutable std::mutex stage_claim_mu_;
     struct StageClaim {
-        std::string job, family, model;
+        std::string stage, job, family, model;
         std::size_t bytes = 0;
         // Only exact resident payloads earn sharing credit. Unresolved and
         // differently represented copies remain charged independently.
@@ -635,7 +637,8 @@ private:
         std::shared_ptr<TenancyPins> resident_hold;
     };
     std::unordered_map<std::string, StageClaim> stage_claims_;
-    std::size_t claimed_bytes_locked(const StageClaim* candidate = nullptr,
+    std::size_t claimed_bytes_locked(const fb::VmmSpace::ExecutionCapacity& capacity,
+                                     const StageClaim* candidate = nullptr,
                                      std::string_view replacing = {}) const;
     std::map<std::string, int> max_parallel_;
     std::string         uuid_;

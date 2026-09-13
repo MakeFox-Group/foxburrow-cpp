@@ -246,8 +246,15 @@ public:
         std::uint64_t id;
         std::size_t bytes;
         std::string owner;
+        std::string execution;
     };
-    std::uint64_t claim_external(std::size_t bytes, std::string owner);
+    struct ExecutionCapacity {
+        std::size_t ceiling = 0; // physical budget less unreleased driver handles
+        std::vector<ExternalAllocation> external;
+    };
+    [[nodiscard]] ExecutionCapacity execution_capacity() const;
+    std::uint64_t claim_external(std::size_t bytes, std::string owner,
+                                 std::string execution, std::size_t execution_limit);
     void release_external(std::uint64_t id) noexcept;
     [[nodiscard]] std::vector<ExternalAllocation> external_allocations() const;
     [[nodiscard]] std::size_t failed_release_bytes() const noexcept {

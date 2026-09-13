@@ -6082,6 +6082,7 @@ void handle_one_request(
                         for (const auto& allocation : a->external_allocations())
                             j["external_allocations"].push_back({
                                 {"id", allocation.id}, {"owner", allocation.owner},
+                                {"stage_id", allocation.execution},
                                 {"bytes", allocation.bytes}});
                         // P6 step c endpoint: under the ledger map source the
                         // slot view IS the map's named weight extents; the

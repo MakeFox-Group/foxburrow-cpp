@@ -90,10 +90,9 @@ now rejects a malformed storage declaration instead of falling through and
 assembling a block with incompatible lifetimes. Completion failure explicitly
 fails the owning stage while keeping its resources charged.
 
-This entire batch is UNBUILT and UNTESTED. Remaining integration includes
-consuming external charges from their owning stage envelopes (currently the
-ceiling can count them twice), full library workspace ownership and exact
-resource alternatives. No real workload has run on this
+This entire batch is UNBUILT and UNTESTED. Full library workspace ownership
+and exact resource alternatives remain incomplete. External stage-envelope
+consumption is implemented in the later source batch below. No real workload has run on this
 source and the failed 60/278 baseline remains the acceptance evidence.
 
 The watchdog now collects driver memory telemetry without trimming, changing
@@ -143,6 +142,19 @@ UNBUILT and UNTESTED. Whole-checkpoint host reservation estimates still need
 to be replaced with selected preparation peak claims; other model families
 still need this preparation path. CPU LoRA baking still constructs whole
 component variants and needs finer sharing of unchanged allocations.
+
+External surface charges now name their immutable stage identity. The physical
+ledger enforces each stage's external-byte limit while publishing the charge;
+parallel callbacks cannot exceed that limit through separate prechecks.
+Admission reads the physical ceiling and external owners in one snapshot and
+counts those bytes inside the active stage's private envelope. If its stage
+has completed, the same surviving charge counts independently until cleanup
+proves release. This removes the former double subtraction of active external
+storage without refunding deferred or failed releases. The /vram records expose
+the stage identity. This integration is UNBUILT and UNTESTED. Generic VMM spans,
+persistent intermediates, graphs and library workspaces still need consumption
+and lifetime integration with execution commitments; this external slice does
+not establish full stage fit.
 
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external

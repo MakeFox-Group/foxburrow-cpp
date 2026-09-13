@@ -3836,6 +3836,16 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
     return available > immovable ? available - immovable : 0;
 }
 
+VmmSpace::ExecutionCapacity Arena::execution_capacity() const {
+    if (!carved()) return {};
+    std::lock_guard lock(mu_);
+    auto result = space_.execution_capacity();
+    for (const auto& slot : slots_)
+        if (slot.occupied() && slot.policy_pins() > 0)
+            result.ceiling -= std::min(result.ceiling, slot.capacity());
+    return result;
+}
+
 Arena::Feasibility Arena::can_fit(std::size_t bytes) const {
     Feasibility f;
     if (!carved()) return f;

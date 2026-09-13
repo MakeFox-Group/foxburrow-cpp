@@ -1208,10 +1208,12 @@ public:
             throw std::overflow_error("external allocation size overflow");
         return (bytes + quantum - 1) & ~(quantum - 1);
     }
-    std::uint64_t claim_external(std::size_t bytes, std::string owner) {
+    [[nodiscard]] VmmSpace::ExecutionCapacity execution_capacity() const;
+    std::uint64_t claim_external(std::size_t bytes, std::string owner,
+                                 std::string execution, std::size_t execution_limit) {
         if (failed_completion()) return 0;
         sweep_slot_fences();
-        return space_.claim_external(bytes, std::move(owner));
+        return space_.claim_external(bytes, std::move(owner), std::move(execution), execution_limit);
     }
     void defer_release(VmmSpace::DeferredRelease* owned) noexcept { space_.defer_release(owned); }
     void settle_deferred_releases() noexcept { space_.settle_deferred_releases(); }

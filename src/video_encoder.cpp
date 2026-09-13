@@ -31,6 +31,8 @@
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] nvenc_max_sessions (INI, not env)
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/gpu.hpp"
+#include "foxburrow/gpus.hpp"
 
 #include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -419,7 +421,10 @@ public:
         if (!driver_claim) throw std::runtime_error("NVENC allocation overlaps graph capture");
         const auto bytes = arena_->external_allocation_size(layout.bytes);
         auto owner = fb::current_alloc_owner().name;
-        charge_ = arena_->claim_external(bytes, owner + ":nvenc-input");
+        const auto* execution = current_stage_ctx();
+        if (!execution) throw std::logic_error("NVENC input allocation requires a GPU stage");
+        const auto limit = Gpus::instance().card(device).stage_external_capacity(execution->stage);
+        charge_ = arena_->claim_external(bytes, owner + ":nvenc-input", execution->stage, limit);
         if (!charge_) throw std::runtime_error("NVENC input surface exceeds available physical capacity");
         const auto result = driver_api().MemAlloc(&ptr_, bytes);
         if (result != CUDA_SUCCESS) {

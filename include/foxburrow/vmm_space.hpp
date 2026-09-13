@@ -141,7 +141,7 @@ public:
     // would destroy peers to drain the very lanes whose events will lift it.
     // All four terminals use fenced_idle_now_ (round-9 audit).
     enum class Reason : std::uint8_t { none, budget, driver_shortfall, map_failed,
-                                       peer_busy, capture_gated, claim_cap,
+                                       capture_gated,
                                        va_exhausted, poisoned, fence_blocked };
     static const char* reason_name(Reason r) noexcept;
 
@@ -319,47 +319,6 @@ public:
                    hw, p, std::memory_order_relaxed, std::memory_order_relaxed))
             ;   // a failed CAS reloads hw; the loop exits as soon as p <= hw
     }
-    // THERE IS NO REFUSE HOOK. d4b73ac had one and it was a strict ratchet
-    // with no return path. The category error: a GRANT at holding P proves
-    // capacity >= P, hence deficit <= budget_ - P — an UPPER bound, which is
-    // what a cap is. A REFUSAL at holding P proves capacity < P + gran_, hence
-    // deficit > budget_ - P - gran_ — a LOWER bound. It fed the lower bound
-    // into the upper-bound cap.
-    //
-    // Why that could only climb, algebraically. NOTE FOR THE READER: this
-    // paragraph is a HISTORICAL derivation. squeeze_floor() and floor_cap()
-    // named below no longer exist — the learned floor they belonged to is
-    // deleted, and set_budget_squeeze() now clamps only at a flat
-    // kDriverRescueBytes reserve. It is kept because it is the proof that a
-    // refusal-fed cap can have no fixed point, and that argument must not be
-    // rediscovered the hard way a fourth time. At the failing MemCreate the
-    // ask has ALREADY been admitted by the ledger in Phase A:
-    //     committed + in_flight + pool + stash + need_new <= budget_ - squeeze_
-    // and set_budget_squeeze clamps squeeze_ >= squeeze_floor(). physical_bytes_
-    // counts only what was actually created, so at the refusal
-    //     budget_ - physical  >=  floor + U,   U = need_new - created_so_far
-    // with U >= gran_ always (the granule that just failed). Storing physical as
-    // the high water therefore RAISED floor_cap() = budget_ - hw by U on every
-    // refusal; the watchdog copied the cap into the floor; the higher floor
-    // lowered the ledger ceiling; the next refusal recorded a deeper deficit.
-    // A running maximum with a strictly positive increment has no fixed point
-    // below the budget_/4 clamp — and once floor F is enforced,
-    // physical <= budget_ - F <= hw, so a GRANT can never re-raise hw either.
-    // The floor's own action destroyed the only evidence that could tighten it.
-    //
-    // MEASURED, maltose 5.9 h: `granted` fell monotonically on every card —
-    // dev=7 11222 -> 10436, dev=0 11360 -> 10686 — in steps of 2, 4, 18, 20,
-    // 42 MiB, i.e. the distribution of U, not the ladder's 256 MiB release and
-    // not the AIMD's 128 MiB step. The cap climbed 51-64 MiB/h, reaching the
-    // budget_/4 clamp (the original 25%-confiscation catastrophe) in 32-54 h.
-    // Against that, what the driver actually granted at its deepest fill:
-    // dev=0 11360 of 11360, dev=1 11360 of 11360, dev=7 11222 of 11222,
-    // glucose dev=0 31054 of 31058. TRUE PERMANENT DEFICIT 0-112 MiB. Every
-    // one of those descents was the floor measuring its own shadow.
-    //
-    // A refusal is now recorded by the ladder's own log lines and nothing else.
-    // It has no control authority anywhere.
-
     // ---- allocation -------------------------------------------------------
 
     struct AllocResult {
@@ -655,22 +614,7 @@ public:
         std::int64_t last_shortfall_ms = 0;  // steady-clock ms of last driver attack
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
-        std::size_t stash             = 0;   // ALL callers' private trim stashes
-        // Bytes a harvest or a trim has DEBITED from committed_bytes_ but not
-        // yet handed to the driver — claimed under mu_, disposed of in an
-        // unlocked loop that runs one cuMemUnmap per granule.
-        //
-        // EXPORTED BECAUSE THE ARENA'S MIRRORS SPEND AGAINST IT AND COULD NOT
-        // SEE IT. servable_now() reads the member directly, being inside the
-        // class; every arena-side sum structurally could not, because there was
-        // no field. That was survivable while the largest transient hole was
-        // one harvest's want_g — hundreds of MiB — and stopped being so when
-        // the budget rung went span_atomic: Tier B can now claim a whole
-        // vacated slot (4898 MiB, ~50 ms of unmap loop) in one go, during which
-        // committed has already fallen and pool/stash have not yet risen.
-        // plan_fill's refill-in-place test reads `held` short by that much,
-        // decides a fresh carve is affordable, and turns a zero-copy refill
-        // into carve -> refuse -> hard reap -> LRU evict.
+        // Physical handles claimed by a harvest, awaiting unmap/disposition.
         std::size_t harvest_inflight  = 0;
         // Driver-held physical, from the ONE place it can be true: +gran on
         // every successful MemCreate, -gran on every MemRelease. Includes
@@ -883,167 +827,18 @@ private:
     // level up, in the frontier instead of the free list.
     std::size_t contract_band_locked_in_chunk_(Band band, std::size_t chunk_index,
                                                std::size_t want) noexcept;
-    // Harvest up to `granules` idle (mapped, ref==0, unpinned, unquarantined,
-    // per-granule) granules, COLDEST-PLACED FIRST: mark them unmapped and hand
-    // back their (va, handle) pairs for the CALLER to cuMemUnmap outside mu_.
-    // The in-alloc self-trim rung (2.5.d "trim own pool"), trim() and
-    // yield_to_driver().
-    //
-    // [ex_lo, ex_hi) is a half-open VA range the scan SKIPS; pass 0,0 for no
-    // exclusion. It exists for exactly one caller: alloc()'s budget rung,
-    // which harvests while holding its OWN retry window pinned by
-    // unwind_locked(keep_va=true). If the harvest takes those granules the
-    // retry re-classifies them as unmapped, need_commit GROWS, and the stash
-    // sized from the previous need_commit no longer covers it — the "refused
-    // 76 MiB over, forever" shape, which the rung's since-deleted 256 MiB
-    // pooled margin used to paper over. With the margin gone this exclusion is
-    // the ONLY thing keeping need_commit stable across the retry: DO NOT
-    // WEAKEN IT.
-    //
-    // WHY IT IS STILL NEEDED NOW THAT SELECTION IS POSITIONAL. The original
-    // argument was about age: unwind_locked drops refs but deliberately does
-    // NOT restamp gr.lru (only release_span does, at the "gr.lru =
-    // ++lru_clock_" line), so the caller's own just-unwound granules carry the
-    // OLDEST stamps on the card and a global oldest-first scan ate them first.
-    // That mechanism is gone — the scan is ordered by distance from the band's
-    // frontier now, and the caller's window, freshly taken from the band's
-    // PACKED end, sorts near the back. The exclusion is therefore no longer the
-    // difference between working and not on the common path, and that is
-    // exactly why it must not be deleted as redundant: nothing places the
-    // window, a partially-mapped mosaic can put it anywhere, and pass 2 takes
-    // address-preferred. It costs one range test per granule to be certain.
-    //
-    // Measured on maltose 2026-08-28 (boot 21:14, 82,177 rung entries in
-    // 124 min): "dev=4 budget self-trim: 177 granule(s) harvested for a 87 MiB
-    // ask — 38 released, 11 stashed, 128 pooled" — an 87 MiB ask is 44 granules
-    // of which only 11 needed commit, i.e. 33 were already mapped and
-    // ref-dropped by the unwind. Excluding the window makes need_commit stable
-    // across the retry, which makes need_new provably 0 whenever the stash
-    // covered, which is what makes trim -> stash -> retry a ONE-round
-    // operation.
-    //
-    // BAND-SCOPED (the doctrine, enforced on the reclaim side). Candidates come
-    // from `band` only, so a transient commit can no longer fund itself out of
-    // the backing under a vacated weight slot — which is the 2026-09-02
-    // incident in one sentence. `cross_band` opens the ONE permitted exception;
-    // see harvest_peer_locked_.
-    //
-    // ORDERED BY LOCALITY, THEN AGE. Global LRU alone took victims from the
-    // MIDDLE of the working set, which is precisely what turns a contiguous
-    // mapped run into confetti: the coldest granule on the card is as likely to
-    // sit between two live spans as anywhere else, and unmapping it mints a
-    // hole that only a later commit can fill. Distance from the band's own
-    // frontier, ASCENDING, takes from the cold tail where removal creates the
-    // least new fragmentation.
-    //
-    // WHICH END IS THE TAIL IS DERIVED, not asserted: va_take_locked_ gives
-    // durable the LOW edge of the lowest fitting block and workspace the HIGH
-    // edge of the highest, so each band packs against its own base and its
-    // frontier runs away from the packed region. The cold tail is therefore the
-    // region NEAREST the frontier, in both bands. Ordering by distance
-    // DESCENDING — which is what shipped first — takes from the packed heart
-    // instead, i.e. it does the exact opposite of what this ordering is for.
-    //
-    // gr.lru breaks ties, and on this fleet it almost never runs: dist is a byte
-    // offset, so two candidates tie only across CHUNKS, and every host reports
-    // "VA in 1 chunk(s)". Position alone decides in practice. That is the
-    // intended trade (shrinking a band inward from its cold edge is the
-    // minimal-fragmentation choice), not an accident — but it is NOT "age still
-    // decides", and Stats::committed_idle is not an LRU set.
-    //
-    // VACANT SPANS LAST — CARD-WIDE, which is what `tiers` exists for. A
-    // granule under a vacated weight slot is harvested only after every
-    // granule backing nothing at all has been taken, and "every" means BOTH
-    // bands': the rungs drain Tier A here, then Tier A across the peer
-    // escape, and only then open either band's Tier B. One combined call per
-    // band got that ordering wrong — the asking band's vacancies were
-    // condemned while the peer held gigabytes of disposable idle (on a video
-    // host that is a warm DiT slot dying for the sake of idle SDXL scratch,
-    // the exact inversion of video-first). Taking 2 MiB out of a 4898 MiB
-    // vacant slot returns 2 MiB and condemns 4898 MiB to a cold PCIe reload,
-    // because it makes reclaim_span's all-or-nothing Pass 1 fail — the
-    // zero-driver-call vacant-reclaim fast path becomes a coin flip.
-    //
-    // `span_atomic` DECIDES WHETHER TIER B MAY THEN OVERSHOOT `granules` TO TAKE
-    // THAT SPAN WHOLE, and the answer is a property of the CALLER'S DISPOSITION,
-    // not of the harvest:
-    //
-    //   true  — the surplus is RETAINED as reusable backing (the budget rung
-    //           pools it). The vacancy dies either way once a single granule
-    //           leaves, so harvesting all 4898 MiB instead of the 6 MiB asked
-    //           turns a condemned slot into remap fuel that lets following asks
-    //           skip the rung entirely. This is the case the whole-span rule was
-    //           written for.
-    //   false — the surplus is handed BACK TO THE DRIVER (MemRelease). Whole-span
-    //           taking is then a pure driver-call amplifier: a 256 MiB fence
-    //           deficit issues 2,449 MemUnmap + 2,449 MemRelease under the shared
-    //           driver lock and buys ~4,898 MemCreate+MemMap later to re-fill,
-    //           which is the amplification this design exists to remove. It also
-    //           blows through trim()'s min_retain by a whole slot. Condemning the
-    //           slot is unavoidable at this tier either way; paying 19x the
-    //           driver calls for it is not.
-    //
-    // Do NOT set it from "how strict this caller feels". Set it from whether the
-    // bytes past the ask stay ours.
-    //
-    // `tiers` scopes the call to one tier or both. The alloc() rungs pass
-    // kTierA then kTierB in separate calls so the peer escape can be consulted
-    // BETWEEN them (own-A -> peer-A -> own-B -> peer-B: vacancies genuinely
-    // last, card-wide). trim() and yield_to_driver() pass kTierBoth: their
-    // ordering is lifetime-first (disposable workspace before durable), and a
-    // workspace vacancy — the one geometry kTierBoth could mis-order — does
-    // not exist (only durable slots are ever idle_span'd).
+    // Claim no more than the requested granules, excluding refs, pins,
+    // quarantine and unresolved fences. Allocation visits free backing on
+    // both bands before vacant spans; trim/yield visit workspace first.
+    // Donors remain draining until their unmap has actually completed.
     enum TierMask : std::uint8_t { kTierA = 1u, kTierB = 2u, kTierBoth = 3u };
     std::size_t harvest_idle_locked_(
-        std::size_t granules, Band band,
-        std::uintptr_t ex_lo, std::uintptr_t ex_hi, bool span_atomic,
-        TierMask tiers,
+        std::size_t granules, Band band, TierMask tiers,
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
-
-    // THE ONE PERMITTED CROSSING, and it is counted. When a band's own idle is
-    // exhausted, refusing an accepted job while gigabytes of idle granules sit
-    // on the card would be worse than the doctrine's letter — that is the exact
-    // failure the self-trim rung exists to prevent ("without this rung the
-    // space refused a 1739 MiB ask while holding 24 GiB idle"), and confining
-    // the escape to the driver-shortfall rung would reintroduce it on the
-    // budget rung for the tiled-VAE decode this work exists to fix.
-    //
-    // What the crossing may take is narrow, and the narrowness is the point:
-    // peer granules that back NOTHING (free-list backing), and peer VACANT
-    // spans — never a live span's backing. So a transient can still never
-    // take backing from under a resident model; it can only be handed
-    // already-dead units.
-    //
-    // TIER A TAKES ARE PER-GRANULE, and saying otherwise ("never
-    // granule-scattered") named a guarantee no guard here provides. What
-    // bounds them is the same distance ordering the in-band harvest uses: they
-    // come off the PEER's cold tail, ascending from its frontier, and they back
-    // nothing at all. The whole-or-nothing rule is Tier B's, about vacancies —
-    // and it binds the ATOMIC caller only: a span_atomic caller takes a fully
-    // takeable vacancy whole or not at all, while a non-atomic caller (the
-    // driver rung) legally stops at its ask, taking a vacancy IN PART. An
-    // earlier version of this comment said "never a partial vacancy"; that is
-    // the atomic case's rule, not the crossing's.
-    //
-    // `span_atomic` carries the caller's disposition through unchanged; see
-    // harvest_idle_locked_. It is NOT a strictness knob. `tiers` likewise:
-    // the rungs consult peer Tier A BEFORE their own Tier B, so a reclaimable
-    // slot is never condemned while dead granules remain anywhere on the card.
-    //
-    // [ex_lo, ex_hi) is the caller's own pinned retry window, forwarded so the
-    // crossing honours it too. It is provably dormant today — a kept span stays
-    // in live_spans_, so its VA never reaches a free list, so
-    // contract_band_locked_in_chunk_'s whole-granule-inside-a-free-block test
-    // can never retreat a frontier across it, so band_of_locked_ still answers
-    // the ASKING band and neither the peer's in_band nor its in_gap arm can
-    // select it. That is three steps of reasoning standing between the "DO NOT
-    // WEAKEN IT" contract above and a `0, 0` at the call site; forwarding the
-    // range costs one range test per candidate and removes all three.
+    // Same selection on the peer band, counting allocation crossings.
     std::size_t harvest_peer_locked_(
-        std::size_t granules, Band asking,
-        std::uintptr_t ex_lo, std::uintptr_t ex_hi, bool span_atomic,
-        TierMask tiers,
+        std::size_t granules, Band asking, TierMask tiers,
         std::vector<std::pair<std::uintptr_t,
                               CUmemGenericAllocationHandle>>& out) noexcept;
 
@@ -1091,57 +886,9 @@ private:
     mutable std::shared_mutex drv_gate_;
 
     mutable std::mutex        mu_;
-    std::condition_variable   commit_cv_;   // waiters on COMMITTING granules / capture gate
-    // Idle-wait channel, SEPARATE from commit_cv_ on purpose: release_span,
-    // idle_span and lift_vacate_fence bump idle_epoch_ and notify idle_cv_
-    // ONLY when a granule truly went ref-free or harvestable, so a waiter
-    // cannot be burned down by commit/unwind notify traffic.
-    //
-    // NO WAITER EXISTS TODAY. The ladder's bounded idle-wait that consumed
-    // this channel was deleted under owner ruling R1 (no waiting after
-    // acceptance) in favour of reclaim_now; nothing calls wait/wait_for on
-    // idle_cv_ and nothing reads idle_epoch_. The three notify sites are
-    // no-ops with a constant cost, kept so a future waiter (if R1 is ever
-    // relaxed) sees every lift. Both guarded by mu_.
-    std::condition_variable   idle_cv_;
-    std::uint64_t             idle_epoch_ = 0;
-    // Total bytes currently held in ALL in-flight callers' private stashes.
-    // A stash is call-local (invisible to peers by design — that is its
-    // fairness guarantee), but the bytes are real driver memory already
-    // subtracted from committed_bytes_ by the harvest, so every budget
-    // check must count the AGGREGATE or two concurrent stash-holding
-    // callers can push true driver-held past eff_budget (audit HIGH on
-    // 2f5d3b5). Atomic: read without mu_ in the checks, adjusted at every
-    // stash push/pop/drain.
-    std::atomic<std::size_t>  stash_outstanding_{0};
-    // Bytes whose physical handles were taken OUT of committed_bytes_ or pool_
-    // under mu_ but whose cuMemUnmap/cuMemRelease has not run yet: THE DRIVER
-    // STILL HOLDS THEM. harvest_idle_locked_, both trim passes and raid_pool all
-    // move the ledger under the lock and drive the driver outside it, and for
-    // that window a peer's budget check saw bytes as free that nobody had given
-    // back. The peer passes admission, its cuMemCreate fails, it takes the
-    // driver rung and the AIMD raises the squeeze by 128 MiB — that squeeze
-    // giveaway is the measurable harm.
-    //
-    // DECREMENTED PER VICTIM, AT THE MOMENT OF DISPOSITION — never in a batch
-    // after the loop. A batch decrement DOUBLE-COUNTS every victim that lands in
-    // the stash or the pool, because stash_put/pool_.push_back bump counters
-    // that are already terms in the admission sum; the over-count then peaks at
-    // victims.size()*gran_ exactly when true in-flight is zero. At the victim
-    // counts this file's own comments record (644 stashed; 177 granules) that
-    // would be 0.35-1.29 GiB of phantom charge visible to every peer for the
-    // 16-45 ms the unmap loop runs — tipping peers into budget_short and paying
-    // a full harvest each, which is the driver-call storm 098f5c8/e0e9ae1 exist
-    // to kill.
-    //
-    // NOT physical_bytes_ instead: that misses a peer's not-yet-created Phase-B
-    // granules (which in_flight_bytes_ covers), and physical + in_flight
-    // double-counts every Phase-B granule already created — reintroducing the
-    // same phantom magnitude. The per-victim counter is the only exact form.
-    //
-    // Atomic: read WITHOUT mu_ in the admission check, exactly like
-    // stash_outstanding_. Zeroed by abandon(), which writes the tables off.
-    std::atomic<std::size_t>  harvest_inflight_{0};
+    // Every transaction owns its handles and fresh reservations through
+    // in_flight_bytes_. Donor handles stay charged separately until unmap.
+    std::atomic<std::size_t> harvest_inflight_{0};
     // See Stats::physical. Adjusted ONLY beside the driver calls themselves.
     std::atomic<std::size_t>  physical_bytes_{0};
     // High water of physical_bytes_ across cuMemCreate GRANTS. Monotone; see
@@ -1451,7 +1198,7 @@ private:
     static std::atomic<int>  g_capture_gate;      // process-wide depth
     static std::atomic<int>  g_cumem_active;      // live DriverClaims, process-wide
                                                   // (observability; nothing waits on it)
-    static std::mutex        g_capture_mu;        // pairs with commit_cv_ waits
+    static std::mutex        g_capture_mu;
     static std::condition_variable g_capture_cv;
 };
 

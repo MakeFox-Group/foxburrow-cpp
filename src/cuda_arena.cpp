@@ -1001,7 +1001,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // prevent. alloc()'s own budget check has counted it since the
             // stash retrofit; this mirror could not, until the term was
             // exported.
-            if (sst.committed + sst.pool_held + sst.in_flight + sst.stash +
+            if (sst.committed + sst.pool_held + sst.in_flight +
                     sst.harvest_inflight + want > eff)
                 idx = slot_index_at_(key, lru_base);
         }

@@ -38,6 +38,8 @@
 #include "foxburrow/vmm_space.hpp"
 
 #include <cuda_runtime.h>
+#include <boost/property_tree/ini_parser.hpp>
+#include <sstream>
 
 #include <algorithm>
 #include <atomic>
@@ -373,6 +375,7 @@ bool case1(int dev) {
     std::vector<std::thread> ts;
     for (int t = 0; t < kThreads; ++t) {
         ts.emplace_back([&, t] {
+            if (cudaSetDevice(dev) != cudaSuccess) { failed.store(true); return; }
             std::uint64_t seed = 0x9E3779B9u * (t + 1);
             auto rnd = [&] { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
             std::vector<fb::Span> live;
@@ -712,59 +715,12 @@ bool case10(int dev) {
     check(r3.fail == fb::VmmSpace::Fail::poisoned &&
           r3.reason == fb::VmmSpace::Reason::poisoned,
           "alloc poisoned (typed) after abandon");
-    check(sp.release_span(*r.span) || true, "free after abandon answers handled-dead");
+    check(sp.release_span(*r.span), "free after abandon answers handled-dead");
     return true;
 }
 
-// case 3d: THE SEGREGATION CONTRACT — a vacated DURABLE span survives a
-// saturating WORKSPACE storm, and reclaim_span then still succeeds with zero
-// driver calls.
-//
-// This is the 2026-09-02 maltose incident as an assertion. There, transient
-// churn harvested granules out from under a vacated weight slot for hours; the
-// 4898 MiB re-carve then found 3811 MiB contiguous beside 5202 MiB of idle,
-// and paid ~5.2 GiB of unmap/remap to be served. Case 3v asserts the OPPOSITE
-// outcome deliberately (pressure steals the backing) — and its storm is
-// CROSS-BAND too (workspace pressure against a durable vacancy; its own
-// comment says so — this header's first cut claimed "the storm there is the
-// same band", which was false when written). The real difference is
-// saturation: 3v holds everything until refusal, so its escape MUST take the
-// vacancy, and 3v asserts that take happens, lands WHOLE, and is counted.
-// Here the card keeps room, so the assertion inverts: the vacancy must
-// survive the storm, or leave entire — never in part.
-//
-// What the storm may NOT do is take part of the slot. The cross-band escape
-// exists and is allowed to take a vacancy WHOLE when nothing else is left —
-// that is the deliberate, counted exception — so this case asserts the two
-// legal outcomes and rejects the illegal one: either the vacancy is untouched
-// and reclaims for zero driver calls, or it was taken entire. A partially
-// harvested vacancy is the failure.
-//
-// "WHOLE" NOW MEANS THE SPAN, not "every granule that survived the filters",
-// and that is what makes this dichotomy a legitimate gate rather than an
-// over-strict one. harvest_idle_locked_ marks a vacancy the moment ANY of its
-// granules fails a filter — `condemned` when the granule would fail
-// reclaim_span regardless (not mapped / quarantined), `filtered` when it is
-// merely protected (a live neighbour's refs on a shared boundary granule,
-// pins, or the caller's exclusion window) — and a marked vacancy is never
-// taken atomically, so the middle state this case rejects cannot be produced
-// by a legal ATOMIC path (a non-atomic caller's stop-at-ask take is case 14's
-// subject, and this case's saturating storm re-enters the rung until the
-// vacancy is gone anyway). This case cannot reach the marked state either way
-// (its vacancy is granule-aligned with no live neighbour and sits in the band
-// the storm is NOT allocating from), but the invariant the assertion names is
-// the invariant the code enforces.
-//
-// THE STORM MUST ACTUALLY REACH THE RUNG, and the first cut of this case did
-// not. It was a 50/50 alloc/release random walk of <=1 MiB spans against a 2 GiB
-// budget, deliberately leaving the card room "so the storm never has to reach
-// across the bands" — so its live set peaked in the low hundreds of MiB, alloc()
-// never entered the budget rung, harvest_idle_locked_ was never called, and both
-// assertions held because NOTHING EVER TRIED TO TAKE ANYTHING. It would have
-// passed with the band filter deleted outright, and it would have passed on the
-// pre-change binary. A gate that cannot fail is not a gate. Two phases now: a
-// churn phase to build a realistic fragmented workspace mosaic, then a
-// SATURATION phase that allocates until refusal, which is what forces the rung.
+// case 3d: workspace pressure preserves active durable ownership, and
+// any harvested vacancy must lose its all-or-nothing reuse credit.
 bool case3d(int dev) {
     std::printf("case 3d: band segregation — a durable vacancy survives a "
                 "saturating workspace storm\n");
@@ -821,16 +777,9 @@ bool case3d(int dev) {
           "the storm drove the budget rung (" +
               std::to_string(st_mid.rung_entries - st0.rung_entries) +
               " entries) — the band filter was actually consulted");
-    // (b) THE TWO LEGAL OUTCOMES, AND ONLY THOSE. Untouched, or taken entire.
-    //     Anything between is the 2026-09-02 incident: a vacancy whose backing
-    //     is confetti while its bytes are still advertised as a contiguous run.
-    const bool untouched   = (st_mid.committed_durable == vac_backing);
-    const bool taken_whole = (st_mid.committed_durable == 0);
-    check(untouched || taken_whole,
-          "the vacancy was left alone or taken WHOLE, never in part (" +
-              std::to_string(st_mid.committed_durable >> 20) + " of " +
-              std::to_string(vac_backing >> 20) + "MiB still backed, xband=" +
-              std::to_string(st_mid.cross_band_takes) + ")");
+    const bool untouched = st_mid.committed_durable == vac_backing;
+    check(st_mid.committed_durable <= vac_backing,
+          "workspace pressure did not create durable backing");
     // (c) The frontier never walked over the vacancy either — a live span's
     //     band must not change under it.
     check(st_mid.va_territory_durable >= st0.va_territory_durable,
@@ -857,7 +806,7 @@ bool case3d(int dev) {
     }
 
     for (auto& s : churn) sp.release_span(s);
-    if (reclaimed) sp.release_span(slot);
+    sp.release_span(slot);
     sp.empty_cache();
     return g_failures.load() == 0;
 }
@@ -1352,16 +1301,14 @@ bool case17(int dev) {
     check(sp.yield_to_driver(64 * MiB) == 0,
           "yield_to_driver skipped the FENCED vacancy");
 
-    // Leg c: the vacancy still RECLAIMS whole with zero driver calls — the
-    // fence protects the backing, so the zero-copy refill fast path must
-    // still be intact underneath it (and the reclaim drops the guard).
-    const std::uint64_t calls_before = sp.driver_va_calls();
-    check(sp.reclaim_span(span), "reclaim_span re-took the fenced vacancy");
-    check(sp.driver_va_calls() == calls_before,
-          "reclaim of the fenced vacancy was driver-call-free");
-    // Re-vacate fenced for the lift leg.
-    check(sp.idle_span(span, /*vacate_fence=*/true, "case17-tenant"),
-          "idle_span #2 (fenced)");
+    // Cached contents cannot be repurposed while an old reader is pending.
+    const auto calls_before = sp.driver_va_calls();
+    check(!sp.reclaim_span(span), "fenced vacancy refuses reuse before completion");
+    check(sp.driver_va_calls() == calls_before, "fenced refusal issues no driver calls");
+    sp.lift_vacate_fence(span.base);
+    check(sp.reclaim_span(span), "completed vacancy reclaims");
+    check(sp.driver_va_calls() == calls_before, "completed reuse issues no driver calls");
+    check(sp.idle_span(span, true, "case17-tenant"), "vacancy fenced again");
 
     // Leg d: the LIFT is what opens the gate — the same trim now cashes it.
     sp.lift_vacate_fence(span.base);
@@ -1372,73 +1319,25 @@ bool case17(int dev) {
 
     check(sp.release_span(span), "release_span reconciled the drained vacancy");
 
-    // Legs e/f (audit r4 HIGH): VA-REUSE GEOMETRY. A fenced HARD reap frees
-    // the VA while the fence stands; the durable carve preferentially reuses
-    // the low edge, so a smaller span lands at (leg e) or inside (leg f) the
-    // old extent while the old fence's events are unfired. The old span's
-    // TAIL must stay unharvestable until the lift. Failing-capable: restore
-    // the extent overwrite in register_vacate_guard_locked_ and leg e's
-    // fold-trim cashes 96 MiB; restore the predecessor-only lookup in
-    // vacate_fence_blocks_locked_ and leg f's shadow-trim cashes 64 MiB.
-    auto rE = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
-    if (rE.fail != fb::VmmSpace::Fail::ok) { check(false, "leg e alloc"); return false; }
-    const fb::Span spanE = *rE.span;
-    check(sp.release_span_fenced(spanE, "e-old-tenant"),
-          "release_span_fenced accepted the hard vacate");
+    // Hard retirement must withhold the addresses as well as their backing.
+    auto retired = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
+    if (!retired.span) { check(false, "retirement setup"); return false; }
+    const auto old_span = *retired.span;
+    check(sp.release_span_fenced(old_span, "retired-reader"), "hard retirement fenced");
+    auto other = sp.alloc(32 * MiB, fb::VmmSpace::Band::durable);
+    if (!other.span) { check(false, "parallel retirement allocation"); return false; }
+    check(other.span->end() <= old_span.base || other.span->base >= old_span.end(),
+          "pending reader's addresses are excluded from a parallel allocation");
     check(sp.trim(0, 512 * MiB, 0).bytes_unmapped == 0,
-          "trim skipped the hard-reap-fenced span (release arm fences too)");
-    auto rE2 = sp.alloc(32 * MiB, fb::VmmSpace::Band::durable);
-    if (rE2.fail != fb::VmmSpace::Fail::ok) { check(false, "leg e re-carve"); return false; }
-    check(rE2.span->base == spanE.base,
-          "re-carve reused the freed low edge (leg e geometry precondition)");
-    check(sp.idle_span(*rE2.span, /*vacate_fence=*/true, "e-new-tenant"),
-          "idle_span (fenced) folded onto the standing guard");
-    const auto repE = sp.trim(0, 512 * MiB, 0);
-    check(repE.bytes_unmapped == 0,
-          "same-base fold kept the OLD span's tail fenced (" +
-              std::to_string(repE.bytes_unmapped >> 20) + " MiB unmapped, want 0)");
-    sp.lift_vacate_fence(spanE.base);
-    const auto repE2 = sp.trim(0, 512 * MiB, 0);
-    check(repE2.bytes_unmapped == 128 * MiB,
-          "post-lift trim cashed old tail + folded vacancy (" +
-              std::to_string(repE2.bytes_unmapped >> 20) + " of 128 MiB)");
-    check(sp.release_span(*rE2.span), "leg e reconciled the drained vacancy");
-
-    auto rF = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
-    if (rF.fail != fb::VmmSpace::Fail::ok) { check(false, "leg f alloc"); return false; }
-    const fb::Span spanF = *rF.span;
-    check(sp.release_span_fenced(spanF, "f-old-tenant"),
-          "leg f hard vacate fenced");
-    auto rF1 = sp.alloc(32 * MiB, fb::VmmSpace::Band::durable);
-    auto rF2 = sp.alloc(32 * MiB, fb::VmmSpace::Band::durable);
-    if (rF1.fail != fb::VmmSpace::Fail::ok ||
-        rF2.fail != fb::VmmSpace::Fail::ok) {
-        check(false, "leg f re-carves"); return false;
-    }
-    check(rF1.span->base == spanF.base, "leg f low re-carve at the old base");
-    check(rF2.span->base == spanF.base + 32 * MiB,
-          "leg f second re-carve at an INTERIOR base (shadow precondition)");
-    check(sp.idle_span(*rF2.span, /*vacate_fence=*/true, "f-inner-tenant"),
-          "idle_span (fenced) registered the interior-base guard");
-    // The tail [F+64M, F+128M) is covered ONLY by the outer guard; for those
-    // addresses the interior record is the predecessor-by-base. Nothing may
-    // be taken while the outer fence stands.
-    const auto repF = sp.trim(0, 512 * MiB, 0);
-    check(repF.bytes_unmapped == 0,
-          "outer fence covered the tail SHADOWED by the interior guard (" +
-              std::to_string(repF.bytes_unmapped >> 20) + " MiB unmapped, want 0)");
-    sp.lift_vacate_fence(spanF.base);
-    const auto repF2 = sp.trim(0, 512 * MiB, 0);
-    check(repF2.bytes_unmapped == 64 * MiB,
-          "outer lift released exactly the tail; interior stays fenced (" +
-              std::to_string(repF2.bytes_unmapped >> 20) + " of 64 MiB)");
-    sp.lift_vacate_fence(rF2.span->base);
-    const auto repF3 = sp.trim(0, 512 * MiB, 0);
-    check(repF3.bytes_unmapped == 32 * MiB,
-          "interior lift released the inner vacancy (" +
-              std::to_string(repF3.bytes_unmapped >> 20) + " of 32 MiB)");
-    check(sp.release_span(*rF2.span), "leg f reconciled the drained vacancy");
-    check(sp.release_span(*rF1.span), "leg f released the live low span");
+          "pending reader's backing remains mapped");
+    sp.lift_vacate_fence(old_span.base);
+    const auto before_reuse = sp.driver_va_calls();
+    auto reuse = sp.alloc(128 * MiB, fb::VmmSpace::Band::durable);
+    if (!reuse.span) { check(false, "post-completion reuse"); return false; }
+    check(reuse.span->base == old_span.base, "completion returns retired addresses");
+    check(sp.driver_va_calls() == before_reuse, "retired backing reused without remapping");
+    sp.release_span(*reuse.span);
+    sp.release_span(*other.span);
 
     // Leg g (audit r5 HIGH): MID-GRANULE SPAN BASE. Spans are 512-B aligned
     // (kAlignVmm), so a slot's vacate guard can key up to gran-1 bytes past
@@ -1476,18 +1375,143 @@ bool case17(int dev) {
     return g_failures.load() == 0;
 }
 
+
+// Reuse must find mapped block interiors and search larger size classes
+// before accepting a smaller partially backed block.
+bool case18(int dev) {
+    std::printf("case 18: mapped interior and larger-block reuse\n");
+    RT(cudaSetDevice(dev));
+    {
+        fb::VmmSpace sp;
+        if (!sp.init(dev, std::size_t(128) << 20, 4).ok) return false;
+        const auto g = sp.granule();
+        auto first = sp.alloc(12 * g, fb::VmmSpace::Band::durable);
+        if (!first.span) { check(false, "reuse setup"); return false; }
+        fb::Span protected_span{first.span->base + 4 * g, 4 * g};
+        sp.pin(protected_span, fb::VmmSpace::kPinSpan);
+        sp.release_span(*first.span);
+        auto trim = sp.trim(0, 8 * g, 0);
+        check(trim.bytes_unmapped == 8 * g, "both free-block edges unmapped");
+        sp.unpin(protected_span, fb::VmmSpace::kPinSpan);
+        auto calls = sp.driver_va_calls();
+        auto interior = sp.alloc(4 * g, fb::VmmSpace::Band::durable);
+        check(interior.span && interior.span->base == protected_span.base,
+              "allocation found the fully backed interior");
+        check(sp.driver_va_calls() == calls, "interior reuse needed no driver calls");
+        if (interior.span) sp.release_span(*interior.span);
+        sp.empty_cache();
+    }
+    {
+        fb::VmmSpace sp;
+        if (!sp.init(dev, std::size_t(128) << 20, 4).ok) return false;
+        const auto g = sp.granule();
+        auto small = sp.alloc(4 * g, fb::VmmSpace::Band::durable);
+        auto barrier = sp.alloc(g, fb::VmmSpace::Band::durable);
+        auto large = sp.alloc(32 * g, fb::VmmSpace::Band::durable);
+        if (!small.span || !barrier.span || !large.span) {
+            check(false, "size-class reuse setup"); return false;
+        }
+        fb::Span keep_small{small.span->base, 3 * g};
+        sp.pin(keep_small, fb::VmmSpace::kPinSpan);
+        sp.pin(*large.span, fb::VmmSpace::kPinSpan);
+        sp.release_span(*small.span);
+        sp.release_span(*large.span);
+        check(sp.trim(0, g, 0).bytes_unmapped == g, "small block partially unmapped");
+        sp.unpin(keep_small, fb::VmmSpace::kPinSpan);
+        sp.unpin(*large.span, fb::VmmSpace::kPinSpan);
+        const auto calls = sp.driver_va_calls();
+        auto reuse = sp.alloc(4 * g, fb::VmmSpace::Band::durable);
+        check(reuse.span && reuse.span->base >= large.span->base &&
+              reuse.span->end() <= large.span->end(), "larger mapped block wins");
+        check(sp.driver_va_calls() == calls, "larger-block reuse needed no driver calls");
+        if (reuse.span) sp.release_span(*reuse.span);
+        sp.release_span(*barrier.span);
+        sp.empty_cache();
+    }
+    return g_failures.load() == 0;
+}
+
+// Race real GPU reads/writes against sibling allocations and explicit
+// reclamation. A successful allocation must own its backing through the
+// stream's completion, and concurrent commits must not exceed the budget.
+bool case19(int dev) {
+    std::printf("case 19: concurrent transactions, reclamation and byte integrity\n");
+    RT(cudaSetDevice(dev));
+    fb::VmmSpace sp;
+    if (!sp.init(dev, std::size_t(256) << 20, 4).ok) return false;
+    std::atomic<bool> failed{false}, stop{false};
+    std::atomic<unsigned> completed{0};
+    std::thread trimmer([&] {
+        if (cudaSetDevice(dev) != cudaSuccess) { failed = true; return; }
+        while (!stop.load()) {
+            (void)sp.trim(0, std::size_t(8) << 20, 0);
+            std::this_thread::yield();
+        }
+    });
+    std::vector<std::thread> workers;
+    for (unsigned lane = 0; lane < 4; ++lane) {
+        workers.emplace_back([&, lane] {
+            if (cudaSetDevice(dev) != cudaSuccess) { failed = true; return; }
+            cudaStream_t stream{};
+            if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+                failed = true; return;
+            }
+            for (unsigned i = 0; i < 200 && !failed.load(); ++i) {
+                const auto bytes = std::size_t(6 + (i + lane) % 20) << 20;
+                auto r = sp.alloc(bytes, lane % 2 ? fb::VmmSpace::Band::durable
+                                                : fb::VmmSpace::Band::workspace);
+                if (!r.span) { failed = true; break; }
+                const unsigned char value = static_cast<unsigned char>(1 + (lane * 200 + i) % 254);
+                unsigned char head[64]{}, tail[64]{};
+                auto* ptr = reinterpret_cast<unsigned char*>(r.span->base);
+                bool good = cudaMemsetAsync(ptr, value, bytes, stream) == cudaSuccess;
+                good = good && cudaMemcpyAsync(head, ptr, sizeof head, cudaMemcpyDeviceToHost,
+                                               stream) == cudaSuccess;
+                good = good && cudaMemcpyAsync(tail, ptr + bytes - sizeof tail, sizeof tail,
+                                               cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+                good = good && cudaStreamSynchronize(stream) == cudaSuccess;
+                for (const auto v : head) good = good && v == value;
+                for (const auto v : tail) good = good && v == value;
+                const auto st = sp.stats();
+                good = good && st.physical <= st.budget;
+                if (!good) failed = true;
+                // Even on a copy error, establish stream completion before
+                // returning its span. A failed completion freezes the backing.
+                if (cudaStreamSynchronize(stream) != cudaSuccess) sp.quarantine(*r.span);
+                sp.release_span(*r.span);
+                ++completed;
+            }
+            (void)cudaStreamDestroy(stream);
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    stop = true;
+    trimmer.join();
+    check(!failed.load() && completed == 800,
+          "800 concurrent GPU buffers preserved contents within the physical budget");
+    const auto st = sp.stats();
+    check(st.va_live == 0 && st.in_flight == 0 && st.harvest_inflight == 0,
+          "transactions and donor accounting fully drained");
+    sp.empty_cache();
+    return !failed.load();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    int dev = 0;
-    std::size_t target = std::size_t(23) << 30;
-    bool gate_only = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--dev") == 0 && i + 1 < argc) dev = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--gib") == 0 && i + 1 < argc)
-            target = std::size_t(std::atoi(argv[++i])) << 30;
-        else if (std::strcmp(argv[i], "--gate-only") == 0) gate_only = true;
+    if (argc != 3 || std::strcmp(argv[1], "--config") != 0) {
+        std::fprintf(stderr, "usage: vmm_check --config tools/testset/vmm_check.ini\n");
+        return 2;
     }
+    boost::property_tree::ptree config;
+    try { boost::property_tree::read_ini(argv[2], config); }
+    catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 2; }
+    const auto target = config.get<std::size_t>("vmm_check.pinned_copy_gib") << 30;
+    std::istringstream devices(config.get<std::string>("vmm_check.devices"));
+    int dev;
+    bool any = false;
+    while (devices >> dev) {
+    any = true;
     std::printf("vmm_check — WORKING_PLAN.txt acceptance suite\n\n");
     bool ok = case0(dev, target);
     if (!ok || g_failures.load() != 0) {
@@ -1514,7 +1538,7 @@ int main(int argc, char** argv) {
                     "rung_entries line), in which case the gate proved nothing.\n");
         return 1;
     }
-    if (!gate_only) {
+    {
         ok &= caseR1(dev);
         ok &= case1(dev);
         ok &= case2(dev);
@@ -1528,11 +1552,15 @@ int main(int argc, char** argv) {
         ok &= case15(dev);
         ok &= case16(dev);
         ok &= case17(dev);
+        ok &= case18(dev);
+        ok &= case19(dev);
     }
     if (!ok || g_failures.load() != 0) {
         std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures.load());
         return 1;
     }
+    }
+    if (!any) { std::fprintf(stderr, "no devices configured\n"); return 2; }
     std::printf("\nSUITE RESULT: PASS\n");
     return 0;
 }

@@ -73,16 +73,20 @@ searches fully mapped runs across size classes, including block interiors,
 and skips granules being committed or drained. No timed allocation waits,
 retry refunds, pool raids, or per-failure squeeze attacks remain in alloc().
 
-This checkpoint is intentionally unvalidated. Remove obsolete accounting
-fields/comments, review capture and abandon exits, and add coverage for exact
-pool ownership, mapped-interior reuse, and concurrent reclamation before the
-first build/test batch. The outer arena/scheduler retry paths and telemetry-
+Removed the obsolete stash ledger, allocation wait channels, and whole-vacancy
+harvest option. Transaction references protect the selected window throughout
+reclamation; all fresh creates have a reservation before touching the driver.
+Added mapped-interior/larger-block reuse and real concurrent GPU byte-integrity
+coverage, corrected the standalone test's per-thread device selection, and
+replaced fence assertions that contradicted the actual async ownership contract.
+The outer arena/scheduler retry paths and telemetry-
 driven watchdog policies still need replacement; this is not system completion.
 
-The testset harness can report success after a worker exception loses jobs,
-does not inspect daemon tripwires, and depends on an untracked WebSocket client
-whose endpoint comes from an environment variable. Fix these before using a
-workload run as acceptance evidence.
+Replaced the testset harness with a self-contained INI-configured WebSocket
+claim client. It accounts for every selected job, checks request/epoch/result
+identity and payload size, acknowledges delivered results, and saves a scoped
+daemon log with tripwire matches. Accepted execution failures are failures,
+not retried successes. Test execution has not started at this checkpoint.
 
 ## Next work
 

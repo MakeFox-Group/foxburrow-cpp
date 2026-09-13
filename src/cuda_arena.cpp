@@ -2860,10 +2860,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 if (n < 8 || (n & 0xFFu) == 0) {
                     spdlog::error("[fb-ring] dev={} key=0x{:x} ENTRY EXHAUSTED "
                                   "mid-block: wanted {} MiB, entry is {} MiB. "
-                                  "The block is now SPLIT between its ring and "
-                                  "the space and will read torn weights next "
-                                  "cycle. The ring was sized by a different "
-                                  "measurement than the loader walks.",
+                                  "Refusing the block because its declared "
+                                  "ring storage does not cover the loader layout.",
                                   device_, r.key(), bytes >> 20,
                                   r.entry_bytes() >> 20);
                 }

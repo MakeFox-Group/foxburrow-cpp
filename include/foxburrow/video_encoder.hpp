@@ -120,7 +120,8 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    struct ImplDeleter { void operator()(Impl*) const noexcept; };
+    std::unique_ptr<Impl, ImplDeleter> impl_;
 };
 
 // True when libnvidia-encode.so.1 is present AND the driver's max supported NVENC
@@ -130,8 +131,7 @@ private:
 // exception from encode_video_h264().
 bool nvenc_available();
 // Open NVENC sessions right now (the session gate's live count). The
-// watchdog's ctx-reserve ratchet samples the driver footprint only when this
-// is zero, so transient encoder memory never inflates the modeled reserve.
+// count includes sessions retained for deferred cleanup or failed completion.
 std::size_t nvenc_sessions_in_use();
 
 }  // namespace foxburrow

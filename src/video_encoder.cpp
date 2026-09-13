@@ -26,6 +26,7 @@
 
 #include "foxburrow/video_encoder.hpp"
 
+#include <cassert>
 #include <cuda_runtime.h>
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] nvenc_max_sessions (INI, not env)
 #include "foxburrow/shared_module_guard.hpp"
@@ -407,7 +408,9 @@ SurfaceLayout surface_layout(int width, int height) {
 // prevents VMM commits from spending the same physical capacity.
 class PitchedSurface {
 public:
-    PitchedSurface(int width, int height, int device) : device_(device) {
+    PitchedSurface() = default;
+    void initialize(int width, int height, int device) {
+        device_ = device;
         const auto layout = surface_layout(width, height);
         pitch_ = layout.pitch;
         arena_ = fb::FbCudaAllocator::instance().arena(device);
@@ -425,24 +428,22 @@ public:
             cu_check(result, "cuMemAlloc NVENC input");
         }
     }
-    ~PitchedSurface() {
+    ~PitchedSurface() { assert(ptr_ == 0); }
+    void close() {
         if (!ptr_) return;
         fb::VmmSpace::CaptureSensitiveClaim driver_claim;
-        if (driver_claim && driver_api().MemFree(ptr_) == CUDA_SUCCESS) {
-            arena_->release_external(charge_);
-        } else {
-            // Failed deallocation never refunds occupied physical bytes.
-            // Teardown retains the charge until process recovery.
-            arena_->mark_completion_failed();
-            poison_device(device_);
-        }
+        if (!driver_claim) throw std::logic_error("NVENC release requires capture admission");
+        cu_check(driver_api().MemFree(ptr_), "cuMemFree NVENC input");
+        ptr_ = 0;
+        arena_->release_external(charge_);
+        charge_ = 0;
     }
     PitchedSurface(const PitchedSurface&) = delete;
     PitchedSurface& operator=(const PitchedSurface&) = delete;
     CUdeviceptr ptr() const { return ptr_; }
     std::size_t pitch() const { return pitch_; }
 private:
-    int device_;
+    int device_ = -1;
     fb::Arena* arena_ = nullptr;
     std::uint64_t charge_ = 0;
     CUdeviceptr ptr_ = 0;
@@ -451,7 +452,8 @@ private:
 
 class Encoder {
 public:
-    Encoder(CUcontext ctx) {
+    Encoder() = default;
+    void open(CUcontext ctx) {
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS p{};
         p.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         p.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
@@ -461,8 +463,11 @@ public:
         NVENCSTATUS st = nvenc_api().fn.nvEncOpenEncodeSessionEx(&p, &enc_);
         nv_check(nullptr, st, "NvEncOpenEncodeSessionEx");
     }
-    ~Encoder() {
-        if (enc_) nvenc_api().fn.nvEncDestroyEncoder(enc_);
+    ~Encoder() { assert(enc_ == nullptr); }
+    void close() {
+        if (!enc_) return;
+        nv_check(enc_, nvenc_api().fn.nvEncDestroyEncoder(enc_), "NvEncDestroyEncoder");
+        enc_ = nullptr;
     }
     Encoder(const Encoder&) = delete;
     Encoder& operator=(const Encoder&) = delete;
@@ -475,7 +480,9 @@ private:
 
 class RegisteredResource {
 public:
-    RegisteredResource(void* enc, CUdeviceptr ptr, std::size_t pitch, int width, int height) : enc_(enc) {
+    RegisteredResource() = default;
+    void initialize(void* enc, CUdeviceptr ptr, std::size_t pitch, int width, int height) {
+        enc_ = enc;
         NV_ENC_REGISTER_RESOURCE r{};
         r.version = NV_ENC_REGISTER_RESOURCE_VER;
         r.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
@@ -487,11 +494,15 @@ public:
         r.bufferUsage = NV_ENC_INPUT_IMAGE;
         // Registration walks page tables and is genuinely expensive — it happens
         // exactly once per session, never per frame.
-        nv_check(enc_, nvenc_api().fn.nvEncRegisterResource(enc_, &r), "NvEncRegisterResource");
+        const auto status = nvenc_api().fn.nvEncRegisterResource(enc_, &r);
         reg_ = r.registeredResource;
+        nv_check(enc_, status, "NvEncRegisterResource");
     }
-    ~RegisteredResource() {
-        if (reg_) nvenc_api().fn.nvEncUnregisterResource(enc_, reg_);
+    ~RegisteredResource() { assert(reg_ == nullptr); }
+    void close() {
+        if (!reg_) return;
+        nv_check(enc_, nvenc_api().fn.nvEncUnregisterResource(enc_, reg_), "NvEncUnregisterResource");
+        reg_ = nullptr;
     }
     RegisteredResource(const RegisteredResource&) = delete;
     RegisteredResource& operator=(const RegisteredResource&) = delete;
@@ -506,17 +517,18 @@ private:
 // Retained by the frame slot until its output has been locked successfully.
 class MappedResource {
 public:
-    MappedResource(void* enc, NV_ENC_REGISTERED_PTR reg) : enc_(enc) {
+    MappedResource() = default;
+    void initialize(void* enc, NV_ENC_REGISTERED_PTR reg) {
+        enc_ = enc;
         NV_ENC_MAP_INPUT_RESOURCE m{};
         m.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         m.registeredResource = reg;
-        nv_check(enc_, nvenc_api().fn.nvEncMapInputResource(enc_, &m), "NvEncMapInputResource");
+        const auto status = nvenc_api().fn.nvEncMapInputResource(enc_, &m);
         mapped_ = m.mappedResource;
         fmt_ = m.mappedBufferFmt;
+        nv_check(enc_, status, "NvEncMapInputResource");
     }
-    ~MappedResource() {
-        if (mapped_) nvenc_api().fn.nvEncUnmapInputResource(enc_, mapped_);
-    }
+    ~MappedResource() { assert(mapped_ == nullptr); }
     MappedResource(const MappedResource&) = delete;
     MappedResource& operator=(const MappedResource&) = delete;
 
@@ -536,14 +548,20 @@ private:
 
 class BitstreamBuffer {
 public:
-    explicit BitstreamBuffer(void* enc) : enc_(enc) {
+    BitstreamBuffer() = default;
+    void initialize(void* enc) {
+        enc_ = enc;
         NV_ENC_CREATE_BITSTREAM_BUFFER b{};
         b.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-        nv_check(enc_, nvenc_api().fn.nvEncCreateBitstreamBuffer(enc_, &b), "NvEncCreateBitstreamBuffer");
+        const auto status = nvenc_api().fn.nvEncCreateBitstreamBuffer(enc_, &b);
         buf_ = b.bitstreamBuffer;
+        nv_check(enc_, status, "NvEncCreateBitstreamBuffer");
     }
-    ~BitstreamBuffer() {
-        if (buf_) nvenc_api().fn.nvEncDestroyBitstreamBuffer(enc_, buf_);
+    ~BitstreamBuffer() { assert(buf_ == nullptr); }
+    void close() {
+        if (!buf_) return;
+        nv_check(enc_, nvenc_api().fn.nvEncDestroyBitstreamBuffer(enc_, buf_), "NvEncDestroyBitstreamBuffer");
+        buf_ = nullptr;
     }
     BitstreamBuffer(BitstreamBuffer&& o) noexcept : enc_(o.enc_), buf_(o.buf_) { o.buf_ = nullptr; }
     BitstreamBuffer(const BitstreamBuffer&) = delete;
@@ -892,7 +910,7 @@ std::size_t video_encoder_surface_bytes(int width, int height, int device) {
     return one * kEncoderSurfaceCount;
 }
 
-struct VideoEncoderSession::Impl {
+struct VideoEncoderSession::Impl : fb::VmmSpace::DeferredRelease {
     // Four output buffers, submit at most three frames ahead of the lock. With
     // frameIntervalP = 1 (no B-frames, no lookahead) this only exists to keep the
     // engine busy while we copy the previous packet out.
@@ -901,6 +919,7 @@ struct VideoEncoderSession::Impl {
 
     VideoEncodeParams p;
     int device_index = 0;
+    fb::Arena* retirement_arena = nullptr;
     int w = 0;
     int h = 0;
     unsigned duration_90k = 0;
@@ -919,9 +938,18 @@ struct VideoEncoderSession::Impl {
         NV_ENC_LOCK_BITSTREAM locked{};
         bool output_locked = false;
         bool completion_proven = false;
-        Frame(void* enc, int width, int height, int device)
-            : surface(width, height, device),
-              registration(enc, surface.ptr(), surface.pitch(), width, height), output(enc) {}
+        void initialize(void* enc, int width, int height, int device) {
+            surface.initialize(width, height, device);
+            registration.initialize(enc, surface.ptr(), surface.pitch(), width, height);
+            output.initialize(enc);
+        }
+        void close() {
+            if (mapping) { mapping->unmap(); mapping.reset(); }
+            if (output_locked) throw std::logic_error("NVENC output remains locked during release");
+            output.close();
+            registration.close();
+            surface.close();
+        }
     };
     // Allocate the ownership bundle before opening the session. Failed completion
     // can transfer it to quarantine without allocating or releasing any resource.
@@ -987,6 +1015,11 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
       h(params.height),
       stream(at::cuda::getCurrentCUDAStream(dev)),
       owned(std::make_unique<Resources>(dev)) {
+    retirement_arena = fb::FbCudaAllocator::instance().arena(dev);
+    if (!retirement_arena) throw std::logic_error("NVENC session requires a managed physical arena");
+    dispose = [](fb::VmmSpace::DeferredRelease* owned) noexcept {
+        delete static_cast<Impl*>(owned);
+    };
     const NvencApi& api = nvenc_api();
 
     cu_stream = reinterpret_cast<CUstream>(stream.stream());
@@ -996,7 +1029,8 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
     ContextScope ctx_scope(owned->primary.get());
 
     try {
-        owned->encoder = std::make_unique<Encoder>(owned->primary.get());
+        owned->encoder = std::make_unique<Encoder>();
+        owned->encoder->open(owned->primary.get());
         void* enc = owned->encoder->get();
 
         // Preset config first, then override only what we care about. P-presets
@@ -1103,7 +1137,12 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
         nv_check(enc, api.fn.nvEncSetIOCudaStreams(enc, reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream),
                                                    reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream)),
                  "NvEncSetIOCudaStreams");
-        for (auto& frame : owned->frames) frame = std::make_unique<Frame>(enc, w, h, device_index);
+        for (auto& frame : owned->frames) {
+            // Install the owner before any driver resource is created. Partial
+            // initialization follows the same checked teardown as a live frame.
+            frame = std::make_unique<Frame>();
+            frame->initialize(enc, w, h, device_index);
+        }
 
         muxer = std::make_unique<Muxer>(w, h);
     } catch (...) {
@@ -1140,6 +1179,10 @@ void VideoEncoderSession::Impl::quarantine() noexcept {
 
 bool VideoEncoderSession::Impl::teardown() noexcept {
     if (!owned) return true;
+    fb::VmmSpace::CaptureSensitiveClaim driver_claim;
+    // finish() may leave ownership for the deferred destructor while another
+    // card captures. The destructor itself is dispatched under this claim.
+    if (!driver_claim) return true;
     try {
         const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
         ContextScope ctx_scope(owned->primary.get());
@@ -1151,13 +1194,10 @@ bool VideoEncoderSession::Impl::teardown() noexcept {
         }
         // Also covers a conversion whose subsequent map/submit threw.
         stream.synchronize();
-        for (auto& frame : owned->frames) {
-            if (frame && frame->mapping) {
-                frame->mapping->unmap();
-                frame->mapping.reset();
-            }
-        }
+        for (auto& frame : owned->frames)
+            if (frame) frame->close();
         owned->frames = {};
+        if (owned->encoder) owned->encoder->close();
         owned->encoder.reset();
         initialized = false;
     } catch (const std::exception& error) {
@@ -1263,7 +1303,8 @@ void VideoEncoderSession::Impl::encode_one(const void* frame_ptr, int dtype, int
     if (cuda_err != 0)
         throw std::runtime_error("video_encoder: rgb_to_nv12 launch failed: " +
             std::string(cudaGetErrorString(static_cast<cudaError_t>(cuda_err))));
-    frame.mapping = std::make_unique<MappedResource>(enc, frame.registration.get());
+    frame.mapping = std::make_unique<MappedResource>();
+    frame.mapping->initialize(enc, frame.registration.get());
 
     NV_ENC_PIC_PARAMS pic{};
     pic.version = NV_ENC_PIC_PARAMS_VER;
@@ -1566,19 +1607,16 @@ VideoEncoderSession::VideoEncoderSession(const VideoEncodeParams& p, int device_
         throw std::runtime_error("video_encoder: cq must be in [0,51], got " + std::to_string(p.cq));
     }
 
-    impl_ = std::make_unique<Impl>(p, device_index);
+    fb::VmmSpace::CaptureSensitiveClaim driver_claim;
+    if (!driver_claim) throw std::runtime_error("NVENC initialization overlaps graph capture");
+    impl_.reset(new Impl(p, device_index));
 }
 
-VideoEncoderSession::~VideoEncoderSession() {
-    // ~Impl already swallows everything; this is the second belt.
-    try {
-        impl_.reset();
-    } catch (const std::exception& e) {
-        spdlog::error("video_encoder: swallowed exception destroying encoder session: {}", e.what());
-    } catch (...) {
-        spdlog::error("video_encoder: swallowed unknown exception destroying encoder session");
-    }
+void VideoEncoderSession::ImplDeleter::operator()(Impl* owned) const noexcept {
+    if (owned) owned->retirement_arena->defer_release(owned);
 }
+
+VideoEncoderSession::~VideoEncoderSession() = default;
 
 VideoEncoderSession::VideoEncoderSession(VideoEncoderSession&&) noexcept = default;
 VideoEncoderSession& VideoEncoderSession::operator=(VideoEncoderSession&&) noexcept = default;

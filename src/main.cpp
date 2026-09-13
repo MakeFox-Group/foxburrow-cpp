@@ -208,6 +208,8 @@ int main(int argc, char** argv) {
     std::atomic<bool> allocator_retirement_ready{false};
     // The reaper is the sole task producer. Declare its children first so
     // every early-return path joins the producer before draining children.
+    std::array<std::atomic<bool>, fb::kMaxDevices> external_cleanup_running{};
+    foxburrow::OwnedTasks external_cleanup_tasks;
     foxburrow::OwnedTasks quiesce_tasks;
     // RAII: main() has many early returns (--help, bad INI, no CUDA...); a
     // joinable std::thread destroyed on any of them is std::terminate.
@@ -215,7 +217,8 @@ int main(int argc, char** argv) {
         std::thread t;
         ~ReaperGuard() { g_reaper_stop.store(true, std::memory_order_relaxed); if (t.joinable()) t.join(); }
     } event_reaper_guard;
-    event_reaper_guard.t = std::thread([&quiesce_tasks, &allocator_retirement_ready] {
+    event_reaper_guard.t = std::thread([&quiesce_tasks, &allocator_retirement_ready,
+                                      &external_cleanup_running, &external_cleanup_tasks] {
         unsigned tick = 0;
         std::array<bool, fb::kMaxDevices> quiesce_started{};
         while (!g_reaper_stop.load(std::memory_order_relaxed)) {
@@ -232,6 +235,21 @@ int main(int argc, char** argv) {
             for (int d = 0; d < fb::kMaxDevices; ++d) {
                 if (auto* a = fb::FbCudaAllocator::instance().arena(d);
                     a != nullptr && a->carved()) {
+                    // External cleanup may flush an encoder. Run it on an
+                    // owned task per device so neither allocation nor the
+                    // event reaper waits for a different card's GPU work.
+                    if (a->has_deferred_releases() && !a->failed_completion() &&
+                        !fb::VmmSpace::capture_gate_up() &&
+                        !external_cleanup_running[d].exchange(true, std::memory_order_acq_rel)) {
+                        try {
+                            external_cleanup_tasks.start([a, d, &external_cleanup_running] {
+                                a->settle_deferred_releases();
+                                external_cleanup_running[d].store(false, std::memory_order_release);
+                            });
+                        } catch (...) {
+                            external_cleanup_running[d].store(false, std::memory_order_release);
+                        }
+                    }
                     // SLOT-INVARIANT DETECTOR, on the minute tick (an error
                     // line per 250 ms would be spam; a violation is a
                     // permanent state, not a transient). Duplicate tenant
@@ -2444,6 +2462,7 @@ int main(int argc, char** argv) {
         // guard's destructor would otherwise do it at scope exit, later).
         g_reaper_stop.store(true, std::memory_order_relaxed);
         if (event_reaper_guard.t.joinable()) event_reaper_guard.t.join();
+        external_cleanup_tasks.join();
         quiesce_tasks.join();
         foxburrow::CpuMeter::instance().stop();
         foxburrow::DemandTracker::instance().detach();

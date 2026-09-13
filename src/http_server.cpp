@@ -6076,6 +6076,7 @@ void handle_one_request(
                         j["physical_budget_bytes"] = physical.budget;
                         j["vmm_physical_bytes"] = physical.physical;
                         j["external_claimed_bytes"] = physical.external;
+                        j["external_cleanup_queued"] = a->has_deferred_releases();
                         j["failed_release_bytes"] = physical.failed_release;
                         j["external_allocations"] = nlohmann::json::array();
                         for (const auto& allocation : a->external_allocations())

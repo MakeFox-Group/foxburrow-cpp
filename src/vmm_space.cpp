@@ -1930,6 +1930,35 @@ unsigned capture_sensitive_active = 0; // protected by g_capture_mu
 thread_local unsigned capture_sensitive_depth = 0;
 }
 
+void VmmSpace::defer_release(DeferredRelease* owned) noexcept {
+    if (!owned) return;
+    assert(owned->dispose != nullptr);
+    // Common destruction processes only this owner. It never drains another
+    // lane's session or waits for capture to end. The device gate prevents
+    // abandonment while a cleanup callback is still inside the driver.
+    DriverClaim claim(*this);
+    if (claim) {
+        owned->dispose(owned);
+        return;
+    }
+    auto* head = deferred_releases_.load(std::memory_order_relaxed);
+    do { owned->next = head; }
+    while (!deferred_releases_.compare_exchange_weak(
+        head, owned, std::memory_order_release, std::memory_order_relaxed));
+}
+
+void VmmSpace::settle_deferred_releases() noexcept {
+    DriverClaim claim(*this);
+    if (!claim) return;
+    auto* next = deferred_releases_.exchange(nullptr, std::memory_order_acquire);
+    while (next) {
+        auto* owned = next;
+        next = owned->next;
+        owned->next = nullptr;
+        owned->dispose(owned);
+    }
+}
+
 VmmSpace::CaptureSensitiveClaim::CaptureSensitiveClaim() noexcept {
     std::lock_guard lk(g_capture_mu);
     if (capture_sensitive_depth == 0) {

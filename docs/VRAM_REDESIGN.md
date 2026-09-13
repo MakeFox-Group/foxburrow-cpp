@@ -92,8 +92,8 @@ fails the owning stage while keeping its resources charged.
 
 This entire batch is UNBUILT and UNTESTED. Remaining integration includes
 consuming external charges from their owning stage envelopes (currently the
-ceiling can count them twice), deferred external frees during concurrent graph
-capture, full library workspace ownership and exact resource alternatives. No real workload has run on this
+ceiling can count them twice), full library workspace ownership and exact
+resource alternatives. No real workload has run on this
 source and the failed 60/278 baseline remains the acceptance evidence.
 
 The watchdog now collects driver memory telemetry without trimming, changing
@@ -107,6 +107,19 @@ errors as memory shortages. Upscaling and block-prefetch budgeting require the
 managed ledger, with no runtime driver-free fallback. The obsolete driver-yield
 entry points are removed. This checkpoint remains UNBUILT and UNTESTED;
 codec-owned allocations and library workspace planning remain incomplete.
+
+Encoder teardown now checks unmapping, bitstream release, unregistering,
+surface free and session destruction in ownership order. Failed release keeps
+the remaining resources and charges in quarantine. Resource owners are installed
+before driver initialization, so partial initialization uses the same cleanup
+path rather than invoking unchecked destructors. Move-assignment and destruction
+retain the whole encoder implementation if graph capture prevents cleanup.
+The physical space owns a preallocated deferred-release queue; ordinary frees
+process only their own object. The reaper dispatches queued cleanup through
+owned tasks per device, outside allocator locks and GPU execution lanes, and
+joins those tasks before shutdown. Cleanup holds the device driver gate so
+abandonment cannot race it. All changes remain UNBUILT and UNTESTED. Local
+service was observed inactive/dead, Restart=no, NRestarts=0 after this batch.
 
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external

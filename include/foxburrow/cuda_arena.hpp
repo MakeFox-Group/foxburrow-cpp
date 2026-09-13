@@ -1213,6 +1213,9 @@ public:
         sweep_slot_fences();
         return space_.claim_external(bytes, std::move(owner));
     }
+    void defer_release(VmmSpace::DeferredRelease* owned) noexcept { space_.defer_release(owned); }
+    void settle_deferred_releases() noexcept { space_.settle_deferred_releases(); }
+    [[nodiscard]] bool has_deferred_releases() const noexcept { return space_.has_deferred_releases(); }
     void release_external(std::uint64_t id) noexcept { space_.release_external(id); }
     [[nodiscard]] std::vector<VmmSpace::ExternalAllocation> external_allocations() const {
         return space_.external_allocations();

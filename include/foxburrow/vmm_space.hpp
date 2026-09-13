@@ -395,6 +395,19 @@ public:
         bool held_ = false;
     };
 
+    // Preallocated ownership node for cleanup that cannot run during capture.
+    // The callback receives ownership under a capture-sensitive claim and must
+    // either delete the node or retain it in its subsystem's failure quarantine.
+    struct DeferredRelease {
+        DeferredRelease* next = nullptr;
+        void (*dispose)(DeferredRelease*) noexcept = nullptr;
+    };
+    void defer_release(DeferredRelease* owned) noexcept;
+    void settle_deferred_releases() noexcept;
+    [[nodiscard]] bool has_deferred_releases() const noexcept {
+        return deferred_releases_.load(std::memory_order_acquire) != nullptr;
+    }
+
     // Lock order: capture admission -> device driver gate -> space mutex.
     // Capture waits before entering CUDA or acquiring arena ownership locks;
     // abandonment drains the device gate without admitting new driver work.
@@ -828,6 +841,7 @@ private:
     std::atomic<std::size_t> budget_{0};
     bool boot_budget_sealed_ = false;
     std::map<std::uint64_t, ExternalAllocation> external_allocations_;
+    std::atomic<DeferredRelease*> deferred_releases_{nullptr};
     std::atomic<std::size_t> external_bytes_{0};
     std::uint64_t next_external_id_ = 0;
     std::atomic<bool> inited_{false};

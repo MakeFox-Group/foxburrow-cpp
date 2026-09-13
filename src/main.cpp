@@ -1,14 +1,6 @@
 // foxburrow-cpp daemon entry point.
 //
-//   foxburrowd [--models-dir DIR ...]
-//              [--loras-dir DIR ...]
-//              [--port 15888]
-//              [--devices cuda:0,cuda:1]
-//              [--io-threads 4]
-//              [--hasher-threads 4]
-//              [--ckpt-cache-gib 20]
-//              [--lora-cache-gib 4]
-//              [--assets <path/to/assets/tokenizer>]
+//   foxburrowd [--config PATH]
 //
 // Models and LoRAs are enumerated on startup; SHA-256 + safetensors header
 // inspection runs on a background thread pool. The daemon is ready to serve
@@ -149,7 +141,8 @@ int main(int argc, char** argv) {
             const auto name = raw.substr(0, raw.find('='));
             const bool library_policy =
                 name.starts_with("PYTORCH_") || name.starts_with("TORCH_") ||
-                name.starts_with("CUBLAS_") || name.starts_with("CUDNN_") ||
+                name.starts_with("CUBLAS_") || name.starts_with("CUBLASLT_") ||
+                name.starts_with("CUDNN_") ||
                 name.starts_with("NCCL_") || name == "CUDA_VISIBLE_DEVICES" ||
                 name == "CUDA_DEVICE_ORDER" || name == "CUDA_MODULE_LOADING" ||
                 name == "CUDA_LAUNCH_BLOCKING" || name == "OMP_NUM_THREADS" ||
@@ -2341,13 +2334,6 @@ int main(int argc, char** argv) {
     // this, nothing read the key at all and every request was checked against a
     // hardcoded 8192.
     //
-    // Installed ONLY when an INI was actually read. Without one, `ini` is
-    // default-constructed and ini.gpus is never populated (--devices does not add
-    // entries), so widest==0 fell through to the built-in [defaults] 4096 and
-    // SILENTLY narrowed a config-less daemon from the 8192 hard bound — rejecting
-    // 4097..8192 px requests that previously ran, in a mode main() calls "a real
-    // mode". An operator who supplied no policy gets the hard bound, which is what
-    // the ceiling's own comment promises.
     {
         int widest = 0, widest_in = 0;
         for (const auto& g : ini.gpus) {

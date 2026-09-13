@@ -1,14 +1,16 @@
 # VRAM execution redesign
 
-Status, September 13 at 06:15 CDT: the local burrow is STOPPED after the
-third failed mixed workload (32 passed, 60 failed, 4 interrupted, 182 not run).
-The completion-publication batch builds and its linked WorkQueue/job-lifetime
-check passes. The NVENC frame-lifetime rewrite builds and passes the dedicated concurrent
-encoder and independent decoded-frame checks described below. Earlier VMM, ownership, transfer and protocol checks passed within
-their stated scope. No mixed workload has passed; the redesign remains incomplete.
-Current access/state is in OPERATIONS.md, owner law in REQUIREMENTS.md.
-Remote machines remain read-only. Dated checkpoints below preserve evidence;
-this status and the latest checkpoint supersede earlier running-state reports.
+Status, September 13 at 06:50 CDT: the local burrow is stopped and the fourth
+mixed workload is being prepared. The NVFP4 GEMM replacement passes 128 numerical
+comparisons across two devices and two concurrent streams per device; the
+linked library scalar check confirms the old path returns cuda:1 addresses for
+cuda:0. Stage-transfer/cancellation ownership and real WorkQueue completion
+checks pass. The rewritten NVENC encoder passed 392 independently decoded frames.
+No mixed workload has passed; memory-pressure and stage-placement defects remain.
+Local automatic restart is temporarily disabled in the runtime systemd override
+recorded in OPERATIONS.md. Preserve loopback isolation. Remote hosts remain
+read-only. Dated checkpoints below preserve evidence; the latest checkpoint
+supersedes earlier running-state reports.
 
 ## Verified evidence
 
@@ -426,3 +428,23 @@ cuLaunchKernel from Tensor::add_, with the callback waiting on the test gate.
 The standalone check was terminated with SIGTERM, not restarted automatically.
 The revised check warms that kernel and bounds the callback wait through INI.
 No new kernel Xid was logged during these checks.
+
+## NVFP4 and transfer validation, 06:50 CDT
+
+The native replacement passed all 128 queued GEMMs: four geometries including
+1024x2048x3840, two simultaneous streams on each of the 5080 and 5090, eight
+submissions per geometry, alternating bias/no bias and distinct activation and
+weight global scales. Worst relative RMS versus independently fp32-decoded
+quantized operands was 0.002162 (limit unchanged at 0.008). The initial test
+normalization divided bias-inclusive error by the bias-free reference norm;
+near cancellation exaggerated that ratio. Each result is now normalized by
+its own full expected signal. No production numerical behavior was changed to
+obtain this result. Log: logs/nvfp4-ownership-validation.log.
+
+The revised delayed-producer StageBus test passed contiguous and strided copies
+in both GPU directions and same-card alternate streams, cancellation during
+copy, prevention of cache resurrection, peer copies and model ownership.
+The real WorkQueue completion check passed again after the transfer changes.
+No new kernel Xid was logged during these dedicated checks. These results do
+not yet prove the full mixed workload or resolve late external allocation
+pressure. The fourth unchanged canonical mixed run is next.

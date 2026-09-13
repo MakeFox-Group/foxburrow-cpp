@@ -89,25 +89,31 @@ void run(int device, int lane, const std::vector<Shape>& shapes,
         auto decoded_weight = decode_reference(cpu_weight, cpu_scales, global_value, true).to(dev);
         auto reference = decoded_input.matmul(decoded_weight.t()).to(torch::kCPU);
         auto biased_reference = reference + bias.to(torch::kFloat32).to(torch::kCPU);
-        const double rms = reference.square().mean().sqrt().item<double>();
-        require(rms > 0, "empty reference signal");
         std::vector<torch::Tensor> results;
         for (int iteration = 0; iteration < iterations; ++iteration)
             results.push_back(foxburrow::nvfp4::nvfp4_linear(
                 input, weight, blocks, global, iteration % 2 ? bias : torch::Tensor{}));
         // No synchronization between submissions. Independent lanes vary both
         // activation and weight globals while every result remains observable.
+        double worst_relative = 0;
         for (std::size_t iteration = 0; iteration < results.size(); ++iteration) {
             auto actual = results[iteration].to(torch::kFloat32).to(torch::kCPU);
             const auto& expected = iteration % 2 ? biased_reference : reference;
+            const double rms = expected.square().mean().sqrt().item<double>();
+            require(rms > 0, "empty reference signal");
             require(actual.isfinite().all().item<bool>(), "non-finite native NVFP4 result");
             const double relative = (actual - expected).square().mean().sqrt().item<double>() / rms;
+            worst_relative = std::max(worst_relative, relative);
             if (relative >= tolerance) {
                 std::cerr << "cuda:" << device << " lane=" << lane << " shape=" << m << 'x' << n << 'x' << k
-                          << " relative_rms=" << relative << '\n';
+                          << " iteration=" << iteration << " reference_rms=" << rms << " relative_rms=" << relative << '\n';
                 throw std::runtime_error("native NVFP4 differs from quantized-operand reference");
             }
         }
+        std::ostringstream report;
+        report << "cuda:" << device << " lane=" << lane << " shape=" << m << 'x' << n << 'x' << k
+               << " worst_relative_rms=" << worst_relative << '\n';
+        std::cout << report.str();
     }
     stream.synchronize();
 }

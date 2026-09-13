@@ -3,8 +3,8 @@
 Status, September 13 at 06:15 CDT: the local burrow is STOPPED after the
 third failed mixed workload (32 passed, 60 failed, 4 interrupted, 182 not run).
 The completion-publication batch builds and its linked WorkQueue/job-lifetime
-check passes. The NVENC frame-lifetime rewrite is in progress and not yet built
-or tested. Earlier VMM, ownership, transfer and protocol checks passed within
+check passes. The NVENC frame-lifetime rewrite builds and passes the dedicated concurrent
+encoder and independent decoded-frame checks described below. Earlier VMM, ownership, transfer and protocol checks passed within
 their stated scope. No mixed workload has passed; the redesign remains incomplete.
 Current access/state is in OPERATIONS.md, owner law in REQUIREMENTS.md.
 Remote machines remain read-only. Dated checkpoints below preserve evidence;
@@ -339,3 +339,27 @@ recovery and marks the device poisoned. No guessed memory reserve is added;
 external encoder allocation accounting remains unresolved. This change is not
 yet built or validated and is not established as the cause of the mixed-run
 Gemma NVFP4 illegal access.
+
+## Encoder validation, 06:19 CDT
+
+The rewritten encoder and daemon build. Four concurrent sessions across native
+GPUs 0 and 1 produced eight 512x320 clips containing 392 frames. The check uses
+real VMM-backed inputs, alternate producer streams, immediate input release,
+allocator reuse, NHWC/NCHW and uint8/float/bfloat16 chunks. Eight abandoned
+sessions drained pending work; eight mixed-representation constant clips were
+correctly rejected; all session permits were released. Independent decoding
+verified exact frame count/order/geometry and the expected color regions.
+Worst frame-average RGB absolute error was 1.741/255; worst region was 2.667/255.
+Report: logs/video-encoder-check/decoded-report.json (local test artifact).
+
+Validation first exposed two test conditions: 128x96 is below this driver's
+encoder minimum, and the installed OpenH264 decoder drops SPS color metadata.
+The final check verifies the actual SPS BT.709 limited-range fields before
+explicitly supplying those values to decoded YUV-to-RGB conversion. Thresholds
+were not relaxed. Testing also found and fixed mixed-scale clip statistics:
+uint8 and float chunks now accumulate on the same normalized scale.
+
+The dedicated check does not simulate a failed NVENC flush/unmap or establish
+mixed-model workload correctness. Encoder allocations still occur outside the
+physical ownership ledger. Stage transfers still force a host round trip in
+StageBus and its cached-input migration; removing that path is the next batch.

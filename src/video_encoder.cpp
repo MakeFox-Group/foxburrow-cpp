@@ -1001,7 +1001,7 @@ struct VideoEncoderSession::Impl {
     // Whole-clip degenerate-output tripwire accumulators (evaluated in finish():
     // per-submit() evaluation judged each 16-frame chunk on its own and failed a
     // legitimately still chunk into a deterministic retry loop).
-    double tw_sum = 0.0, tw_sumsq = 0.0; double tw_n = 0.0; bool tw_nan = false; float tw_range = 1.0f;
+    double tw_sum = 0.0, tw_sumsq = 0.0; double tw_n = 0.0; bool tw_nan = false;
     double tw_min = std::numeric_limits<double>::infinity(), tw_max = -std::numeric_limits<double>::infinity();
 
     Impl(const VideoEncodeParams& params, int dev);
@@ -1418,16 +1418,15 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
         // A REAL COPY: to(kFloat32) on an fp32 clip returns the same tensor, and
         // the in-place square_() below then squared every pixel handed to NVENC.
         auto stats = src.to(torch::kFloat32, /*non_blocking=*/false, /*copy=*/true);
+        // submit() accepts different representations across chunks. Accumulate
+        // one normalized scale or alternating uint8/float constants look varied.
+        if (src.scalar_type() == torch::kUInt8) stats.mul_(1.0 / 255.0);
         const double c_n     = static_cast<double>(stats.numel());
         const double c_min   = stats.amin().item<double>();
         const double c_max   = stats.amax().item<double>();
         const double c_sum   = stats.sum(at::kDouble).item<double>();   // accumulate in DOUBLE
         const double c_sumsq = stats.square_().sum(at::kDouble).item<double>();   // in place: no second copy
         tw_min = std::min(tw_min, c_min); tw_max = std::max(tw_max, c_max);
-        // Constant-clip threshold is RANGE-RELATIVE: uint8 frames span
-        // 0-255, float frames 0-1 — a fixed cutoff would be 255x wrong on
-        // one of them.
-        tw_range = src.dtype() == torch::kUInt8 ? 255.0f : 1.0f;
         if (std::isnan(c_sum) || std::isnan(c_min) || std::isnan(c_max)) tw_nan = true;
         tw_sum += c_sum; tw_sumsq += c_sumsq; tw_n += c_n;
         spdlog::debug("[video-stats] chunk frames={} mean={:.4f} (clip so far {} samples)",
@@ -1560,11 +1559,11 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
         const double mean = tw_sum / tw_n;
         const double var  = std::max(0.0, tw_sumsq / tw_n - mean * mean);
         const double sd   = std::sqrt(var);
-        spdlog::info("[video-stats] clip samples={} mean={:.4f} std={:.4f} range={}",
-                     static_cast<long long>(tw_n), mean, sd, tw_range);
+        spdlog::info("[video-stats] clip samples={} mean={:.4f} std={:.4f} normalized",
+                     static_cast<long long>(tw_n), mean, sd);
         // A CONSTANT clip is exactly max == min (exact in any precision); the
         // std test stays as the soft form, computed from double sums.
-        if (tw_nan || std::isnan(mean) || tw_max - tw_min <= 0.0 || sd < 0.002 * tw_range) {
+        if (tw_nan || std::isnan(mean) || tw_max - tw_min <= 0.0 || sd < 0.002) {
             spdlog::error("[tripwire] DEGENERATE VIDEO OUTPUT on cuda:{} — mean={:.4f} std={:.6f}. "
                           "NaN or constant clip; failing the encode so the job re-runs instead of shipping it.",
                           device_index, mean, sd);

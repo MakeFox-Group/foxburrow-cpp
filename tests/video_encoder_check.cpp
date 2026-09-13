@@ -54,6 +54,20 @@ void run(int device, int lane, const boost::property_tree::ptree& config) {
             c10::cuda::CUDAStreamGuard producer_guard(producer_stream);
             cancelled.submit(cpu.narrow(0, 0, 2).to(torch::Device(torch::kCUDA, device)));
         }
+        {
+            foxburrow::VideoEncoderSession constant(params, device);
+            auto flat = torch::full({2, height, width, 3}, 128,
+                torch::TensorOptions().device(torch::Device(torch::kCUDA, device)).dtype(torch::kUInt8));
+            constant.submit(flat);
+            constant.submit(flat.to(torch::kFloat32) / 255.0);
+            bool refused = false;
+            try { (void)constant.finish(); }
+            catch (const std::runtime_error& error) {
+                if (std::string(error.what()).find("degenerate video output") == std::string::npos) throw;
+                refused = true;
+            }
+            require(refused, "constant clip disguised by mixed representations was accepted");
+        }
         foxburrow::VideoEncoderSession session(params, device);
         for (int begin = 0, part = 0; begin < count; begin += chunk, ++part) {
             c10::cuda::CUDAStreamGuard producer_guard(part % 2 ? encoder_stream : producer_stream);

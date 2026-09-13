@@ -2,6 +2,7 @@
 import argparse
 import configparser
 import json
+import re
 from pathlib import Path
 import subprocess
 import numpy as np
@@ -29,8 +30,20 @@ for device in settings['devices'].split():
                 '-of', 'json', str(movie)], timeout=timeout))['streams'][0]
             assert (probe['codec_name'], probe['width'], probe['height'], int(probe['nb_read_frames'])) == (
                 'h264', width, height, count), probe
+            headers = subprocess.run([
+                'ffmpeg', '-v', 'info', '-i', str(movie), '-c:v', 'copy',
+                '-bsf:v', 'trace_headers', '-f', 'null', '-'], check=True,
+                capture_output=True, text=True, timeout=timeout).stderr
+            for field, value in {'video_signal_type_present_flag': 1, 'video_full_range_flag': 0,
+                                 'colour_description_present_flag': 1, 'colour_primaries': 1,
+                                 'transfer_characteristics': 1, 'matrix_coefficients': 1}.items():
+                assert re.search(r'\b' + field + r'\s+[01]+ = ' + str(value) + r'\b', headers), field
+            # The installed OpenH264 decoder does not propagate these SPS fields
+            # to decoded frames. Validate the fields above, then supply that exact
+            # matrix/range to its YUV->RGB conversion instead of the default guess.
             raw = subprocess.check_output([
                 'ffmpeg', '-v', 'error', '-threads', '1', '-i', str(movie),
+                '-vf', 'scale=in_color_matrix=bt709:in_range=tv:out_range=pc',
                 '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], timeout=timeout)
             expected = np.fromfile(output / (stem + '.rgb'), dtype=np.uint8).reshape(count, height, width, 3)
             actual = np.frombuffer(raw, dtype=np.uint8).reshape(expected.shape)

@@ -50,6 +50,8 @@ public:
     static std::size_t refusals() noexcept;
     static std::int64_t alloc_us() noexcept;
     static std::int64_t free_us() noexcept;
+    static bool has_deferred_releases() noexcept;
+    static void settle_deferred_releases(std::size_t limit = 1) noexcept;
 
 private:
     HostWeightSlab() = default;
@@ -60,6 +62,7 @@ private:
     bool pinned_ = false;
     std::atomic<std::size_t> used_{0};
     HostWeightSlab* quarantine_next_ = nullptr;
+    static std::atomic<HostWeightSlab*> deferred_;
 };
 
 // What PyTorch's caching host allocator is holding right now. It is the one

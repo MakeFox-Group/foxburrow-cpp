@@ -1,6 +1,7 @@
 #include "foxburrow/weights.hpp"
 
 #include "foxburrow/content_digest.hpp"
+#include "foxburrow/vmm_space.hpp"
 
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/io_meter.hpp"   // pin/D2H phase accounting
@@ -359,6 +360,8 @@ PinnedHostCensus pinned_host_census() noexcept {
 }
 
 std::size_t reclaim_pinned_host(const char* why, bool force) noexcept try {
+    fb::VmmSpace::CaptureSensitiveClaim capture_claim;
+    if (!capture_claim) return 0;
     // RATE LIMIT. empty_cache walks the free lists and issues one cudaHostFree
     // per cached block; with a blown-up cache that is tens of thousands of
     // driver calls, so a periodic guard must not run it every tick. An
@@ -453,8 +456,10 @@ std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
     if (slab->lifetime_) slab->lifetime_->bind(slab.get());
     void* pointer = nullptr;
     const auto start = std::chrono::steady_clock::now();
-    auto status = cudaHostAlloc(&pointer, bytes, cudaHostAllocDefault);
-    if (status != cudaSuccess) {
+    fb::VmmSpace::CaptureSensitiveClaim capture_claim;
+    auto status = cudaErrorNotReady;
+    if (capture_claim) status = cudaHostAlloc(&pointer, bytes, cudaHostAllocDefault);
+    if (capture_claim && status != cudaSuccess) {
         cudaGetLastError();
         if (reclaim_pinned_host("host slab pin refused", true) > 0) {
             pointer = nullptr;
@@ -468,16 +473,22 @@ std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
         g_slab_count.fetch_add(1, std::memory_order_relaxed);
         g_slab_bytes.fetch_add(bytes, std::memory_order_relaxed);
     } else {
-        cudaGetLastError();
-        g_slab_refusals.fetch_add(1, std::memory_order_relaxed);
+        if (capture_claim) {
+            cudaGetLastError();
+            g_slab_refusals.fetch_add(1, std::memory_order_relaxed);
+        }
+        // Capture excludes pinning, but does not prevent CPU preparation.
+        // The pageable representation uses exactly the same declared layout.
         slab->p_ = static_cast<std::uint8_t*>(std::aligned_alloc(kSlabAlign, bytes));
         if (!slab->p_) return {};
         slab->cap_ = bytes;
     }
-    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - start).count();
-    g_slab_alloc_us.fetch_add(elapsed, std::memory_order_relaxed);
-    io_meter_add(IoPhase::Pin, elapsed, slab->pinned_ ? bytes : 0);
+    if (capture_claim) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        g_slab_alloc_us.fetch_add(elapsed, std::memory_order_relaxed);
+        io_meter_add(IoPhase::Pin, elapsed, slab->pinned_ ? bytes : 0);
+    }
     return slab;
 } catch (...) {
     return {};
@@ -487,8 +498,38 @@ HostWeightSlab::~HostWeightSlab() {
     assert(p_ == nullptr);
 }
 
+std::atomic<HostWeightSlab*> HostWeightSlab::deferred_{nullptr};
+
+bool HostWeightSlab::has_deferred_releases() noexcept {
+    return deferred_.load(std::memory_order_acquire) != nullptr;
+}
+
+void HostWeightSlab::settle_deferred_releases(std::size_t limit) noexcept {
+    fb::VmmSpace::CaptureSensitiveClaim capture_claim;
+    if (!capture_claim) return;
+    // One owned reaper task consumes this queue; producers only push nodes.
+    while (limit-- != 0) {
+        auto* owner = deferred_.load(std::memory_order_acquire);
+        if (!owner) return;
+        while (!deferred_.compare_exchange_weak(owner, owner->quarantine_next_,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (!owner) return;
+        }
+        owner->quarantine_next_ = nullptr;
+        owner->dispose();
+    }
+}
+
 void HostWeightSlab::dispose() noexcept {
     if (pinned_ && p_) {
+        fb::VmmSpace::CaptureSensitiveClaim capture_claim;
+        if (!capture_claim) {
+            auto* head = deferred_.load(std::memory_order_relaxed);
+            do { quarantine_next_ = head; }
+            while (!deferred_.compare_exchange_weak(head, this,
+                std::memory_order_release, std::memory_order_relaxed));
+            return;
+        }
         const auto start = std::chrono::steady_clock::now();
         const auto status = cudaFreeHost(p_);
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(

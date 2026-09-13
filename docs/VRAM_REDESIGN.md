@@ -239,6 +239,24 @@ complete CPU bake peaks, and the GPU commitment-to-span transaction remain
 unfinished. Pinned free failures retain their storage and charges; capture
 coordination must prevent avoidable failures before real acceptance resumes.
 
+Host pinning, pinned-cache reclaim and slab release now enter the process-wide
+capture-sensitive gate. A preparation denied pinning by capture takes pageable
+storage with the same layout and does not report a pin failure or perform a CUDA
+call. Pinned releases denied by capture transfer their preallocated node and
+allocation lease into deferred ownership. One owned reaper task processes one
+host owner per pass, without blocking allocation or the event reaper on unrelated
+frees. Shutdown joins cleanup tasks before its final host retirement sweep.
+Failed releases still quarantine; deferred releases remain charged until cleanup.
+
+This source batch is UNBUILT and UNTESTED. The capture gate's existing two-second
+drain deadline remains a separate defect: long pin/free or other driver batches
+can exceed it. Replace deadline-based failure with coordinated capture admission
+and an appropriate eager execution alternative. Also migrate the remaining
+unfunded full-file readers and transformed host masters, finish actual host
+capacity resolution and bake peaks, and complete GPU allocation consumption.
+The local service was observed inactive/dead, Restart=no, NRestarts=0 after the
+preceding source batch; no service restart, build or workload occurred.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a
@@ -279,9 +297,10 @@ CPU baking and the other model families still require complete peak plans.
 
 Host publication/retirement checkpoint: 88434b3. The following source batch
 replaces whole-file clean-load reservation and partial slab fallback as described
-above. Immediate host follow-up: integrate capture-safe host allocation/release,
-complete allocation ownership for generic readers and transformed masters, and
-resolve actual capacity before allocation. Source-buffer leases and managed
+above. Immediate host follow-up: replace capture deadline failure with coordinated
+admission, complete allocation ownership for generic readers and transformed
+masters, and resolve actual capacity before allocation. Host pinning and release
+now use capture-sensitive admission and retained deferred ownership. Source-buffer leases and managed
 cross-pool attribution are implemented in the subsequent source batch above. Storage leases now make component
 failure ownership explicit; do not replace them with checkpoint-scoped refunds.
 

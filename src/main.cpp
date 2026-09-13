@@ -8,6 +8,7 @@
 // in the background. Requests that hit a still-hashing model block until
 // it's done.
 
+#include "foxburrow/weights.hpp"
 #include "foxburrow/shared_module_guard.hpp"   // poison_device from the D52 reaper
 #include "foxburrow/ltx_tae.hpp"
 #include "foxburrow/ltx_vae.hpp"
@@ -209,6 +210,7 @@ int main(int argc, char** argv) {
     // The reaper is the sole task producer. Declare its children first so
     // every early-return path joins the producer before draining children.
     std::array<std::atomic<bool>, fb::kMaxDevices> external_cleanup_running{};
+    std::atomic<bool> host_cleanup_running{false};
     foxburrow::OwnedTasks external_cleanup_tasks;
     foxburrow::OwnedTasks quiesce_tasks;
     // RAII: main() has many early returns (--help, bad INI, no CUDA...); a
@@ -218,13 +220,26 @@ int main(int argc, char** argv) {
         ~ReaperGuard() { g_reaper_stop.store(true, std::memory_order_relaxed); if (t.joinable()) t.join(); }
     } event_reaper_guard;
     event_reaper_guard.t = std::thread([&quiesce_tasks, &allocator_retirement_ready,
-                                      &external_cleanup_running, &external_cleanup_tasks] {
+                                      &external_cleanup_running, &external_cleanup_tasks,
+                                      &host_cleanup_running] {
         unsigned tick = 0;
         std::array<bool, fb::kMaxDevices> quiesce_started{};
         while (!g_reaper_stop.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             if (allocator_retirement_ready.load(std::memory_order_acquire))
                 foxburrow::CudaGraphSession::settle_retirement();
+            if (foxburrow::HostWeightSlab::has_deferred_releases() &&
+                !fb::VmmSpace::capture_gate_up() &&
+                !host_cleanup_running.exchange(true, std::memory_order_acq_rel)) {
+                try {
+                    external_cleanup_tasks.start([&host_cleanup_running] {
+                        foxburrow::HostWeightSlab::settle_deferred_releases();
+                        host_cleanup_running.store(false, std::memory_order_release);
+                    });
+                } catch (...) {
+                    host_cleanup_running.store(false, std::memory_order_release);
+                }
+            }
             const bool ab_tick = (++tick % 240) == 0;   // ~60 s
             // ONCE PER TICK, not once per device: stats() builds a vector
             // covering every ring, so calling it inside the device loop threw
@@ -2464,6 +2479,7 @@ int main(int argc, char** argv) {
         if (event_reaper_guard.t.joinable()) event_reaper_guard.t.join();
         external_cleanup_tasks.join();
         quiesce_tasks.join();
+        foxburrow::HostWeightSlab::settle_deferred_releases(SIZE_MAX);
         foxburrow::CpuMeter::instance().stop();
         foxburrow::DemandTracker::instance().detach();
         foxburrow::set_residency_event_bus(nullptr);

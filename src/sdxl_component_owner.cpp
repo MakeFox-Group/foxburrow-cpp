@@ -1046,8 +1046,7 @@ AutoencoderKL SDXLPipeline::get_vae() {
     } else {
         throw std::runtime_error(
             "SDXLPipeline::get_vae: no override VAE and no embedded VAE "
-            "on the bound SDXLCheckpoint (checkpoint cached with "
-            "want_embedded_vae=false; ad-hoc embedded reload NYI)");
+            "on the prepared SDXLCheckpoint");
     }
     tok_vae_ = handle.token;   // remember for ensure_vram_for_stage / OOM active
     if (!tok_vae_) return handle.model;

@@ -348,6 +348,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             ready_pool_.withdraw(stage->id());
             continue;
         }
+        try {
         std::set<int> excluded;
         while (excluded.size() < runners_.size()) {
             auto decision = scheduler_.place(*stage, excluded);
@@ -384,6 +385,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             if (!runners_[lane]->try_push(stage, item.enqueued_epoch)) break;
             rollback.transferred = true;
             break;
+        }
+        } catch (const std::exception& error) {
+            ready_pool_.withdraw(stage->id());
+            // Cancellation can release prepared metadata while placement
+            // inspects it. It must not terminate the scheduler thread or
+            // overwrite the terminal result of that attempt.
+            if (!terminal_job(owner))
+                wq.on_stage_failed(stage->id(), std::string("stage planning failed: ") + error.what());
         }
     }
     const auto stale = ready_pool_.stale_report(std::chrono::seconds(30));

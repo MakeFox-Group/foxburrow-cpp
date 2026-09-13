@@ -355,7 +355,7 @@ HostWarmer::Probe HostWarmer::probe_sdxl(const ModelEntry& entry, bool kick,
         return pr;
     }
     if (!ModelCache::initialised()) { pr.kind = ProbeKind::Unsupported; return pr; }
-    const ContentKey key = sdxl_checkpoint_pool_key(ModelFamily::SDXL, entry.path, "");
+    const ContentKey key = disp_.warm_sdxl_checkpoint_key(entry);
     auto& pool = ModelCache::system().pool_for(key.type());
     if (auto m = pool.get(key)) {
         pr.kind   = ProbeKind::Warm;
@@ -546,7 +546,7 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
                 drop_pending();
                 continue;
             }
-            const ContentKey key = sdxl_checkpoint_pool_key(ModelFamily::SDXL, entry->path, "");
+            const ContentKey key = disp_.warm_sdxl_checkpoint_key(*entry);
             auto& pool = ModelCache::system().pool_for(key.type());
             if (pool.get(key) || pool.producing(key)) { drop_pending(); continue; }   // already there
             // ADMISSION. A MAP read (forecast) protects what the bot ranks

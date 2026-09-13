@@ -401,7 +401,6 @@ private:
     // Capture the actual producer streams when taking pins. A moved guard
     // must not synchronize the releasing thread's unrelated current stream.
     std::vector<c10::cuda::CUDAStream> streams_;
-    // P2 shadow reservation riding this guard; 0 = none.
 };
 
 // ---------------------------------------------------------------------------

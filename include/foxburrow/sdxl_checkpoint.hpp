@@ -24,14 +24,8 @@ namespace foxburrow {
 // component DMA to GPU, residency lookups, metadata queries — is
 // lock-free across as many worker threads as want it.
 //
-// The embedded VAE is `optional<Weights>`: when the dispatcher knows at
-// load time that a standalone VAE override will be used, the loader
-// skips the `first_stage_model.*` keys entirely (no allocation, no host
-// memory wasted on ~160 MiB the pipeline will never touch). Per user
-// directive, the cache key does NOT encode this choice — first load
-// wins; a later request that explicitly needs the embedded VAE on a
-// checkpoint cached without one pays an ad-hoc disk reload at that
-// request's expense.
+// The embedded VAE is optional. Host cache identity includes component
+// selection and precision, so every hit satisfies its declared request.
 struct SDXLCheckpoint : Checkpoint {
     // The base class makes SDXLCheckpoint a non-aggregate, so it needs a constructor for
     // its non-default-constructible Weights members. Every other field has a default (or is

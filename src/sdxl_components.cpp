@@ -954,48 +954,27 @@ std::shared_ptr<UnetModel> UnetStore::get_or_produce(
     return m;
 }
 
-// Bake subkind when a stack is merged in, so the master types as
-// "<family>-bakes" and picks up that type's evict_priority -- the pool's
-// expression of Cache<T>'s `ephemeral=true` (baked variants go before clean).
-ContentKey sdxl_checkpoint_pool_key(ModelFamily family,
-                                    const std::filesystem::path& base_path,
-                                    const std::string& bake_sig) {
-    ContentKey k;
-    k.ref  = ModelRef{family,
-                      bake_sig.empty() ? ModelSubkind::Unknown : ModelSubkind::Bake,
-                      base_path.stem().string()};
-    k.hash = payload_hash_of(content_tag(base_path) + ":ckpt:" + bake_sig);
-    return k;
-}
-
-std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
-    ModelFamily                  family,
-    const std::filesystem::path& base_path,
-    const std::string&           bake_sig,
-    const SdxlCheckpointLoader&  loader)
-{
-    auto master = load_checkpoint_pooled_master(family, base_path, bake_sig, loader);
-    if (!master) return nullptr;
-    return static_cast<SdxlCheckpointModel*>(master.get())->checkpoint();
-}
-
-std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
-    ModelFamily                  family,
-    const std::filesystem::path& base_path,
-    const std::string&           bake_sig,
-    const SdxlCheckpointLoader&  loader)
-{
-    // Label stays the human-readable stem for both clean and baked variants --
-    // warm_baked distinguishes them from the VALUE's baked_lora_sig, never from
-    // the key, so synthesising a "<stem>#bake=<hex>" label would buy nothing and
-    // add a place the wire format could drift.
-    const auto identity = file_content_identity(base_path);
+ContentKey sdxl_checkpoint_pool_key(const FileContentIdentity& source,
+    c10::ScalarType dtype, bool embedded_vae, const std::string& bake_sig) {
+    ContentDigest digest;
+    digest.field("sdxl-host-representation-v2");
+    digest.field(source.sha256);
+    digest.integer(static_cast<std::uint64_t>(dtype));
+    digest.integer(embedded_vae ? 1 : 0);
+    digest.field(bake_sig);
     ContentKey key;
-    key.ref = ModelRef{family,
-                      bake_sig.empty() ? ModelSubkind::Unknown : ModelSubkind::Bake,
-                      base_path.stem().string()};
-    key.hash = payload_hash_of(identity.sha256 + ":ckpt:" + bake_sig);
+    key.ref = {ModelFamily::SDXL,
+        bake_sig.empty() ? ModelSubkind::Unknown : ModelSubkind::Bake,
+        source.path.stem().string()};
+    key.hash = payload_hash_of(digest.finish());
+    return key;
+}
 
+std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
+    const FileContentIdentity& identity, c10::ScalarType dtype, bool embedded_vae,
+    const SdxlCheckpointLoader& loader) {
+    const auto& base_path = identity.path;
+    const auto key = sdxl_checkpoint_pool_key(identity, dtype, embedded_vae, {});
     auto& pool = ModelCache::system().pool_for(key.type());
 
     // The pool's single producer reserves the file-size estimate before the
@@ -1035,14 +1014,18 @@ std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
             identity.require_current();
             auto ck = loader(std::move(release));
             const auto sdxl = std::dynamic_pointer_cast<const SDXLCheckpoint>(ck);
-            if (!sdxl || sdxl->source_sha256 != identity.sha256)
+            if (!sdxl || sdxl->source_sha256 != identity.sha256 ||
+                !sdxl->unet || !sdxl->clip_l || !sdxl->clip_g ||
+                sdxl->unet->dtype() != dtype || sdxl->clip_l->dtype() != dtype ||
+                sdxl->clip_g->dtype() != dtype ||
+                static_cast<bool>(sdxl->vae) != embedded_vae || !sdxl->resolved_lora_sig.empty())
                 throw std::runtime_error("checkpoint loader returned different source content: " +
                                          base_path.string());
             // ONE SAMPLE PER REAL READ into the cold-read ETA ring, whoever
             // triggered it (a job's prep, a claim kick, a map prefetch). The
             // clean load is the disk read; a bake producer's time is the merge,
             // so it is not a read sample (its nested clean load records its own).
-            if (bake_sig.empty()) {
+            {
                 std::error_code ec2;
                 const auto fb = std::filesystem::file_size(base_path, ec2);
                 note_cold_checkpoint_read(

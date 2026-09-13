@@ -143,18 +143,7 @@ public:
     Dispatcher(const Dispatcher&) = delete;
     Dispatcher& operator=(const Dispatcher&) = delete;
 
-    // SYNCHRONOUS generate — runs on the CALLER thread. The caller MUST
-    // be the unique writer to this GPU (the foxburrow GpuRunner is such
-    // a unique writer). Does the same setup the legacy worker_loop used
-    // to do: model resolve, pipeline ensure, bundle resolve, LoRA resolve,
-    // per-card defaults applied, then invokes pipe->generate(req).
-    GeneratedImage generate_direct(int worker_index, GenerateParams req);
-
-    // §7.10.7 micro-batch: N same-signature requests in one batched UNet+VAE pass.
-    std::vector<GeneratedImage>
-    generate_batch_direct(int worker_index, const std::vector<GenerateParams>& reqs);
-
-    // Setup half of generate_direct, exposed for the Stage hierarchy.
+    // Prepare the pipeline bound to an admitted GPU stage.
     // Resolves the checkpoint, ensures the per-GPU pipeline exists with
     // its model bundle + LoRAs in place, fills per-card defaults onto
     // req, and returns the Pipeline* the Stage will dispatch into.
@@ -169,7 +158,7 @@ public:
     // SAME cache key prepare_pipeline_for_generate looks up. No-op for non-SDXL / no-LoRA requests.
     // `job_id` (when given) takes a job-lifetime HOLD on the baked bag (Job::add_hold), so the pool
     // cannot evict it between the bake prep and the text_encode that consumes it.
-    void bake_loras_for(GenerateParams& req, const std::string& job_id = {});
+    void bake_loras_for(GenerateParams& req, const std::string& job_id);
 
     // CPU-only resolve + clean-checkpoint disk LOAD into the SDXLCheckpoint cache, run by the off-GPU
     // load prep stage (StageRole::Prep) AHEAD of the bake/text_encode for every SDXL job so a COLD disk
@@ -177,11 +166,9 @@ public:
     // bake_loras_for look up. Instant when the checkpoint is already resident; no-op for non-SDXL.
     // `job_id` (when given) takes a job-lifetime HOLD on the clean bag — this is what makes the
     // "never evict a master a running job holds" rule true between the prep and the GPU stages.
-    void load_checkpoint_for(GenerateParams& req, const std::string& job_id = {});
+    void load_checkpoint_for(GenerateParams& req, const std::string& job_id);
     // Scheduler-only warm lookup: no file-content reads, waits or materialisation.
     void try_prepare_sdxl_identity(GenerateJob& job);
-    // Fused wrappers prepare against each real member's ownership boundary.
-    std::shared_ptr<const PreparedSdxlWeights> prepare_sdxl_for_execution(GenerateJob& job);
 
     // HOST WARMER — the bot's cache map + readiness hints (host_warmer.hpp).
     HostWarmer& host_warmer() { return *warmer_; }
@@ -189,6 +176,7 @@ public:
     // Background host-warm of ONE clean SDXL checkpoint, keyed exactly as a job with no VAE override
     // would key it (config_.vae_sdxl_default decides want_embedded_vae) so the produce lands under the
     // key prepare_pipeline_for_generate / load_checkpoint_for look up. Returns the pool's handle.
+    ContentKey warm_sdxl_checkpoint_key(const ModelEntry& entry) const;
     std::shared_ptr<ModelBase> warm_sdxl_checkpoint_host(const ModelEntry& entry);
     // Claim-time host-cache gate switch (INI [scheduler], reloadable without a restart).
     void set_cold_policy(bool cold_claim_refuse) {
@@ -376,7 +364,7 @@ public:
 
     // sdxl_checkpoint_cache() is GONE. Materialised checkpoints (SDXL clean +
     // baked, and Anima's baked DiT bags) are masters in the [cache-N] pools,
-    // reached through load_checkpoint_pooled(). There is no accessor because
+    // reached through load_sdxl_checkpoint_master(). There is no accessor because
     // there is no second store to reach.
 
     const std::filesystem::path& vlm_dir() const { return config_.vlm_dir; }
@@ -409,17 +397,6 @@ private:
     // no synthetic file path or rounded display signature authorizes reuse.
     SdxlCheckpointLoader make_clean_sdxl_loader(
         std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae);
-    // `master_out` (optional) receives the pool's handle to the baked bag, for
-    // the job-lifetime hold (Job::add_hold) — the inner Checkpoint pointer the
-    // return value carries does not move the pool's use_count.
-    std::shared_ptr<const SDXLCheckpoint> bake_sdxl_variant(
-        const std::filesystem::path& base_path,
-        SdxlCheckpointLoader clean_loader,
-        std::vector<std::pair<std::shared_ptr<const Weights>, float>> stack,
-        const std::vector<LoraRequest>& loras,
-        torch::Device bake_dev,
-        std::shared_ptr<ModelBase>* master_out = nullptr);
-
     struct Worker {
         // A worker no longer carries a residency handle. It used to take a
         // shared_ptr to the PHYSICAL card's ledger, with a standing warning that
@@ -505,7 +482,6 @@ private:
         // the /status snapshot contract and the foxburrow scheduler
         // reads it to skip not-yet-ready cards.
         std::atomic<bool> warming_up{false};
-        std::atomic<std::uint64_t> jobs_completed{0};
 
         // Protects gpu (role + pinned_models) against concurrent config
         // readers (admin endpoints).

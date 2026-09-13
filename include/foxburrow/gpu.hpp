@@ -632,6 +632,7 @@ private:
         // Only exact resident payloads earn sharing credit. Unresolved and
         // differently represented copies remain charged independently.
         std::map<std::string, std::size_t> shared;
+        std::shared_ptr<TenancyPins> resident_hold;
     };
     std::unordered_map<std::string, StageClaim> stage_claims_;
     std::size_t claimed_bytes_locked(const StageClaim* candidate = nullptr,

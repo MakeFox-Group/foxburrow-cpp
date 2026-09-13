@@ -270,46 +270,13 @@ private:
 using SdxlCheckpointLoader =
     std::function<std::shared_ptr<const Checkpoint>(std::function<void()>)>;
 
-// Family-parameterised, though SDXL is now the only family that bags. Anima's
-// baked-DiT bag used to share this store; it became a ComponentModel host master
-// instead, since a per-file bag beside a per-component master charges the same
-// bytes to two pools. `family` decides which pool the master is charged to and
-// stays parameterised because that is the property a future bag would need --
-// not because one exists.
-//
-// get_checkpoint_pooled_if_present() was deleted with the Anima bag: it existed
-// so that path could ask "is the host bag already there?" before re-capturing
-// from VRAM, and the generic master answers that question itself.
-std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
-    ModelFamily                  family,
-    const std::filesystem::path& base_path,
-    const std::string&           bake_sig,
-    const SdxlCheckpointLoader&  loader);
+// Exact host representation identity, shared by preparation and the warmer.
+// Component selection and precision are part of the value being cached.
+ContentKey sdxl_checkpoint_pool_key(const FileContentIdentity& source,
+    c10::ScalarType dtype, bool embedded_vae, const std::string& bake_sig);
 
-// The SAME produce, returning the POOL'S OWN handle (the SdxlCheckpointModel
-// master) instead of the inner Checkpoint. This is what a job holds for its
-// lifetime (Job::add_hold): the pool's never-evict-a-held-master rule tests the
-// master's use_count, and the inner pointer the pipeline keeps does not move it.
-// load_checkpoint_pooled is this plus `->checkpoint()`.
-std::shared_ptr<ModelBase> load_checkpoint_pooled_master(
-    ModelFamily                  family,
-    const std::filesystem::path& base_path,
-    const std::string&           bake_sig,
-    const SdxlCheckpointLoader&  loader);
-
-// The pool key a checkpoint masters under: (family, clean-or-bake subkind, stem)
-// + digest(full_file_digest + ":ckpt:" + resolved_bake_sig). Verified file
-// digests are memoized by file version, so unchanged warm probes perform no
-// model-data reads. Exposed for the host warmer + claim gate.
-ContentKey sdxl_checkpoint_pool_key(ModelFamily family,
-                                    const std::filesystem::path& base_path,
-                                    const std::string& bake_sig);
-
-inline std::shared_ptr<const Checkpoint> load_sdxl_checkpoint_pooled(
-    const std::filesystem::path& base_path,
-    const std::string&           bake_sig,
-    const SdxlCheckpointLoader&  loader) {
-    return load_checkpoint_pooled(ModelFamily::SDXL, base_path, bake_sig, loader);
-}
+std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
+    const FileContentIdentity& source, c10::ScalarType dtype, bool embedded_vae,
+    const SdxlCheckpointLoader& loader);
 
 }  // namespace foxburrow

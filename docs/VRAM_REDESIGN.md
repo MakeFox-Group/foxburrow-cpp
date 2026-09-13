@@ -57,6 +57,18 @@ make_room. Stage-success publication moves after resource-guard destruction,
 stream completion, claim release and lane readiness. This batch is UNBUILT and
 UNTESTED; no runtime success is claimed.
 
+Host checkpoint keys now include prepared dtype and embedded-VAE selection;
+the CPU warmer uses the same key function as job preparation. The replaced
+untyped checkpoint wrappers and direct generation/batch entry points are
+removed. GPU SDXL preparation only binds completed CPU state and cannot read
+or bake a missing checkpoint. Separate component-selection variants still
+need to share their unchanged host slices instead of duplicating them.
+Dispatch sharing credit now retains pins on the exact resident tokens through
+completion; claim destruction releases those pins outside the admission lock.
+Planning exceptions are contained to their attempt so cancellation of prepared
+metadata cannot kill the scheduler thread. These changes remain UNBUILT and
+UNTESTED. Local service remains inactive, Restart=no, NRestarts=0.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a

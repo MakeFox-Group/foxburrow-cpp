@@ -1059,10 +1059,23 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::st
     claim.model = stage.model_ref().label;
     claim.bytes = stage.expected_vram_cost(*this);
     const auto keys = stage.keep_set(*this);
-    // Include representation bytes in the sharing identity. A payload alone
-    // describes contents, but cannot prove that two materializations alias.
+    // Sharing credit owns the resident copy from dispatch until CUDA
+    // completion. An eviction between a snapshot and execution cannot turn
+    // shared bytes into an unbudgeted reload on several lanes.
+    std::vector<TenantId> tokens;
+    const auto before = residency_snapshot();
+    std::unordered_set<TenantId> selected;
+    for (const auto& key : keys) {
+        if (!key.valid()) continue;
+        for (const auto& row : before) {
+            if (!row.payload.valid() || key.hash != row.payload) continue;
+            if (selected.insert(row.token).second) tokens.push_back(row.token);
+            break;
+        }
+    }
+    claim.resident_hold = std::make_shared<TenancyPins>(pin(tokens));
     for (const auto& row : residency_snapshot()) {
-        if (!row.payload.valid()) continue;
+        if (!claim.resident_hold->holds(row.token) || !row.payload.valid()) continue;
         for (const auto& key : keys) {
             if (!key.valid() || key.hash != row.payload) continue;
             const auto identity = row.payload.digest.hex() + "/" + std::to_string(row.token);
@@ -1123,8 +1136,13 @@ bool Gpu::resize_stage_claim(const std::string& stage, std::size_t bytes) {
 }
 
 void Gpu::release_stage_claim(const std::string& stage) {
-    std::lock_guard lk(stage_claim_mu_);
-    stage_claims_.erase(stage);
+    decltype(stage_claims_)::node_type retired;
+    {
+        std::lock_guard lk(stage_claim_mu_);
+        retired = stage_claims_.extract(stage);
+    }
+    // Releasing resident ownership may synchronize captured streams. Never
+    // hold the card's admission lock while a driver operation can block.
 }
 bool Gpu::stage_claimed(const std::string& stage) const {
     std::lock_guard lk(stage_claim_mu_);

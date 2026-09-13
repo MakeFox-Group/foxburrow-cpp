@@ -448,3 +448,29 @@ The real WorkQueue completion check passed again after the transfer changes.
 No new kernel Xid was logged during these dedicated checks. These results do
 not yet prove the full mixed workload or resolve late external allocation
 pressure. The fourth unchanged canonical mixed run is next.
+
+## Fourth mixed run and follow-up batch, 06:58 CDT
+
+Run 51a0133744aa474087f9a584dcee58fe, PID 184297, started at 06:50:55 with
+the native NVFP4, transfer and encoder replacements. Gemma loaded on cuda:1 at
+06:51:07 and completed two LTX jobs; Gemma loaded on cuda:0 at 06:53:22 and
+text encoding progressed to the connector. No new Xid appeared in that sequence.
+The run has failed overall: repeated cuBLAS internal errors, FlashAttention
+cudaFuncSetAttribute/unknown errors, and accepted-job admission refusals remain.
+Some unknown errors occur with approximately 512 MiB driver-free, while later
+failures occur with 1-31 MiB; do not attribute every failure to memory based
+only on the generic exception text. The run is still finishing at this checkpoint.
+
+The next batch removes obsolete LoRA corruption probes and the extra full-output
+copy justified by a false NVFP4 workspace-alias claim. All linear paths return
+owned output storage; low-rank fused and sliced updates already accumulate in
+place. The concurrent numerical check now also mutates selected native outputs
+while peer streams continue submitting. The LTX exclusive-module guard remains
+pending an audit of all module mutation; its superseded scalar-fault diagnosis
+was removed from the source comments.
+
+CUDA driver error logging is registered through cuLogsRegisterCallback after
+INI log-level configuration, before device work. It uses the existing logger,
+makes no CUDA calls inside the callback and retains the sink for process
+teardown. This collects the driver explanation for otherwise opaque errors
+without environment settings. This follow-up batch is not built or tested yet.

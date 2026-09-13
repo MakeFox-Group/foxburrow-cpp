@@ -323,115 +323,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // Only fires when the loader chose at-output mode (the bf16
         // path bakes LoRAs into `weight` and leaves this empty).
         if (!loras.empty()) {
-            // WHAT IS THE DELTA ACTUALLY WORTH, AGAINST THE ACTUAL OUTPUT?
-            //
-            // Every argument about whether a LoRA can corrupt an image has been
-            // made from STATIC weight norms, and they have all been wrong in both
-            // directions: a rank-64 adapter has a small Frobenius norm relative to
-            // W by construction, yet is aligned with the directions that matter,
-            // so ||dW||/||W|| says nothing useful. This is the number that does --
-            // ||delta|| / ||out|| on real activations, at the layer, in the run.
-            //
-            // <1% means the LoRA is a gentle nudge and the corruption is
-            // elsewhere. Order 1 or more means the application is wrong, and the
-            // ratio itself says by how much: ~N for an N-fold double-apply.
-            //
-            // Rate-limited to once every 10s so it costs two reductions, not a
-            // per-call tax on 259 modules x 50 blocks x 8 steps.
-            static std::atomic<std::int64_t> s_next_lora_probe_ms{0};
-            bool lora_probe = false;
-            {
-                const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                auto due = s_next_lora_probe_ms.load(std::memory_order_relaxed);
-                if (now_ms >= due && s_next_lora_probe_ms.compare_exchange_strong(
-                        due, now_ms + 10000, std::memory_order_relaxed)) {
-                    lora_probe = true;
-                }
-            }
-            // ABSMAX, not rms. A LoRA that wrecks a handful of channels moves
-            // the rms by nothing -- measured ratio 1.0000 while the picture was
-            // visibly destroyed -- because the mean is dominated by the
-            // thousands of channels it left alone. The outlier is the artifact.
-            double probe_base_rms = 0.0, probe_base_max = 0.0;
-            if (lora_probe) {
-                auto f = out.detach().to(torch::kFloat32);
-                probe_base_rms = std::sqrt(f.pow(2).mean().item<double>());
-                probe_base_max = f.abs().max().item<double>();
-            }
-
             for (const auto& l : loras) {
-                // FUSED PATH: accumulate straight into `out` with one GEMM.
-                //
-                // The general path below builds a full [tokens, out_features]
-                // delta, scales it, then adds it -- three passes over a tensor
-                // the size of the layer's whole output. On H3's mlp.fc1 at a
-                // packed 22600-token sequence that is a 1.3 GiB temporary read
-                // and written three times, per module, per block, per step.
-                //
-                // addmm_ computes out = 1*out + scale*(xA @ B^T) inside cuBLAS,
-                // so the delta never exists: no allocation, no extra traffic,
-                // and the scale rides the GEMM's alpha instead of a separate
-                // elementwise pass.
-                //
-                // Conditions are exactly what makes the rewrite safe: full-width
-                // (a sliced destination is strided, and addmm_ wants its output
-                // contiguous), 2-D-viewable, and dtypes already matching.
-                // DISABLED PENDING VERIFICATION AGAINST A REAL QUANTISED GEMM.
-                //
-                // This path has never once produced a correct frame: it landed
-                // before the LoRA actually reached the DiT (the prompt-rewrite
-                // ordering bug meant the tag was being discarded), so every
-                // LoRA render to date ran through code that was never observed
-                // working. It was validated only against a standalone contiguous
-                // tensor, NOT against nvfp4_linear's output, which is what H3
-                // actually feeds it.
-                //
-                // The measured LoRA delta is tiny -- absmax 7e-4 against base
-                // weights around 1e-3..1e-2 -- so it cannot corrupt an image by
-                // magnitude. That the picture changes drastically when a LoRA is
-                // attached therefore indicts the APPLICATION, and this is the
-                // only part of it that is new and unproven.
-                //
-                // Re-enable only with a numeric check against the quantised
-                // path's real output, not a synthetic tensor.
-                // RE-ENABLED: tested with it off and the corruption was
-                // unchanged, so this path is not implicated. The traffic it
-                // saves is real -- a full [tokens, out_features] temporary,
-                // 1.3 GiB on H3's mlp.fc1, allocated/written/re-read per module
-                // per block per step.
-                // OFF. With the payload-hash bug fixed, weight 0.0 renders clean
-                // and weight 1.0 renders corrupted on an IDENTICAL cached DiT --
-                // so the delta is the cause, and this is the only part of
-                // applying it that is new.
-                //
-                // The earlier "fused off, still corrupted" test was INVALID: it
-                // ran before the payload fix, so the LoRA'd job was still being
-                // handed a rebuilt DiT, which corrupts on its own. Both suspects
-                // were confounded by the same bug and neither was ever actually
-                // cleared.
-                //
-                // Note the probe cannot see this class of failure: addmm_ writes
-                // IN PLACE into the tensor nvfp4_linear returned, and the probe
-                // measures that same tensor before and after. If the buffer is
-                // being corrupted rather than a value added -- an aliased or
-                // workspace-backed output that is not safe to mutate -- the
-                // measurement reads x1.0000 while the contents are wrecked.
-                // RE-ENABLED. Both this and the out-of-place accumulate below
-                // were disabled while hunting a corruption that turned out to be
-                // the LoRA FILE (the non-EMA ckpt850, which its author documents
-                // as over-sharpened). Neither was ever implicated.
-                //
-                // Leaving them off is not free: the general path materialises a
-                // [tokens, out_features] delta AND, out-of-place, a second
-                // full-size out -- ~2.6 GiB of transients per module on H3's
-                // mlp.fc1, which OOM-looped the card at 8 steps. addmm_
-                // accumulates inside cuBLAS with no temporary at all.
-                constexpr bool kFusedLoraAddmm = true;
+                // Full-width, matching-dtype low-rank updates accumulate into
+                // the owned GEMM result without a full output-sized temporary.
                 const int64_t nout = out.size(-1);
                 bool fused = false;
-                if (kFusedLoraAddmm
-                    && l.row_size == 0 && l.A.defined() && l.B.defined()
+                if (l.row_size == 0 && l.A.defined() && l.B.defined()
                     && !l.D.defined()
                     && out.is_contiguous() && input.is_contiguous()
                     && l.A.scalar_type() == input.scalar_type()
@@ -468,75 +365,11 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                         out.slice(-1, l.row_offset, l.row_offset + l.row_size)
                            .add_(delta, l.scale);
                     } else {
-                        // OUT-OF-PLACE. Every LoRA path here has mutated `out`
-                        // in place -- addmm_ in the fused form, add_ in this one
-                        // -- and both corrupt identically on an NVFP4 base while
-                        // the same code serves LTX correctly. What they share is
-                        // the mutation, not the arithmetic.
-                        //
-                        // nvfp4_linear's result is not ours to write into: the
-                        // native fp4 GEMM goes through _scaled_mm_v2 and its
-                        // output may alias or be backed by a reused workspace,
-                        // which nothing in the signature promises otherwise. A
-                        // fresh tensor costs one allocation per module and is
-                        // the only form that cannot corrupt its input.
-                        out = at::add(out, delta, l.scale);
+                        // Every linear path returns its own output storage;
+                        // same-stream accumulation is ordered after its GEMM.
+                        out.add_(delta, l.scale);
                     }
                 }
-                // COMPLETE COVERAGE, ONE PASS. The rate-limited probe above
-                // sampled ~7 modules out of ~100,000 invocations and reported
-                // x1.0000 every time -- which proved nothing, because a single
-                // bad module among 259 would almost never be sampled. This runs
-                // on EVERY module for the first forward only (259 reductions,
-                // once) and reports the worst ratio seen.
-                // Disabled: it allocated two full-size abs() copies per module
-                // for its first 259 calls, which is real VRAM pressure on a card
-                // that is already tight. It did its job -- it proved the delta
-                // was inert on every module -- and can be switched back on if a
-                // LoRA is ever suspected again.
-                // RAN 2026-08-07 on all 259 modules, real activations, scale 1.0:
-                //   min 0.0000  p50 0.0004  p90 0.0032  MAX 0.0081
-                // No outlier, no double-apply -- the delta is a uniform sub-1%
-                // nudge on every module. That settles "is the LoRA misapplied":
-                // it is not. Do not re-run this without also setting
-                // kFusedLoraAddmm=false, or it measures nothing (see below).
-                constexpr bool kLoraFullSweep = false;
-                if (kLoraFullSweep) {
-                    static std::atomic<int> s_full_sweep{0};
-                    if (s_full_sweep.load(std::memory_order_relaxed) < 259
-                        && delta.defined()) {
-                        s_full_sweep.fetch_add(1, std::memory_order_relaxed);
-                        auto d = delta.detach().to(torch::kFloat32);
-                        auto o = out.detach().to(torch::kFloat32);
-                        const double dmax = d.abs().max().item<double>() * std::abs(l.scale);
-                        const double omax = o.abs().max().item<double>();
-                        if (omax > 0 && dmax / omax > 0.02) {
-                            spdlog::warn("[lora-sweep] out[{}x{}] delta_absmax={:.5f} "
-                                         "out_absmax={:.4f} ratio={:.4f} scale={:.3f}",
-                                         in_features_, out_features_, dmax, omax,
-                                         dmax / omax, l.scale);
-                        }
-                    }
-                }
-
-                if (lora_probe) {
-                    auto f = out.detach().to(torch::kFloat32);
-                    const double a_rms = std::sqrt(f.pow(2).mean().item<double>());
-                    const double a_max = f.abs().max().item<double>();
-                    const int64_t bad  = (~torch::isfinite(f)).sum().item<int64_t>();
-                    spdlog::info("[lora-probe] out[{}x{}] rms {:.4f}->{:.4f} (x{:.4f})  "
-                                 "ABSMAX {:.4f}->{:.4f} (x{:.4f}){}  n={} scale={:.3f} "
-                                 "rank={} fused={}",
-                                 in_features_, out_features_,
-                                 probe_base_rms, a_rms,
-                                 probe_base_rms > 0 ? a_rms / probe_base_rms : 0.0,
-                                 probe_base_max, a_max,
-                                 probe_base_max > 0 ? a_max / probe_base_max : 0.0,
-                                 bad ? "  ** NON-FINITE **" : "",
-                                 loras.size(), l.scale,
-                                 l.A.defined() ? l.A.size(0) : 0, fused);
-                }
-
                 // Additive bias delta (broadcast over the leading dims).
                 if (l.bias_delta.defined()) {
                     auto bd = l.bias_delta;

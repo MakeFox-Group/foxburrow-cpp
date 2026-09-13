@@ -756,6 +756,24 @@ int main(int argc, char** argv) {
             return 2;
         }
         spdlog::set_level(spdlog::level::from_str(ini.server.log_level));
+        // Retain the log sink for the process lifetime: CUDA may report errors
+        // from background threads and during static resource teardown. The
+        // callback makes no CUDA calls and cannot propagate an exception.
+        auto* driver_logger = new std::shared_ptr<spdlog::logger>(spdlog::default_logger());
+        const auto driver_log_status = cuLogsRegisterCallback(
+            [](void* data, CUlogLevel level, char* message, std::size_t length) noexcept {
+                try {
+                    auto& logger = *static_cast<std::shared_ptr<spdlog::logger>*>(data);
+                    while (length && (message[length - 1] == '\0' || message[length - 1] == '\n')) --length;
+                    logger->log(level == CU_LOG_LEVEL_ERROR ? spdlog::level::err : spdlog::level::warn,
+                                "[cuda-driver] {}", std::string_view(message, length));
+                } catch (...) {}
+            }, driver_logger, nullptr);
+        if (driver_log_status != CUDA_SUCCESS) {
+            delete driver_logger;
+            spdlog::warn("[cuda-driver] error log registration failed: {}", static_cast<int>(driver_log_status));
+        }
+
         // Apply the INI policy through the allocator API before device work.
         if (!ini.defaults.cuda_alloc_conf.empty()) {
             // HARD GUARD (D58): the two settings documented above as

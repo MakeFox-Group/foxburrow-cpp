@@ -1842,54 +1842,11 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // a pin window at all.
         const auto _pin = Gpus::instance().card(device_.index())
                               .pin(ltx_active({dit_token_}));
-        // NO LOCK ON THE ORDINARY PATH — THIS IS WHY LANES DENOISE CONCURRENTLY.
-        //
-        // The DiT copy is SHARED by every lane on this card, and a resident
-        // forward is now a PURE FUNCTION of its arguments and the (read-only)
-        // weights: frame_rate and cond_tokens used to be stashed on the module
-        // (frame_rate_, blocks_[i]->cond_tokens_) and are threaded through as
-        // arguments instead. Concurrent reads of the same weights are safe, so N
-        // lanes can sample at once out of ONE ~10 GiB copy.
-        //
-        // Two paths still carry mutable module state and MUST serialise:
-        //
-        //   stream_blocks — load_block/free_block re-seat block parameters in
-        //                   place and drive a module-member BlockPrefetcher.
-        //   cuda_graph    — the capture owns g_x_/g_ctx_/g_pos_ static I/O
-        //                   buffers that every replay overwrites.
-        //
-        // Neither is active on a card that holds the DiT resident with graphs
-        // off, which is the configuration this is tuned for; when either IS
-        // active the guard orders both the host enqueue and the GPU work.
-        // ...but "safe to read concurrently" is NOT "safe to read unguarded".
-        // Taking no guard at all also skipped the CUDA event fence, so a lane
-        // could read weights another lane's restore was still copying in on a
-        // different stream. The SHARED mode keeps N lanes sampling at once out
-        // of one copy while still ordering every one of them behind the last
-        // write to it.
-        // ONE DENOISE AT A TIME PER CARD.
-        //
-        // Exclusive unconditionally. The DiT is a single per-card copy, so this
-        // mutex is per-GPU by construction: whichever lane holds it, the other
-        // waits, and the CUDA event in the guard orders their kernels too.
-        //
-        // This is a containment decision, not a diagnosis. Two identical
-        // forwards of this module — same weights, same inputs, with the
-        // activation quantiser proven bit-identical at the GEMM boundary — still
-        // return different results whenever a peer lane is running, and are
-        // bit-exact when one runs alone. Everything reachable from here has been
-        // measured and cleared: every individual op (mm, sdpa, element-wise,
-        // rms_norm, the affine modulation, attn1, attn2, v2a, the audio norm,
-        // ff_in) reproduces at the real shapes; the connector and the VAE
-        // reproduce under the same load; no bus tensor changes between producer
-        // and consumer; no DiT load overlaps a peer's sampling window. What is
-        // left sits inside _scaled_mm_v2, and this stops shipping broken video
-        // while that is pursued upstream.
-        //
-        // The cost is real and bounded: only the denoise serialises. text_encode,
-        // connect, image_encode, vae_decode and encode_video keep their own
-        // guards and still overlap across lanes, so a queued job's cheap stages
-        // continue to fill the other lane.
+        // The shared per-card module is guarded through GPU completion.
+        // Streaming and graph replay mutate module-owned buffers. Resident
+        // forward concurrency still needs an audit of the complete module's
+        // mutation paths before this guard can use shared mode. The former
+        // NVFP4 process-global scalar defect is fixed at the GEMM boundary.
         SharedModuleGuard dit_stream_lk(dit_mu_, device_,
                                         SharedModuleGuard::Mode::Exclusive);
         record_module_stream(*dit, device_);

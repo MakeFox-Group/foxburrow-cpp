@@ -59,6 +59,7 @@ void run(int device, int lane, const std::vector<Shape>& shapes,
     const auto dev = torch::Device(torch::kCUDA, device);
     const int iterations = config.get<int>("nvfp4.iterations");
     const double tolerance = config.get<double>("nvfp4.max_relative_rms");
+    const double output_delta = config.get<double>("nvfp4.output_delta");
     start.arrive_and_wait();
     for (const auto shape : shapes) {
         const auto [m, n, k] = shape;
@@ -90,15 +91,22 @@ void run(int device, int lane, const std::vector<Shape>& shapes,
         auto reference = decoded_input.matmul(decoded_weight.t()).to(torch::kCPU);
         auto biased_reference = reference + bias.to(torch::kFloat32).to(torch::kCPU);
         std::vector<torch::Tensor> results;
-        for (int iteration = 0; iteration < iterations; ++iteration)
-            results.push_back(foxburrow::nvfp4::nvfp4_linear(
-                input, weight, blocks, global, iteration % 2 ? bias : torch::Tensor{}));
+        for (int iteration = 0; iteration < iterations; ++iteration) {
+            auto result = foxburrow::nvfp4::nvfp4_linear(
+                input, weight, blocks, global, iteration % 2 ? bias : torch::Tensor{});
+            // A linear result owns writable storage. Exercise accumulation
+            // while other streams continue submitting GEMMs and reusing scratch.
+            if (iteration % 4 >= 2) result.add_(output_delta);
+            results.push_back(std::move(result));
+        }
         // No synchronization between submissions. Independent lanes vary both
         // activation and weight globals while every result remains observable.
         double worst_relative = 0;
         for (std::size_t iteration = 0; iteration < results.size(); ++iteration) {
             auto actual = results[iteration].to(torch::kFloat32).to(torch::kCPU);
-            const auto& expected = iteration % 2 ? biased_reference : reference;
+            auto expected = iteration % 2 ? biased_reference : reference;
+            if (iteration % 4 >= 2)
+                expected = expected.to(torch::kBFloat16).to(torch::kFloat32) + output_delta;
             const double rms = expected.square().mean().sqrt().item<double>();
             require(rms > 0, "empty reference signal");
             require(actual.isfinite().all().item<bool>(), "non-finite native NVFP4 result");

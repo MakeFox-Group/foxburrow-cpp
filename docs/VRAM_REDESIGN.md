@@ -170,6 +170,24 @@ slots, streamed rings, cross-thread preparation and input-sharing credit need
 the same integration. Grouping existing live spans closes one accounting gap
 but does not establish an atomic reservation-to-allocation contract.
 
+Host-pool publication now owns the preparation reservation until model insertion
+atomically replaces it. Publication counts only new allocation identities and
+recomputes those identities after an eviction unlock. Failed production retains
+the per-key latch until storage cleanup and error publication finish. LRU touch
+uses allocation-free splicing; insertion rolls back its list node on map failure.
+Observer exceptions cannot contradict a success already delivered to waiters.
+
+Normal and emergency host eviction now share checked retirement. A candidate
+remains in the map while GPU unloads run outside the pool mutex. Retirement
+rechecks ownership and device copies after relocking; a new holder or declined
+release preserves the entry. Removed storage remains charged through destruction
+outside the mutex, and eviction callbacks run after that cleanup. Dead-master
+reaping also destroys detached owners outside the pool lock. This batch is
+UNBUILT and UNTESTED. It fixes ownership transitions, not host preparation sizing:
+whole-file estimates, selected-component peak claims, cross-pool shared allocation
+ownership and host capacity resolution remain unfinished. The local service is
+inactive/dead with Restart=no and NRestarts=0; no workload or build ran.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a
@@ -203,10 +221,12 @@ checkpoint pool's winning producer but before reserve_host can evict useful
 masters. Creating component producers before the checkpoint single-flight
 selection can deadlock: a checkpoint winner could wait for a component whose
 producer is itself waiting on that checkpoint. The present whole-file scalar
-host reservation remains a guess. Its lifetime ends before model insertion,
-leaving a publication gap. Replacing this requires shared-allocation-aware
-preparation claims and an atomic handoff into the pool; increasing a scalar
-estimate would not fix either ownership problem.
+host reservation remains a guess. The publication gap is now removed: the
+winning producer transfers its reservation into the insertion transaction, and
+failure cleanup retains it through destruction. The next change must replace
+that scalar estimate with shared-allocation-aware preparation peak claims,
+selected inside the checkpoint winner before host eviction. Increasing a scalar
+estimate would not fix preparation planning.
 
 Dispatcher::prepare_pipeline_for_generate still resolves registry entries,
 waits for hashes, resolves LoRAs and chooses bundles on GPU lanes for non-SDXL

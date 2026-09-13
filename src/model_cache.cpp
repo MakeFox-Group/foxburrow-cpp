@@ -9,9 +9,21 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace foxburrow {
+
+namespace {
+std::size_t checked_host_sum(std::size_t a, std::size_t b) {
+    if (b > std::numeric_limits<std::size_t>::max() - a)
+        throw std::overflow_error("host allocation byte total overflow");
+    return a + b;
+}
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // ModelPool
@@ -85,10 +97,34 @@ std::size_t ModelPool::resident_bytes_locked_() const {
         (void)k;
         if (!e.model) continue;
         e.model->for_each_host_alloc([&](const void* p, std::size_t bytes) {
-            if (p && seen.insert(p).second) n += bytes;
+            if (p && seen.insert(p).second) n = checked_host_sum(n, bytes);
         });
     }
     return n;
+}
+
+std::size_t ModelPool::additional_bytes_locked_(const ModelBase& incoming) const {
+    std::unordered_set<const void*> seen;
+    for (const auto& [key, entry] : map_) {
+        if (!entry.model) continue;
+        entry.model->for_each_host_alloc([&](const void* p, std::size_t) {
+            if (p) seen.insert(p);
+        });
+    }
+    std::size_t bytes = 0;
+    incoming.for_each_host_alloc([&](const void* p, std::size_t n) {
+        if (p && seen.insert(p).second) bytes = checked_host_sum(bytes, n);
+    });
+    return bytes;
+}
+
+bool ModelPool::fits_locked_(std::size_t incoming, std::size_t credit) const {
+    assert(credit <= pending_);
+    if (max_bytes_ == 0) return true;
+    const auto resident = resident_bytes_locked_();
+    if (resident > max_bytes_) return false;
+    const auto remaining = max_bytes_ - resident;
+    return pending_ - credit <= remaining && incoming <= remaining - (pending_ - credit);
 }
 
 void ModelPool::trim_to_budget(const ContentKey* keep) {
@@ -117,7 +153,8 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect) const {
     // "fits" only because two in-flight masters have not inserted yet is a pool
     // that is about to fail its own guarantee.
     const std::size_t resident = resident_bytes_locked_();
-    if (resident + pending_ + bytes <= max_bytes_) return true;
+    if (resident <= max_bytes_ && pending_ <= max_bytes_ - resident &&
+        bytes <= max_bytes_ - resident - pending_) return true;
     if (forever_) return false;         // nothing is evictable, by definition
     // WHAT IS ACTUALLY EVICTABLE, not "everything".
     //
@@ -177,7 +214,7 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect) const {
     std::vector<const ModelBase*> evictable_entries;
     for (const auto& [k, e] : map_) {
         if (!e.model) continue;
-        if (unevictable(k, e.model)) {
+        if (e.retiring || unevictable(k, e.model)) {
             e.model->for_each_host_alloc([&](const void* p, std::size_t) {
                 if (p) pinned.insert(p);
             });
@@ -189,22 +226,23 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect) const {
     std::unordered_set<const void*> seen;
     for (const ModelBase* m : evictable_entries) {
         m->for_each_host_alloc([&](const void* p, std::size_t b) {
-            if (p && !pinned.count(p) && seen.insert(p).second) evictable += b;
+            if (p && !pinned.count(p) && seen.insert(p).second) evictable = checked_host_sum(evictable, b);
         });
     }
-    return resident + pending_ + bytes <= max_bytes_ + evictable;
+    const auto retained = resident > evictable ? resident - evictable : 0;
+    return retained <= max_bytes_ && pending_ <= max_bytes_ - retained &&
+           bytes <= max_bytes_ - retained - pending_;
 }
 
 void ModelPool::touch_lru_(const ContentKey& k) {
     auto it = map_.find(k);
     if (it == map_.end()) return;
-    lru_.erase(it->second.lru);
-    lru_.push_front(k);
-    it->second.lru = lru_.begin();
+    lru_.splice(lru_.begin(), lru_, it->second.lru);
 }
 
-void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&,
-                              const ContentKey* keep) {
+void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>& lk,
+                              const ContentKey* keep, std::size_t credit,
+                              const ModelBase* prepared) {
     if (max_bytes_ == 0 || forever_) return;
     // Coldest first, but a type whose evict_priority is below 1 goes ahead of
     // its neighbours even when recency would tie -- that is how "baked variants
@@ -222,7 +260,8 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     // row's NEXT retirement granted with the module live — the owner-release
     // UAF premise. Skip them like in_use_skipped.
     std::unordered_set<ContentKey, ContentKeyHash> declined;
-    while (resident_bytes_locked_() + pending_ + incoming > max_bytes_ && !lru_.empty()) {
+    while (!fits_locked_(prepared ? additional_bytes_locked_(*prepared) : incoming, credit)
+           && !lru_.empty()) {
         auto victim = lru_.end();
         double worst = 1e18;
         int    worst_rank = 0;   // pass 2 only: the least-wanted rank seen so far
@@ -248,7 +287,7 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // investigation at an admission narrative.
             if (declined.count(*it)) { ++declined_skipped; continue; }
             auto m = map_.find(*it);
-            if (m == map_.end()) continue;
+            if (m == map_.end() || m->second.retiring) continue;
             // SKIP host-weightless masters. Evicting one frees ZERO host bytes,
             // so it cannot move this loop toward its goal — it just throws away
             // a master (and, since ~Model destroys copies_ directly, its device
@@ -323,136 +362,111 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
         if (victim == lru_.end()) scan(/*wanted_pass=*/true);
         // Nothing left that can free host bytes — stop rather than spin.
         if (victim == lru_.end()) {
-            // SAY WHY, when the reason is that everything left is live. Silence
-            // here reads as "the pool is simply full" when it actually means
-            // "this burrow accepted more concurrent work than its host RAM can
-            // hold", which is an admission problem and needs to look like one.
-            if (in_use_skipped > 0)
-                spdlog::warn("[host-pool] cannot free host bytes: {} master(s) skipped "
-                             "because running jobs still hold them ({} more declined a "
-                             "device release). The pool is oversubscribed by concurrent "
-                             "jobs and this insert proceeds OVER budget by the accepted "
-                             "job's own bag — by design: a burrow never refuses work it "
-                             "can run. The bot's cache map and its dispatch are what "
-                             "relieve this.",
-                             in_use_skipped, declined_skipped);
-            else if (declined_skipped > 0)
-                spdlog::warn("[host-pool] cannot free host bytes: all {} remaining "
-                             "candidate(s) DECLINED a device release (live modules "
-                             "still point into their copies) — an eviction blocker, "
-                             "not pool oversubscription.", declined_skipped);
+            spdlog::warn("[pool '{}'] host capacity remains unresolved: {} masters held, "
+                         "{} device releases declined; preparation planning must account "
+                         "for the surviving allocations", id_, in_use_skipped, declined_skipped);
             break;
         }
-        const ContentKey k = *victim;
-        auto m = map_.find(k);
-        if (m != map_.end()) {
-            // Release device copies through the LEDGER before dropping the last
-            // reference to the master. ~Model destroys copies_ directly — no
-            // drop_from, no unload hook — so the GpuLedger Entry would survive as
-            // a phantom charging for VRAM nobody holds. Skipped when another
-            // holder remains, since the master (and its copies) outlive us then.
-            bool any_declined = false;
-            if (m->second.model.use_count() == 1 && Gpus::initialised()) {
-                for (Gpu* g : Gpus::instance().all()) {
-                    if (!g) continue;
-                    if (const auto tok = m->second.model->device_token_on(*g)) {
-                        bool fg = false;
-                        (void)g->unload_model(tok, &fg);
-                        if (!fg) any_declined = true;
-                    }
+        const ContentKey key = *victim;
+        if (!retire_locked_(key, lk, keep).removed) declined.insert(key);
+    }
+}
+
+ModelPool::Retirement ModelPool::retire_locked_(
+    const ContentKey& key, std::unique_lock<std::mutex>& lk, const ContentKey* incoming) {
+    assert(lk.owns_lock());
+    auto entry = map_.find(key);
+    if (entry == map_.end() || entry->second.retiring ||
+        entry->second.model.use_count() != 1) return {};
+    // Copy potentially allocating metadata before publishing retirement.
+    OnEvict callback = on_evict_;
+    auto model = entry->second.model;
+    entry->second.retiring = true;
+    lk.unlock();
+    bool released = true;
+    try {
+        if (Gpus::initialised()) {
+            for (Gpu* gpu : Gpus::instance().all()) {
+                if (!gpu) continue;
+                if (const auto token = model->device_token_on(*gpu)) {
+                    bool granted = false;
+                    (void)gpu->unload_model(token, &granted);
+                    if (!granted) released = false;
                 }
             }
-            // HONOUR THE DECLINE (r3 B3): erase nothing — the master and its
-            // hooks must survive so the eventual real retirement is granted
-            // by a live hook, not defaulted-through by an expired weak self.
-            if (any_declined) {
-                declined.insert(k);
-                // Silent skips hid the wedge shape (r4 P-6): name the
-                // survivor so a pool that can free nothing says so.
-                spdlog::info("[pool '{}'] evict_to_fit: '{}' declined a "
-                             "device release — skipped this pass",
-                             id_, k.describe());
-                continue;
-            }
-            map_.erase(m);
         }
-        lru_.erase(victim);
-        if (on_evict_) on_evict_(k, keep);
+    } catch (...) {
+        released = false;
     }
+    lk.lock();
+    entry = map_.find(key);
+    assert(entry != map_.end() && entry->second.model == model && entry->second.retiring);
+    entry->second.retiring = false;
+    // Lookups remain available during teardown. A new holder or newly installed
+    // copy cancels removal; no iterator or uniqueness observation crosses unlock.
+    if (released && model.use_count() == 2 && Gpus::initialised()) {
+        for (Gpu* gpu : Gpus::instance().all()) {
+            if (gpu && model->device_token_on(*gpu)) { released = false; break; }
+        }
+    }
+    Retirement result;
+    HostReservation cleanup;
+    if (released && model.use_count() == 2) {
+        // Determine the allocations losing their last pool entry before mutation,
+        // so metadata allocation failure leaves both indices intact.
+        std::unordered_set<const void*> retained;
+        for (const auto& [other_key, other] : map_) {
+            if (&other == &entry->second || !other.model) continue;
+            other.model->for_each_host_alloc([&](const void* p, std::size_t) {
+                if (p) retained.insert(p);
+            });
+        }
+        std::size_t bytes = 0;
+        model->for_each_host_alloc([&](const void* p, std::size_t n) {
+            if (p && retained.insert(p).second) bytes = checked_host_sum(bytes, n);
+        });
+        const auto pending = checked_host_sum(pending_, bytes);
+        cleanup = HostReservation{this, bytes};
+        pending_ = pending;
+        lru_.erase(entry->second.lru);
+        map_.erase(entry);
+        result = {true, bytes};
+    }
+    lk.unlock();
+    model.reset();
+    // Pending storage remains visible until its actual owner has been destroyed.
+    // Refund before callbacks, which may themselves enter the pool.
+    cleanup = {};
+    if (result.removed && callback) {
+        try { callback(key, incoming); }
+        catch (...) {
+            try { spdlog::error("[pool '{}'] eviction observer failed for {}", id_, key.describe()); }
+            catch (...) {}
+        }
+    }
+    lk.lock();
+    return result;
 }
 
 std::size_t ModelPool::emergency_release(std::size_t want_bytes) {
     std::size_t freed = 0;
-    // r4 BLOCK-1: a declined victim must not END the rescue — it is skipped
-    // and the scan moves on toward WARMER entries (the walk starts at the
-    // coldest, rbegin). Only an exhausted LRU exits.
-    std::unordered_set<ContentKey, ContentKeyHash> declined_er;
+    std::unordered_set<ContentKey, ContentKeyHash> declined;
+    std::unique_lock lk(mu_);
     while (freed < want_bytes) {
-        ContentKey victim_key;
-        std::shared_ptr<ModelBase> victim;
-        {
-            std::unique_lock lk(mu_);
-            if (lru_.empty()) break;
-            // Coldest first, host-weightless skipped (they free nothing).
-            // No priority weighting and no forever check: this is the last
-            // resort and it wants bytes, not policy.
-            auto victim_it = lru_.end();
-            for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-                if (declined_er.count(*it)) continue;
-                auto m = map_.find(*it);
-                if (m == map_.end() || !m->second.model) continue;
-                if (m->second.model->host_bytes() == 0) continue;
-                // A master a job HOLDS frees nothing when erased (the holder
-                // keeps the bytes alive) and guarantees that job a second
-                // cold read of the same file beside the copy still in RAM.
-                // Skip it; the rescue wants bytes, and this entry has none
-                // to give.
-                if (m->second.model.use_count() > 1) continue;
-                victim_it = std::next(it).base();
-                break;
-            }
-            if (victim_it == lru_.end()) break;
-            victim_key = *victim_it;
-            auto m = map_.find(victim_key);
-            victim = m->second.model;
-            const std::size_t before = resident_bytes_locked_();
-            bool any_declined = false;
-            if (victim.use_count() <= 2 && Gpus::initialised()) {   // map + ours
-                for (Gpu* g : Gpus::instance().all()) {
-                    if (!g) continue;
-                    if (const auto tok = victim->device_token_on(*g)) {
-                        bool fg = false;
-                        (void)g->unload_model(tok, &fg);
-                        if (!fg) any_declined = true;
-                    }
-                }
-            }
-            // HONOUR THE DECLINE (r3 B3) even in the last resort: a declined
-            // copy has a live module in it — destroying the master here is
-            // how the owner-release UAF premise was manufactured. But the
-            // decline ends only THIS victim's candidacy, not the rescue
-            // (r4 BLOCK-1): skip it and keep scanning colder entries.
-            if (any_declined) {
-                declined_er.insert(victim_key);
-                spdlog::warn("[host-oom] pool '{}': victim {} declined a device "
-                             "release — skipping it, scanning on",
-                             id_, victim_key.describe());
+        std::optional<ContentKey> victim;
+        for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+            if (declined.count(*it)) continue;
+            const auto entry = map_.find(*it);
+            if (entry == map_.end() || entry->second.retiring || !entry->second.model ||
+                entry->second.model.use_count() != 1 || entry->second.model->host_bytes() == 0)
                 continue;
-            }
-            map_.erase(m);
-            lru_.erase(victim_it);
-            const std::size_t after = resident_bytes_locked_();
-            freed += (before > after) ? before - after : 0;
+            victim = *it;
+            break;
         }
-        spdlog::warn("[host-oom] pool '{}': emergency-evicted {} ({} MiB) — "
-                     "{} MiB of {} MiB target freed",
-                     id_, victim_key.describe(), victim->host_bytes() >> 20,
-                     freed >> 20, want_bytes >> 20);
-        if (on_evict_) on_evict_(victim_key, nullptr);
-        // The master itself dies when `victim` goes out of scope here -- OUTSIDE
-        // the pool lock, so its destructor (device drops, Weights free) cannot
-        // deadlock against a concurrent get_or_produce.
-        victim.reset();
+        if (!victim) break;
+        const auto result = retire_locked_(*victim, lk);
+        if (!result.removed) declined.insert(*victim);
+        else freed = checked_host_sum(freed, result.bytes);
     }
     return freed;
 }
@@ -496,14 +510,22 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
     // not the insert below (by then the room is made), so the incoming key
     // travels with it or the evict callback never learns the displacer.
     if (!forever_) evict_to_fit_(bytes, lk, incoming);
-    pending_ += bytes;
+    pending_ = checked_host_sum(pending_, bytes);
     return HostReservation{this, bytes};
 }
 
 ModelPool::HostReservation::~HostReservation() {
     if (!pool_) return;
     std::lock_guard lk(pool_->mu_);
-    pool_->pending_ -= std::min(pool_->pending_, bytes_);
+    retire_locked_();
+}
+
+void ModelPool::HostReservation::retire_locked_() noexcept {
+    if (!pool_) return;
+    assert(pool_->pending_ >= bytes_);
+    pool_->pending_ -= bytes_;
+    pool_ = nullptr;
+    bytes_ = 0;
 }
 
 ModelPool::HostReservation::HostReservation(HostReservation&& o) noexcept
@@ -519,7 +541,7 @@ ModelPool::HostReservation::operator=(HostReservation&& o) noexcept {
         // leaks its bytes into pending_ for the life of the process.
         if (pool_) {
             std::lock_guard lk(pool_->mu_);
-            pool_->pending_ -= std::min(pool_->pending_, bytes_);
+            retire_locked_();
         }
         pool_    = o.pool_;
         bytes_   = o.bytes_;
@@ -534,6 +556,7 @@ std::size_t ModelPool::reap_dead() {
     // contradict the one guarantee it makes.
     if (forever_) return 0;
     std::size_t reaped = 0;
+    std::vector<std::shared_ptr<ModelBase>> retired;
     std::unique_lock lk(mu_);
     for (auto it = lru_.begin(); it != lru_.end(); ) {
         auto m = map_.find(*it);
@@ -541,7 +564,7 @@ std::size_t ModelPool::reap_dead() {
         const auto& model = m->second.model;
         // use_count()==1 means THIS POOL is the only owner. Anything else — a
         // pipeline mid-stage, a store handing out a master — and it is live.
-        if (model.use_count() != 1 || model->host_bytes() != 0) { ++it; continue; }
+        if (m->second.retiring || model.use_count() != 1 || model->host_bytes() != 0) { ++it; continue; }
         bool resident_anywhere = false;
         if (Gpus::initialised()) {
             for (Gpu* g : Gpus::instance().all()) {
@@ -552,6 +575,7 @@ std::size_t ModelPool::reap_dead() {
         // would strand the ledger Entry (~Model destroys copies_ directly, with
         // no unload hook) as a phantom charging for VRAM nobody holds.
         if (resident_anywhere) { ++it; continue; }
+        retired.push_back(model);
         map_.erase(m);
         it = lru_.erase(it);
         ++reaped;
@@ -561,6 +585,11 @@ std::size_t ModelPool::reap_dead() {
 
 std::shared_ptr<ModelBase>
 ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
+    return get_or_produce_owned_(key, [&] { return Produced{{}, produce()}; });
+}
+
+std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
+    const ContentKey& key, const std::function<Produced()>& produce) {
     std::shared_ptr<Latch> latch;
     bool owner = false;
     {
@@ -579,106 +608,77 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
             latch = f->second;
         }
     }
-
     if (!owner) {
-        // Another thread is already producing this exact key. Wait on ITS latch,
-        // not the pool mutex, so unrelated keys stay servable meanwhile.
         std::unique_lock llk(latch->mu);
         latch->cv.wait(llk, [&] { return latch->done; });
         if (latch->error) std::rethrow_exception(latch->error);
         return latch->value;
     }
 
+    std::optional<Produced> produced;
     std::shared_ptr<ModelBase> made;
-    std::exception_ptr err;
-    bool inserted = false;
+    std::exception_ptr error;
     try {
-        made = produce();
+        produced.emplace(produce());
+        made = produced->model;
         if (!made) throw std::runtime_error("model pool '" + id_ + "': producer returned null");
-    } catch (...) {
-        err = std::current_exception();
-    }
-
-    // EVERYTHING from here to the latch publish must be exception-safe.
-    //
-    // produce() is already wrapped, but the insert block below is not
-    // throw-free: evict_to_fit_ now drives device unloads through the ledger,
-    // and push_front / emplace / host_bytes can each throw bad_alloc. A throw
-    // there skipped the publish entirely, so latch->done stayed false and every
-    // same-key waiter parked in an UNTIMED wait forever — one bad_alloc during a
-    // cold load wedging every runner thread that wanted that model. Capturing
-    // into `err` keeps a single exit path: the latch is always published, the
-    // waiters all learn what happened, and the exception still propagates here.
-    try {
         std::unique_lock lk(mu_);
-        inflight_.erase(key);
-        if (!err && made) {
-            const std::size_t bytes = made->host_bytes();
-            if (forever_ && max_bytes_ > 0 && resident_bytes_locked_() + bytes > max_bytes_) {
-                // A never-evict pool that fills has no safe behaviour: silently
-                // pinning past the budget makes size_gib a lie, and quietly
-                // evicting contradicts the whole point of declaring it forever.
-                err = std::make_exception_ptr(std::runtime_error(
-                    "model pool '" + id_ + "' is forever=true and full (" +
-                    std::to_string(resident_bytes_locked_() / (1024 * 1024)) + " of " +
-                    std::to_string(max_bytes_ / (1024 * 1024)) + " MiB) — cannot admit " +
-                    key.describe() + " (" + std::to_string(bytes / (1024 * 1024)) +
-                    " MiB). Raise its size_gib or move a type out of it."));
-                made.reset();
-            } else {
-                evict_to_fit_(bytes, lk, &key);
-                lru_.push_front(key);
-                map_.emplace(key, Entry{made, lru_.begin()});
-                made->touch();
-                inserted = true;
-            }
+        const auto credit = produced->reservation.bytes();
+        const auto bytes = additional_bytes_locked_(*made);
+        if (forever_ && !fits_locked_(bytes, credit))
+            throw std::runtime_error("model pool '" + id_ + "' is forever=true and full: " + key.describe());
+        evict_to_fit_(bytes, lk, &key, credit, made.get());
+        lru_.push_front(key);
+        try {
+            const auto [entry, inserted] = map_.emplace(key, Entry{made, lru_.begin()});
+            if (!inserted) throw std::logic_error("duplicate host-pool publication: " + key.describe());
+        } catch (...) {
+            lru_.pop_front();
+            throw;
         }
+        made->touch();
+        // No throwing work remains between insertion and reservation retirement.
+        produced->reservation.retire_locked_();
     } catch (...) {
-        // The key is out of inflight_ (erased first), so a later retry is not
-        // blocked. Surface whichever error came first.
-        if (!err) err = std::current_exception();
+        error = std::current_exception();
         made.reset();
-        { std::lock_guard flk(mu_); inflight_.erase(key); }
+        // The produced model dies before its reservation, outside the pool lock.
+        produced.reset();
     }
-
     {
+        // A failed producer remains the single-flight owner through cleanup and
+        // completion publication. A retry cannot overlap its still-live storage.
+        std::lock_guard lk(mu_);
         std::lock_guard llk(latch->mu);
-        latch->done  = true;
         latch->value = made;
-        latch->error = err;
+        latch->error = error;
+        latch->done = true;
+        inflight_.erase(key);
     }
     latch->cv.notify_all();
-    if (err) std::rethrow_exception(err);
-    // INSERT HOOK — after the latch publish, with NO pool lock held (the hook
-    // wakes the status broadcaster and re-pumps the host warmer, both of which
-    // may take their own locks; pool mu_ -> theirs is the only allowed order,
-    // and here we hold neither).
-    if (inserted) {
-        OnInsert cb;
-        { std::lock_guard lk(mu_); cb = on_insert_; }
-        if (cb) cb(key);
+    if (error) std::rethrow_exception(error);
+
+    // Observers cannot turn a committed success into failure for its producer
+    // while waiters and warm lookups have already received that same success.
+    try {
+        OnInsert callback;
+        { std::lock_guard lk(mu_); callback = on_insert_; }
+        if (callback) callback(key);
+    } catch (...) {
+        try { spdlog::error("[pool '{}'] insertion observer failed for {}", id_, key.describe()); }
+        catch (...) {}
     }
-    // Sweep dead masters on the COLD path only. A cold produce is the one moment
-    // new masters appear, it already costs a disk load (which dwarfs an
-    // O(entries) scan), and putting the sweep here keeps it off every warm get().
-    // Runs with the pool mutex RELEASED -- reap_dead takes it itself.
-    //
-    // It cannot reap what we just made: `made`, map_ and latch->value all hold
-    // it, so its use_count is >= 3 and reap_dead only takes masters this pool
-    // alone owns.
-    if (const std::size_t n = reap_dead(); n > 0) {
-        spdlog::info("cache pool '{}': reaped {} dead master(s) — no host bytes, "
-                     "no device copy, no holder", id_, n);
+    try { (void)reap_dead(); }
+    catch (...) {
+        try { spdlog::error("[pool '{}'] dead-master cleanup failed", id_); }
+        catch (...) {}
     }
     return made;
 }
 
-void ModelPool::erase(const ContentKey& k) {
-    std::lock_guard lk(mu_);
-    auto it = map_.find(k);
-    if (it == map_.end()) return;
-    lru_.erase(it->second.lru);
-    map_.erase(it);
+void ModelPool::erase(const ContentKey& key) {
+    std::unique_lock lk(mu_);
+    (void)retire_locked_(key, lk);
 }
 
 std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
@@ -700,13 +700,11 @@ std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
 std::shared_ptr<ModelBase> ModelPool::get_or_produce_gated(
     const ContentKey& key, const GatedProducer& gp, std::size_t estimated_host_bytes) {
     if (!gp) return nullptr;
-    // Delegate so there is ONE single-flight implementation. The permit is
-    // acquired inside this lambda, i.e. inside the section that only the
-    // winning producer runs -- parked callers hold nothing.
-    return get_or_produce(key, [this, &gp, &key, estimated_host_bytes]() -> std::shared_ptr<ModelBase> {
+    return get_or_produce_owned_(key, [this, &gp, &key, estimated_host_bytes]() -> Produced {
         auto reservation = reserve_host(estimated_host_bytes, &key);
         auto token = model_loader_gate().acquire();
-        return gp([&token] { token.release(); });   // idempotent early release
+        auto model = gp([&token] { token.release(); });
+        return {std::move(reservation), std::move(model)};
     });
 }
 

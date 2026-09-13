@@ -1806,9 +1806,8 @@ void Dispatcher::wire_pool_eviction() {
                 // the sweep corrected for cannot arise.)
                 // Advertise the drop within one frame (warm_models shrinks) and
                 // let the warmer re-check a read that could not fit. This runs
-                // UNDER the pool mutex: both callees are non-blocking enqueues /
-                // take only their own locks (pool mu_ -> warmer mu_ is the one
-                // permitted order; the warmer never calls the pool while locked).
+                // outside the pool mutex after ownership has been retired.
+                // Both callees enqueue notifications under their own locks.
                 fire_status_dirty();
                 warmer_->on_pool_evict(k, incoming);
             });

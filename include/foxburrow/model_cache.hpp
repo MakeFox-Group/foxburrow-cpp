@@ -74,7 +74,8 @@ public:
     // between the two, so the gate does not hold other cold loads through work
     // that is safe to run concurrently. Idempotent.
     // Only the winning producer reserves estimated_host_bytes, before taking
-    // the disk permit. The reservation retires before actual bytes are inserted.
+    // the disk permit. Publication atomically exchanges the reservation for
+    // the distinct allocations owned by the inserted master.
     using GateRelease   = std::function<void()>;
     using GatedProducer = std::function<std::shared_ptr<ModelBase>(GateRelease)>;
     std::shared_ptr<ModelBase> get_or_produce_gated(const ContentKey&,
@@ -164,6 +165,7 @@ public:
     private:
         friend class ModelPool;
         HostReservation(ModelPool* p, std::size_t b) : pool_(p), bytes_(b) {}
+        void retire_locked_() noexcept;
         ModelPool*  pool_  = nullptr;
         std::size_t bytes_ = 0;
     };
@@ -172,6 +174,8 @@ public:
     [[nodiscard]] HostReservation reserve_host(std::size_t bytes,
                                                const ContentKey* incoming = nullptr);
 
+    // Remove only an idle master whose device copies grant retirement.
+    // A live holder or declined device release leaves the entry available.
     void erase(const ContentKey&);
     // Trim to budget NOW, optionally protecting one key.
     //
@@ -252,8 +256,28 @@ public:
     void set_priority_lookup(std::function<double(ModelType)> f);
 
 private:
+    // Keep reservation credit charged while eviction temporarily releases mu_.
+    // A prepared model's additional allocations are recomputed after each unlock.
     void evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&,
-                       const ContentKey* keep = nullptr);
+                       const ContentKey* keep = nullptr,
+                       std::size_t reservation_credit = 0,
+                       const ModelBase* prepared = nullptr);
+    [[nodiscard]] std::size_t additional_bytes_locked_(const ModelBase&) const;
+    [[nodiscard]] bool fits_locked_(std::size_t incoming,
+                                    std::size_t reservation_credit = 0) const;
+    struct Produced {
+        // Reverse destruction order keeps storage charged through failed cleanup.
+        HostReservation reservation;
+        std::shared_ptr<ModelBase> model;
+    };
+    std::shared_ptr<ModelBase> get_or_produce_owned_(
+        const ContentKey&, const std::function<Produced()>&);
+    struct Retirement {
+        bool removed = false;
+        std::size_t bytes = 0;
+    };
+    Retirement retire_locked_(const ContentKey&, std::unique_lock<std::mutex>&,
+                              const ContentKey* incoming = nullptr);
     void touch_lru_(const ContentKey&);
 
     PoolId      id_;
@@ -264,6 +288,7 @@ private:
     struct Entry {
         std::shared_ptr<ModelBase> model;
         std::list<ContentKey>::iterator lru;
+        bool retiring = false;
     };
     std::unordered_map<ContentKey, Entry, ContentKeyHash> map_;
     std::list<ContentKey> lru_;          // front = most recently used
@@ -278,7 +303,8 @@ private:
     // load, so this is cheap and, unlike a counter, cannot drift.
     [[nodiscard]] std::size_t resident_bytes_locked_() const;
 
-    // Bytes PROMISED to producers that have not inserted yet. Counted against
+    // Bytes promised to unpublished producers or retained during destruction
+    // outside the pool mutex. Counted against
     // the budget alongside the resident sum so concurrent cold produces of
     // different keys see each other, instead of each measuring a budget none
     // has spent.

@@ -93,6 +93,7 @@ VmmSpace::InitReport VmmSpace::init(int device, std::size_t physical_budget,
     if (gran_ == 0) { rep.error = "granularity query failed"; return rep; }
     device_ = device;
     budget_ = physical_budget & ~(gran_ - 1);
+    failed_release_handles_.reserve(budget() / gran_);
     bands_[0].buckets.assign(kBuckets, {});
     bands_[1].buckets.assign(kBuckets, {});
 
@@ -773,7 +774,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                 const auto effective = current_budget - std::min(current_budget, squeeze);
                 const auto held = committed_bytes_ + in_flight_bytes_ +
                     pool_.size() * gran_ +
-                    harvest_inflight_.load(std::memory_order_relaxed);
+                    harvest_inflight_.load(std::memory_order_relaxed) +
+                    external_bytes_.load(std::memory_order_relaxed) + failed_release_bytes_;
                 auto fresh = allow_fresh && effective > held
                     ? (effective - held) / gran_ : 0;
                 for (auto& p : pages) {
@@ -913,9 +915,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
         if (rc != CUDA_SUCCESS) {
             note_drv_fail_(DrvCall::map, rc, p.va, p.gi, "reserved");
             // A suspect unmapped handle must never circulate through the pool.
-            va_calls_.fetch_add(1, std::memory_order_relaxed);
-            (void)a.MemRelease(p.handle);
-            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+            (void)release_physical_handle_(p.handle);
             p.handle = {};
             failed = true;
             break;
@@ -1263,6 +1263,7 @@ const char* VmmSpace::drv_call_name_(DrvCall c) noexcept {
         case DrvCall::create:     return "cuMemCreate";
         case DrvCall::map:        return "cuMemMap";
         case DrvCall::set_access: return "cuMemSetAccess";
+        case DrvCall::release:    return "cuMemRelease";
         case DrvCall::none:       break;
     }
     return "none";
@@ -1502,6 +1503,23 @@ bool VmmSpace::unmap_or_restore_(std::uintptr_t va,
     return false;
 }
 
+bool VmmSpace::release_physical_handle_(CUmemGenericAllocationHandle handle) noexcept {
+    va_calls_.fetch_add(1, std::memory_order_relaxed);
+    const auto result = vmm::api().MemRelease(handle);
+    if (result == CUDA_SUCCESS) {
+        physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+        return true;
+    }
+    note_drv_fail_(DrvCall::release, result, 0, SIZE_MAX, "retained-unmapped");
+    std::lock_guard lock(mu_);
+    // Every retained handle owns a granule inside the fixed physical budget;
+    // initialization reserved at least that many metadata slots.
+    assert(failed_release_handles_.size() < failed_release_handles_.capacity());
+    failed_release_handles_.push_back(handle);
+    failed_release_bytes_ += gran_;
+    return false;
+}
+
 std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     // Same non-harvest guards as trim(): no cuMem traffic while ANY device
     // captures (a MemUnmap under a live graph capture is an invalidated
@@ -1551,7 +1569,7 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
     }
     if (victims.empty()) return 0;
     // Unmap + release OUTSIDE mu_ (the MemRelease-under-lock audit rule).
-    const auto& a = vmm::api();
+    std::size_t yielded = 0;
     std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> y_ok;
     y_ok.reserve(victims.size());
     for (const auto& [va, h] : victims) {
@@ -1560,14 +1578,11 @@ std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
         // Failure restores + quarantines; releasing a still-mapped page hands
         // it to a foreign allocation while our VA still reads it.
         if (!unmap_or_restore_(va, h, "yield-to-driver")) continue;
-        va_calls_.fetch_add(1, std::memory_order_relaxed);
-        (void)a.MemRelease(h);
-        physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+        if (release_physical_handle_(h)) yielded += gran_;
         harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
         y_ok.emplace_back(va, h);
     }
     finalize_drained_(y_ok, y_ok.size());   // unmaps landed; VAs reusable
-    const std::size_t yielded = y_ok.size() * gran_;
     // RESERVE WHAT WAS GIVEN AWAY (deep-audit H2/SR-3): without this the
     // budget still permitted re-committing the yielded granules, so the
     // very next allocation took them straight back — measured 05:58:26,
@@ -2084,7 +2099,6 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
     if (driver_free_now >= driver_free_target) return rep;
     std::size_t deficit = driver_free_target - driver_free_now;
 
-    const auto& a = vmm::api();
     // Pass 1: POOLED handles are free to give back.
     std::vector<CUmemGenericAllocationHandle> to_release;
     {
@@ -2099,12 +2113,11 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
     }
     for (auto h : to_release) {
         if (abandoned()) break;   // 2.4.e
-        va_calls_.fetch_add(1, std::memory_order_relaxed);
-        (void)a.MemRelease(h);
-            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+        if (release_physical_handle_(h)) rep.pooled_released += gran_;
         harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
-        rep.pooled_released += gran_;
     }
+    deficit = (driver_free_target - driver_free_now)
+        - std::min(driver_free_target - driver_free_now, rep.pooled_released);
 
     // Pass 2: ref==0, unpinned, unquarantined, mapped granules — but never
     // below min_retain committed bytes.
@@ -2183,14 +2196,14 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
             // driver under genuine shortfall un-served because of one bad
             // mapping.
             if (!unmap_or_restore_(va, h, "trim")) continue;
-            va_calls_.fetch_add(1, std::memory_order_relaxed);
-            (void)a.MemRelease(h);
-            physical_bytes_.fetch_sub(gran_, std::memory_order_relaxed);
+            const bool released = release_physical_handle_(h);
             harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
             t_ok.emplace_back(va, h);
-            ++rep.granules_unmapped;
-            rep.bytes_unmapped += gran_;
-            deficit -= std::min(deficit, gran_);
+            if (released) {
+                ++rep.granules_unmapped;
+                rep.bytes_unmapped += gran_;
+                deficit -= std::min(deficit, gran_);
+            }
         }
         // drain-final: the unmaps have landed, the VAs may be re-served. On an
         // abandoned break the tail stays draining forever, the honest record
@@ -2323,13 +2336,83 @@ void VmmSpace::abandon() noexcept {
 // accounting
 // ---------------------------------------------------------------------------
 
+std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner) {
+    if (!bytes || !initialised() || abandoned()) return 0;
+    if (bytes > SIZE_MAX - (gran_ - 1))
+        throw std::overflow_error("external allocation size overflow");
+    const auto charge = align_up_(bytes, gran_);
+    std::uint64_t id = 0;
+    {
+        std::lock_guard lock(mu_);
+        if (abandoned()) return 0;
+        const auto ceiling = budget() - std::min(budget(), budget_squeeze());
+        const auto external = external_bytes_.load(std::memory_order_relaxed);
+        if (charge > ceiling || external > ceiling - charge) return 0;
+        if (next_external_id_ == UINT64_MAX)
+            throw std::overflow_error("external allocation identity exhausted");
+        id = ++next_external_id_;
+        external_allocations_.emplace(id, ExternalAllocation{id, charge, std::move(owner)});
+        external_bytes_.store(external + charge, std::memory_order_relaxed);
+    }
+    // Publishing the debit FIRST prevents a parallel VMM commit from taking
+    // back the capacity we are about to return to the driver. Existing uses
+    // stay protected. No driver-free snapshot sets or changes this charge.
+    auto deficit = [&]() {
+        std::lock_guard lock(mu_);
+        const auto ceiling = budget() - std::min(budget(), budget_squeeze());
+        const auto held = committed_bytes_ + pool_.size() * gran_ + in_flight_bytes_
+            + harvest_inflight_.load(std::memory_order_relaxed)
+            + external_bytes_.load(std::memory_order_relaxed) + failed_release_bytes_;
+        return held > ceiling ? held - ceiling : 0;
+    };
+    try {
+        auto need = deficit();
+        if (need) (void)trim(0, need, 0);
+        need = deficit();
+        if (need && g_reclaim_hook && !t_in_reclaim && !capture_gate_up()) {
+            t_in_reclaim = true;
+            try { (void)g_reclaim_hook(device_, need); }
+            catch (...) { t_in_reclaim = false; throw; }
+            t_in_reclaim = false;
+            need = deficit();
+            if (need) (void)trim(0, need, 0);
+        }
+        if (!abandoned() && deficit() == 0) return id;
+    } catch (...) {
+        release_external(id);
+        throw;
+    }
+    release_external(id);
+    return 0;
+}
+
+void VmmSpace::release_external(std::uint64_t id) noexcept {
+    std::lock_guard lock(mu_);
+    const auto found = external_allocations_.find(id);
+    if (found == external_allocations_.end()) return;
+    external_bytes_.fetch_sub(found->second.bytes, std::memory_order_relaxed);
+    external_allocations_.erase(found);
+}
+
+std::vector<VmmSpace::ExternalAllocation> VmmSpace::external_allocations() const {
+    std::lock_guard lock(mu_);
+    std::vector<ExternalAllocation> result;
+    result.reserve(external_allocations_.size());
+    for (const auto& [id, allocation] : external_allocations_) {
+        (void)id;
+        result.push_back(allocation);
+    }
+    return result;
+}
+
 void VmmSpace::seal_boot_budget(std::size_t measured_capacity) {
     std::lock_guard<std::mutex> lock(mu_);
     if (boot_budget_sealed_) throw std::logic_error("VMM boot budget already sealed");
     if (!initialised()) throw std::logic_error("VMM boot budget before initialization");
     const auto ceiling = std::min(budget(), measured_capacity & ~(gran_ - 1));
     const auto held = committed_bytes_ + pool_.size() * gran_ + in_flight_bytes_
-                    + harvest_inflight_.load(std::memory_order_relaxed);
+                    + harvest_inflight_.load(std::memory_order_relaxed)
+                    + external_bytes_.load(std::memory_order_relaxed) + failed_release_bytes_;
     if (ceiling < held) throw std::runtime_error("boot resources exceed measured VMM budget");
     budget_.store(ceiling, std::memory_order_relaxed);
     boot_budget_sealed_ = true;
@@ -2347,7 +2430,9 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.harvest_inflight =
         harvest_inflight_.load(std::memory_order_relaxed);
     st.physical        = physical_bytes_.load(std::memory_order_relaxed);
-    st.quarantined     = quarantined_bytes_;
+    st.external        = external_bytes_.load(std::memory_order_relaxed);
+    st.failed_release  = failed_release_bytes_;
+    st.quarantined     = quarantined_bytes_ + failed_release_bytes_;
     st.va_live_peak    = va_live_peak_;
     st.committed_peak  = committed_peak_;
     st.reserved_peak   = reserved_peak_;

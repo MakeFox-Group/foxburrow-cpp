@@ -82,7 +82,7 @@ namespace {
 // CUDA driver API, resolved at runtime
 // ---------------------------------------------------------------------------
 //
-// We need the driver API (primary-context retain, cuMemAllocPitch) but we do NOT
+// We need the driver API (primary-context retain, cuMemAlloc) but we do NOT
 // want to add -lcuda to the link line: build hosts may only have the CUDA stub.
 // libtorch_cuda already pulls libcuda.so.1 into the process, so RTLD_DEFAULT
 // normally finds everything; we dlopen as a fallback.
@@ -98,7 +98,7 @@ struct DriverApi {
     CUresult (*PrimaryCtxRelease)(CUdevice) = nullptr;
     CUresult (*CtxPushCurrent)(CUcontext) = nullptr;
     CUresult (*CtxPopCurrent)(CUcontext*) = nullptr;
-    CUresult (*MemAllocPitch)(CUdeviceptr*, std::size_t*, std::size_t, std::size_t, unsigned int) = nullptr;
+    CUresult (*MemAlloc)(CUdeviceptr*, std::size_t) = nullptr;
     CUresult (*MemFree)(CUdeviceptr) = nullptr;
     CUresult (*GetErrorString)(CUresult, const char**) = nullptr;
 
@@ -128,7 +128,7 @@ const DriverApi& driver_api() {
         need("cuDevicePrimaryCtxRelease_v2", a.PrimaryCtxRelease);
         need("cuCtxPushCurrent_v2", a.CtxPushCurrent);
         need("cuCtxPopCurrent_v2", a.CtxPopCurrent);
-        need("cuMemAllocPitch_v2", a.MemAllocPitch);
+        need("cuMemAlloc_v2", a.MemAlloc);
         need("cuMemFree_v2", a.MemFree);
         // Error strings are nice-to-have, never fatal.
         resolve(h, "cuGetErrorString", a.GetErrorString);
@@ -385,34 +385,66 @@ private:
     bool pushed_ = false;
 };
 
-// A registered NV12 surface belongs to one pending frame until output completion.
+constexpr int kEncoderSurfaceCount = 4;
+
+struct SurfaceLayout {
+    std::size_t pitch;
+    std::size_t bytes;
+};
+
+SurfaceLayout surface_layout(int width, int height) {
+    if (width <= 0 || height <= 0 || (width & 1) || (height & 1))
+        throw std::invalid_argument("NV12 surface requires positive even geometry");
+    // NV_ENC_REGISTER_RESOURCE permits linear CUDA allocations with pitch
+    // equal to the allocated row width, which must be a multiple of four.
+    const auto pitch = (static_cast<std::size_t>(width) + 3) & ~std::size_t(3);
+    const auto rows = static_cast<std::size_t>(height) + static_cast<std::size_t>(height) / 2;
+    if (rows > SIZE_MAX / pitch) throw std::overflow_error("NV12 surface size overflow");
+    return {pitch, pitch * rows};
+}
+
+// The NVENC API requires a driver allocation. Its explicit ledger charge
+// prevents VMM commits from spending the same physical capacity.
 class PitchedSurface {
 public:
-    PitchedSurface(int width, int height) {
-        // Luma plane (height rows) + interleaved chroma plane (height/2 rows),
-        // both at the same pitch. elementSize=16 asks the driver for a pitch that
-        // suits 16-byte accesses; it always comes back a multiple of 4 (in
-        // practice 256/512), which NvEncRegisterResource requires.
-        cu_check(driver_api().MemAllocPitch(&ptr_, &pitch_, static_cast<std::size_t>(width),
-                                            static_cast<std::size_t>(height) * 3u / 2u, 16),
-                 "cuMemAllocPitch");
-        if (pitch_ % 4 != 0) {
-            driver_api().MemFree(ptr_);
-            ptr_ = 0;
-            throw std::runtime_error("video_encoder: cuMemAllocPitch returned pitch " + std::to_string(pitch_) +
-                                     ", which is not a multiple of 4 (NvEncRegisterResource requires it)");
+    PitchedSurface(int width, int height, int device) : device_(device) {
+        const auto layout = surface_layout(width, height);
+        pitch_ = layout.pitch;
+        arena_ = fb::FbCudaAllocator::instance().arena(device);
+        if (!arena_) throw std::logic_error("NVENC surface requires the physical arena");
+        fb::VmmSpace::CaptureSensitiveClaim driver_claim;
+        if (!driver_claim) throw std::runtime_error("NVENC allocation overlaps graph capture");
+        const auto bytes = arena_->external_allocation_size(layout.bytes);
+        auto owner = fb::current_alloc_owner().name;
+        charge_ = arena_->claim_external(bytes, owner + ":nvenc-input");
+        if (!charge_) throw std::runtime_error("NVENC input surface exceeds available physical capacity");
+        const auto result = driver_api().MemAlloc(&ptr_, bytes);
+        if (result != CUDA_SUCCESS) {
+            arena_->release_external(charge_);
+            charge_ = 0;
+            cu_check(result, "cuMemAlloc NVENC input");
         }
     }
     ~PitchedSurface() {
-        if (ptr_) driver_api().MemFree(ptr_);
+        if (!ptr_) return;
+        fb::VmmSpace::CaptureSensitiveClaim driver_claim;
+        if (driver_claim && driver_api().MemFree(ptr_) == CUDA_SUCCESS) {
+            arena_->release_external(charge_);
+        } else {
+            // Failed deallocation never refunds occupied physical bytes.
+            // Teardown retains the charge until process recovery.
+            arena_->mark_completion_failed();
+            poison_device(device_);
+        }
     }
     PitchedSurface(const PitchedSurface&) = delete;
     PitchedSurface& operator=(const PitchedSurface&) = delete;
-
     CUdeviceptr ptr() const { return ptr_; }
     std::size_t pitch() const { return pitch_; }
-
 private:
+    int device_;
+    fb::Arena* arena_ = nullptr;
+    std::uint64_t charge_ = 0;
     CUdeviceptr ptr_ = 0;
     std::size_t pitch_ = 0;
 };
@@ -935,11 +967,21 @@ std::size_t nvenc_sessions_in_use() {
 // the MP4 index — including the stco offsets patched by the faststart pass — is
 // still built purely from what has actually been written when finish() runs.
 
+std::size_t video_encoder_surface_bytes(int width, int height, int device) {
+    const auto layout = surface_layout(width, height);
+    const auto* arena = fb::FbCudaAllocator::instance().arena(device);
+    if (!arena) throw std::logic_error("NVENC sizing requires the physical arena");
+    const auto one = arena->external_allocation_size(layout.bytes);
+    if (one > SIZE_MAX / kEncoderSurfaceCount)
+        throw std::overflow_error("NVENC surface ring size overflow");
+    return one * kEncoderSurfaceCount;
+}
+
 struct VideoEncoderSession::Impl {
     // Four output buffers, submit at most three frames ahead of the lock. With
     // frameIntervalP = 1 (no B-frames, no lookahead) this only exists to keep the
     // engine busy while we copy the previous packet out.
-    static constexpr int kNumBitstreamBuffers = 4;
+    static constexpr int kNumBitstreamBuffers = kEncoderSurfaceCount;
     static constexpr std::size_t kSubmitAhead = 3;
 
     VideoEncodeParams p;
@@ -962,8 +1004,8 @@ struct VideoEncoderSession::Impl {
         NV_ENC_LOCK_BITSTREAM locked{};
         bool output_locked = false;
         bool completion_proven = false;
-        Frame(void* enc, int width, int height)
-            : surface(width, height),
+        Frame(void* enc, int width, int height, int device)
+            : surface(width, height, device),
               registration(enc, surface.ptr(), surface.pitch(), width, height), output(enc) {}
     };
     // Allocate the ownership bundle before opening the session. Failed completion
@@ -1173,7 +1215,7 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
         nv_check(enc, api.fn.nvEncSetIOCudaStreams(enc, reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream),
                                                    reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream)),
                  "NvEncSetIOCudaStreams");
-        for (auto& frame : owned->frames) frame = std::make_unique<Frame>(enc, w, h);
+        for (auto& frame : owned->frames) frame = std::make_unique<Frame>(enc, w, h, device_index);
 
         muxer = std::make_unique<Muxer>(w, h);
     } catch (...) {

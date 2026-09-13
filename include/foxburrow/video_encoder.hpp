@@ -30,6 +30,11 @@ struct VideoEncodeParams {
     int cq = 23;      // VBR target quality, 0..51 (lower = better), NVENC "targetQuality"
 };
 
+// Physical input-surface storage for this geometry, using the same pitch,
+// ring count and allocation granularity as the encoder. Excludes codec-owned
+// internal allocations, which need a separate library resource plan.
+std::size_t video_encoder_surface_bytes(int width, int height, int device);
+
 // Encode a CUDA frame tensor to a complete, faststart (moov-before-mdat) MP4.
 //
 // `frames` must be a CUDA tensor shaped [T, H, W, 3] (NHWC) or [T, 3, H, W] (NCHW),

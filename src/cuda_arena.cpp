@@ -2873,7 +2873,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                   device_, r.key(), bytes >> 20,
                                   r.entry_bytes() >> 20);
                 }
-                break;
+                out.error = std::make_exception_ptr(std::logic_error(
+                    "streamed block exceeds its declared ring storage"));
+                return out;
             }
         }
         // Inside a fill, weights come from THE SLOT, so the walk reproduces
@@ -3005,42 +3007,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         if (reap_free_slots_locked_(/*hard=*/true) > 0) got = serve();
     }
 
-    // WAIT for the deferred blocks rather than concede: these bytes are ours
-    // and already released in intent — only a stream event stands between us
-    // and reusing them. BUT NOT WHILE HOLDING mu_, and DEADLINE-BOUNDED
-    // (2.7.c): on timeout this one allocation fails to the runner ladder
-    // instead of wedging the lane thread (the 8/9-cards-wedged class).
-    if (retriable(got.fail) && !pending_blocks_.empty()) {
-        for (int pass = 0; pass < 2; ++pass) {
-            std::vector<cudaEvent_t> waits;
-            if (pass == 0) {
-                waits.reserve(pending_events_.size());
-                for (const auto& kv : pending_events_)
-                    if (!kv.second.empty() && kv.second.front().first != nullptr)
-                        waits.push_back(kv.second.front().first);
-            } else {
-                for (const auto& kv : pending_events_)
-                    for (const auto& pe : kv.second)
-                        if (pe.first != nullptr) waits.push_back(pe.first);
-            }
-            if (waits.empty()) break;
-            lk.unlock();
-            const auto pw0 = std::chrono::steady_clock::now();
-            const bool all_done = wait_events_(waits, 2000);
-            // Billed to the vram-wait overlay: up to 2 x 2000 ms of real
-            // stall on the busiest allocation path, previously invisible
-            // (read as compute with every overlay 0 — the same unmeasurable
-            // class as the 43 s warm text_encode). Called unlocked.
-            fb::notify_idle_wait(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - pw0).count());
-            lk.lock();
-            (void)drain_pending_locked_(/*block=*/false);
-            got = serve();
-            if (got.fail == VmmSpace::Fail::ok || !all_done) break;
-            if (pending_blocks_.empty()) break;
-        }
-    }
+    // Pending frees still belong to their producer streams. They are polled
+    // at entry; allocation never parks behind another lane's completion.
 
     if (abandoned_.load(std::memory_order_relaxed)) {
         out.fail = VmmSpace::Fail::poisoned;
@@ -3876,7 +3844,9 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
         if (sl.occupied() && sl.policy_pins() > 0) immovable += sl.capacity();
     const auto budget = space_.budget();
     const auto cap = budget - std::min(budget, sq);
-    return cap > immovable ? cap - immovable : 0;
+    const auto external = space_.external_bytes() + space_.failed_release_bytes();
+    const auto available = cap - std::min(cap, external);
+    return available > immovable ? available - immovable : 0;
 }
 
 Arena::Feasibility Arena::can_fit(std::size_t bytes) const {

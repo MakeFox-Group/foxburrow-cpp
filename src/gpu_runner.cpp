@@ -267,6 +267,8 @@ void GpuRunner::loop() {
                     foxburrow::poison_device(lane.card().cuda_index());
                     try { lane.card().go_offline("stage claim completion failed", false); } catch (...) {}
                     success = false;
+                    try { WorkQueue::instance().on_stage_failed(stage->id(),
+                        "GPU completion failed; resource ownership retained"); } catch (...) {}
                 }
                 lane.set_ready();
                 if (success) {

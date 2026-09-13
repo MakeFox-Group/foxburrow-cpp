@@ -69,6 +69,34 @@ Planning exceptions are contained to their attempt so cancellation of prepared
 metadata cannot kill the scheduler thread. These changes remain UNBUILT and
 UNTESTED. Local service remains inactive, Restart=no, NRestarts=0.
 
+The physical ledger now has explicit external-allocation claims. The debit is
+published before freeing idle backing for a driver allocation; VMM commits,
+available-byte reporting and admission ceilings include it. NVENC input
+surfaces use linear driver allocations with a four-byte-aligned row width and
+one ledger charge per surface, retained through the existing completion-owned
+frame ring. The layout helper supplies the same rounded surface bytes to LTX
+and H3 stage estimates. This follows the CUDA-device-pointer pitch contract in
+third_party/nvEncodeAPI.h (NV_ENC_REGISTER_RESOURCE) and the
+[NVIDIA encoder guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/pdf/NVENC_VideoEncoder_API_ProgGuide.pdf).
+Codec-owned session/DPB/bitstream allocations still need their own explicit
+plan; the existing internal-session estimate is NOT proof of capacity.
+
+Every VMM physical-handle release now checks the driver result. Failed
+releases retain the handle and its byte charge in preallocated quarantine
+metadata; they never return to the reusable pool. The /vram endpoint exposes
+external owners/bytes and failed-release bytes. Generic allocation no longer
+waits up to four seconds for other lanes' pending frees. Streamed-ring overflow
+now rejects a malformed storage declaration instead of falling through and
+assembling a block with incompatible lifetimes. Completion failure explicitly
+fails the owning stage while keeping its resources charged.
+
+This entire batch is UNBUILT and UNTESTED. Remaining integration includes
+consuming external charges from their owning stage envelopes (currently the
+ceiling can count them twice), deferred external frees during concurrent graph
+capture, removal of driver-snapshot watchdog policy, full library workspace
+ownership and exact resource alternatives. No real workload has run on this
+source and the failed 60/278 baseline remains the acceptance evidence.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a

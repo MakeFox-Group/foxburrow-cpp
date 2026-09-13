@@ -28,6 +28,7 @@
 
 #include <functional>
 #include <exception>
+#include <stdexcept>
 #include <memory>
 
 // cudaStream_t / cudaEvent_t only — this header stays free of libtorch types so
@@ -1240,6 +1241,21 @@ public:
     // production outage from O(N) work under a dispatch-path lock.
     [[nodiscard]] std::size_t budget_squeeze() const noexcept {
         return space_.budget_squeeze();
+    }
+    [[nodiscard]] std::size_t external_allocation_size(std::size_t bytes) const {
+        const auto quantum = space_.granule();
+        if (!quantum || bytes > SIZE_MAX - (quantum - 1))
+            throw std::overflow_error("external allocation size overflow");
+        return (bytes + quantum - 1) & ~(quantum - 1);
+    }
+    std::uint64_t claim_external(std::size_t bytes, std::string owner) {
+        if (failed_completion()) return 0;
+        sweep_slot_fences();
+        return space_.claim_external(bytes, std::move(owner));
+    }
+    void release_external(std::uint64_t id) noexcept { space_.release_external(id); }
+    [[nodiscard]] std::vector<VmmSpace::ExternalAllocation> external_allocations() const {
+        return space_.external_allocations();
     }
     // Bounded idle->driver rescue (see VmmSpace::yield_to_driver). Fence
     // sweep first, same liveness reasoning as trim_space.

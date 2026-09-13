@@ -287,6 +287,24 @@ public:
         return squeeze_.load(std::memory_order_relaxed);
     }
 
+    // Driver allocations share this physical budget even when their API
+    // cannot consume a VMM address. The charge precedes the driver call and
+    // survives until the caller proves deallocation or cancels an unused claim.
+    struct ExternalAllocation {
+        std::uint64_t id;
+        std::size_t bytes;
+        std::string owner;
+    };
+    std::uint64_t claim_external(std::size_t bytes, std::string owner);
+    void release_external(std::uint64_t id) noexcept;
+    [[nodiscard]] std::vector<ExternalAllocation> external_allocations() const;
+    [[nodiscard]] std::size_t failed_release_bytes() const noexcept {
+        return failed_release_bytes_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::size_t external_bytes() const noexcept {
+        return external_bytes_.load(std::memory_order_relaxed);
+    }
+
     // Phase-B commit loop: no lock held, no driver call added.
     //
     // TELEMETRY ONLY. NOT A POLICY INPUT — and specifically NOT a bound on the
@@ -625,6 +643,8 @@ public:
         // last two are representable in NO other Stats term (the maltose
         // "self-process growth" residual after stash joined the ledger).
         std::size_t physical          = 0;
+        std::size_t external          = 0;   // live or pending driver-allocation claims
+        std::size_t failed_release    = 0;   // unmapped physical handles retained after failure
         std::size_t quarantined       = 0;
         std::size_t pinned            = 0;   // bytes with any pin bit
         std::uint64_t driver_va_calls = 0;   // EVERY cuMem* issued since init
@@ -669,7 +689,7 @@ public:
         // This is not immediate allocation capacity.
         [[nodiscard]] std::size_t available_after_fences() const noexcept {
             const auto effective = budget - std::min(budget, budget_squeeze);
-            const auto held = committed + pool_held + in_flight + harvest_inflight;
+            const auto held = committed + pool_held + in_flight + harvest_inflight + external + failed_release;
             return pool_held + committed_idle + (effective > held ? effective - held : 0);
         }
         bool        va_alarm          = false;  // >= 80 percent of reservation consumed
@@ -884,6 +904,9 @@ private:
     std::size_t  gran_   = 0;
     std::atomic<std::size_t> budget_{0};
     bool boot_budget_sealed_ = false;
+    std::map<std::uint64_t, ExternalAllocation> external_allocations_;
+    std::atomic<std::size_t> external_bytes_{0};
+    std::uint64_t next_external_id_ = 0;
     std::atomic<bool> inited_{false};
     std::atomic<bool> abandoned_{false};
     // The abandon fence — see DriverClaim. Batches hold it SHARED across their
@@ -908,6 +931,12 @@ private:
     std::atomic<std::size_t> harvest_inflight_{0};
     // See Stats::physical. Adjusted ONLY beside the driver calls themselves.
     std::atomic<std::size_t>  physical_bytes_{0};
+    // Storage reserved at initialization: retaining a failed release never
+    // allocates while unwinding a driver failure. These handles are excluded
+    // from every reuse path and remain physically charged until process exit.
+    std::vector<CUmemGenericAllocationHandle> failed_release_handles_;
+    std::atomic<std::size_t> failed_release_bytes_{0};
+    bool release_physical_handle_(CUmemGenericAllocationHandle handle) noexcept;
     // High water of physical_bytes_ across cuMemCreate GRANTS. Monotone; see
     // note_mem_create_grant(). TELEMETRY ONLY — never a policy input.
     // One word per device; nothing accumulates and nothing is timed.
@@ -1061,7 +1090,7 @@ private:
     // rate-limited with va/granule/provenance, and surfaced on the [fb-oom]
     // line via Stats::last_drv_fail_*, so a map failure is separable from a
     // real shortfall in one grep. 0 = none since boot.
-    enum class DrvCall : int { none = 0, create = 1, map = 2, set_access = 3 };
+    enum class DrvCall : int { none = 0, create = 1, map = 2, set_access = 3, release = 4 };
     // ONE packed word (call << 32 | rc as u32) so the [fb-oom] line cannot
     // print a call from one failure beside the rc of another, plus the
     // steady-clock ms of that failure so its age is printed with it.

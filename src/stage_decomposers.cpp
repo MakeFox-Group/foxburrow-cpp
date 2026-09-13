@@ -11,6 +11,7 @@
 #include "foxburrow/stage.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
+#include "foxburrow/video_encoder.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
@@ -2708,7 +2709,7 @@ public:
     // the re-run reuses the decoded frames instead of re-taking a consumed
     // bus slot.
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
+    std::size_t expected_vram_cost(const Gpu& gpu) const override {
         // NVENC ALLOCATES OUTSIDE THE TORCH CACHING ALLOCATOR, so none of this is
         // visible to the ledger unless the stage declares it. The old figure was
         // 3 B/px -- one RGB frame -- which ignored everything the session itself
@@ -2734,7 +2735,8 @@ public:
         return ltx_clip_bytes(geo_)
              + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height)
                * kNvencBppFloor
-             + kNvencSessionFloor;
+             + kNvencSessionFloor
+             + video_encoder_surface_bytes(geo_.width, geo_.height, gpu.cuda_index());
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
@@ -3205,7 +3207,7 @@ public:
     // Inputs move to take_or_cached so a retry reuses the already-decoded
     // clip AND wave instead of re-taking two consumed bus slots.
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
+    std::size_t expected_vram_cost(const Gpu& gpu) const override {
         // NVENC ALLOCATES OUTSIDE THE TORCH CACHING ALLOCATOR, so none of this is
         // visible to the ledger unless the stage declares it: the NV12 input
         // surface, the decoded-picture buffer, and the driver-side session.
@@ -3222,7 +3224,8 @@ public:
         return h3_clip_bytes(geo_)
              + static_cast<std::size_t>(geo_.width) *
                static_cast<std::size_t>(geo_.height) * kNvencBppFloor
-             + kNvencSessionFloor;
+             + kNvencSessionFloor
+             + video_encoder_surface_bytes(geo_.width, geo_.height, gpu.cuda_index());
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);

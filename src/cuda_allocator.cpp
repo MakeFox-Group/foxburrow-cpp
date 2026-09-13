@@ -523,6 +523,7 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  st.last_drv_fail_call == 1 ? "cuMemCreate"
                  : st.last_drv_fail_call == 2 ? "cuMemMap"
                  : st.last_drv_fail_call == 3 ? "cuMemSetAccess"
+                 : st.last_drv_fail_call == 4 ? "cuMemRelease"
                  : st.last_drv_fail_call <  0 ? "unknown"   // torn read (storm)
                  : "none",
                  st.last_drv_fail_rc, st.last_drv_fail_age_ms,

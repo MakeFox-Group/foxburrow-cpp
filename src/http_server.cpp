@@ -6072,6 +6072,16 @@ void handle_one_request(
                     j["max_available_bytes"] = card.max_available_bytes();
                     if (const auto* a = card.arena(); a != nullptr) {
                         j["occupancy"]   = a->occupancy();
+                        const auto physical = a->space_stats();
+                        j["physical_budget_bytes"] = physical.budget;
+                        j["vmm_physical_bytes"] = physical.physical;
+                        j["external_claimed_bytes"] = physical.external;
+                        j["failed_release_bytes"] = physical.failed_release;
+                        j["external_allocations"] = nlohmann::json::array();
+                        for (const auto& allocation : a->external_allocations())
+                            j["external_allocations"].push_back({
+                                {"id", allocation.id}, {"owner", allocation.owner},
+                                {"bytes", allocation.bytes}});
                         // P6 step c endpoint: under the ledger map source the
                         // slot view IS the map's named weight extents; the
                         // arena-side textual report retires with the Tracer.

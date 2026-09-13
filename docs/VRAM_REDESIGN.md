@@ -61,8 +61,8 @@ Host checkpoint keys now include prepared dtype and embedded-VAE selection;
 the CPU warmer uses the same key function as job preparation. The replaced
 untyped checkpoint wrappers and direct generation/batch entry points are
 removed. GPU SDXL preparation only binds completed CPU state and cannot read
-or bake a missing checkpoint. Separate component-selection variants still
-need to share their unchanged host slices instead of duplicating them.
+or bake a missing checkpoint. Component-selection variants use distinct checkpoint keys; component sharing
+is implemented in the later source batch below.
 Dispatch sharing credit now retains pins on the exact resident tokens through
 completion; claim destruction releases those pins outside the admission lock.
 Planning exceptions are contained to their attempt so cancellation of prepared
@@ -120,6 +120,29 @@ owned tasks per device, outside allocator locks and GPU execution lanes, and
 joins those tasks before shutdown. Cleanup holds the device driver gate so
 abandonment cannot race it. All changes remain UNBUILT and UNTESTED. Local
 service was observed inactive/dead, Restart=no, NRestarts=0 after this batch.
+
+SDXL preparation now uses shared component producers keyed by source contents,
+component domain and precision, with payload aliases for cross-checkpoint reuse.
+The index holds weak references; pool entries remain the owners and continue
+charging the actual shared Weights identities. Completed components and existing
+producers are selected before reading tensor storage. Each producer publishes
+all its own components before waiting for another loader, and failed producers
+wake their waiters. The safetensors reader accepts a selected set of prefixes,
+coalesces their file ranges into compact owned storage, and keeps the full
+validated header for metadata; materializing an unselected tensor is rejected.
+A request adding an embedded VAE reuses its prepared UNet and text encoders.
+Previously unknown identical components canonicalize after their first hash.
+
+Host conversion now writes directly into each final master slab, removing the
+intermediate memoized clone from SDXL loading and retaining integer buffers in
+their original dtype. Payload persistence and checkpoint representation keys
+have new namespaces for that storage contract. Read telemetry counts selected
+tensor bytes; pure component hits do not produce a full-file read sample.
+Loader workers join safely if thread creation fails. This batch remains
+UNBUILT and UNTESTED. Whole-checkpoint host reservation estimates still need
+to be replaced with selected preparation peak claims; other model families
+still need this preparation path. CPU LoRA baking still constructs whole
+component variants and needs finer sharing of unchanged allocations.
 
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external

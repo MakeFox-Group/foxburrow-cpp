@@ -89,6 +89,7 @@ struct SDXLCheckpoint : Checkpoint {
     // The path the loader was given. Used for diagnostics + the cache key.
     std::filesystem::path source_path;
     FileVersion source_version{};  // exact opened file version behind the host bytes
+    std::size_t source_read_bytes = 0; // tensor bytes actually read during this preparation
     std::string source_sha256;      // full source identity, preserved across byte-identical moves/copies
 
     // Non-empty iff this is a BAKED variant: the canonical LoRA-stack signature

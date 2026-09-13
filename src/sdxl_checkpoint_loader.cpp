@@ -1,5 +1,6 @@
 #include "foxburrow/sdxl_checkpoint_loader.hpp"
 
+#include "foxburrow/dtype.hpp"
 #include "foxburrow/numa.hpp"
 #include "foxburrow/residency.hpp"   // component_tenant — the ONE composer
 #include "foxburrow/safetensors.hpp"
@@ -7,7 +8,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <array>
 #include <atomic>
+#include <unordered_set>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -107,14 +110,25 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // this loader runs only on a host-cache MISS (the slow ~30-60s path). No-op outside a stage run.
     ComponentLoadScope load_scope(StageKind::LOAD_CHECKPOINT, stem);
 
-    // STAGE 1 — open + parse the file. mmap + parse_header() inside
-    // SafetensorsFile::open. The SafetensorsFile destructor at the end
-    // of this function closes the fd, munmaps the data, and frees any
-    // per-tensor `ready_` entries we built. Nothing the loader returns
-    // retains a handle.
+    // Resolve shared preparation before opening tensor storage. A warm or
+    // already-in-progress component contributes no disk range or new slab.
     const auto t_open_begin = clk::now();
     const auto identity = source_identity ? *source_identity : file_content_identity(path);
-    auto file = SafetensorsFile::open(path, identity.version);
+    const std::array<const char*, 4> prefixes{kPrefixUnet, kPrefixClipL, kPrefixClipG, kPrefixVae};
+    const std::array<ComponentPayloadHash, 4> known = cached_payloads
+        ? std::array{cached_payloads->unet, cached_payloads->clip_l,
+                     cached_payloads->clip_g, cached_payloads->vae}
+        : std::array<ComponentPayloadHash, 4>{};
+    std::array<std::optional<WeightPreparation>, 4> preparations;
+    std::vector<std::string> selected;
+    const std::size_t component_count = want_embedded_vae ? 4 : 3;
+    for (std::size_t i = 0; i < component_count; ++i) {
+        const auto domain = std::string("sdxl/") + prefixes[i] + "/" +
+                            std::to_string(static_cast<int>(target_dtype));
+        preparations[i].emplace(WeightPreparation::claim(domain, identity.sha256, known[i]));
+        if (preparations[i]->producer()) selected.emplace_back(prefixes[i]);
+    }
+    auto file = SafetensorsFile::open_selected(path, selected, identity.version);
     const auto t_open_end = clk::now();
     spdlog::info("sdxl_checkpoint[{}]:   stage1 open+parse  = {} ms ({} keys, {} MiB on disk)",
                  stem,
@@ -139,10 +153,19 @@ SDXLCheckpoint load_sdxl_checkpoint(
     out.source_path = path;
     out.source_version = file->source_version();
     out.source_sha256 = identity.sha256;
+    out.source_read_bytes = file->data_bytes_read();
     if (want_embedded_vae) {
         out.vae = std::make_shared<Weights>(component_tenant(stem, "vae"),
                                             kPrefixVae, target_dtype, home);
     }
+
+    const std::array<std::shared_ptr<Weights>*, 4> components{
+        &out.unet, &out.clip_l, &out.clip_g, &out.vae};
+    const std::array<ComponentPayloadHash*, 4> payloads{
+        &out.unet_payload, &out.clip_l_payload, &out.clip_g_payload, &out.vae_payload};
+    std::unordered_set<Weights*> producing;
+    for (std::size_t i = 0; i < component_count; ++i)
+        if (preparations[i]->producer()) producing.insert(components[i]->get());
 
     // STAGE 3 — markers + metadata (top-level, no component prefix).
     out.v_pred   = file->get(kMarkerVPred).has_value();
@@ -153,26 +176,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
                  stem,
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_bags_end - t_bags_begin).count());
 
-    // STAGE 3.5 — PHASE 1 (gate-held, serial): force every data byte into
-    // the kernel page cache via one sequential pread pass. The MADV_WILLNEED
-    // hint set in SafetensorsFile::open is async — without this explicit
-    // prefetch the first materialise on each page blocks on a fault that
-    // serialises with the disk-loader gate. Doing it once here means the
-    // gate-held window covers just the disk-bound work (which DOES want to
-    // be serial on ZFS+SAS), and the CPU-bound dtype convert that follows
-    // can safely run in parallel with other cold loads.
-    const auto t_prefetch_begin = clk::now();
-    file->prefetch_data();
-    const auto t_prefetch_end = clk::now();
-    spdlog::info("sdxl_checkpoint[{}]:   stage3.5 prefetch  = {} ms (gate-held, serial disk read)",
-                 stem,
-                 std::chrono::duration_cast<std::chrono::milliseconds>(t_prefetch_end - t_prefetch_begin).count());
-
-    // === RELEASE THE DISK-LOADER GATE ===
-    // From here on we're CPU-bound (memcpy + dtype convert from RAM); other
-    // cold loads waiting for the gate can start their disk reads in parallel
-    // with our conversions. Idempotent — safe if the caller didn't supply a
-    // callback (e.g. tests).
+    // Selected disk ranges are resident. Release disk serialization before
+    // conversion or waiting for a peer's component publication.
     if (release_disk_gate) release_disk_gate();
 
     // STAGE 4 — PHASE 2 (gate released, parallel CPU): walk every tensor,
@@ -192,7 +197,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     const auto t_materialise_begin = clk::now();
 
     // Snapshot keys ONCE. file->keys() is O(n) and we need a stable index.
-    const auto keys_snapshot = file->keys();
+    const auto keys_snapshot = producing.empty() ? std::vector<std::string>{} : file->keys();
     const std::size_t n_keys = keys_snapshot.size();
 
     // Per-thread output: avoids any contention on the Weights bags during
@@ -209,7 +214,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
         const unsigned hw = std::thread::hardware_concurrency();
         n_threads = std::max(1u, std::min(hw, 8u));
     }
-    if (n_threads < 1) n_threads = 1;
+    n_threads = static_cast<unsigned>(std::max<std::size_t>(1, std::min<std::size_t>(n_threads, n_keys)));
     std::vector<std::vector<Out>> per_thread(n_threads);
 
     auto worker = [&](unsigned tid) {
@@ -231,38 +236,12 @@ SDXLCheckpoint load_sdxl_checkpoint(
                 }
                 continue;
             }
+            if (!producing.count(bucket)) continue;
             const auto t0 = clk::now();
-            // materialize_ready: cheap on hot bytes (already in RAM thanks
-            // to prefetch_data above). Per-tensor lock contention inside
-            // SafetensorsFile is negligible since each thread hits a
-            // different key.
-            // PINNED AND OWNING -- the bag is a sysRAM cache pool entry.
-            //
-            // materialize_ready() returns a VIEW into the file's data section
-            // when the dtype already matches, so inserting it straight into the
-            // bag did two wrong things at once: the bag's bytes were pageable
-            // (every later H2D had to be staged instead of DMA'd) and the bag
-            // held the FILE alive to back those views.
-            //
-            // It is the path that feeds CLIP, and the numbers said so plainly.
-            // Once the fp8 UNet pool and the module-captured VAE were pinned
-            // they hit 13.44 and 12.87 GB/s on a 15.76 GB/s link, while CLIP-G
-            // and CLIP-L stayed at 4.37 and 2.96 -- same card, same ring, the
-            // only difference being that their bytes were still pageable views.
-            //
-            // pin_memory() copies into page-locked memory the bag owns, so the
-            // file is released with the loader and nothing downstream touches
-            // it again.
-            // INTO THE BUCKET'S ONE SLAB, never a per-tensor pin_memory().
-            // stage_pinned copies the bytes into the page-locked slab reserved
-            // above and hands back a view that owns a reference to it; when
-            // the slab could not be had (or was under-sized) it returns an
-            // owning pageable clone instead. Either way the bag owns its bytes
-            // and the file is released with the loader. Thread-safe: the slab
-            // is a lock-free bump allocator and the map write happens in the
-            // serial merge below.
+            // Copy and convert once, directly into the final master slab.
+            // The source view is temporary; no file reference escapes the copy.
             torch::Tensor ready =
-                bucket->stage_pinned(file->materialize_ready(key, target_dtype));
+                bucket->stage_pinned(file->materialize(key), target_dtype);
             const auto t1 = clk::now();
             const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
             const std::size_t nb = static_cast<std::size_t>(ready.nbytes());
@@ -310,23 +289,10 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // declining, ~220 us steering). 2,267 of those is 227 ms of pure syscall on
     // a path that is otherwise memcpy.
     //
-    // Sized from the parsed header (no guessed constant): the master is
-    // materialize_ready(key, target_dtype), so its bytes are
-    // numel * elementSize(target_dtype) over the keys that actually route.
-    // DELIBERATELY UNDER-STATED: materialize_ready memoizes the converted
-    // tensor on the file, so when the file dtype differs from target_dtype the
-    // real stage-4 peak is up to ~2x this. Under-sizing errs toward declining a
-    // steer or picking a node that fits 1x — the safe direction. Over-sizing
-    // would decline steers that should fire.
-    //
-    // CAVEAT so nobody over-reads this: pin_memory() goes through PyTorch's
-    // CachingHostAllocator, which serves from a free list and never returns its
-    // large reserved segment. A steer therefore governs cache MISSES only; a
-    // block reused from the free list keeps the node of its FIRST allocation.
+    // Size only produced components, preserving integer-buffer storage.
+    // Source file ranges and destination slabs overlap during conversion.
     std::size_t master_bytes = 0;
     {
-        const std::size_t esz =
-            static_cast<std::size_t>(c10::elementSize(target_dtype));
         // PER-COMPONENT sizing, so each bag can take ONE page-locked slab
         // before the workers run. This is the fix for the defect that took
         // maltose out of prod on 2026-09-05: the worker loop below used to
@@ -339,17 +305,22 @@ SDXLCheckpoint load_sdxl_checkpoint(
         for (const std::string& k : keys_snapshot) {
             Weights* bucket = route_tensor(k, *out.unet, *out.clip_l, *out.clip_g,
                                            out.vae ? out.vae.get() : nullptr).first;
-            if (bucket == nullptr) continue;
+            if (bucket == nullptr || !producing.count(bucket)) continue;
             const auto e = file->get(k);
             if (!e) continue;
             std::size_t numel = 1;
             for (const auto d : e->shape) numel *= static_cast<std::size_t>(d);
-            // The bag stores at target_dtype (materialize_ready converts), so
-            // the master's bytes are numel * elementSize(target_dtype) — never
-            // the file's own byte count when the stored dtype differs.
-            const std::size_t nb = numel * esz;
+            const auto stored = safetensors_dtype_to_torch(e->dtype);
+            const auto dtype = at::isFloatingType(stored) ? target_dtype : stored;
+            const auto element_size = static_cast<std::size_t>(c10::elementSize(dtype));
+            if (numel > SIZE_MAX / element_size)
+                throw std::overflow_error("SDXL host component size overflow");
+            const auto nb = numel * element_size;
+            if (nb > SIZE_MAX - master_bytes || nb > SIZE_MAX - 256 ||
+                nb + 256 > SIZE_MAX - per_bucket[bucket])
+                throw std::overflow_error("SDXL host slab size overflow");
             master_bytes += nb;
-            per_bucket[bucket] += nb + 256;   // + per-tensor alignment slack
+            per_bucket[bucket] += nb + 256;
         }
         for (auto& [bucket, want] : per_bucket) bucket->reserve_pinned(want);
     }
@@ -366,8 +337,6 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // that guard passed while still packing n_threads onto a narrower one.
     const numa::AllocSteer steer(master_bytes, static_cast<int>(n_threads));
 
-    std::vector<std::thread> threads;
-    threads.reserve(n_threads);
     std::mutex err_mu;
     std::exception_ptr first_err;
     auto guarded = [&](unsigned t) {
@@ -378,6 +347,9 @@ SDXLCheckpoint load_sdxl_checkpoint(
             if (!first_err) first_err = std::current_exception();
         }
     };
+    // Join workers before destroying their error state if thread creation fails.
+    std::vector<std::jthread> threads;
+    threads.reserve(n_threads);
     for (unsigned t = 1; t < n_threads; ++t) threads.emplace_back(guarded, t);
     guarded(0);
     for (auto& th : threads) th.join();
@@ -415,37 +387,21 @@ SDXLCheckpoint load_sdxl_checkpoint(
         spdlog::info("sdxl_checkpoint[{}]:     vae    skipped (standalone override in use)", stem);
     }
 
-    // STAGE 5 — finalise the bags (computes bytes_).
-    const auto t_finalize_begin = clk::now();
-    out.unet->finalize();
-    out.clip_l->finalize();
-    out.clip_g->finalize();
-    if (out.vae) out.vae->finalize();
-    spdlog::info("sdxl_checkpoint[{}]:   stage5 finalize    = {} ms",
-                 stem, ms_since(t_finalize_begin));
-
-    // §7.6.2 per-component content payload hashes, stored ON the (cache-resident)
-    // checkpoint. Computed ONCE — from the .fpcache when the caller supplied them
-    // (cold reload / restart hits the persisted value), else from the materialised
-    // Weights (the caller then persists). Every later generate / placement only ever
-    // READS the stored value off the cached checkpoint + GPU registry entry.
-    const auto t_payload_begin = clk::now();
-    if (cached_payloads && cached_payloads->complete()) {
-        out.unet_payload   = cached_payloads->unet;
-        out.clip_l_payload = cached_payloads->clip_l;
-        out.clip_g_payload = cached_payloads->clip_g;
-        out.vae_payload    = cached_payloads->vae;   // zero if cache had no embedded VAE
-        // Edge case: the cache was written for a load WITHOUT the embedded VAE, but
-        // this load materialised one — fill just that component's payload.
-        if (out.vae && !out.vae_payload.valid()) out.vae_payload = component_payload(*out.vae);
-        spdlog::info("sdxl_checkpoint[{}]:   stage5 payload-hash = cached", stem);
-    } else {
-        out.unet_payload   = component_payload(*out.unet);
-        out.clip_l_payload = component_payload(*out.clip_l);
-        out.clip_g_payload = component_payload(*out.clip_g);
-        if (out.vae) out.vae_payload = component_payload(*out.vae);
-        spdlog::info("sdxl_checkpoint[{}]:   stage5 payload-hash = {} ms (computed)",
-                     stem, ms_since(t_payload_begin));
+    // Publish every component produced here before waiting for any component
+    // owned by another loader. Overlapping selections cannot wait in a cycle.
+    for (std::size_t i = 0; i < component_count; ++i) {
+        if (!preparations[i]->producer()) continue;
+        auto& weights = *components[i];
+        weights->finalize();
+        if (weights->param_count() == 0)
+            throw std::runtime_error("SDXL checkpoint has no tensors for " + std::string(prefixes[i]));
+        const auto payload = known[i].valid() ? known[i] : component_payload(*weights);
+        preparations[i]->publish(weights, payload);
+    }
+    for (std::size_t i = 0; i < component_count; ++i) {
+        auto shared = preparations[i]->get();
+        *components[i] = std::move(shared.weights);
+        *payloads[i] = shared.payload;
     }
 
     // STAGE 6 — sanity. If any required component came up empty, fail

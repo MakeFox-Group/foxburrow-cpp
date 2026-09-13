@@ -214,7 +214,8 @@ public:
     // multi-threaded loader can place bytes in parallel and emplace the
     // results into the bag serially afterwards (the SDXL checkpoint loader
     // does exactly that). The returned tensor keeps the slab alive.
-    [[nodiscard]] torch::Tensor stage_pinned(const torch::Tensor& cpu_tensor);
+    [[nodiscard]] torch::Tensor stage_pinned(const torch::Tensor& cpu_tensor,
+                                              std::optional<c10::ScalarType> dtype = std::nullopt);
 
     // Page-locked bytes this master actually holds (0 when it went pageable),
     // and how many slabs carry them (normally 1, at most kMaxSlabsPerMaster).
@@ -460,4 +461,28 @@ inline LoadStats restore_module_from_host(torch::nn::Module& m, const Weights& w
 inline ComponentPayloadHash component_payload(const Weights& weights) {
     return weights.content_payload();
 }
+// Shared preparation retains no cache ownership or independent byte budget.
+// Live masters remain owned and charged by their normal model-pool entries.
+// Producers publish their components before waiting for other producers.
+class WeightPreparation {
+public:
+    struct Result { std::shared_ptr<Weights> weights; ComponentPayloadHash payload; };
+    static WeightPreparation claim(std::string domain, std::string source_identity,
+                                   ComponentPayloadHash known_payload = {});
+    ~WeightPreparation();
+    WeightPreparation(WeightPreparation&&) noexcept = default;
+    WeightPreparation& operator=(WeightPreparation&&) = delete;
+    WeightPreparation(const WeightPreparation&) = delete;
+    WeightPreparation& operator=(const WeightPreparation&) = delete;
+    [[nodiscard]] bool producer() const noexcept { return producer_; }
+    Result get() const;
+    void publish(std::shared_ptr<Weights> weights, ComponentPayloadHash payload);
+private:
+    struct State;
+    WeightPreparation(std::shared_ptr<State> state, bool producer)
+        : state_(std::move(state)), producer_(producer) {}
+    std::shared_ptr<State> state_;
+    bool producer_ = false;
+};
+
 }  // namespace foxburrow

@@ -42,6 +42,12 @@ public:
     static std::shared_ptr<SafetensorsFile> open(
         const std::filesystem::path& path,
         std::optional<FileVersion> expected_version = std::nullopt);
+    // Parse the complete header, but read only tensors with these prefixes.
+    // Unselected entries retain metadata and reject materialization. An empty
+    // selection reads no tensor data; an empty prefix selects every tensor.
+    static std::shared_ptr<SafetensorsFile> open_selected(
+        const std::filesystem::path& path, const std::vector<std::string>& prefixes,
+        std::optional<FileVersion> expected_version = std::nullopt);
     // HEADER ONLY: parse the index and metadata, read NO tensor data. For the
     // callers that only need sizes, keys, dtypes or __metadata__ -- sizing a
     // resident set, probing an architecture, choosing a checkpoint. open()
@@ -136,6 +142,7 @@ public:
 
     // Total bytes of the source file (header + data).
     std::size_t file_size() const { return map_size_; }
+    std::size_t data_bytes_read() const { return data_bytes_read_; }
 
     // On-disk JSON index bytes, excluding its eight-byte length prefix.
     std::size_t header_bytes() const { return header_bytes_; }
@@ -152,7 +159,8 @@ private:
     SafetensorsFile() = default;
     static std::shared_ptr<SafetensorsFile> open_impl(const std::filesystem::path& path,
                                                       bool read_data,
-                                                      std::optional<FileVersion> expected_version);
+                                                      std::optional<FileVersion> expected_version,
+                                                      const std::vector<std::string>* prefixes = nullptr);
     bool header_only_ = false;
 
     std::size_t header_bytes_ = 0;
@@ -168,6 +176,7 @@ private:
     // a file with a non-empty data section.
     void* resident_buffer_ = nullptr;
     std::size_t resident_size_ = 0;
+    std::size_t data_bytes_read_ = 0;
     // True when resident_buffer_ came from cudaHostAlloc, i.e. the data section
     // is already page-locked and every upload out of it is a direct DMA. False
     // only when page-locking was refused and we fell back to malloc. Decides

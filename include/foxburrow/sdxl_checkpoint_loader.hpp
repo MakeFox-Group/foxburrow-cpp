@@ -10,27 +10,14 @@
 
 namespace foxburrow {
 
-// Load an SDXL .safetensors file into a fully-materialised
-// `SDXLCheckpoint`. The file is opened, parsed, walked once, sliced by
-// component prefix into four `Weights` bags (UNet / CLIP-L / CLIP-G /
-// optional VAE) at `target_dtype`, and CLOSED before this function
-// returns. The returned checkpoint contains no fd, no mmap, no handle
-// to the source file — only malloc'd CPU tensors.
-//
-// Two-phase implementation. PHASE 1 (under loader gate, serial): open
-// the file, parse header, sequentially read all data bytes into the
-// kernel page cache via prefetch_data(). PHASE 2 (gate released,
-// parallel): per-tensor clone + dtype convert across a thread pool,
-// merging results into the Weights bags. The optional
-// `release_disk_gate` callback (provided by Cache<T>::get_or_load) is
-// invoked at the phase boundary so other cold loads aren't blocked by
-// our CPU-bound conversion.
-//
-// `want_embedded_vae` controls whether the `first_stage_model.*` keys
-// are materialised into `out.vae`. Pass `false` when the dispatcher
-// already knows a standalone VAE override will be used; the loader
-// skips reading + cloning those tensors entirely (~160 MiB saved per
-// cached checkpoint).
+// Prepare immutable SDXL component masters from a verified source. Compatible
+// components share preparation and surviving storage across checkpoint names
+// and embedded-VAE selections. Only missing tensor ranges are read; conversion
+// writes directly into final component slabs. No file ownership escapes.
+// The disk-gate callback runs after selected reads and before CPU conversion
+// or waiting for another producer. Every owned component publishes before the
+// loader waits for any other component, avoiding overlapping-load deadlocks.
+// `want_embedded_vae` selects whether the returned checkpoint includes its VAE.
 //
 // Throws `std::runtime_error` if the file isn't a valid safetensors
 // archive or doesn't contain at least one tensor for each required

@@ -937,7 +937,7 @@ namespace {
 // sampled payloads. Distinct load dtypes have separate entries; names and
 // timestamps do not authorize reuse of component bytes.
 std::string payload_key(const char* comp, c10::ScalarType dt, const std::string& ctag) {
-    return std::string("fox_pl_full_v1_") + comp + "_" + std::to_string(static_cast<int>(dt))
+    return std::string("fox_pl_full_v2_") + comp + "_" + std::to_string(static_cast<int>(dt))
          + "_" + ctag;
 }
 SDXLCheckpointPayloads read_cached_payloads(ModelRegistry& reg,
@@ -1361,7 +1361,7 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
         auto ck = std::make_shared<const SDXLCheckpoint>(
             load_sdxl_checkpoint(base_path, target_dtype, want_embedded_vae,
                                  std::move(release_gate),
-                                 had ? &cached : nullptr, identity));
+                                 &cached, identity));
         // Persist on a miss OR when this load materialised an embedded VAE the cache lacked — else the VAE
         // payload would recompute on every load forever (#14/#15). persist is idempotent.
         if (!had || (ck->vae_payload.valid() && !cached.vae.valid()))

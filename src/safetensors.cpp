@@ -53,13 +53,20 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
     return open_impl(path, /*read_data=*/true, expected_version);
 }
 
+std::shared_ptr<SafetensorsFile> SafetensorsFile::open_selected(
+    const std::filesystem::path& path, const std::vector<std::string>& prefixes,
+    std::optional<FileVersion> expected_version) {
+    return open_impl(path, true, expected_version, &prefixes);
+}
+
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open_header(const std::filesystem::path& path) {
     return open_impl(path, /*read_data=*/false, std::nullopt);
 }
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesystem::path& path,
                                                             bool read_data,
-                                                            std::optional<FileVersion> expected_version) {
+                                                            std::optional<FileVersion> expected_version,
+                                                            const std::vector<std::string>* prefixes) {
     auto self = std::shared_ptr<SafetensorsFile>(new SafetensorsFile());
     self->header_only_ = !read_data;
     self->debug_name_ = path.filename().string();
@@ -376,10 +383,44 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
 
         auto [stored, fresh] = self->index_.emplace(key, std::move(e));
         if (!fresh) throw std::runtime_error("duplicate safetensors tensor: " + key);
-        offsets.emplace_back(&stored->second, static_cast<std::size_t>(start));
+        if (prefixes == nullptr || std::any_of(prefixes->begin(), prefixes->end(),
+                [&](const std::string& prefix) { return key.starts_with(prefix); }))
+            offsets.emplace_back(&stored->second, static_cast<std::size_t>(start));
     }
 
-    if (data_section_bytes > 0 && read_data) {
+    struct ReadRange { std::size_t source, target, bytes; };
+    std::vector<ReadRange> ranges;
+    std::size_t storage_bytes = data_section_bytes;
+    if (prefixes != nullptr) {
+        // Coalesce adjacent selected tensors into sequential reads. Compact
+        // only selected ranges; a VAE-only load cannot allocate a UNet-sized
+        // buffer simply because both components occupy the same file.
+        storage_bytes = 0;
+        std::sort(offsets.begin(), offsets.end(), [](const auto& a, const auto& b) {
+            return a.second < b.second;
+        });
+        for (auto& [entry, source] : offsets) {
+            if (entry->bytes == 0) continue;
+            if (ranges.empty() || source > ranges.back().source + ranges.back().bytes) {
+                if (storage_bytes > SIZE_MAX - 63)
+                    throw std::overflow_error("selected tensor storage alignment overflow");
+                storage_bytes = (storage_bytes + 63) & ~std::size_t(63);
+                ranges.push_back({source, storage_bytes, 0});
+            }
+            auto& range = ranges.back();
+            const auto relative = source - range.source;
+            const auto needed = relative + entry->bytes;
+            range.bytes = std::max(range.bytes, needed);
+            if (range.bytes > SIZE_MAX - range.target)
+                throw std::overflow_error("selected tensor storage size overflow");
+            storage_bytes = range.target + range.bytes;
+            source = range.target + relative;
+        }
+    } else if (data_section_bytes != 0) {
+        ranges.push_back({0, 0, data_section_bytes});
+    }
+
+    if (storage_bytes > 0 && read_data) {
         // IF THIS ALLOCATION FAILS, THE BURROW IS NOT A BURROW. A model it was
         // just handed cannot be loaded, and there is no fallback that makes that
         // acceptable: reading it through the page cache is the thing this file
@@ -412,13 +453,13 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                 return 0;   // unreadable: skip the pre-check, backstop stays armed
             };
             std::size_t have = avail();
-            while (have > 0 && have < data_section_bytes + kMargin) {
-                const std::size_t need = data_section_bytes + kMargin - have;
+            while (have > 0 && have < storage_bytes + kMargin) {
+                const std::size_t need = storage_bytes + kMargin - have;
                 const std::size_t freed = ModelCache::initialised()
                     ? ModelCache::system().emergency_release(need) : 0;
                 spdlog::warn("[host-oom] {} needs {} MiB, MemAvailable {} MiB — "
                              "emergency-evicted {} MiB of host masters",
-                             path.filename().string(), data_section_bytes >> 20,
+                             path.filename().string(), storage_bytes >> 20,
                              have >> 20, freed >> 20);
                 if (freed == 0) break;   // nothing left; let the read try anyway
                 have = avail();
@@ -470,43 +511,46 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         // rabbit hole. Over a live 60 s window maltose kcompactd1 burned ZERO
         // ticks while symmetric-NUMA glucose burned 804 and 1.95M failed
         // migrations. The gap is memory bandwidth plus VRAM pressure.
-        const numa::AllocSteer steer(data_section_bytes);
+        const numa::AllocSteer steer(storage_bytes);
         for (int attempt = 0; ; ++attempt) {
-            if (cudaHostAlloc(&self->resident_buffer_, data_section_bytes,
+            if (cudaHostAlloc(&self->resident_buffer_, storage_bytes,
                               cudaHostAllocDefault) == cudaSuccess) {
                 self->host_pinned_ = true;
                 break;
             }
             cudaGetLastError();   // clear the sticky error before the fallback
-            self->resident_buffer_ = std::malloc(data_section_bytes);
+            self->resident_buffer_ = std::malloc(storage_bytes);
             if (self->resident_buffer_ != nullptr) {
                 spdlog::warn("[safetensors] {}: could not page-lock {} MiB — this "
                              "master stays PAGEABLE, so its H2D runs at roughly a "
                              "third of link rate",
-                             path.filename().string(), data_section_bytes >> 20);
+                             path.filename().string(), storage_bytes >> 20);
                 break;
             }
             const std::size_t freed = ModelCache::initialised()
-                ? ModelCache::system().emergency_release(data_section_bytes)
+                ? ModelCache::system().emergency_release(storage_bytes)
                 : 0;
             spdlog::error("[host-oom] cannot allocate {} MiB for {} (attempt {}); "
                           "emergency-evicted {} MiB of host masters",
-                          data_section_bytes >> 20, path.filename().string(),
+                          storage_bytes >> 20, path.filename().string(),
                           attempt + 1, freed >> 20);
             if (freed == 0)
                 throw std::runtime_error(
-                    "out of host RAM: " + std::to_string(data_section_bytes >> 20) +
+                    "out of host RAM: " + std::to_string(storage_bytes >> 20) +
                     " MiB for " + path.string() +
                     " and nothing left to evict from any host pool");
         }
-        self->resident_size_ = data_section_bytes;
-        read_exact(self->resident_buffer_, data_section_bytes,
-                   static_cast<off_t>(8 + header_len));
+        self->resident_size_ = storage_bytes;
+        for (const auto& range : ranges) {
+            read_exact(static_cast<std::byte*>(self->resident_buffer_) + range.target,
+                       range.bytes, static_cast<off_t>(8 + header_len + range.source));
+            self->data_bytes_read_ += range.bytes;
+        }
     }
     self->data_section_ = static_cast<const std::byte*>(self->resident_buffer_);
     if (self->data_section_ != nullptr)
         for (const auto& [entry, offset] : offsets)
-            entry->data = self->data_section_ + offset;
+            entry->data = entry->bytes ? self->data_section_ + offset : self->data_section_;
     // Header-only and empty data sections keep null pointers; no null-pointer
     // arithmetic is needed to describe their offsets.
 
@@ -533,8 +577,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
                       ms(t_after_header - t_after_open).count(),
                       read_ms,
                       ms(t_after_data   - t_start).count(),
-                      self->map_size_ / (1024.0 * 1024.0),
-                      read_ms > 0.0 ? (data_section_bytes / 1e6) / read_ms : 0.0);
+                      self->data_bytes_read_ / (1024.0 * 1024.0),
+                      read_ms > 0.0 ? (self->data_bytes_read_ / 1e6) / read_ms : 0.0);
     }
 
     // Label the home node: the resident buffer + post-math tensors were first-
@@ -633,6 +677,8 @@ torch::Tensor SafetensorsFile::materialize(std::string_view key) {
         throw std::out_of_range("safetensors key not found: " + std::string(key));
     }
     const TensorEntry& e = it->second;
+    if (e.bytes != 0 && e.data == nullptr)
+        throw std::logic_error("safetensors tensor was not selected for loading: " + std::string(key));
 
     auto options = torch::TensorOptions()
         .dtype(safetensors_dtype_to_torch(e.dtype))
@@ -658,6 +704,8 @@ const torch::Tensor& SafetensorsFile::materialize_ready(std::string_view key,
         throw std::out_of_range("safetensors key not found: " + std::string(key));
     }
     const TensorEntry& e = it->second;
+    if (e.bytes != 0 && e.data == nullptr)
+        throw std::logic_error("safetensors tensor was not selected for loading: " + std::string(key));
     const std::string cache_key =
         std::string(key) + "@" + std::to_string(static_cast<int>(dtype));
 

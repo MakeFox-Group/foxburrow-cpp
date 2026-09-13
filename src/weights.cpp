@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_set>
@@ -604,36 +605,30 @@ std::size_t Weights::pinned_bytes() const noexcept {
     return n;
 }
 
-torch::Tensor Weights::stage_pinned(const torch::Tensor& cpu_tensor) {
-    if (!cpu_tensor.defined()) {
-        throw std::invalid_argument("Weights::stage_pinned: undefined tensor");
-    }
-    if (cpu_tensor.device().is_cuda()) {
-        throw std::invalid_argument("Weights::stage_pinned: tensor must be on CPU");
-    }
-    auto src = cpu_tensor.contiguous();
-    const std::size_t n =
-        static_cast<std::size_t>(src.numel()) * static_cast<std::size_t>(src.element_size());
-    std::uint8_t* dst = nullptr;
+torch::Tensor Weights::stage_pinned(const torch::Tensor& cpu_tensor,
+                                   std::optional<c10::ScalarType> requested_dtype) {
+    if (!cpu_tensor.defined() || !cpu_tensor.device().is_cpu())
+        throw std::invalid_argument("Weights::stage_pinned requires a defined CPU tensor");
+    const auto dtype = requested_dtype && at::isFloatingType(cpu_tensor.scalar_type())
+        ? *requested_dtype : cpu_tensor.scalar_type();
+    const auto element_size = static_cast<std::size_t>(c10::elementSize(dtype));
+    const auto numel = static_cast<std::size_t>(cpu_tensor.numel());
+    if (numel > SIZE_MAX / element_size)
+        throw std::overflow_error("host weight storage size overflow");
+    const auto bytes = numel * element_size;
+    std::uint8_t* destination = nullptr;
     std::shared_ptr<PinnedHostSlab> keep;
-    for (const auto& sp : slabs_) {
-        if (!sp) continue;
-        if ((dst = sp->take(n)) != nullptr) { keep = sp; break; }
+    for (const auto& slab : slabs_) {
+        if (slab && (destination = slab->take(bytes)) != nullptr) { keep = slab; break; }
     }
-    if (dst == nullptr) {
-        // No slab, or this master's sizing pass under-counted. A pageable
-        // clone is correct and merely slower — and crucially it is NOT a
-        // per-tensor page-lock, so the failure mode of the old code (one
-        // driver mapping per tensor) cannot come back through this door.
-        return src.clone();
-    }
-    std::memcpy(dst, src.const_data_ptr(), n);
-    // The view OWNS a reference to its slab through the deleter, so the
-    // page-locked buffer outlives this Weights object if any tensor does.
-    return at::from_blob(
-        dst, src.sizes(),
-        [keep](void*) { /* holds the slab alive; freed with the last view */ },
-        src.options().device(torch::kCPU));
+    const auto options = cpu_tensor.options().device(torch::kCPU).dtype(dtype);
+    auto output = destination
+        ? at::from_blob(destination, cpu_tensor.sizes(), [keep](void*) {}, options)
+        : at::empty(cpu_tensor.sizes(), options);
+    // Convert directly into final storage. No memoized conversion tensor or
+    // contiguous clone remains alive beside the source and destination slabs.
+    output.copy_(cpu_tensor);
+    return output;
 }
 
 void Weights::insert_pinned(std::string stripped_key, const torch::Tensor& cpu_tensor) {
@@ -902,6 +897,103 @@ LoadStats Weights::load_into(torch::nn::Module& module,
         if (consumed.find(k) == consumed.end()) stats.unused.push_back(k);
     }
     return stats;
+}
+
+struct WeightPreparation::State {
+    std::string domain;
+    std::string source_key;
+    ComponentPayloadHash expected;
+    std::promise<Result> promise;
+    std::shared_future<Result> future = promise.get_future().share();
+    struct Entry {
+        std::weak_ptr<Weights> ready;
+        ComponentPayloadHash payload;
+        std::weak_ptr<State> producing;
+    };
+    struct Index { std::mutex mutex; std::unordered_map<std::string, Entry> entries; };
+    static Index& index() { static Index value; return value; }
+};
+
+WeightPreparation WeightPreparation::claim(std::string domain, std::string source_identity,
+                                            ComponentPayloadHash known_payload) {
+    if (domain.empty() || source_identity.empty())
+        throw std::invalid_argument("shared weight preparation requires an exact source identity");
+    const auto source_key = domain + "/source/" + source_identity;
+    const auto content_key = known_payload.valid()
+        ? domain + "/payload/" + known_payload.digest.hex() : std::string{};
+    auto& index = State::index();
+    std::lock_guard lock(index.mutex);
+    auto find = [&](const std::string& key) -> std::shared_ptr<State> {
+        const auto it = index.entries.find(key);
+        if (it == index.entries.end()) return {};
+        if (auto weights = it->second.ready.lock()) {
+            if (known_payload.valid() && it->second.payload != known_payload)
+                throw std::runtime_error("resolved source and component payload disagree");
+            auto ready = std::make_shared<State>();
+            ready->promise.set_value({std::move(weights), it->second.payload});
+            return ready;
+        }
+        if (auto active = it->second.producing.lock()) return active;
+        index.entries.erase(it);
+        return {};
+    };
+    if (!content_key.empty())
+        if (auto found = find(content_key)) return WeightPreparation(std::move(found), false);
+    if (auto found = find(source_key)) return WeightPreparation(std::move(found), false);
+    auto state = std::make_shared<State>();
+    state->domain = std::move(domain);
+    state->source_key = source_key;
+    state->expected = known_payload;
+    index.entries[source_key].producing = state;
+    if (!content_key.empty()) index.entries[content_key].producing = state;
+    return WeightPreparation(std::move(state), true);
+}
+
+WeightPreparation::~WeightPreparation() {
+    if (!producer_ || !state_) return;
+    try {
+        auto& index = State::index();
+        {
+            std::lock_guard lock(index.mutex);
+            auto erase_owned = [&](const std::string& key) {
+                const auto it = index.entries.find(key);
+                if (it != index.entries.end() && it->second.producing.lock() == state_)
+                    index.entries.erase(it);
+            };
+            erase_owned(state_->source_key);
+            if (state_->expected.valid())
+                erase_owned(state_->domain + "/payload/" + state_->expected.digest.hex());
+        }
+        state_->promise.set_exception(std::make_exception_ptr(
+            std::runtime_error("shared weight preparation failed before publication")));
+    } catch (...) {
+        try { state_->promise.set_exception(std::current_exception()); } catch (...) {}
+    }
+}
+
+WeightPreparation::Result WeightPreparation::get() const {
+    if (producer_) throw std::logic_error("weight producer must publish before waiting");
+    return state_->future.get();
+}
+
+void WeightPreparation::publish(std::shared_ptr<Weights> weights, ComponentPayloadHash payload) {
+    if (!producer_ || !state_ || !weights || !payload.valid())
+        throw std::logic_error("invalid shared weight publication");
+    if (state_->expected.valid() && state_->expected != payload)
+        throw std::runtime_error("prepared weight payload differs from resolved content");
+    auto& index = State::index();
+    std::lock_guard lock(index.mutex);
+    auto& canonical = index.entries[state_->domain + "/payload/" + payload.digest.hex()];
+    // An uncached source can discover identical contents only after hashing.
+    // Canonicalize at publication so surviving masters still share one slice.
+    if (auto existing = canonical.ready.lock()) weights = std::move(existing);
+    auto& source = index.entries[state_->source_key];
+    canonical.ready = source.ready = weights;
+    canonical.payload = source.payload = payload;
+    canonical.producing.reset();
+    source.producing.reset();
+    state_->promise.set_value({std::move(weights), payload});
+    producer_ = false;
 }
 
 }  // namespace foxburrow

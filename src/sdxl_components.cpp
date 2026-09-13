@@ -957,7 +957,7 @@ std::shared_ptr<UnetModel> UnetStore::get_or_produce(
 ContentKey sdxl_checkpoint_pool_key(const FileContentIdentity& source,
     c10::ScalarType dtype, bool embedded_vae, const std::string& bake_sig) {
     ContentDigest digest;
-    digest.field("sdxl-host-representation-v2");
+    digest.field("sdxl-host-representation-v3");
     digest.field(source.sha256);
     digest.integer(static_cast<std::uint64_t>(dtype));
     digest.integer(embedded_vae ? 1 : 0);
@@ -1021,18 +1021,12 @@ std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
                 static_cast<bool>(sdxl->vae) != embedded_vae || !sdxl->resolved_lora_sig.empty())
                 throw std::runtime_error("checkpoint loader returned different source content: " +
                                          base_path.string());
-            // ONE SAMPLE PER REAL READ into the cold-read ETA ring, whoever
-            // triggered it (a job's prep, a claim kick, a map prefetch). The
-            // clean load is the disk read; a bake producer's time is the merge,
-            // so it is not a read sample (its nested clean load records its own).
-            {
-                std::error_code ec2;
-                const auto fb = std::filesystem::file_size(base_path, ec2);
-                note_cold_checkpoint_read(
-                    ec2 ? 0 : static_cast<std::size_t>(fb),
+            // Shared component hits read no tensor bytes. Only actual selected
+            // reads contribute to preparation cost learning.
+            if (sdxl->source_read_bytes != 0)
+                note_cold_checkpoint_read(sdxl->source_read_bytes,
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_read0).count());
-            }
             return std::make_shared<SdxlCheckpointModel>(key, std::move(ck));
         }, estimate);
     return master;

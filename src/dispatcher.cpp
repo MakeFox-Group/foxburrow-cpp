@@ -391,7 +391,7 @@ void Dispatcher::warm_pinned_models() {
                         const std::size_t pool_bytes = std::max(phys_held, resv_delta);
                         // The tagger's retained MemPool no longer needs declaring
                         // to anyone. It used to be measured here as a delta and
-                        // handed to reserve_pinned_workspace so generation
+                        // handed to reserve_storage_workspace so generation
                         // admission would subtract it -- a measurement that was
                         // fragile by construction, since it inferred a size from
                         // two before/after polls taken around a load.
@@ -1351,7 +1351,7 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
 {
     const auto identity = file_content_identity(base_path);
     return [this, base_path, target_dtype, want_embedded_vae, identity](
-               std::function<void()> release_gate) {
+               ModelPool::Preparation& preparation) {
         identity.require_current();
         // §7.6.2 read persisted per-component payloads from the .fpcache so a cold reload / restart skips
         // recomputation; persist on a miss.
@@ -1360,7 +1360,7 @@ SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
         const bool had = cached.complete();
         auto ck = std::make_shared<const SDXLCheckpoint>(
             load_sdxl_checkpoint(base_path, target_dtype, want_embedded_vae,
-                                 std::move(release_gate),
+                                 preparation,
                                  &cached, identity));
         // Persist on a miss OR when this load materialised an embedded VAE the cache lacked — else the VAE
         // payload would recompute on every load forever (#14/#15). persist is idempotent.
@@ -1704,14 +1704,14 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             std::vector<std::pair<std::string, std::size_t>> rows;
             for (std::size_t i = 0; i < req.loras.size(); ++i)
                 rows.emplace_back(req.loras[i].name, stack[i].first->bytes());
-            auto master = pool.get_or_produce_gated(key,
-                [key, clean, stack, display, rows](ModelPool::GateRelease release) {
-                    release();
+            auto master = pool.get_or_prepare(key,
+                [key, clean, stack, display, rows](ModelPool::Preparation& preparation) {
+                    preparation.reserve(clean->bytes());
                     LoraBakeScope scope(rows);
                     auto baked = std::make_shared<const SDXLCheckpoint>(
                         bake_loras_into_weights(*clean, stack, display, torch::kCPU));
                     return std::make_shared<SdxlCheckpointModel>(key, std::move(baked));
-                }, clean->bytes());
+                });
             next->checkpoint_master = master;
             auto typed = std::dynamic_pointer_cast<SdxlCheckpointModel>(master);
             if (!typed) throw std::logic_error("prepared SDXL bake type mismatch");
@@ -2281,7 +2281,7 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
     // endpoint that calls the tagger directly, in parallel with whatever
     // the runner is doing on that GPU. The carved-out `pinned_workspace_
     // bytes` reservation (set at eager-load via
-    // GpuLedger::reserve_pinned_workspace) guarantees space for the
+    // GpuLedger::reserve_storage_workspace) guarantees space for the
     // forward without competing with the generate path. So tag's max is
     // just "how many workers have a tagger model loaded" — runner busy
     // state is irrelevant.

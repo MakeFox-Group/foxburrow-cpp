@@ -55,8 +55,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open_selected(
     const std::filesystem::path& path, const std::vector<std::string>& prefixes,
-    std::optional<FileVersion> expected_version) {
-    return open_impl(path, true, expected_version, &prefixes);
+    std::optional<FileVersion> expected_version, const BeforeRead& before_read) {
+    return open_impl(path, true, expected_version, &prefixes, before_read);
 }
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open_header(const std::filesystem::path& path) {
@@ -66,7 +66,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_header(const std::filesys
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesystem::path& path,
                                                             bool read_data,
                                                             std::optional<FileVersion> expected_version,
-                                                            const std::vector<std::string>* prefixes) {
+                                                            const std::vector<std::string>* prefixes,
+                                                            const BeforeRead& before_read) {
     auto self = std::shared_ptr<SafetensorsFile>(new SafetensorsFile());
     self->header_only_ = !read_data;
     self->debug_name_ = path.filename().string();
@@ -419,6 +420,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     } else if (data_section_bytes != 0) {
         ranges.push_back({0, 0, data_section_bytes});
     }
+
+    if (read_data && before_read) before_read(*self, storage_bytes);
 
     if (storage_bytes > 0 && read_data) {
         // IF THIS ALLOCATION FAILS, THE BURROW IS NOT A BURROW. A model it was

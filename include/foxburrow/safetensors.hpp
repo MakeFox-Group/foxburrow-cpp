@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -45,9 +46,12 @@ public:
     // Parse the complete header, but read only tensors with these prefixes.
     // Unselected entries retain metadata and reject materialization. An empty
     // selection reads no tensor data; an empty prefix selects every tensor.
+    // Runs after full header/range validation, before any tensor storage is
+    // allocated or read. The byte count is the compact selected source layout.
+    using BeforeRead = std::function<void(const SafetensorsFile&, std::size_t)>;
     static std::shared_ptr<SafetensorsFile> open_selected(
         const std::filesystem::path& path, const std::vector<std::string>& prefixes,
-        std::optional<FileVersion> expected_version = std::nullopt);
+        std::optional<FileVersion> expected_version, const BeforeRead& before_read);
     // HEADER ONLY: parse the index and metadata, read NO tensor data. For the
     // callers that only need sizes, keys, dtypes or __metadata__ -- sizing a
     // resident set, probing an architecture, choosing a checkpoint. open()
@@ -160,7 +164,8 @@ private:
     static std::shared_ptr<SafetensorsFile> open_impl(const std::filesystem::path& path,
                                                       bool read_data,
                                                       std::optional<FileVersion> expected_version,
-                                                      const std::vector<std::string>* prefixes = nullptr);
+                                                      const std::vector<std::string>* prefixes = nullptr,
+                                                      const BeforeRead& before_read = {});
     bool header_only_ = false;
 
     std::size_t header_bytes_ = 0;

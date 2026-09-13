@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/sdxl_checkpoint.hpp"
+#include "foxburrow/model_cache.hpp"
 
 #include <c10/core/ScalarType.h>
 
@@ -14,7 +15,8 @@ namespace foxburrow {
 // components share preparation and surviving storage across checkpoint names
 // and embedded-VAE selections. Only missing tensor ranges are read; conversion
 // writes directly into final component slabs. No file ownership escapes.
-// The disk-gate callback runs after selected reads and before CPU conversion
+// The winning pool preparation receives the selected read/conversion peak
+// before allocation. Disk permits cover payload reads, ending before conversion
 // or waiting for another producer. Every owned component publishes before the
 // loader waits for any other component, avoiding overlapping-load deadlocks.
 // `want_embedded_vae` selects whether the returned checkpoint includes its VAE.
@@ -34,7 +36,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     const std::filesystem::path& path,
     c10::ScalarType target_dtype,
     bool want_embedded_vae,
-    std::function<void()> release_disk_gate = {},
+    ModelPool::Preparation& preparation,
     const SDXLCheckpointPayloads* cached_payloads = nullptr,
     std::optional<FileContentIdentity> source_identity = std::nullopt);
 

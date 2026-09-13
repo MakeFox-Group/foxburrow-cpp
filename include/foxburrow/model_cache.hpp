@@ -20,6 +20,7 @@
 #include "foxburrow/config.hpp"
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_base.hpp"
+#include "foxburrow/host_storage_claim.hpp"
 
 #include <condition_variable>
 #include <functional>
@@ -58,29 +59,11 @@ public:
     // park on a per-key latch; a cold produce for key A never blocks a hit on B.
     std::shared_ptr<ModelBase> get_or_produce(const ContentKey&, const Producer&);
 
-    // Same, but the produce runs under a model_loader_gate permit -- the global
-    // cold-disk-load concurrency limit that Cache<T> has always enforced and
-    // that a bare Producer has no way to express. A host master whose produce
-    // reads and parses a multi-GiB safetensors MUST use this: without it every
-    // runner thread cold-loads at once and thrashes disk and host RAM.
-    //
-    // The permit is taken INSIDE the single-flight section, never around it.
-    // get_or_produce parks a second caller for the same key on a latch, so
-    // acquiring before the call would hold a permit while merely waiting --
-    // strictly worse than not gating at all.
-    //
-    // `gp` receives a release callback for the Cache<T> idiom: a loader that
-    // splits into a serial disk-read phase and a parallel CPU phase calls it
-    // between the two, so the gate does not hold other cold loads through work
-    // that is safe to run concurrently. Idempotent.
-    // Only the winning producer reserves estimated_host_bytes, before taking
-    // the disk permit. Publication atomically exchanges the reservation for
-    // the distinct allocations owned by the inserted master.
-    using GateRelease   = std::function<void()>;
-    using GatedProducer = std::function<std::shared_ptr<ModelBase>(GateRelease)>;
-    std::shared_ptr<ModelBase> get_or_produce_gated(const ContentKey&,
-                                                    const GatedProducer&,
-                                                    std::size_t estimated_host_bytes = 0);
+    // The winning producer selects reusable components and declares storage
+    // before allocation. Warm hits and same-key waiters perform neither step.
+    class Preparation;
+    using PlannedProducer = std::function<std::shared_ptr<ModelBase>(Preparation&)>;
+    std::shared_ptr<ModelBase> get_or_prepare(const ContentKey&, const PlannedProducer&);
 
     // Would admitting `bytes` exceed the budget with nothing evictable? This is
     // what "a forever pool that fills is a hard error" actually calls -- a pool
@@ -153,7 +136,7 @@ public:
     // destruction — by then the produce has either inserted (and charged its
     // real, measured bytes) or thrown (and charged nothing). Never call this
     // holding the pool mutex.
-    class HostReservation {
+    class HostReservation : public HostStorageClaim {
     public:
         HostReservation() = default;
         ~HostReservation();
@@ -162,17 +145,39 @@ public:
         HostReservation(const HostReservation&)            = delete;
         HostReservation& operator=(const HostReservation&) = delete;
         [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+        void bind(const void* allocation_identity) override;
     private:
         friend class ModelPool;
         HostReservation(ModelPool* p, std::size_t b) : pool_(p), bytes_(b) {}
         void retire_locked_() noexcept;
         ModelPool*  pool_  = nullptr;
         std::size_t bytes_ = 0;
+        const void* identity_ = nullptr;
     };
     // `incoming` = the key the reservation is making room FOR, forwarded to
     // the evict callback so a victim can be attributed to its displacer.
     [[nodiscard]] HostReservation reserve_host(std::size_t bytes,
                                                const ContentKey* incoming = nullptr);
+
+    class Preparation {
+    public:
+        // One peak claim, after component selection and before storage allocation.
+        void reserve(std::size_t bytes);
+        // Split storage from the peak claim without refunding capacity. The
+        // allocation owns its part independently of checkpoint publication.
+        [[nodiscard]] std::shared_ptr<HostStorageClaim> storage(std::size_t bytes);
+        // Keep already resident owners of selected shared allocations available
+        // through publication, so preparation cannot evict its own source masters.
+        void protect(const std::vector<const void*>& allocation_ids);
+    private:
+        friend class ModelPool;
+        Preparation(ModelPool& pool, const ContentKey& key) : pool_(pool), key_(key) {}
+        ModelPool& pool_;
+        const ContentKey& key_;
+        std::shared_ptr<HostReservation> reservation_;
+        std::vector<std::shared_ptr<ModelBase>> protected_;
+        bool reserved_ = false;
+    };
 
     // Remove only an idle master whose device copies grant retirement.
     // A live holder or declined device release leaves the entry available.
@@ -267,7 +272,8 @@ private:
                                     std::size_t reservation_credit = 0) const;
     struct Produced {
         // Reverse destruction order keeps storage charged through failed cleanup.
-        HostReservation reservation;
+        std::shared_ptr<HostReservation> reservation;
+        std::vector<std::shared_ptr<ModelBase>> protected_models;
         std::shared_ptr<ModelBase> model;
     };
     std::shared_ptr<ModelBase> get_or_produce_owned_(
@@ -309,6 +315,9 @@ private:
     // different keys see each other, instead of each measuring a budget none
     // has spent.
     std::size_t pending_  = 0;
+    // Physical owners remain charged even when no checkpoint entry survives.
+    // Allocation leases own these rows; map entries only reference their bytes.
+    std::unordered_map<const void*, std::size_t> allocations_;
     OnEvict     on_evict_;
     OnInsert    on_insert_;
     std::function<double(ModelType)> priority_of_;

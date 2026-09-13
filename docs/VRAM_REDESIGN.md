@@ -188,6 +188,34 @@ whole-file estimates, selected-component peak claims, cross-pool shared allocati
 ownership and host capacity resolution remain unfinished. The local service is
 inactive/dead with Restart=no and NRestarts=0; no workload or build ran.
 
+SDXL preparation now selects shared component producers inside the checkpoint
+winner, protects already resident owners of reused allocations, and declares the
+compact source plus aligned destination layout before payload allocation. The
+safetensors reader provides its validated header and selected storage bytes to
+that declaration. Disk permits start after host eviction and end before CPU
+conversion. The replaced gated-producer API and whole-file clean-load estimate
+are removed; CPU baking uses the planned-producer API without a disk permit.
+
+HostWeightSlab replaces partial pinned slabs plus per-tensor pageable fallback.
+Each declared allocation is wholly pinned or wholly pageable with the same
+capacity. Tensor placement cannot allocate outside its declared layout. Pool
+allocation visitation now counts actual slab capacities and distinct external
+tensor storages, including padding and storage shared across Weights objects.
+Prepared SDXL component slabs split their own allocation leases from the peak
+claim before allocation. Binding transfers pending bytes into physical-owner
+rows atomically. Rows survive checkpoint failure, publication, eviction and
+shared tensor lifetimes until the storage owner releases them. A failed pinned
+free retains its preallocated owner, physical census and allocation lease in
+quarantine. Eviction does not add a second temporary charge for bound storage.
+
+This batch remains UNBUILT and UNTESTED. Source-buffer release still uses the
+older safetensors ownership path; capture-sensitive host allocation/release is
+not yet coordinated with device capture. Cross-pool allocation attribution and
+unconverted host allocations still need the same lifetime ownership. CPU bake
+workspace/peak sizing remains incomplete. Existing host admission can still
+proceed without resolving insufficient capacity; these layout/ownership changes
+do not prove that every accepted job fits. No build or workload ran.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a
@@ -220,30 +248,18 @@ The host-loading follow-up must place shared-component selection inside the
 checkpoint pool's winning producer but before reserve_host can evict useful
 masters. Creating component producers before the checkpoint single-flight
 selection can deadlock: a checkpoint winner could wait for a component whose
-producer is itself waiting on that checkpoint. The present whole-file scalar
-host reservation remains a guess. The publication gap is now removed: the
-winning producer transfers its reservation into the insertion transaction, and
-failure cleanup retains it through destruction. The next change must replace
-that scalar estimate with shared-allocation-aware preparation peak claims,
-selected inside the checkpoint winner before host eviction. Increasing a scalar
-estimate would not fix preparation planning.
+producer is itself waiting on that checkpoint. The whole-file clean-load estimate is now replaced by selected source and
+aligned component layouts. The winning producer transfers its remaining
+reservation into insertion, while each component slab owns an independent
+physical allocation lease. Failure cleanup retains surviving components' leases.
+CPU baking and the other model families still require complete peak plans.
 
-Host publication/retirement checkpoint: 88434b3. Remaining preparation design:
-`load_sdxl_checkpoint_master` computes a whole-file estimate and gives it to
-`get_or_produce_gated`; only the nested loader then claims shared components.
-Move planning inside the winning checkpoint producer, before reservation and
-payload reads. `SafetensorsFile::open_impl` already computes the exact compact
-selected source ranges before allocating them. The same header can supply the
-produced components' target representations, preserving integer-buffer dtypes.
-The loader currently reserves each destination slab as tensor bytes plus 256
-bytes per tensor; `Weights::reserve_pinned` may split that request and fall back
-to pageable tensors. A proposed peak must therefore account for actual slab
-capacity, alignment and partially filled slabs beside pageable fallback, not
-just `Weights::bytes()`. The source buffer remains alive through conversion.
-Do not install component producers before checkpoint single-flight selection.
-Also retain charges if already-published components survive a later sibling
-preparation failure. Simply moving the existing scalar reservation into the
-loader would leave these ownership and peak-storage gaps unresolved.
+Host publication/retirement checkpoint: 88434b3. The following source batch
+replaces whole-file clean-load reservation and partial slab fallback as described
+above. Immediate host follow-up: route source buffers through owned allocation
+leases, attribute a managed allocation to its funding pool when shared across
+pools, and integrate capture-safe release. Storage leases now make component
+failure ownership explicit; do not replace them with checkpoint-scoped refunds.
 
 Dispatcher::prepare_pipeline_for_generate still resolves registry entries,
 waits for hashes, resolves LoRAs and chooses bundles on GPU lanes for non-SDXL

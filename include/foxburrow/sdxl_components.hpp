@@ -24,6 +24,7 @@
 
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_base.hpp"
+#include "foxburrow/model_cache.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/clip_l.hpp"
@@ -230,7 +231,7 @@ public:
         auto* sd = dynamic_cast<const SDXLCheckpoint*>(ckpt_.get());
         if (!sd) { if (ckpt_) fn(ckpt_.get(), ckpt_->bytes()); return; }
         for (const auto* w : {&sd->unet, &sd->clip_l, &sd->clip_g, &sd->vae})
-            if (*w) fn(w->get(), (*w)->bytes());
+            if (*w) (*w)->for_each_host_alloc(fn);
     }
 
     [[nodiscard]] const std::shared_ptr<const Checkpoint>& checkpoint() const noexcept {
@@ -252,23 +253,10 @@ private:
     std::shared_ptr<const Checkpoint> ckpt_;
 };
 
-// Pooled replacement for `Cache<Checkpoint>::get_or_load`.
-//
-// RETURN TYPE IS PRESERVED ON PURPOSE. Callers keep receiving the same
-// shared_ptr they always did, so the store moves into ModelPool without the
-// handle type rippling through the dispatcher, the bake path,
-// SdxlComponentOwner::bind and Anima's baked_cache. That is what turns a
-// handle-type migration into a store swap.
-//
-// `bake_sig` empty = the clean checkpoint; a non-empty canonical stack sig
-// gives the baked variant its own key, its own pool entry and its own
-// eviction priority.
-//
-// Goes through get_or_produce_gated, NOT get_or_produce: this produce parses a
-// multi-GiB safetensors off disk and must hold a model_loader_gate permit while
-// it does, exactly as Cache<T> did.
+// A clean loader is invoked only by the pool's winning preparation. It selects
+// shared components and declares its read/conversion layout before allocating.
 using SdxlCheckpointLoader =
-    std::function<std::shared_ptr<const Checkpoint>(std::function<void()>)>;
+    std::function<std::shared_ptr<const Checkpoint>(ModelPool::Preparation&)>;
 
 // Exact host representation identity, shared by preparation and the warmer.
 // Component selection and precision are part of the value being cached.

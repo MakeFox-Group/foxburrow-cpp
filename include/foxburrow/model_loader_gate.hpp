@@ -14,7 +14,7 @@
 // ~440 MiB/s — 2 concurrent cold reads keep each moving without thrash).
 //
 // Acquire sites, and they must stay exhaustive:
-//   - ModelPool::get_or_produce_gated  — the SDXL checkpoint pool
+//   - load_sdxl_checkpoint — selected SDXL payload reads after host reservation
 //   - Dispatcher's VLM shard load
 //   - ComponentModel::materialise      — EVERY other family (Z-Image, Flux2,
 //     Anima, Wan, LTX, the VAEs)
@@ -98,10 +98,8 @@ public:
     // token instead of blocking for a second one. This is a hard requirement,
     // not an optimisation: with the default 2 permits, two threads each holding
     // one and each waiting for a second deadlock the whole daemon, and nesting
-    // is reachable the moment any gated producer calls another gated load. The
-    // SDXL bake path already had to hand its loader a GateRelease to drop its
-    // permit before re-entering the store; making the gate itself re-entrant
-    // means a future nested path cannot recreate that hazard by omission.
+    // is reachable when one loader invokes another disk-backed component load.
+    // Nested reads use the existing permit; CPU baking takes no disk permit.
     //
     // The cap still means what it says: the OUTER acquire is what counts, and a
     // nested read is part of that same logical load.

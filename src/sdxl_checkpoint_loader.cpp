@@ -1,6 +1,7 @@
 #include "foxburrow/sdxl_checkpoint_loader.hpp"
 
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/numa.hpp"
 #include "foxburrow/residency.hpp"   // component_tenant — the ONE composer
 #include "foxburrow/safetensors.hpp"
@@ -85,7 +86,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     const std::filesystem::path& path,
     c10::ScalarType target_dtype,
     bool want_embedded_vae,
-    std::function<void()> release_disk_gate,
+    ModelPool::Preparation& preparation,
     const SDXLCheckpointPayloads* cached_payloads,
     std::optional<FileContentIdentity> source_identity)
 {
@@ -128,7 +129,48 @@ SDXLCheckpoint load_sdxl_checkpoint(
         preparations[i].emplace(WeightPreparation::claim(domain, identity.sha256, known[i]));
         if (preparations[i]->producer()) selected.emplace_back(prefixes[i]);
     }
-    auto file = SafetensorsFile::open_selected(path, selected, identity.version);
+    std::vector<const void*> reused_allocations;
+    for (std::size_t i = 0; i < component_count; ++i) {
+        if (const auto ready = preparations[i]->ready())
+            ready->weights->for_each_host_alloc([&](const void* identity, std::size_t) {
+                reused_allocations.push_back(identity);
+            });
+    }
+    preparation.protect(reused_allocations);
+    std::array<std::size_t, 4> component_storage{};
+    std::size_t master_bytes = 0;
+    ModelLoaderGate::Token disk_token;
+    auto file = SafetensorsFile::open_selected(path, selected, identity.version,
+        [&](const SafetensorsFile& header, std::size_t source_bytes) {
+            // Each tensor owns a padded slot. Summing aligned sizes bounds
+            // every worker ordering with the same declared contiguous storage.
+            for (const auto& key : header.keys()) {
+                for (std::size_t i = 0; i < component_count; ++i) {
+                    if (!preparations[i]->producer() || !starts_with(key, prefixes[i])) continue;
+                    const auto entry = header.get(key);
+                    if (!entry) throw std::logic_error("selected SDXL tensor is absent");
+                    const auto stored = safetensors_dtype_to_torch(entry->dtype);
+                    const auto source_element = static_cast<std::size_t>(c10::elementSize(stored));
+                    const auto target = at::isFloatingType(stored) ? target_dtype : stored;
+                    const auto target_element = static_cast<std::size_t>(c10::elementSize(target));
+                    const auto elements = entry->bytes / source_element;
+                    if (elements > SIZE_MAX / target_element)
+                        throw std::overflow_error("SDXL destination tensor size overflow");
+                    const auto bytes = HostWeightSlab::aligned_bytes(elements * target_element);
+                    if (bytes > SIZE_MAX - component_storage[i] || bytes > SIZE_MAX - master_bytes)
+                        throw std::overflow_error("SDXL destination layout size overflow");
+                    component_storage[i] += bytes;
+                    master_bytes += bytes;
+                    break;
+                }
+            }
+            if (master_bytes > SIZE_MAX - source_bytes)
+                throw std::overflow_error("SDXL source/conversion peak size overflow");
+            preparation.reserve(source_bytes + master_bytes);
+            // Shared components were claimed before reservation and eviction.
+            // No disk permit is held during eviction or component waits.
+            if (source_bytes != 0) disk_token = model_loader_gate().acquire();
+        });
     const auto t_open_end = clk::now();
     spdlog::info("sdxl_checkpoint[{}]:   stage1 open+parse  = {} ms ({} keys, {} MiB on disk)",
                  stem,
@@ -164,8 +206,12 @@ SDXLCheckpoint load_sdxl_checkpoint(
     const std::array<ComponentPayloadHash*, 4> payloads{
         &out.unet_payload, &out.clip_l_payload, &out.clip_g_payload, &out.vae_payload};
     std::unordered_set<Weights*> producing;
-    for (std::size_t i = 0; i < component_count; ++i)
-        if (preparations[i]->producer()) producing.insert(components[i]->get());
+    for (std::size_t i = 0; i < component_count; ++i) {
+        if (!preparations[i]->producer()) continue;
+        if (component_storage[i] != 0)
+            (*components[i])->retain_preparation(preparation.storage(component_storage[i]));
+        producing.insert(components[i]->get());
+    }
 
     // STAGE 3 — markers + metadata (top-level, no component prefix).
     out.v_pred   = file->get(kMarkerVPred).has_value();
@@ -178,7 +224,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
 
     // Selected disk ranges are resident. Release disk serialization before
     // conversion or waiting for a peer's component publication.
-    if (release_disk_gate) release_disk_gate();
+    disk_token.release();
 
     // STAGE 4 — PHASE 2 (gate released, parallel CPU): walk every tensor,
     // route by prefix, materialise at target_dtype. Pure CPU work now that
@@ -241,7 +287,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
             // Copy and convert once, directly into the final master slab.
             // The source view is temporary; no file reference escapes the copy.
             torch::Tensor ready =
-                bucket->stage_pinned(file->materialize(key), target_dtype);
+                bucket->stage_host(file->materialize(key), target_dtype);
             const auto t1 = clk::now();
             const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
             const std::size_t nb = static_cast<std::size_t>(ready.nbytes());
@@ -289,40 +335,11 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // declining, ~220 us steering). 2,267 of those is 227 ms of pure syscall on
     // a path that is otherwise memcpy.
     //
-    // Size only produced components, preserving integer-buffer storage.
-    // Source file ranges and destination slabs overlap during conversion.
-    std::size_t master_bytes = 0;
-    {
-        // PER-COMPONENT sizing, so each bag can take ONE page-locked slab
-        // before the workers run. This is the fix for the defect that took
-        // maltose out of prod on 2026-09-05: the worker loop below used to
-        // `pin_memory()` EVERY key, i.e. one driver mapping per tensor —
-        // 2,515 per checkpoint, 54,488 across the resident set, 549 GiB that
-        // no eviction could return (PyTorch's caching host allocator never
-        // releases a segment). Four slabs per checkpoint instead of 2,515
-        // pins, and dropping the bag now actually frees the RAM.
-        std::unordered_map<Weights*, std::size_t> per_bucket;
-        for (const std::string& k : keys_snapshot) {
-            Weights* bucket = route_tensor(k, *out.unet, *out.clip_l, *out.clip_g,
-                                           out.vae ? out.vae.get() : nullptr).first;
-            if (bucket == nullptr || !producing.count(bucket)) continue;
-            const auto e = file->get(k);
-            if (!e) continue;
-            std::size_t numel = 1;
-            for (const auto d : e->shape) numel *= static_cast<std::size_t>(d);
-            const auto stored = safetensors_dtype_to_torch(e->dtype);
-            const auto dtype = at::isFloatingType(stored) ? target_dtype : stored;
-            const auto element_size = static_cast<std::size_t>(c10::elementSize(dtype));
-            if (numel > SIZE_MAX / element_size)
-                throw std::overflow_error("SDXL host component size overflow");
-            const auto nb = numel * element_size;
-            if (nb > SIZE_MAX - master_bytes || nb > SIZE_MAX - 256 ||
-                nb + 256 > SIZE_MAX - per_bucket[bucket])
-                throw std::overflow_error("SDXL host slab size overflow");
-            master_bytes += nb;
-            per_bucket[bucket] += nb + 256;
-        }
-        for (auto& [bucket, want] : per_bucket) bucket->reserve_pinned(want);
+    // Use the same component layouts declared before reading the source.
+    for (std::size_t i = 0; i < component_count; ++i) {
+        if (preparations[i]->producer() &&
+            !(*components[i])->reserve_storage(component_storage[i]))
+            throw std::runtime_error("cannot allocate declared SDXL component storage: " + std::string(prefixes[i]));
     }
     // materialise_threads is INI-tunable and used verbatim when > 0. A steer
     // binds every worker to ONE node's CPUs for the materialise, so an operator

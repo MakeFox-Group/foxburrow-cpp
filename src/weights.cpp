@@ -13,6 +13,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <mutex>
@@ -319,7 +321,7 @@ Weights::Weights(std::string label,
 {}
 
 // ---------------------------------------------------------------------------
-// PinnedHostSlab — one page-lock per master. See the header for why the
+// HostWeightSlab — one page-lock per master. See the header for why the
 // per-tensor pin_memory() this replaces cost maltose 54,488 mappings.
 // ---------------------------------------------------------------------------
 namespace {
@@ -434,107 +436,98 @@ std::size_t reclaim_pinned_host(const char* why, bool force) noexcept try {
     return 0;
 }
 
-std::shared_ptr<PinnedHostSlab> PinnedHostSlab::make(std::size_t bytes) noexcept try {
-    if (bytes == 0) return nullptr;
-    void* p = nullptr;
-    const auto t_alloc0 = std::chrono::steady_clock::now();
-    const auto rc0 = cudaHostAlloc(&p, bytes, cudaHostAllocDefault);
-    {
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - t_alloc0).count();
-        g_slab_alloc_us.fetch_add(us, std::memory_order_relaxed);
-        io_meter_add(IoPhase::Pin, us, rc0 == cudaSuccess ? bytes : 0);
-    }
-    if (rc0 != cudaSuccess || p == nullptr) {
-        // Clear the sticky-looking error the failed attempt left on this
-        // thread; page-locking being refused is an expected, survivable
-        // condition, not a CUDA fault.
+std::size_t HostWeightSlab::aligned_bytes(std::size_t bytes) {
+    if (bytes > SIZE_MAX - (kSlabAlign - 1))
+        throw std::overflow_error("host slab alignment overflow");
+    return (bytes + kSlabAlign - 1) & ~(kSlabAlign - 1);
+}
+
+std::shared_ptr<HostWeightSlab> HostWeightSlab::make(
+    std::size_t bytes, std::shared_ptr<HostStorageClaim> lifetime) noexcept try {
+    if (bytes == 0) return {};
+    bytes = aligned_bytes(bytes);
+    // Install the owner and its control block before allocating driver storage.
+    auto slab = std::shared_ptr<HostWeightSlab>(new HostWeightSlab(),
+        [](HostWeightSlab* owned) { owned->dispose(); });
+    slab->lifetime_ = std::move(lifetime);
+    if (slab->lifetime_) slab->lifetime_->bind(slab.get());
+    void* pointer = nullptr;
+    const auto start = std::chrono::steady_clock::now();
+    auto status = cudaHostAlloc(&pointer, bytes, cudaHostAllocDefault);
+    if (status != cudaSuccess) {
         cudaGetLastError();
-        // RECOVER, THEN RETRY — once. The commonest reason this request cannot
-        // be met is that PyTorch's caching host allocator is sitting on
-        // page-locked blocks nobody is using; handing those back to the machine
-        // is exactly what makes room for this slab. force=true: this allocation
-        // has already failed, so the periodic throttle must not skip it.
-        p = nullptr;
-        if (reclaim_pinned_host("a master's page-locked slab was refused",
-                                /*force=*/true) > 0) {
-            if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess) {
-                cudaGetLastError();
-                p = nullptr;
-            }
-        }
-        if (p == nullptr) {
-            // NOT a hard refusal yet: the caller halves the request and
-            // retries, and a reservation that succeeds after halving is a
-            // fully page-locked master. Only Weights::reserve_pinned knows
-            // whether the master ended up with nothing, and it is what counts
-            // the refusal — counting here made a merely fragmented host look
-            // like an out-of-memory one and shed live masters every tick.
-            static std::atomic<int> warned{0};
-            if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
-                spdlog::warn("[weights] page-lock refused for a {:.0f} MiB master slab "
-                             "even after reclaiming the host cache — the caller will "
-                             "halve the request, and whatever still does not fit stays "
-                             "PAGEABLE. {} slab(s) / {:.1f} GiB page-locked in masters.",
-                             bytes / (1024.0 * 1024.0), live_slabs(),
-                             live_bytes() / (1024.0 * 1024.0 * 1024.0));
-            return nullptr;
+        if (reclaim_pinned_host("host slab pin refused", true) > 0) {
+            pointer = nullptr;
+            status = cudaHostAlloc(&pointer, bytes, cudaHostAllocDefault);
         }
     }
-    // shared_ptr FIRST: `new` and the control block can throw bad_alloc, and
-    // this function is noexcept, so a throw after the counters moved would be
-    // a terminate with the buffer and the census both leaked.
-    std::shared_ptr<PinnedHostSlab> sp;
-    try {
-        // Not make_shared: the ctor is private, and the control block is noise
-        // beside a multi-GiB buffer.
-        sp.reset(new PinnedHostSlab(static_cast<std::uint8_t*>(p), bytes));
-    } catch (...) {
-        cudaFreeHost(p);
+    if (status == cudaSuccess && pointer) {
+        slab->pinned_ = true;
+        slab->p_ = static_cast<std::uint8_t*>(pointer);
+        slab->cap_ = bytes;
+        g_slab_count.fetch_add(1, std::memory_order_relaxed);
+        g_slab_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    } else {
         cudaGetLastError();
-        return nullptr;
+        g_slab_refusals.fetch_add(1, std::memory_order_relaxed);
+        slab->p_ = static_cast<std::uint8_t*>(std::aligned_alloc(kSlabAlign, bytes));
+        if (!slab->p_) return {};
+        slab->cap_ = bytes;
     }
-    g_slab_count.fetch_add(1, std::memory_order_relaxed);
-    g_slab_bytes.fetch_add(bytes, std::memory_order_relaxed);
-    // Page-locking is proportional to BYTES (the driver pins and maps every
-    // page), so a multi-GiB slab is real wall time on the load path, not a
-    // bookkeeping call. Say so when it is worth noticing.
-    const auto alloc_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - t_alloc0).count();
-    if (alloc_ms > 100.0)
-        spdlog::info("[weights] page-locked {:.0f} MiB in {:.0f} ms ({:.2f} GiB/s)",
-                     bytes / (1024.0 * 1024.0), alloc_ms,
-                     (bytes / (1024.0 * 1024.0 * 1024.0)) / (alloc_ms / 1000.0));
-    return sp;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    g_slab_alloc_us.fetch_add(elapsed, std::memory_order_relaxed);
+    io_meter_add(IoPhase::Pin, elapsed, slab->pinned_ ? bytes : 0);
+    return slab;
 } catch (...) {
-    return nullptr;   // noexcept; the caller halves the request or goes pageable
+    return {};
 }
 
-PinnedHostSlab::~PinnedHostSlab() {
-    if (!p_) return;
-    // THE POINT OF THE WHOLE CLASS: this actually returns the RAM. A master
-    // dropped from the host pool used to hand its blocks back to PyTorch's
-    // caching host allocator, which never releases a segment, so the pool's
-    // eviction could not move the machine's own memory figure.
-    const auto t_free0 = std::chrono::steady_clock::now();
-    cudaFreeHost(p_);
-    {
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - t_free0).count();
-        g_slab_free_us.fetch_add(us, std::memory_order_relaxed);
-        io_meter_add(IoPhase::Pin, us, 0);   // unpin costs time, moves no bytes
+HostWeightSlab::~HostWeightSlab() {
+    assert(p_ == nullptr);
+}
+
+void HostWeightSlab::dispose() noexcept {
+    if (pinned_ && p_) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto status = cudaFreeHost(p_);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        g_slab_free_us.fetch_add(elapsed, std::memory_order_relaxed);
+        io_meter_add(IoPhase::Pin, elapsed, 0);
+        if (status != cudaSuccess) {
+            // Keep both the address and its physical census charge. This node
+            // was allocated before the driver call; quarantine cannot allocate.
+            static std::atomic<HostWeightSlab*> quarantined{nullptr};
+            auto* head = quarantined.load(std::memory_order_relaxed);
+            do { quarantine_next_ = head; }
+            while (!quarantined.compare_exchange_weak(head, this,
+                std::memory_order_release, std::memory_order_relaxed));
+            try { spdlog::error("host slab release failed ({}); retaining {} bytes", static_cast<int>(status), cap_); }
+            catch (...) {}
+            return;
+        }
+        g_slab_count.fetch_sub(1, std::memory_order_relaxed);
+        g_slab_bytes.fetch_sub(cap_, std::memory_order_relaxed);
+    } else {
+        std::free(p_);
     }
-    cudaGetLastError();   // a free on a dying context must not poison a caller
-    g_slab_count.fetch_sub(1, std::memory_order_relaxed);
-    g_slab_bytes.fetch_sub(cap_, std::memory_order_relaxed);
-    p_ = nullptr; cap_ = 0; used_ = 0;
+    p_ = nullptr;
+    delete this;
 }
 
-std::uint8_t* PinnedHostSlab::take(std::size_t n) noexcept {
+bool HostWeightSlab::contains(const void* pointer) const noexcept {
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto begin = reinterpret_cast<std::uintptr_t>(p_);
+    return p_ && address >= begin && address - begin < cap_;
+}
+
+std::uint8_t* HostWeightSlab::take(std::size_t n) noexcept {
     if (!p_ || n == 0) return nullptr;
     // Lock-free bump: the SDXL loader places tensors from several threads.
     std::size_t cur = used_.load(std::memory_order_relaxed);
     for (;;) {
+        if (cur > SIZE_MAX - (kSlabAlign - 1)) return nullptr;
         const std::size_t off = (cur + kSlabAlign - 1) & ~(kSlabAlign - 1);
         if (off > cap_ || n > cap_ - off) return nullptr;   // exhausted -> pageable
         if (used_.compare_exchange_weak(cur, off + n,
@@ -544,71 +537,72 @@ std::uint8_t* PinnedHostSlab::take(std::size_t n) noexcept {
     }
 }
 
-std::size_t PinnedHostSlab::live_slabs() noexcept {
+std::size_t HostWeightSlab::live_slabs() noexcept {
     return g_slab_count.load(std::memory_order_relaxed);
 }
-std::size_t PinnedHostSlab::live_bytes() noexcept {
+std::size_t HostWeightSlab::live_bytes() noexcept {
     return g_slab_bytes.load(std::memory_order_relaxed);
 }
-std::size_t PinnedHostSlab::refusals() noexcept {
+std::size_t HostWeightSlab::refusals() noexcept {
     return g_slab_refusals.load(std::memory_order_relaxed);
 }
-std::int64_t PinnedHostSlab::alloc_us() noexcept {
+std::int64_t HostWeightSlab::alloc_us() noexcept {
     return g_slab_alloc_us.load(std::memory_order_relaxed);
 }
-std::int64_t PinnedHostSlab::free_us() noexcept {
+std::int64_t HostWeightSlab::free_us() noexcept {
     return g_slab_free_us.load(std::memory_order_relaxed);
 }
 
-bool Weights::reserve_pinned(std::size_t bytes) noexcept try {
-    if (bytes == 0) return !slabs_.empty();
-    // Reserved up front so the push_back below cannot allocate — this
-    // function is noexcept and runs precisely when host memory is scarce.
-    slabs_.reserve(PinnedHostSlab::kMaxSlabsPerMaster);
-    const bool had_any = !slabs_.empty();
-    std::size_t remaining = bytes;
-    std::size_t chunk     = bytes;
-    bool got_any = false;
-    while (remaining > 0 && slabs_.size() < PinnedHostSlab::kMaxSlabsPerMaster) {
-        auto sp = PinnedHostSlab::make(std::min(chunk, remaining));
-        if (sp) {
-            remaining -= std::min(chunk, remaining);
-            slabs_.push_back(std::move(sp));
-            got_any = true;
-            continue;
-        }
-        // HALVE AND RETRY rather than dropping the whole master to pageable.
-        // A host that cannot hand over 5 GiB contiguously can usually still
-        // hand over 2.5; the bound above keeps this "a few big pins", which is
-        // the invariant that matters. Below the floor it is not worth the
-        // mapping, so the remainder goes pageable through stage_pinned.
-        chunk /= 2;
-        if (chunk < PinnedHostSlab::kMinSlabBytes) break;
-    }
-    // THE HARD REFUSAL, counted exactly once and only here: this master asked
-    // for page-locked memory, exhausted the halving retry AND the cache
-    // reclaim inside make(), and came away with nothing. That — not a low
-    // MemAvailable, and not a first attempt that succeeded at half the size —
-    // is the signal the host monitor sheds masters on.
-    if (!got_any && !had_any)
-        g_slab_refusals.fetch_add(1, std::memory_order_relaxed);
-    return got_any;
-} catch (...) {
-    return !slabs_.empty();
+void Weights::retain_preparation(std::shared_ptr<HostStorageClaim> lifetime) {
+    if (!slabs_.empty() || !params_.empty())
+        throw std::logic_error("install host preparation ownership before allocation");
+    preparation_lifetime_ = std::move(lifetime);
 }
 
-std::size_t Weights::pinned_slabs() const noexcept { return slabs_.size(); }
+bool Weights::reserve_storage(std::size_t bytes) noexcept try {
+    if (bytes == 0) return true;
+    slabs_.reserve(slabs_.size() + 1);
+    auto slab = HostWeightSlab::make(bytes, slabs_.empty() ? preparation_lifetime_ : nullptr);
+    if (!slab) return false;
+    slabs_.push_back(std::move(slab));
+    return true;
+} catch (...) {
+    return false;
+}
+
+void Weights::for_each_host_alloc(
+    const std::function<void(const void*, std::size_t)>& visit) const {
+    std::unordered_set<const void*> seen;
+    for (const auto& slab : slabs_)
+        if (slab && seen.insert(slab.get()).second) visit(slab.get(), slab->capacity());
+    for (const auto& [key, tensor] : params_) {
+        if (!tensor.defined() || !tensor.has_storage()) continue;
+        const auto& storage = tensor.storage();
+        const auto* pointer = storage.data();
+        if (std::any_of(slabs_.begin(), slabs_.end(), [&](const auto& slab) {
+                return slab && slab->contains(pointer);
+            })) continue;
+        const auto* identity = storage.unsafeGetStorageImpl();
+        if (seen.insert(identity).second) visit(identity, storage.nbytes());
+    }
+}
+
+std::size_t Weights::pinned_slabs() const noexcept {
+    return std::count_if(slabs_.begin(), slabs_.end(), [](const auto& slab) {
+        return slab && slab->pinned();
+    });
+}
 
 std::size_t Weights::pinned_bytes() const noexcept {
     std::size_t n = 0;
-    for (const auto& sp : slabs_) if (sp) n += sp->used();
+    for (const auto& sp : slabs_) if (sp && sp->pinned()) n += sp->capacity();
     return n;
 }
 
-torch::Tensor Weights::stage_pinned(const torch::Tensor& cpu_tensor,
+torch::Tensor Weights::stage_host(const torch::Tensor& cpu_tensor,
                                    std::optional<c10::ScalarType> requested_dtype) {
     if (!cpu_tensor.defined() || !cpu_tensor.device().is_cpu())
-        throw std::invalid_argument("Weights::stage_pinned requires a defined CPU tensor");
+        throw std::invalid_argument("Weights::stage_host requires a defined CPU tensor");
     const auto dtype = requested_dtype && at::isFloatingType(cpu_tensor.scalar_type())
         ? *requested_dtype : cpu_tensor.scalar_type();
     const auto element_size = static_cast<std::size_t>(c10::elementSize(dtype));
@@ -617,12 +611,14 @@ torch::Tensor Weights::stage_pinned(const torch::Tensor& cpu_tensor,
         throw std::overflow_error("host weight storage size overflow");
     const auto bytes = numel * element_size;
     std::uint8_t* destination = nullptr;
-    std::shared_ptr<PinnedHostSlab> keep;
+    std::shared_ptr<HostWeightSlab> keep;
     for (const auto& slab : slabs_) {
         if (slab && (destination = slab->take(bytes)) != nullptr) { keep = slab; break; }
     }
+    if (bytes != 0 && !destination)
+        throw std::runtime_error("host tensor exceeds its declared component storage: " + label_);
     const auto options = cpu_tensor.options().device(torch::kCPU).dtype(dtype);
-    auto output = destination
+    auto output = bytes != 0
         ? at::from_blob(destination, cpu_tensor.sizes(), [keep](void*) {}, options)
         : at::empty(cpu_tensor.sizes(), options);
     // Convert directly into final storage. No memoized conversion tensor or
@@ -631,8 +627,8 @@ torch::Tensor Weights::stage_pinned(const torch::Tensor& cpu_tensor,
     return output;
 }
 
-void Weights::insert_pinned(std::string stripped_key, const torch::Tensor& cpu_tensor) {
-    insert(std::move(stripped_key), stage_pinned(cpu_tensor));
+void Weights::insert_host(std::string stripped_key, const torch::Tensor& cpu_tensor) {
+    insert(std::move(stripped_key), stage_host(cpu_tensor));
 }
 
 void Weights::insert(std::string stripped_key, torch::Tensor cpu_tensor) {
@@ -672,7 +668,7 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
                   * static_cast<std::size_t>(c10::elementSize(to));
             ++keys;
         }
-        if (want > 0) reserve_pinned(want + keys * 256);
+        if (want > 0) reserve_storage(want + keys * 256);
     }
     for (auto& [k, t] : params_) {
         if (!t.defined() || t.scalar_type() == to || !pred(k)) continue;
@@ -719,9 +715,9 @@ void Weights::retype_if(const std::function<bool(const std::string&)>& pred,
         // rest of this file exists to remove, and it would trip the host
         // monitor's own tripwire. The extra slab is reserved once, above.
         // A converted entry that stayed pageable would trade a per-load
-        // conversion for a per-load ring staging, so stage_pinned's pageable
+        // conversion for a per-load ring staging, so stage_host's pageable
         // fallback is still strictly better than converting on every load.
-        conv = stage_pinned(conv);
+        conv = stage_host(conv);
         after += static_cast<std::size_t>(conv.nbytes());
         t = std::move(conv);
         ++n;
@@ -973,6 +969,13 @@ WeightPreparation::~WeightPreparation() {
 
 WeightPreparation::Result WeightPreparation::get() const {
     if (producer_) throw std::logic_error("weight producer must publish before waiting");
+    return state_->future.get();
+}
+
+std::optional<WeightPreparation::Result> WeightPreparation::ready() const {
+    if (producer_ || !state_ ||
+        state_->future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return std::nullopt;
     return state_->future.get();
 }
 

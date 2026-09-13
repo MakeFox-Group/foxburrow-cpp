@@ -977,11 +977,6 @@ std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
     const auto key = sdxl_checkpoint_pool_key(identity, dtype, embedded_vae, {});
     auto& pool = ModelCache::system().pool_for(key.type());
 
-    // The pool's single producer reserves the file-size estimate before the
-    // disk gate. Same-key waiters and warm hits must not reserve or evict.
-    std::error_code size_error;
-    const auto file_bytes = std::filesystem::file_size(base_path, size_error);
-    const std::size_t estimate = size_error ? 0 : static_cast<std::size_t>(file_bytes);
     // MISS PATH → meter it. Both the producer's multi-second disk read/bake AND a peer's
     // single-flight WAIT on that produce used to bill as the calling stage's pure compute —
     // three concurrent sdxl_text_encode rows billed 38.9-41.4 s of "compute" with every overlay 0,
@@ -995,8 +990,8 @@ std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
         miss_scope.emplace(StageKind::LOAD_CHECKPOINT, base_path.stem().string());
     }
 
-    auto master = pool.get_or_produce_gated(
-        key, [&](ModelPool::GateRelease release) -> std::shared_ptr<ModelBase> {
+    auto master = pool.get_or_prepare(
+        key, [&](ModelPool::Preparation& preparation) -> std::shared_ptr<ModelBase> {
             // PROBE-TO-GATE EVICTION WINDOW: the probe above said HIT (no
             // miss_scope), but the entry was evicted before the gate and THIS
             // caller is now the producer of a full cold load — without a
@@ -1012,7 +1007,7 @@ std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
                                    base_path.stem().string());
             const auto t_read0 = std::chrono::steady_clock::now();
             identity.require_current();
-            auto ck = loader(std::move(release));
+            auto ck = loader(preparation);
             const auto sdxl = std::dynamic_pointer_cast<const SDXLCheckpoint>(ck);
             if (!sdxl || sdxl->source_sha256 != identity.sha256 ||
                 !sdxl->unet || !sdxl->clip_l || !sdxl->clip_g ||
@@ -1028,7 +1023,7 @@ std::shared_ptr<ModelBase> load_sdxl_checkpoint_master(
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_read0).count());
             return std::make_shared<SdxlCheckpointModel>(key, std::move(ck));
-        }, estimate);
+        });
     return master;
 }
 

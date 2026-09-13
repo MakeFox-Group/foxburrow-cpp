@@ -112,7 +112,7 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
         for (const auto& k : file_keys)
             if (k.size() >= prefix.size() && k.compare(0, prefix.size(), prefix) == 0)
                 ++n_keys;
-        w.reserve_pinned(copy_bytes + n_keys * 256);
+        w.reserve_storage(copy_bytes + n_keys * 256);
     }
 
     for (const auto& k : file_keys) {
@@ -175,11 +175,11 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
             // for a dtype conversion whose result is a fresh pageable tensor.
             // Copy into the master's ONE page-locked slab (never a per-tensor
             // pin — see the reserve above) so the upload still DMAs directly.
-            // insert_pinned degrades to a pageable clone by itself when no slab
+            // insert_host degrades to a pageable clone by itself when no slab
             // was obtained, so there is nothing to catch here.
             const std::size_t nb =
                 static_cast<std::size_t>(src_t.numel()) * src_t.element_size();
-            w.insert_pinned(k, src_t);
+            w.insert_host(k, src_t);
             pinned += nb;
             ++n;
             continue;
@@ -189,7 +189,7 @@ inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
     }
     w.finalize();
     // Page-locked bytes reported from what the SLAB actually holds, not from
-    // what the loop hoped to pin: insert_pinned degrades to pageable on its
+    // what the loop hoped to pin: insert_host degrades to pageable on its
     // own, and a master that silently went pageable must say so. The
     // zero-copy branch pins nothing of its own (it views the file's buffer),
     // so `pinned` still carries that case.

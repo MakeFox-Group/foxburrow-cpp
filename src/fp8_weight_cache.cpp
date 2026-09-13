@@ -222,11 +222,11 @@ std::shared_ptr<const Weights> load(const WeightId& id, const std::string& label
         // bytes — none of it returnable when the master was dropped. Exact
         // size from the parsed header (materialize does no dtype conversion
         // here), plus per-tensor alignment slack.
-        w->reserve_pinned(master_bytes + keys.size() * 256);
+        w->reserve_storage(master_bytes + keys.size() * 256);
         for (const auto& k : keys) {
-            // stage_pinned degrades to an owning pageable clone by itself when
+            // stage_host degrades to an owning pageable clone by itself when
             // the slab could not be had, so the file is released either way.
-            auto host_t = w->stage_pinned(f->materialize(k));
+            auto host_t = w->stage_host(f->materialize(k));
             w->insert(k, std::move(host_t));
         }
         pinned = w->pinned_bytes();

@@ -19,7 +19,7 @@
 
 #include <spdlog/spdlog.h>
 
-#include "foxburrow/weights.hpp"   // PinnedHostSlab census for the granularity tripwire
+#include "foxburrow/weights.hpp"   // HostWeightSlab census for the granularity tripwire
 #include "foxburrow/io_meter.hpp"   // disk / pin / h2d / d2h phase totals
 
 #include <atomic>
@@ -142,7 +142,7 @@ void start_host_monitor() {
                 // — crawl, while the pool's evictions could not return a byte
                 // because PyTorch's caching host allocator never releases a
                 // segment on its own. Masters now take a handful of slabs each
-                // (PinnedHostSlab), so the honest steady state is small.
+                // (HostWeightSlab), so the honest steady state is small.
                 //
                 // Measured from the torch allocator's OWN counters, not from
                 // /proc/self/maps: reading that file walks the process's whole
@@ -158,7 +158,7 @@ void start_host_monitor() {
                 // shed, and a burrow that cannot load a model is not a burrow.
                 {
                     const PinnedHostCensus pc = pinned_host_census();
-                    const std::size_t ours = PinnedHostSlab::live_slabs();
+                    const std::size_t ours = HostWeightSlab::live_slabs();
                     // 4096 is far above any legitimate census (a few slabs per
                     // resident master plus the fixed staging ring) and far
                     // below the 54k that took a burrow out of prod.
@@ -185,10 +185,10 @@ void start_host_monitor() {
                                     "slab(s) / {:.1f} GiB. Something is pinning PER TENSOR "
                                     "— that is the defect that took maltose out of prod on "
                                     "2026-09-05. Find the pin_memory() and give it a "
-                                    "PinnedHostSlab.",
+                                    "HostWeightSlab.",
                                     after.blocks, after.bytes / (1024.0 * 1024.0 * 1024.0),
                                     after.idle_blocks, freed / (1024.0 * 1024.0 * 1024.0),
-                                    ours, PinnedHostSlab::live_bytes()
+                                    ours, HostWeightSlab::live_bytes()
                                               / (1024.0 * 1024.0 * 1024.0));
                         }
                         (void)freed;
@@ -207,7 +207,7 @@ void start_host_monitor() {
                     // that cannot load the model it was just handed.
                     {
                         static std::size_t seen_refusals = 0;
-                        const std::size_t now_refusals = PinnedHostSlab::refusals();
+                        const std::size_t now_refusals = HostWeightSlab::refusals();
                         if (now_refusals > seen_refusals) {
                             const std::size_t fresh = now_refusals - seen_refusals;
                             seen_refusals = now_refusals;

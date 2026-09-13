@@ -752,7 +752,7 @@ public:
         // Copy out, then call fn OUTSIDE master_mu_: the pool invokes this while
         // holding its own lock, and taking ours underneath it in the other order
         // elsewhere would be a lock-order inversion.
-        if (const auto m = master()) fn(m.get(), m->bytes());
+        if (const auto m = master()) m->for_each_host_alloc(fn);
     }
 
     // Handoffs and adopted holders are checked under the publication lock.

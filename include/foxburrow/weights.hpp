@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/host_storage_claim.hpp"
 #include "foxburrow/component_id.hpp"        // §7.6.2 ComponentPayloadHash
 #include "foxburrow/state_dict_loader.hpp"   // LoadStats
 #include "foxburrow/io_meter.hpp"           // per-phase load accounting
@@ -20,92 +21,41 @@
 
 namespace foxburrow {
 
-// ONE PAGE-LOCK PER MASTER. NEVER ONE PER TENSOR.
-//
-// Page-locking is cheap in bytes and expensive in COUNT. Every cudaHostAlloc
-// is a separate driver-tracked mapping, and the per-tensor `pin_memory()` this
-// class replaces made one for every parameter in every host master: measured on
-// maltose 2026-09-05, 54,488 page-locked mappings holding 549 GiB, against a
-// pool that believed it held 590 GiB of models. Three separate diseases, all
-// from the granularity:
-//
-//   1. THE COUNT ITSELF. 54k driver mappings make the driver's own bookkeeping
-//      crawl — nvidia-smi took tens of seconds, and every CUDA call on the box
-//      paid the same walk. The owner's rule, verbatim: ~50 pins of 5 GiB is
-//      fine, 900,000 tiny pins is not.
-//
-//   2. POWER-OF-TWO WASTE. Per-tensor pin_memory() goes through PyTorch's
-//      CachingHostAllocator, which rounds every block up to a power of two. An
-//      SDXL checkpoint averages ~2.6 MiB per tensor, so a 2.1 MiB weight took a
-//      4 MiB block. The pool's byte accounting counted the tensor; the kernel
-//      charged the block.
-//
-//   3. EVICTION FREED NOTHING. That allocator serves from a free list and
-//      NEVER returns a segment to the OS. Dropping a master returned its blocks
-//      to torch's cache, not to the machine — so the host pool's evictions,
-//      which exist precisely to bound host memory, could not move the number
-//      the kernel reports. That is what let a 590 GiB pool sit on a 755 GiB box
-//      with 92 GiB available and every load crawling.
-//
-// One slab per master fixes all three at once: one mapping, no rounding, and
-// cudaFreeHost on the last reference so an eviction actually gives the RAM
-// back. Tensors are VIEWS into the slab, and the slab dies with the last view.
-//
-// Falls back to pageable memory when page-locking is refused — a slow master,
-// never a failed load.
-class PinnedHostSlab {
+// One declared allocation per component storage layout. Page locking is a
+// transport property: a refused pin uses one pageable allocation of the same
+// capacity, never partial slabs plus unplanned per-tensor allocations.
+class HostWeightSlab {
 public:
-    // nullptr when `bytes` is 0 or page-locking was refused.
-    static std::shared_ptr<PinnedHostSlab> make(std::size_t bytes) noexcept;
+    static std::shared_ptr<HostWeightSlab> make(std::size_t bytes,
+                                               std::shared_ptr<HostStorageClaim> lifetime = {}) noexcept;
+    static std::size_t aligned_bytes(std::size_t bytes);
+    HostWeightSlab(const HostWeightSlab&) = delete;
+    HostWeightSlab& operator=(const HostWeightSlab&) = delete;
+    ~HostWeightSlab();
 
-    PinnedHostSlab(const PinnedHostSlab&)            = delete;
-    PinnedHostSlab& operator=(const PinnedHostSlab&) = delete;
-    ~PinnedHostSlab();
-
-    // Bump-allocate `n` bytes, 256-byte aligned (DMA-friendly, and it keeps
-    // every tensor's base independently addressable). Returns nullptr when the
-    // slab is exhausted — the caller falls back to a pageable tensor rather
-    // than starting a second slab, so the one-mapping-per-master rule holds.
-    //
-    // THREAD-SAFE (lock-free CAS): the SDXL checkpoint loader fills one bag
-    // from several worker threads at once, and each must be able to place its
-    // own tensor without a mutex on the hot loop.
     std::uint8_t* take(std::size_t n) noexcept;
-
     [[nodiscard]] std::size_t capacity() const noexcept { return cap_; }
+    [[nodiscard]] bool pinned() const noexcept { return pinned_; }
+    [[nodiscard]] bool contains(const void* pointer) const noexcept;
     [[nodiscard]] std::size_t used() const noexcept {
         return used_.load(std::memory_order_relaxed);
     }
-
-    // Process-wide census, for the tripwire that keeps this fixed FOREVER:
-    // these two must stay in the tens/hundreds and the low hundreds of GiB.
+    // Census covers pinned allocations, including quarantined failed releases.
     static std::size_t live_slabs() noexcept;
     static std::size_t live_bytes() noexcept;
-    // Time OUR OWN page-locking (the slabs), separately from torch's: this is
-    // the cost the master-capture path pays, and the number to watch when
-    // judging whether one big pin beats many small ones.
+    static std::size_t refusals() noexcept;
     static std::int64_t alloc_us() noexcept;
     static std::int64_t free_us() noexcept;
-    // Monotonic count of page-lock requests the driver REFUSED even after a
-    // cache reclaim. This is the honest "the host is actually out" signal —
-    // unlike a low MemAvailable, which is the designed steady state on a box
-    // whose whole job is holding a large resident pool. The host monitor sheds
-    // masters only when this MOVES.
-    static std::size_t refusals() noexcept;
-
-    // How many slabs one master may hold. The point of this class is that the
-    // number is SMALL; the halving retry in Weights::reserve_pinned exists so
-    // a fragmented host degrades to a handful of slabs instead of falling off
-    // a cliff to fully pageable, never so a master grows a mapping per tensor.
-    static constexpr std::size_t kMaxSlabsPerMaster = 8;
-    static constexpr std::size_t kMinSlabBytes      = std::size_t(64) << 20;
 
 private:
-    explicit PinnedHostSlab(std::uint8_t* p, std::size_t cap) noexcept
-        : p_(p), cap_(cap) {}
-    std::uint8_t*            p_   = nullptr;
-    std::size_t              cap_ = 0;
+    HostWeightSlab() = default;
+    void dispose() noexcept;
+    std::shared_ptr<HostStorageClaim> lifetime_;
+    std::uint8_t* p_ = nullptr;
+    std::size_t cap_ = 0;
+    bool pinned_ = false;
     std::atomic<std::size_t> used_{0};
+    HostWeightSlab* quarantine_next_ = nullptr;
 };
 
 // What PyTorch's caching host allocator is holding right now. It is the one
@@ -190,35 +140,24 @@ public:
     // publication.
     void insert(std::string stripped_key, torch::Tensor cpu_tensor);
 
-    // THE PAGE-LOCKED PATH, and the only one a capture should use.
-    //
-    // reserve_pinned() takes ONE slab for the whole master (see
-    // PinnedHostSlab); insert_pinned() copies each tensor into it and stores a
-    // view. Callers do a sizing pass first, then reserve, then insert. A
-    // caller that skips reserve_pinned — or whose slab could not be had, or
-    // that under-sized it — still works: insert_pinned falls back to an
-    // ordinary pageable clone for whatever does not fit, so the master is
-    // slower and never wrong. Returns false when no slab was obtained.
-    // Not necessarily ONE slab: if the host is too fragmented to hand over
-    // `bytes` in one piece, this halves the request and retries, so a tight
-    // box degrades to a handful of slabs rather than dropping the whole
-    // master to pageable. Bounded by kMaxSlabsPerMaster — the invariant is
-    // "a small number of big pins", never one per tensor. Appending is NOT
-    // thread-safe against concurrent stage_pinned: reserve before the fan-out.
-    bool reserve_pinned(std::size_t bytes) noexcept;
-    void insert_pinned(std::string stripped_key, const torch::Tensor& cpu_tensor);
+    // Reserve one complete storage layout before worker fan-out. Pinned and
+    // pageable storage use the same capacity and offsets. False means no
+    // allocation was obtained; staging never grows an underestimated layout.
+    bool reserve_storage(std::size_t bytes) noexcept;
+    // Install before allocating this component's storage.
+    void retain_preparation(std::shared_ptr<HostStorageClaim> lifetime);
+    void insert_host(std::string stripped_key, const torch::Tensor& cpu_tensor);
 
-    // The slab half of insert_pinned, WITHOUT the map write: copies the tensor
-    // into this master's page-locked slab and returns a view of it, or returns
-    // an owning pageable clone when there is no room. Thread-safe, so a
-    // multi-threaded loader can place bytes in parallel and emplace the
-    // results into the bag serially afterwards (the SDXL checkpoint loader
-    // does exactly that). The returned tensor keeps the slab alive.
-    [[nodiscard]] torch::Tensor stage_pinned(const torch::Tensor& cpu_tensor,
+    // Thread-safe placement into declared storage, followed by direct conversion.
+    [[nodiscard]] torch::Tensor stage_host(const torch::Tensor& cpu_tensor,
                                               std::optional<c10::ScalarType> dtype = std::nullopt);
 
+    // Actual allocations, including slab padding and shared external storages.
+    // Pool accounting uses these identities rather than this bag's logical bytes.
+    void for_each_host_alloc(const std::function<void(const void*, std::size_t)>&) const;
+
     // Page-locked bytes this master actually holds (0 when it went pageable),
-    // and how many slabs carry them (normally 1, at most kMaxSlabsPerMaster).
+    // and how many pinned slabs carry them.
     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
     [[nodiscard]] std::size_t pinned_slabs() const noexcept;
 
@@ -288,6 +227,8 @@ public:
                         std::optional<c10::ScalarType> target_dtype = std::nullopt) const;
 
 private:
+    // Declared first so storage is destroyed before its preparation claim.
+    std::shared_ptr<HostStorageClaim> preparation_lifetime_;
     struct DigestCache;
     void invalidate_digest();
     std::shared_ptr<DigestCache> digest_cache_;
@@ -300,7 +241,7 @@ private:
     // The master's page-locked buffers (normally exactly one). Every pinned
     // tensor in params_ is a view into one of them, and each slab outlives
     // this object if any of its views does.
-    std::vector<std::shared_ptr<PinnedHostSlab>>   slabs_;
+    std::vector<std::shared_ptr<HostWeightSlab>>   slabs_;
 };
 
 // ---------------------------------------------------------------------------
@@ -375,7 +316,7 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
     // block per parameter — 54,488 mappings holding 549 GiB on maltose, none of
     // which an eviction could give back (PyTorch's caching host allocator never
     // returns a segment). Size first, page-lock once, then copy each tensor in
-    // as a view. See PinnedHostSlab.
+    // as a view. See HostWeightSlab.
     const auto host_bytes_of = [](const torch::Tensor& t) -> std::size_t {
         return static_cast<std::size_t>(t.numel())
              * static_cast<std::size_t>(c10::elementSize(t.scalar_type()));
@@ -393,7 +334,7 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
     }
     // Per-tensor 256-byte alignment slack, so the sizing pass cannot come up
     // short and spill tensors onto the pageable fallback.
-    w.reserve_pinned(want + n_pinned * 256);
+    w.reserve_storage(want + n_pinned * 256);
     // D2H into a temporary, then straight into the slab: peak host cost is the
     // slab plus ONE tensor, never a second full copy of the model.
     const auto to_host = [&host_bytes_of](const torch::Tensor& t) {
@@ -408,7 +349,7 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
         const auto& t = kv.value();
         if (!t.defined()) continue;
         if (t.numel() == 0) { ++stripped; continue; }
-        w.insert_pinned(kv.key(), to_host(t));
+        w.insert_host(kv.key(), to_host(t));
     }
     if (stripped) {
         spdlog::warn("[weights] capture '{}': {} defined parameter(s) had zero "
@@ -420,7 +361,7 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
     for (const auto& kv : m.named_buffers(/*recurse=*/true)) {
         const auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
-        w.insert_pinned(kv.key(), to_host(t));
+        w.insert_host(kv.key(), to_host(t));
     }
     w.finalize();
     return w;
@@ -476,6 +417,7 @@ public:
     WeightPreparation& operator=(const WeightPreparation&) = delete;
     [[nodiscard]] bool producer() const noexcept { return producer_; }
     Result get() const;
+    std::optional<Result> ready() const;
     void publish(std::shared_ptr<Weights> weights, ComponentPayloadHash payload);
 private:
     struct State;

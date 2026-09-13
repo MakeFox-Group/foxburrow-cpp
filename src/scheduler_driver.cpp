@@ -177,9 +177,9 @@ bool SchedulerDriver::try_begin_warm(bool job_origin) {
         //
         // GRANTED WARMS COUNT AS GATE HOLDERS. gate.inflight() counts HOLDERS
         // only, and a warm takes its permit on its own read thread INSIDE the
-        // pool's producer (ModelPool::get_or_produce_gated) — after the thread
-        // spawn, the pool probe and reserve_host's eviction, a multi-GiB pinned
-        // free under the pool mutex. For that whole window the gate cannot see
+        // pool's winning preparation — after the thread spawn, component
+        // selection and host eviction. Large storage releases occur outside
+        // the pool mutex. For that whole window the gate cannot see
         // the warm, and pump_once_ tries its next candidate microseconds after
         // granting the first: two job-origin (or map + job) reads both passed
         // `inflight + 1 < permits` against the same stale zero, both took a

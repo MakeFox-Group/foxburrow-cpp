@@ -4,7 +4,6 @@
 
 #include "foxburrow/gpus.hpp"   // evict_to_fit_ debits device copies via the ledger
 
-#include "foxburrow/model_loader_gate.hpp"   // cold-load concurrency permit
 
 #include <spdlog/spdlog.h>
 
@@ -93,6 +92,10 @@ std::size_t ModelPool::resident_bytes_locked_() const {
     // exactly the resident host RAM this pool is responsible for.
     std::size_t n = 0;
     std::unordered_set<const void*> seen;
+    for (const auto& [identity, bytes] : allocations_) {
+        seen.insert(identity);
+        n = checked_host_sum(n, bytes);
+    }
     for (const auto& [k, e] : map_) {
         (void)k;
         if (!e.model) continue;
@@ -105,6 +108,7 @@ std::size_t ModelPool::resident_bytes_locked_() const {
 
 std::size_t ModelPool::additional_bytes_locked_(const ModelBase& incoming) const {
     std::unordered_set<const void*> seen;
+    for (const auto& [identity, bytes] : allocations_) seen.insert(identity);
     for (const auto& [key, entry] : map_) {
         if (!entry.model) continue;
         entry.model->for_each_host_alloc([&](const void* p, std::size_t) {
@@ -411,6 +415,7 @@ ModelPool::Retirement ModelPool::retire_locked_(
     }
     Retirement result;
     HostReservation cleanup;
+    std::vector<std::pair<const void*, std::size_t>> bound_storage;
     if (released && model.use_count() == 2) {
         // Determine the allocations losing their last pool entry before mutation,
         // so metadata allocation failure leaves both indices intact.
@@ -423,7 +428,10 @@ ModelPool::Retirement ModelPool::retire_locked_(
         }
         std::size_t bytes = 0;
         model->for_each_host_alloc([&](const void* p, std::size_t n) {
-            if (p && retained.insert(p).second) bytes = checked_host_sum(bytes, n);
+            if (!p || !retained.insert(p).second) return;
+            if (const auto allocation = allocations_.find(p); allocation != allocations_.end())
+                bound_storage.emplace_back(p, allocation->second);
+            else bytes = checked_host_sum(bytes, n);
         });
         const auto pending = checked_host_sum(pending_, bytes);
         cleanup = HostReservation{this, bytes};
@@ -437,6 +445,10 @@ ModelPool::Retirement ModelPool::retire_locked_(
     // Pending storage remains visible until its actual owner has been destroyed.
     // Refund before callbacks, which may themselves enter the pool.
     cleanup = {};
+    lk.lock();
+    for (const auto& [identity, bytes] : bound_storage)
+        if (!allocations_.count(identity)) result.bytes = checked_host_sum(result.bytes, bytes);
+    lk.unlock();
     if (result.removed && callback) {
         try { callback(key, incoming); }
         catch (...) {
@@ -500,7 +512,7 @@ std::size_t ModelCache::emergency_release(std::size_t want_bytes) {
 
 ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
                                                    const ContentKey* incoming) {
-    if (bytes == 0 || max_bytes_ == 0) return {};
+    if (bytes == 0) return {};
     std::unique_lock lk(mu_);
     // Make room for the promise the same way an insert would. A forever pool
     // never evicts, so there is nothing to make room WITH — the reservation
@@ -520,18 +532,36 @@ ModelPool::HostReservation::~HostReservation() {
     retire_locked_();
 }
 
-void ModelPool::HostReservation::retire_locked_() noexcept {
-    if (!pool_) return;
+void ModelPool::HostReservation::bind(const void* identity) {
+    if (!identity || !pool_) throw std::logic_error("invalid host allocation claim binding");
+    std::lock_guard lock(pool_->mu_);
+    if (identity_) throw std::logic_error("host allocation claim is already bound");
+    if (!pool_->allocations_.emplace(identity, bytes_).second)
+        throw std::logic_error("host allocation identity is already charged");
     assert(pool_->pending_ >= bytes_);
     pool_->pending_ -= bytes_;
+    identity_ = identity;
+}
+
+void ModelPool::HostReservation::retire_locked_() noexcept {
+    if (!pool_) return;
+    if (identity_) {
+        const auto erased = pool_->allocations_.erase(identity_);
+        assert(erased == 1);
+    } else {
+        assert(pool_->pending_ >= bytes_);
+        pool_->pending_ -= bytes_;
+    }
     pool_ = nullptr;
     bytes_ = 0;
+    identity_ = nullptr;
 }
 
 ModelPool::HostReservation::HostReservation(HostReservation&& o) noexcept
-    : pool_(o.pool_), bytes_(o.bytes_) {
+    : pool_(o.pool_), bytes_(o.bytes_), identity_(o.identity_) {
     o.pool_  = nullptr;
     o.bytes_ = 0;
+    o.identity_ = nullptr;
 }
 
 ModelPool::HostReservation&
@@ -545,8 +575,10 @@ ModelPool::HostReservation::operator=(HostReservation&& o) noexcept {
         }
         pool_    = o.pool_;
         bytes_   = o.bytes_;
+        identity_ = o.identity_;
         o.pool_  = nullptr;
         o.bytes_ = 0;
+        o.identity_ = nullptr;
     }
     return *this;
 }
@@ -585,7 +617,7 @@ std::size_t ModelPool::reap_dead() {
 
 std::shared_ptr<ModelBase>
 ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
-    return get_or_produce_owned_(key, [&] { return Produced{{}, produce()}; });
+    return get_or_produce_owned_(key, [&] { return Produced{{}, {}, produce()}; });
 }
 
 std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
@@ -623,7 +655,7 @@ std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
         made = produced->model;
         if (!made) throw std::runtime_error("model pool '" + id_ + "': producer returned null");
         std::unique_lock lk(mu_);
-        const auto credit = produced->reservation.bytes();
+        const auto credit = produced->reservation ? produced->reservation->bytes() : 0;
         const auto bytes = additional_bytes_locked_(*made);
         if (forever_ && !fits_locked_(bytes, credit))
             throw std::runtime_error("model pool '" + id_ + "' is forever=true and full: " + key.describe());
@@ -638,7 +670,7 @@ std::shared_ptr<ModelBase> ModelPool::get_or_produce_owned_(
         }
         made->touch();
         // No throwing work remains between insertion and reservation retirement.
-        produced->reservation.retire_locked_();
+        if (produced->reservation) produced->reservation->retire_locked_();
     } catch (...) {
         error = std::current_exception();
         made.reset();
@@ -697,14 +729,45 @@ std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
     return out;
 }
 
-std::shared_ptr<ModelBase> ModelPool::get_or_produce_gated(
-    const ContentKey& key, const GatedProducer& gp, std::size_t estimated_host_bytes) {
-    if (!gp) return nullptr;
-    return get_or_produce_owned_(key, [this, &gp, &key, estimated_host_bytes]() -> Produced {
-        auto reservation = reserve_host(estimated_host_bytes, &key);
-        auto token = model_loader_gate().acquire();
-        auto model = gp([&token] { token.release(); });
-        return {std::move(reservation), std::move(model)};
+void ModelPool::Preparation::reserve(std::size_t bytes) {
+    if (reserved_) throw std::logic_error("host preparation storage was already declared");
+    reservation_ = std::make_shared<HostReservation>(pool_.reserve_host(bytes, &key_));
+    reserved_ = true;
+}
+
+std::shared_ptr<HostStorageClaim> ModelPool::Preparation::storage(std::size_t bytes) {
+    if (!reserved_) throw std::logic_error("host preparation has no storage claim");
+    auto child = std::make_shared<HostReservation>();
+    std::lock_guard lock(pool_.mu_);
+    if (bytes > reservation_->bytes_)
+        throw std::logic_error("host allocation exceeds the remaining preparation claim");
+    child->pool_ = reservation_->pool_;
+    child->bytes_ = bytes;
+    reservation_->bytes_ -= bytes;
+    return child;
+}
+
+void ModelPool::Preparation::protect(const std::vector<const void*>& allocation_ids) {
+    if (reserved_) throw std::logic_error("select shared allocations before reserving host storage");
+    const std::unordered_set<const void*> selected(allocation_ids.begin(), allocation_ids.end());
+    std::lock_guard lock(pool_.mu_);
+    for (const auto& [key, entry] : pool_.map_) {
+        bool intersects = false;
+        entry.model->for_each_host_alloc([&](const void* identity, std::size_t) {
+            if (selected.count(identity)) intersects = true;
+        });
+        if (intersects) protected_.push_back(entry.model);
+    }
+}
+
+std::shared_ptr<ModelBase> ModelPool::get_or_prepare(
+    const ContentKey& key, const PlannedProducer& produce) {
+    return get_or_produce_owned_(key, [this, &produce, &key]() -> Produced {
+        Preparation preparation(*this, key);
+        auto model = produce(preparation);
+        if (!preparation.reserved_)
+            throw std::logic_error("host preparation did not declare its storage");
+        return {std::move(preparation.reservation_), std::move(preparation.protected_), std::move(model)};
     });
 }
 

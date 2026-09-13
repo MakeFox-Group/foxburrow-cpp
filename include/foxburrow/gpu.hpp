@@ -633,7 +633,7 @@ private:
         std::size_t bytes = 0;
         // Only exact resident payloads earn sharing credit. Unresolved and
         // differently represented copies remain charged independently.
-        std::set<std::string> shared;
+        std::vector<fb::VmmSpace::SharedAllocation> shared;
         std::shared_ptr<TenancyPins> resident_hold;
         std::shared_ptr<const std::string> execution;
     };

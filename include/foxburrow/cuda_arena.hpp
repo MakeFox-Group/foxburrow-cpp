@@ -1209,8 +1209,14 @@ public:
         return (bytes + quantum - 1) & ~(quantum - 1);
     }
     [[nodiscard]] VmmSpace::ExecutionCapacity execution_capacity() const;
+    [[nodiscard]] std::vector<VmmSpace::SharedAllocation>
+    resource_allocations(const std::string& resource) const {
+        return failed_completion() ? std::vector<VmmSpace::SharedAllocation>{}
+                                   : space_.resource_allocations(resource);
+    }
+
     bool claim_execution(std::shared_ptr<const std::string> owner, std::size_t bytes,
-                         const std::set<std::string>& resources) {
+                         const std::vector<VmmSpace::SharedAllocation>& resources) {
         return !failed_completion() && space_.claim_execution(std::move(owner), bytes, resources);
     }
     bool resize_execution(const std::string& owner, std::size_t bytes) {

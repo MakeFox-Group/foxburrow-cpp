@@ -2281,7 +2281,9 @@ bool Arena::evict_tenant_exact(const std::string& tenant,
             // path (it could orphan a never-pinned slot while a sibling
             // of the same layout fills — the D3 class).
             if (filling_bases_.count(sl.span().base) > 0) return false;
-            return sl.release();
+            if (!sl.release()) return false;
+            space_.end_resource_lifetime(sl.span().base);
+            return true;
         }
     return false;
 }
@@ -2328,7 +2330,9 @@ bool Arena::evict_tenant(const std::string& tenant,
             // by its own guard.
             if (!owner_release && sl.fresh_unpinned())
                 return false;
-            return sl.release();
+            if (!sl.release()) return false;
+            space_.end_resource_lifetime(sl.span().base);
+            return true;
         }
     return false;
 }
@@ -3323,6 +3327,7 @@ void Arena::lane_forget_locked_(std::uintptr_t base) noexcept {
 }
 
 void Arena::logical_release_locked_(std::uintptr_t base) noexcept {
+    space_.end_resource_lifetime(base);
     auto it = lane_live_.find(base);
     if (it == lane_live_.end() || it->second.logical_freed) return;
     it->second.logical_freed = true;

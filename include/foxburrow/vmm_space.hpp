@@ -266,6 +266,14 @@ public:
         std::shared_ptr<const std::string> owner;
         std::size_t bytes = 0;
     };
+    struct SharedAllocation {
+        std::uintptr_t base = 0;
+        std::uint64_t id = 0;
+    };
+    // Capture identities at resident publication. Logical release removes only
+    // future sharing eligibility; physical funding survives stream retirement.
+    [[nodiscard]] std::vector<SharedAllocation> resource_allocations(const std::string& resource) const;
+    void end_resource_lifetime(std::uintptr_t base) noexcept;
     struct ExecutionReservation {
         std::shared_ptr<const std::string> owner;
         std::size_t bytes = 0, shared_bytes = 0, remaining_bytes = 0;
@@ -279,10 +287,10 @@ public:
         std::size_t headroom_bytes = 0;
     };
     [[nodiscard]] ExecutionCapacity execution_capacity() const;
-    // Admission and span publication share mu_. Shared names are supplied only
-    // while the caller retains exact resident ownership; credit binds live IDs.
+    // Admission and span publication share mu_. Every shared allocation comes
+    // from a pinned resident publication and is revalidated by immutable ID.
     bool claim_execution(std::shared_ptr<const std::string> owner, std::size_t bytes,
-                         const std::set<std::string>& resources);
+                         const std::vector<SharedAllocation>& resources);
     bool resize_execution(const std::string& owner, std::size_t bytes);
     void release_execution(const std::string& owner) noexcept;
     [[nodiscard]] std::size_t execution_headroom() const;

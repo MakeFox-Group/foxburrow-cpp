@@ -1056,7 +1056,8 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::st
         if (!claim.resident_hold->holds(row.token) || !row.payload.valid()) continue;
         for (const auto& key : keys) {
             if (!key.valid() || key.hash != row.payload) continue;
-            claim.shared.insert(residency_of(device().index()).tenant_name(row.token));
+            const auto allocations = residency_of(device().index()).allocation_refs(row.token, row.payload);
+            claim.shared.insert(claim.shared.end(), allocations.begin(), allocations.end());
             break;
         }
     }

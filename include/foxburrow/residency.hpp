@@ -138,6 +138,8 @@ public:
     // Announce a tenancy. Returns kInvalidTenantId when the arena has no slot for
     // it, which the caller must treat as "not resident" -- never as an error.
     TenantId adopt(ComponentTenancy e);
+    [[nodiscard]] std::vector<fb::VmmSpace::SharedAllocation> allocation_refs(TenantId token, const ComponentPayloadHash& payload) const;
+
 
     // Retire a tenancy and run its unload hook. This is the ONLY eviction
     // primitive: with fixed slots there is nothing to choose between.

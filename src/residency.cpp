@@ -25,6 +25,7 @@ using Clock = std::chrono::steady_clock;
 
 struct Record {
     ComponentTenancy e;
+    std::vector<fb::VmmSpace::SharedAllocation> allocations{};
     Clock::time_point born  = Clock::now();
     Clock::time_point used  = Clock::now();
     std::uint32_t     pins  = 0;
@@ -89,6 +90,12 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
     if (e.tenant.empty()) e.tenant = component_tenant(e.label, e.subkind);
     const std::string tenant = e.tenant;
     const bool policy_pin = e.pinned_by_policy;
+    // Snapshot the actual live allocation IDs before the residency lock. Old
+    // pending frees lost sharing eligibility when their final tensor died.
+    auto* arena = fb::FbCudaAllocator::instance().arena(device_);
+    auto allocations = arena ? arena->resource_allocations(tenant)
+                             : std::vector<fb::VmmSpace::SharedAllocation>{};
+
     bool fresh = false;
     TenantId out = kNoTenant;
     {
@@ -116,6 +123,7 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
         for (auto& [t, r] : s.rows) {
             if (r.live && !r.retiring && r.e.tenant == e.tenant) {
                 r.e    = std::move(e);
+                r.allocations = std::move(allocations);
                 r.used = Clock::now();
                 return t;   // already counted; re-pinning here would leak a pin
             }
@@ -123,7 +131,7 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
         out   = s.next++;
         fresh = true;
         const std::uint32_t pins0 = policy_pin ? 1u : 0u;
-        s.rows.emplace(out, Record{std::move(e), Clock::now(), Clock::now(), pins0, true});
+        s.rows.emplace(out, Record{std::move(e), std::move(allocations), Clock::now(), Clock::now(), pins0, true});
     }
     // The policy pin has to reach the slot as well, or a config-pinned tagger is
     // protected from forget() and evictable by reclaim in the same breath.
@@ -133,6 +141,15 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
             a->pin_tenant(tenant, /*policy=*/true);
     }
     return out;
+}
+
+std::vector<fb::VmmSpace::SharedAllocation> CardResidency::allocation_refs(TenantId token, const ComponentPayloadHash& payload) const {
+    DeviceState& s = state(device_);
+    std::lock_guard lock(s.mu);
+    const auto found = s.rows.find(token);
+    if (found == s.rows.end() || !found->second.live || found->second.retiring ||
+        found->second.pins == 0 || found->second.e.payload != payload) return {};
+    return found->second.allocations;
 }
 
 std::size_t CardResidency::abandon_all() {

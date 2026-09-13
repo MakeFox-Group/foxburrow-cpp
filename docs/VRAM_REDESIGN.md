@@ -292,7 +292,7 @@ source changes establishes acceptance or fixes the failed-workload baseline.
 Execution funding now lives in VmmSpace under the same mutex as span reservation
 and external allocation publication. Gpu retains scheduling metadata and resident
 pins, but its separate byte-envelope calculator and encoder-only limit are removed.
-Admission binds exact resident names to currently funded allocation identities;
+Resident publication binds exact resident names to funded allocation identities;
 credit survives only for those actual spans. Every ordinary allocation, whole
 weight slot, streaming ring and private graph block is debited before mapping.
 Cached graph blocks and pending stream frees keep their debit. Fenced slot
@@ -305,13 +305,25 @@ error, not an OOM that should destroy or retry the card. The status endpoint now
 reports storage, external allocations, commitments and remaining bytes from one
 execution-ledger snapshot.
 
+Resident sharing now captures allocator references at residency publication and
+requires that same pinned token and payload when admission reads them. The
+allocator revalidates each allocation ID under its mutex and counts duplicate
+references once. Final tensor release and whole-slot tenant release end future
+sharing eligibility while retaining the physical charge through pending CUDA
+uses. Slot refill mints a new contents generation even when its address and
+physical backing are reused. This replaces admission-time scans by tenant name,
+which could otherwise credit retirement tails from an older same-name copy.
+
 The owner explicitly resumed implementation without testing after the proposed
 build checkpoint. NO BUILD OR TEST WAS STARTED. This batch remains UNBUILT and
 UNTESTED; the local service remains inactive/dead, Restart=no, NRestarts=0.
 The ledger change is not a claim that all declared plans fit. Physical granule
 fragmentation still needs integration with exact execution-plan sizing, retained
 intermediate/graph/ring inputs need explicit sharing declarations, and all helper
-allocation threads need their execution scope audited. Admission's bounded
+allocation threads need their execution scope audited. The directly inspected
+weight/staging, LTX/H3 forward and encoder paths issue their CUDA allocations
+on the calling stage thread; the LoRA run_pool sites are CPU bake workers.
+This does not establish that every loader/library helper propagates ownership. Admission's bounded
 eviction can still decline behind live fences; the scheduler's progress and
 resource-plan alternatives remain unfinished. Complete those mechanisms before
 resuming builds and real workload validation.

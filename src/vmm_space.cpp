@@ -2287,6 +2287,26 @@ void VmmSpace::abandon() noexcept {
 // accounting
 // ---------------------------------------------------------------------------
 
+std::vector<VmmSpace::SharedAllocation>
+VmmSpace::resource_allocations(const std::string& resource) const {
+    std::vector<SharedAllocation> result;
+    if (resource.empty()) return result;
+    std::lock_guard lock(mu_);
+    if (abandoned()) return result;
+    for (const auto& [base, span] : funded_spans_) {
+        if (span.resource != resource || vacant_spans_.count(base) ||
+            !live_spans_.count(base)) continue;
+        result.push_back({base, span.id});
+    }
+    return result;
+}
+
+void VmmSpace::end_resource_lifetime(std::uintptr_t base) noexcept {
+    std::lock_guard lock(mu_);
+    const auto found = funded_spans_.find(base);
+    if (found != funded_spans_.end()) found->second.resource.clear();
+}
+
 std::size_t VmmSpace::execution_remaining_locked_(const ExecutionClaim& claim) const noexcept {
     const auto found = execution_usage_.find(*claim.owner);
     const auto usage = found == execution_usage_.end() ? 0 : found->second;
@@ -2369,7 +2389,7 @@ void VmmSpace::refund_settled_span_locked_(Span span) noexcept {
 }
 
 bool VmmSpace::claim_execution(std::shared_ptr<const std::string> owner, std::size_t bytes,
-                               const std::set<std::string>& resources) {
+                               const std::vector<SharedAllocation>& resources) {
     if (!owner || owner->empty()) throw std::invalid_argument("execution has no identity");
     // One cost-ranked eviction pass, outside every accounting lock. The retry
     // rebuilds sharing and rechecks capacity against the current physical state.
@@ -2379,10 +2399,13 @@ bool VmmSpace::claim_execution(std::shared_ptr<const std::string> owner, std::si
             std::lock_guard lock(mu_);
             if (!initialised() || abandoned() || execution_claims_.count(*owner)) return false;
             ExecutionClaim claim{owner, bytes, 0, 0, {}};
-            for (const auto& [base, span] : funded_spans_) {
-                if (span.resource.empty() || !resources.count(span.resource) ||
-                    vacant_spans_.count(base) || !live_spans_.count(base)) continue;
-                claim.shared.insert(span.id);
+            for (const auto& reference : resources) {
+                const auto found = funded_spans_.find(reference.base);
+                if (found == funded_spans_.end() || found->second.id != reference.id ||
+                    found->second.resource.empty() || vacant_spans_.count(reference.base) ||
+                    !live_spans_.count(reference.base)) return false;
+                const auto& span = found->second;
+                if (!claim.shared.insert(span.id).second) continue;
                 claim.shared_bytes += span.bytes;
                 if (span.owner == owner) claim.shared_owned += span.bytes;
             }
@@ -2436,6 +2459,7 @@ bool VmmSpace::adopt_span(Span span, const std::string& resource) noexcept {
     if (abandoned() || found == funded_spans_.end() || span_fenced_locked_(span)) return false;
     std::string replacement;
     try { replacement = resource; } catch (...) { return false; }
+    if (next_span_id_ == UINT64_MAX) return false;
     auto& allocation = found->second;
     const auto& owner = ExecutionScope::current();
     for (const auto& [name, claim] : execution_claims_) {
@@ -2460,6 +2484,9 @@ bool VmmSpace::adopt_span(Span span, const std::string& resource) noexcept {
         if (!outgoing->second) execution_usage_.erase(outgoing);
         allocation.owner = owner;
     }
+    // Refill creates a new contents generation even when the VA and physical
+    // charge stay put. Stale publication references cannot bind the new fill.
+    allocation.id = ++next_span_id_;
     allocation.resource = std::move(replacement);
     return true;
 }

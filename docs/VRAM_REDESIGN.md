@@ -289,6 +289,33 @@ host loaders and transformed masters still need complete funded preparation,
 and unresolved host capacity must be arranged before allocating. None of these
 source changes establishes acceptance or fixes the failed-workload baseline.
 
+Execution funding now lives in VmmSpace under the same mutex as span reservation
+and external allocation publication. Gpu retains scheduling metadata and resident
+pins, but its separate byte-envelope calculator and encoder-only limit are removed.
+Admission binds exact resident names to currently funded allocation identities;
+credit survives only for those actual spans. Every ordinary allocation, whole
+weight slot, streaming ring and private graph block is debited before mapping.
+Cached graph blocks and pending stream frees keep their debit. Fenced slot
+retirement refunds only after its covering events settle; quarantined backing
+retains funding. Slot refill transfers the existing charge before writes begin.
+Encoder surfaces consume the same remaining commitment as tensors and workspace.
+Admission can make one cost-ranked eviction pass outside the accounting and
+scheduling locks, then rebuild sharing and revalidate. A plan overrun is a planning
+error, not an OOM that should destroy or retry the card. The status endpoint now
+reports storage, external allocations, commitments and remaining bytes from one
+execution-ledger snapshot.
+
+The owner explicitly resumed implementation without testing after the proposed
+build checkpoint. NO BUILD OR TEST WAS STARTED. This batch remains UNBUILT and
+UNTESTED; the local service remains inactive/dead, Restart=no, NRestarts=0.
+The ledger change is not a claim that all declared plans fit. Physical granule
+fragmentation still needs integration with exact execution-plan sizing, retained
+intermediate/graph/ring inputs need explicit sharing declarations, and all helper
+allocation threads need their execution scope audited. Admission's bounded
+eviction can still decline behind live fences; the scheduler's progress and
+resource-plan alternatives remain unfinished. Complete those mechanisms before
+resuming builds and real workload validation.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a
@@ -308,14 +335,12 @@ execution identities on transient and workspace allocations. All are pushed,
 UNBUILT and UNTESTED. Do not start the old local binary against this source or
 resume the workload until the replacement mechanisms are substantially complete.
 
-The next allocator step must coordinate commitment checking with span serving,
-not merely sample allocated bytes after the fact. Today Gpu owns the commitment
-map, Arena supplies grouped live transient/workspace owners and external owners,
-and VmmSpace funds physical handles. Pending allocations, slots, rings and graph
-pools still need to consume commitments atomically; existing live-span grouping
-alone cannot prevent a running stage from exceeding its plan. Warm shared inputs
-also need explicit storage credit. Follow the real stream/graph ownership when
-extending that integration; never refund on logical tensor destruction.
+The allocator now commits execution envelopes and span funding in VmmSpace as
+described above. Continue with exact physical-granule plan accounting, shared
+intermediate/graph/ring inputs, helper-thread execution ownership, and bounded
+progress when an eviction's fences have not retired. Review every slot reuse,
+rename, private-pool reuse and cancellation transition against the central ledger.
+Do not refund on tensor-handle destruction or treat source changes as acceptance.
 
 The host-loading follow-up must place shared-component selection inside the
 checkpoint pool's winning producer but before reserve_host can evict useful

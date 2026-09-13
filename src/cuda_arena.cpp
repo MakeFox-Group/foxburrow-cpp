@@ -50,14 +50,6 @@ LifetimeScope::~LifetimeScope() { t_lifetime = prev_; }
 Lifetime LifetimeScope::current() noexcept { return t_lifetime; }
 
 namespace {
-thread_local std::shared_ptr<const std::string> t_execution;
-}
-ExecutionScope::ExecutionScope(std::shared_ptr<const std::string> owner) noexcept
-    : previous_(std::move(t_execution)) { t_execution = std::move(owner); }
-ExecutionScope::~ExecutionScope() { t_execution = std::move(previous_); }
-const std::shared_ptr<const std::string>& ExecutionScope::current() noexcept { return t_execution; }
-
-namespace {
 thread_local std::string t_tenant;
 }  // namespace
 
@@ -1016,7 +1008,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         // is LRU fodder — but each span is exclusively its taker's.
         auto got = VmmSpace::AllocResult{};
         lk.unlock();
-        got = space_.alloc(want, VmmSpace::Band::durable);
+        got = space_.alloc(want, VmmSpace::Band::durable, tenant);
         lk.lock();
         if (abandoned_.load(std::memory_order_relaxed)) return std::nullopt;
         if (got.fail != VmmSpace::Fail::ok) {
@@ -1026,7 +1018,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // stays for zero-call reclaim.
             if (reap_free_slots_locked_() > 0) {
                 lk.unlock();
-                got = space_.alloc(want, VmmSpace::Band::durable);
+                got = space_.alloc(want, VmmSpace::Band::durable, tenant);
                 lk.lock();
             }
         }
@@ -1035,7 +1027,7 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
             // them (hard reap = the pre-vacancy release).
             if (reap_free_slots_locked_(/*hard=*/true) > 0) {
                 lk.unlock();
-                got = space_.alloc(want, VmmSpace::Band::durable);
+                got = space_.alloc(want, VmmSpace::Band::durable, tenant);
                 lk.lock();
             }
         }
@@ -1611,6 +1603,7 @@ bool Arena::commit_fill(const FillPlan& plan, const std::string& tenant) noexcep
         spdlog::info("[fb-slot] dev={} key=0x{:x} vacant slot re-reclaimed at commit "
                      "({} MiB)", device_, plan.key, vsp.bytes >> 20);
     }
+    if (!space_.adopt_span(sl.span(), tenant)) return false;
     (void)sl.begin_fill(tenant);
     sl.touch(++slot_clock_);        // a fill is a use — seeds the LRU order
     t_filling_key  = plan.key;
@@ -2246,7 +2239,11 @@ bool Arena::rename_tenant(const std::string& from, const std::string& to) noexce
         band_pins_[to] += it->second;
         band_pins_.erase(it);
     }
-    if (target != nullptr) { target->rename(to); return true; }
+    if (target != nullptr) {
+        if (!space_.rename_resource(target->span(), to)) return false;
+        target->rename(to);
+        return true;
+    }
     return false;
 }
 
@@ -2959,7 +2956,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     const auto serve = [&]() -> VmmSpace::AllocResult {
         // Driver calls possible inside: never under mu_.
         lk.unlock();
-        auto r = space_.alloc(bytes, band);
+        auto r = space_.alloc(bytes, band, lt == Lifetime::Weights ? WeightTenantScope::current() : std::string{});
         lk.lock();
         return r;
     };
@@ -2982,7 +2979,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // serve() dropped mu_ around space_.alloc, and abandon() can win that
     // window; a reap after it records vacate events on the dead context
     // (reap_free_slots() documents this exact contract).
-    if (retriable(got.fail) && !abandoned_.load(std::memory_order_relaxed)) {
+    if (retriable(got.fail) && got.reason != VmmSpace::Reason::execution_plan &&
+        !abandoned_.load(std::memory_order_relaxed)) {
         if (reap_free_slots_locked_() > 0) got = serve();
     }
 
@@ -3086,7 +3084,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         try {
             lane_live_[s.base] =
                 LaneLive{lane, s.bytes, /*logical_freed=*/false,
-                         /*workspace=*/lt == Lifetime::Workspace, ExecutionScope::current()};
+                         /*workspace=*/lt == Lifetime::Workspace};
         } catch (...) {
             stream_uses_.erase(s.base);
             (void)space_.release_span(s);
@@ -3846,25 +3844,7 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
 
 VmmSpace::ExecutionCapacity Arena::execution_capacity() const {
     if (!carved() || failed_completion()) return {};
-    std::lock_guard lock(mu_);
-    auto result = space_.execution_capacity();
-    for (const auto& slot : slots_)
-        if (slot.occupied() && slot.policy_pins() > 0)
-            result.ceiling -= std::min(result.ceiling, slot.capacity());
-    // Logical free does not refund physical ownership. These records leave
-    // lane_live_ only after their actual streams retire or storage quarantines.
-    std::map<std::shared_ptr<const std::string>, std::size_t,
-             std::owner_less<std::shared_ptr<const std::string>>> owned;
-    for (const auto& [address, allocation] : lane_live_) {
-        (void)address;
-        auto& bytes = owned[allocation.execution];
-        if (allocation.bytes > SIZE_MAX - bytes)
-            throw std::overflow_error("execution storage accounting overflow");
-        bytes += allocation.bytes;
-    }
-    result.storage.reserve(owned.size());
-    for (const auto& [owner, bytes] : owned) result.storage.push_back({owner, bytes});
-    return result;
+    return space_.execution_capacity();
 }
 
 Arena::Feasibility Arena::can_fit(std::size_t bytes) const {

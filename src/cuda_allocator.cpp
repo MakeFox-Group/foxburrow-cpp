@@ -461,6 +461,9 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
     // callers used to increment before calling, so a dead-card refusal
     // ticked arena_oom ("any nonzero is a bug report") for a card that was
     // never short of memory (round-9 audit).
+    if (reason == VmmSpace::Reason::execution_plan)
+        TORCH_CHECK(false, "stage allocation exceeds its committed resource plan on device ",
+                    dev, " (requested ", n, " bytes); execution must be replanned");
     oom_counter.fetch_add(1, std::memory_order_relaxed);
     std::size_t fr = 0, tot = 0;
     if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { fr = 0; cudaGetLastError(); }

@@ -103,19 +103,6 @@ private:
     Lifetime prev_;
 };
 
-// Immutable execution identity retained by allocations after their producer
-// finishes. Helpers that allocate on another host thread must propagate it.
-class ExecutionScope {
-public:
-    explicit ExecutionScope(std::shared_ptr<const std::string> owner) noexcept;
-    ~ExecutionScope();
-    ExecutionScope(const ExecutionScope&) = delete;
-    ExecutionScope& operator=(const ExecutionScope&) = delete;
-    [[nodiscard]] static const std::shared_ptr<const std::string>& current() noexcept;
-private:
-    std::shared_ptr<const std::string> previous_;
-};
-
 // alloc_as(Lifetime, Fn) lived here — "explicit per-allocation override for the
 // sites where scope is the wrong answer" — and had ZERO callers for its entire
 // life. Deleted. Together with the enum note above it advertised a tagging
@@ -1222,11 +1209,23 @@ public:
         return (bytes + quantum - 1) & ~(quantum - 1);
     }
     [[nodiscard]] VmmSpace::ExecutionCapacity execution_capacity() const;
+    bool claim_execution(std::shared_ptr<const std::string> owner, std::size_t bytes,
+                         const std::set<std::string>& resources) {
+        return !failed_completion() && space_.claim_execution(std::move(owner), bytes, resources);
+    }
+    bool resize_execution(const std::string& owner, std::size_t bytes) {
+        return !failed_completion() && space_.resize_execution(owner, bytes);
+    }
+    void release_execution(const std::string& owner) noexcept { space_.release_execution(owner); }
+    [[nodiscard]] std::size_t execution_headroom() const {
+        return failed_completion() ? 0 : space_.execution_headroom();
+    }
+
     std::uint64_t claim_external(std::size_t bytes, std::string owner,
-                                 std::string execution, std::size_t execution_limit) {
+                                 std::string execution) {
         if (failed_completion()) return 0;
         sweep_slot_fences();
-        return space_.claim_external(bytes, std::move(owner), std::move(execution), execution_limit);
+        return space_.claim_external(bytes, std::move(owner), std::move(execution));
     }
     void defer_release(VmmSpace::DeferredRelease* owned) noexcept { space_.defer_release(owned); }
     void settle_deferred_releases() noexcept { space_.settle_deferred_releases(); }
@@ -1723,7 +1722,6 @@ private:
         // lane, for memory that is behaving exactly as intended, and a
         // tripwire that always fires is a tripwire nobody reads.
         bool          workspace     = false;
-        std::shared_ptr<const std::string> execution;
     };
     std::unordered_map<std::uintptr_t, LaneLive> lane_live_;
     // There is deliberately NO settle-time byte counter beside these: the

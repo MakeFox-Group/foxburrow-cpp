@@ -35,9 +35,9 @@
 // LAYERING. This class knows the driver API, spans and granules. It does NOT
 // know streams, events, tensors, tenants, slots, rings or lanes — those stay
 // in Arena, which calls down. Band is the ONE bit of lifetime information that
-// crosses this boundary, and it is exactly one bit: two allocation populations
-// must not share granules. The space still cannot name a tenant, a slot or a
-// lane, and must not learn to.  alloc()/release_span() (the latter at event-
+// separates populations that must not share granules. Opaque execution and
+// resource identities fund spans without importing tensor, slot or lane policy.
+// alloc()/release_span() (the latter at event-
 // settle time, never at DataPtr death), pin()/unpin() for the trim exclusion
 // set, trim() from the watchdog, quarantine()/abandon() from the poison
 // path. Thread-safe throughout; the mutex guards the tables only.
@@ -118,6 +118,19 @@ struct Span {
 };
 #endif
 
+// Immutable execution identity retained by allocations after their producer
+// finishes. Helpers that allocate on another host thread must propagate it.
+class ExecutionScope {
+public:
+    explicit ExecutionScope(std::shared_ptr<const std::string> owner) noexcept;
+    ~ExecutionScope();
+    ExecutionScope(const ExecutionScope&) = delete;
+    ExecutionScope& operator=(const ExecutionScope&) = delete;
+    [[nodiscard]] static const std::shared_ptr<const std::string>& current() noexcept;
+private:
+    std::shared_ptr<const std::string> previous_;
+};
+
 class VmmSpace {
 public:
     // Why an allocation did not return a span. The FbCudaAllocator shim maps
@@ -143,7 +156,7 @@ public:
     // All four terminals use fenced_idle_now_ (round-9 audit).
     enum class Reason : std::uint8_t { none, budget, driver_shortfall, map_failed,
                                        capture_gated,
-                                       va_exhausted, poisoned, fence_blocked };
+                                       va_exhausted, poisoned, fence_blocked, execution_plan };
     static const char* reason_name(Reason r) noexcept;
 
     // GRANULE-LEVEL LIFETIME SEGREGATION. This replaces `End`, which was
@@ -253,14 +266,30 @@ public:
         std::shared_ptr<const std::string> owner;
         std::size_t bytes = 0;
     };
+    struct ExecutionReservation {
+        std::shared_ptr<const std::string> owner;
+        std::size_t bytes = 0, shared_bytes = 0, remaining_bytes = 0;
+    };
     struct ExecutionCapacity {
         std::size_t ceiling = 0; // physical budget less unreleased driver handles
         std::vector<ExternalAllocation> external;
         std::vector<ExecutionStorage> storage;
+        std::vector<ExecutionReservation> reservations;
+        std::size_t held_bytes = 0;
+        std::size_t headroom_bytes = 0;
     };
     [[nodiscard]] ExecutionCapacity execution_capacity() const;
+    // Admission and span publication share mu_. Shared names are supplied only
+    // while the caller retains exact resident ownership; credit binds live IDs.
+    bool claim_execution(std::shared_ptr<const std::string> owner, std::size_t bytes,
+                         const std::set<std::string>& resources);
+    bool resize_execution(const std::string& owner, std::size_t bytes);
+    void release_execution(const std::string& owner) noexcept;
+    [[nodiscard]] std::size_t execution_headroom() const;
+    bool adopt_span(Span span, const std::string& resource) noexcept;
+    bool rename_resource(Span span, const std::string& resource) noexcept;
     std::uint64_t claim_external(std::size_t bytes, std::string owner,
-                                 std::string execution, std::size_t execution_limit);
+                                 std::string execution);
     void release_external(std::uint64_t id) noexcept;
     [[nodiscard]] std::vector<ExternalAllocation> external_allocations() const;
     [[nodiscard]] std::size_t failed_release_bytes() const noexcept {
@@ -322,7 +351,7 @@ public:
     // from already-MAPPED space succeeds; one that would need a driver
     // commit fails with commit_oom immediately (no cuMem call is legal
     // during global-mode capture, on any thread).
-    AllocResult alloc(std::size_t bytes, Band band) noexcept;
+    AllocResult alloc(std::size_t bytes, Band band, const std::string& resource = {}) noexcept;
 
     // Return a span's bytes to the VA free list and drop each overlapped
     // granule's refcount. CALLED AT EVENT-SETTLE TIME by the arena's parked-
@@ -851,6 +880,32 @@ private:
     std::atomic<std::size_t> budget_{0};
     bool boot_budget_sealed_ = false;
     std::map<std::uint64_t, ExternalAllocation> external_allocations_;
+    struct ExecutionClaim {
+        std::shared_ptr<const std::string> owner;
+        std::size_t bytes = 0, shared_bytes = 0, shared_owned = 0;
+        std::set<std::uint64_t> shared;
+    };
+    struct FundedSpan {
+        std::uint64_t id;
+        std::size_t bytes;
+        std::shared_ptr<const std::string> owner;
+        std::string resource;
+    };
+    // Includes in-flight mappings, ordinary allocations, complete slots/rings,
+    // private graph pools and fenced retirement. Cached graph blocks stay here.
+    std::map<std::uintptr_t, FundedSpan> funded_spans_;
+    std::map<std::string, std::size_t> execution_usage_;
+    std::map<std::string, ExecutionClaim> execution_claims_;
+    std::size_t funded_span_bytes_ = 0;
+    std::uint64_t next_span_id_ = 0;
+    [[nodiscard]] std::size_t execution_remaining_locked_(const ExecutionClaim& claim) const noexcept;
+    [[nodiscard]] std::size_t execution_held_locked_() const noexcept;
+    [[nodiscard]] bool execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
+                                            std::size_t bytes) const noexcept;
+    bool fund_span_locked_(Span span, const std::string& resource) noexcept;
+    void refund_span_locked_(std::uintptr_t base) noexcept;
+    void refund_settled_span_locked_(Span span) noexcept;
+
     std::atomic<DeferredRelease*> deferred_releases_{nullptr};
     std::atomic<std::size_t> external_bytes_{0};
     std::uint64_t next_external_id_ = 0;

@@ -423,8 +423,7 @@ public:
         auto owner = fb::current_alloc_owner().name;
         const auto* execution = current_stage_ctx();
         if (!execution) throw std::logic_error("NVENC input allocation requires a GPU stage");
-        const auto limit = Gpus::instance().card(device).stage_external_capacity(execution->stage);
-        charge_ = arena_->claim_external(bytes, owner + ":nvenc-input", execution->stage, limit);
+        charge_ = arena_->claim_external(bytes, owner + ":nvenc-input", execution->stage);
         if (!charge_) throw std::runtime_error("NVENC input surface exceeds available physical capacity");
         const auto result = driver_api().MemAlloc(&ptr_, bytes);
         if (result != CUDA_SUCCESS) {

@@ -6078,13 +6078,22 @@ void handle_one_request(
                         j["external_claimed_bytes"] = physical.external;
                         j["external_cleanup_queued"] = a->has_deferred_releases();
                         j["failed_release_bytes"] = physical.failed_release;
+                        const auto execution = a->execution_capacity();
+                        j["execution_held_bytes"] = execution.held_bytes;
+                        j["execution_headroom_bytes"] = execution.headroom_bytes;
+                        j["execution_reservations"] = nlohmann::json::array();
+                        for (const auto& claim : execution.reservations)
+                            j["execution_reservations"].push_back({
+                                {"stage_id", *claim.owner}, {"bytes", claim.bytes},
+                                {"shared_bytes", claim.shared_bytes},
+                                {"remaining_bytes", claim.remaining_bytes}});
                         j["execution_storage"] = nlohmann::json::array();
-                        for (const auto& storage : a->execution_capacity().storage)
+                        for (const auto& storage : execution.storage)
                             j["execution_storage"].push_back({
                                 {"stage_id", storage.owner ? *storage.owner : std::string{}},
                                 {"bytes", storage.bytes}});
                         j["external_allocations"] = nlohmann::json::array();
-                        for (const auto& allocation : a->external_allocations())
+                        for (const auto& allocation : execution.external)
                             j["external_allocations"].push_back({
                                 {"id", allocation.id}, {"owner", allocation.owner},
                                 {"stage_id", allocation.execution},

@@ -208,7 +208,6 @@ public:
     bool try_claim_stage(const Stage& stage, const std::string& family, std::string& reason);
     void release_stage_claim(const std::string& stage);
     bool resize_stage_claim(const std::string& stage, std::size_t bytes);
-    [[nodiscard]] std::size_t stage_external_capacity(const std::string& stage) const;
     [[nodiscard]] std::shared_ptr<const std::string> stage_execution_owner(const std::string& stage) const;
     [[nodiscard]] bool stage_claimed(const std::string& stage) const;
     [[nodiscard]] std::size_t stage_claim_headroom() const;
@@ -634,14 +633,11 @@ private:
         std::size_t bytes = 0;
         // Only exact resident payloads earn sharing credit. Unresolved and
         // differently represented copies remain charged independently.
-        std::map<std::string, std::size_t> shared;
+        std::set<std::string> shared;
         std::shared_ptr<TenancyPins> resident_hold;
         std::shared_ptr<const std::string> execution;
     };
     std::unordered_map<std::string, StageClaim> stage_claims_;
-    std::size_t claimed_bytes_locked(const fb::VmmSpace::ExecutionCapacity& capacity,
-                                     const StageClaim* candidate = nullptr,
-                                     std::string_view replacing = {}) const;
     std::map<std::string, int> max_parallel_;
     std::string         uuid_;
     std::string         name_;

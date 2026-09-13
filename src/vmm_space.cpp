@@ -20,6 +20,16 @@
 
 namespace fb {
 
+namespace {
+thread_local std::shared_ptr<const std::string> t_execution;
+}
+ExecutionScope::ExecutionScope(std::shared_ptr<const std::string> owner) noexcept
+    : previous_(std::move(t_execution)) { t_execution = std::move(owner); }
+ExecutionScope::~ExecutionScope() { t_execution = std::move(previous_); }
+const std::shared_ptr<const std::string>& ExecutionScope::current() noexcept { return t_execution; }
+
+
+
 // IDLE-WAIT METER HOOK, same idiom as the arena's g_settle_notify: vmm_space
 // must stay torch-free (vmm_check links it without stage.cpp), so the daemon
 // wires foxburrow::add_stage_vram_wait_ms in at startup and standalone tools
@@ -643,7 +653,7 @@ long VmmSpace::gindex_(std::uintptr_t p) const noexcept {
 // allocation
 // ---------------------------------------------------------------------------
 
-VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
+VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::string& resource) noexcept {
     AllocResult res;
     if (!initialised() || bytes == 0 ||
         bytes > std::numeric_limits<std::size_t>::max() - (kAlignVmm - 1)) {
@@ -672,12 +682,23 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
             res.fail = Fail::poisoned; res.reason = Reason::poisoned;
             return res;
         }
+        if (!execution_fits_locked_(ExecutionScope::current(), bytes)) {
+            res.fail = Fail::refused; res.reason = Reason::execution_plan;
+            return res;
+        }
         const auto taken = va_take_locked_(bytes, band);
         if (!taken) {
             res.fail = Fail::va_exhausted; res.reason = Reason::va_exhausted;
             return res;
         }
         span = *taken;
+        if (!fund_span_locked_(span, resource)) {
+            live_spans_.erase(span.base);
+            va_live_bytes_ -= span.bytes;
+            va_give_clean_locked_(span.base, span.bytes);
+            res.fail = Fail::refused;
+            return res;
+        }
         const auto lo = span.base & ~(gran_ - 1);
         const auto hi = align_up_(span.end(), gran_);
         for (auto va = lo; va < hi; va += gran_) {
@@ -740,6 +761,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
         }
         va_give_clean_locked_(span.base, span.bytes);
         live_spans_.erase(span.base);
+        refund_settled_span_locked_(span);
         va_live_bytes_ -= span.bytes;
         reserved_peak_ = std::max(reserved_peak_,
                                  committed_bytes_ + pool_.size() * gran_);
@@ -1314,6 +1336,7 @@ const char* VmmSpace::reason_name(Reason r) noexcept {
         case Reason::va_exhausted:    return "va_exhausted";
         case Reason::poisoned:        return "poisoned";
         case Reason::fence_blocked:   return "fence_blocked";
+        case Reason::execution_plan:  return "execution_plan";
     }
     return "?";
 }
@@ -1578,6 +1601,7 @@ bool VmmSpace::release_span_(Span s, bool vacate_fence,
     } else {
         va_live_bytes_ -= bytes;
         va_give_clean_locked_(s.base, bytes);
+        refund_settled_span_locked_(Span{s.base, bytes});
     }
     return true;
 }
@@ -1646,6 +1670,8 @@ bool VmmSpace::idle_span(Span s, bool vacate_fence,
     if (vacate_fence)
         register_vacate_guard_locked_(s.base, bytes, /*fenced=*/true,
                                       std::move(fence_label));
+    if (!span_fenced_locked_(Span{s.base, bytes}))
+        refund_settled_span_locked_(Span{s.base, bytes});
     // NO live_spans_.erase, NO va_give_locked_: the VA is genuinely still
     // held, so va_live_bytes_ stays charged and no other span can overlay
     // this range. Only PHYSICAL steal (harvest/trim of the now-idle
@@ -1671,6 +1697,9 @@ bool VmmSpace::reclaim_span(Span s) noexcept {
         const Granule& gr = granules_[static_cast<std::size_t>(gi)];
         if (gr.state != GState::mapped || gr.quarantined) return false;
     }
+    if (!vacant_spans_.count(s.base)) return true;
+    if (!execution_fits_locked_(ExecutionScope::current(), bytes)) return false;
+    if (!fund_span_locked_(Span{s.base, bytes}, {})) return false;
     // Pass 2 — re-ref, mirroring idle_span's decrement one-for-one. Edge
     // granules shared with a live neighbour go N -> N+1, symmetric with
     // their N -> N-1 at idle_span.
@@ -1810,11 +1839,16 @@ bool VmmSpace::span_fenced(Span s) const noexcept {
 }
 
 void VmmSpace::release_retired_va_locked_() noexcept {
+    for (const auto base : vacant_spans_) {
+        const auto found = live_spans_.find(base);
+        if (found != live_spans_.end()) refund_settled_span_locked_(Span{base, found->second});
+    }
     for (auto it = retiring_spans_.begin(); it != retiring_spans_.end();) {
         const Span span{it->first, it->second};
         if (span_fenced_locked_(span)) { ++it; continue; }
         va_live_bytes_ -= span.bytes;
         va_give_clean_locked_(span.base, span.bytes);
+        refund_settled_span_locked_(span);
         it = retiring_spans_.erase(it);
     }
 }
@@ -2253,8 +2287,194 @@ void VmmSpace::abandon() noexcept {
 // accounting
 // ---------------------------------------------------------------------------
 
+std::size_t VmmSpace::execution_remaining_locked_(const ExecutionClaim& claim) const noexcept {
+    const auto found = execution_usage_.find(*claim.owner);
+    const auto usage = found == execution_usage_.end() ? 0 : found->second;
+    const auto private_limit = claim.bytes - std::min(claim.bytes, claim.shared_bytes);
+    const auto private_usage = usage - std::min(usage, claim.shared_owned);
+    return private_limit - std::min(private_limit, private_usage);
+}
+
+std::size_t VmmSpace::execution_held_locked_() const noexcept {
+    const auto add = [](std::size_t a, std::size_t b) {
+        return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+    };
+    auto total = add(funded_span_bytes_, external_bytes_.load(std::memory_order_relaxed));
+    total = add(total, failed_release_bytes_.load(std::memory_order_relaxed));
+    for (const auto& [name, claim] : execution_claims_) {
+        (void)name;
+        total = add(total, execution_remaining_locked_(claim));
+    }
+    return total;
+}
+
+bool VmmSpace::execution_fits_locked_(const std::shared_ptr<const std::string>& owner,
+                                      std::size_t bytes) const noexcept {
+    if (abandoned()) return false;
+    auto remaining = std::size_t{0};
+    if (owner) {
+        const auto found = execution_claims_.find(*owner);
+        // An ended attempt cannot allocate against a successor's reservation.
+        if (found == execution_claims_.end() || found->second.owner != owner) return false;
+        remaining = execution_remaining_locked_(found->second);
+        if (bytes > remaining) return false;
+    }
+    const auto held = execution_held_locked_();
+    const auto additional = bytes - std::min(bytes, remaining);
+    return held <= budget() && additional <= budget() - held;
+}
+
+bool VmmSpace::fund_span_locked_(Span span, const std::string& resource) noexcept {
+    if (next_span_id_ == UINT64_MAX) return false;
+    try {
+        const auto& owner = ExecutionScope::current();
+        auto& usage = execution_usage_[owner ? *owner : std::string{}];
+        const auto [entry, inserted] = funded_spans_.emplace(span.base,
+            FundedSpan{++next_span_id_, span.bytes, owner, resource});
+        (void)entry;
+        if (!inserted) return false;
+        usage += span.bytes;
+        funded_span_bytes_ += span.bytes;
+        return true;
+    } catch (...) { return false; }
+}
+
+void VmmSpace::refund_span_locked_(std::uintptr_t base) noexcept {
+    const auto found = funded_spans_.find(base);
+    if (found == funded_spans_.end()) return;
+    const auto& span = found->second;
+    auto usage = execution_usage_.find(span.owner ? *span.owner : std::string{});
+    assert(usage != execution_usage_.end() && usage->second >= span.bytes);
+    usage->second -= span.bytes;
+    if (!usage->second) execution_usage_.erase(usage);
+    for (auto& [name, claim] : execution_claims_) {
+        (void)name;
+        if (!claim.shared.erase(span.id)) continue;
+        assert(claim.shared_bytes >= span.bytes);
+        claim.shared_bytes -= span.bytes;
+        if (claim.owner == span.owner) claim.shared_owned -= span.bytes;
+    }
+    assert(funded_span_bytes_ >= span.bytes);
+    funded_span_bytes_ -= span.bytes;
+    funded_spans_.erase(found);
+}
+
+void VmmSpace::refund_settled_span_locked_(Span span) noexcept {
+    if (span_fenced_locked_(span)) return;
+    for (auto va = span.base & ~(gran_ - 1); va < align_up_(span.end(), gran_); va += gran_) {
+        const auto gi = gindex_(va);
+        if (gi >= 0 && granules_[static_cast<std::size_t>(gi)].quarantined) return;
+    }
+    refund_span_locked_(span.base);
+}
+
+bool VmmSpace::claim_execution(std::shared_ptr<const std::string> owner, std::size_t bytes,
+                               const std::set<std::string>& resources) {
+    if (!owner || owner->empty()) throw std::invalid_argument("execution has no identity");
+    // One cost-ranked eviction pass, outside every accounting lock. The retry
+    // rebuilds sharing and rechecks capacity against the current physical state.
+    for (int pass = 0; pass != 2; ++pass) {
+        std::size_t deficit = 0;
+        {
+            std::lock_guard lock(mu_);
+            if (!initialised() || abandoned() || execution_claims_.count(*owner)) return false;
+            ExecutionClaim claim{owner, bytes, 0, 0, {}};
+            for (const auto& [base, span] : funded_spans_) {
+                if (span.resource.empty() || !resources.count(span.resource) ||
+                    vacant_spans_.count(base) || !live_spans_.count(base)) continue;
+                claim.shared.insert(span.id);
+                claim.shared_bytes += span.bytes;
+                if (span.owner == owner) claim.shared_owned += span.bytes;
+            }
+            claim.bytes = std::max(claim.bytes, claim.shared_bytes);
+            const auto inserted = execution_claims_.emplace(*owner, std::move(claim)).first;
+            const auto held = execution_held_locked_();
+            if (held <= budget()) return true;
+            deficit = held - budget();
+            execution_claims_.erase(inserted);
+        }
+        if (pass != 0 || !g_reclaim_hook || t_in_reclaim || capture_gate_up()) return false;
+        struct ReclaimScope {
+            ReclaimScope() { t_in_reclaim = true; }
+            ~ReclaimScope() { t_in_reclaim = false; }
+        } reclaim;
+        (void)g_reclaim_hook(device_, deficit);
+        if (g_fence_sweep_hook) g_fence_sweep_hook(device_);
+    }
+    return false;
+}
+
+bool VmmSpace::resize_execution(const std::string& owner, std::size_t bytes) {
+    std::lock_guard lock(mu_);
+    const auto found = execution_claims_.find(owner);
+    if (abandoned() || found == execution_claims_.end()) return false;
+    auto& claim = found->second;
+    if (bytes <= claim.bytes) return true;
+    const auto previous = claim.bytes;
+    claim.bytes = bytes;
+    if (execution_held_locked_() <= budget()) return true;
+    claim.bytes = previous;
+    return false;
+}
+
+void VmmSpace::release_execution(const std::string& owner) noexcept {
+    std::lock_guard lock(mu_);
+    execution_claims_.erase(owner);
+    // Allocation owners outlive the claim, including outputs and graph pools.
+}
+
+std::size_t VmmSpace::execution_headroom() const {
+    std::lock_guard lock(mu_);
+    if (abandoned() || !initialised()) return 0;
+    const auto held = execution_held_locked_();
+    return budget() - std::min(budget(), held);
+}
+
+bool VmmSpace::adopt_span(Span span, const std::string& resource) noexcept {
+    std::lock_guard lock(mu_);
+    const auto found = funded_spans_.find(span.base);
+    if (abandoned() || found == funded_spans_.end() || span_fenced_locked_(span)) return false;
+    std::string replacement;
+    try { replacement = resource; } catch (...) { return false; }
+    auto& allocation = found->second;
+    const auto& owner = ExecutionScope::current();
+    for (const auto& [name, claim] : execution_claims_) {
+        (void)name;
+        if (claim.shared.count(allocation.id)) return false;
+    }
+    if (allocation.owner != owner) {
+        // Replacing an idle slot transfers its existing charge. Nothing is
+        // freed, mapped, or made visible to a kernel by this operation.
+        if (!owner) return false;
+        const auto claim = execution_claims_.find(*owner);
+        if (claim == execution_claims_.end() || claim->second.owner != owner ||
+            allocation.bytes > execution_remaining_locked_(claim->second)) return false;
+        decltype(execution_usage_)::iterator incoming_row;
+        try { incoming_row = execution_usage_.try_emplace(*owner, 0).first; }
+        catch (...) { return false; }
+        auto& incoming = incoming_row->second;
+        auto outgoing = execution_usage_.find(allocation.owner ? *allocation.owner : std::string{});
+        assert(outgoing != execution_usage_.end() && outgoing->second >= allocation.bytes);
+        outgoing->second -= allocation.bytes;
+        incoming += allocation.bytes;
+        if (!outgoing->second) execution_usage_.erase(outgoing);
+        allocation.owner = owner;
+    }
+    allocation.resource = std::move(replacement);
+    return true;
+}
+
+bool VmmSpace::rename_resource(Span span, const std::string& resource) noexcept {
+    std::lock_guard lock(mu_);
+    const auto found = funded_spans_.find(span.base);
+    if (abandoned() || found == funded_spans_.end()) return false;
+    // Sharing binds allocation identities, so a rename cannot substitute a copy.
+    try { found->second.resource = resource; } catch (...) { return false; }
+    return true;
+}
+
 std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner,
-                                        std::string execution, std::size_t execution_limit) {
+                                        std::string execution) {
     if (execution.empty()) throw std::logic_error("external allocation has no execution owner");
     if (!bytes || !initialised() || abandoned()) return 0;
     if (bytes > SIZE_MAX - (gran_ - 1))
@@ -2267,18 +2487,15 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner,
         const auto ceiling = budget();
         const auto external = external_bytes_.load(std::memory_order_relaxed);
         if (charge > ceiling || external > ceiling - charge) return 0;
-        std::size_t execution_bytes = 0;
-        for (const auto& [held_id, held] : external_allocations_) {
-            (void)held_id;
-            if (held.execution == execution) execution_bytes += held.bytes;
-        }
-        // Each external allocation consumes its already-admitted execution
-        // envelope. Concurrent callbacks cannot spend that envelope twice.
-        if (charge > execution_limit || execution_bytes > execution_limit - charge) return 0;
+        const auto active = execution_claims_.find(execution);
+        if (active == execution_claims_.end() ||
+            !execution_fits_locked_(active->second.owner, charge)) return 0;
+        auto& usage = execution_usage_[execution];
         if (next_external_id_ == UINT64_MAX)
             throw std::overflow_error("external allocation identity exhausted");
         id = ++next_external_id_;
         external_allocations_.emplace(id, ExternalAllocation{id, charge, std::move(owner), std::move(execution)});
+        usage += charge;
         external_bytes_.store(external + charge, std::memory_order_relaxed);
     }
     // Publishing the debit FIRST prevents a parallel VMM commit from taking
@@ -2317,6 +2534,10 @@ void VmmSpace::release_external(std::uint64_t id) noexcept {
     std::lock_guard lock(mu_);
     const auto found = external_allocations_.find(id);
     if (found == external_allocations_.end()) return;
+    auto usage = execution_usage_.find(found->second.execution);
+    assert(usage != execution_usage_.end() && usage->second >= found->second.bytes);
+    usage->second -= found->second.bytes;
+    if (!usage->second) execution_usage_.erase(usage);
     external_bytes_.fetch_sub(found->second.bytes, std::memory_order_relaxed);
     external_allocations_.erase(found);
 }
@@ -2326,6 +2547,23 @@ VmmSpace::ExecutionCapacity VmmSpace::execution_capacity() const {
     ExecutionCapacity result;
     const auto physical = budget();
     result.ceiling = physical - std::min(physical, failed_release_bytes_.load(std::memory_order_relaxed));
+    std::map<std::string, ExecutionStorage> storage;
+    for (const auto& [base, span] : funded_spans_) {
+        (void)base;
+        auto& row = storage[span.owner ? *span.owner : std::string{}];
+        row.owner = span.owner;
+        row.bytes += span.bytes;
+    }
+    result.storage.reserve(storage.size());
+    for (const auto& [name, row] : storage) { (void)name; result.storage.push_back(row); }
+    result.held_bytes = execution_held_locked_();
+    result.headroom_bytes = budget() - std::min(budget(), result.held_bytes);
+    result.reservations.reserve(execution_claims_.size());
+    for (const auto& [name, claim] : execution_claims_) {
+        (void)name;
+        result.reservations.push_back({claim.owner, claim.bytes, claim.shared_bytes,
+                                      execution_remaining_locked_(claim)});
+    }
     result.external.reserve(external_allocations_.size());
     for (const auto& [id, allocation] : external_allocations_) {
         (void)id;

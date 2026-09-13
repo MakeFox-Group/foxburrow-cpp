@@ -1026,53 +1026,6 @@ bool Gpu::model_pinned(TenantId t) const {
     return residency_of(device().index()).is_pinned(t);
 }
 
-std::size_t Gpu::claimed_bytes_locked(const fb::VmmSpace::ExecutionCapacity& capacity,
-                                      const StageClaim* candidate, std::string_view replacing) const {
-    std::size_t total = 0;
-    std::map<std::string, std::size_t> shared;
-    std::map<std::string, std::size_t> private_remaining;
-    auto include = [&](const StageClaim& claim) {
-        std::size_t own_shared = 0;
-        for (const auto& [key, bytes] : claim.shared) {
-            if (bytes > SIZE_MAX - own_shared)
-                throw std::overflow_error("stage component byte overflow");
-            own_shared += bytes;
-            shared[key] = std::max(shared[key], bytes);
-        }
-        const auto private_bytes = claim.bytes - std::min(claim.bytes, own_shared);
-        if (private_bytes > SIZE_MAX - total) throw std::overflow_error("stage claim byte overflow");
-        total += private_bytes;
-        private_remaining.emplace(claim.stage, private_bytes);
-    };
-    for (const auto& [id, claim] : stage_claims_)
-        if (id != replacing) include(claim);
-    if (candidate) include(*candidate);
-    for (const auto& [key, bytes] : shared) {
-        if (bytes > SIZE_MAX - total) throw std::overflow_error("stage claim shared-byte overflow");
-        total += bytes;
-    }
-    for (const auto& external : capacity.external) {
-        auto& remaining = private_remaining[external.execution];
-        const auto covered = std::min(remaining, external.bytes);
-        remaining -= covered;
-        const auto additional = external.bytes - covered;
-        if (additional > SIZE_MAX - total)
-            throw std::overflow_error("external execution byte overflow");
-        total += additional;
-    }
-    for (const auto& storage : capacity.storage) {
-        const auto owner = storage.owner ? *storage.owner : std::string{};
-        auto& remaining = private_remaining[owner];
-        const auto covered = std::min(remaining, storage.bytes);
-        remaining -= covered;
-        const auto additional = storage.bytes - covered;
-        if (additional > SIZE_MAX - total)
-            throw std::overflow_error("execution allocation byte overflow");
-        total += additional;
-    }
-    return total;
-}
-
 bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::string& reason) {
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
     if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
@@ -1103,20 +1056,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::st
         if (!claim.resident_hold->holds(row.token) || !row.payload.valid()) continue;
         for (const auto& key : keys) {
             if (!key.valid() || key.hash != row.payload) continue;
-            const auto identity = row.payload.digest.hex() + "/" + std::to_string(row.token);
-            claim.shared.emplace(identity, row.bytes);
+            claim.shared.insert(residency_of(device().index()).tenant_name(row.token));
             break;
         }
     }
-    std::size_t shared_bytes = 0;
-    for (const auto& [key, bytes] : claim.shared) {
-        if (bytes > SIZE_MAX - shared_bytes)
-            throw std::overflow_error("stage component byte overflow");
-        shared_bytes += bytes;
-    }
-    // A stage declaration cannot make already-known required weights vanish.
-    claim.bytes = std::max(claim.bytes, shared_bytes);
-    std::lock_guard lk(stage_claim_mu_);
+    std::unique_lock lk(stage_claim_mu_);
     if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
     const auto group = family_group_key(family_from_string(family));
     auto at_limit = [&](const std::string& type, bool grouped) {
@@ -1136,15 +1080,22 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::st
         reason = "configured parallelism limit";
         return false;
     }
-    // This is a commitment envelope, not another physical allocation charge.
-    // The arena remains the owner of every mapped/pending physical byte.
-    const auto capacity = arena() ? arena()->execution_capacity() : fb::VmmSpace::ExecutionCapacity{};
-    if (claimed_bytes_locked(capacity, &claim) > capacity.ceiling) {
-        reason = "active stages hold the execution budget";
-        return false;
-    }
+    const auto execution = claim.execution;
+    const auto bytes = claim.bytes;
+    const auto shared = claim.shared;
     stage_claims_.emplace(stage.id(), std::move(claim));
-    return true;
+    // Provisional metadata closes duplicate dispatch and parallelism races.
+    // Physical admission may evict idle residents and must not hold this lock.
+    lk.unlock();
+    try {
+        if (arena()->claim_execution(execution, bytes, shared)) return true;
+    } catch (...) {
+        release_stage_claim(stage.id());
+        throw;
+    }
+    release_stage_claim(stage.id());
+    reason = "execution storage and commitments require capacity";
+    return false;
 }
 
 bool Gpu::resize_stage_claim(const std::string& stage, std::size_t bytes) {
@@ -1152,10 +1103,7 @@ bool Gpu::resize_stage_claim(const std::string& stage, std::size_t bytes) {
     auto it = stage_claims_.find(stage);
     if (it == stage_claims_.end()) return false;
     if (bytes <= it->second.bytes) return true;
-    auto candidate = it->second;
-    candidate.bytes = bytes;
-    const auto capacity = arena() ? arena()->execution_capacity() : fb::VmmSpace::ExecutionCapacity{};
-    if (claimed_bytes_locked(capacity, &candidate, stage) > capacity.ceiling) return false;
+    if (!arena() || !arena()->resize_execution(stage, bytes)) return false;
     it->second.bytes = bytes;
     return true;
 }
@@ -1166,24 +1114,12 @@ std::shared_ptr<const std::string> Gpu::stage_execution_owner(const std::string&
     return found == stage_claims_.end() ? nullptr : found->second.execution;
 }
 
-std::size_t Gpu::stage_external_capacity(const std::string& stage) const {
-    std::lock_guard lock(stage_claim_mu_);
-    const auto found = stage_claims_.find(stage);
-    if (found == stage_claims_.end())
-        throw std::logic_error("external allocation requires an active stage claim");
-    auto available = found->second.bytes;
-    for (const auto& [identity, bytes] : found->second.shared) {
-        (void)identity;
-        available -= std::min(available, bytes);
-    }
-    return available;
-}
-
 void Gpu::release_stage_claim(const std::string& stage) {
     decltype(stage_claims_)::node_type retired;
     {
         std::lock_guard lk(stage_claim_mu_);
         retired = stage_claims_.extract(stage);
+        if (!retired.empty() && arena()) arena()->release_execution(stage);
     }
     // Releasing resident ownership may synchronize captured streams. Never
     // hold the card's admission lock while a driver operation can block.
@@ -1193,10 +1129,7 @@ bool Gpu::stage_claimed(const std::string& stage) const {
     return stage_claims_.count(stage) != 0;
 }
 std::size_t Gpu::stage_claim_headroom() const {
-    std::lock_guard lk(stage_claim_mu_);
-    const auto capacity = arena() ? arena()->execution_capacity() : fb::VmmSpace::ExecutionCapacity{};
-    const auto held = claimed_bytes_locked(capacity);
-    return capacity.ceiling - std::min(capacity.ceiling, held);
+    return arena() ? arena()->execution_headroom() : 0;
 }
 std::vector<std::string> Gpu::active_stage_jobs() const {
     std::lock_guard lk(stage_claim_mu_);

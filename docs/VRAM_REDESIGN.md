@@ -379,3 +379,25 @@ cache cleared during cancellation. Ownership validation now exercises actual
 StageBus transfers with a delayed producer, last-source ownership, both card
 directions, same-card alternate streams, strided inputs and cancellation during
 transfer. This batch is building; no validation result yet.
+
+## Xid correlation and concrete NVFP4 library defect, 06:30 CDT
+
+Local kernel journal confirms Xid 31 / FAULT_PDE / VIRT_READ on PCI af:00,
+5090 UUID GPU-c741bb0b-7a13-14bf-11ba-9086e1122a96:
+05:13:41 PID 134634 address 0x7f718b648000 and 05:52:02 PID 154595 address
+0x7f0433530000. Both runs load Gemma3-12B-NVFP4 immediately before scaled_gemm
+fails. Both fault addresses are outside the recorded VMM reservations, which
+start at 0x402000000 (native 0, 125264 MiB VA) and 0x2298000000 (native 1,
+61632 MiB VA). No VA growth was logged in those windows.
+
+The exact installed libtorch revision cf30153c4c131c8164ee7798e5022d810682e2cb
+contains process-global first-device pointers in
+aten/src/ATen/cuda/detail/BLASConstants.cu: get_user_alpha_ptr uses one cudaMalloc
+allocation, and get_cublas_device_zero/one cache one cudaGetSymbolAddress result.
+CUDABlas.cpp scaled_gemm uses those device pointers for tensor alpha. The alpha
+storage is also shared across streams with no ownership/ordering. This is a
+concrete multi-device/concurrent-stream defect, strongly consistent with both
+fault windows and the high fault addresses; no recorded pointer yet establishes
+an exact address match. The planned fix replaces the native NVFP4 GEMM boundary
+with per-call owned device scalars and validates numerical results across cards
+and concurrent streams. Do not describe it as proven fixed before those checks.

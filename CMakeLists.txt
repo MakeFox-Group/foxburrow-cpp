@@ -796,3 +796,6 @@ target_link_libraries(job_lifetime_check PRIVATE foxburrow_core Threads::Threads
 
 add_executable(video_encoder_check EXCLUDE_FROM_ALL tests/video_encoder_check.cpp)
 target_link_libraries(video_encoder_check PRIVATE foxburrow_core Threads::Threads)
+
+add_executable(nvfp4_ownership_check EXCLUDE_FROM_ALL tests/nvfp4_ownership_check.cpp)
+target_link_libraries(nvfp4_ownership_check PRIVATE foxburrow_core Threads::Threads)

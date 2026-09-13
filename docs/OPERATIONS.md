@@ -105,3 +105,17 @@ is approximately 2.94 GB: bound tail windows rather than repeatedly scanning it.
 Local update at 06:01 CDT: the third mixed workload failed and its scoped report
 was saved; glucose's local service was stopped for the next build and exclusive
 checks. The 05:48 PID above is historical. Preserve the loopback listener.
+
+## Local maintenance, September 13 06:26 CDT
+
+A client start during linking triggered four automatic EXEC-failure restarts
+(permission denied / missing binary). PID 176634 started after the link finished
+and was stopped with SIGTERM at 06:26:30; systemd confirmed successful deactivation
+at 06:26:36. Current state: inactive/dead, MainPID=0, no queued systemd jobs.
+
+Temporary local runtime drop-in:
+`/run/systemd/system/foxburrow.service.d/90-local-maintenance.conf` sets
+`[Service] Restart=no`. This prevents automatic restart during ongoing builds and
+exclusive GPU checks. Remove that specific drop-in and daemon-reload when normal
+service recovery is deliberately restored. Do not remove unrelated overrides.
+No remote service has been modified. Preserve the loopback listener.

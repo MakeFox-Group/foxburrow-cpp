@@ -1,8 +1,26 @@
 #include "foxburrow/tensor_transfer.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/shared_module_guard.hpp"
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
 namespace foxburrow {
+namespace {
+void complete_transfer_stream(torch::Device device) {
+    if (!device.is_cuda()) return;
+    try {
+        c10::cuda::CUDAGuard guard(device);
+        c10::cuda::getCurrentCUDAStream(device.index()).synchronize();
+    } catch (...) {
+        // A source-side failure belongs to that source, even though a runner
+        // on another GPU initiated the transfer. Quarantine before locals unwind.
+        poison_device(device.index());
+        if (auto* arena = fb::FbCudaAllocator::instance().arena(device.index()))
+            arena->mark_completion_failed();
+        throw;
+    }
+}
+}
 torch::Tensor copy_stage_tensor(const torch::Tensor& input, torch::Device destination) {
     if (!input.defined() || input.device() == destination) return input;
     // A contiguous same-dtype transfer uses the allocator's explicit peer-copy
@@ -11,14 +29,8 @@ torch::Tensor copy_stage_tensor(const torch::Tensor& input, torch::Device destin
     const auto source_device = input.device();
     auto source = input.contiguous();
     auto result = source.to(destination, /*non_blocking=*/source.is_cuda() && destination.is_cuda());
-    if (destination.is_cuda()) {
-        c10::cuda::CUDAGuard guard(destination);
-        c10::cuda::getCurrentCUDAStream(destination.index()).synchronize();
-    }
-    if (source_device.is_cuda()) {
-        c10::cuda::CUDAGuard guard(source_device);
-        c10::cuda::getCurrentCUDAStream(source_device.index()).synchronize();
-    }
+    complete_transfer_stream(destination);
+    complete_transfer_stream(source_device);
     return result;
 }
 }

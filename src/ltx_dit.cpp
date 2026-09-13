@@ -1611,7 +1611,7 @@ void LtxDiTImpl::record_graph_io_use_() {
     }
 }
 
-bool LtxDiTImpl::ltx_graph_try_capture_(
+LtxDiTImpl::GraphCaptureResult LtxDiTImpl::ltx_graph_try_capture_(
         const torch::Tensor& x_in, const torch::Tensor& ax_in,
         const torch::Tensor& v_context, const torch::Tensor& a_context,
         double sigma, const torch::Tensor& pos, double frame_rate,
@@ -1621,12 +1621,21 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
     const auto dev = x_in.device();
     try {
         c10::cuda::CUDAGuard dguard(dev.index());
+        const bool new_session = !graph_;
+        if (new_session) {
+            graph_ = CudaGraphSession::try_create();
+            if (!graph_) return GraphCaptureResult::Deferred;
+            graph_stream_owner_ = graph_->stream_lifetime();
+        }
+        auto& capture = graph_;
 
         // Static I/O the graph reads/writes at FIXED addresses across replays.
-        g_x_   = torch::empty_like(x_in);
-        g_ax_  = torch::empty_like(ax_in);
-        g_sig_ = torch::empty({2}, torch::TensorOptions()
-                                       .dtype(torch::kFloat32).device(dev));
+        if (new_session) {
+            g_x_   = torch::empty_like(x_in);
+            g_ax_  = torch::empty_like(ax_in);
+            g_sig_ = torch::empty({2}, torch::TensorOptions()
+                                           .dtype(torch::kFloat32).device(dev));
+        }
         auto set_sig = [&]() {
             float sv[2] = { static_cast<float>(cond_sigma * 1000.0),
                             static_cast<float>(sigma * 1000.0) };
@@ -1642,9 +1651,12 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
         // every later replay re-read the capturing job's conditioning (wrong output) —
         // and read freed memory once that job's tensors died. Own them, capture against
         // them, refresh them before each replay.
-        g_ctx_  = torch::empty_like(v_context);
-        g_actx_ = a_context.defined() ? torch::empty_like(a_context) : torch::Tensor{};
-        g_pos_  = torch::empty_like(pos);
+        if (new_session) {
+            g_ctx_ = torch::empty_like(v_context, v_context.options().device(dev));
+            g_actx_ = a_context.defined()
+                ? torch::empty_like(a_context, a_context.options().device(dev)) : torch::Tensor{};
+            g_pos_ = torch::empty_like(pos, pos.options().device(dev));
+        }
         g_ctx_.copy_(v_context);
         if (g_actx_.defined()) g_actx_.copy_(a_context);
         g_pos_.copy_(pos);
@@ -1653,14 +1665,13 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
         // capturing on a side stream, so the graph reads fully-materialised inputs.
         at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
 
-        auto capture = std::make_unique<CudaGraphSession>();
-        graph_stream_owner_ = capture->stream_lifetime();
+        bool captured = false;
         capture->on_capture_stream([&] {
             record_graph_io_use_();
 
             // Keep all three warmups: library setup and one-time numerical checks
             // must finish before capture. Their pool backing is retained for it.
-            capture->with_pool_warmup([&] {
+            if (!capture->warmed()) capture->with_pool_warmup([&] {
                 for (int w = 0; w < 3; ++w) {
                     auto warm = forward_av(g_x_, g_ax_, g_ctx_, g_actx_, sigma, g_pos_,
                                            frame_rate, cond_tokens, cond_sigma, g_sig_);
@@ -1669,10 +1680,11 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
                 capture->synchronize();
             });
 
-            capture->capture_begin();
+            if (!capture->try_capture_begin()) return;
             auto cap = forward_av(g_x_, g_ax_, g_ctx_, g_actx_, sigma, g_pos_,
                                   frame_rate, cond_tokens, cond_sigma, g_sig_);
             capture->capture_end();
+            captured = true;
             g_v_out_ = cap.first;
             g_a_out_ = cap.second;
             capture->synchronize();
@@ -1682,30 +1694,34 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
             capture->replay();
             capture->synchronize();
         });
+        if (!captured) return GraphCaptureResult::Deferred;
         // Verification temporaries use the persistent lane stream. No ordinary
         // allocator cache may retain blocks keyed to the session's short-lived
         // stream after its private pool and IO owners have been released.
         record_graph_io_use_();
-        auto ev = eager_ref.first.to(torch::kFloat32);
-        auto gv = g_v_out_.to(torch::kFloat32);
-        const double diff = (gv - ev).abs().max().item<double>();
-        const double refm = ev.abs().max().item<double>();
-        const double tol  = 1e-2 * std::max(1.0, refm);
-        if (!std::isfinite(diff) || diff > tol) {
-            spdlog::warn("[ltx-dit] CUDA-graph verify FAILED (max|delta|={:.4g} > tol {:.4g}) "
-                         "-- disabling graph, staying eager.", diff, tol);
-            clear_graph_storage_();
-            return false;
-        }
-        spdlog::info("[ltx-dit] CUDA graph captured + verified (max|delta|={:.4g}); "
-                     "replaying the {}-block DiT step from one launch.",
-                     diff, cfg_.num_layers);
-        graph_ = std::move(capture);
-        return true;
-    } catch (const std::exception& e) {
-        spdlog::warn("[ltx-dit] CUDA-graph capture threw ({}) -- staying eager.", e.what());
-        clear_graph_storage_();
-        return false;
+        const auto verify = [](const torch::Tensor& reference, const torch::Tensor& actual,
+                               const char* output) {
+            TORCH_CHECK(reference.defined() == actual.defined(), "LTX graph ", output, " presence mismatch");
+            if (!reference.defined()) return 0.0;
+            TORCH_CHECK(reference.sizes() == actual.sizes() &&
+                        reference.scalar_type() == actual.scalar_type() &&
+                        reference.device() == actual.device(), "LTX graph ", output, " representation mismatch");
+            if (reference.numel() == 0) return 0.0;
+            auto expected = reference.to(torch::kFloat32);
+            auto observed = actual.to(torch::kFloat32);
+            const double difference = (observed - expected).abs().max().item<double>();
+            const double magnitude = expected.abs().max().item<double>();
+            const double tolerance = 1e-2 * std::max(1.0, magnitude);
+            TORCH_CHECK(std::isfinite(difference) && difference <= tolerance,
+                        "LTX graph ", output, " verification failed: maximum difference ",
+                        difference, " exceeds ", tolerance);
+            return difference;
+        };
+        const double video_difference = verify(eager_ref.first, g_v_out_, "video");
+        const double audio_difference = verify(eager_ref.second, g_a_out_, "audio");
+        spdlog::info("[ltx-dit] CUDA graph verified: video max delta {}, audio max delta {}; {} blocks",
+                     video_difference, audio_difference, cfg_.num_layers);
+        return GraphCaptureResult::Ready;
     } catch (...) {
         clear_graph_storage_();
         throw;
@@ -1718,12 +1734,12 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
                                double sigma, const torch::Tensor& pos, double frame_rate,
                                int64_t cond_tokens, double cond_sigma) {
     // Streaming does per-step H2D + alloc/free → never capturable. Also bail if the
-    // toggle is off or a prior attempt permanently disabled the graph — and when a
+    // toggle is off, or when a
     // First-Block-Cache is active: a captured graph replays ALL blocks and cannot
     // skip, and the cache's ~40% step-skip is worth far more than the graph's
     // launch-overhead savings.
     auto* fb_ = foxburrow::current_fbcache();
-    if (graph_disabled_ || cfg_.stream_blocks || !ltx_cuda_graph_enabled()
+    if (cfg_.stream_blocks || !ltx_cuda_graph_enabled()
         || (fb_ && fb_->active))
         return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate,
                           cond_tokens, cond_sigma);
@@ -1737,7 +1753,7 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     const auto ctxs  = v_context.defined() ? v_context.sizes().vec() : std::vector<int64_t>{};
     const auto actxs = a_context.defined() ? a_context.sizes().vec() : std::vector<int64_t>{};
     const auto poss  = pos.defined()       ? pos.sizes().vec()       : std::vector<int64_t>{};
-    if (graph_ready_ && (xs != graph_x_shape_ || axs != graph_ax_shape_
+    if (graph_ && (xs != graph_x_shape_ || axs != graph_ax_shape_
                          || ctxs != graph_ctx_shape_ || actxs != graph_actx_shape_
                          || poss != graph_pos_shape_
                          // SCALARS: baked into the capture, unrefreshable on
@@ -1747,27 +1763,33 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
                          // computation, and replaying silently produced the
                          // capturing job's temporal coords / conditioning split.
                          || frame_rate  != graph_frame_rate_
-                         || cond_tokens != graph_cond_tokens_)) {
+                         || cond_tokens != graph_cond_tokens_
+                         || x_in.device() != g_x_.device()
+                         || x_in.scalar_type() != g_x_.scalar_type()
+                         || ax_in.scalar_type() != g_ax_.scalar_type()
+                         || v_context.scalar_type() != g_ctx_.scalar_type()
+                         || pos.scalar_type() != g_pos_.scalar_type()
+                         || a_context.defined() != g_actx_.defined()
+                         || (a_context.defined() && a_context.scalar_type() != g_actx_.scalar_type()))) {
         clear_graph_storage_();            // changed capture geometry requires new storage
     }
 
     if (!graph_ready_) {
         auto eager = forward_av(x_in, ax_in, v_context, a_context, sigma, pos,
                                 frame_rate, cond_tokens, cond_sigma);
-        if (!ltx_graph_try_capture_(x_in, ax_in, v_context, a_context, sigma, pos,
-                                    frame_rate, cond_tokens, cond_sigma, eager)) {
-            graph_disabled_ = true;
-            return eager;
-        }
-        graph_ready_      = true;
-        graph_x_shape_    = xs;
-        graph_ax_shape_   = axs;
-        graph_ctx_shape_  = ctxs;          // conditioning shapes are part of the capture identity
+        // Pending warmup is bound to this exact geometry just like a completed
+        // graph. A shape change must release both before preparing a new one.
+        graph_x_shape_ = xs;
+        graph_ax_shape_ = axs;
+        graph_ctx_shape_ = ctxs;
         graph_actx_shape_ = actxs;
-        graph_pos_shape_  = poss;
-        graph_frame_rate_  = frame_rate;    // scalars are capture identity
+        graph_pos_shape_ = poss;
+        graph_frame_rate_ = frame_rate;
         graph_cond_tokens_ = cond_tokens;
-        return eager;                      // step 0 returns the verified eager result
+        const auto result = ltx_graph_try_capture_(x_in, ax_in, v_context, a_context,
+            sigma, pos, frame_rate, cond_tokens, cond_sigma, eager);
+        graph_ready_ = result == GraphCaptureResult::Ready;
+        return eager;
     }
 
     // Steady state: overwrite inputs in place, replay, return COPIES (the captured

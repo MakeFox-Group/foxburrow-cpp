@@ -318,7 +318,7 @@ public:
     // call (two-phase commit, WORKING_PLAN 2.5.a). Thread-safe.
     //
     // capture_gated: while the process-wide capture gate is up (see
-    // capture_gate_enter/exit), an allocation that can be served entirely
+    // try_capture_gate_enter/capture_gate_exit), an allocation that can be served entirely
     // from already-MAPPED space succeeds; one that would need a driver
     // commit fails with commit_oom immediately (no cuMem call is legal
     // during global-mode capture, on any thread).
@@ -371,26 +371,23 @@ public:
     void pin(Span s, std::uint8_t bits) noexcept;
     void unpin(Span s, std::uint8_t bits) noexcept;
 
-    // ---- capture gate (WORKING_PLAN 2.8.a) --------------------------------
-    //
-    // Process-wide across ALL VmmSpace instances: global-mode stream capture
-    // outlaws potentially-unsafe driver calls on every thread of the
-    // process, so while ANY device captures, NO device commits or trims.
-    // Peers needing a commit wait on a bounded condvar; inside the capture
-    // window itself alloc() fails cleanly rather than waiting (the capturing
-    // thread must not block on itself).
-    // Acquire before starting CUDA stream capture. New sensitive work is
-    // refused while existing driver/event batches drain with a bounded wait.
-    static void capture_gate_enter();
+    // Process-wide capture admission. Capture starts only when no sensitive
+    // driver/event operation is active. Contention returns immediately; callers
+    // keep their eager execution and may attempt capture again later.
+    [[nodiscard]] static bool try_capture_gate_enter() noexcept;
     static void capture_gate_exit() noexcept;
     [[nodiscard]] static bool capture_gate_up() noexcept;
+    [[nodiscard]] static bool capture_gate_owned() noexcept;
 
     class CaptureBarrier {
     public:
-        CaptureBarrier() { capture_gate_enter(); }
-        ~CaptureBarrier() { capture_gate_exit(); }
+        CaptureBarrier() noexcept : held_(try_capture_gate_enter()) {}
+        ~CaptureBarrier() { if (held_) capture_gate_exit(); }
         CaptureBarrier(const CaptureBarrier&) = delete;
         CaptureBarrier& operator=(const CaptureBarrier&) = delete;
+        explicit operator bool() const noexcept { return held_; }
+    private:
+        bool held_;
     };
 
     // Nonblocking admission for driver calls and ordinary retirement events.
@@ -1187,7 +1184,6 @@ private:
     static std::atomic<int>  g_cumem_active;      // live DriverClaims, process-wide
                                                   // (observability; nothing waits on it)
     static std::mutex        g_capture_mu;
-    static std::condition_variable g_capture_cv;
 };
 
 }  // namespace fb

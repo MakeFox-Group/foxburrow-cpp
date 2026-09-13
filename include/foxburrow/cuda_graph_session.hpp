@@ -9,7 +9,7 @@ namespace foxburrow {
 // lifecycle. All capture operations run on the creating thread and stream.
 class CudaGraphSession final {
 public:
-    CudaGraphSession();
+    static std::unique_ptr<CudaGraphSession> try_create();
     ~CudaGraphSession();
     CudaGraphSession(const CudaGraphSession&) = delete;
     CudaGraphSession& operator=(const CudaGraphSession&) = delete;
@@ -18,15 +18,19 @@ public:
     void synchronize();
     std::shared_ptr<void> stream_lifetime() const;
     void with_pool_warmup(const std::function<void()>& forward);
-    void capture_begin();
+    bool warmed() const noexcept;
+    // False means current contention. No native capture or pool mutation occurs.
+    [[nodiscard]] bool try_capture_begin();
     void capture_end();
     void replay();
     // Nonblocking retirement progress, also called by the periodic reaper.
     static void settle_retirement() noexcept;
 
 private:
+    CudaGraphSession();
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    struct RetireImpl { void operator()(Impl*) const noexcept; };
+    std::unique_ptr<Impl, RetireImpl> impl_;
 };
 
 } // namespace foxburrow

@@ -2,6 +2,7 @@
 
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/vmm_space.hpp"
+#include "foxburrow/shared_module_guard.hpp"
 
 #include <ATen/core/CachingHostAllocator.h>
 #include <ATen/cuda/CUDAContextLight.h>
@@ -11,6 +12,8 @@
 #include <spdlog/spdlog.h>
 
 #include <stdexcept>
+#include <atomic>
+#include <optional>
 #include <thread>
 #include <mutex>
 #include <utility>
@@ -95,14 +98,25 @@ public:
     OwnedGraph() : Base(/*keep_graph=*/true) {}
 
     void detach_pool_cleanup() noexcept {
-        // Pool cleanup is owned exactly once by the session, including before
-        // capture_begin returns. Newer implementations track it separately.
+        // Pool cleanup belongs to the session, including incomplete captures.
         this->capture_ended_ = false;
-        if constexpr (requires { this->allocated_pool_; })
-            this->allocated_pool_ = false;
-        if constexpr (requires { this->capturing_to_pool_; })
-            this->capturing_to_pool_ = false;
         if (this->graph_ != nullptr) this->has_graph_ = true;
+    }
+
+    cudaError_t release_driver_handles() noexcept {
+        if (this->graph_exec_ != nullptr) {
+            const auto error = cudaGraphExecDestroy(this->graph_exec_);
+            if (error != cudaSuccess) return error;
+            this->graph_exec_ = nullptr;
+            this->has_graph_exec_ = false;
+        }
+        if (this->graph_ != nullptr) {
+            const auto error = cudaGraphDestroy(this->graph_);
+            if (error != cudaSuccess) return error;
+            this->graph_ = nullptr;
+            this->has_graph_ = false;
+        }
+        return cudaSuccess;
     }
 };
 
@@ -121,12 +135,62 @@ struct CudaGraphSession::Impl {
     const c10::MempoolId_t pool = at::cuda::graph_pool_handle();
     const std::thread::id owner = std::this_thread::get_id();
     std::unique_ptr<fb::VmmSpace::CaptureBarrier> barrier;
+    bool pool_prepared = false;
+    bool warmed = false;
     bool attempted = false;
     bool begin_completed = false;
     bool end_attempted = false;
     bool base_pool_owned = false;
     bool ended = false;
     bool closed = false;
+    bool cleanup_failed = false;
+    cudaGraph_t discarded_graph = nullptr;
+    Impl* next_retirement = nullptr;
+    static std::atomic<Impl*> retirements;
+
+    static void quarantine(Impl* state) noexcept {
+        static std::atomic<Impl*> retained{nullptr};
+        auto* head = retained.load(std::memory_order_relaxed);
+        do { state->next_retirement = head; }
+        while (!retained.compare_exchange_weak(head, state,
+            std::memory_order_release, std::memory_order_relaxed));
+    }
+
+    static void retire(Impl* state) noexcept {
+        if (!state) return;
+        if (state->cleanup_failed) { quarantine(state); return; }
+        try {
+            // An incomplete capture must end on its creating thread. Completed
+            // and warmed sessions may retire from a different thread/device.
+            if (state->barrier && static_cast<bool>(*state->barrier)) {
+                if (state->owner != std::this_thread::get_id()) std::terminate();
+                c10::cuda::CUDAStreamGuard guard(state->stream);
+                (void)state->close();
+            }
+            fb::VmmSpace::CaptureSensitiveClaim claim;
+            if (claim) {
+                c10::cuda::CUDAStreamGuard guard(state->stream);
+                if (state->close()) { delete state; return; }
+            }
+        } catch (...) { state->fail_cleanup(false); }
+        if (state->cleanup_failed) { quarantine(state); return; }
+        auto* head = retirements.load(std::memory_order_relaxed);
+        do { state->next_retirement = head; }
+        while (!retirements.compare_exchange_weak(head, state,
+            std::memory_order_release, std::memory_order_relaxed));
+    }
+
+    static void settle() noexcept {
+        fb::VmmSpace::CaptureSensitiveClaim claim;
+        if (!claim) return;
+        auto* state = retirements.exchange(nullptr, std::memory_order_acquire);
+        while (state) {
+            auto* next = state->next_retirement;
+            state->next_retirement = nullptr;
+            retire(state);
+            state = next;
+        }
+    }
 
     void check_stream() const {
         if (owner != std::this_thread::get_id() || c10::cuda::current_device() != device ||
@@ -136,67 +200,107 @@ struct CudaGraphSession::Impl {
 
     void leave_barrier() noexcept {
         barrier.reset();
-        CudaGraphSession::settle_retirement();
     }
 
-    void close() noexcept {
-        if (closed) return;
-        closed = true;
-        if (!attempted && !base_pool_owned) { leave_barrier(); return; }
-        // Abort occurs on the same thread while its stream guard is still
-        // active. Completed graphs may be destroyed from an eviction thread.
-        bool native_capture_marked = false;
-        if (attempted && !ended) {
-            cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-            const auto query = cudaStreamIsCapturing(stream.stream(), &status);
-            native_capture_marked = fb::FbCudaAllocator::mode() == fb::AllocatorMode::Off &&
-                !end_attempted && (begin_completed || (query == cudaSuccess &&
-                    status != cudaStreamCaptureStatusNone));
-            if (query != cudaSuccess || status != cudaStreamCaptureStatusNone) {
-                cudaGraph_t discarded = nullptr;
-                const auto error = cudaStreamEndCapture(stream.stream(), &discarded);
-                if (discarded != nullptr) (void)cudaGraphDestroy(discarded);
-                if (error != cudaSuccess && error != cudaErrorStreamCaptureInvalidated)
-                    spdlog::warn("CUDA graph abort on device {}: {}", device, cudaGetErrorString(error));
-            }
-        }
-        // Unique IDs make absence the only expected refusal. No shared
-        // graph's host scope or reference can be removed here. Each cleanup
-        // step runs even if an earlier device or library operation failed.
-        fb::FbCudaAllocator::instance().close_capture_routing(device, pool,
-            attempted && fb::FbCudaAllocator::mode() == fb::AllocatorMode::Off);
-        try { at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(pool); } catch (...) {}
-        graph.detach_pool_cleanup();
-        try {
-            at::cuda::clearCublasWorkspacesForStream(stream.stream());
-        } catch (...) {
-            spdlog::error("CUDA graph workspace cleanup on device {} failed", device);
-        }
-        try {
-            graph.reset();
-        } catch (const std::exception& error) {
-            spdlog::error("CUDA graph cleanup on device {}: {}", device, error.what());
-        } catch (...) {
-            spdlog::error("CUDA graph cleanup on device {} failed", device);
-        }
+    bool fail_cleanup(bool native_mark) noexcept {
+        cleanup_failed = true;
         auto& allocator = fb::FbCudaAllocator::instance();
-        allocator.abort_capture(device, pool, base_pool_owned ? 1 : 0, native_capture_marked);
-        if (base_pool_owned) {
-            base_pool_owned = false;
-            try { allocator.releasePool(device, pool); } catch (...) {}
-        }
-        // A retained warmup reference kept this pool non-freeable during
-        // abort_capture; request its cache release after dropping that base.
-        try { allocator.emptyCache(pool); } catch (...) {}
-        try { at::getHostAllocator(at::kCUDA)->release_pool(pool); } catch (...) {}
+        (void)allocator.close_capture_routing(device, pool,
+            attempted && fb::FbCudaAllocator::mode() == fb::AllocatorMode::Off);
+        (void)allocator.close_capture_marks(device, pool, native_mark);
+        poison_device(device);
+        if (auto* arena = allocator.arena(device)) arena->mark_completion_failed();
         leave_barrier();
+        try { spdlog::error("CUDA graph cleanup on device {} failed; retaining graph and pool ownership", device); }
+        catch (...) {}
+        return false;
     }
+
+    bool close() noexcept {
+        if (cleanup_failed) return false;
+        if (closed) return true;
+        std::optional<fb::VmmSpace::CaptureSensitiveClaim> cleanup;
+        if (!barrier || !static_cast<bool>(*barrier)) {
+            cleanup.emplace();
+            if (!*cleanup) return false;
+        }
+        if (!attempted && !pool_prepared) { closed = true; leave_barrier(); return true; }
+        bool native_mark = false;
+        try {
+            if (attempted && !ended) {
+                cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(stream.stream(), &status) != cudaSuccess)
+                    return fail_cleanup(false);
+                native_mark = fb::FbCudaAllocator::mode() == fb::AllocatorMode::Off &&
+                    !end_attempted && (begin_completed || status != cudaStreamCaptureStatusNone);
+                if (status != cudaStreamCaptureStatusNone) {
+                    const auto error = cudaStreamEndCapture(stream.stream(), &discarded_graph);
+                    if (error != cudaSuccess && error != cudaErrorStreamCaptureInvalidated)
+                        return fail_cleanup(native_mark);
+                }
+            }
+            auto& allocator = fb::FbCudaAllocator::instance();
+            if (!allocator.close_capture_routing(device, pool,
+                    attempted && fb::FbCudaAllocator::mode() == fb::AllocatorMode::Off))
+                return fail_cleanup(native_mark);
+            if (attempted && !ended) {
+                try { at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(pool); }
+                catch (const c10::Error& error) {
+                    // LibTorch may already have balanced routing before a later
+                    // capture-end operation failed. Its exact absence result is benign.
+                    if (std::string(error.what()).find("not currently recording to mempool_id") == std::string::npos)
+                        return fail_cleanup(native_mark);
+                }
+            }
+            if (discarded_graph != nullptr) {
+                if (cudaGraphDestroy(discarded_graph) != cudaSuccess)
+                    return fail_cleanup(native_mark);
+                discarded_graph = nullptr;
+            }
+            graph.detach_pool_cleanup();
+            if (graph.release_driver_handles() != cudaSuccess)
+                return fail_cleanup(native_mark);
+            graph.reset();
+            at::cuda::clearCublasWorkspacesForStream(stream.stream());
+            const bool marks_closed = allocator.close_capture_marks(device, pool, native_mark);
+            native_mark = false;
+            if (!marks_closed) return fail_cleanup(false);
+            if (!allocator.abort_capture(device, pool, base_pool_owned ? 1 : 0))
+                return fail_cleanup(false);
+            if (base_pool_owned) {
+                allocator.releasePool(device, pool);
+                base_pool_owned = false;
+            }
+            allocator.emptyCache(pool);
+            if (attempted) {
+                try { at::getHostAllocator(at::kCUDA)->release_pool(pool); }
+                catch (const std::out_of_range&) {
+                    // Capture-begin can fail before creating a host pool.
+                }
+            }
+            closed = true;
+            leave_barrier();
+            return true;
+        } catch (...) { return fail_cleanup(native_mark); }
+    }
+
 };
 
-CudaGraphSession::CudaGraphSession() : impl_(std::make_unique<Impl>()) {}
-CudaGraphSession::~CudaGraphSession() { impl_->close(); }
+std::atomic<CudaGraphSession::Impl*> CudaGraphSession::Impl::retirements{nullptr};
+
+void CudaGraphSession::RetireImpl::operator()(Impl* state) const noexcept { Impl::retire(state); }
+
+CudaGraphSession::CudaGraphSession() : impl_(new Impl()) {}
+CudaGraphSession::~CudaGraphSession() = default;
+
+std::unique_ptr<CudaGraphSession> CudaGraphSession::try_create() {
+    fb::VmmSpace::CaptureSensitiveClaim claim;
+    if (!claim) return {};
+    return std::unique_ptr<CudaGraphSession>(new CudaGraphSession());
+}
 
 void CudaGraphSession::settle_retirement() noexcept {
+    Impl::settle();
     fb::FbCudaAllocator::instance().settle_after_capture();
     CaptureStream::settle();
 }
@@ -216,11 +320,12 @@ std::shared_ptr<void> CudaGraphSession::stream_lifetime() const { return impl_->
 void CudaGraphSession::with_pool_warmup(const std::function<void()>& forward) {
     auto& state = *impl_;
     state.check_stream();
-    if (state.attempted || state.base_pool_owned || state.closed)
+    if (state.attempted || state.pool_prepared || state.closed)
         throw std::logic_error("capture pool warmup is single-use");
     auto& allocator = fb::FbCudaAllocator::instance();
     allocator.createOrIncrefPool(state.device, state.pool, nullptr);
     state.base_pool_owned = true;
+    state.pool_prepared = true;
     try {
         allocator.retain_pool_resource(state.device, state.pool, state.stream_owner);
         allocator.record_pool_use(state.device, state.pool, state.stream.stream());
@@ -237,22 +342,27 @@ void CudaGraphSession::with_pool_warmup(const std::function<void()>& forward) {
         // life of the DiT on the very first attempt. The feature could never
         // succeed through its one call site.
         state.base_pool_owned = false;
+        state.warmed = true;
     } catch (...) {
         state.close();
         throw;
     }
 }
 
-void CudaGraphSession::capture_begin() {
+bool CudaGraphSession::warmed() const noexcept { return impl_->warmed; }
+
+bool CudaGraphSession::try_capture_begin() {
     auto& state = *impl_;
     state.check_stream();
     if (state.attempted || state.closed)
         throw std::logic_error("capture session is single-use");
     state.barrier = std::make_unique<fb::VmmSpace::CaptureBarrier>();
+    if (!*state.barrier) { state.barrier.reset(); return false; }
     state.attempted = true;
     try {
         state.graph.capture_begin(state.pool);
         state.begin_completed = true;
+        state.pool_prepared = true;
         if (state.base_pool_owned) {
             fb::FbCudaAllocator::instance().releasePool(state.device, state.pool);
             state.base_pool_owned = false;
@@ -261,6 +371,7 @@ void CudaGraphSession::capture_begin() {
         state.close();
         throw;
     }
+    return true;
 }
 
 void CudaGraphSession::capture_end() {

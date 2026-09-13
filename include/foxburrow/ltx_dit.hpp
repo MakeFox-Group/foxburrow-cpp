@@ -298,11 +298,10 @@ public:
     // CUDA-graph-accelerated wrapper around forward_av for the RESIDENT path.
     // Captures the 48-block loop once (per input shape) and replays it each
     // sampler step, collapsing thousands of per-step kernel launches into one
-    // replay. Self-verifying: the first replay is diffed against an eager run and
-    // the graph is permanently disabled on any mismatch or capture failure, so a
-    // bad capture degrades to eager, never to a broken video. Falls back to eager
-    // for the streaming path, on input-shape change, or when the env toggle
-    // FOXBURROW_LTX_CUDA_GRAPH is unset.
+    // replay. Both video and audio outputs are checked against the eager run.
+    // Native capture or verification errors fail their attempt; ordinary
+    // contention keeps the eager result and retries the warmed session later.
+    // Streaming and [ltx] cuda_graph=false select eager execution directly.
     std::pair<torch::Tensor, torch::Tensor>
     forward_av_graphed(const torch::Tensor& x, const torch::Tensor& ax,
                        const torch::Tensor& v_context, const torch::Tensor& a_context,
@@ -390,7 +389,6 @@ private:
     // ---- CUDA-graph capture state for forward_av_graphed (opt-in, self-verifying) ----
     std::unique_ptr<CudaGraphSession> graph_;
     bool graph_ready_    = false;        // captured AND verified against eager
-    bool graph_disabled_ = false;        // toggle off / capture threw / verify failed → eager forever
     std::vector<int64_t> graph_x_shape_; // shape the graph was captured for (re-capture on change)
     std::vector<int64_t> graph_ax_shape_;
     std::vector<int64_t> graph_ctx_shape_;   // text-context / RoPE shapes are ALSO part of the
@@ -430,8 +428,9 @@ private:
     torch::Tensor g_v_out_, g_a_out_;    // captured graph OUTPUTS — read (and copied out) after each replay
     void record_graph_io_use_();
     void clear_graph_storage_();
-    // One-time setup + capture; returns false if capture/verify failed (→ disabled).
-    bool ltx_graph_try_capture_(const torch::Tensor& x, const torch::Tensor& ax,
+    enum class GraphCaptureResult { Deferred, Ready };
+    // Retain warmup and static storage across temporary capture contention.
+    GraphCaptureResult ltx_graph_try_capture_(const torch::Tensor& x, const torch::Tensor& ax,
                                 const torch::Tensor& v_context, const torch::Tensor& a_context,
                                 double sigma, const torch::Tensor& pos, double frame_rate,
                                 int64_t cond_tokens, double cond_sigma,

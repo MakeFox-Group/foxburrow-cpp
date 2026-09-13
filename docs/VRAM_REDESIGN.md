@@ -257,6 +257,38 @@ capacity resolution and bake peaks, and complete GPU allocation consumption.
 The local service was observed inactive/dead, Restart=no, NRestarts=0 after the
 preceding source batch; no service restart, build or workload occurred.
 
+Capture admission now checks and acquires the process gate without waiting.
+The two-second deadline, condition variable and throwing gate-entry path are
+removed. Allocator capture marks require the session's prior admission and only
+balance nested ownership. Stream/session creation reports current contention
+before creating CUDA resources. LTX keeps its eager result and retains the same
+warmed session and static I/O when capture is temporarily unavailable; later
+steps retry admission without repeating the three warmup forwards. Pending
+sessions use the same geometry, dtype and device checks as completed graphs.
+Conditioning and position buffers live on the capture device and are refreshed
+before capture/replay. Both video and audio graph outputs are checked against
+the eager reference. Actual capture and verification failures now surface on
+their attempt instead of permanently disabling graphs and reporting success.
+
+Graph retirement owns the whole session when another capture prevents cleanup.
+Warmed pools are tracked even before capture_begin, fixing the abandoned-warmup
+reference leak. Cleanup switches to the owning device/stream, checks graph and
+executable handle destruction, and quarantines the session and retained pool
+ownership on uncertain release. Such failure marks the arena/device unusable.
+Routing and nested capture marks can be balanced without releasing pool storage;
+pool-reference cleanup stops if it cannot demonstrate progress. The periodic
+reaper dispatches graph retirement on an owned task, and shutdown joins it before
+the final retirement sweep. The replaced unconditional graph cleanup path is gone.
+
+This source batch is UNBUILT and UNTESTED. Capture contention no longer waits or
+permanently disables the optimization, but complete graph workspace/storage
+plans and allocation consumption remain unfinished. Pending graph preparation
+currently retains its storage while eager execution continues; it must consume
+the same authoritative stage/physical capacity as all other live work. Generic
+host loaders and transformed masters still need complete funded preparation,
+and unresolved host capacity must be arranged before allocating. None of these
+source changes establishes acceptance or fixes the failed-workload baseline.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a
@@ -297,9 +329,10 @@ CPU baking and the other model families still require complete peak plans.
 
 Host publication/retirement checkpoint: 88434b3. The following source batch
 replaces whole-file clean-load reservation and partial slab fallback as described
-above. Immediate host follow-up: replace capture deadline failure with coordinated
-admission, complete allocation ownership for generic readers and transformed
-masters, and resolve actual capacity before allocation. Host pinning and release
+above. Immediate follow-up: complete graph workspace/storage plans and allocation
+consumption, fund generic readers and transformed host masters, and resolve
+actual capacity before allocation. Capture deadline failure is replaced by
+nonblocking admission and eager progress with retained preparation. Host pinning and release
 now use capture-sensitive admission and retained deferred ownership. Source-buffer leases and managed
 cross-pool attribution are implemented in the subsequent source batch above. Storage leases now make component
 failure ownership explicit; do not replace them with checkpoint-scoped refunds.

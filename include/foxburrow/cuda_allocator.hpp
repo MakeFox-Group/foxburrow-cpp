@@ -181,13 +181,17 @@ public:
         const std::unordered_set<void*>& expected_live_allocations) override;
     // Session cleanup runs after stream capture has ended and the graph has
     // reset. A retained warmup reference belongs to the caller, if present.
-    void abort_capture(c10::DeviceIndex device, c10::MempoolId_t id,
+    bool abort_capture(c10::DeviceIndex device, c10::MempoolId_t id,
                        int retained_references = 0,
                        bool native_capture_marked = false) noexcept;
     void record_pool_use(c10::DeviceIndex device, c10::MempoolId_t id,
                          cudaStream_t stream);
-    void close_capture_routing(c10::DeviceIndex device, c10::MempoolId_t id,
+    bool close_capture_routing(c10::DeviceIndex device, c10::MempoolId_t id,
                                bool native_scope_may_be_open = false) noexcept;
+    // Balance capture marks without releasing any pool storage. Used when a
+    // failed driver cleanup must quarantine the graph and its allocation owners.
+    bool close_capture_marks(c10::DeviceIndex device, c10::MempoolId_t id,
+                             bool native_capture_marked = false) noexcept;
     void retain_pool_resource(c10::DeviceIndex device, c10::MempoolId_t id,
                               std::shared_ptr<void> resource);
     void retain_allocation_resource(void* ptr, std::shared_ptr<void> resource);

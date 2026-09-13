@@ -54,12 +54,11 @@ void set_fence_sweep_hook(void (*fn)(int)) noexcept {
 std::atomic<int>        VmmSpace::g_capture_gate{0};
 std::atomic<int>        VmmSpace::g_cumem_active{0};
 std::mutex              VmmSpace::g_capture_mu;
-std::condition_variable VmmSpace::g_capture_cv;
 
 namespace {
 // The thread that raised the capture gate: an allocation needing a commit on
-// THIS thread must fail cleanly (it cannot wait for itself to end capture);
-// any other thread waits, bounded.
+// THIS thread cannot wait for itself to end capture. Other threads use
+// nonblocking capture-sensitive admission and retain denied resource owners.
 std::atomic<std::thread::id> g_capture_owner{};
 
 constexpr std::size_t kAlignVmm = 512;   // matches the arena's kAlign
@@ -1977,32 +1976,26 @@ void VmmSpace::CaptureSensitiveClaim::release() noexcept {
     if (--capture_sensitive_depth == 0) {
         assert(capture_sensitive_active > 0);
         --capture_sensitive_active;
-        g_capture_cv.notify_all();
     }
 }
 
-void VmmSpace::capture_gate_enter() {
-    std::unique_lock lk(g_capture_mu);
+bool VmmSpace::try_capture_gate_enter() noexcept {
+    std::lock_guard lock(g_capture_mu);
     const auto owner = std::this_thread::get_id();
     if (g_capture_owner.load(std::memory_order_relaxed) == owner) {
         g_capture_gate.fetch_add(1, std::memory_order_release);
-        return;
+        return true;
     }
-    if (capture_sensitive_depth != 0)
-        throw std::logic_error("capture cannot begin inside a driver/event batch");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    if (!g_capture_cv.wait_until(lk, deadline, [] {
-            return g_capture_gate.load(std::memory_order_relaxed) == 0;
-        }))
-        throw std::runtime_error("capture barrier timed out waiting for another capture");
+    if (capture_sensitive_depth != 0 || capture_sensitive_active != 0 ||
+        g_capture_gate.load(std::memory_order_relaxed) != 0)
+        return false;
     g_capture_owner.store(owner, std::memory_order_release);
     g_capture_gate.store(1, std::memory_order_release);
-    if (!g_capture_cv.wait_until(lk, deadline, [] { return capture_sensitive_active == 0; })) {
-        g_capture_owner.store(std::thread::id{}, std::memory_order_release);
-        g_capture_gate.store(0, std::memory_order_release);
-        g_capture_cv.notify_all();
-        throw std::runtime_error("capture barrier timed out draining driver/event batches");
-    }
+    return true;
+}
+
+bool VmmSpace::capture_gate_owned() noexcept {
+    return g_capture_owner.load(std::memory_order_acquire) == std::this_thread::get_id();
 }
 
 void VmmSpace::capture_gate_exit() noexcept {
@@ -2011,7 +2004,6 @@ void VmmSpace::capture_gate_exit() noexcept {
     assert(g_capture_gate.load(std::memory_order_relaxed) > 0);
     if (g_capture_gate.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         g_capture_owner.store(std::thread::id{}, std::memory_order_release);
-        g_capture_cv.notify_all();
     }
 }
 

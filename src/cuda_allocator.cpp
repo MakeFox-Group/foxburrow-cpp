@@ -1194,9 +1194,13 @@ void FbCudaAllocator::endAllocateToPool(c10::DeviceIndex device, c10::MempoolId_
 
 void FbCudaAllocator::markCaptureBegin(c10::DeviceIndex device) {
     TORCH_CHECK(device >= 0 && device < kMaxDevices, "fb: invalid capture device");
+    // The session owns admission before LibTorch enters CUDA capture. This
+    // callback only balances its nested allocator mark; it cannot wait or
+    // independently start capture after native CUDA work has already begun.
+    TORCH_CHECK(VmmSpace::capture_gate_owned(), "fb: capture requires session admission");
     capture_records.push_back(CaptureRecord{device, current_thread_pool(device), false, false});
     auto& record = capture_records.back();
-    VmmSpace::capture_gate_enter();
+    TORCH_CHECK(VmmSpace::try_capture_gate_enter(), "fb: lost owned capture admission");
     record.gate = true;
     if (fallback_ != nullptr) {
         fallback_->markCaptureBegin(device);
@@ -1450,51 +1454,65 @@ void FbCudaAllocator::settle_after_capture() noexcept {
     settle_stock_pool_resources_();
 }
 
-void FbCudaAllocator::close_capture_routing(c10::DeviceIndex device,
+bool FbCudaAllocator::close_capture_routing(c10::DeviceIndex device,
                                             c10::MempoolId_t id,
                                             bool native_scope_may_be_open) noexcept {
-    if (device < 0 || device >= kMaxDevices) return;
+    if (device < 0 || device >= kMaxDevices) return false;
     try {
         const bool owns = g_mode == AllocatorMode::Own && arena(device) != nullptr;
         while (close_pool_window(device, id))
             if (!owns && fallback_ != nullptr) fallback_->endAllocateToPool(device, id);
         if (native_scope_may_be_open && g_mode == AllocatorMode::Off && fallback_ != nullptr) {
-            try { fallback_->endAllocateToPool(device, id); } catch (...) {}
+            try { fallback_->endAllocateToPool(device, id); }
+            catch (const c10::Error& error) {
+                if (std::string(error.what()).find("not currently recording to mempool_id") == std::string::npos)
+                    return false;
+            }
         }
-    } catch (const std::exception& error) {
-        spdlog::error("[fb-alloc] capture routing cleanup failed: {}", error.what());
-    } catch (...) {
-        spdlog::error("[fb-alloc] capture routing cleanup failed");
-    }
+        return true;
+    } catch (...) { return false; }
 }
 
-void FbCudaAllocator::abort_capture(c10::DeviceIndex device, c10::MempoolId_t id,
+bool FbCudaAllocator::close_capture_marks(c10::DeviceIndex device, c10::MempoolId_t id,
+                                          bool native_capture_marked) noexcept {
+    bool success = true;
+    for (auto it = capture_records.begin(); it != capture_records.end();) {
+        if (it->device != device || it->pool != id) { ++it; continue; }
+        if (it->stock && fallback_ != nullptr) {
+            try { fallback_->markCaptureEnd(device); }
+            catch (...) { success = false; }
+        }
+        if (it->gate) VmmSpace::capture_gate_exit();
+        it = capture_records.erase(it);
+    }
+    if (native_capture_marked && g_mode == AllocatorMode::Off && fallback_ != nullptr) {
+        try { fallback_->markCaptureEnd(device); }
+        catch (...) { success = false; }
+    }
+    return success;
+}
+
+bool FbCudaAllocator::abort_capture(c10::DeviceIndex device, c10::MempoolId_t id,
                                     int retained_references,
                                     bool native_capture_marked) noexcept {
-    if (device < 0 || device >= kMaxDevices || id == c10::MempoolId_t{}) return;
+    if (device < 0 || device >= kMaxDevices || id == c10::MempoolId_t{}) return false;
+    const bool routing_closed = close_capture_routing(device, id);
+    const bool marks_closed = close_capture_marks(device, id, native_capture_marked);
+    if (!routing_closed || !marks_closed) return false;
     try {
         const bool owns = g_mode == AllocatorMode::Own && arena(device) != nullptr;
-        close_capture_routing(device, id);
-        for (auto it = capture_records.begin(); it != capture_records.end();) {
-            if (it->device != device || it->pool != id) { ++it; continue; }
-            if (it->stock && fallback_ != nullptr) {
-                try { fallback_->markCaptureEnd(device); }
-                catch (...) { spdlog::error("[fb-alloc] capture cleanup could not balance stock state"); }
-            }
-            if (it->gate) VmmSpace::capture_gate_exit();
-            it = capture_records.erase(it);
-        }
-        if (native_capture_marked && g_mode == AllocatorMode::Off && fallback_ != nullptr)
-            fallback_->markCaptureEnd(device);
         const int keep = std::max(retained_references, 0);
-        while (getPoolUseCount(device, id) > keep) releasePool(device, id);
+        auto count = getPoolUseCount(device, id);
+        while (count > keep) {
+            releasePool(device, id);
+            const auto next = getPoolUseCount(device, id);
+            if (next >= count) return false;
+            count = next;
+        }
         if (owns) arena(device)->empty_pool_cache(id);
         else request_stock_empty_(id);
-    } catch (const std::exception& error) {
-        spdlog::error("[fb-alloc] capture pool cleanup failed: {}", error.what());
-    } catch (...) {
-        spdlog::error("[fb-alloc] capture pool cleanup failed");
-    }
+        return true;
+    } catch (...) { return false; }
 }
 
 // ---------------------------------------------------------------------------

@@ -62,8 +62,7 @@ struct PooledStage {
     std::shared_ptr<Stage> stage;
     JobId             job_id;
     ComponentGroupKey cg;
-    int               pinned_gpu     = -1;   // home GPU (latent-locality); -1 = any
-    std::uint64_t     enqueued_epoch = 0;
+        std::uint64_t     enqueued_epoch = 0;
     std::chrono::steady_clock::time_point enqueued_at{};  // admit wall-clock, for the staleness reaper
     ClaimStatus       status         = ClaimStatus::Pooled;
     int               claimed_gpu    = -1;   // set on Claimed — for idempotent replay
@@ -85,16 +84,15 @@ struct StalePoolReport {
 
 class ReadyPool {
 public:
-    void admit(std::shared_ptr<Stage> denoise_stage, JobId job_id,
-               ComponentGroupKey cg, int pinned_gpu) {
+    void admit(std::shared_ptr<Stage> stage, JobId job_id,
+               ComponentGroupKey cg) {
         std::lock_guard<std::mutex> lk(mu_);
-        const StageId sid = denoise_stage->id();
+        const StageId sid = stage->id();
         if (by_stage_.count(sid)) return;   // idempotent admit
         PooledStage ps;
-        ps.stage          = std::move(denoise_stage);
+        ps.stage          = std::move(stage);
         ps.job_id         = std::move(job_id);
         ps.cg             = cg;
-        ps.pinned_gpu     = pinned_gpu;
         ps.enqueued_epoch = ++epoch_seq_;
         ps.enqueued_at    = std::chrono::steady_clock::now();
         by_group_[cg].push_back(sid);
@@ -109,7 +107,7 @@ public:
         auto it = by_stage_.find(sid);
         if (it == by_stage_.end()) return false;
         auto& ps = it->second;
-        if (ps.status == ClaimStatus::Withdrawn) return false;
+        if (ps.status == ClaimStatus::Withdrawn || attempt_epoch != ps.enqueued_epoch) return false;
         if (ps.status == ClaimStatus::Claimed)
             return ps.claimed_gpu == gpu_index && ps.claim_epoch == attempt_epoch;
         ps.status      = ClaimStatus::Claimed;

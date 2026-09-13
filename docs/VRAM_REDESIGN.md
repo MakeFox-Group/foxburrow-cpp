@@ -12,6 +12,24 @@ paths. The fourth complete mixed run remains the baseline: 60/278 passed,
 Keep Restart=no and loopback isolation. Remote hosts remain read-only.
 Current owner instructions in REQUIREMENTS.md supersede older plans below.
 
+## Stage-dispatch replacement in progress
+
+The current source removes whole-DAG home-card acceptance, whole-job exclusive
+holds, the co-residency refusal loop, separate tail dispatch, and the scheduler's
+duplicate committed-family byte gate. All ready GPU stages now enter one pool;
+CPU preparation remains separately bounded. A physical-card stage claim is
+installed before inbox publication and retained through runner completion.
+ReadyPool now checks the enqueue epoch before accepting a claim.
+
+This checkpoint is deliberately UNBUILT and UNTESTED. It is not the completed
+redesign and must not be started. The old runner Job variant, direct tag path,
+video-state advertisement, and shadow reservation gate still require removal or
+migration. Stage cost declarations still contain guessed constants; the new
+claim envelope does not make those declarations accurate. Exact execution-plan
+selection, allocation consumption of claims, persistent intermediate ownership,
+and external library storage remain required before workload validation.
+No additional tests or build cycles have run.
+
 ## Verified evidence
 
 Production queue_stages records for jobs 32287446, 32287508, and 32287513 were

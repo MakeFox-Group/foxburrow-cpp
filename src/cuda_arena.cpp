@@ -3819,8 +3819,7 @@ std::size_t Arena::weights_live() const noexcept {
 std::size_t Arena::free_middle() const noexcept {
     if (!carved()) return 0;
     // Debug-log use only (section 4): the budget minus committed-live.
-    const VmmSpace::Stats st = space_.stats();
-    return st.budget > st.va_live ? st.budget - st.va_live : 0;
+    return space_.stats().available_bytes();
 }
 
 std::size_t Arena::admissible_from(const VmmSpace::Stats& st) const noexcept {
@@ -3916,8 +3915,7 @@ std::size_t Arena::scratch_capacity() const noexcept {
 
 std::size_t Arena::headroom_bytes() const noexcept {
     if (!carved()) return 0;
-    const VmmSpace::Stats st = space_.stats();
-    return st.budget > st.va_live ? st.budget - st.va_live : 0;
+    return space_.stats().available_bytes();
 }
 
 std::vector<Arena::SlotInfo> Arena::slot_inventory() const {

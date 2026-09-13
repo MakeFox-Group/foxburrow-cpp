@@ -251,6 +251,25 @@ void GpuRunner::loop() {
             // is guaranteed >= 1 here — the clamp-at-0 in bump_pending can never mask this -1.
             lane_.bump_pending(-1);
         }
+        // Hold the claim through every success, failure, cancellation and
+        // retry exit. A failed completion keeps it charged on the offline card.
+        struct ClaimCompletion {
+            Lane& lane;
+            std::string stage;
+            ~ClaimCompletion() noexcept {
+                if (stage.empty()) return;
+                try {
+                    lane.stream().synchronize();
+                    lane.card().release_stage_claim(stage);
+                } catch (...) {
+                    if (auto* arena = lane.card().arena()) arena->mark_completion_failed();
+                    foxburrow::poison_device(lane.card().cuda_index());
+                    try { lane.card().go_offline("stage claim completion failed"); } catch (...) {}
+                }
+            }
+        } claim_completion{lane_, {}};
+        if (auto* stage = std::get_if<std::shared_ptr<Stage>>(&w); stage && *stage)
+            claim_completion.stage = (*stage)->id();
         lane_.set_busy();
         foxburrow::StageCtx stage_ctx_storage;   // R2: outlives the block below
         // Record the checkpoint this unit of work is on so the status frame can

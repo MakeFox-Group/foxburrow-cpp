@@ -2927,7 +2927,7 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap,
             // self-capped at ~half its cards while the fleet queue backed
             // up 47 deep.
             if (subtract_running) {
-                const std::size_t running = card.family_job_count(fam_key);
+                const std::size_t running = card.family_active_jobs(fam_key);
                 allowed = (running >= allowed) ? 0 : allowed - running;
             }
 
@@ -2942,7 +2942,7 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap,
                     if (subtract_running) {
                         std::size_t vrunning = 0;
                         for (const ModelFamily vf : kVideoFamilies)
-                            vrunning += card.family_job_count(
+                            vrunning += card.family_active_jobs(
                                 std::string(family_to_string(vf)));
                         const std::size_t vfree =
                             (vrunning >= static_cast<std::size_t>(glim))
@@ -3052,7 +3052,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
     for (const auto& [dev, wcount] : workers_on_dev) {
         auto& card = Gpus::instance().card(dev);
         // ACCEPT-GATED REVEAL: one opening iff the card has an idle worker.
-        const std::size_t committed_n = card.committed_jobs().size();
+        const std::size_t committed_n = card.active_stage_jobs().size();
         if (committed_n >= wcount) continue;
         dev_lanes[dev] = {wcount, wcount - committed_n};
 
@@ -3068,7 +3068,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             const std::size_t ceil = foxburrow::planner_discounted_ceiling(dev);
             std::set<std::string> distinct;
             std::size_t used = 0;
-            for (const auto& [f, m] : card.committed_slots()) {
+            for (const auto& [f, m] : card.active_stage_models()) {
                 const std::string key = m.empty() ? f : m;
                 if (distinct.insert(key).second) {
                     used += foxburrow::planner_family_working_set(dev, f.c_str());
@@ -3121,7 +3121,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
             // Per-type cap not exhausted.
             const int lim = card.max_parallel_for(fam_key);
             if (lim == 0) continue;                                  // disabled here
-            if (lim > 0 && card.family_job_count(fam_key) >= static_cast<std::size_t>(lim))
+            if (lim > 0 && card.family_active_jobs(fam_key) >= static_cast<std::size_t>(lim))
                 continue;
             // Video GROUP cap: one video job per card across engines.
             const auto famv = family_from_string(fam_key);
@@ -3135,7 +3135,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
                 if (glim >= 0) {
                     std::size_t vrunning = 0;
                     for (const ModelFamily vf : kVideoFamilies)
-                        vrunning += card.family_job_count(std::string(family_to_string(vf)));
+                        vrunning += card.family_active_jobs(std::string(family_to_string(vf)));
                     if (vrunning >= static_cast<std::size_t>(glim)) continue;
                 }
             }
@@ -3171,7 +3171,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         std::size_t committed_total = 0;
         for (const auto& [dev, wc] : workers_on_dev) {
             (void)wc;
-            committed_total += Gpus::instance().card(dev).committed_jobs().size();
+            committed_total += Gpus::instance().card(dev).active_stage_jobs().size();
         }
         const std::size_t in_flight =
             foxburrow::WorkQueue::instance().main_lane_in_flight();
@@ -3210,7 +3210,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
         auto family_cap_ok = [](Gpu& card, const std::string& fam) -> bool {
             const int lim = card.max_parallel_for(fam);
             if (lim == 0) return false;
-            if (lim > 0 && card.family_job_count(fam) >= static_cast<std::size_t>(lim))
+            if (lim > 0 && card.family_active_jobs(fam) >= static_cast<std::size_t>(lim))
                 return false;
             const auto famv = family_from_string(fam);
             if (family_is_video(famv)) {
@@ -3218,7 +3218,7 @@ std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
                 if (glim >= 0) {
                     std::size_t vr = 0;
                     for (const ModelFamily vf : kVideoFamilies)
-                        vr += card.family_job_count(std::string(family_to_string(vf)));
+                        vr += card.family_active_jobs(std::string(family_to_string(vf)));
                     if (vr >= static_cast<std::size_t>(glim)) return false;
                 }
             }
@@ -3354,14 +3354,7 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
     if (auto* drv = foxburrow::scheduler_driver_instance()) {
         // Imminent demand: stages with prep done, waiting for a card.
         const std::size_t waiting = drv->ready_pool().size();
-        // PLUS jobs parked in host limbo. Their card was deliberately released
-        // and now reads IDLE, so it is counted in `n` above — but it is NOT
-        // capacity for new work, it is a job mid-pipeline that happens to hold
-        // no card this instant. Without this a parked job NET-ADDED a slot
-        // (idle card +1, its pooled stage -1) and the bot filled it: three video
-        // jobs landed on a burrow with one video pipeline, and one OOM'd.
-        const std::size_t limbo = drv->limbo_count();
-        const std::size_t demand = waiting + limbo;
+        const std::size_t demand = waiting;
         n = (demand >= n) ? 0 : (n - demand);
     }
     return n;

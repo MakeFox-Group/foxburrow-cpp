@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <set>
 #include <string>
 #include <vector>
 #include <unistd.h>   // ::getpid() for the NVML self-usage lookup
@@ -1235,47 +1236,121 @@ bool Gpu::model_pinned(TenantId t) const {
     return residency_of(device().index()).is_pinned(t);
 }
 
-bool Gpu::commit_job(const std::string& job, std::size_t bytes,
-                     const std::string& family, const std::string& model) {
-    if (job.empty()) return false;
-    std::lock_guard lk(commit_mu_);
-    // ASSIGN, never accumulate. A job that is re-admitted (requeue after an
-    // OOM, a mobile stage bringing it back, or take_card's re-commit moving
-    // its charge to the card it actually runs on — see recommit_on_take_)
-    // would otherwise stack a second full commitment on top of its first and
-    // permanently shrink the card's admissible budget for process life.
-    // Callers: accept (co_resident_admit) and take_card; promote() and the
-    // terminal sweeps release.
-    commits_[job] = JobCommit{bytes, family, model};
+std::size_t Gpu::claimed_bytes_locked() const {
+    std::size_t total = 0;
+    std::map<std::string, std::size_t> shared;
+    for (const auto& [id, claim] : stage_claims_) {
+        std::size_t own_shared = 0;
+        for (const auto& [key, bytes] : claim.shared) {
+            own_shared += bytes;
+            shared[key] = std::max(shared[key], bytes);
+        }
+        total += claim.bytes - std::min(claim.bytes, own_shared);
+    }
+    for (const auto& [key, bytes] : shared) total += bytes;
+    return total;
+}
+
+bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::string& reason) {
+    if (power_status() != Power::Online) { reason = "card offline"; return false; }
+    StageClaim claim;
+    claim.job = stage.job_id();
+    claim.family = family;
+    claim.model = stage.model_ref().label;
+    claim.bytes = stage.expected_vram_cost(*this);
+    const auto keys = stage.keep_set(*this);
+    // Include representation bytes in the sharing identity. A payload alone
+    // describes contents, but cannot prove that two materializations alias.
+    for (const auto& row : residency_snapshot()) {
+        if (!row.payload.valid()) continue;
+        for (const auto& key : keys) {
+            if (!key.valid() || key.hash != row.payload) continue;
+            const auto identity = row.payload.digest.hex() + "/" + std::to_string(row.token);
+            claim.shared.emplace(identity, row.bytes);
+            break;
+        }
+    }
+    std::size_t shared_bytes = 0;
+    for (const auto& [key, bytes] : claim.shared) shared_bytes += bytes;
+    // A stage declaration cannot make already-known required weights vanish.
+    claim.bytes = std::max(claim.bytes, shared_bytes);
+    std::lock_guard lk(stage_claim_mu_);
+    if (stage_claims_.count(stage.id())) { reason = "stage already claimed"; return false; }
+    const auto group = family_group_key(family_from_string(family));
+    auto at_limit = [&](const std::string& type, bool grouped) {
+        auto limit = max_parallel_.find(type);
+        if (limit == max_parallel_.end() || limit->second < 0) return false;
+        std::set<std::string> jobs;
+        for (const auto& [id, held] : stage_claims_) {
+            const bool matches = grouped
+                ? family_group_key(family_from_string(held.family)) == type
+                : held.family == type;
+            if (matches) jobs.insert(held.job);
+        }
+        if (jobs.count(claim.job)) return false;
+        return jobs.size() >= static_cast<std::size_t>(limit->second);
+    };
+    if (at_limit(family, false) || (!group.empty() && at_limit(std::string(group), true))) {
+        reason = "configured parallelism limit";
+        return false;
+    }
+    stage_claims_.emplace(stage.id(), std::move(claim));
+    // This is a commitment envelope, not another physical allocation charge.
+    // The arena remains the owner of every mapped/pending physical byte.
+    const auto ceiling = arena() ? arena()->max_admissible_bytes() : arena_total_vram();
+    if (claimed_bytes_locked() > ceiling) {
+        stage_claims_.erase(stage.id());
+        reason = "active stages hold the execution budget";
+        return false;
+    }
     return true;
 }
 
-bool Gpu::model_committed(const std::string& model,
-                          std::string_view except_job) const {
-    if (model.empty()) return false;
-    std::lock_guard lk(commit_mu_);
-    for (const auto& [id, c] : commits_)
-        if (id != except_job && c.model == model) return true;
+bool Gpu::resize_stage_claim(const std::string& stage, std::size_t bytes) {
+    std::lock_guard lk(stage_claim_mu_);
+    auto it = stage_claims_.find(stage);
+    if (it == stage_claims_.end()) return false;
+    if (bytes <= it->second.bytes) return true;
+    const auto old = it->second.bytes;
+    it->second.bytes = bytes;
+    const auto ceiling = arena() ? arena()->max_admissible_bytes() : arena_total_vram();
+    if (claimed_bytes_locked() <= ceiling) return true;
+    it->second.bytes = old;
     return false;
 }
 
-bool Gpu::family_committed(const std::string& family,
-                           std::string_view except_job) const {
-    if (family.empty()) return false;
-    std::lock_guard lk(commit_mu_);
-    for (const auto& [id, c] : commits_)
-        if (id != except_job && c.family == family) return true;
-    return false;
+void Gpu::release_stage_claim(const std::string& stage) {
+    std::lock_guard lk(stage_claim_mu_);
+    stage_claims_.erase(stage);
 }
-
-std::size_t Gpu::family_job_count(const std::string& family,
-                                  std::string_view except_job) const {
-    if (family.empty()) return 0;
-    std::lock_guard lk(commit_mu_);
-    std::size_t n = 0;
-    for (const auto& [id, c] : commits_)
-        if (id != except_job && c.family == family) ++n;
-    return n;
+bool Gpu::stage_claimed(const std::string& stage) const {
+    std::lock_guard lk(stage_claim_mu_);
+    return stage_claims_.count(stage) != 0;
+}
+std::size_t Gpu::stage_claim_headroom() const {
+    std::lock_guard lk(stage_claim_mu_);
+    const auto ceiling = arena() ? arena()->max_admissible_bytes() : arena_total_vram();
+    const auto held = claimed_bytes_locked();
+    return ceiling - std::min(ceiling, held);
+}
+std::vector<std::string> Gpu::active_stage_jobs() const {
+    std::lock_guard lk(stage_claim_mu_);
+    std::set<std::string> jobs;
+    for (const auto& [id, claim] : stage_claims_) jobs.insert(claim.job);
+    return {jobs.begin(), jobs.end()};
+}
+std::vector<std::pair<std::string, std::string>> Gpu::active_stage_models() const {
+    std::lock_guard lk(stage_claim_mu_);
+    std::vector<std::pair<std::string, std::string>> models;
+    for (const auto& [id, claim] : stage_claims_) models.emplace_back(claim.family, claim.model);
+    return models;
+}
+std::size_t Gpu::family_active_jobs(const std::string& family) const {
+    std::lock_guard lk(stage_claim_mu_);
+    std::set<std::string> jobs;
+    for (const auto& [id, claim] : stage_claims_)
+        if (claim.family == family) jobs.insert(claim.job);
+    return jobs.size();
 }
 
 namespace {
@@ -1331,12 +1406,8 @@ bool Gpu::card_accepts_family(ModelFamily f) const noexcept {
     }
     return false;
 }
-bool Gpu::job_committed(const std::string& job) const {
-    std::lock_guard lk(commit_mu_);
-    return commits_.count(job) != 0;
-}
 void Gpu::set_max_parallel(std::map<std::string, int> caps) {
-    std::lock_guard lk(commit_mu_);
+    std::lock_guard lk(stage_claim_mu_);
     max_parallel_ = std::move(caps);
     for (const auto& [k, v] : max_parallel_) {
         spdlog::info("[cuda:{}] max_parallel {} = {}{}", cuda_index_, k, v,
@@ -1346,44 +1417,11 @@ void Gpu::set_max_parallel(std::map<std::string, int> caps) {
 
 int Gpu::max_parallel_for(const std::string& type) const {
     if (type.empty()) return -1;
-    std::lock_guard lk(commit_mu_);
+    std::lock_guard lk(stage_claim_mu_);
     auto it = max_parallel_.find(type);
     // NO ENTRY = UNCAPPED. The type inherits parallel_stages, which is what
     // makes "cap only ltx" leave bgremove free to use every lane.
     return it == max_parallel_.end() ? -1 : it->second;
-}
-
-void Gpu::release_job(const std::string& job) {
-    std::lock_guard lk(commit_mu_);
-    commits_.erase(job);
-}
-
-std::vector<std::string> Gpu::committed_jobs() const {
-    std::lock_guard lk(commit_mu_);
-    std::vector<std::string> out;
-    out.reserve(commits_.size());
-    for (const auto& [id, c] : commits_) { (void)c; out.push_back(id); }
-    return out;
-}
-
-std::vector<std::pair<std::string, std::string>> Gpu::committed_slots(
-    std::string_view except_job) const {
-    std::lock_guard lk(commit_mu_);
-    std::vector<std::pair<std::string, std::string>> out;
-    out.reserve(commits_.size());
-    for (const auto& [id, c] : commits_) {
-        if (!except_job.empty() && id == except_job) continue;
-        out.emplace_back(c.family, c.model);
-    }
-    return out;
-}
-
-std::size_t Gpu::committed_bytes(std::string_view except_job) const {
-    std::lock_guard lk(commit_mu_);
-    std::size_t n = 0;
-    for (const auto& [id, c] : commits_)
-        if (id != except_job) n += c.bytes;
-    return n;
 }
 
 bool Gpu::set_model_bytes(TenantId t, std::size_t bytes) {

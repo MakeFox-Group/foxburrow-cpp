@@ -53,6 +53,7 @@ class EventBus;
 // declaration taking `const std::vector<ContentKey>&` does not need it
 // complete — gpu.cpp includes the real definition.
 struct ContentKey;
+class Stage;
 // GpuLedger is GONE -- the last thing left of it was this forward declaration,
 // with no definition anywhere in the tree and no member holding one. Residency
 // is the arena's slot table plus the residency rows; there is no second record
@@ -201,79 +202,16 @@ public:
     // allocation can actually reach: the middle plus the weight side.
     std::size_t available_bytes()        const;
 
-    // ---- CO-RESIDENCY ADMISSION: whole-job commitments, per PHYSICAL card ----
-    //
-    // The gap this closes: with parallel_stages > 1 there are N runner lanes on
-    // ONE card, each accepting jobs independently, and every feasibility test
-    // asks only about residency RIGHT NOW. So four lanes could each admit a job
-    // whose peak working sets sum far past the card, because at accept time none
-    // of them had loaded anything yet. The collision then surfaces as an
-    // eviction storm -- each job evicting the others' components mid-flight --
-    // or an allocator OOM, neither of which is a placement decision.
-    //
-    // DagAcceptGate::install_pin documents a soft VRAM reservation ("filled by
-    // the sibling GpuLedger soft-mode integration"); ProvisionalPin has three
-    // members and none of them is one. This is that reservation, made real.
-    //
-    // A commitment is the job's PEAK stage cost, not the sum of its stages: the
-    // stages of one job run sequentially, so its high-water mark is
-    // max(expected_vram_cost) over them. Summing would refuse work that fits.
-    //
-    // Keyed by physical card because that is where the ledger lives -- all split
-    // lanes of a card share one Gpu, so a sibling lane's commitment is visible
-    // here by construction rather than by any cross-lane plumbing.
-    //
-    // Idempotent per job id: re-committing a job already holding a commitment
-    // REPLACES its figure rather than stacking, so a re-admission after a
-    // requeue cannot leak budget.
-    // `family` is the ModelFamily name this job belongs to (""=unknown). A
-    // family's SHARED components (LTX's Gemma + connectors + TAE, ~14 GiB) are
-    // resident once no matter how many of its jobs run, so the admission model
-    // must charge them ONCE per family present — not per job, and not never.
-    // Charging per job refuses work that fits; charging never is what let a
-    // 31.1 GiB card report "committed 18.9 GiB" with 0.5 GiB actually free.
-    // `family` drives the per-type max_parallel policy; `model` is the identity
-    // that decides SHARING. They are not the same question: two SDXL jobs are
-    // one family but two different checkpoints share NOTHING — each needs its
-    // own ~5 GiB UNet — while two jobs on the SAME checkpoint share one copy.
-    // Charging by family alone over-counts the second case and under-counts the
-    // first.
-    bool        commit_job(const std::string& job, std::size_t bytes,
-                           const std::string& family = {},
-                           const std::string& model = {});
-    void        release_job(const std::string& job);
-    // Every job id currently holding a commitment on this card.
-    //
-    // For RECONCILIATION, and that is a different discipline from the release
-    // calls above rather than a convenience on top of them. Releasing on each
-    // job's terminal transition is a bet that every path out of a job passes
-    // through a place that knows which card it was admitted on -- and the bet
-    // keeps losing, because a mobile stage moves the job and the workqueue reaps
-    // it on its own schedule. A commit whose job is gone from the queue is dead
-    // by definition, so the driver sweeps for that instead of trying to catch
-    // the moment it died. The counter becomes DERIVED from the queue rather than
-    // maintained alongside it, which is the same principle the arena applies to
-    // residency: one record, not two that must be kept in step.
-    [[nodiscard]] std::vector<std::string> committed_jobs() const;
-    // The (family, model) of every live commitment. The headroom gate dedups
-    // these by model to charge one working set per DISTINCT pin (two jobs on
-    // one checkpoint share a UNet; two checkpoints do not) — the concurrency
-    // accounting the book cannot give at admit time, because a just-committed
-    // job has not reached its granting stage yet, so book.granted_bytes()
-    // still reads zero for it and N jobs would otherwise race the gate.
-    // except_job: skip that job's own commitment — an admission gate
-    // re-evaluating a job already committed here must not charge the job
-    // against itself (its own row would land in `used` while `need`
-    // charges it again).
-    [[nodiscard]] std::vector<std::pair<std::string, std::string>>
-        committed_slots(std::string_view except_job = {}) const;
-    // Is any OTHER job of this family already holding the card? If so its shared
-    // working set is already paid for and must not be charged again.
-    [[nodiscard]] bool family_committed(const std::string& family,
-                                        std::string_view except_job = {}) const;
-    // How many OTHER jobs of this family hold the card right now.
-    [[nodiscard]] std::size_t family_job_count(const std::string& family,
-                                               std::string_view except_job = {}) const;
+    // Claims belong to stage attempts and survive job cancellation until the
+    // runner has established CUDA completion. All sibling lanes share this map.
+    bool try_claim_stage(const Stage& stage, const std::string& family, std::string& reason);
+    void release_stage_claim(const std::string& stage);
+    bool resize_stage_claim(const std::string& stage, std::size_t bytes);
+    [[nodiscard]] bool stage_claimed(const std::string& stage) const;
+    [[nodiscard]] std::size_t stage_claim_headroom() const;
+    [[nodiscard]] std::vector<std::string> active_stage_jobs() const;
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> active_stage_models() const;
+    [[nodiscard]] std::size_t family_active_jobs(const std::string& family) const;
 
     // mark_video_active() stamps the card the moment a video (h3/ltx) stage
     // touches it — an input to the warm/streamed bookkeeping. The dwell test
@@ -315,18 +253,6 @@ public:
     // asks THIS question and no other). Unknown family = small ops, always
     // admitted.
     [[nodiscard]] bool card_accepts_family(ModelFamily f) const noexcept;
-    // Whether this job already holds an accept-time commitment here — the
-    // card-state gate exempts stages of committed jobs so a DRAINING card can
-    // finish the in-flight work whose completion IS the drain.
-    [[nodiscard]] bool job_committed(const std::string& job) const;
-
-    // Is this exact MODEL already held by another job? Model identity includes
-    // the LoRA-stack signature, so a baked stack is a DIFFERENT model from the
-    // clean checkpoint (a fused UNet is its own ~5 GiB) while two clean jobs on
-    // one checkpoint genuinely share.
-    [[nodiscard]] bool model_committed(const std::string& model,
-                                       std::string_view except_job = {}) const;
-
     // ---- PER-JOB-TYPE PARALLELISM CAP ([GPU-...] max_parallel) -------------
     //
     // parallel_stages is the card's total lane count; this caps how many of
@@ -339,9 +265,6 @@ public:
     void set_max_parallel(std::map<std::string, int> caps);
     // 0 = this type is disabled here; <0 = uncapped (no entry).
     [[nodiscard]] int max_parallel_for(const std::string& type) const;
-    // Sum of live commitments, optionally excluding one job -- the caller's own,
-    // so a job re-asking about a card it already holds is not charged twice.
-    std::size_t committed_bytes(std::string_view except_job = {}) const;
     // Residency list for this card, warmth-ordered. ≡ the old
     // vram_registry_for(dev)->snapshot(); /vram and the placement scorer both
     // read it.
@@ -722,15 +645,17 @@ private:
     std::atomic<bool> last_video_streamed_{false};  // see note_video_streamed — a streamed DiT leaves nothing to hold the card for
     std::atomic<int>          video_state_{0};           // CardVideoState, CAS-transitioned
     std::atomic<std::int64_t> video_state_since_ms_{0};  // draining_ms() clock
-    // Accept-time whole-job commitments (see commit_job). Its own mutex: the
-    // admission path reads it while holding nothing else, and it must not
-    // serialise against the residency lock.
-    mutable std::mutex                             commit_mu_;
-    struct JobCommit { std::size_t bytes = 0; std::string family; std::string model; };
-    std::unordered_map<std::string, JobCommit>     commits_;
-    // Per-job-type lane caps (see set_max_parallel). Written once at startup,
-    // read under commit_mu_ alongside the commitments it is compared against.
-    std::map<std::string, int>                     max_parallel_;
+    mutable std::mutex stage_claim_mu_;
+    struct StageClaim {
+        std::string job, family, model;
+        std::size_t bytes = 0;
+        // Only exact resident payloads earn sharing credit. Unresolved and
+        // differently represented copies remain charged independently.
+        std::map<std::string, std::size_t> shared;
+    };
+    std::unordered_map<std::string, StageClaim> stage_claims_;
+    std::size_t claimed_bytes_locked() const;
+    std::map<std::string, int> max_parallel_;
     std::string         uuid_;
     std::string         name_;
     cudaDeviceProp      props_{};

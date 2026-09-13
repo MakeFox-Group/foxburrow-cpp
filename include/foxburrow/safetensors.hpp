@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/versioned_file_cache.hpp"
+#include "foxburrow/host_storage_claim.hpp"
 
 #include <torch/torch.h>
 
@@ -17,6 +18,8 @@
 
 namespace foxburrow {
 
+class HostWeightSlab;
+
 // A single tensor entry parsed from a safetensors file header.
 // Points into the owning SafetensorsFile's RAM-resident data buffer.
 struct TensorEntry {
@@ -32,13 +35,9 @@ struct TensorEntry {
 // buffer to the GPU; they never touch the file again.
 //
 // Thread-safety: const methods are safe to call concurrently after construction.
-// The buffer lives as long as the SafetensorsFile, so torch::Tensors
-// materialized from it must not outlive the file. To enforce, materialize()
-// returns a tensor whose deleter retains a shared_ptr<SafetensorsFile>.
-//
-// Must be constructed via SafetensorsFile::open() (factory) because shared_ptr
-// lifetime management requires non-public construction.
-class SafetensorsFile : public std::enable_shared_from_this<SafetensorsFile> {
+// Materialized tensors retain the source storage directly and may outlive the
+// parsed header. Construction uses the open factories for source validation.
+class SafetensorsFile {
 public:
     static std::shared_ptr<SafetensorsFile> open(
         const std::filesystem::path& path,
@@ -48,7 +47,8 @@ public:
     // selection reads no tensor data; an empty prefix selects every tensor.
     // Runs after full header/range validation, before any tensor storage is
     // allocated or read. The byte count is the compact selected source layout.
-    using BeforeRead = std::function<void(const SafetensorsFile&, std::size_t)>;
+    using BeforeRead = std::function<std::shared_ptr<HostStorageClaim>(
+        const SafetensorsFile&, std::size_t)>;
     static std::shared_ptr<SafetensorsFile> open_selected(
         const std::filesystem::path& path, const std::vector<std::string>& prefixes,
         std::optional<FileVersion> expected_version, const BeforeRead& before_read);
@@ -98,18 +98,6 @@ public:
     const torch::Tensor& materialize_ready(std::string_view key, c10::ScalarType dtype);
 
 
-    // Page-lock the whole mapping (cudaHostRegister) so materialize() returns a
-    // zero-copy view over PINNED host memory. That makes a subsequent
-    // cudaMemcpyAsync a real async DMA: a copy out of pageable memory is
-    // synchronous whatever non_blocking says, and routing it through the pinned
-    // staging ring instead costs an extra full host memcpy per upload. For a
-    // model that streams its weights every step -- LTX pulls ~14 GiB per
-    // denoise step -- that difference is the whole budget.
-    //
-    // Idempotent; returns false if registration fails (falls back to the
-    // pageable path). Call prefetch_data() first so the pages are resident.
-    bool pin_host();
-
     // Force all data-section bytes into RAM via one sequential read pass.
     // Default-open's MADV_WILLNEED is async (the kernel may or may not have
     // started prefetching by the time materialize_ready hits a tensor),
@@ -139,7 +127,7 @@ public:
     // materialize() hands back is already DMA-ready and a caller building a
     // host master can take the VIEW instead of copying -- which is the
     // difference between a peak host cost of one file and two.
-    bool host_pinned() const { return host_pinned_; }
+    bool host_pinned() const;
 
     // Optional __metadata__ JSON object if present (key/value strings).
     const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
@@ -170,24 +158,15 @@ private:
 
     std::size_t header_bytes_ = 0;
     std::size_t map_size_ = 0;          // whole-file size (header + data), for file_size()
-    bool host_registered_ = false;
 
     std::string debug_name_;
     std::filesystem::path source_path_;
     FileVersion source_version_{};
 
-    // THE data section: filled by one pread() pass in open(), owned here, freed
-    // in the destructor. Every TensorEntry::data points into it. Always set for
-    // a file with a non-empty data section.
-    void* resident_buffer_ = nullptr;
-    std::size_t resident_size_ = 0;
+    // The storage owner survives the file if any materialized view still reads
+    // it, retaining its allocation charge and checked-release responsibility.
+    std::shared_ptr<HostWeightSlab> resident_owner_;
     std::size_t data_bytes_read_ = 0;
-    // True when resident_buffer_ came from cudaHostAlloc, i.e. the data section
-    // is already page-locked and every upload out of it is a direct DMA. False
-    // only when page-locking was refused and we fell back to malloc. Decides
-    // how the buffer is freed, and tells capture_file_to_host whether it can
-    // hand out views instead of copies.
-    bool host_pinned_ = false;
 
     // NUMA node the host data was first-touched on (see home_node()).
     int home_node_ = -1;

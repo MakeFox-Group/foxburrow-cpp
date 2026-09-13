@@ -529,7 +529,7 @@ std::uint8_t* HostWeightSlab::take(std::size_t n) noexcept {
     for (;;) {
         if (cur > SIZE_MAX - (kSlabAlign - 1)) return nullptr;
         const std::size_t off = (cur + kSlabAlign - 1) & ~(kSlabAlign - 1);
-        if (off > cap_ || n > cap_ - off) return nullptr;   // exhausted -> pageable
+        if (off > cap_ || n > cap_ - off) return nullptr;   // declaration exhausted
         if (used_.compare_exchange_weak(cur, off + n,
                                         std::memory_order_relaxed,
                                         std::memory_order_relaxed))
@@ -571,10 +571,10 @@ bool Weights::reserve_storage(std::size_t bytes) noexcept try {
 }
 
 void Weights::for_each_host_alloc(
-    const std::function<void(const void*, std::size_t)>& visit) const {
+    const HostAllocationVisitor& visit) const {
     std::unordered_set<const void*> seen;
     for (const auto& slab : slabs_)
-        if (slab && seen.insert(slab.get()).second) visit(slab.get(), slab->capacity());
+        if (slab && seen.insert(slab.get()).second) visit(slab.get(), slab->capacity(), slab->accounting_owner());
     for (const auto& [key, tensor] : params_) {
         if (!tensor.defined() || !tensor.has_storage()) continue;
         const auto& storage = tensor.storage();
@@ -583,7 +583,7 @@ void Weights::for_each_host_alloc(
                 return slab && slab->contains(pointer);
             })) continue;
         const auto* identity = storage.unsafeGetStorageImpl();
-        if (seen.insert(identity).second) visit(identity, storage.nbytes());
+        if (seen.insert(identity).second) visit(identity, storage.nbytes(), nullptr);
     }
 }
 

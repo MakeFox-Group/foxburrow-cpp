@@ -29,7 +29,9 @@ std::size_t checked_host_sum(std::size_t a, std::size_t b) {
 // ---------------------------------------------------------------------------
 
 ModelPool::ModelPool(PoolId id, std::size_t size_bytes, bool forever)
-    : id_(std::move(id)), max_bytes_(size_bytes), forever_(forever) {}
+    : id_(std::move(id)), max_bytes_(size_bytes), forever_(forever),
+      ledger_(std::make_shared<HostLedger>()), mu_(ledger_->mu),
+      pending_(ledger_->pending), allocations_(ledger_->allocations) {}
 
 void ModelPool::set_on_evict(OnEvict cb) {
     std::lock_guard lk(mu_);
@@ -99,7 +101,8 @@ std::size_t ModelPool::resident_bytes_locked_() const {
     for (const auto& [k, e] : map_) {
         (void)k;
         if (!e.model) continue;
-        e.model->for_each_host_alloc([&](const void* p, std::size_t bytes) {
+        e.model->for_each_host_alloc([&](const void* p, std::size_t bytes, const void* owner) {
+            if (owner && owner != ledger_.get()) return;
             if (p && seen.insert(p).second) n = checked_host_sum(n, bytes);
         });
     }
@@ -111,12 +114,13 @@ std::size_t ModelPool::additional_bytes_locked_(const ModelBase& incoming) const
     for (const auto& [identity, bytes] : allocations_) seen.insert(identity);
     for (const auto& [key, entry] : map_) {
         if (!entry.model) continue;
-        entry.model->for_each_host_alloc([&](const void* p, std::size_t) {
+        entry.model->for_each_host_alloc([&](const void* p, std::size_t, const void*) {
             if (p) seen.insert(p);
         });
     }
     std::size_t bytes = 0;
-    incoming.for_each_host_alloc([&](const void* p, std::size_t n) {
+    incoming.for_each_host_alloc([&](const void* p, std::size_t n, const void* owner) {
+        if (owner && owner != ledger_.get()) return;
         if (p && seen.insert(p).second) bytes = checked_host_sum(bytes, n);
     });
     return bytes;
@@ -219,7 +223,7 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect) const {
     for (const auto& [k, e] : map_) {
         if (!e.model) continue;
         if (e.retiring || unevictable(k, e.model)) {
-            e.model->for_each_host_alloc([&](const void* p, std::size_t) {
+            e.model->for_each_host_alloc([&](const void* p, std::size_t, const void*) {
                 if (p) pinned.insert(p);
             });
         } else if (e.model->host_bytes() != 0) {   // a zero-byte entry frees nothing (evict_to_fit_ skips it too)
@@ -229,7 +233,8 @@ bool ModelPool::can_admit(std::size_t bytes, const Protect& protect) const {
     std::size_t evictable = 0;
     std::unordered_set<const void*> seen;
     for (const ModelBase* m : evictable_entries) {
-        m->for_each_host_alloc([&](const void* p, std::size_t b) {
+        m->for_each_host_alloc([&](const void* p, std::size_t b, const void* owner) {
+            if (owner && owner != ledger_.get()) return;
             if (p && !pinned.count(p) && seen.insert(p).second) evictable = checked_host_sum(evictable, b);
         });
     }
@@ -422,19 +427,20 @@ ModelPool::Retirement ModelPool::retire_locked_(
         std::unordered_set<const void*> retained;
         for (const auto& [other_key, other] : map_) {
             if (&other == &entry->second || !other.model) continue;
-            other.model->for_each_host_alloc([&](const void* p, std::size_t) {
+            other.model->for_each_host_alloc([&](const void* p, std::size_t, const void*) {
                 if (p) retained.insert(p);
             });
         }
         std::size_t bytes = 0;
-        model->for_each_host_alloc([&](const void* p, std::size_t n) {
+        model->for_each_host_alloc([&](const void* p, std::size_t n, const void* owner) {
+            if (owner && owner != ledger_.get()) return;
             if (!p || !retained.insert(p).second) return;
             if (const auto allocation = allocations_.find(p); allocation != allocations_.end())
                 bound_storage.emplace_back(p, allocation->second);
             else bytes = checked_host_sum(bytes, n);
         });
         const auto pending = checked_host_sum(pending_, bytes);
-        cleanup = HostReservation{this, bytes};
+        cleanup = HostReservation{ledger_, bytes};
         pending_ = pending;
         lru_.erase(entry->second.lru);
         map_.erase(entry);
@@ -523,43 +529,44 @@ ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes,
     // travels with it or the evict callback never learns the displacer.
     if (!forever_) evict_to_fit_(bytes, lk, incoming);
     pending_ = checked_host_sum(pending_, bytes);
-    return HostReservation{this, bytes};
+    return HostReservation{ledger_, bytes};
 }
 
 ModelPool::HostReservation::~HostReservation() {
-    if (!pool_) return;
-    std::lock_guard lk(pool_->mu_);
+    if (!ledger_) return;
+    auto ledger = ledger_;
+    std::lock_guard lk(ledger->mu);
     retire_locked_();
 }
 
 void ModelPool::HostReservation::bind(const void* identity) {
-    if (!identity || !pool_) throw std::logic_error("invalid host allocation claim binding");
-    std::lock_guard lock(pool_->mu_);
+    if (!identity || !ledger_) throw std::logic_error("invalid host allocation claim binding");
+    std::lock_guard lock(ledger_->mu);
     if (identity_) throw std::logic_error("host allocation claim is already bound");
-    if (!pool_->allocations_.emplace(identity, bytes_).second)
+    if (!ledger_->allocations.emplace(identity, bytes_).second)
         throw std::logic_error("host allocation identity is already charged");
-    assert(pool_->pending_ >= bytes_);
-    pool_->pending_ -= bytes_;
+    assert(ledger_->pending >= bytes_);
+    ledger_->pending -= bytes_;
     identity_ = identity;
 }
 
 void ModelPool::HostReservation::retire_locked_() noexcept {
-    if (!pool_) return;
+    if (!ledger_) return;
     if (identity_) {
-        const auto erased = pool_->allocations_.erase(identity_);
+        const auto erased = ledger_->allocations.erase(identity_);
         assert(erased == 1);
     } else {
-        assert(pool_->pending_ >= bytes_);
-        pool_->pending_ -= bytes_;
+        assert(ledger_->pending >= bytes_);
+        ledger_->pending -= bytes_;
     }
-    pool_ = nullptr;
+    ledger_.reset();
     bytes_ = 0;
     identity_ = nullptr;
 }
 
 ModelPool::HostReservation::HostReservation(HostReservation&& o) noexcept
-    : pool_(o.pool_), bytes_(o.bytes_), identity_(o.identity_) {
-    o.pool_  = nullptr;
+    : ledger_(o.ledger_), bytes_(o.bytes_), identity_(o.identity_) {
+    o.ledger_.reset();
     o.bytes_ = 0;
     o.identity_ = nullptr;
 }
@@ -569,14 +576,15 @@ ModelPool::HostReservation::operator=(HostReservation&& o) noexcept {
     if (this != &o) {
         // Release what we already hold first, or moving onto a live reservation
         // leaks its bytes into pending_ for the life of the process.
-        if (pool_) {
-            std::lock_guard lk(pool_->mu_);
+        if (ledger_) {
+            auto ledger = ledger_;
+            std::lock_guard lk(ledger->mu);
             retire_locked_();
         }
-        pool_    = o.pool_;
+        ledger_    = o.ledger_;
         bytes_   = o.bytes_;
         identity_ = o.identity_;
-        o.pool_  = nullptr;
+        o.ledger_.reset();
         o.bytes_ = 0;
         o.identity_ = nullptr;
     }
@@ -741,7 +749,7 @@ std::shared_ptr<HostStorageClaim> ModelPool::Preparation::storage(std::size_t by
     std::lock_guard lock(pool_.mu_);
     if (bytes > reservation_->bytes_)
         throw std::logic_error("host allocation exceeds the remaining preparation claim");
-    child->pool_ = reservation_->pool_;
+    child->ledger_ = reservation_->ledger_;
     child->bytes_ = bytes;
     reservation_->bytes_ -= bytes;
     return child;
@@ -753,7 +761,7 @@ void ModelPool::Preparation::protect(const std::vector<const void*>& allocation_
     std::lock_guard lock(pool_.mu_);
     for (const auto& [key, entry] : pool_.map_) {
         bool intersects = false;
-        entry.model->for_each_host_alloc([&](const void* identity, std::size_t) {
+        entry.model->for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
             if (selected.count(identity)) intersects = true;
         });
         if (intersects) protected_.push_back(entry.model);

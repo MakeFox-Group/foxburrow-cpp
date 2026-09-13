@@ -356,7 +356,7 @@ public:
     // Default: report nothing, so a master with no host bytes (VLM, HostOnly
     // without a bag) is correctly free.
     virtual void for_each_host_alloc(
-        const std::function<void(const void*, std::size_t)>&) const {}
+        const HostAllocationVisitor&) const {}
 
     // ---- Device residency ----
     // OWNING form of on(): the returned copy is taken under the model's own lock,
@@ -748,10 +748,9 @@ public:
     // the budget would have evicted late. Identity is not approximate; refcounts
     // sampled without a lock are.
     void for_each_host_alloc(
-        const std::function<void(const void*, std::size_t)>& fn) const override {
-        // Copy out, then call fn OUTSIDE master_mu_: the pool invokes this while
-        // holding its own lock, and taking ours underneath it in the other order
-        // elsewhere would be a lock-order inversion.
+        const HostAllocationVisitor& fn) const override {
+        // Snapshot the immutable host representation, then visit its actual
+        // allocations outside master_mu_. Storage identifies its funding ledger.
         if (const auto m = master()) m->for_each_host_alloc(fn);
     }
 

@@ -132,7 +132,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     std::vector<const void*> reused_allocations;
     for (std::size_t i = 0; i < component_count; ++i) {
         if (const auto ready = preparations[i]->ready())
-            ready->weights->for_each_host_alloc([&](const void* identity, std::size_t) {
+            ready->weights->for_each_host_alloc([&](const void* identity, std::size_t, const void*) {
                 reused_allocations.push_back(identity);
             });
     }
@@ -141,7 +141,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     std::size_t master_bytes = 0;
     ModelLoaderGate::Token disk_token;
     auto file = SafetensorsFile::open_selected(path, selected, identity.version,
-        [&](const SafetensorsFile& header, std::size_t source_bytes) {
+        [&](const SafetensorsFile& header, std::size_t source_bytes) -> std::shared_ptr<HostStorageClaim> {
             // Each tensor owns a padded slot. Summing aligned sizes bounds
             // every worker ordering with the same declared contiguous storage.
             for (const auto& key : header.keys()) {
@@ -169,7 +169,10 @@ SDXLCheckpoint load_sdxl_checkpoint(
             preparation.reserve(source_bytes + master_bytes);
             // Shared components were claimed before reservation and eviction.
             // No disk permit is held during eviction or component waits.
-            if (source_bytes != 0) disk_token = model_loader_gate().acquire();
+            if (source_bytes == 0) return {};
+            auto source_claim = preparation.storage(source_bytes);
+            disk_token = model_loader_gate().acquire();
+            return source_claim;
         });
     const auto t_open_end = clk::now();
     spdlog::info("sdxl_checkpoint[{}]:   stage1 open+parse  = {} ms ({} keys, {} MiB on disk)",
@@ -379,6 +382,9 @@ SDXLCheckpoint load_sdxl_checkpoint(
             o.bucket->insert(std::move(o.stripped), std::move(o.tensor));
         }
     }
+    // No worker retains a source view after conversion. Release the read
+    // allocation before publication or waiting for peer components.
+    file.reset();
     const auto t_materialise_end = clk::now();
     (void)component_t0;
 
@@ -449,9 +455,6 @@ SDXLCheckpoint load_sdxl_checkpoint(
         total_ms > 0 ? total_mib / (total_ms / 1000.0) : 0.0,
         out.v_pred, out.ztsnr);
 
-    // `file` drops here — fd closed, mmap freed, ready_ map destroyed.
-    // The tensors we moved into the Weights bags are self-owning, so
-    // they're unaffected.
     return out;
 }
 

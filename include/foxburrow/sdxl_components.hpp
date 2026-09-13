@@ -223,13 +223,13 @@ public:
         return ckpt_ ? ckpt_->bytes() : 0;
     }
 
-    // The four slices, by identity. A CLIP or UNet master carved out of this bag
-    // reports the SAME pointer, so the pool counts those bytes exactly once no
-    // matter how many entries hold them.
+    // Visit physical storage identities and their funding authority. Component
+    // and checkpoint entries can share allocations without duplicating charges,
+    // including when a baked checkpoint lives in another pool.
     void for_each_host_alloc(
-        const std::function<void(const void*, std::size_t)>& fn) const override {
+        const HostAllocationVisitor& fn) const override {
         auto* sd = dynamic_cast<const SDXLCheckpoint*>(ckpt_.get());
-        if (!sd) { if (ckpt_) fn(ckpt_.get(), ckpt_->bytes()); return; }
+        if (!sd) { if (ckpt_) fn(ckpt_.get(), ckpt_->bytes(), nullptr); return; }
         for (const auto* w : {&sd->unet, &sd->clip_l, &sd->clip_g, &sd->vae})
             if (*w) (*w)->for_each_host_alloc(fn);
     }

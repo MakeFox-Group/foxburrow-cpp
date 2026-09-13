@@ -55,8 +55,8 @@ public:
     // ---- host accounting: this IS the pool's charge for a LoRA ----------
     [[nodiscard]] std::size_t host_bytes() const noexcept override { return bag_->bytes(); }
     void for_each_host_alloc(
-        const std::function<void(const void*, std::size_t)>& fn) const override {
-        fn(bag_.get(), bag_->bytes());
+        const HostAllocationVisitor& fn) const override {
+        bag_->for_each_host_alloc(fn);
     }
     [[nodiscard]] std::string alloc_owner_name() const override { return "lora:" + label_; }
 

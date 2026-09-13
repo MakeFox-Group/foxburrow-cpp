@@ -216,6 +216,29 @@ workspace/peak sizing remains incomplete. Existing host admission can still
 proceed without resolving insufficient capacity; these layout/ownership changes
 do not prove that every accepted job fits. No build or workload ran.
 
+Managed host allocation records now carry their funding ledger through every
+pool visitor. A baked checkpoint in another pool can reuse a prepared allocation
+without charging it again or claiming its bytes as locally reclaimable. LoRA
+master visitation also uses actual storage identities. The allocation ledger and
+mutex are shared lifetime state, so surviving views and failed-release quarantine
+cannot access a destroyed ModelPool during shutdown.
+
+Safetensors source storage now uses the same owned slab allocator and checked
+release path. The selected-read declaration splits a source allocation lease
+before reading; views retain that storage directly rather than the parsed file.
+SDXL releases the source after conversion, before component publication or peer
+waits. The unused pin_host registration API, unchecked source-buffer frees,
+MemAvailable/fixed-margin eviction loop and unbounded allocation retry are
+removed. Generic full-file readers also use the storage owner, but their callers
+still need explicit pre-funded plans. Allocation failure is not a fit strategy;
+host capacity resolution and those remaining caller plans remain required.
+
+This continuation remains UNBUILT and UNTESTED. Capture-safe host allocation and
+release, allocation ownership for dynamically transformed/unconverted masters,
+complete CPU bake peaks, and the GPU commitment-to-span transaction remain
+unfinished. Pinned free failures retain their storage and charges; capture
+coordination must prevent avoidable failures before real acceptance resumes.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a
@@ -256,9 +279,10 @@ CPU baking and the other model families still require complete peak plans.
 
 Host publication/retirement checkpoint: 88434b3. The following source batch
 replaces whole-file clean-load reservation and partial slab fallback as described
-above. Immediate host follow-up: route source buffers through owned allocation
-leases, attribute a managed allocation to its funding pool when shared across
-pools, and integrate capture-safe release. Storage leases now make component
+above. Immediate host follow-up: integrate capture-safe host allocation/release,
+complete allocation ownership for generic readers and transformed masters, and
+resolve actual capacity before allocation. Source-buffer leases and managed
+cross-pool attribution are implemented in the subsequent source batch above. Storage leases now make component
 failure ownership explicit; do not replace them with checkpoint-scoped refunds.
 
 Dispatcher::prepare_pipeline_for_generate still resolves registry entries,

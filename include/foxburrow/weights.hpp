@@ -35,7 +35,11 @@ public:
 
     std::uint8_t* take(std::size_t n) noexcept;
     [[nodiscard]] std::size_t capacity() const noexcept { return cap_; }
+    [[nodiscard]] std::uint8_t* data() const noexcept { return p_; }
     [[nodiscard]] bool pinned() const noexcept { return pinned_; }
+    [[nodiscard]] const void* accounting_owner() const noexcept {
+        return lifetime_ ? lifetime_->accounting_owner() : nullptr;
+    }
     [[nodiscard]] bool contains(const void* pointer) const noexcept;
     [[nodiscard]] std::size_t used() const noexcept {
         return used_.load(std::memory_order_relaxed);
@@ -154,7 +158,7 @@ public:
 
     // Actual allocations, including slab padding and shared external storages.
     // Pool accounting uses these identities rather than this bag's logical bytes.
-    void for_each_host_alloc(const std::function<void(const void*, std::size_t)>&) const;
+    void for_each_host_alloc(const HostAllocationVisitor&) const;
 
     // Page-locked bytes this master actually holds (0 when it went pageable),
     // and how many pinned slabs carry them.

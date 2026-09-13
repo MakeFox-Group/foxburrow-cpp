@@ -4,7 +4,7 @@
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] cold-read threads/granularity
 
 #include "foxburrow/dtype.hpp"
-#include "foxburrow/model_cache.hpp"   // emergency_release when RAM is gone
+#include "foxburrow/weights.hpp"   // checked host storage ownership
 #include "foxburrow/numa.hpp"
 
 #include <fcntl.h>
@@ -12,7 +12,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <cuda_runtime.h>
 
 #include <chrono>
 #include <spdlog/spdlog.h>
@@ -37,8 +36,8 @@ namespace foxburrow {
 // A SafetensorsFile is a RAM-resident copy of a file's data section, not a
 // view of the file. open() reads everything into a buffer this object owns and
 // closes the descriptor before returning; no fd and no mmap survive it. H2D
-// copies run out of that buffer through the PinnedStagingRing (or, after
-// pin_host(), straight from it).
+// copies use the pinned source directly or pass pageable storage through the
+// PinnedStagingRing.
 
 namespace {
 
@@ -421,136 +420,21 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
         ranges.push_back({0, 0, data_section_bytes});
     }
 
-    if (read_data && before_read) before_read(*self, storage_bytes);
-
+    storage_bytes = HostWeightSlab::aligned_bytes(storage_bytes);
+    auto claim = read_data && before_read ? before_read(*self, storage_bytes) : nullptr;
     if (storage_bytes > 0 && read_data) {
-        // IF THIS ALLOCATION FAILS, THE BURROW IS NOT A BURROW. A model it was
-        // just handed cannot be loaded, and there is no fallback that makes that
-        // acceptable: reading it through the page cache is the thing this file
-        // exists not to do. So the answer to "no RAM" is "make RAM": evict host
-        // masters -- across every pool, forever pools included, the requesting
-        // family's own warm set included -- coldest first, until this read fits.
-        // Only when every pool is empty and it STILL does not fit is it fatal,
-        // and by then the message says so precisely.
-        //
-        // malloc failure is the signal for PHYSICAL exhaustion; the pool budgets
-        // are a separate, softer thing that ModelPool handles on its own. Both
-        // are honoured, in the order they matter: physical first.
-        // MemAvailable is the honest signal, NOT malloc's return. Every burrow
-        // runs vm.overcommit_memory=0, under which an 18 GiB malloc succeeds on
-        // an exhausted box and the process is OOM-killed part-way through the
-        // read that follows. So room is made BEFORE the allocation, against a
-        // kernel figure that already nets out reclaimable cache; the malloc
-        // check below stays as the backstop for whatever that figure misses.
-        // The margin keeps a floor for the daemon's own transients and the
-        // pinned staging rings, so "it fit" does not become "and then the next
-        // small allocation died".
-        {
-            constexpr std::size_t kMargin = 4ULL << 30;   // 4 GiB
-            const auto avail = [] () -> std::size_t {
-                std::ifstream mi("/proc/meminfo");
-                std::string line;
-                while (std::getline(mi, line))
-                    if (line.rfind("MemAvailable:", 0) == 0)
-                        return std::stoull(line.substr(13)) * 1024ULL;
-                return 0;   // unreadable: skip the pre-check, backstop stays armed
-            };
-            std::size_t have = avail();
-            while (have > 0 && have < storage_bytes + kMargin) {
-                const std::size_t need = storage_bytes + kMargin - have;
-                const std::size_t freed = ModelCache::initialised()
-                    ? ModelCache::system().emergency_release(need) : 0;
-                spdlog::warn("[host-oom] {} needs {} MiB, MemAvailable {} MiB — "
-                             "emergency-evicted {} MiB of host masters",
-                             path.filename().string(), storage_bytes >> 20,
-                             have >> 20, freed >> 20);
-                if (freed == 0) break;   // nothing left; let the read try anyway
-                have = avail();
-            }
-        }
-        // PAGE-LOCKED AT READ TIME. THE FILE IS READ STRAIGHT INTO THE PINNED
-        // sysRAM CACHE AND IS NEVER COPIED AGAIN.
-        //
-        // This was std::malloc, and every consumer that wanted page-locked
-        // bytes -- which is all of them, because a pageable H2D runs at about a
-        // third of link rate -- then called pin_memory(), allocating a SECOND
-        // full-size buffer and copying into it. Both were live at once, so the
-        // peak host cost of loading a model was TWICE its file: 96 GiB for the
-        // 48 GiB bf16 text encoder. That is not a tuning problem, it is the
-        // difference between fitting on a 64 GB video host and not.
-        //
-        // Read directly into page-locked memory instead. One allocation, one
-        // pread, no copy anywhere: peak host cost is exactly the file, and the
-        // cold load also loses a full-size memcpy it used to pay.
-        //
-        // cudaHostAlloc, not malloc-then-cudaHostRegister: register would
-        // page-lock pages the kernel had already faulted in as ordinary
-        // anonymous memory, which is slower and can fail on a fragmented host
-        // for a multi-GiB run.
-        //
-        // Falls back to malloc if page-locking is refused. Pinned memory is a
-        // finite system resource and a burrow holding many masters can exhaust
-        // it; a pageable master is slow, a failed load is fatal.
-        // STEER THIS ALLOCATION IF THIS THREAD'S NODE IS NEARLY FULL.
-        //
-        // Held across BOTH the page-lock and the pread below: cudaHostAlloc
-        // faults the pages in and the read is what writes them, so both must
-        // run under one binding or the buffer straddles two nodes.
-        //
-        // Exhaustion, not locality — see numa::AllocSteer. On a box whose
-        // sockets hold unequal RAM the cache grows on both nodes until the
-        // small one has no free pages left, at which point allocations there
-        // stall behind compaction that can never succeed (our pages are
-        // pinned, so they never migrate). Steering keeps the master usable by
-        // every GPU while the starved node stops growing.
-        //
-        // NOT because "a GpuRunner is bound to its GPU's node for life" — that
-        // was the old wording here and it is wrong. Cold loads run on a
-        // DETACHED, UNBOUND std::thread from scheduler_driver.cpp, so first
-        // touch splits by CPU count, not GPU count: measured 52.5/47.5 on
-        // maltose's 24/24 CPUs, where a GPU-count story predicts 5/9 = 56%.
-        //
-        // AND THE IMBALANCE IS NOT WHY MALTOSE IS SLOW — do not re-enter that
-        // rabbit hole. Over a live 60 s window maltose kcompactd1 burned ZERO
-        // ticks while symmetric-NUMA glucose burned 804 and 1.95M failed
-        // migrations. The gap is memory bandwidth plus VRAM pressure.
         const numa::AllocSteer steer(storage_bytes);
-        for (int attempt = 0; ; ++attempt) {
-            if (cudaHostAlloc(&self->resident_buffer_, storage_bytes,
-                              cudaHostAllocDefault) == cudaSuccess) {
-                self->host_pinned_ = true;
-                break;
-            }
-            cudaGetLastError();   // clear the sticky error before the fallback
-            self->resident_buffer_ = std::malloc(storage_bytes);
-            if (self->resident_buffer_ != nullptr) {
-                spdlog::warn("[safetensors] {}: could not page-lock {} MiB — this "
-                             "master stays PAGEABLE, so its H2D runs at roughly a "
-                             "third of link rate",
-                             path.filename().string(), storage_bytes >> 20);
-                break;
-            }
-            const std::size_t freed = ModelCache::initialised()
-                ? ModelCache::system().emergency_release(storage_bytes)
-                : 0;
-            spdlog::error("[host-oom] cannot allocate {} MiB for {} (attempt {}); "
-                          "emergency-evicted {} MiB of host masters",
-                          storage_bytes >> 20, path.filename().string(),
-                          attempt + 1, freed >> 20);
-            if (freed == 0)
-                throw std::runtime_error(
-                    "out of host RAM: " + std::to_string(storage_bytes >> 20) +
-                    " MiB for " + path.string() +
-                    " and nothing left to evict from any host pool");
-        }
-        self->resident_size_ = storage_bytes;
+        self->resident_owner_ = HostWeightSlab::make(storage_bytes, std::move(claim));
+        if (!self->resident_owner_)
+            throw std::runtime_error("cannot allocate declared safetensors storage for " + path.string());
         for (const auto& range : ranges) {
-            read_exact(static_cast<std::byte*>(self->resident_buffer_) + range.target,
+            read_exact(self->resident_owner_->data() + range.target,
                        range.bytes, static_cast<off_t>(8 + header_len + range.source));
             self->data_bytes_read_ += range.bytes;
         }
     }
-    self->data_section_ = static_cast<const std::byte*>(self->resident_buffer_);
+    self->data_section_ = self->resident_owner_
+        ? reinterpret_cast<const std::byte*>(self->resident_owner_->data()) : nullptr;
     if (self->data_section_ != nullptr)
         for (const auto& [entry, offset] : offsets)
             entry->data = entry->bytes ? self->data_section_ + offset : self->data_section_;
@@ -593,47 +477,10 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open_impl(const std::filesyste
     return self;
 }
 
-SafetensorsFile::~SafetensorsFile() {
-    // Nothing to unmap and nothing to close: open() returns with the descriptor
-    // already closed and no mapping ever created. The data buffer is the only
-    // resource this object owns.
-    if (resident_buffer_ != nullptr) {
-        // Unregister BEFORE freeing. The old order freed first and unregistered
-        // after, which was undefined the moment the registration moved onto this
-        // buffer (it used to name the mapping, which outlived the free).
-        if (host_registered_) {
-            cudaHostUnregister(resident_buffer_);
-            host_registered_ = false;
-        }
-        // Freed the way it was allocated. open() page-locks the data section at
-        // read time (cudaHostAlloc), so the common path is cudaFreeHost; the
-        // malloc branch is the fallback for when page-locking was refused.
-        if (host_pinned_) cudaFreeHost(resident_buffer_);
-        else              std::free(resident_buffer_);
-        resident_buffer_ = nullptr;
-    }
-}
+SafetensorsFile::~SafetensorsFile() = default;
 
-bool SafetensorsFile::pin_host() {
-    if (host_registered_) return true;
-    // Page-locks OUR data buffer. It used to register the mapping; there is no
-    // mapping now, and the buffer is the only thing an upload ever reads from.
-    if (resident_buffer_ == nullptr || resident_size_ == 0) return false;
-    const auto t0 = std::chrono::steady_clock::now();
-    if (auto e = cudaHostRegister(resident_buffer_, resident_size_, cudaHostRegisterDefault);
-        e != cudaSuccess) {
-        cudaGetLastError();   // clear the sticky error; the pageable path still works
-        spdlog::warn("[safetensors] cudaHostRegister({} MiB) failed: {} — "
-                     "uploads stay pageable", resident_size_ / (1024 * 1024),
-                     cudaGetErrorString(e));
-        return false;
-    }
-    host_registered_ = true;
-    const double ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - t0).count();
-    spdlog::info("[safetensors] page-locked {} MiB of {} in {:.0f} ms",
-                 resident_size_ / (1024 * 1024), source_path_.filename().string(), ms);
-    return true;
+bool SafetensorsFile::host_pinned() const {
+    return resident_owner_ && resident_owner_->pinned();
 }
 
 std::vector<std::string> SafetensorsFile::keys() const {
@@ -653,7 +500,7 @@ std::size_t SafetensorsFile::sum_bytes_with_prefix(std::string_view prefix) cons
 
 void SafetensorsFile::prefetch_data() {
     // NOTHING TO DO, BY CONSTRUCTION. open() reads the entire data section into
-    // resident_buffer_ before it returns, so by the time any caller can reach
+    // its owned data buffer before it returns, so by the time any caller can reach
     // this method every byte is already in RAM we own. This used to be the
     // pread-through-the-page-cache warmup that made the first materialise fast;
     // the design that needed it -- an mmap faulted on demand -- is gone. The
@@ -687,12 +534,13 @@ torch::Tensor SafetensorsFile::materialize(std::string_view key) {
         .dtype(safetensors_dtype_to_torch(e.dtype))
         .device(torch::kCPU);
 
-    // Keep this file alive as long as any materialized tensor references it.
-    auto self = shared_from_this();
+    // Views retain the actual storage and its allocation lease, independently
+    // of the parsed header or any memoized converted tensors.
+    auto owner = resident_owner_;
     return torch::from_blob(
         const_cast<std::byte*>(e.data),
         c10::IntArrayRef(e.shape),
-        /*deleter=*/[self](void*) { (void)self; },
+        /*deleter=*/[owner](void*) { (void)owner; },
         options
     );
 }

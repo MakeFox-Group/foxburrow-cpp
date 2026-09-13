@@ -36,6 +36,7 @@ namespace foxburrow {
 using PoolId = std::string;
 
 class ModelPool {
+    struct HostLedger;
 public:
     using Producer = std::function<std::shared_ptr<ModelBase>()>;
     // (victim, incoming): `incoming` is the key whose admission forced this
@@ -45,6 +46,8 @@ public:
     using OnEvict  = std::function<void(const ContentKey&, const ContentKey*)>;
 
     ModelPool(PoolId id, std::size_t size_bytes, bool forever);
+    ModelPool(const ModelPool&) = delete;
+    ModelPool& operator=(const ModelPool&) = delete;
 
     [[nodiscard]] const PoolId& id() const noexcept { return id_; }
     [[nodiscard]] bool forever() const noexcept { return forever_; }
@@ -146,11 +149,13 @@ public:
         HostReservation& operator=(const HostReservation&) = delete;
         [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
         void bind(const void* allocation_identity) override;
+        const void* accounting_owner() const noexcept override { return ledger_.get(); }
     private:
         friend class ModelPool;
-        HostReservation(ModelPool* p, std::size_t b) : pool_(p), bytes_(b) {}
+        HostReservation(std::shared_ptr<HostLedger> ledger, std::size_t b)
+            : ledger_(std::move(ledger)), bytes_(b) {}
         void retire_locked_() noexcept;
-        ModelPool*  pool_  = nullptr;
+        std::shared_ptr<HostLedger> ledger_;
         std::size_t bytes_ = 0;
         const void* identity_ = nullptr;
     };
@@ -290,7 +295,15 @@ private:
     std::size_t max_bytes_ = 0;
     bool        forever_   = false;
 
-    mutable std::mutex mu_;
+    struct HostLedger {
+        std::mutex mu;
+        std::size_t pending = 0;
+        std::unordered_map<const void*, std::size_t> allocations;
+    };
+    // Allocation leases can outlive the cache itself during shutdown or failed
+    // release quarantine. Their mutex and ledger must survive with them.
+    std::shared_ptr<HostLedger> ledger_;
+    std::mutex& mu_;
     struct Entry {
         std::shared_ptr<ModelBase> model;
         std::list<ContentKey>::iterator lru;
@@ -314,10 +327,10 @@ private:
     // the budget alongside the resident sum so concurrent cold produces of
     // different keys see each other, instead of each measuring a budget none
     // has spent.
-    std::size_t pending_  = 0;
+    std::size_t& pending_;
     // Physical owners remain charged even when no checkpoint entry survives.
     // Allocation leases own these rows; map entries only reference their bytes.
-    std::unordered_map<const void*, std::size_t> allocations_;
+    std::unordered_map<const void*, std::size_t>& allocations_;
     OnEvict     on_evict_;
     OnInsert    on_insert_;
     std::function<double(ModelType)> priority_of_;

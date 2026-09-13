@@ -1,15 +1,16 @@
 # VRAM execution redesign
 
-Status, September 13 at 07:00 CDT: the local burrow is STOPPED after the
-fourth mixed run completed all 278 fixtures: 60 passed, 218 failed. No new Xid
-was recorded. Gemma's cuda:1-to-cuda:0 first-use transition passed text encoding;
-the later connector failed in FlashAttention. The standalone native NVFP4 check
-passed 128 concurrent numerical comparisons. The next LoRA cleanup and driver
-error-logging batch is building; its output-mutation check is not yet run.
-Memory-pressure and stage-placement defects remain. Keep the local runtime
-Restart=no override and loopback isolation. Remote hosts remain read-only.
-Dated checkpoints below preserve evidence; latest checkpoints supersede earlier
-running-state reports. See OPERATIONS.md and REQUIREMENTS.md.
+Status, September 13 at 07:15 CDT: the owner requires the sweeping redesign
+to be approximately 98% implemented BEFORE any further testing. The fifth
+mixed run was interrupted deliberately after three completed jobs; its active
+claims were cancelled before stopping the local service. No further tests or
+build/test cycles until the replacement mechanisms are substantially complete.
+Next implementation batch: replace whole-job admission/ownership gates with
+unified stage dispatch and coordinated physical resource claims; remove obsolete
+paths. The fourth complete mixed run remains the baseline: 60/278 passed,
+218 failed. No new Xid occurred, but the system remains badly broken.
+Keep Restart=no and loopback isolation. Remote hosts remain read-only.
+Current owner instructions in REQUIREMENTS.md supersede older plans below.
 
 ## Verified evidence
 
@@ -510,3 +511,14 @@ memory-only diagnosis. The owner reiterated that real daemon workloads are
 the acceptance criterion. Isolated checks are finished. The fifth unchanged
 278-job mixed workload is starting with CUDA driver error logging enabled.
 The local service retains Restart=no and the loopback-only listener.
+
+## Owner-directed implementation phase, 07:15 CDT
+
+The fifth real daemon run (67e557f3504044bfa449d60fc1ab4b42, PID 195441)
+was interrupted after the owner reiterated HUGE SWEEPING CHANGES and roughly
+98% implementation before testing. Harness SIGINT cancelled active claims and
+saved its partial report; local systemd stop followed. This partial run is not
+acceptance evidence. Do not run more isolated checks or another workload while
+implementing the replacement scheduler and resource admission mechanisms.
+Preserve progress with frequent commits and pushes on main, including incomplete
+code, and keep the actual remaining scope explicit.

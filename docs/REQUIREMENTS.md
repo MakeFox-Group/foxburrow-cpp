@@ -194,11 +194,16 @@ across hosts.
     Restarting the local test bot and local burrow is authorized. No remote
     modifications or restarts without specific owner permission.
 
-28. **Execute tests locally after substantial batches of changes.** All
-    workload execution and validation run on the development host. Inspect
-    existing production-shaped test tools before using them. Do not spend
-    repeated test cycles on small edits; assemble a coherent change batch,
-    then build and validate it. Remote observation remains read-only.
+28. **Implement the sweeping redesign before testing.** All workload execution
+    and validation run on the development host. The owner explicitly requires
+    huge, coherent change batches and approximately 98% implementation before
+    testing again. Do not alternate small patches with test runs. Finish the
+    replacement mechanisms and remove the superseded paths first, then build
+    and validate through the real daemon workload. Inspect existing
+    production-shaped test tools before using them. Remote observation remains
+    read-only. Report actual completeness and evidence; do not invent a
+    percentage.
+
 
 29. **Real daemon workloads determine acceptance.** Start the actual burrow
     and drive production-shaped jobs through its real API using real models

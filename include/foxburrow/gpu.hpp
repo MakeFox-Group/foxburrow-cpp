@@ -211,6 +211,8 @@ public:
     [[nodiscard]] std::size_t stage_claim_headroom() const;
     [[nodiscard]] std::vector<std::string> active_stage_jobs() const;
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> active_stage_models() const;
+    [[nodiscard]] std::size_t active_stage_count() const;
+    [[nodiscard]] bool video_stages_active() const;
     [[nodiscard]] std::size_t family_active_jobs(const std::string& family) const;
 
     // mark_video_active() stamps the card the moment a video (h3/ltx) stage
@@ -233,26 +235,6 @@ public:
     // consumed it is deleted; kept as telemetry for the card-state redesign.
     void        note_video_streamed(bool streamed);
 
-    // ---- CARD VIDEO STATE (owner design 2026-09: IMAGE -> DRAINING -> VIDEO -> IMAGE) ----
-    // One state per PHYSICAL card; split lanes share it via lane().card().
-    // Transitions are CAS so the IMAGE->DRAINING trigger is a true EDGE:
-    // whoever wins the CAS owns the transition, and nothing recomputes a
-    // per-tick demand boolean (the run269 flicker class is unrepresentable).
-    // Driven exclusively by SchedulerDriver::reconcile_video_states.
-    enum class CardVideoState : int { Image = 0, Draining = 1, Video = 2 };
-    [[nodiscard]] CardVideoState video_state() const noexcept {
-        return static_cast<CardVideoState>(
-            video_state_.load(std::memory_order_acquire));
-    }
-    bool begin_draining() noexcept;   // Image -> Draining (edge)
-    bool enter_video()    noexcept;   // Draining -> Video
-    bool exit_video()     noexcept;   // Video -> Image
-    // How long the card has been DRAINING (0 otherwise) — the backstop's clock.
-    [[nodiscard]] std::int64_t draining_ms() const noexcept;
-    // THE ONE STATE TEST (run268 lesson: every accept/advert/placement path
-    // asks THIS question and no other). Unknown family = small ops, always
-    // admitted.
-    [[nodiscard]] bool card_accepts_family(ModelFamily f) const noexcept;
     // ---- PER-JOB-TYPE PARALLELISM CAP ([GPU-...] max_parallel) -------------
     //
     // parallel_stages is the card's total lane count; this caps how many of
@@ -643,8 +625,6 @@ private:
     std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::atomic<std::int64_t> last_video_ms_{0};    // steady-clock ms of last video stage on this card (no reader today; ex-dwell)
     std::atomic<bool> last_video_streamed_{false};  // see note_video_streamed — a streamed DiT leaves nothing to hold the card for
-    std::atomic<int>          video_state_{0};           // CardVideoState, CAS-transitioned
-    std::atomic<std::int64_t> video_state_since_ms_{0};  // draining_ms() clock
     mutable std::mutex stage_claim_mu_;
     struct StageClaim {
         std::string job, family, model;
@@ -843,6 +823,8 @@ void set_current_stage_ctx(const StageCtx* c) noexcept;   // RAII at the caller
 // was about to be torched (which would have dropped them anyway, after
 // killing peers). See the SELF-SACRIFICE rung in reserve_stage_run for the
 // safety sequencing (lane-stream drain + decline-honouring unloads).
+void require_stage_capacity(Gpu& card, std::size_t bytes);
+
 [[nodiscard]] TenancyPins reserve_stage_run(
     torch::Device dev, const char* family, const char* stage, std::size_t need,
     const std::unordered_set<TenantId>& keep, std::size_t churn_floor,

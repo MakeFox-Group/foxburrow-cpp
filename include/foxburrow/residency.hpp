@@ -356,13 +356,9 @@ public:
         device_ = o.device_;
         held_ = std::move(o.held_);
         streams_ = std::move(o.streams_);
-        shadow_res_ = o.shadow_res_;
-        shadow_res_dev_ = o.shadow_res_dev_;
         o.device_ = -1;
         o.held_.clear();
         o.streams_.clear();
-        o.shadow_res_ = 0;
-        o.shadow_res_dev_ = -1;
         return *this;
     }
     TenancyPins(const TenancyPins&)            = delete;
@@ -392,12 +388,6 @@ public:
         return false;
     }
 
-    // P2 shadow: the stage's shadow reservation rides its pin guard so the
-    // grant lives exactly as long as the stage. Released in release().
-    void adopt_shadow_reservation(int device, std::uint64_t id) noexcept {
-        shadow_res_dev_ = device;
-        shadow_res_     = id;
-    }
 
 private:
     struct Held {
@@ -412,8 +402,6 @@ private:
     // must not synchronize the releasing thread's unrelated current stream.
     std::vector<c10::cuda::CUDAStream> streams_;
     // P2 shadow reservation riding this guard; 0 = none.
-    std::uint64_t shadow_res_     = 0;
-    int           shadow_res_dev_ = -1;
 };
 
 // ---------------------------------------------------------------------------

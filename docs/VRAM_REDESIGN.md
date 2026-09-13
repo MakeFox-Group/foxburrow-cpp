@@ -22,13 +22,25 @@ installed before inbox publication and retained through runner completion.
 ReadyPool now checks the enqueue epoch before accepting a claim.
 
 This checkpoint is deliberately UNBUILT and UNTESTED. It is not the completed
-redesign and must not be started. The old runner Job variant, direct tag path,
-video-state advertisement, and shadow reservation gate still require removal or
-migration. Stage cost declarations still contain guessed constants; the new
-claim envelope does not make those declarations accurate. Exact execution-plan
-selection, allocation consumption of claims, persistent intermediate ownership,
-and external library storage remain required before workload validation.
-No additional tests or build cycles have run.
+redesign and must not be started. The runner now accepts stages only; tagging
+uses the common job/DAG/result path; opaque generate and whole-job fusion
+execution are removed. The unused broker accept map, DAG accept gate, tail
+queue, and progress-bond header are deleted. Card video-state exclusion and its
+advertisement are replaced by actual active-stage accounting. Runtime reserve
+sites borrow/extend the dispatch claim and no longer create shadow grants or
+wait in a second admission queue. Family footprint guesses and their admission
+inflation/hold-down machinery are removed from advertisements. The remaining
+completed-geometry profile reader is named pixel_profiles and owns its refresh
+tasks through shutdown. No tests or build cycles have run.
+
+Still required: exact per-stage component/workspace declarations, resource-plan
+choice for streaming/tiling, accounting for persistent intermediates and external
+library allocations, allocation consumption of outstanding stage claims, and a
+full review of cancellation/publication ordering across dispatch and completion.
+The current claim envelope is not proof of actual memory fit. Existing stage
+cost declarations still include guessed constants; runtime extension can reject
+an underestimated envelope and must be replaced by complete pre-execution plans.
+The CUDA unknown-error diagnosis is not resolved by these untested changes.
 
 ## Verified evidence
 

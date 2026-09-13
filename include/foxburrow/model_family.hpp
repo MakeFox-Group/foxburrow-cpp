@@ -62,10 +62,6 @@ inline bool family_is_video(ModelFamily f) {
     return false;
 }
 
-// family_shares_video_card (the SDXL-sneak, 9acc52c) is DELETED: the card-
-// state machine (Gpu::card_accepts_family) is the one test — video and image
-// never co-reside, so there is no gap for anything to sneak into.
-
 // The cap key a family shares with its group, or empty when it is capped only
 // under its own name. Kept next to family_is_video so the two cannot drift.
 inline std::string_view family_group_key(ModelFamily f) {

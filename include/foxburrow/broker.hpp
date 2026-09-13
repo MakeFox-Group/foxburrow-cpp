@@ -12,7 +12,6 @@
 // topology are read by the integration layer in scheduler/http_server and fed
 // in), so the decision logic stays decoupled + unit-testable.
 
-#include "foxburrow/accept_gate.hpp"
 #include "foxburrow/aoc.hpp"
 #include "foxburrow/bandwidth_ledger.hpp"
 #include "foxburrow/feasibility.hpp"
@@ -39,11 +38,6 @@ struct BrokerConfig {
     UrgencyClassConsts urgency_free    = UrgencyClassConsts::free();
     double seed_bpms = 5'700.0 / 1000.0 * 1e6;  // ~5.7 GB/s Gen3 ceiling in bytes/ms (placeholder seed)
     double eps_min = 0.001;
-    bool fusion_enabled = false;        // §7.10.7 micro-batch. DEFAULT OFF: benchmarked
-                                        // ~7% (4070S) / ~13% (5080) throughput at 640² SDXL —
-                                        // not worth the activation VRAM vs holding more models
-                                        // resident. Enable per-GPU via INI batch_max>=2 (the
-                                        // coalescer is skipped entirely while this is false).
     bool speculation_enabled = true;    // §7.13.4 default ON
     bool keeper_enabled = true;
     int keeper_top_n = 4;
@@ -173,12 +167,6 @@ public:
         prewarmed_.insert(logical_id);
     }
 
-    // (`fuse_width()` DELETED — zero callers. Width is decided by the live
-    //  coalescer in scheduler_driver: per-GPU `batch_max`, then shrink to the
-    //  widest formation that PLACES, so the VRAM ledger admits the width rather
-    //  than an open-coded free-bytes division. `fusion_enabled` is still read
-    //  there, via config().fusion_enabled. See micro_batch.hpp.)
-
     // §7.9: keep the top-N hot models' keeper-lease elected on their custody GPU.
     void reconcile_keepers(double now_ms, const std::unordered_map<std::string, std::pair<int, std::uint64_t>>& warm_copies) {
         if (!cfg_.keeper_enabled) return;
@@ -227,21 +215,9 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         ledgers_[switch_id].add_sample(bytes_per_ms, dirty);
     }
-    AcceptGate& accept_gate() { return gate_; }
     KeeperLeaseTable& keepers() { return keeper_; }
     RetentionHeat& heat() { return heat_; }
     const BrokerConfig& config() const { return cfg_; }
-
-    // Enable micro-batch fusion. Set ONCE at startup from `[scheduler] fusion`.
-    //
-    // Without this there was no way to turn fusion on at all: BrokerConfig is
-    // only ever default-constructed (Broker's ctor takes it by value with a
-    // default argument and nothing passes one), fusion_enabled defaults false,
-    // and there was no setter, no INI key and no CLI flag. So `batch_max` and
-    // `batch_window_ms` — both documented, both parsed, both settable per card —
-    // could never take effect, and the example INI's instruction to "set the
-    // global scheduler `fusion` switch on" named a key the parser did not know.
-    void set_fusion_enabled(bool on) { cfg_.fusion_enabled = on; }
 
     // SLA force budgets: the accrued-wait (ms) at which a premium/free job forces placement (overriding
     // the burrow's load-optimisation). INI-tunable (scheduler.urgency_*_budget_ms), applied once at
@@ -265,7 +241,6 @@ private:
     RetentionHeat heat_;
     std::unordered_map<std::string, SpecGovernor> gov_;        // per logical model
     std::unordered_set<std::string> prewarmed_;                // models with a live un-touched prewarm
-    AcceptGate gate_;
 };
 
 // Process-lifetime daemon broker singleton — the one place the live scheduler,

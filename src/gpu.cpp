@@ -11,7 +11,6 @@
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"      // Gpus::instance() for reserve_stage_run
-#include "foxburrow/planner_shadow.hpp"
 #include "foxburrow/stage.hpp"     // dyncast in the vram map (stage progress)
 #include "foxburrow/demand_tracker.hpp"   // heat for the eviction market
 #include "foxburrow/eviction_market.hpp"
@@ -637,7 +636,7 @@ static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
         if (resident.pinned || resident.policy_pinned || keep.count(resident.token)) continue;
         const double rate = resident.label.empty() ? 0.0 : demand.demand(resident.label);
         double heat = std::max(1e-3, (0.1 + rate) * std::exp2(-resident.idle_s / 60.0));
-        if (card.video_state() == Gpu::CardVideoState::Video) {
+        if (card.video_stages_active()) {
             const auto family = family_from_string(resident.family);
             if (family != ModelFamily::Unknown && !family_is_video(family)) heat = 1e-3;
         }
@@ -831,236 +830,35 @@ std::size_t vmm_immediate_reclaim(int cuda_dev, std::size_t need) {
     return freed;
 }
 
+void require_stage_capacity(Gpu& card, std::size_t bytes) {
+    const auto* context = current_stage_ctx();
+    if (!context || context->stage.empty())
+        throw std::logic_error("GPU execution has no stage claim");
+    if (!card.resize_stage_claim(context->stage, bytes))
+        throw std::runtime_error("stage resource plan exceeded its committed capacity: " + context->stage);
+}
+
 TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                               const char* stage, std::size_t need,
                               const std::unordered_set<TenantId>& keep,
                               std::size_t /*churn_floor*/,
-                              const std::unordered_set<TenantId>& sacrificial)
-{
-    if (need == 0) return {};
+                              const std::unordered_set<TenantId>& /*sacrificial*/) {
     Gpu& card = Gpus::instance().card(dev.index());
-    if (!card.has_residency()) return {};
-
-    ShadowVerdict verdict{};
-    if (dev.is_cuda())
-        verdict = planner_shadow_observe(dev.index(), family, stage, need, card);
-    const std::size_t room_ask = std::max(need, verdict.working_set);
-
-    struct GrantUnwind {
-        int device;
-        std::uint64_t id;
-        bool armed = true;
-        ~GrantUnwind() {
-            if (armed && id != 0) planner_shadow_release(device, id);
-        }
-    } grant_unwind{dev.index(), verdict.id};
-
-    if (dev.is_cuda()) {
-        struct KeepScope {
-            ~KeepScope() { if (sc) const_cast<StageCtx*>(sc)->keep = nullptr; }
-            const StageCtx* sc;
-        } keep_scope{current_stage_ctx()};
-        if (keep_scope.sc)
-            const_cast<StageCtx*>(keep_scope.sc)->keep = &keep;
-        (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
-        std::size_t held_bytes = 0;
-        (void)evict_unpinned_for(card, room_ask, keep, &held_bytes);
-
-        if (const auto* ar = card.arena()) {
-            const auto fit = ar->can_fit(room_ask);
-            std::size_t structural =
-                fit.ceiling > fit.stage_pinned_bytes
-                    ? fit.ceiling - fit.stage_pinned_bytes : 0;
-            std::size_t torch_reachable =
-                structural > held_bytes ? structural - held_bytes : 0;
-            bool torched = false;
-            if (torch_reachable < room_ask) {
-                if (fb::Arena* arw = card.arena(); arw != nullptr) {
-                    const std::size_t fenced0 =
-                        arw->fenced_slot_bytes() + arw->pending_free_bytes();
-                    if (fenced0 > 0 && torch_reachable + fenced0 >= room_ask) {
-                        using clock = std::chrono::steady_clock;
-                        const auto t0 = clock::now();
-                        constexpr auto kSettleBudget =
-                            std::chrono::milliseconds(500);
-                        for (;;) {
-                            arw->sweep_slot_fences();
-                            (void)arw->settle_pending();
-                            const auto fits = ar->can_fit(room_ask);
-                            structural =
-                                fits.ceiling > fits.stage_pinned_bytes
-                                    ? fits.ceiling - fits.stage_pinned_bytes
-                                    : 0;
-                            torch_reachable = structural > held_bytes
-                                                  ? structural - held_bytes
-                                                  : 0;
-                            if (torch_reachable >= room_ask) {
-                                spdlog::info(
-                                    "[{}] stage reserve ({}/{}) fence-settle "
-                                    "covered the shortfall in {} ms "
-                                    "(need={} MiB, torch-reachable now {} "
-                                    "MiB) — torch averted",
-                                    dev.str(), family ? family : "?",
-                                    stage ? stage : "?",
-                                    std::chrono::duration_cast<
-                                        std::chrono::milliseconds>(
-                                        clock::now() - t0).count(),
-                                    room_ask >> 20, torch_reachable >> 20);
-                                break;
-                            }
-                            if (clock::now() - t0 >= kSettleBudget) {
-                                spdlog::warn(
-                                    "[{}] stage reserve ({}/{}) fence-settle "
-                                    "timed out after {} ms ({} MiB still "
-                                    "fenced/pending) — proceeding to the "
-                                    "torch rung",
-                                    dev.str(), family ? family : "?",
-                                    stage ? stage : "?",
-                                    std::chrono::duration_cast<
-                                        std::chrono::milliseconds>(
-                                        clock::now() - t0).count(),
-                                    (arw->fenced_slot_bytes()
-                                     + arw->pending_free_bytes()) >> 20);
-                                break;
-                            }
-                            std::this_thread::sleep_for(
-                                std::chrono::milliseconds(20));
-                        }
-                    }
-                }
-            }
-            if (torch_reachable < room_ask && !sacrificial.empty()
-                && drain_lane_streams(dev.index(),
-                                      std::chrono::milliseconds(2000),
-                                      "self-sacrifice")) {
-                std::size_t sac_freed    = 0;
-                std::size_t sac_rows     = 0;
-                std::size_t sac_declined = 0;   // held/pinned/handout — stays
-                std::size_t sac_gone     = 0;   // granted with 0 bytes: row
-                for (const TenantId t : sacrificial) {
-                    if (t == kNoTenant || keep.count(t) != 0) continue;
-                    bool fg = false;
-                    const std::size_t got = card.unload_model(t, &fg);
-                    sac_freed += got;
-                    if (got > 0) ++sac_rows;   // rows that FREED, not
-                    else if (fg) ++sac_gone;
-                    else ++sac_declined;
-                }
-                if (sac_freed == 0)
-                    spdlog::warn(
-                        "[{}] stage reserve ({}/{}) self-sacrifice freed "
-                        "NOTHING: {} named, {} declined (pinned/held), {} "
-                        "granted empty (row gone) — need={} MiB, "
-                        "torch-reachable {} MiB",
-                        dev.str(), family ? family : "?",
-                        stage ? stage : "?", sacrificial.size(), sac_declined,
-                        sac_gone, room_ask >> 20, torch_reachable >> 20);
-                if (sac_freed > 0) {
-                    if (fb::Arena* arw = card.arena(); arw != nullptr) {
-                        arw->sweep_slot_fences();
-                        (void)arw->settle_pending();
-                        (void)arw->reap_free_slots();
-                    }
-                    (void)evict_unpinned_for(card, room_ask, keep,
-                                             &held_bytes);
-                    const auto fits = ar->can_fit(room_ask);
-                    structural = fits.ceiling > fits.stage_pinned_bytes
-                                     ? fits.ceiling - fits.stage_pinned_bytes
-                                     : 0;
-                    torch_reachable = structural > held_bytes
-                                          ? structural - held_bytes : 0;
-                    spdlog::info(
-                        "[{}] stage reserve ({}/{}) self-sacrifice: dropped "
-                        "{} of this job's own warm component(s) ({} MiB) — "
-                        "need={} MiB, torch-reachable now {} MiB{}",
-                        dev.str(), family ? family : "?",
-                        stage ? stage : "?", sac_rows, sac_freed >> 20,
-                        room_ask >> 20, torch_reachable >> 20,
-                        torch_reachable >= room_ask ? " — torch averted"
-                                                    : "");
-                }
-            }
-            if (torch_reachable < room_ask) {
-                if (const auto* sc = current_stage_ctx();
-                    sc != nullptr && sc->live != nullptr
-                    && TorchLedger::instance().request(
-                           dev.index(), sc->job, sc->stage,
-                           {sc->live->oom_attempts(),
-                            sc->live->requeue_count()})) {
-                    spdlog::warn("[{}] stage reserve ({}/{}) {} MiB short of "
-                                 "torch-reachable bytes (held by owners {} MiB) "
-                                 "— TORCHING the card (owner ruling R2)",
-                                 dev.str(), family ? family : "?",
-                                 stage ? stage : "?",
-                                 (room_ask - torch_reachable) >> 20,
-                                 held_bytes >> 20);
-                    bool torch_denied = false;
-                    (void)torch_card(dev.index(), sc->job, sc->op_tag,
-                                     &torch_denied);
-                    if (torch_denied)
-                        TorchLedger::instance().cancel(
-                            dev.index(), sc->job, sc->stage,
-                            {sc->live->oom_attempts(),
-                             sc->live->requeue_count()});
-                    VideoPreemption::instance().disarm(dev.index());
-                    (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
-                    (void)evict_unpinned_for(card, room_ask, keep);
-                    torched = !torch_denied;
-                    const auto fit2 = ar->can_fit(room_ask);
-                    structural = fit2.ceiling > fit2.stage_pinned_bytes
-                                     ? fit2.ceiling - fit2.stage_pinned_bytes
-                                     : 0;
-                }
-            }
-            if (structural < room_ask) {
-                const auto fitn = ar->can_fit(room_ask);
-                const std::size_t structural_now =
-                    fitn.ceiling > fitn.stage_pinned_bytes
-                        ? fitn.ceiling - fitn.stage_pinned_bytes : 0;
-                if (structural_now >= room_ask) {
-                    spdlog::info("[{}] stage reserve ({}/{}) recovered on "
-                                 "re-measure: need={} MiB, {} MiB structural "
-                                 "now (torched={})",
-                                 dev.str(), family ? family : "?",
-                                 stage ? stage : "?", room_ask >> 20,
-                                 structural_now >> 20, torched);
-                } else {
-                    spdlog::warn("[{}] stage reserve ({}/{}) REFUSED: need={} "
-                                 "MiB, {} MiB structurally admissible "
-                                 "(ceiling={} stage-pinned={} immovable={} "
-                                 "free-now={} torched={}). {}",
-                                 dev.str(), family ? family : "?",
-                                 stage ? stage : "?", room_ask >> 20,
-                                 structural_now >> 20,
-                                 fitn.ceiling >> 20,
-                                 fitn.stage_pinned_bytes >> 20,
-                                 fitn.immovable_bytes >> 20,
-                                 card.available_bytes() >> 20, torched,
-                                 ar->occupancy());
-                    throw std::runtime_error(
-                        "CUDA out of memory: " +
-                        std::string(family ? family : "?") + "/" +
-                        std::string(stage ? stage : "?") + " needs " +
-                        std::to_string(room_ask >> 20) + " MiB, card has " +
-                        std::to_string(structural_now >> 20) +
-                        " MiB structurally after reclaim" +
-                        (torched ? " and a full torch" : "") +
-                        " [fb-class=byte-gate]");
-                }
-            }
-        }
-    }
-
+    require_stage_capacity(card, need);
+    // Protect the exact resident inputs before eviction. Missing components
+    // transfer their load leases to the execution guard when published.
     auto pins = card.pin(keep);
-    if (verdict.id != 0)
-        pins.adopt_shadow_reservation(dev.index(), verdict.id);
-    grant_unwind.armed = false;   // adopted — the pins' RAII owns it now
-
-    spdlog::info("[{}] stage reserve ({}/{}): need={:.0f} MiB keep={} tenant(s) "
-                 "available={:.0f} MiB",
-                 dev.str(), family ? family : "?", stage ? stage : "?",
-                 need / (1024.0 * 1024.0), keep.size(),
-                 card.available_bytes() / (1024.0 * 1024.0));
+    std::size_t resident_keep = 0;
+    for (const auto& row : card.residency_snapshot())
+        if (keep.count(row.token)) resident_keep += row.bytes;
+    const auto additional = need - std::min(need, resident_keep);
+    if (additional) {
+        (void)evict_unpinned_for(card, additional, keep);
+        (void)fb::FbCudaAllocator::make_room(dev.index(), additional);
+    }
+    spdlog::debug("[cuda:{}] stage resources {}/{}: envelope={} MiB, additional={} MiB, pins={}",
+                  dev.index(), family ? family : "?", stage ? stage : "?",
+                  need >> 20, additional >> 20, pins.count());
     return pins;
 }
 
@@ -1094,26 +892,18 @@ TenancyPins reserve_for_stage(Gpu& card, const char* family,
         keep.insert(c.token);
     }
 
-    // MAKE ROOM FIRST, THEN PIN. A stage knows its working set before it pins
-    // anything, and that is the only moment the card is still negotiable: once
-    // every concurrent stage has pinned what it needs, a later reclaim finds
-    // nothing and the allocation falls through to stock. Charged for the
-    // activation plus the keep-set components that are not resident yet.
-    {
-        // Publish the keep set for the R1 reclaim hook across this window
-        // (audit follow-up: reserve_stage_run got this scope, its twin here
-        // did not — same load->pin self-eviction gap, same fix).
-        struct KeepScope {
-            ~KeepScope() { if (sc) const_cast<StageCtx*>(sc)->keep = nullptr; }
-            const StageCtx* sc;
-        } keep_scope{current_stage_ctx()};
-        if (keep_scope.sc)
-            const_cast<StageCtx*>(keep_scope.sc)->keep = &keep;
-        std::size_t need = activation_bytes;
-        for (const auto& c : comps)
-            if (c.in_keep && !c.resident) need += c.expected_bytes;
-        if (need > 0 && card.device().is_cuda())
-            (void)fb::FbCudaAllocator::make_room(card.device().index(), need);
+    std::size_t total = activation_bytes;
+    std::size_t additional = activation_bytes;
+    for (const auto& component : comps) {
+        if (!component.in_keep) continue;
+        total += component.expected_bytes;
+        if (!component.resident) additional += component.expected_bytes;
+    }
+    require_stage_capacity(card, total);
+    auto pins = card.pin(keep);
+    if (additional && card.device().is_cuda()) {
+        (void)evict_unpinned_for(card, additional, keep);
+        (void)fb::FbCudaAllocator::make_room(card.cuda_index(), additional);
     }
 
     spdlog::info("[{}] stage pins ({}): keep={{{}}} act={:.0f} MiB "
@@ -1122,7 +912,7 @@ TenancyPins reserve_for_stage(Gpu& card, const char* family,
                  activation_bytes / (1024.0 * 1024.0),
                  card.available_bytes() / (1024.0 * 1024.0));
 
-    return card.pin(keep);
+    return pins;
 }
 
 // Match declared keys against what is resident, BY PAYLOAD.
@@ -1345,6 +1135,16 @@ std::vector<std::pair<std::string, std::string>> Gpu::active_stage_models() cons
     for (const auto& [id, claim] : stage_claims_) models.emplace_back(claim.family, claim.model);
     return models;
 }
+std::size_t Gpu::active_stage_count() const {
+    std::lock_guard lk(stage_claim_mu_);
+    return stage_claims_.size();
+}
+bool Gpu::video_stages_active() const {
+    std::lock_guard lk(stage_claim_mu_);
+    for (const auto& [id, claim] : stage_claims_)
+        if (family_is_video(family_from_string(claim.family))) return true;
+    return false;
+}
 std::size_t Gpu::family_active_jobs(const std::string& family) const {
     std::lock_guard lk(stage_claim_mu_);
     std::set<std::string> jobs;
@@ -1366,46 +1166,6 @@ void Gpu::note_video_streamed(bool streamed) {
     last_video_streamed_.store(streamed, std::memory_order_relaxed);
 }
 
-namespace {
-bool cas_video_state(std::atomic<int>& st, std::atomic<std::int64_t>& since,
-                     int from, int to) {
-    int expect = from;
-    if (!st.compare_exchange_strong(expect, to, std::memory_order_acq_rel))
-        return false;
-    since.store(steady_now_ms(), std::memory_order_release);
-    return true;
-}
-}  // namespace
-
-bool Gpu::begin_draining() noexcept {
-    return cas_video_state(video_state_, video_state_since_ms_,
-                           static_cast<int>(CardVideoState::Image),
-                           static_cast<int>(CardVideoState::Draining));
-}
-bool Gpu::enter_video() noexcept {
-    return cas_video_state(video_state_, video_state_since_ms_,
-                           static_cast<int>(CardVideoState::Draining),
-                           static_cast<int>(CardVideoState::Video));
-}
-bool Gpu::exit_video() noexcept {
-    return cas_video_state(video_state_, video_state_since_ms_,
-                           static_cast<int>(CardVideoState::Video),
-                           static_cast<int>(CardVideoState::Image));
-}
-std::int64_t Gpu::draining_ms() const noexcept {
-    if (video_state() != CardVideoState::Draining) return 0;
-    return steady_now_ms() - video_state_since_ms_.load(std::memory_order_acquire);
-}
-bool Gpu::card_accepts_family(ModelFamily f) const noexcept {
-    if (f == ModelFamily::Unknown) return true;   // small ops: exempt, as today
-    switch (video_state()) {
-        // Video defers on an IMAGE card — its enqueue IS the drain trigger.
-        case CardVideoState::Image:    return !family_is_video(f);
-        case CardVideoState::Draining: return false;
-        case CardVideoState::Video:    return family_is_video(f);
-    }
-    return false;
-}
 void Gpu::set_max_parallel(std::map<std::string, int> caps) {
     std::lock_guard lk(stage_claim_mu_);
     max_parallel_ = std::move(caps);

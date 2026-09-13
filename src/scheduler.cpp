@@ -10,7 +10,6 @@
 #include "foxburrow/broker.hpp"   // spec §7.9 keeper-lease protection
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
-#include "foxburrow/planner_shadow.hpp"  // grant-exclusion placement gate
 #include "foxburrow/work_queue.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -359,37 +358,6 @@ bool placement_warn_due(int gpu_index, const std::string& op_tag) {
 void set_use_predicted_free_ms(bool on) { g_use_pfm.store(on, std::memory_order_relaxed); }
 
 Scheduler::Scheduler() = default;
-
-PlacementDecision Scheduler::place(const Job& job, bool quiet) const {
-    Schedulable s;
-    const auto scheduling = job.scheduling_snapshot();
-    s.job_id             = job.id();
-    s.op_tag             = std::string(to_string(job.kind()));
-    s.model_ref          = job.primary_model();
-    s.sched_class        = job.sched_class();
-    s.tier               = scheduling.tier;
-    s.urgency_budget_ms  = scheduling.urgency_budget_ms;
-    s.pinned_gpu         = scheduling.pinned_gpu;
-    // SLA wait: measure from enqueued_at (the bot's queue-entry time, back-dated onto our clock) so a
-    // re-claimed job's wait grows monotonically and crosses into Forcing — not the per-claim submit.
-    const auto enqueued_at = job.timings().enqueued_at;
-    if (enqueued_at.time_since_epoch().count() != 0)
-        s.wait_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - enqueued_at).count();
-    // expected_vram_cost is per-GPU; sample on the first online GPU as a
-    // baseline AND hand the placer a re-query so mixed-arch boxes are priced
-    // against the card actually being considered, not against GPU 0.
-    if (Gpus::initialised() && Gpus::instance().lane_count() > 0) {
-        s.expected_vram_cost = job.expected_vram_cost(Gpus::instance().card(0));
-        s.vram_cost_for = [&job](const Gpu& g) { return job.expected_vram_cost(g); };
-    }
-    // Atomic Job: one external input (the submit payload). For Step
-    // 2 we don't have its byte size here without a payload field on
-    // Job; assume 4 MiB as a reasonable JPEG/PNG upper bound.
-    s.inputs.push_back(Schedulable::Input{-1, 4ull * 1024 * 1024});
-    s.quiet = quiet;
-    return score_and_pick(s);
-}
 
 PlacementDecision Scheduler::place(const Stage& stage) const {
     return place(stage, {});
@@ -892,28 +860,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             deferred_busy = true;
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " defragging (transient)";
             continue;
-        }
-        // §5.2 priority-at-admission, in miniature. Runs 167-170: every job
-        // that died to the wire was a non-video stage placed onto the card a
-        // video-class grant was squeezing — the stage OOMed against a card
-        // packed to single-digit MiB, or the video preempt destroyed it.
-        // A card holding a big grant from ANOTHER family is not a candidate
-        // at all. Transient: the grant releases with its stage and the card
-        // returns to the pool. Same-family co-residency is untouched (the
-        // book's own arithmetic governs it), so SDXL-beside-SDXL still packs.
-        {
-            const auto [grant_bytes, grant_fam] =
-                foxburrow::planner_largest_grant(g.cuda_index());
-            constexpr std::size_t kExclusiveGrantBytes = 8ull << 30;
-            if (grant_bytes >= kExclusiveGrantBytes && !grant_fam.empty()
-                && grant_fam != family_to_string(sch.model_ref.family)) {
-                deferred_busy = true;
-                last_reason = lane_tag(gpus, static_cast<int>(i)) + " held by "
-                              + grant_fam + " grant of "
-                              + std::to_string(grant_bytes >> 20)
-                              + " MiB (transient)";
-                continue;
-            }
         }
         // deny gate FIRST. A denied card is not a candidate at all, so fit-testing
         // it only produces misleading "won't fit on cuda:N" lines for a card that was

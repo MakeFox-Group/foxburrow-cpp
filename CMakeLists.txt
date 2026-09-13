@@ -393,7 +393,7 @@ add_library(foxburrow_core STATIC
     src/host_monitor.cpp
     src/ledger.cpp
     src/header_cache.cpp
-    src/planner_shadow.cpp
+    src/pixel_profiles.cpp
     src/profile_store.cpp
     src/reservation.cpp
     src/residency.cpp

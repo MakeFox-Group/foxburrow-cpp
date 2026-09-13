@@ -245,8 +245,6 @@ struct CachesConfig {
 // Per-card knobs that may live in [defaults] (apply to all GPUs unless
 // overridden in a [GPU-<uuid>] section).
 struct DefaultsConfig {
-    int batch_window_ms       = 0;
-    int batch_max             = 1;
     // Tile-batched VAE forward — applied to BOTH encode and decode paths.
     // The pipeline reads the per-card value and uses it for tiled_vae_decode
     // and tiled_vae_encode_mean. A request can still override per-call via
@@ -572,14 +570,6 @@ struct DefaultsConfig {
     // systemd. The default has to be a mode that works.
     std::string fb_allocator = "own";
 
-    // [defaults] fb_planner — the P2 admission authority (plan §5.2/§9).
-    //   shadow    - the ReservationBook runs beside every stage reserve and
-    //               logs where it disagrees; nothing is gated. Default.
-    //   authority - a stage whose reservation is QUEUED waits (bounded) for a
-    //               grant before running, so the sum of co-resident measured
-    //               working sets stays under the card. Structural refusals
-    //               still only log — claim-time admission owns the reroute.
-    std::string fb_planner = "shadow";
     // [defaults] fb_simulate_poison_device — TEST HOOK ONLY (design doc
     // ABANDON_DEVICE_QUIESCE.md): at startup, marks this cuda ordinal's arena
     // as carrying quarantined bytes, so the poison→offline announcement path
@@ -918,19 +908,6 @@ struct LtxConfig {
 // `[scheduler]` section of foxburrow.ini. (The legacy Σweight scoring knobs are
 // gone — placement is now the value()-argmax signed-ms ranker; §7.10.3.)
 struct SchedulerConfig {
-    // §7.10.7 micro-batch fusion master switch. OFF by default, which is what
-    // the example INI has always documented — benchmarked at only ~7% (4070S) /
-    // ~13% (5080) throughput on 640x768 SDXL, not worth the activation VRAM
-    // against holding more models resident.
-    //
-    // This key did not exist. BrokerConfig::fusion_enabled is only ever
-    // default-constructed and had no setter, so `batch_max` and
-    // `batch_window_ms` — documented, parsed, settable per card — could never
-    // take effect, and the example's instruction to "set the global scheduler
-    // `fusion` switch on" named a key nothing parsed. Enabling ALSO requires a
-    // card with batch_max >= 2.
-    bool fusion = false;
-
     // Terminal jobs (Done/Failed/Cancelled) and their Stages stay resident
     // in the WorkQueue for this long after completion so late /jobs/<id>
     // result polls still resolve; afterwards the SchedulerDriver reaper
@@ -1118,8 +1095,6 @@ struct GpuConfig {
     bool                  caps_raw_captured = false;
 
     // Per-card overrides — std::nullopt = inherit from [defaults]
-    std::optional<int> batch_window_ms;
-    std::optional<int> batch_max;
     std::optional<int> vae_tile_batch;
     std::optional<bool> ltx_tiled_decode;   // see DefaultsConfig::ltx_tiled_decode
     // Per-card `max_parallel = ltx:1, anima:2`. MERGED over [defaults] rather
@@ -1306,12 +1281,6 @@ void finalize_gpu_model_gates(
     bool warn = true);
 
 // Helper: resolve effective per-card value (override > defaults).
-inline int eff_batch_window_ms(const GpuConfig& g, const DefaultsConfig& d) {
-    return g.batch_window_ms.value_or(d.batch_window_ms);
-}
-inline int eff_batch_max(const GpuConfig& g, const DefaultsConfig& d) {
-    return g.batch_max.value_or(d.batch_max);
-}
 inline int eff_vae_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
     return g.vae_tile_batch.value_or(d.vae_tile_batch);
 }

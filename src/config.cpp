@@ -948,8 +948,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     }
 
     if (auto* s = find_section(ini, "defaults")) {
-        c.defaults.batch_window_ms       = get_or<int>(*s, "batch_window_ms",       c.defaults.batch_window_ms);
-        c.defaults.batch_max             = get_or<int>(*s, "batch_max",             c.defaults.batch_max);
         c.defaults.vae_tile_batch        = get_or<int>(*s, "vae_tile_batch",        c.defaults.vae_tile_batch);
         c.defaults.ltx_tiled_decode      = get_or<bool>(*s, "ltx_tiled_decode",  c.defaults.ltx_tiled_decode);
         // RETIRED [defaults] VRAM knobs: parsed into fields nothing read, which
@@ -1008,7 +1006,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.thermal_trace         = get_or<std::string>(*s, "thermal_trace", c.defaults.thermal_trace);
         c.defaults.cuda_alloc_conf       = get_or<std::string>(*s, "cuda_alloc_conf", c.defaults.cuda_alloc_conf);
         c.defaults.fb_allocator          = get_or<std::string>(*s, "fb_allocator", c.defaults.fb_allocator);
-        c.defaults.fb_planner            = get_or<std::string>(*s, "fb_planner", c.defaults.fb_planner);
         c.defaults.fb_simulate_poison_device =
             get_or<int>(*s, "fb_simulate_poison_device", c.defaults.fb_simulate_poison_device);
         c.defaults.fb_arena_mib          = get_or<int>(*s, "fb_arena_mib", c.defaults.fb_arena_mib);
@@ -1136,7 +1133,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<int>(*s, "cpu_bake_slots", c.scheduler.cpu_bake_slots);
         c.scheduler.bake_backend =
             get_or<std::string>(*s, "bake_backend", c.scheduler.bake_backend);
-        c.scheduler.fusion = get_or<bool>(*s, "fusion", c.scheduler.fusion);
         c.scheduler.cpu_load_slots =
             get_or<int>(*s, "cpu_load_slots", c.scheduler.cpu_load_slots);
         c.scheduler.overprovision_slots =
@@ -1244,8 +1240,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         for (const auto& m : split_csv(get_or<std::string>(s, "deny_models", ""))) {
             g.deny_models.insert(m);
         }
-        g.batch_window_ms       = get_opt_int(s, "batch_window_ms");
-        g.batch_max             = get_opt_int(s, "batch_max");
         g.vae_tile_batch        = get_opt_int(s, "vae_tile_batch");
         // Per-card: may the LTX video decode TILE, or must it evict until an
         // untiled decode fits? Default (from [defaults]) is evict.

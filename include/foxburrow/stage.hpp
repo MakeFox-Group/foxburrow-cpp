@@ -1,20 +1,8 @@
-// Stage — the new typed Stage hierarchy.
-//
-// Lives in foxburrow to coexist with the legacy stage_bus.hpp's
-// StageBus (which is reused — see note below).
-//
-// Per ARCHITECTURE.md §1.6 + COMPONENTS.md §C. Stages are
-// daemon-internal sub-units of composite Jobs (Generate). Atomic
-// Jobs do NOT have Stages — they run via Job::run(Lane&).
-//
-// Stages publish outputs to a StageBus and pull inputs from it. The
-// existing foxburrow::StageBus (include/foxburrow/stage.hpp) is reused
-// — its tensor-shuttle semantics are the same in the new design. We
-// only add new Stage subclasses that publish to it.
+// Independently scheduled execution unit with explicit dependencies and outputs.
 
 #pragma once
 
-#include "foxburrow/stage_bus.hpp"     // legacy StageBus reused
+#include "foxburrow/stage_bus.hpp"     // tensor and output ownership
 
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/lane.hpp"
@@ -152,7 +140,7 @@ public:
         return std::string(op_tag_) + "[job " + job_id_ + "]";
     }
 
-    // Cost (true value; subclass computes from runtime params).
+    // Current footprint declaration. Resource-plan migration replaces family estimates.
     virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;
     std::size_t         current_vram_cost() const { return current_bytes_.load(); }
 

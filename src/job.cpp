@@ -13,7 +13,7 @@
 #include "foxburrow/upscale_op.hpp"  // legacy UpscaleParams + run_upscale
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/stage.hpp"
-#include "foxburrow/work_queue.hpp"   // FusedGenerateJob delivers members via on_job_complete
+#include "foxburrow/work_queue.hpp"
 #include "foxburrow/cost_model.hpp"   // §7.8.6 kSdxlUnetSeedBpp for N-wide fused VRAM cost
 #include "foxburrow/progress.hpp"
 
@@ -264,27 +264,6 @@ bool Job::release_result(std::uint64_t expected_revision) {
     return true;
 }
 
-std::vector<std::shared_ptr<Stage>>
-Job::decompose(const StageDecomposerCtx&) {
-    throw std::logic_error(
-        "Job::decompose called on non-composite Job (id=" + id_ + ")");
-}
-
-void Job::run(Lane&) {
-    throw std::logic_error(
-        "Job::run called on composite Job (id=" + id_ + ") — must decompose first");
-}
-
-// ============================================================================
-// Atomic subclass stubs
-//
-// Per Step 1.C scope: types + identity + cost surfaces. The run()
-// bodies that execute the actual model load + forward + result land
-// in the consumer-migration commit. For now they throw "not yet
-// wired" so any accidental invocation fails loudly rather than
-// silently misbehaving.
-// ============================================================================
-
 TagJob::TagJob(JobId id, ModelRef tagger,
                std::vector<std::uint8_t> image_bytes,
                double threshold, int top_k)
@@ -300,37 +279,32 @@ std::size_t TagJob::expected_vram_cost(const Gpu& /*g*/) const {
     return 256ull * 1024 * 1024;
 }
 
-void TagJob::run(Lane& lane)
-{
-    Gpu& g = lane.card();
-    // Delegate to the existing legacy entry point — same load path,
-    // same tagger cache. The scheduler owns the scheduling decision; legacy
-    // owns the execution code. As more atomic kinds get migrated
-    // they all follow this delegation pattern; native execution
-    // (no legacy dependency) lands stage-by-stage.
-    foxburrow::TagParams params;
-    params.tagger_name = tagger_.label;
-    params.input       = image_;
-    params.threshold   = static_cast<float>(threshold_);
-    params.top_k       = top_k_;
-    auto json = foxburrow::run_tag(params, g.device());
-    auto body = json.dump();
-    JobResult r;
-    r.content_type = "application/json";
-    r.bytes.assign(body.begin(), body.end());
-    set_result(std::move(r));
-    // The caller publishes completion after run returns; queued jobs use WorkQueue.
-}
-
-// ============================================================================
-// Single-stage wrappers for the atomic-op jobs that now decompose (caption /
-// bgremove / upscale). Each is one self-finalizing compute Stage that reuses
-// the existing op verbatim, then delivers the JobResult via on_job_complete —
-// so these jobs go through the SAME stage scheduler + VRAM-ledger admission +
-// residency/eviction path + per-stage timing as Generate. No input slots ⇒ the
-// stage is Ready immediately. TagJob stays atomic (runs on the tagger pool).
-// ============================================================================
 namespace {
+class TagStage final : public Stage {
+public:
+    TagStage(JobId job, ModelRef model, std::vector<std::uint8_t> image,
+             double threshold, int top_k)
+        : Stage(std::move(job), "tag", SchedulingClass::Tag, std::move(model)),
+          image_(std::move(image)), threshold_(threshold), top_k_(top_k) {}
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {ContentKey{model_ref(), {}}}; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 256ull << 20; }
+    void run(Lane& lane, StageBus&) override {
+        TagParams params;
+        params.tagger_name = model_ref().label;
+        params.input = image_;
+        params.threshold = static_cast<float>(threshold_);
+        params.top_k = top_k_;
+        const auto body = run_tag(params, lane.card().device()).dump();
+        JobResult result;
+        result.content_type = "application/json";
+        result.bytes.assign(body.begin(), body.end());
+        set_job_result(std::move(result));
+    }
+private:
+    std::vector<std::uint8_t> image_;
+    double threshold_;
+    int top_k_;
+};
 
 class VlmStage : public Stage {
 public:
@@ -448,6 +422,10 @@ CaptionJob::CaptionJob(JobId id, ModelRef vlm,
 std::size_t CaptionJob::expected_vram_cost(const Gpu& /*g*/) const {
     // JoyCaption: NF4 ~8 GiB weights + KV cache for max_new_tokens.
     return 9ull * 1024 * 1024 * 1024;
+}
+
+std::vector<std::shared_ptr<Stage>> TagJob::decompose(const StageDecomposerCtx&) {
+    return {std::make_shared<TagStage>(id(), tagger_, image_, threshold_, top_k_)};
 }
 
 std::vector<std::shared_ptr<Stage>> CaptionJob::decompose(const StageDecomposerCtx& /*ctx*/) {
@@ -618,194 +596,10 @@ GenerateJob::decompose(const StageDecomposerCtx& ctx) {
     return stages;
 }
 
-bool GenerateJob::decomposes() const {
-    // Every Generate family decomposes into a real Stage DAG now —
-    // SDXL (coarse-phase: generate_base / hires_pre / hires_post /
-    // finalize), Z-Image (5 fine-phase stages), Flux2 (5 fine-phase
-    // stages). SD15 falls through to atomic run() because no
-    // SD15Pipeline ships today.
-    switch (family_) {
-        case ModelFamily::SDXL:
-        case ModelFamily::ZImage:
-        case ModelFamily::Flux2:
-        case ModelFamily::Anima:  return true;   // Anima decomposes into the same stage DAG (AnimaStageDecomposer)
-        case ModelFamily::LTX:    return true;   // LTX video decomposes into LtxStageDecomposer's five-stage DAG
-        // H3 has no atomic path at all: its generate() throws, because video and
-        // audio decode are siblings in the DAG rather than a chain.
-        case ModelFamily::MinimaxH3: return true;
-        default:                  return false;
-    }
-}
-
-void GenerateJob::run(Lane& lane)
-{
-    auto* disp = dispatcher_for_generate();
-    if (!disp) {
-        throw std::runtime_error(
-            "GenerateJob::run: no Dispatcher set "
-            "(set_dispatcher_for_generate not called from main)");
-    }
-    // Atomic-execution fallback for composite Generate jobs. Reachable
-    // only if decomposes() returns false (no family does today — every
-    // Generate family decomposes into a real Stage DAG). The Dispatcher
-    // enriches a copy of params_ in-place (resolve_loras + per-card
-    // defaults); the Job's canonical params_ stays untouched.
-    GeneratedImage img = disp->generate_direct(lane.index(), params_);
-
-    JobResult r;
-    r.content_type = "image/png";
-    r.bytes = foxburrow::encode_png_rgb(img.width, img.height,
-        std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-    set_result(std::move(r));
-    // The caller publishes completion after run returns; queued jobs use WorkQueue.
-}
-
 namespace {
 foxburrow::Dispatcher* g_disp_for_gen = nullptr;
 }
 void set_dispatcher_for_generate(foxburrow::Dispatcher* d) { g_disp_for_gen = d; }
 foxburrow::Dispatcher* dispatcher_for_generate()           { return g_disp_for_gen; }
-
-// ---- FusedGenerateJob (§7.10.7 micro-batch) --------------------------------
-FusedGenerateJob::FusedGenerateJob(JobId id, ModelFamily family,
-                                   std::vector<std::shared_ptr<GenerateJob>> members)
-    : Job(std::move(id), JobKind::Generate,
-          members.empty() ? SchedulingClass::Generate : members[0]->sched_class()),
-      family_(family), members_(std::move(members)) {
-    // §U.7 the fused wrapper takes the most-urgent member tier: Free ONLY if EVERY
-    // member is free, else Premium (default) — never starve the batch below its hottest member.
-    bool all_free = !members_.empty();
-    for (const auto& m : members_)
-        if (m->service_tier() != ServiceTier::Free) { all_free = false; break; }
-    if (all_free) set_service_tier(ServiceTier::Free);
-}
-
-ModelRef FusedGenerateJob::primary_model() const {
-    return members_.empty() ? ModelRef{} : members_[0]->primary_model();
-}
-
-std::size_t FusedGenerateJob::expected_vram_cost(const Gpu& g) const {
-    if (members_.empty()) return 0;
-    // §7.8.6 N-WIDE demand: the UNet/VAE weights load ONCE (already in member[0]'s
-    // cost), but the UNet activation scales with the fused width. member[0]'s cost
-    // is weights + ONE sample's activation; add the (N-1) MARGINAL per-sample
-    // activations (≈ bytes-per-pixel × pixels, the same kSdxlUnetSeedBpp the
-    // per-stage reservation uses) so admission counts the REAL batched footprint
-    // and a fused formation can't under-admit and OOM. Only SDXL fuses (v1).
-    const std::size_t base = members_[0]->expected_vram_cost(g);
-    const auto& p = members_[0]->params();
-    const std::size_t per_sample = static_cast<std::size_t>(p.width) *
-        static_cast<std::size_t>(p.height) *
-        static_cast<std::size_t>(vram_coeff::kSdxlUnetSeedBpp);
-    return base + (members_.size() - 1) * per_sample;
-}
-
-void FusedGenerateJob::run(Lane& lane)
-{
-    // A retry can have fewer consumers than its first invocation. Keep an
-    // immutable per-invocation row mapping; removing one member mid-forward
-    // would change the meaning of the already-created batch tensor rows.
-    const auto live = [](const std::shared_ptr<GenerateJob>& member) {
-        const auto state = member->state();
-        return state != JobState::Done && state != JobState::Failed
-            && state != JobState::Cancelled;
-    };
-    std::vector<std::shared_ptr<GenerateJob>> selected;
-    selected.reserve(members_.size());
-    for (const auto& member : members_)
-        if (live(member)) selected.push_back(member);
-    ThreadStageHooks hooks{
-        [&selected, &live](int step, int total) {
-            if (total <= 0) return;
-            for (const auto& member : selected)
-                if (live(member)) member->set_progress(100.0 * step / total);
-        },
-        {},
-        [&selected, &live] {
-            return std::none_of(selected.begin(), selected.end(), live);
-        }};
-    throw_if_cancelled();
-    auto* disp = dispatcher_for_generate();
-    if (!disp) throw std::runtime_error("FusedGenerateJob: no Dispatcher set");
-    // The wrapper is not a WorkQueue owner. Bind against each real member and
-    // retain snapshots across the forward, including a head cancelled mid-run.
-    std::vector<std::shared_ptr<const PreparedSdxlWeights>> prepared;
-    std::vector<std::shared_ptr<GenerateJob>> prepared_members;
-    for (const auto& member : selected) {
-        if (!live(member)) continue;
-        try {
-            auto weights = disp->prepare_sdxl_for_execution(*member);
-            prepared.push_back(std::move(weights));
-            prepared_members.push_back(member);
-        } catch (const CancelledSignal&) {
-            if (live(member)) throw;
-        }
-    }
-    selected = std::move(prepared_members);  // rows are fixed before any forward
-    throw_if_cancelled();
-    std::vector<GenerateParams> reqs;
-    reqs.reserve(selected.size());
-    for (const auto& member : selected) {
-        reqs.push_back(member->params());
-    }
-    if (!members_started_) {
-        members_started_ = true;
-        for (const auto& member : selected)
-            WorkQueue::instance().on_job_started(*member, lane.index());
-    }
-    throw_if_cancelled();
-    // Exceptions must reach the runner's OOM/fault classifier. Members remain
-    // live through local recovery and only the final failure is fanned out.
-    bool same_contents = true;
-    for (std::size_t i = 1; i < prepared.size(); ++i)
-        if (prepared[i] && prepared[0] &&
-            (prepared[i]->base.sha256 != prepared[0]->base.sha256 ||
-             prepared[i]->stack_sig != prepared[0]->stack_sig ||
-             prepared[i]->vae_dtype != prepared[0]->vae_dtype ||
-             prepared[i]->vae_commitment != prepared[0]->vae_commitment)) same_contents = false;
-    if (!same_contents) {
-        // A replacement between members' resolutions cannot change a frozen
-        // attempt. Run its own weights sequentially within the admitted lane.
-        for (std::size_t i = 0; i < selected.size(); ++i) {
-            const auto& member = selected[i];
-            if (!live(member)) continue;
-            ThreadStageHooks one_member{
-                [&member](int step, int total) {
-                    if (total > 0) member->set_progress(100.0 * step / total);
-                }, {}, [&member, &live] { return !live(member); }};
-            try {
-                const auto img = disp->generate_direct(lane.index(), reqs[i]);
-                if (!live(member)) continue;
-                JobResult result;
-                result.content_type = "image/png";
-                result.bytes = foxburrow::encode_png_rgb(img.width, img.height,
-                    std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-                WorkQueue::instance().on_job_complete(*member, std::move(result));
-            } catch (const CancelledSignal&) {
-                if (live(member)) throw;
-            }
-        }
-        set_state(JobState::Done);
-        return;
-    }
-    auto imgs = disp->generate_batch_direct(lane.index(), reqs);
-    if (imgs.size() != selected.size())
-        throw std::runtime_error("fused batch produced a different number of images than members");
-    for (std::size_t i = 0; i < selected.size(); ++i) {
-        if (!live(selected[i])) continue;
-        JobResult result;
-        result.content_type = "image/png";
-        result.bytes = foxburrow::encode_png_rgb(imgs[i].width, imgs[i].height,
-            std::span<const std::uint8_t>(imgs[i].rgb.data(), imgs[i].rgb.size()));
-        WorkQueue::instance().on_job_complete(*selected[i], std::move(result));
-    }
-    set_state(JobState::Done);
-}
-
-void FusedGenerateJob::on_execution_failed(std::string error) {
-    for (const auto& member : members_)
-        WorkQueue::instance().on_job_failed(*member, error);
-    fail(std::move(error));
-}
 
 }  // namespace foxburrow

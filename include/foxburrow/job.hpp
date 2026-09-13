@@ -1,15 +1,4 @@
-// Job — the new typed Job hierarchy.
-//
-// Lives in foxburrow namespace during migration so it coexists with
-// the existing variant-based foxburrow::Job (job.hpp / job_store.hpp).
-// When the old types are removed (in the consumer-migration commit),
-// the namespace was promoted back to foxburrow.
-//
-// Per ARCHITECTURE.md §1.5 + COMPONENTS.md §C. Atomic kinds (TagJob,
-// CaptionJob, BgremoveJob, UpscaleJob) implement run(Lane&) directly;
-// composite GenerateJob implements decompose(ctx) to build a Stage DAG.
-// The two paths share zero virtual methods between Job and Stage —
-// they are deliberately separate hierarchies.
+// Job request, attempt identity, dependency graph and result ownership.
 
 #pragma once
 
@@ -255,12 +244,9 @@ public:
     };
     ResultMeta       result_meta()  const;
 
-    // Decomposition: composite jobs override decomposes()→true and
-    // implement decompose(); atomic jobs override and implement run().
-    virtual bool decomposes() const = 0;
+    // Every job declares its complete dependency graph before GPU execution.
     virtual std::vector<std::shared_ptr<Stage>>
-        decompose(const StageDecomposerCtx& ctx);   // default: throw
-    virtual void run(Lane& lane);                // default: throw
+        decompose(const StageDecomposerCtx& ctx) = 0;
     // The runner calls this only after recovery has chosen the final failure
     // class. Transient execution wrappers fan it out to their public members.
     virtual void on_execution_failed(std::string error);
@@ -300,10 +286,9 @@ public:
            double threshold = 0.2, int top_k = 250);
 
     ModelRef primary_model() const override { return tagger_; }
+    std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    bool decomposes() const override { return false; }
-    void run(Lane& lane) override;
 
 private:
     ModelRef tagger_;
@@ -326,7 +311,6 @@ public:
     ModelRef primary_model() const override { return vlm_; }
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    bool decomposes() const override { return true; }
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
 private:
@@ -347,7 +331,6 @@ public:
     ModelRef primary_model() const override { return bgrem_; }
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    bool decomposes() const override { return true; }
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
 private:
@@ -367,7 +350,6 @@ public:
     ModelRef primary_model() const override { return upscaler_; }
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    bool decomposes() const override { return true; }
     std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
 private:
@@ -396,45 +378,12 @@ public:
     ModelRef primary_model() const override;
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    // Composite Job: families whose StageDecomposer emits REAL Stages
-    // (not ScaffoldStage) decompose into a Stage DAG; families still
-    // on the scaffold stages keep run()-based execution until their
-    // real stages land. The plan's end state is decomposes() == true
-    // for every family.
-    bool decomposes() const override;
-    void run(Lane& lane) override;
-
     std::vector<std::shared_ptr<Stage>>
         decompose(const StageDecomposerCtx& ctx) override;
 
 private:
     ModelFamily      family_;
     GenerateParams   params_;
-};
-
-// §7.10.7 micro-batch: a FUSED group of same-signature GenerateJobs run in ONE
-// batched UNet+VAE pass. Atomic (decomposes()==false); run() calls
-// Dispatcher::generate_batch_direct and delivers each member's image via
-// WorkQueue::on_job_complete (each member keeps its own WS submitter). The fused
-// wrapper itself is transient (not registered in the WorkQueue jobs_ map).
-class FusedGenerateJob : public Job {
-public:
-    FusedGenerateJob(JobId id, ModelFamily family,
-                     std::vector<std::shared_ptr<GenerateJob>> members);
-
-    ModelFamily family() const { return family_; }
-    std::size_t size()   const { return members_.size(); }
-
-    ModelRef primary_model() const override;
-    std::size_t expected_vram_cost(const Gpu& g) const override;
-    bool decomposes() const override { return false; }
-    void run(Lane& lane) override;
-    void on_execution_failed(std::string error) override;
-
-private:
-    ModelFamily family_;
-    std::vector<std::shared_ptr<GenerateJob>> members_;
-    bool members_started_ = false;   // runner-thread only, survives local OOM retry
 };
 
 }  // namespace foxburrow

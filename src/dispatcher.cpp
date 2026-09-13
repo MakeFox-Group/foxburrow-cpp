@@ -20,7 +20,7 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/gpu_class.hpp"
 #include "foxburrow/family_traits.hpp"
-#include "foxburrow/planner_shadow.hpp"   // measured term of the pixel advertisement
+#include "foxburrow/pixel_profiles.hpp"   // measured term of the pixel advertisement
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/png_writer.hpp"
@@ -3018,272 +3018,48 @@ Dispatcher::aggregate_slot_groups(const std::map<int, Opening>& openings) {
 }
 
 std::map<int, Dispatcher::Opening> Dispatcher::slot_openings() const {
-    // ── Per device: is there an opening, and what can it honour? ────────
-    // "Opening" = the accept-gated reveal: a card advertises AT MOST ONE
-    // slot beyond the jobs already committed to it, so the count walks up
-    // only as accepts arrive. The opening's caps are the families whose
-    // measured working set still fits the card's live book headroom and are
-    // not at a per-type/group cap or inside a post-bounce hold-down.
-    const std::size_t lane_n = Gpus::instance().lane_count();
-
-    // Physically-usable workers per device, and the union of capabilities
-    // those workers declare (all workers on one card share a GPU, but take
-    // the union to be safe against transient per-worker cap divergence).
-    std::map<int, std::size_t> workers_on_dev;
-    std::map<int, std::set<std::string>> dev_caps;
-    for (const auto& w : workers_) {
-        if (w->warming_up.load(std::memory_order_relaxed)) continue;
-        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
-        const int dev = w->device.index();
-        if (dev < 0 || dev >= static_cast<int>(lane_n)) continue;
-        auto& card = Gpus::instance().card(dev);
-        if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
-        ++workers_on_dev[dev];
-        std::shared_lock lk(w->gpu_mu);
-        for (const auto& c : w->gpu.capabilities_derived) dev_caps[dev].insert(c);
-    }
-
-    // Per-card openings (computed by the fit filter below), then the drain
-    // rule adjusts them globally before aggregation.
-    std::map<int, std::vector<std::string>> dev_openings;
-    std::map<int, std::size_t>              dev_headroom;
-    std::map<int, std::pair<std::size_t, std::size_t>> dev_lanes;   // dev -> (lanes, free lanes)
-
-    for (const auto& [dev, wcount] : workers_on_dev) {
-        auto& card = Gpus::instance().card(dev);
-        // ACCEPT-GATED REVEAL: one opening iff the card has an idle worker.
-        const std::size_t committed_n = card.active_stage_jobs().size();
-        if (committed_n >= wcount) continue;
-        dev_lanes[dev] = {wcount, wcount - committed_n};
-
-        // Effective headroom = discounted ceiling less one working set per
-        // DISTINCT committed model — the SAME accounting the admission gate
-        // (co_resident_admit) uses, so the advertisement promises exactly what
-        // admission will grant. planner_headroom (book-based) understates
-        // committed pressure until each job reaches its granting stage; using
-        // it here would advertise a slot the gate then rejects (the very
-        // over-promise the owner's requirement 1 forbids).
-        std::size_t headroom = 0;
-        {
-            const std::size_t ceil = foxburrow::planner_discounted_ceiling(dev);
-            std::set<std::string> distinct;
-            std::size_t used = 0;
-            for (const auto& [f, m] : card.active_stage_models()) {
-                const std::string key = m.empty() ? f : m;
-                if (distinct.insert(key).second) {
-                    used += foxburrow::planner_family_working_set(dev, f.c_str());
-                } else {
-                    // Mirror of the gate's per-job workspace charge
-                    // (r-pw B3): a repeat commit of one model shares
-                    // weights, not workspace — advertising without this
-                    // term over-promises by ws per extra same-model job.
-                    const auto fm = foxburrow::planner_measured_working_set(
-                        dev, f.c_str());
-                    if (fm.samples >= foxburrow::kWsMinSamples)
-                        used += fm.workspace_bytes;
-                }
-            }
-            headroom = ceil > used ? ceil - used : 0;
-        }
-
-        // CARD VIDEO-STATE ADVERT (a037fc6 fence): the advert IS the state.
-        // DRAINING advertises NOTHING (admission would grant nothing until the
-        // card empties, so the bot must not offer); VIDEO advertises only
-        // video caps; IMAGE is unchanged — image cards keep advertising video
-        // caps, because accepting video and THEN draining is the design.
-        const auto vstate = card.video_state();
-        if (vstate == Gpu::CardVideoState::Draining) continue;   // 0 slots, instantly
-
-        std::vector<std::string> caps;
-        for (const auto& cap : foxburrow::slot_capabilities()) {
-            if (foxburrow::conditional_capabilities().count(cap)
-                && !const_cast<Dispatcher*>(this)->capability_enabled_anywhere(cap))
-                continue;
-            const auto it = dev_caps.find(dev);
-            if (it == dev_caps.end() || !it->second.count(cap)) continue;
-            // Card must be able to run the family's defining stage (deny gate).
-            if (const char* defining = family_defining_stage(cap)) {
-                bool ok = false;
-                for (const auto& w : workers_) {
-                    if (w->device.index() != dev) continue;
-                    std::shared_lock lk(w->gpu_mu);
-                    if (gpu_allows_op(w->gpu, defining)) { ok = true; break; }
-                }
-                if (!ok) continue;
-            }
-            // Family key for per-type cap + headroom (standalone kinds are
-            // their own key).
-            std::string fam_key;
-            if (const auto* ft = FamilyRegistry::instance().find_by_capability(cap))
-                fam_key = std::string(family_to_string(ft->family));
-            else
-                fam_key = cap;
-            // Per-type cap not exhausted.
-            const int lim = card.max_parallel_for(fam_key);
-            if (lim == 0) continue;                                  // disabled here
-            if (lim > 0 && card.family_active_jobs(fam_key) >= static_cast<std::size_t>(lim))
-                continue;
-            // Video GROUP cap: one video job per card across engines.
-            const auto famv = family_from_string(fam_key);
-            // VIDEO card: image caps not advertised. (IMAGE cards keep
-            // advertising video caps — the enqueue is the drain trigger.)
-            if (famv != ModelFamily::Unknown
-                && vstate == Gpu::CardVideoState::Video && !family_is_video(famv))
-                continue;
-            if (family_is_video(famv)) {
-                const int glim = card.max_parallel_for("video");
-                if (glim >= 0) {
-                    std::size_t vrunning = 0;
-                    for (const ModelFamily vf : kVideoFamilies)
-                        vrunning += card.family_active_jobs(std::string(family_to_string(vf)));
-                    if (vrunning >= static_cast<std::size_t>(glim)) continue;
-                }
-            }
-            // Post-bounce hold-down: don't re-offer a family that just
-            // bounced here until the bot has seen the drop.
-            if (foxburrow::gate_family_held_down(dev, fam_key.c_str())) continue;
-            // BOOK HEADROOM must fit the family — this is the honest-slot
-            // promise: only advertise what admission will actually grant.
-            if (headroom < foxburrow::planner_family_working_set(dev, fam_key.c_str()))
-                continue;
-            caps.push_back(cap);
-        }
-        std::sort(caps.begin(), caps.end());
-        dev_openings[dev]  = std::move(caps);   // may be empty (card full for all families)
-        dev_headroom[dev]  = headroom;
-    }
-
-    // ── ACCEPTED-BUT-UNPLACED BACKPRESSURE ──────────────────────────────────
-    // The per-card gate above counts PLACEMENT-committed jobs (commit_job runs
-    // at placement), but a claim is ACCEPTED and enqueued BEFORE it is placed.
-    // During that accept→place gap committed_jobs() still reads low, so the
-    // cards keep advertising openings for work the daemon has ALREADY taken,
-    // and the bot over-offers into the gap — measured as 400+ accept-then-
-    // reject / orphan churn against a real bot with a deep queue. Those queued
-    // jobs WILL consume the next placements, so they are not free slots: trim
-    // one advertised opening per accepted-but-unplaced job (smallest-headroom
-    // cards first — least able to fit more anyway). The advertisement re-opens
-    // the instant the scheduler places them (queued→committed), giving a tight
-    // offer→place→offer cadence instead of a pile-up. For a single-capable
-    // video family this is what lets ONE h3/ltx job be accepted and RUN here
-    // rather than the bot flooding a card that can hold only one.
-    {
-        std::size_t committed_total = 0;
-        for (const auto& [dev, wc] : workers_on_dev) {
-            (void)wc;
-            committed_total += Gpus::instance().card(dev).active_stage_jobs().size();
-        }
-        const std::size_t in_flight =
-            foxburrow::WorkQueue::instance().main_lane_in_flight();
-        std::size_t accepted_unplaced =
-            in_flight > committed_total ? in_flight - committed_total : 0;
-        if (accepted_unplaced > 0) {
-            std::vector<int> devs;
-            for (auto& [dev, caps] : dev_openings)
-                if (!caps.empty()) devs.push_back(dev);
-            std::sort(devs.begin(), devs.end(),
-                      [&](int a, int b){ return dev_headroom[a] < dev_headroom[b]; });
-            for (int dev : devs) {
-                if (accepted_unplaced == 0) break;
-                dev_openings[dev].clear();
-                --accepted_unplaced;
-            }
-        }
-    }
-
-    // ── DRAIN RULE (B4) ─────────────────────────────────────────────────
-    // A family the bot is queuing (demand>0) that NO card can advertise right
-    // now, but SOME card could serve when it has room, starves forever under
-    // steady other-family load (the classic "sdxl floods the 5090, ltx never
-    // runs"). Fix: that card stops advertising competing families so its
-    // committed work drains and headroom grows to fit the starving family —
-    // then its slot reappears naturally. The bot's demand feed self-limits
-    // this: once the job is claimed the depth drops and the drain releases.
-    {
-        // What families are advertised anywhere right now?
-        std::set<std::string> advertised;
-        for (const auto& [dev, caps] : dev_openings)
-            for (const auto& c : caps) advertised.insert(c);
-
-        // Helper: is F's per-type/group cap available on this card (so a
-        // drained slot could actually run F)?
-        auto family_cap_ok = [](Gpu& card, const std::string& fam) -> bool {
-            const int lim = card.max_parallel_for(fam);
-            if (lim == 0) return false;
-            if (lim > 0 && card.family_active_jobs(fam) >= static_cast<std::size_t>(lim))
-                return false;
-            const auto famv = family_from_string(fam);
-            if (family_is_video(famv)) {
-                const int glim = card.max_parallel_for("video");
-                if (glim >= 0) {
-                    std::size_t vr = 0;
-                    for (const ModelFamily vf : kVideoFamilies)
-                        vr += card.family_active_jobs(std::string(family_to_string(vf)));
-                    if (vr >= static_cast<std::size_t>(glim)) return false;
-                }
-            }
-            return true;
-        };
-
-        for (const auto& [fam, depth] : /* snapshot of demand */ [&]{
-                 std::map<std::string, int> d;
-                 for (const auto& cap : foxburrow::slot_capabilities()) {
-                     std::string fk;
-                     if (const auto* ft = FamilyRegistry::instance().find_by_capability(cap))
-                         fk = std::string(family_to_string(ft->family));
-                     else fk = cap;
-                     if (d.count(fk)) continue;
-                     const int q = demand_for(fk);
-                     if (q > 0) d[fk] = q;
-                 }
-                 return d;
-             }()) {
-            if (depth <= 0) continue;
-            if (advertised.count(fam)) continue;          // already servable — no drain
-            for (auto& [dev, caps] : dev_openings) {
-                auto ci = dev_caps.find(dev);
-                if (ci == dev_caps.end() || !ci->second.count(fam)) continue;  // not F-capable
-                auto& card = Gpus::instance().card(dev);
-                if (!family_cap_ok(card, fam)) continue;   // F can't run here anyway
-                // SM-6: make the commit claim TRUE by code, not by accident —
-                // B4 is image-vs-image only; a non-IMAGE card is never drained
-                // for anything here (its state advert already governs it).
-                if (card.video_state() != Gpu::CardVideoState::Image) continue;
-                // The reserve-for-video clause is GONE: a card DRAINING or
-                // VIDEO for demanded video already advertises no image caps
-                // at all (the state advert above), so B4 cannot drain it for
-                // image. B4 remains for image-vs-image only.
-                const std::size_t need =
-                    foxburrow::planner_family_working_set(dev, fam.c_str());
-                const std::size_t head = dev_headroom.count(dev) ? dev_headroom[dev] : 0;
-                if (head >= need) continue;                // F already fits — its slot will show
-                // B5 additive recovery: the base footprint fits but the
-                // learner's inflation doesn't — we over-inflated from old
-                // bounces; step it back so F can be advertised sooner.
-                if (head >= foxburrow::planner_family_base_ws(fam.c_str()))
-                    foxburrow::gate_learn_recover(dev, fam.c_str());
-                // DRAIN: suppress this card's other openings so it empties
-                // toward F.
-                if (!caps.empty()) {
-                    spdlog::info("[slot-drain] dev={} draining for '{}' "
-                                 "(demand={}, headroom={} MiB < need {} MiB)",
-                                 dev, fam, depth, head >> 20, need >> 20);
-                    caps.clear();
-                }
-            }
-        }
-    }
-
     std::map<int, Opening> out;
-    for (auto& [dev, caps] : dev_openings) {
-        Opening op;
-        op.caps           = std::move(caps);
-        op.headroom_bytes = dev_headroom.count(dev) ? dev_headroom[dev] : 0;
-        if (auto it = dev_lanes.find(dev); it != dev_lanes.end()) {
-            op.lanes      = it->second.first;
-            op.lanes_free = it->second.second;
+    std::map<int, std::set<std::string>> capabilities;
+    for (const auto& worker : workers_) {
+        if (worker->warming_up.load(std::memory_order_acquire)
+            || worker->health.load(std::memory_order_acquire) == Worker::Health::Quarantined)
+            continue;
+        const int device = worker->device.index();
+        auto& card = Gpus::instance().card(device);
+        if (card.power_status() != Gpu::Power::Online || card.defragging()) continue;
+        ++out[device].lanes;
+        std::shared_lock lk(worker->gpu_mu);
+        for (const auto& capability : worker->gpu.capabilities_derived) {
+            const char* defining = family_defining_stage(capability);
+            if (!defining || gpu_allows_op(worker->gpu, defining))
+                capabilities[device].insert(capability);
         }
-        out.emplace(dev, std::move(op));
+    }
+    for (auto& [device, opening] : out) {
+        auto& card = Gpus::instance().card(device);
+        const auto claimed = card.active_stage_count();
+        opening.lanes_free = opening.lanes - std::min(opening.lanes, claimed);
+        opening.headroom_bytes = card.stage_claim_headroom();
+        if (!opening.lanes_free) continue;
+        for (const auto& capability : capabilities[device]) {
+            if (conditional_capabilities().count(capability)
+                && !const_cast<Dispatcher*>(this)->capability_enabled_anywhere(capability)) continue;
+            std::string family = capability;
+            if (const auto* traits = FamilyRegistry::instance().find_by_capability(capability))
+                family = std::string(family_to_string(traits->family));
+            const auto limit = card.max_parallel_for(family);
+            if (limit >= 0 && card.family_active_jobs(family) >= static_cast<std::size_t>(limit)) continue;
+            if (family_is_video(family_from_string(family))) {
+                const auto group_limit = card.max_parallel_for("video");
+                std::size_t active = 0;
+                for (auto member : kVideoFamilies)
+                    active += card.family_active_jobs(std::string(family_to_string(member)));
+                if (group_limit >= 0 && active >= static_cast<std::size_t>(group_limit)) continue;
+            }
+            // A capability opening is not a guessed whole-job byte promise.
+            // Exact stage geometry and components are committed at dispatch.
+            opening.caps.push_back(capability);
+        }
     }
     return out;
 }
@@ -3333,7 +3109,6 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
             // DRAINING advertises nothing, and an idle VIDEO card between two
             // video jobs advertises only video caps — counting either made
             // BurrowFreeSlots overstate for the (mostly image) main lane.
-            if (g.card().video_state() != Gpu::CardVideoState::Image) continue;
         }
         const auto& caps = w->gpu.capabilities_derived;
         if (has_main_lane_capability(caps)) {
@@ -3533,7 +3308,7 @@ std::size_t Dispatcher::worker_family_pixel_ceiling_locked(
     const auto budget = static_cast<std::size_t>(
         static_cast<double>(formula_px) * t.gate_bpp);
     const std::size_t measured_px =
-        planner_measured_feasible_pixels(fam.c_str(), budget);
+        measured_feasible_pixels(fam.c_str(), budget);
     return std::min<std::size_t>(std::max(formula_px, measured_px),
                                  kPixelCeiling);
 }

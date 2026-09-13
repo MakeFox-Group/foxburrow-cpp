@@ -113,8 +113,7 @@ public:
         std::optional<JobKind>  kind_filter  = std::nullopt) const;
 
     // Scheduler-facing iteration.
-    std::vector<std::shared_ptr<Job>>   jobs_needing_placement() const;
-    // Composite Jobs (decomposes()==true) waiting for the scheduler to
+    // Jobs waiting for the scheduler to
     // call StageDecomposer::decompose + admit_stage_dag.
     std::vector<std::shared_ptr<Job>>   jobs_needing_decomposition() const;
     std::vector<std::shared_ptr<Stage>> ready_stages() const;

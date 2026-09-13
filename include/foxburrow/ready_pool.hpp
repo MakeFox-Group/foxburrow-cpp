@@ -1,12 +1,6 @@
 #pragma once
 
-// ready_pool.hpp — the shared per-burrow READY POOL (§7.2.1, glossary line 100).
-// The expensive DENOISE stages feed a burrow-local pool that the scheduler places
-// argmin-cost across this burrow's GPUs (and batches same-signature formations,
-// §7.10.7); the cheap Head / TailDrain stages stay LOCAL to the executor that
-// produced them (no cross-GPU hand-off, no claim CAS). This module is the policy
-// over WorkQueue::ready_stages(): which ready stages are poolable, and the key by
-// which the scheduler coalesces a poolable formation.
+// Ready GPU stages, ordered by enqueue epoch and claimed once per dispatch.
 
 #include "foxburrow/stage_role.hpp"
 #include "foxburrow/stage.hpp"   // Stage, StageId, JobId
@@ -25,36 +19,7 @@
 
 namespace foxburrow {
 
-// FUSION-ELIGIBILITY gate (despite the legacy "feeds_ready_pool" name): does this stage COALESCE
-// with same-signature siblings into a micro-batch? Only Denoise fuses; Head/TailDrain/Atomic get a
-// per-stage key (no coalescing) — see ready_pool_key below, the sole caller. This is NOT pool
-// MEMBERSHIP: under all-stage mobility Head + Denoise BOTH enter the ReadyPool (the driver routes via
-// the classify_stage switch); they differ only in whether their ready_pool_key coalesces.
-[[nodiscard]] inline bool feeds_ready_pool(std::string_view stage_op) {
-    return classify_stage(stage_op) == StageRole::Denoise;
-}
-
-// Coalescing key for a pooled stage so same-signature denoise formations batch
-// (§7.10.7 reads the SAME class the feasibility lattice validated). Non-poolable
-// stages get a per-stage key so they never coalesce.
-[[nodiscard]] inline std::string ready_pool_key(std::string_view model,
-                                                std::string_view stage_op,
-                                                int width, int height, int steps) {
-    if (!feeds_ready_pool(stage_op))
-        return "local:" + std::string(stage_op);
-    return std::string(model) + "|" + std::to_string(width) + "x" +
-           std::to_string(height) + "|s" + std::to_string(steps);
-}
-
-
-// ===========================================================================
-// §S.2.3/§S.2.5 ReadyPool — the SHARED per-burrow pool of denoise-ready stages.
-// A denoise stage enters (admit) once its inputs are satisfied AND its job is
-// ACCEPTED-and-pinned; any eligible GPU pulls via claimable_for_gpu + try_claim.
-// try_claim is the epoch-guarded CAS that realizes the bot's CLAIM as exactly-once
-// against burrow-local truth. The pool NEVER learns batch width B (§S.2.5).
-// ===========================================================================
-enum class ClaimStatus { Pooled, ClaimInFlight, Claimed, Withdrawn };
+enum class ClaimStatus { Pooled, Claimed, Withdrawn };
 
 using ComponentGroupKey = std::string;   // == component_group(model_ref().label)
 
@@ -62,7 +27,7 @@ struct PooledStage {
     std::shared_ptr<Stage> stage;
     JobId             job_id;
     ComponentGroupKey cg;
-        std::uint64_t     enqueued_epoch = 0;
+    std::uint64_t     enqueued_epoch = 0;
     std::chrono::steady_clock::time_point enqueued_at{};  // admit wall-clock, for the staleness reaper
     ClaimStatus       status         = ClaimStatus::Pooled;
     int               claimed_gpu    = -1;   // set on Claimed — for idempotent replay
@@ -116,13 +81,7 @@ public:
         return true;
     }
 
-    // DELETED: claimable_for_gpu(). The home-GPU-pinned variant of all_claimable(),
-    // with zero callers anywhere in the tree — §S.1.6 all-stage mobility replaced
-    // it, and the driver claims exclusively through all_claimable() below.
-
-    // §S.1.6 all-stage mobility: EVERY Pooled stage (head/denoise/tail), GPU-agnostic. The driver
-    // residency-ranks each via the scheduler value()/place() over ALL the burrow's GPUs, so a stage
-    // is claimed onto whichever GPU has its model warm (or is argmin eviction cost) — not home-pinned.
+    // Placement evaluates every permitted GPU independently.
     std::vector<PooledStage> all_claimable() const {
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<PooledStage> out;
@@ -137,16 +96,6 @@ public:
         });
         return out;
     }
-
-    // DELETED: refloat_requeued(). It scanned for ClaimStatus::Claimed entries,
-    // which cannot exist across a tick — try_claim's single caller ends its
-    // branch with an unconditional withdraw(), which erases the entry outright.
-    // The filter therefore skipped everything and it returned 0 on every call.
-    //
-    // Re-queue after an unrecoverable OOM is handled by requeue_stage setting the
-    // stage back to Ready; the driver's next tick sees it in ready_stages() and
-    // re-admits it (admit is idempotent). Nothing needs to move a pool entry back
-    // from Claimed, because nothing leaves one there.
 
     void withdraw(const StageId& sid) {   // cancel / re-float / fail
         std::lock_guard<std::mutex> lk(mu_);

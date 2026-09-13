@@ -36,7 +36,6 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/host_monitor.hpp"
 #include "foxburrow/http_server.hpp"
-#include "foxburrow/planner_shadow.hpp"
 #include "foxburrow/stage_profiler.hpp"
 #include "foxburrow/image_io.hpp"      // set_max_input_edge_limit()
 #include "foxburrow/vae_cache.hpp"
@@ -1151,15 +1150,8 @@ int main(int argc, char** argv) {
     cfg.reconcile_minutes = ini.dirs.reconcile_minutes;
     cfg.per_gpu = std::move(per_gpu);
     cfg.defaults = ini.defaults;
-    // CLI beats INI, and lands on the fields the coalescer resolves through
-    // (eff_batch_max / eff_batch_window_ms over [defaults] + [GPU-<uuid>]).
     cfg.overprovision_slots = ini.scheduler.overprovision_slots;
     cfg.cold_claim_refuse   = ini.scheduler.cold_claim_refuse;
-    if (cfg.defaults.batch_window_ms > 0 && cfg.defaults.batch_max > 1) {
-        spdlog::info("batching: window={}ms, max={} (fusion {})",
-                     cfg.defaults.batch_window_ms, cfg.defaults.batch_max,
-                     ini.scheduler.fusion ? "ENABLED" : "off — set [scheduler] fusion = true");
-    }
     cfg.devices = std::move(devices);
     cfg.inference_dtype = c10::kHalf;
     cfg.tokenizer_vocab  = std::filesystem::path(assets_dir) / "vocab.json";
@@ -1955,8 +1947,6 @@ int main(int argc, char** argv) {
 
         fb::FbCudaAllocator::set_serve_weights(ini.defaults.fb_arena_weights);
         fb::FbCudaAllocator::set_use_slots(ini.defaults.fb_arena_slots);
-        // P2 admission authority ([defaults] fb_planner = shadow|authority).
-        foxburrow::planner_set_authority(ini.defaults.fb_planner == "authority");
         // P6 steps d + D18, UNCONDITIONAL since the demolition: the map
         // serves from the shadow Ledger and the Tracer's per-op accounting
         // mutexes are retired (fb_map_source / fb_tracer deleted with the
@@ -2315,10 +2305,6 @@ int main(int argc, char** argv) {
     // §U.7 SLA force budgets → urgency broker (no premium > 2 min, no free > 5 min by default).
     foxburrow::broker_instance().set_urgency_budgets(ini.scheduler.urgency_premium_budget_ms,
                                                      ini.scheduler.urgency_free_budget_ms);
-    // §7.10.7 micro-batch fusion. Without this the switch could not be turned on
-    // at all: BrokerConfig is only default-constructed, so fusion_enabled was
-    // stuck false and batch_max / batch_window_ms were unreachable knobs.
-    foxburrow::broker_instance().set_fusion_enabled(ini.scheduler.fusion);
     // Point TrafficStats' in_flight/queue_depth columns at the WorkQueue's live
     // job map. Its incremental counters were never wired (on_submit/on_assigned/
     // on_cancelled have no callers), so those fields read a permanent 0 on
@@ -2364,9 +2350,6 @@ int main(int argc, char** argv) {
         spdlog::info("http: request input-edge ceiling set to {} px (largest "
                      "max_input_edge across enabled cards)", widest_in);
     }
-    if (ini.scheduler.fusion)
-        spdlog::info("[scheduler] micro-batch fusion ENABLED — cards with "
-                     "batch_max >= 2 will coalesce compatible generates");
     driver.start();
     foxburrow::set_scheduler_driver_instance(&driver);   // §S.6.2 expose pool demand to credit builder
     spdlog::info("WorkQueue + SchedulerDriver wired");

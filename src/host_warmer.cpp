@@ -498,7 +498,7 @@ void HostWarmer::pump_once_(SchedulerDriver* drv) {
     bool video_busy = false;
     if (Gpus::initialised()) {
         for (Gpu* g : Gpus::instance().all())
-            if (g && g->video_state() != Gpu::CardVideoState::Image) { video_busy = true; break; }
+            if (g && g->video_stages_active()) { video_busy = true; break; }
     }
     // Bounded: each iteration either starts one read or returns.
     for (int guard = 0; guard < 64; ++guard) {

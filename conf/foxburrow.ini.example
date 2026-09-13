@@ -219,24 +219,7 @@ hires_cache_interval   = 5
 overprovision_resident = 2
 overprovision_cold     = 0
 
-# Micro-batch fusion (§7.10.7): coalesce can_batch-compatible pending generates
-# (same model/dims/steps/sampler/scheduler/prediction/zsnr/vae/lora — only seed,
-# prompt and CFG may differ) and run them through ONE batched UNet+VAE pass.
-#
-# OFF BY DEFAULT. Benchmarked on SDXL 640x768/20-step: only ~7% throughput on a
-# 4070S, ~13% on a 5080 — not worth the activation VRAM, which is better spent
-# holding more models resident. To enable, set `[scheduler] fusion = true`
-# AND give a card batch_max >= 2 below — both are required, and until this
-# session the `fusion` key did not exist at all, so batch_max could never
-# take effect no matter what it was set to.
-#
-# `batch_max` is the per-GPU CEILING on the fused width; the effective width is
-#   min(batch_max, co-pending compatible jobs, free_VRAM that admits the N-wide cost).
-# So it is an upper bound, never wider than the card's real free VRAM allows.
-# `batch_window_ms` is how long a job waits for compatible peers to coalesce with
-# (0 = no wait → fusion is opportunistic-only; >0 adds that latency to every job).
-batch_window_ms = 0
-batch_max       = 1
+
 
 # VAE tile-batched forward — pack this many tiles into one VAE forward call.
 # Applies to BOTH decode and encode paths (hires-fix uses both). Trade: VRAM
@@ -697,9 +680,6 @@ pinned       = JTP-3
 
 # 4070 SUPER's 48 MB L2 already keeps VAE weights warm — batching wastes VRAM
 vae_tile_batch  = 1
-# Batching is a tiny win on this card; leave off unless queue depth >1 sustains
-batch_window_ms = 0
-batch_max       = 1
 max_output_edge = 4096
 
 # --- 4060 Ti (8 GB): can't fit a 2× hires UNet pass; otherwise capable -----
@@ -721,9 +701,6 @@ pinned       = RealESRGAN_x2plus
 vae_tile_batch  = 4
 # 8 GB needs more breathing room for cuDNN workspaces — bump to 384 MiB
 cudnn_workspace_mib = 384
-# ~10–12% throughput win measured at B=2 on this card
-batch_window_ms = 200
-batch_max       = 2
 # Keep output reasonable on the tight card
 max_output_edge = 2048
 

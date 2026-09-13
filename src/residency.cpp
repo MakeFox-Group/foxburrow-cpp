@@ -9,7 +9,6 @@
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/shared_module_guard.hpp"
-#include "foxburrow/planner_shadow.hpp"   // shadow reservation release
 
 #include <spdlog/spdlog.h>
 
@@ -779,8 +778,6 @@ void TenancyPins::release() noexcept {
             } catch (...) {}
             held_.clear();
             streams_.clear();
-            shadow_res_ = 0;
-            shadow_res_dev_ = -1;
             device_ = -1;
             return;
         }
@@ -798,15 +795,12 @@ void TenancyPins::release() noexcept {
                               device_, held.name, held.token, held.generation, now);
             r.unpin(held.token, held.base);
         }
-        if (shadow_res_ != 0) planner_shadow_release(shadow_res_dev_, shadow_res_);
     } catch (...) {
         try { spdlog::error("[residency] dev={} pin release bookkeeping failed", device_); }
         catch (...) {}
     }
     held_.clear();
     streams_.clear();
-    shadow_res_ = 0;
-    shadow_res_dev_ = -1;
     device_ = -1;
 }
 

@@ -6,7 +6,6 @@
 
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
 #include "foxburrow/pcie_topology.hpp"   // switch_of(gpu) for the ledger key
-#include "foxburrow/planner_shadow.hpp"
 #include "foxburrow/shared_module_guard.hpp"      // publish_writer_fence — the fp8 multilane NaN
 #include <mutex>
 
@@ -1688,48 +1687,14 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
                  unloaded_keep_bytes / (1024.0 * 1024.0),
                  card().available_bytes() / (1024.0 * 1024.0));
 
-    // P2 shadow admission for the SDXL path — the other reserve entry point
-    // (reserve_stage_run) covers Anima/LTX/H3; without this, half the traffic
-    // never exercises the book. Same contract: verdicts logged, nothing gated.
-    //
-    // Name the REPRESENTATIVE stage this reservation protects so the shadow
-    // looks up that stage's own measured peak, not the family's worst. A
-    // reservation that keeps the UNet is a denoise reservation (the family's
-    // peak working set); one that keeps only CLIP/VAE is a light encode/decode
-    // reservation and must not be charged the denoise peak, or the book
-    // over-refuses legitimate light stages once it holds authority.
-    ShadowVerdict shadow_verdict{};
-    if (device_.is_cuda()) {
-        // The representative stage the reservation protects, by keep set:
-        // UNet -> denoise (the family peak), VAE -> decode, otherwise a
-        // CLIP/text-encode reservation (small, geometry-independent). Naming
-        // it precisely is what lets the shadow charge each the RIGHT measured
-        // peak rather than the family worst.
-        const char* rep_stage =
-            keep.count(ComponentKind::UNet) ? "sdxl_denoise_base"
-          : keep.count(ComponentKind::VAE)  ? "sdxl_vae_decode_final"
-                                            : "sdxl_text_encode";
-        // allow_wait=false: this is the stage's SECOND observe (its
-        // reserve_stage_run grant is already held). Gating it queued the
-        // stage behind a book its own first grant helped fill — the run210
-        // prod lockup. Shadow arithmetic still sees the ask; it just never
-        // blocks here.
-        shadow_verdict = planner_shadow_observe(device_.index(), "sdxl",
-                                                rep_stage, room, card(),
-                                                out_pixels,
-                                                /*allow_wait=*/false);
-    }
-    // GRANT-SAFE SPAN, armed HERE -- the grant exists from this point, and the
-    // make_room below can throw. Constructed later (after make_room) it did
-    // not cover the exact throw its own comment said it closed.
-    struct GrantUnwind {
-        int device;
-        std::uint64_t id;
-        bool armed = true;
-        ~GrantUnwind() {
-            if (armed && id != 0) planner_shadow_release(device, id);
-        }
-    } grant_unwind{device_.index(), shadow_verdict.id};
+    std::size_t required = room;
+    for (const auto& component : card().residency_snapshot())
+        if ((component.token == tok_unet_ && keep.count(ComponentKind::UNet))
+            || (component.token == tok_vae_ && keep.count(ComponentKind::VAE))
+            || (component.token == tok_clip_l_ && keep.count(ComponentKind::CLIP_L))
+            || (component.token == tok_clip_g_ && keep.count(ComponentKind::CLIP_G)))
+            required += component.bytes;
+    require_stage_capacity(card(), required);
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
     // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and
@@ -1804,10 +1769,6 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
         (void)fb::FbCudaAllocator::make_room(device_.index(), room);
 
     (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
-    // (grant_unwind, armed above right after the grant, covers everything from
-    // the shadow verdict to the adoption below: the book used to fill with
-    // leaked grants -- 28,437 MiB granted against a 30,208 MiB card -- when a
-    // throw landed between the two.)
     auto stage_guard = Gpus::instance().card(device_.index()).pin(stage_pins);
     // THE COLD-LOAD TWIN of the pin-by-name fix (run121 black render,
     // 2026-08-10 14:49:47): a freshly-loaded UNet's slot was REFILLED by a
@@ -1917,9 +1878,6 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
     if (keep.count(ComponentKind::CLIP_L)) load_pin_clip_l_ = TenancyPins{};
     if (keep.count(ComponentKind::CLIP_G)) load_pin_clip_g_ = TenancyPins{};
     if (keep.count(ComponentKind::VAE))    load_pin_vae_    = TenancyPins{};
-    if (shadow_verdict.id != 0)
-        stage_guard.adopt_shadow_reservation(device_.index(), shadow_verdict.id);
-    grant_unwind.armed = false;   // adopted — the pins' RAII owns it now
     return stage_guard;
 }
 

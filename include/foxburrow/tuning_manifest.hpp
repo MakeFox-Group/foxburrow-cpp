@@ -18,7 +18,6 @@ using tuning::Operator;
 
 struct TuningManifest {
     // ---- Operator knobs (operator may set; mis-setting only costs perf) --------
-    Operator<bool>   fusion_enabled{true};       // §7.13.4 kill-switch (default ON)
     Operator<bool>   speculation_enabled{true};  // §7.13.4
     Operator<bool>   keeper_enabled{true};       // §7.9
     Operator<int>    keeper_top_n{4};            // §7.9 protected hot set

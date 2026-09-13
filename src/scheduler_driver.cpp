@@ -5,7 +5,6 @@
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"
-#include "foxburrow/planner_shadow.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/prepared_sdxl_model.hpp"
 #include "foxburrow/stage_decomposer.hpp"
@@ -265,9 +264,6 @@ void SchedulerDriver::loop() {
         }
         run_stage_pool_tick(wq);
         if (auto* d = dispatcher_for_generate()) d->host_warmer().pump();
-        for (auto state : {JobState::Done, JobState::Failed, JobState::Cancelled})
-            for (auto& job : wq.list_jobs(state))
-                broker_instance().accept_gate().release(job->id());
         wq.reap_terminal(reap_ttl_);
         if (auto n = wq.reap_stalled(stall_deadline_))
             spdlog::warn("scheduler: watchdog failed {} stalled jobs; executing stages retain their resources until completion", n);

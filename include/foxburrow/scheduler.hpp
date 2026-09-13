@@ -1,16 +1,4 @@
-// Scheduler — single event-driven scheduler with two place()
-// paths sharing one scoring core.
-//
-// Per ARCHITECTURE.md §1.8 + COMPONENTS.md §D. Replaces the legacy
-// foxburrow::Scheduler (job-level greedy) + StageScheduler::pull_next
-// (stage-level pull) when consumer migration completes. For now
-// now THE only abstraction.
-//
-// place(Job&) handles atomic Jobs that don't decompose. place(Stage&)
-// handles stages from composite Jobs. Both construct a lightweight
-// Schedulable view (struct of references — NOT a base class) and
-// hand it to score_and_pick, which is the only place the placement
-// math lives.
+// Rank independently placeable GPU stages using capability, residency and cost.
 
 #pragma once
 
@@ -36,12 +24,7 @@ namespace foxburrow {
 // place(Job&) and place(Stage&); their construction is the only
 // difference between the two paths.
 struct Schedulable {
-    // Cards the CALLER has already committed to a different job's pipeline (the
-    // scheduler-driver's one-active-job hold). place() must not recommend one: the
-    // driver's gate would reject it, leave the stage pooled, and re-place it next
-    // tick onto the SAME card forever — a tight re-place loop that pins the fleet
-    // idle. Placement has to see the constraint the gate enforces, or the two
-    // disagree with no feedback between them. Empty = no constraint.
+    // Temporarily excluded lanes, including rejected physical-card claims.
     std::set<int>   blocked_gpus{};
     // PROBE, NOT A DECISION. Suppresses the [placement]/[force] lines.
     //
@@ -137,12 +120,11 @@ class Scheduler {
 public:
     Scheduler();
 
-    // Two placement paths. Both construct a Schedulable internally
+    // Stage placement constructs a Schedulable internally
     // and delegate to score_and_pick (the shared scoring core).
     // Returns RejectReason if no GPU is eligible (all gates failed
     // OR no GPU can fit even after eviction).
     // `quiet` marks a probe: same answer, no [placement]/[force] logging.
-    PlacementDecision place(const Job& job, bool quiet = false) const;
     PlacementDecision place(const Stage& stage) const;
     // Same, but excluding cards committed to another job (see Schedulable::blocked_gpus).
     PlacementDecision place(const Stage& stage, const std::set<int>& blocked_gpus,

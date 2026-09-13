@@ -15,7 +15,6 @@
 #include "foxburrow/torch_ledger.hpp"      // R2 terminal: progress-stamped grants
 #include "foxburrow/video_preemption.hpp"  // a video stage that OOM'd takes the card
 #include "foxburrow/model_family.hpp"      // family_is_video
-#include "foxburrow/planner_shadow.hpp"    // planner_note_stage_watermark
 
 #include "foxburrow/fp8_quant.hpp"         // quantize_dynamic: warm the per-thread scratch
 
@@ -116,14 +115,8 @@ bool GpuRunner::try_push(Work w) noexcept {
         // fails, erase exactly the newly appended item before releasing mu_.
         bool assigned = false;
         try {
-            assigned = std::visit([](const auto& item) {
-                if (!item) return false;
-                using Item = typename std::decay_t<decltype(item)>::element_type;
-                if constexpr (std::is_same_v<Item, Job>)
-                    return item->set_state(JobState::Assigned);
-                else
-                    return item->set_state(StageState::Assigned);
-            }, inbox_.back());
+            const auto& item = inbox_.back();
+            assigned = item && item->set_state(StageState::Assigned);
         } catch (...) {
             inbox_.pop_back();
             return false;
@@ -255,21 +248,22 @@ void GpuRunner::loop() {
         // retry exit. A failed completion keeps it charged on the offline card.
         struct ClaimCompletion {
             Lane& lane;
-            std::string stage;
+            const Work& stage;
             ~ClaimCompletion() noexcept {
-                if (stage.empty()) return;
                 try {
+                    const auto* arena = lane.card().arena();
+                    if (arena && arena->failed_completion())
+                        throw std::runtime_error("stage completion already failed");
                     lane.stream().synchronize();
-                    lane.card().release_stage_claim(stage);
+                    lane.card().release_stage_claim(stage->id());
                 } catch (...) {
                     if (auto* arena = lane.card().arena()) arena->mark_completion_failed();
                     foxburrow::poison_device(lane.card().cuda_index());
                     try { lane.card().go_offline("stage claim completion failed"); } catch (...) {}
                 }
+                lane.set_ready();
             }
-        } claim_completion{lane_, {}};
-        if (auto* stage = std::get_if<std::shared_ptr<Stage>>(&w); stage && *stage)
-            claim_completion.stage = (*stage)->id();
+        } claim_completion{lane_, w};
         lane_.set_busy();
         foxburrow::StageCtx stage_ctx_storage;   // R2: outlives the block below
         // Record the checkpoint this unit of work is on so the status frame can
@@ -279,11 +273,7 @@ void GpuRunner::loop() {
             std::string m, op;
             std::string load_job_id, load_stage_id;
             std::uint64_t load_attempt_id = 0;
-            if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                m = (*jp)->primary_model().label;
-                load_job_id = (*jp)->id();
-                load_attempt_id = (*jp)->attempt_id();
-            } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+            if (auto* sp = &w) {
                 m = (*sp)->model_ref().label;
                 op = std::string((*sp)->op_tag());   // §S.3.1 predicted_free_ms key
                 load_stage_id = (*sp)->id();
@@ -299,7 +289,7 @@ void GpuRunner::loop() {
             // R2: publish this stage's identity + attempt stamps so
             // reserve_stage_run's structural-refusal terminal can request a
             // progress-guarded torch. Cleared with the load context below.
-            if (auto* scp = std::get_if<std::shared_ptr<Stage>>(&w);
+            if (auto* scp = &w;
                 scp && *scp) {
                 stage_ctx_storage = foxburrow::StageCtx{
                     (*scp)->job_id(), (*scp)->id(),
@@ -323,35 +313,7 @@ void GpuRunner::loop() {
 
         // Fire the start transition exactly once (NOT inside the retryable
         // body below — re-firing on_*_started would double-count in WorkQueue).
-        if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-            // #6: a bot cancel can flip this job to Cancelled (under WorkQueue mu_) between placement and
-            // this run-start. Do NOT overwrite Cancelled->Running — that loses the cancel (on_job_complete
-            // would then observe Running, not Cancelled, and publish a spurious JobDone). If it already
-            // went Cancelled, leave the terminal state intact and skip the start transition; on_job_complete
-            // already guards Done behind a non-Cancelled check, so the (now-moot) result is not published.
-            // Honour set_state's RETURN, exactly as the Stage branch below does.
-            // The old `state() != Cancelled` pre-test only caught one of the
-            // three terminals: an already-FAILED job (GpuOffline, or a peer
-            // stage's failure cascading) passed the test, set_state then refused
-            // the transition anyway — and on_job_started still ran, publishing
-            // JobAssigned AFTER JobFailed and permanently re-adding a g_job_gpus
-            // entry that the terminal had just removed. Testing the return
-            // covers every terminal and cannot drift from set_state's own rule.
-            if ((*jp)->set_state(JobState::Running)) {
-                WorkQueue::instance().on_job_started(**jp, lane_.index());
-            } else {
-                spdlog::info("[gpu-{}] job {} went terminal before run-start "
-                             "— skipping", lane_.index(), (*jp)->id());
-                // ACTUALLY skip it -- the Stage branch below does, this one
-                // logged "skipping" and then ran the terminal job anyway.
-                // Same teardown as the loop tail so the card is not left Busy.
-                lane_.clear_active_model();
-                clear_stage_load_context();
-                foxburrow::set_current_stage_ctx(nullptr);
-                lane_.set_ready();
-                continue;
-            }
-        } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+        if (auto* sp = &w) {
             // Same hazard as the Job branch above: a cancel or a stall-reap can
             // make this stage terminal between placement and run-start. Honour
             // the refusal — running it anyway would execute moot work and
@@ -367,7 +329,6 @@ void GpuRunner::loop() {
                 lane_.clear_active_model();
                 clear_stage_load_context();
         foxburrow::set_current_stage_ctx(nullptr);
-                lane_.set_ready();
                 continue;
             }
             WorkQueue::instance().on_stage_started((*sp)->id(), lane_.index());
@@ -377,10 +338,7 @@ void GpuRunner::loop() {
         // the terminate/signal handler prints exactly which GPU was running which
         // op on which model for which job — enough to replay it. Lock-free, fixed
         // buffer, cleared on the way out below.
-        if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-            foxburrow::crash::note(lane_.index(), "job",
-                                   (*jp)->primary_model().label.c_str(), (*jp)->id().c_str());
-        } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+        if (auto* sp = &w) {
             foxburrow::crash::note(lane_.index(), (*sp)->op_tag().c_str(),
                                    (*sp)->model_ref().label.c_str(), (*sp)->job_id().c_str());
         }
@@ -412,15 +370,7 @@ void GpuRunner::loop() {
             // pre-split. CUDAStreamGuard also sets the current device to the physical
             // card (cuda_index) for the duration of the work.
             c10::cuda::CUDAStreamGuard fox_stream_guard(lane_.stream());
-            if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                auto& job = **jp;
-                // Non-sharable scratch names its job in the memory map.
-                fb::AllocOwnerScope _fb_owner(std::string("job ") + job.id());
-                Gpu::Occupancy _occupancy(lane_.card(), job.id());
-                job.run(lane_);
-                WorkQueue::instance().on_job_complete(
-                    job, JobResult{job.result()});
-            } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+            if (auto* sp = &w) {
                 auto& stage = **sp;
                 const std::int64_t t0_wall = foxburrow::now_utc_ms();
                 const auto t0 = std::chrono::steady_clock::now();
@@ -596,12 +546,6 @@ void GpuRunner::loop() {
                                 : std::pair<std::size_t, std::size_t>{0, 0};
                             const auto [live, peak] = watermark;
                             foxburrow::StageProfiler::instance().stash_carve_peak(dev, lane, peak);
-                            // Failed attempts cannot teach admission that a
-                            // partial forward is a complete working set.
-                            if (completed && std::uncaught_exceptions() == 0)
-                                foxburrow::planner_note_stage_watermark(
-                                    dev, family.c_str(), nullptr, pixels, live, peak,
-                                    foxburrow::stage_attrib_bytes());
                             fb::set_lane_activity(dev, lane, "idle");
                             fb::Tracer::instance().stage_end(dev, lane);
                             spdlog::info("[shadow-peak] dev={} lane={} live={}MiB peak={}MiB", dev, lane, live >> 20, peak >> 20);
@@ -806,7 +750,6 @@ void GpuRunner::loop() {
                 // the consumer be placed back onto it, where its model + latent already live. The post-
                 // stage frag check + any defrag run below; defrag takes the card out of rotation
                 // separately (set_defragging), and the set_ready() at the loop tail then no-ops.
-                lane_.set_ready();
                 WorkQueue::instance().on_stage_complete(stage.id());
                 // Per-card completed-job counter, attributed to the lane that ran
                 // the job's LAST stage. It is exported as gpus[].jobs_done and
@@ -863,7 +806,7 @@ void GpuRunner::loop() {
         // (video_mode_dwell_ms) even if no image job happens to probe admission
         // in that gap. Authoritative signal — the exclusion also stamps on
         // committed-video, but only when something checks the card.
-        if (auto* vsp = std::get_if<std::shared_ptr<Stage>>(&w);
+        if (auto* vsp = &w;
             vsp && *vsp && family_is_video((*vsp)->model_ref().family))
             lane_.card().mark_video_active();
 
@@ -928,9 +871,7 @@ void GpuRunner::loop() {
                           "no card recovery is run because none would help.",
                           lane_.index(), avail_kb >> 10, rss_kb >> 10);
             const char* reason = "host_capacity: host memory exhausted (std::bad_alloc)";
-            if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                (*jp)->on_execution_failed(reason);
-            } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+            if (auto* sp = &w) {
                 WorkQueue::instance().on_stage_failed((*sp)->id(), reason);
             }
             // No record_error(): host exhaustion is machine-wide pressure,
@@ -1088,7 +1029,7 @@ void GpuRunner::loop() {
                     // them sat outside the net and escaped loop().
                     try {
                     std::unordered_set<TenantId> keep;
-                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                    if (auto* sp = &w) {
                         for (auto t : lane_.card().tokens_for((*sp)->keep_set(lane_.card())))
                             if (t != kNoTenant) keep.insert(t);
                     }
@@ -1108,10 +1049,8 @@ void GpuRunner::loop() {
                     // its literal labels hid from the sweep. Keeping too much
                     // only costs a reload the next job would have paid anyway.
                     std::string cur;
-                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
+                    if (auto* sp = &w)
                         cur = (*sp)->model_ref().label;
-                    else if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
-                        cur = (*jp)->primary_model().label;
                     if (!cur.empty()) {
                         for (const auto& s : lane_.card().residency_snapshot())
                             if (s.label == cur) keep.insert(s.token);
@@ -1206,27 +1145,8 @@ void GpuRunner::loop() {
                 // audit, HIGH). cls_oom / cls_byte_gate are declared beside
                 // cancelled_in_retry (the scope the torch gate shares) and
                 // re-assigned from e2 in both retry handlers below.
-                std::shared_ptr<Stage>* sp = std::get_if<std::shared_ptr<Stage>>(&w);
-                if (std::get_if<std::shared_ptr<Job>>(&w) != nullptr) {
-                    spdlog::warn("[gpu-{}] OOM — hard-evicted everything except the "
-                                 "current model ({:.0f} MiB freed) and retrying",
-                                 lane_.index(), freed / (1024.0 * 1024.0));
-                    try {
-                        run_and_finish();
-                        recovered = true;
-                    } catch (const foxburrow::CancelledSignal&) {
-                        cancelled_in_retry = true;
-                        spdlog::info("[gpu-{}] cancelled during OOM retry — unwinding",
-                                     lane_.index());
-                    } catch (const std::exception& e2) {
-                        cls_oom       = is_oom(e2);
-                        cls_byte_gate = is_byte_gate(e2);
-                        cls_msg       = e2.what();
-                        cls_dead      = is_dead_card(cls_msg);
-                        spdlog::error("[gpu-{}] runner: work failed even after hard "
-                                      "evict + retry: {}", lane_.index(), e2.what());
-                    }
-                } else if (sp && *sp
+                std::shared_ptr<Stage>* sp = &w;
+                if (sp && *sp
                            && (*sp)->oom_attempts() < kStageOomRetryCap) {
                     // The VIDEO OOM timer-drain ladder that lived here is GONE
                     // (card-state machine): image and video never co-reside, so
@@ -1304,8 +1224,7 @@ void GpuRunner::loop() {
                              cut < m.size() ? " ..." : "");
             }
             if (!recovered && !cancelled_in_retry && cls_oom && !cls_byte_gate && !card_was_offline) {
-                auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
-                auto* jp = std::get_if<std::shared_ptr<Job>>(&w);
+                auto* sp = &w;
                 // Universal R2: a Stage torches with its own progress stamp; an
                 // atomic Job torches with a synthetic stage id + its single
                 // evict-retry as the stamp (the ledger's same-stamp-twice
@@ -1317,11 +1236,7 @@ void GpuRunner::loop() {
                             lane_.card().cuda_index(), (*sp)->job_id(),
                             (*sp)->id(),
                             {(*sp)->oom_attempts(), (*sp)->requeue_count()}))
-                 || (jp && *jp
-                     && foxburrow::TorchLedger::instance().request(
-                            lane_.card().cuda_index(), (*jp)->id(),
-                            (*jp)->id() + "#atomic",
-                            {1, 0}));
+;
                 if (torch_granted) {
                     struct TorchGuard {   // disarm the fence on every exit
                         int dev;
@@ -1331,9 +1246,8 @@ void GpuRunner::loop() {
                     } _tg{lane_.card().cuda_index()};
                     bool torch_denied = false;
                     (void)foxburrow::torch_card(lane_.card().cuda_index(),
-                                                sp ? (*sp)->job_id() : (*jp)->id(),
-                                                sp ? std::string((*sp)->op_tag())
-                                                   : std::string("atomic_job"),
+                                                (*sp)->job_id(),
+                                                std::string((*sp)->op_tag()),
                                                 &torch_denied);
                     // A cooldown denial must not burn this work's futility
                     // stamp — no torch ran, so its NEXT request at the same
@@ -1344,10 +1258,6 @@ void GpuRunner::loop() {
                                 lane_.card().cuda_index(), (*sp)->job_id(),
                                 (*sp)->id(),
                                 {(*sp)->oom_attempts(), (*sp)->requeue_count()});
-                        else if (jp && *jp)
-                            foxburrow::TorchLedger::instance().cancel(
-                                lane_.card().cuda_index(), (*jp)->id(),
-                                (*jp)->id() + "#atomic", {1, 0});
                     }
                     // Disarm BEFORE the retry (audit C10): while the fence is
                     // armed the dispatcher zeroes BurrowFreeSlots burrow-wide,
@@ -1539,7 +1449,7 @@ void GpuRunner::loop() {
                     // HEALTHY card, which the offline gate then bricks too
                     // (round-7 audit). It bounces as capacity below, so the
                     // bot re-routes the whole job with fresh inputs.
-                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w);
+                    if (auto* sp = &w;
                         sp && !cls_dead && !cls_fault) {
                         // Every stage caches its consumed inputs (take_or_cached), so a
                         // re-queue to ANOTHER card is always safe — the cache migrates
@@ -1589,9 +1499,7 @@ void GpuRunner::loop() {
                     }
                 }
                 if (!requeued) {
-                    if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                        (*jp)->on_execution_failed(fail_msg);
-                    } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                    if (auto* sp = &w) {
                         WorkQueue::instance().on_stage_failed((*sp)->id(), fail_msg);
                     }
                 }
@@ -1684,9 +1592,7 @@ void GpuRunner::loop() {
         } catch (...) {
             spdlog::error("[gpu-{}] runner: work failed with unknown exception",
                           lane_.index());
-            if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                (*jp)->on_execution_failed("unknown");
-            } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+            if (auto* sp = &w) {
                 WorkQueue::instance().on_stage_failed((*sp)->id(), "unknown");
             }
             lane_.card().record_error();
@@ -1698,12 +1604,9 @@ void GpuRunner::loop() {
         // ledger's mutual-torch protection only guards a LIVE beneficiary.
         // Both variants: atomic Jobs hold grants too (RT-2 — the Job-side
         // grant previously leaked until the ≤5s sweep).
-        if (auto* spt = std::get_if<std::shared_ptr<Stage>>(&w); spt && *spt)
+        if (auto* spt = &w; spt && *spt)
             foxburrow::TorchLedger::instance().release(
                 lane_.card().cuda_index(), (*spt)->job_id());
-        else if (auto* jpt = std::get_if<std::shared_ptr<Job>>(&w); jpt && *jpt)
-            foxburrow::TorchLedger::instance().release(
-                lane_.card().cuda_index(), (*jpt)->id());
 
         // FRAGMENTATION CONTROL REMOVED (allocator rewrite, G10).
         //
@@ -1730,7 +1633,6 @@ void GpuRunner::loop() {
         lane_.clear_active_model();
         clear_stage_load_context();
         foxburrow::set_current_stage_ctx(nullptr);
-        lane_.set_ready();
     }
 }
 

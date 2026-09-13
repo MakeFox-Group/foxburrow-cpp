@@ -322,22 +322,11 @@ std::vector<std::shared_ptr<Job>> WorkQueue::list_jobs(
     return out;
 }
 
-std::vector<std::shared_ptr<Job>> WorkQueue::jobs_needing_placement() const {
-    std::vector<std::shared_ptr<Job>> out;
-    std::lock_guard lk(mu_);
-    for (const auto& [id, j] : jobs_) {
-        if (j->state() == JobState::Queued && !j->decomposes()) {
-            out.push_back(j);
-        }
-    }
-    return out;
-}
-
 std::vector<std::shared_ptr<Job>> WorkQueue::jobs_needing_decomposition() const {
     std::vector<std::shared_ptr<Job>> out;
     std::lock_guard lk(mu_);
     for (const auto& [id, j] : jobs_) {
-        if (j->state() == JobState::Queued && j->decomposes()) {
+        if (j->state() == JobState::Queued) {
             // Decomposed yet? Track via the stages_by_job_ map — if it
             // already has an entry the DAG was admitted.
             if (stages_by_job_.find(id) == stages_by_job_.end()) {

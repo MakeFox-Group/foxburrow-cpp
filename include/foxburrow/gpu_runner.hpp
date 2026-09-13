@@ -1,13 +1,5 @@
-// GpuRunner — per-GPU executor thread.
-//
-// One runner per Gpu. Pulls Job or Stage items from its inbox and
-// invokes their run() on its bound GPU. On success, notifies the
-// WorkQueue (on_job_complete or on_stage_complete). On failure,
-// the corresponding failed-event path.
-//
-// This is the counterpart to the legacy Dispatcher::Worker's
-// async_loop. It owns nothing but its thread + inbox; all model
-// loading + execution happens inside the Job/Stage::run() body.
+// One execution thread and CUDA stream per configured GPU lane.
+// Only claimed stages enter the inbox; claims survive until CUDA completion.
 
 #pragma once
 
@@ -23,7 +15,6 @@
 #include <deque>
 #include <exception>
 #include <thread>
-#include <variant>
 
 namespace foxburrow {
 class StageBus;
@@ -42,7 +33,7 @@ public:
     GpuRunner(const GpuRunner&) = delete;
     GpuRunner& operator=(const GpuRunner&) = delete;
 
-    using Work = std::variant<std::shared_ptr<Job>, std::shared_ptr<Stage>>;
+    using Work = std::shared_ptr<Stage>;
 
     // Allocate inbox storage and assign work under the same lock that makes
     // it visible to the runner. Failure leaves its state and pending count

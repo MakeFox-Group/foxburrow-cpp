@@ -1584,15 +1584,11 @@ static asio::thread_pool& ws_handler_pool() {
     return p;
 }
 
-static asio::thread_pool& tagger_pool() {
-    static asio::thread_pool pool(8);
-    return pool;
-}
+
 
 // Centralised submit path. Builds a Job from (kind, params, image_bytes),
 // inserts into JobStore, registers the WS session as the submitter so the
-// eventual result_ready lands point-to-point. Tag requests are handled
-// inline above (direct, parallel) and never reach the queue. Errors return
+// eventual result_ready lands point-to-point for every job type. Errors return
 // early with a `submit_error` frame; success emits `submitted`.
 void ws_handle_submit(WSSession& session,
                       Dispatcher& dispatcher,
@@ -1627,108 +1623,17 @@ void ws_handle_submit(WSSession& session,
         std::to_string(std::chrono::steady_clock::now()
                        .time_since_epoch().count());
 
-    // ---- Tagging is its own thing ----
-    // Run the tagger DIRECTLY on the dedicated tagger pool, in parallel with
-    // the GpuRunner (the tagger's pinned workspace guarantees room), and NEVER
-    // queue it behind generate/upscale work. Bypasses the WorkQueue entirely;
-    // result_ready is delivered inline keyed on req_id when the forward
-    // finishes. No idle-GPU gate — a tag never needs an idle runner.
-    if (kind_str == "tag") {
-        if (image_bytes.empty())
-            return err("missing_payload", "tag: expected binary attachment");
-        if (!dispatcher.tagging_available())
-            return err("tagging_unavailable",
-                "no GPU has a tagger model pinned in foxburrow.ini");
-        const std::string requested = get_or<std::string>(q, "model", "");
-        const std::string resolved  = dispatcher.resolve_pinned_tagger(requested);
-        if (!dispatcher.tagger_model_available(resolved))
-            return err("tagger_unavailable",
-                "requested tagger '" + resolved + "' is not pinned on any GPU");
-        auto dev = dispatcher.tagger_device(resolved);
-        if (!dev)
-            return err("tagger_unavailable",
-                "tagger '" + resolved + "' not loaded on any GPU");
-        auto tagjob = std::make_shared<foxburrow::TagJob>(
-            id_stem + "-tag",
-            foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                foxburrow::ModelSubkind::Tagger, resolved},
-            std::move(image_bytes),
-            get_or<float>(q, "threshold", 0.2f),
-            std::max(1, get_or<int>(q, "top_k", 250)));
-        std::weak_ptr<WSSession> wsess =
-            std::const_pointer_cast<WSSession>(session.shared_from_this());
-        const int dev_index = dev->index();
-        const std::string rq = req_id;
-        // WS tag runs off the tagger pool, not the WorkQueue/EventBus — so it
-        // admits + releases its own "tag" lane slot inline (the EventBus
-        // terminal handlers never fire for it). Release sits right after run()
-        // so a client disconnect (the wsess.lock() early-return below) can't
-        // leak the slot.
-        global_traffic_stats().lane_admit({"tag"});
-        asio::post(tagger_pool().get_executor(),
-            [wsess, tagjob, dev_index, rq, resolved]() {
-                std::string error;
-                // Time the forward so the tag endpoint reports real latency. This path
-                // BYPASSES the WorkQueue, and on_complete() — the ONLY thing that feeds
-                // completed_lifetime / completed_last_hour / p50 / p95 — is called from
-                // exactly one place: the WorkQueue's Running->Done transition. So tagging
-                // could run all day while /status reported endpoints.tag as all-zero, on
-                // every burrow, by construction. lane_admit/lane_release below track
-                // OCCUPANCY only; they are not completion counters. Record it here.
-                const auto tag_t0 = std::chrono::steady_clock::now();
-                try {
-                    // Gpus is a process-lifetime singleton — the ref is stable.
-                    // The tagger runs on the asio pool, outside any GpuRunner,
-                    // so it registers its own occupancy: it is exactly the
-                    // "50 ms pinned tagger arriving at the end of a 13 s stage"
-                    // that the contention clock exists to see.
-                    foxburrow::Gpu::Occupancy _occupancy(
-                        foxburrow::Gpus::instance().card(dev_index), tagjob->id());
-                    tagjob->run(foxburrow::Gpus::instance().lane(
-                        foxburrow::Gpus::instance().card(dev_index).lane_indices().front()));
-                } catch (const std::exception& e) { error = e.what(); }
-                catch (...) { error = "tagger forward failed"; }
-                const double tag_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - tag_t0).count();
-                // Failures are recorded too, per TrafficStats' documented contract, so the
-                // histogram includes failure-mode latency.
-                global_traffic_stats().on_complete(foxburrow::TrafficKind::Tag,
-                                                   resolved, dev_index, tag_ms);
-                // ...and SAY SO, in ONE line like the upscale/bgremove paths. This path
-                // had no spdlog call anywhere (nor does TagJob::run), so tagging was
-                // invisible on both axes at once: no counter and no log line. An operator
-                // reading a burrow's log saw upscale/bgremove traffic and concluded the
-                // card was not tagging, when it may have been serving every tag in the fleet.
-                spdlog::info("tag: gpu={} model={} {} in {:.0f}ms",
-                             dev_index, resolved,
-                             error.empty() ? "ok" : ("FAILED: " + error), tag_ms);
-                global_traffic_stats().lane_release({"tag"});
-                auto s = wsess.lock();
-                if (!s) return;   // client disconnected; drop quietly
-                nlohmann::json meta;
-                meta["type"]   = "result_ready";
-                meta["req_id"] = rq;
-                meta["kind"]   = "tag";
-                if (error.empty()) {
-                    meta["ok"]           = true;
-                    meta["content_type"] = "application/json";
-                    const auto& b = tagjob->result().bytes;
-                    try {
-                        meta["result"] = nlohmann::json::parse(
-                            std::string(b.begin(), b.end()));
-                    } catch (...) { meta["result"] = nullptr; }
-                } else {
-                    meta["ok"]    = false;
-                    meta["error"] = error;
-                }
-                s->push_json(meta);
-            });
-        return;
-    }
-
     std::shared_ptr<foxburrow::Job> job;
     try {
-        if (kind_str == "upscale") {
+        if (kind_str == "tag") {
+            if (image_bytes.empty()) return err("missing_payload", "tag: expected binary attachment");
+            const auto model = dispatcher.resolve_pinned_tagger(get_or<std::string>(q, "model", ""));
+            job = std::make_shared<foxburrow::TagJob>(
+                id_stem + "-tag",
+                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown, foxburrow::ModelSubkind::Tagger, model},
+                std::move(image_bytes), get_or<float>(q, "threshold", 0.2f),
+                std::max(1, get_or<int>(q, "top_k", 250)));
+        } else if (kind_str == "upscale") {
             if (image_bytes.empty())
                 return err("missing_payload", "upscale: expected binary attachment");
             job = std::make_shared<foxburrow::UpscaleJob>(
@@ -2426,7 +2331,6 @@ void ws_handle_claim(WSSession& session,
                 static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count()));
         }
-        foxburrow::broker_instance().accept_gate().accept(id, attempt_epoch);
     }
 
 
@@ -2611,9 +2515,7 @@ nlohmann::json build_readiness_json(
                 }
                 for (const auto& s : stems) res.push_back(s);
             }
-            e["video_state"] = card.video_state() == foxburrow::Gpu::CardVideoState::Image ? "image"
-                             : card.video_state() == foxburrow::Gpu::CardVideoState::Video ? "video"
-                             : "draining";
+            e["video_stages_active"] = card.video_stages_active();
         }
         e["resident"] = std::move(res);
         arr.push_back(std::move(e));
@@ -7197,7 +7099,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // sibling stages on the dead card are cascade-cancelled, not left to run.
         for (const auto& id : affected) {
             auto j = wq.get_job(id);
-            if (j && j->decomposes()) {
+            if (j) {
                 wq.cancel(id);
             } else if (j) {
                 wq.on_job_failed(*j, "gpu " + std::to_string(ev.index)
@@ -7335,8 +7237,6 @@ void HttpServer::stop() {
     // above; this function already fixes that one and simply missed these.
     ws_handler_pool().stop();
     ws_handler_pool().join();
-    tagger_pool().stop();
-    tagger_pool().join();
     // Clear the global the broadcaster reads, so nothing can re-acquire a
     // pointer to a driver that is about to unwind.
     set_scheduler_driver_instance(nullptr);

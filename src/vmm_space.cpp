@@ -340,23 +340,40 @@ std::size_t VmmSpace::unassigned_bytes_locked_() const noexcept {
 std::size_t VmmSpace::band_frontier_free_locked_(Band b,
                                                  const Chunk& c) const noexcept {
     const auto& bs = band_(b);
+    std::uintptr_t lo, hi;
     if (b == Band::durable) {
-        if (c.dur_hw <= c.base) return 0;              // no territory here
-        auto it = bs.free_by_addr.upper_bound(c.dur_hw - 1);  // first >= dur_hw
+        if (c.dur_hw <= c.base) return 0;
+        auto it = bs.free_by_addr.upper_bound(c.dur_hw - 1);
         if (it == bs.free_by_addr.begin()) return 0;
-        --it;                                          // last block below it
+        --it;
         if (it->first + it->second.bytes != c.dur_hw) return 0;
-        // Clamped to this chunk's durable territory: two reservations can come
-        // back VA-adjacent, and va_give_locked_ coalesces by address without a
-        // chunk test, so a block ending at this dur_hw could in principle start
-        // inside the previous chunk. Counting bytes this chunk's frontier claim
-        // will not actually coalesce with would UNDER-size the claim, and an
-        // under-sized claim is a run shorter than the ask.
-        return std::min(it->second.bytes, c.dur_hw - c.base);
+        lo = std::max(it->first, c.base);
+        hi = c.dur_hw;
+    } else {
+        const auto it = bs.free_by_addr.find(c.ws_lw);
+        if (it == bs.free_by_addr.end()) return 0;
+        lo = c.ws_lw;
+        hi = std::min(c.ws_lw + it->second.bytes, c.base + c.bytes);
     }
-    const auto it = bs.free_by_addr.find(c.ws_lw);
-    if (it == bs.free_by_addr.end()) return 0;
-    return std::min(it->second.bytes, c.base + c.bytes - c.ws_lw);
+    // Only the usable suffix/prefix can join new territory. A free byte
+    // sharing a granule with a peer's unfinished commit is not available.
+    // Crediting the whole block would extend by just one granule and still
+    // refuse a large allocation despite a sufficient unassigned gap.
+    std::size_t usable = 0;
+    for (auto cursor = b == Band::durable ? hi : lo;
+         b == Band::durable ? cursor > lo : cursor < hi;) {
+        const auto g = (b == Band::durable ? cursor - 1 : cursor) & ~(gran_ - 1);
+        const auto gi = gindex_(g);
+        if (gi < 0) break;
+        const auto& gr = granules_[static_cast<std::size_t>(gi)];
+        if (gr.quarantined ||
+            (gr.state != GState::mapped && gr.state != GState::unmapped)) break;
+        const auto begin = std::max(g, lo);
+        const auto end = std::min(g + gran_, hi);
+        usable += end - begin;
+        cursor = b == Band::durable ? begin : end;
+    }
+    return usable;
 }
 
 // Longest run of bytes inside [lo, hi) that crosses no QUARANTINED granule.

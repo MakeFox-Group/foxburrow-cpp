@@ -200,6 +200,14 @@ across hosts.
     repeated test cycles on small edits; assemble a coherent change batch,
     then build and validate it. Remote observation remains read-only.
 
+29. **Real daemon workloads determine acceptance.** Start the actual burrow
+    and drive production-shaped jobs through its real API using real models
+    and GPUs. A Python client is a workload driver, not a simulated execution
+    engine. Isolated checks establish only their narrowly stated findings;
+    they cannot stand in for successful real workloads. Prioritize fixing the
+    failures observed under that workload.
+
+
 ## Continuity
 
 Read this file before changing execution, scheduling, caching, memory,

@@ -455,7 +455,7 @@ the native NVFP4, transfer and encoder replacements. Gemma loaded on cuda:1 at
 06:51:07 and completed two LTX jobs; Gemma loaded on cuda:0 at 06:53:22 and
 text encoding progressed to the connector. No new Xid appeared in that sequence.
 The run has failed overall: repeated cuBLAS internal errors, FlashAttention
-cudaFuncSetAttribute/unknown errors, and accepted-job admission refusals remain.
+kernel-launch/unknown errors, and accepted-job admission refusals remain.
 Some unknown errors occur with approximately 512 MiB driver-free, while later
 failures occur with 1-31 MiB; do not attribute every failure to memory based
 only on the generic exception text. The run is still finishing at this checkpoint.
@@ -489,3 +489,24 @@ check is being built from the failing 1536x10240x1280 half GEMM and bf16
 attention geometry. It compares cold and primed kernels under the same
 ledger-derived occupancy, with all test settings in INI. Driver snapshots are
 telemetry; they do not set runtime occupancy. No pressure-check result yet.
+
+Both initial pressure cases passed with 3 MiB driver-free after attention. The
+cold and primed runs had identical physical footprints at execution. The first
+check reserved both outputs simultaneously, leaving 15 MiB at the GEMM launch;
+the revised check reuses the completed first output's storage so the GEMM also
+runs at the requested pressure. This is investigation, not a passing production
+claim. The pinned FlashAttention revision is
+6c4f74fb338e0c3cdb07ac6f5eab5f54fc367c15: line 92 is the post-launch
+C10_CUDA_KERNEL_LAUNCH_CHECK, not cudaFuncSetAttribute (lines 84-85). An earlier
+failed library call may leave a thread error that surfaces there; current logs
+do not establish whether that happened. No driver callback was active during
+the fourth mixed run, so its underlying CUDA reason was not captured.
+
+## Return to real daemon workloads, 07:12 CDT
+
+Both isolated pressure variants passed with 3 MiB driver-free at the GEMM and
+attention completion. Neither reproduced the mixed-run errors; do not infer a
+memory-only diagnosis. The owner reiterated that real daemon workloads are
+the acceptance criterion. Isolated checks are finished. The fifth unchanged
+278-job mixed workload is starting with CUDA driver error logging enabled.
+The local service retains Restart=no and the loopback-only listener.

@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
         require(cudaMemGetInfo(&free, &total) == cudaSuccess, "cannot measure boot capacity");
         arena.seal_boot_budget(std::min(total, free + arena.space_stats().physical));
         snapshot(prime ? "primed boot" : "cold boot", arena);
-        const auto output_bytes = static_cast<std::size_t>(m * n + heads * tokens * head_dim) * 2;
+        const auto output_bytes = static_cast<std::size_t>(std::max(m * n, heads * tokens * head_dim)) * 2;
         const auto available = arena.space_stats().available_bytes();
         const auto slack = config.get<std::size_t>("pressure.slack_mib") << 20;
         require(available > output_bytes + slack, "configured operations do not fit arena");
@@ -96,11 +96,15 @@ int main(int argc, char** argv) {
         auto a = linear();
         stream.synchronize();
         snapshot("linear complete", arena);
+        // Release the completed first output before allocating the next. The
+        // arena reuses its physical pages, keeping pressure at each launch.
+        const auto a_cpu = a.to(torch::kCPU).to(torch::kFloat32);
+        a = torch::Tensor{};
+        (void)arena.settle_pending();
         auto b = attention();
         stream.synchronize();
         snapshot("attention complete", arena);
         // Compare on CPU so validation introduces no additional GPU scratch.
-        const auto a_cpu = a.to(torch::kCPU).to(torch::kFloat32);
         const auto b_cpu = b.to(torch::kCPU).to(torch::kFloat32);
         require(a_cpu.eq(k * 0.015625 + 0.25).all().item<bool>(), "incorrect linear result");
         require(b_cpu.eq(0.125).all().item<bool>(), "incorrect attention result");

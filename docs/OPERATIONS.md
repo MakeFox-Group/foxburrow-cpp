@@ -1,7 +1,7 @@
 # Access and operations
 
-Verified 2026-09-13, approximately 04:20 America/Chicago. Recheck process state
-before acting; checkout revisions do not establish the running executable.
+Access verified 2026-09-13; process state rechecked at 05:48 America/Chicago.
+Recheck before acting; checkout revisions do not establish the running executable.
 
 ## Authorization
 
@@ -80,3 +80,23 @@ During the current validation, the local INI listener is `127.0.0.1` instead of
 its previous `0.0.0.0`. Preserve loopback isolation while testing: the old local
 service was accepting live network jobs. SIGTERM intentionally prints a FATAL
 backtrace in this daemon; do not mistake that block for a spontaneous GPU fault.
+
+
+## Current process checkpoint — September 13, 05:48 CDT
+
+- Glucose: local service running build 97b1e66, PID 154595, started 05:48:20.
+  Native CUDA device 0 is the 5090 with three execution lanes; device 1 is the
+  5080 with one. INI UUID selection preserves native ordinals. Listener remains
+  loopback-only for testing.
+- Maltose: SSH reachable; no foxburrowd process. System and user foxburrow
+  units report inactive. The system unit is disabled. Last daemon log append
+  is 04:31:01, ending with SIGTERM sent by PID 1, UID 0; no GPU stage was in
+  flight. This is evidence of a service stop, not an allocator crash. The host
+  itself has been up since August 25. Journal entries were unavailable to the
+  SSH user. No restart or other remote change was performed.
+- Sucrose: active, PID 403182, unchanged September 12 start time.
+- Carbohydrate: active, PID 876914, unchanged September 8 start time.
+- Lactose: still returns `No route to host`.
+
+Maltose does not have `rg`; use available read-only tools there. Its daemon log
+is approximately 2.94 GB: bound tail windows rather than repeatedly scanning it.

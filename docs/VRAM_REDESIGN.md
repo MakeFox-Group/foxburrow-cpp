@@ -1,11 +1,14 @@
 # VRAM execution redesign
 
-Status: transaction replacement built and VMM suite passed locally on both
-GPUs, 2026-09-13 04:46 CDT. Full workload validation follows. Requirements are
-in REQUIREMENTS.md; access and restrictions are in
-OPERATIONS.md. Remote systems remain read-only. All execution tests run locally
-after substantial change batches. Remove superseded implementations and
-compatibility paths when replacing mechanisms.
+Status, September 13 at 05:48 CDT: allocation transaction, physical admission,
+INI lane selection, library startup, model handoff, peer transfer and completion
+ownership batches are built. VMM checks passed earlier on both cards; the latest
+ownership/transfer/producer-stream checks and protocol checks passed. The new
+full mixed workload is running locally under loopback isolation on build 97b1e66.
+Earlier mixed runs failed; no claim of system correctness or completed redesign
+applies. Current access/state is in OPERATIONS.md, owner law in REQUIREMENTS.md.
+Remote machines remain read-only. Sections below retain dated evidence and
+implementation checkpoints; the latest checkpoint supersedes earlier status.
 
 ## Verified evidence
 
@@ -252,3 +255,27 @@ was only 1 MiB at the first BLAS error, with stock reserved/live both 32 MiB
 and arena committed 30514 MiB. This supports external-library starvation as a
 remaining cause; boot sealing alone does not account for later module/library
 storage. No fixed extra safety margin is being presented as a solution.
+
+
+## Completion batch validation
+
+Build 97b1e66 passed all 106 build steps and the stage-body bus-access check.
+`model_ownership_check` passed on both cards, including captured-stream pin
+release from a foreign thread, retirement refusal while that stream is blocked,
+and typed allocation refusal after completion failure. Protocol tests passed
+result epoch validation, whole-run deadline cancellation, SIGTERM cancellation,
+and exact accounting for interrupted versus unsubmitted fixtures. Evidence:
+`logs/build-completion-ownership.log`, `logs/model-completion-check.log`,
+`logs/testset-protocol-check.log`. Full workload output is currently
+`logs/testset-completion-run.log`; its per-run evidence directory will record
+the result. The daemon started locally at 05:48:20 with four lanes.
+
+Further direct reading found another explicit asynchronous-lifetime violation
+in video_encoder.cpp: a single NV12 surface is unmapped immediately after
+NvEncEncodePicture and reused while up to three outputs are pending. The
+bundled nvEncodeAPI.h requires unmapping after successful NvEncLockBitstream
+for that input. A surface/registration/mapping ring tied to each pending
+output is needed, including teardown and failure paths. No encoder change is
+included in this batch. Existing encoder surfaces also allocate outside the
+arena with cuMemAllocPitch; session-internal storage remains another external
+consumer. These are separate from proof of the BLAS failure cause.

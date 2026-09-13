@@ -961,35 +961,23 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // mid-stage.
         double evict_ms = 0.0;
         const bool has_residency = g.has_residency();
-        // Already-resident bytes of the REQUESTED model on this GPU.
-        // `expected_vram_cost` is the total job footprint (weights +
-        // activations); when the weights are ALREADY here we don't have
-        // to re-allocate them. Without this adjustment the deficit math
-        // double-counts the resident UNet, marks the card as "won't fit
-        // even with full eviction", and the placement scorer drives the
-        // job to a card without the model — the opposite of UNet+LoRA
-        // co-location (EXPECTATIONS §5).
+        // Only declared components with resolved contents can reduce the
+        // allocation cost. A matching checkpoint label can hide different
+        // LoRA stacks or credit a VAE against a denoising stage.
         std::size_t resident_request_bytes = 0;
-        if (!sch.model_ref.label.empty() && has_residency) {
-            const auto& snap = gpu_snapshot(i);
-            std::unordered_set<std::string> credited;   // payload hexes credited (dedup)
-            // (1) M's OWN components resident here, by label (works even with no
-            //     payloads populated — the always-correct baseline).
-            for (const auto& e : snap) {
-                if (e.label == sch.model_ref.label) {
-                    resident_request_bytes += e.bytes;
-                    if (e.payload.valid()) credited.insert(e.payload.digest.hex());
-                }
-            }
-            // (2) cross-checkpoint: M's components whose CONTENT is already resident
-            //     here under a DIFFERENT label (stock CLIP/VAE), each credited once.
-            if (!m_payload_bytes.empty()) {
-                for (const auto& e : snap) {
-                    if (e.label == sch.model_ref.label || !e.payload.valid()) continue;
-                    const std::string h = e.payload.digest.hex();
-                    auto it = m_payload_bytes.find(h);
-                    if (it != m_payload_bytes.end() && credited.insert(h).second)
-                        resident_request_bytes += it->second;
+        if (has_residency && sch.keep_keys_for) {
+            const auto keys = sch.keep_keys_for(g);
+            std::unordered_set<std::string> credited;
+            for (const auto& key : keys) {
+                if (!key.valid()) continue;
+                const auto identity = key.hash.digest.hex();
+                if (!credited.insert(identity).second) continue;
+                for (const auto& row : gpu_snapshot(i)) {
+                    if (!row.payload.valid() || row.payload != key.hash) continue;
+                    if (row.bytes > SIZE_MAX - resident_request_bytes)
+                        throw std::overflow_error("resident stage byte overflow");
+                    resident_request_bytes += row.bytes;
+                    break;
                 }
             }
         }

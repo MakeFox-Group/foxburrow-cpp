@@ -45,8 +45,7 @@ class SafetensorsFile;
 
 // Walk a SafetensorsFile and sum bytes of every tensor whose key
 // matches the prefix corresponding to `kind`, with target-dtype
-// conversion applied (floats convert to inference_dtype; the VAE
-// is always fp32). Returns 0 if nothing matches. Mirrors the logic
+// conversion applied (floats convert to the supplied effective dtype). Returns 0 if nothing matches. Mirrors the logic
 // inside SdxlComponentOwner::real_size_for but as a free function so
 // stage builders can predict per-component VRAM at graph-build
 // time without instantiating a SdxlComponentOwner.

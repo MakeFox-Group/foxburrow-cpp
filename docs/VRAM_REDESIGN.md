@@ -44,6 +44,19 @@ and resize compute the prospective budget before mutation, and failed inbox
 publication rolls back the claim. Uncertain CUDA completion retains the claim
 on the offline device. These are source changes, not validation results.
 
+The next source batch replaces SDXL stage weight constants with immutable
+CPU-prepared tensor storage metadata, uses effective VAE precision in both
+sizing paths, and resolves override identity/header before GPU dispatch.
+Promoted UNet storage is read from the actual pooled representation when
+available; first-promotion peaks and workspace declarations remain unfinished.
+Missing embedded VAE data now surfaces explicitly instead of using a guessed
+size (the checkpoint pool's component-selection identity still needs repair).
+Placement no longer subtracts every resident component bearing a checkpoint
+label from an unrelated stage's cost. Runtime SDXL lifetime pins now precede
+make_room. Stage-success publication moves after resource-guard destruction,
+stream completion, claim release and lane readiness. This batch is UNBUILT and
+UNTESTED; no runtime success is claimed.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a

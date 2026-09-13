@@ -53,20 +53,6 @@ const char* prefix_for(ComponentKind k) {
     return "";
 }
 
-c10::ScalarType target_dtype_for(ComponentKind k, c10::ScalarType inference_dtype) {
-    return (k == ComponentKind::VAE) ? c10::kFloat : inference_dtype;
-}
-
-std::size_t fallback_size(ComponentKind k) {
-    switch (k) {
-        case ComponentKind::CLIP_L: return ComponentSizes::clip_l_bytes;
-        case ComponentKind::CLIP_G: return ComponentSizes::clip_g_bytes;
-        case ComponentKind::UNet:   return ComponentSizes::unet_bytes;
-        case ComponentKind::VAE:    return ComponentSizes::vae_bytes_fp32;
-    }
-    return 0;
-}
-
 [[maybe_unused]] const char* kind_subkind(ComponentKind k) {
     switch (k) {
         case ComponentKind::CLIP_L: return "clip_l";
@@ -1435,8 +1421,7 @@ std::size_t sdxl_component_bytes_on_device(
     bool vae_from_override)
 {
     const char* prefix = vae_from_override ? "" : prefix_for(kind);
-    const c10::ScalarType tgt = target_dtype_for(kind, inference_dtype);
-    const std::size_t tgt_size = c10::elementSize(tgt);
+    const std::size_t tgt_size = c10::elementSize(inference_dtype);
     std::size_t total = 0;
     for (const auto& key : file.keys()) {
         if (*prefix && !starts_with(key, prefix)) continue;
@@ -1446,7 +1431,13 @@ std::size_t sdxl_component_bytes_on_device(
                             entry->dtype == "BF16" || entry->dtype == "F64");
         const std::size_t elem = is_fp ? tgt_size : safetensors_dtype_size(entry->dtype);
         std::size_t numel = 1;
-        for (int64_t d : entry->shape) numel *= static_cast<std::size_t>(d);
+        for (int64_t d : entry->shape) {
+            if (d < 0 || (d && numel > SIZE_MAX / static_cast<std::size_t>(d)))
+                throw std::overflow_error("SDXL tensor shape overflow");
+            numel *= static_cast<std::size_t>(d);
+        }
+        if (!elem || numel > (SIZE_MAX - total) / elem)
+            throw std::overflow_error("SDXL tensor storage overflow");
         total += numel * elem;
     }
     return total;
@@ -1469,7 +1460,7 @@ std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
     // The lookup is a pool hash lookup, not a file read, and it must stay
     // per-call: the fp8 master does not exist until the first promotion, so
     // an answer cached before that point is the wrong one for every job after.
-    if (k == ComponentKind::UNet && sdxl_ckpt_ && device_.is_cuda()) {
+    if (k == ComponentKind::UNet && sdxl_ckpt_ && device_.is_cuda() && pending_bake_sig_.empty()) {
         const ContentKey clean = unet_content_key(
             sdxl_ckpt_->unet_payload, /*bake_sig=*/std::string(),
             inference_dtype_, label_);
@@ -1479,30 +1470,33 @@ std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
         }
     }
 
-    if (cached > 0) return cached;
+    const auto target_dtype = k == ComponentKind::VAE
+        ? global_vae_cache().effective_dtype(static_cast<bool>(vae_override_), vae_dtype_override_)
+        : inference_dtype_;
+    if (k != ComponentKind::VAE && cached > 0) return cached;
 
     // VAE override path keeps the safetensors-based estimator — a
     // standalone .safetensors file is still the source.
     if (k == ComponentKind::VAE && vae_override_) {
         const std::size_t total = sdxl_component_bytes_on_device(
-            vae_override_.header(), k, inference_dtype_, /*vae_from_override=*/true);
-        if (total == 0) return fallback_size(k);
+            vae_override_.header(), k, target_dtype, /*vae_from_override=*/true);
+        if (total == 0) throw std::runtime_error("SDXL component has no tensor storage");
         cached = total;
         return cached;
     }
 
-    if (!sdxl_ckpt_) return fallback_size(k);
+    if (!sdxl_ckpt_) throw std::logic_error("SDXL component sizing requires a prepared checkpoint");
 
     std::size_t total = 0;
     switch (k) {
-        case ComponentKind::CLIP_L: total = sdxl_ckpt_->clip_l->bytes(); break;
-        case ComponentKind::CLIP_G: total = sdxl_ckpt_->clip_g->bytes(); break;
-        case ComponentKind::UNet:   total = sdxl_ckpt_->unet->bytes();   break;
+        case ComponentKind::CLIP_L: total = sdxl_ckpt_->clip_l->bytes_as(target_dtype); break;
+        case ComponentKind::CLIP_G: total = sdxl_ckpt_->clip_g->bytes_as(target_dtype); break;
+        case ComponentKind::UNet:   total = sdxl_ckpt_->unet->bytes_as(target_dtype);   break;
         case ComponentKind::VAE:
-            total = sdxl_ckpt_->vae ? sdxl_ckpt_->vae->bytes() : 0;
+            total = sdxl_ckpt_->vae ? sdxl_ckpt_->vae->bytes_as(target_dtype) : 0;
             break;
     }
-    if (total == 0) return fallback_size(k);
+    if (total == 0) throw std::runtime_error("SDXL component has no tensor storage");
     cached = total;
     return cached;
 }
@@ -1712,64 +1706,13 @@ TenancyPins SDXLPipeline::ensure_vram_for_stage(
         if (tok_lora_ != kNoTenant) stage_pins.push_back(tok_lora_);
     }
 
-    // Exception-safe pin window. Admission runs a wide CUDA path (reserve_for →
-    // per-victim unload hooks → CUDACachingAllocator::emptyCache /
-    // cudaMemGetInfo) that can raise a NON-OOM c10::Error. If it throws, the pins
-    // MUST be released — otherwise they leak FOREVER: any_component_pinned()
-    // sticks true → the dispatcher's pipeline-shedding loop skips this pipeline →
-    // its components stay use_count>1 → the module cache declines eviction → the
-    // card is wedged holding an un-droppable stale model. Fleet-wide that idles
-    // GPUs (0% util with the wrong model resident) and only a restart clears it —
-    // the "runs fine for a while, then degrades" starvation.
-    //
-    // Release is COUNTED, over exactly the tokens this call pinned. The old
-    // wording here justified a blanket release with "boolean pins are
-    // idempotent"; that was true of the original boolean flag and became WRONG
-    // when pinning became a refcount — a blanket release would decrement tokens
-    // never pinned here and double-decrement ones the unwinding reservation is
-    // about to release, dropping a pin another holder still owns.
-    // Admission goes through Gpu::try_reserve -- the card, not the ledger object.
-    // PIN what the stage needs; the arena finds the room when it is asked for.
-    //
-    // The byte arithmetic above (room, hold, unloaded_keep_bytes) computed how
-    // much to reserve AHEAD of the forward. Nothing reserves ahead now, so it
-    // survives only as the log line that says what the stage expects -- useful
-    // for reading a trace, load-bearing for nothing.
-    //
-    // ONLY hard_active IS PINNED. soft_active is not, and collapsing the two was
-    // a real regression rather than a simplification.
-    //
-    // soft_active is BY CONSTRUCTION the components NOT in this stage's keep set
-    // (see add_soft above). Under the ledger it expressed an eviction ORDER --
-    // "take other models' components first, these second" -- which is a
-    // preference. A pin is not a preference; it is an absolute refusal, and
-    // handing one to every component the stage explicitly said it does not need
-    // makes the stage's own declaration meaningless.
-    //
-    // Measured on a 1792x1792 SDXL job: at the VAE decode, keep={VAE}, and the
-    // UNet plus both CLIP encoders -- 6,460 MiB the stage had just finished with
-    // -- were pinned anyway. Reclaim correctly refuses pinned slots, so it found
-    // nothing to take, and the decode's 1,153 MiB tile activation fell through
-    // to stock on a card with gigabytes of evictable weights sitting on it. That
-    // was every one of the 33 allocator OOM throws in a stress run.
-    //
-    // Unpinned does not mean discarded: a soft component is still resident, and
-    // it is only displaced if something actually needs its slot. That is exactly
-    // the ordering soft_active was invented to express, and the arena expresses
-    // it structurally -- a refill displaces its own slot's occupant and nothing
-    // else -- so the set has no work left to do here.
+    // Acquire lifetime protection before any eviction or allocator call.
+    // Components outside this stage remain eligible for cost-based eviction.
     (void)soft_active;
-
-    // MAKE ROOM FIRST, THEN PIN -- see reserve_for_stage in gpu.cpp for why the
-    // miss path alone is too late. `room` is exactly the figure this function
-    // has always computed (the stage's transient hold plus the keep-set
-    // components not resident yet); it stopped being load-bearing when
-    // reservations died, and this is the one honest use left for it.
+    auto stage_guard = card().pin(stage_pins);
     if (device_.is_cuda() && room > 0)
         (void)fb::FbCudaAllocator::make_room(device_.index(), room);
 
-    (void)hold; (void)unloaded_keep_bytes; (void)activation_bytes;
-    auto stage_guard = Gpus::instance().card(device_.index()).pin(stage_pins);
     // THE COLD-LOAD TWIN of the pin-by-name fix (run121 black render,
     // 2026-08-10 14:49:47): a freshly-loaded UNet's slot was REFILLED by a
     // concurrent same-layout load 22 ms after this job's placement — in the

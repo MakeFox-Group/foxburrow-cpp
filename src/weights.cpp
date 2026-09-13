@@ -786,6 +786,20 @@ ComponentPayloadHash Weights::content_payload() const {
     return cache->payload;
 }
 
+std::size_t Weights::bytes_as(c10::ScalarType target_dtype) const {
+    std::size_t total = 0;
+    for (const auto& [name, tensor] : params_) {
+        (void)name;
+        const auto count = static_cast<std::size_t>(tensor.numel());
+        const auto size = tensor.is_floating_point()
+            ? c10::elementSize(target_dtype) : tensor.element_size();
+        if (count > (SIZE_MAX - total) / size)
+            throw std::overflow_error("weight representation byte overflow");
+        total += count * size;
+    }
+    return total;
+}
+
 const torch::Tensor* Weights::get(std::string_view stripped_key) const {
     auto it = params_.find(std::string(stripped_key));
     if (it == params_.end()) return nullptr;

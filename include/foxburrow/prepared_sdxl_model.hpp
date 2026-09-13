@@ -4,6 +4,7 @@
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/stage_model_identity.hpp"
 
+#include <array>
 #include <functional>
 #include <mutex>
 
@@ -21,6 +22,11 @@ struct PreparedSdxlWeights {
     bool baked = false;
     bool embedded_vae = true;
     std::string vae_commitment;
+    std::string vae_label;
+    bool metadata_ready = false;
+    c10::ScalarType inference_dtype = c10::kHalf;
+    // CLIP-L, CLIP-G, UNet, VAE. Values describe prepared tensor storage.
+    std::array<std::size_t, 4> component_bytes{};
     ModelSource verified_vae_source;
     c10::ScalarType vae_dtype = c10::kFloat;
     // Actual pool handles keep their allocations accounted for and prevent
@@ -42,6 +48,7 @@ public:
         Job& owner, bool cached_only, bool require_bake, const Builder& build);
     std::shared_ptr<const PreparedSdxlWeights> snapshot() const;
     std::string commitment() const;
+    std::size_t component_bytes(ModelSubkind component, const torch::Device& device) const;
     ModelRef model_ref(const ModelRef& declared) const override;
     std::vector<ContentKey> component_keys(
         const std::vector<ModelSubkind>& components) const override;
@@ -54,6 +61,7 @@ private:
     std::string label_;
     std::string commitment_;
     std::string stack_sig_;
+    std::string vae_label_;
     bool gpu_bake_ = false;
     bool baked_ = false;
     SDXLCheckpointPayloads payloads_;

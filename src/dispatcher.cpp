@@ -1709,11 +1709,13 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (!source) return std::shared_ptr<PreparedSdxlWeights>{};
             next->base = *source;
             next->label = entry->name;
+            next->inference_dtype = config_.inference_dtype;
             next->gpu_bake = bake_on_gpu();
             next->request_sig = lora_request_identity(req.loras);
             const std::string chosen = req.vae_override == "embedded" ? std::string{}
                 : !req.vae_override.empty() ? req.vae_override : config_.vae_sdxl_default;
             next->embedded_vae = chosen.empty();
+            next->vae_label = chosen.empty() ? entry->name : chosen;
             next->vae_commitment = "embedded";
             std::optional<c10::ScalarType> requested_vae_dtype;
             if (!req.vae_dtype.empty())
@@ -1722,6 +1724,7 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
             if (!chosen.empty()) {
                 const auto path = resolve_vae_path(chosen, config_.vaes_dir);
                 ModelSource vae_source(path);
+                next->verified_vae_source = vae_source;
                 if (const auto known = vae_source.known_content_tag()) {
                     next->vae_commitment = *known;
                     next->verified_vae_source = std::move(vae_source);
@@ -1801,6 +1804,30 @@ std::shared_ptr<const PreparedSdxlWeights> Dispatcher::prepare_sdxl_identity(
         if (next->baked) {
             next->stack.clear();
             next->lora_masters.clear();
+        }
+        // Resolve header and representation metadata on the CPU preparation
+        // lane. The scheduler's opportunistic cache probe never opens files.
+        if (!cached_only) {
+            if (!next->embedded_vae)
+                next->vae_commitment = next->verified_vae_source.content_tag();
+            const auto& checkpoint = *next->checkpoint;
+            if (!checkpoint.clip_l || !checkpoint.clip_g || !checkpoint.unet)
+                throw std::runtime_error("SDXL checkpoint is missing a required component");
+            next->component_bytes[0] = checkpoint.clip_l->bytes_as(next->inference_dtype);
+            next->component_bytes[1] = checkpoint.clip_g->bytes_as(next->inference_dtype);
+            next->component_bytes[2] = checkpoint.unet->bytes_as(next->inference_dtype);
+            if (next->embedded_vae) {
+                if (!checkpoint.vae)
+                    throw std::runtime_error("SDXL checkpoint has no embedded VAE");
+                next->component_bytes[3] = checkpoint.vae->bytes_as(next->vae_dtype);
+            } else {
+                next->component_bytes[3] = sdxl_component_bytes_on_device(
+                    next->verified_vae_source.header(), ComponentKind::VAE,
+                    next->vae_dtype, true);
+            }
+            for (const auto bytes : next->component_bytes)
+                if (!bytes) throw std::runtime_error("SDXL component contains no tensor storage");
+            next->metadata_ready = true;
         }
         return next;
     });

@@ -254,6 +254,7 @@ void GpuRunner::loop() {
         struct ClaimCompletion {
             Lane& lane;
             const Work& stage;
+            bool success = false;
             ~ClaimCompletion() noexcept {
                 try {
                     const auto* arena = lane.card().arena();
@@ -265,8 +266,20 @@ void GpuRunner::loop() {
                     if (auto* arena = lane.card().arena()) arena->mark_completion_failed();
                     foxburrow::poison_device(lane.card().cuda_index());
                     try { lane.card().go_offline("stage claim completion failed", false); } catch (...) {}
+                    success = false;
                 }
                 lane.set_ready();
+                if (success) {
+                    try {
+                        const auto owner = WorkQueue::instance().get_job_for_stage(stage->id());
+                        WorkQueue::instance().on_stage_complete(stage->id());
+                        if (owner && owner->state() == JobState::Done)
+                            lane.note_job_completed();
+                    } catch (const std::exception& error) {
+                        spdlog::error("[gpu-{}] stage completion publication failed: {}",
+                                      lane.index(), error.what());
+                    }
+                }
             }
         } claim_completion{lane_, w};
         lane_.set_busy();
@@ -748,25 +761,10 @@ void GpuRunner::loop() {
                     rec.alloc_ms           = alloc_ms;
                     foxburrow::publish_stage_timing(rec);
                 }
-                // Mark THIS card free BEFORE signalling the next stage ready. on_stage_complete() below
-                // publishes StageReady, which the driver places SYNCHRONOUSLY — if this card is still
-                // Busy then, the consumer (e.g. VAE after denoise, or the next denoise after text_encode)
-                // flees to an idle COLD sibling and reloads its model there. Freeing the card here lets
-                // the consumer be placed back onto it, where its model + latent already live. The post-
-                // stage frag check + any defrag run below; defrag takes the card out of rotation
-                // separately (set_defragging), and the set_ready() at the loop tail then no-ops.
-                WorkQueue::instance().on_stage_complete(stage.id());
-                // Per-card completed-job counter, attributed to the lane that ran
-                // the job's LAST stage. It is exported as gpus[].jobs_done and
-                // /api/v1/gpus.jobs_completed, and it read a permanent 0: the only
-                // increments were generate_direct (reachable solely for SD15,
-                // which ships no pipeline) and generate_batch_direct (behind
-                // fusion, off by default). The live stage path never touched it.
-                // Checked AFTER on_stage_complete, which is what may flip the job
-                // terminal.
-                if (auto j = WorkQueue::instance().get_job_for_stage(stage.id());
-                    j && j->state() == JobState::Done)
-                    lane_.note_job_completed();
+                // Publication waits until every stage-local guard is destroyed,
+                // CUDA completion is established, the physical claim is released,
+                // and this lane is eligible for the dependent stage.
+                claim_completion.success = true;
             }
         };
 

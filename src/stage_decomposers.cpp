@@ -117,6 +117,19 @@ sdxl_keep_keys(const Stage& stage, std::initializer_list<SdxlComp> comps)
     return {};
 }
 
+std::size_t sdxl_component_storage(const Stage& stage, const Gpu& gpu,
+                                   std::initializer_list<ModelSubkind> components) {
+    const auto prepared = std::dynamic_pointer_cast<const PreparedSdxlModel>(stage.model_identity());
+    if (!prepared) throw std::logic_error("SDXL stage has no prepared model identity");
+    std::size_t total = 0;
+    for (const auto component : components) {
+        const auto bytes = prepared->component_bytes(component, gpu.device());
+        if (bytes > SIZE_MAX - total) throw std::overflow_error("SDXL stage weight byte overflow");
+        total += bytes;
+    }
+    return total;
+}
+
 // KEEP-SET KEYS BY REFERENCE — "pin MY components", the question a keep set asks.
 //
 // sdxl_keep_keys() above answers it by CONTENT, which it can only do because the
@@ -281,9 +294,6 @@ constexpr double kFlux2ActivationBytesPerPixel  = vram_coeff::kFlux2DitGateBpp;
 // allocator + the OOM-recovery escalation, NOT by inflating the gate.
 constexpr double kPeakMultiplier = 1.0;
 
-constexpr std::size_t kSdxlUnetWeightsBytes   = 5156ull * kMiB;   // 5.04 GiB
-constexpr std::size_t kSdxlClipBothWeightsBytes = 1695ull * kMiB; // CLIP-L 235 + CLIP-G 1460
-constexpr std::size_t kSdxlVaeWeightsBytes    = 356ull  * kMiB;
 constexpr std::size_t kEsrganWeightsBytes     = 67ull   * kMiB;   // x4-UltraSharp
 // Shared with FamilyTraits::keep_estimate via cost_model.hpp — see the note
 // there. Keeping a second copy here is what let the two disagree by 3x.
@@ -502,8 +512,8 @@ public:
     // series, 2026-09); the census caveat above is resolved — no run() body
     // in this file may call bus.take() directly (build tripwire enforces it).
     bool retriable() const override { return true; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return kSdxlClipBothWeightsBytes;
+    std::size_t expected_vram_cost(const Gpu& gpu) const override {
+        return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlClipL, ModelSubkind::SdxlClipG});
     }
     void run(Lane& lane, foxburrow::StageBus&) override {
         auto gj = generate_job_for(*this);
@@ -595,10 +605,10 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, width_, height_}));
     }
-    std::size_t expected_vram_cost(const Gpu&) const override {
+    std::size_t expected_vram_cost(const Gpu& gpu) const override {
         // UNet + activations at this pass's resolution. CLIPs are NOT counted: the denoise reservation
         // keeps only {UNet}, so the CLIPs used by a local re-encode are evicted before the activation peak.
-        return kSdxlUnetWeightsBytes
+        return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlUnet})
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel);
     }
@@ -682,11 +692,11 @@ public:
         declare_output({out_slot, consumers});
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
+    std::size_t expected_vram_cost(const Gpu& gpu) const override {
         // weights + the activation for THIS decode's output resolution (base OR hires). The old separate
         // hires stage dropped the activation term entirely because it never carried its dims — fixed by
         // passing the hires dims through, so the larger hires decode is no longer footprint-under-counted.
-        return kSdxlVaeWeightsBytes
+        return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlVae})
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel / 4.0);
     }
@@ -872,9 +882,9 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     StageRole role() const override { return StageRole::TailDrain; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
+    std::size_t expected_vram_cost(const Gpu& gpu) const override {
         // VAE weights + per-pixel activation at hires resolution.
-        return kSdxlVaeWeightsBytes
+        return sdxl_component_storage(*this, gpu, {ModelSubkind::SdxlVae})
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel / 4.0);
     }

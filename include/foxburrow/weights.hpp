@@ -254,6 +254,9 @@ public:
     std::size_t           bytes()       const noexcept { return bytes_; }
     std::size_t           param_count() const noexcept { return params_.size(); }
 
+    // Storage after casting floating tensors; integer buffers retain their dtype.
+    std::size_t bytes_as(c10::ScalarType target_dtype) const;
+
     // Look up by stripped key. Returns nullptr if absent.
     const torch::Tensor* get(std::string_view stripped_key) const;
 

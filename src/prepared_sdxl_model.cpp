@@ -48,7 +48,7 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
         throw CancelledSignal{};
     }
     auto old = snapshot();
-    if (old && (!require_bake || old->baked || old->gpu_bake || old->stack.empty())) return old;
+    if (old && (cached_only || old->metadata_ready) && (!require_bake || old->baked || old->gpu_bake || old->stack.empty())) return old;
     auto next = build(old);
     if (!next) return old;
     if (!next->checkpoint || !next->checkpoint_master ||
@@ -69,6 +69,7 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     // All allocating metadata copies precede ownership publication.
     std::string label = next->label;
     std::string sig = next->stack_sig;
+    std::string vae_label = next->vae_label;
     SDXLCheckpointPayloads payloads;
     if (next->gpu_bake || next->baked || next->stack.empty()) {
         payloads.unet = sdxl_unet_residency_payload(next->checkpoint->unet_payload,
@@ -78,7 +79,7 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
         if (next->embedded_vae)
             payloads.vae = vae_residency_payload(next->checkpoint->vae_payload,
                                                "embedded", next->vae_dtype);
-        else if (next->verified_vae_source)
+        else if (next->verified_vae_source && next->metadata_ready)
             payloads.vae = vae_residency_payload(
                 payload_hash_of(next->vae_commitment + ":vae"), "", next->vae_dtype);
     }
@@ -88,6 +89,7 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
         weights_ = next;
         label_.swap(label);
         stack_sig_.swap(sig);
+        vae_label_.swap(vae_label);
         commitment_.swap(key);
         gpu_bake_ = next->gpu_bake;
         baked_ = next->baked;
@@ -95,6 +97,29 @@ std::shared_ptr<const PreparedSdxlWeights> PreparedSdxlModel::prepare(
     }
     if (old) owner.drop_hold(std::const_pointer_cast<PreparedSdxlWeights>(old));
     return next;
+}
+
+std::size_t PreparedSdxlModel::component_bytes(
+    ModelSubkind component, const torch::Device& device) const {
+    const auto weights = snapshot();
+    if (!weights || !weights->metadata_ready)
+        throw std::logic_error("SDXL component storage requested before CPU preparation");
+    switch (component) {
+        case ModelSubkind::SdxlClipL: return weights->component_bytes[0];
+        case ModelSubkind::SdxlClipG: return weights->component_bytes[1];
+        case ModelSubkind::SdxlUnet: {
+            // A GPU-baked stack owns a distinct representation; its clean
+            // sibling's promoted bag cannot supply its size or sharing credit.
+            if (!weights->gpu_bake || weights->stack.empty()) {
+                const auto key = unet_content_key(weights->checkpoint->unet_payload,
+                    {}, weights->inference_dtype, weights->label);
+                if (const auto promoted = unet_fp8_master_bytes(key, device)) return promoted;
+            }
+            return weights->component_bytes[2];
+        }
+        case ModelSubkind::SdxlVae: return weights->component_bytes[3];
+        default: throw std::invalid_argument("not an SDXL component");
+    }
 }
 
 std::string PreparedSdxlModel::commitment() const {
@@ -108,6 +133,8 @@ ModelRef PreparedSdxlModel::model_ref(const ModelRef& declared) const {
     out.label = ((baked_ && declared.subkind != ModelSubkind::SdxlVae) ||
                  (gpu_bake_ && declared.subkind == ModelSubkind::SdxlUnet))
         ? baked_label(label_, stack_sig_) : label_;
+    if (declared.subkind == ModelSubkind::SdxlVae && !vae_label_.empty())
+        out.label = vae_label_;
     return out;
 }
 
@@ -124,7 +151,8 @@ std::vector<ContentKey> PreparedSdxlModel::component_keys(
             case ModelSubkind::SdxlVae: hash = payloads_.vae; break;
             default: continue;
         }
-        if (hash.valid()) out.push_back({ModelRef{ModelFamily::SDXL, component, label_}, hash});
+        if (hash.valid()) out.push_back({ModelRef{ModelFamily::SDXL, component,
+            component == ModelSubkind::SdxlVae && !vae_label_.empty() ? vae_label_ : label_}, hash});
     }
     return out;
 }

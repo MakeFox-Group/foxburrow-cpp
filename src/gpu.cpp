@@ -1032,6 +1032,8 @@ std::size_t Gpu::claimed_bytes_locked(const StageClaim* candidate, std::string_v
     auto include = [&](const StageClaim& claim) {
         std::size_t own_shared = 0;
         for (const auto& [key, bytes] : claim.shared) {
+            if (bytes > SIZE_MAX - own_shared)
+                throw std::overflow_error("stage component byte overflow");
             own_shared += bytes;
             shared[key] = std::max(shared[key], bytes);
         }
@@ -1069,7 +1071,11 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::st
         }
     }
     std::size_t shared_bytes = 0;
-    for (const auto& [key, bytes] : claim.shared) shared_bytes += bytes;
+    for (const auto& [key, bytes] : claim.shared) {
+        if (bytes > SIZE_MAX - shared_bytes)
+            throw std::overflow_error("stage component byte overflow");
+        shared_bytes += bytes;
+    }
     // A stage declaration cannot make already-known required weights vanish.
     claim.bytes = std::max(claim.bytes, shared_bytes);
     std::lock_guard lk(stage_claim_mu_);

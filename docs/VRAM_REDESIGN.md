@@ -363,3 +363,19 @@ The dedicated check does not simulate a failed NVENC flush/unmap or establish
 mixed-model workload correctness. Encoder allocations still occur outside the
 physical ownership ledger. Stage transfers still force a host round trip in
 StageBus and its cached-input migration; removing that path is the next batch.
+
+## Stage transfer batch in progress, 06:23 CDT
+
+StageBus and retry input-cache migration now share one completion-owned tensor
+copy. Contiguous same-dtype GPU copies use the allocator's explicit peer-copy
+primitive instead of an application-owned host bounce. A strided input is made
+contiguous on its source card, avoiding peer-reading kernels against owner-only
+VMM access permissions. The original source remains owned until both stream
+waits succeed. A failed transfer leaves the original bus/cache tensor intact.
+
+Input-cache migration no longer holds the cancellation mutex through CUDA
+operations. A cache generation prevents an in-flight take from repopulating a
+cache cleared during cancellation. Ownership validation now exercises actual
+StageBus transfers with a delayed producer, last-source ownership, both card
+directions, same-card alternate streams, strided inputs and cancellation during
+transfer. This batch is building; no validation result yet.

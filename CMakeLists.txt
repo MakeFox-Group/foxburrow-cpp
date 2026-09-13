@@ -381,7 +381,8 @@ add_library(foxburrow_core STATIC
     src/flux2_pipeline.cpp
     src/progress.cpp
     src/sdxl_helpers.cpp
-    src/stage.cpp                       # StageBus (legacy filename → stage_bus.hpp pair)
+    src/stage.cpp
+    src/tensor_transfer.cpp
     src/traffic_stats.cpp
     src/upscale_op.cpp
     src/sdxl_components.cpp

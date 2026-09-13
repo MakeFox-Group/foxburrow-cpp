@@ -1,8 +1,7 @@
 #include "foxburrow/stage.hpp"
+#include "foxburrow/tensor_transfer.hpp"
 #include "foxburrow/job.hpp"
 
-#include <ATen/cuda/CUDAContext.h>   // source-stream drain before a cross-card D2H
-#include <c10/cuda/CUDAGuard.h>
 
 namespace foxburrow {
 
@@ -77,74 +76,41 @@ void Stage::declare_output(OutputDecl decl) {
 
 torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
                                     torch::Device dev) {
-    // First take pulls (and consumes) the bus slot and caches the tensor; a re-run
-    // after an OOM hard-evict returns the cache so the consumed slot is never re-read.
-    //
-    // The cached tensor is MIGRATED to `dev` when it doesn't already live there. An
-    // in-place retry re-runs on the same card, so the common case is a no-op — but an
-    // unrecoverable OOM now RE-POOLS the stage (WorkQueue::requeue_stage) and the
-    // scheduler may place the re-run on a DIFFERENT GPU, with the bad card offlined
-    // underneath it. Returning the old card's tensor there would feed a foreign-device
-    // input into the forward (cross-device operand error, or worse a silent fault on a
-    // card we just declared bad). The bus slot is already consumed, so this cache is the
-    // only copy: migrate it and keep the migrated tensor so a third attempt is free.
-    // LOCKED. This map used to be touched only by the runner thread that is
-    // executing run(), which is why it needed no synchronisation. That stopped
-    // being true when clear_input_cache() gained callers on the WS/asio and
-    // driver threads (the cancel / stage-fail / job-fail doors): those run while
-    // the stage may still be executing — the cancel path's own comment says the
-    // stage records linger precisely so "a stage still finishing on a GPU keeps
-    // its record". A clear() landing inside this function's emplace is
-    // concurrent mutation of one unordered_map, i.e. a torn bucket list or a
-    // double-freed node, in a long-lived daemon.
-    //
-    // The returned tensor is a by-value handle with an atomic refcount, so a
-    // concurrent clear() can never destroy a tensor out from under live compute.
-    // The container is the whole hazard.
+    torch::Tensor cached;
+    bool found = false;
+    std::uint64_t generation = 0;
     {
-        std::lock_guard<std::mutex> lk(cache_mu_);
+        std::lock_guard lock(cache_mu_);
+        generation = input_cache_generation_;
         if (auto it = input_cache_.find(input_idx); it != input_cache_.end()) {
-            if (it->second.defined() && it->second.device() != dev) {
-                // GPU->GPU through the host: arena granules carry an access
-                // descriptor for their owning device only, and the prod box
-                // has no P2P between any pair, so a direct device-to-device
-                // copy fails with cudaErrorInvalidValue. Same rule as
-                // StageBus::take's migration (see the long note there).
-                //
-                // SOURCE-DEVICE DRAIN before the D2H. StageBus::take fences
-                // this handoff on the producer's recorded event (both
-                // streams) after cross-card reads returned half-written
-                // latents; this path has no event to block on — the cache
-                // holds a bare tensor, not the bus slot. Until c8ab976 the
-                // copy always threw before reaching the GPU, so the gap was
-                // never exercised; now that it succeeds, drain the SOURCE
-                // card's stream so the D2H cannot read kernels still in
-                // flight. It fires only on a cross-card retry, where the
-                // job has already paid an OOM teardown.
-                if (it->second.device().is_cuda() && dev.is_cuda()) {
-                    const auto src = it->second.device();
-                    {
-                        c10::cuda::CUDAGuard g(src);
-                        at::cuda::getCurrentCUDAStream(src.index()).synchronize();
-                    }
-                    it->second = it->second.to(torch::kCPU).to(dev);
-                } else {
-                    it->second = it->second.to(dev);
-                }
-            }
-            return it->second;   // by-value copy — safe once the lock drops
+            cached = it->second;
+            found = true;
         }
     }
-    // bus.take() can BLOCK on the producer's condvar, so it must not run under
-    // cache_mu_ — parking the asio cancel thread behind a producer would be a
-    // worse bug than the one this lock fixes.
-    const OutputRef& ref = inputs_.at(static_cast<std::size_t>(input_idx));
-    torch::Tensor t = bus.take(ref.producer_stage_id, ref.slot, dev);
+    // Neither producer waits nor CUDA copies hold the cancellation mutex.
+    // The prior attempt's executor completes its stream before requeue.
+    torch::Tensor result;
+    if (found) {
+        result = copy_stage_tensor(cached, dev);
+    } else {
+        const auto& ref = inputs_.at(static_cast<std::size_t>(input_idx));
+        result = bus.take(ref.producer_stage_id, ref.slot, dev);
+    }
+    torch::Tensor retired;
     {
-        std::lock_guard<std::mutex> lk(cache_mu_);
-        input_cache_.emplace(input_idx, t);   // emplace, not assign: a clear()
-    }                                         // that raced us leaves it consistent
-    return t;
+        std::lock_guard lock(cache_mu_);
+        // A cancel/clear during the transfer invalidates this cache write. The
+        // running consumer still owns its result; it cannot resurrect the cache.
+        if (generation == input_cache_generation_) {
+            auto [it, inserted] = input_cache_.try_emplace(input_idx, result);
+            if (!inserted && found &&
+                it->second.unsafeGetTensorImpl() == cached.unsafeGetTensorImpl()) {
+                retired = std::move(it->second);
+                it->second = result;
+            }
+        }
+    }
+    return result;
 }
 
 void Stage::clear_input_cache() {
@@ -153,6 +119,7 @@ void Stage::clear_input_cache() {
     std::unordered_map<int, torch::Tensor> dead;
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
+        ++input_cache_generation_;
         dead.swap(input_cache_);
     }
 }

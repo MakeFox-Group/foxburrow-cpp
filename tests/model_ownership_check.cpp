@@ -3,6 +3,8 @@
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/stage_bus.hpp"
+#include "foxburrow/stage.hpp"
 #include <c10/cuda/CUDAGuard.h>
 
 #include <boost/property_tree/ini_parser.hpp>
@@ -137,6 +139,85 @@ void stream_pins(int device) {
     check(residency.forget(token), "producer completion releases pin for retirement");
 }
 
+class InputStage final : public foxburrow::Stage {
+public:
+    InputStage() : Stage("transfer-check", "transfer-consumer", foxburrow::SchedulingClass::Tag, {}) {
+        declare_input({0, 0, "transfer-producer"});
+    }
+    using Stage::take_or_cached;
+    std::vector<foxburrow::ContentKey> keep_set(const foxburrow::Gpu&) const override { return {}; }
+    std::size_t expected_vram_cost(const foxburrow::Gpu&) const override { return 0; }
+    void run(foxburrow::Lane&, foxburrow::StageBus&) override {}
+};
+
+void bus_transfer(int source, int destination, bool strided) {
+    foxburrow::StageBus bus;
+    InputStage stage;
+    bus.declare("transfer-producer", 0, 1);
+    const auto producer = c10::cuda::getStreamFromPool(false, source);
+    const auto consumer = c10::cuda::getStreamFromPool(false, destination);
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool open = false;
+    } gate;
+    {
+        c10::cuda::CUDAStreamGuard guard(producer);
+        auto input = torch::zeros({513, 2048},
+            torch::TensorOptions().dtype(torch::kInt32).device(torch::Device(torch::kCUDA, source)));
+        TORCH_CHECK(cudaLaunchHostFunc(producer.stream(), [](void* context) {
+            auto& gate = *static_cast<Gate*>(context);
+            std::unique_lock lock(gate.mutex);
+            gate.cv.wait(lock, [&] { return gate.open; });
+        }, &gate) == cudaSuccess, "cannot queue transfer producer gate");
+        input.add_(37);
+        if (strided) input = input.t();
+        bus.publish("transfer-producer", 0, std::move(input), torch::Device(torch::kCUDA, source));
+    }
+    // The bus now holds the last source reference. Consumer completion must
+    // wait for a producer on another stream, including the same-device case.
+    auto taken = std::async(std::launch::async, [&] {
+        c10::cuda::CUDAStreamGuard guard(consumer);
+        fb::AllocOwnerScope owner("bus_transfer_check");
+        fb::LifetimeScope lifetime(fb::Lifetime::Job);
+        return stage.take_or_cached(bus, 0, torch::Device(torch::kCUDA, destination))
+            .to(torch::kCPU);
+    });
+    bool transfer_queued = false;
+    {
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(destination));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (cudaStreamQuery(consumer.stream()) == cudaErrorNotReady) {
+                transfer_queued = true;
+                break;
+            }
+            std::this_thread::yield();
+        }
+    }
+    check(transfer_queued, "consumer reached its producer dependency");
+    auto cleared = std::async(std::launch::async, [&] { stage.clear_input_cache(); });
+    check(cleared.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready,
+          "cache cancellation does not wait behind the transfer");
+    check(taken.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
+          "bus transfer respects the actual producer completion event");
+    {
+        std::lock_guard lock(gate.mutex);
+        gate.open = true;
+    }
+    gate.cv.notify_one();
+    auto result = taken.get();
+    cleared.get();
+    check(result.size(0) == (strided ? 2048 : 513) && result.size(1) == (strided ? 513 : 2048),
+          "bus transfer preserves strided source geometry");
+    check(result.eq(37).all().item<bool>(), "bus transfer preserves last-owner source through completion");
+    bus.clear();
+    bool cache_absent = false;
+    try { (void)stage.take_or_cached(bus, 0, torch::Device(torch::kCPU)); }
+    catch (const std::runtime_error&) { cache_absent = true; }
+    check(cache_absent, "completed transfer cannot resurrect a cancelled input cache");
+}
+
 void transfers(const std::vector<int>& devices) {
     if (devices.size() < 2) throw std::runtime_error("transfer coverage requires two configured devices");
     fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
@@ -165,6 +246,10 @@ void transfers(const std::vector<int>& devices) {
             check(output.to(torch::kCPU).equal(expected),
                   "cross-device VMM copy preserves every value across granules");
         }
+    }
+    for (const int source : devices) for (const int destination : devices) {
+        bus_transfer(source, destination, false);
+        bus_transfer(source, destination, true);
     }
     for (const int device : devices) {
         stream_pins(device);

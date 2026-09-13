@@ -1,5 +1,6 @@
 #include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — lane sync, not device sync
 #include "foxburrow/stage.hpp"
+#include "foxburrow/tensor_transfer.hpp"
 
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
@@ -742,50 +743,11 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         const torch::Device source_device = t.device();
         const std::size_t bytes = static_cast<std::size_t>(t.nbytes());
         lk.unlock();
-        // Cross-GPU source ordering. ATen's cross-device copy
-        // (copy_device_to_device, aten/src/ATen/native/cuda/Copy.cu) issues the
-        // D2D memcpy on `getCurrentCUDAStream(src_device)` — evaluated in THIS
-        // (consumer) thread, so it is src's DEFAULT stream. The old comment here
-        // argued that was "the SAME current stream the producer's kernels ran
-        // on" because "no stage compute is wrapped in a CUDAStreamGuard". That
-        // premise died with GPU-split: GpuRunner wraps every stage.run() in a
-        // CUDAStreamGuard on the LANE's stream, and split lanes draw distinct
-        // NON-BLOCKING pool streams, which have no implicit ordering with the
-        // default stream or with each other. So FIFO ordering does not fence
-        // anything here, and the copy could read a latent whose producing
-        // kernels are still in flight.
-        //
-        // Fence explicitly instead: make the stream ATen will use wait on the
-        // producer's recorded event. Still no full-device synchronize — that
-        // would drain every stream on the source GPU, including unrelated jobs'
-        // stages, and it is not what makes this correct.
-        // Both block() calls sit INSIDE the restore-on-throw try below
-        // (round-6): a sticky context throws from the guard/block just as
-        // it does from the copy, and the slot must be restored either way.
-        //
-        // ...AND the DESTINATION stream. Which stream ATen enqueues the actual
-        // copy on depends on the path it picks (peer DMA, staged-through-host),
-        // and a peer copy issued on the DESTINATION's stream reads the source
-        // buffer directly -- ordered by NOTHING above, because the block() up
-        // there fences only the source's stream. Measured on the 9-GPU prod
-        // box at cutover (2026-08-15): four `NaN decode output` failures in
-        // 10 minutes, every one a cross-card hires hop whose PRODUCER card was
-        // still deep in denoise work (gpu-1 -> gpu-5/8), and the same job clean
-        // when denoise+decode landed on one card. Fencing both streams on the
-        // producer's ready event makes the handoff correct whichever stream
-        // carries the copy; both waits are async enqueues, no host stall.
+        // Order both current streams after the recorded producer. The explicit
+        // peer-copy path may use either stream, depending on transport support.
         const auto xfer_t0 = std::chrono::steady_clock::now();
-        // RESTORE THE SLOT IF THE COPY THROWS.
-        //
-        // The slot was already consumed above — refcount decremented, and on the
-        // last take the tensor MOVED out — before this cross-device copy. A
-        // throw here (an OOM on the destination card is the realistic one) then
-        // destroyed the only remaining reference: the stage fails, the runner's
-        // OOM path retries via take_or_cached, and the re-take returns an
-        // UNDEFINED tensor for a slot the bus still believes was delivered.
-        //
-        // `t` still holds the SOURCE tensor if `to()` throws (the assignment
-        // never happens), so putting it back is exact.
+        // Keep t as the original source until copying and both stream waits
+        // succeed. A failed copy can then restore the exact tensor and fence.
         try {
             // Source-stream fence (see the comment above the try).
             if (ready && source_device.is_cuda()) {
@@ -799,77 +761,7 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
                 static_cast<c10::cuda::CUDAEvent*>(ready.get())
                     ->block(c10::cuda::getCurrentCUDAStream(want_device.index()));
             }
-            // GPU->GPU GOES THROUGH THE HOST. ATen's cross-device copy
-            // (copy_device_to_device) issues a direct device-to-device
-            // memcpy, which requires peer access between the two cards.
-            // Our VMM arena maps every granule with an access descriptor
-            // for the OWNING device only (vmm_space.cpp, CUmemAccessDesc
-            // acc.location = prop.location), so a peer read of arena
-            // memory fails with cudaErrorInvalidValue — and on the 9-card
-            // prod box P2P is unavailable between EVERY pair anyway
-            // (nvidia-smi topo -p2p r: all NS/CNS/TNS), so there is no
-            // peer path to grant. Measured 2026-08-28: 257 'CUDA error:
-            // invalid argument' failures in one maltose boot, every one a
-            // cross-card stage handoff (anima_dit_sample on cuda:3 ->
-            // anima_vae_decode on cuda:0).
-            //
-            // Staging through pinned-free host memory costs one D2H + one
-            // H2D on a path that only fires when the scheduler moved the
-            // job to another card — the same round trip evacuate_to_host
-            // already pays deliberately for host limbo.
-            if (t.device().is_cuda() && want_device.is_cuda()) {
-                // PINNED staging buffer, not pageable. The clip tensors that
-                // cross cards are 1.6-2.8 GiB (h3/ltx fp32 RGB); a pageable
-                // round trip runs far under the 13.87 GB/s this fleet
-                // actually achieves on pinned transfers, and the D2H is
-                // synchronous, so the destination lane's runner thread eats
-                // the whole difference. empty_strided_cpu with a pinned
-                // allocator gives us one throwaway page-locked buffer for
-                // the hop; it frees with the temporary.
-                auto host = at::empty_strided(
-                    t.sizes(), t.strides(),
-                    t.options().device(torch::kCPU).pinned_memory(true));
-                host.copy_(t, /*non_blocking=*/false);
-                // BLOCKING H2D ON PURPOSE (round-6 audit, same class as the
-                // CPU-destination branch below): a non_blocking copy records
-                // the destination stream on the pinned block, and the block's
-                // deleter (CachingHostAllocatorImpl::free) then records a
-                // CUDA event — a checked call inside a noexcept deleter, so a
-                // peer-lane sticky fault landing between the memcpy and the
-                // free is a terminate. Blocking records nothing on the block
-                // and the destination sync below already made this path
-                // synchronous, so nothing is lost.
-                t = host.to(want_device, /*non_blocking=*/false);
-            } else {
-                // A CPU DESTINATION IS COPIED BLOCKING ON PURPOSE. ATen
-                // allocates the destination of a non_blocking accelerator->
-                // CPU copy in PINNED memory and records the source stream on
-                // the host block; that block's deleter
-                // (at::CachingHostAllocatorImpl::free) records a CUDA event
-                // on a sticky context = throw inside ~TensorImpl = process
-                // terminate (glucose 2026-09-03 00:34:03, crash-log block
-                // :27724: Stage::clear_input_cache <- WorkQueue::cancel <-
-                // GpuOffline). Blocking gives a pageable destination with a
-                // plain free() deleter and no event; the source-stream
-                // synchronize below already made this path synchronous, so
-                // nothing is lost. This was the only route by which a
-                // pinned tensor entered a stage's input cache (round-9
-                // audit, R9-2).
-                t = t.to(want_device, /*non_blocking=*/!want_device.is_cpu());
-            }
-            if (want_device.is_cuda()) {
-                c10::cuda::CUDAGuard g(want_device);
-                at::cuda::getCurrentCUDAStream(want_device.index()).synchronize();
-            }
-            // Drain the SOURCE side too: if the copy (or its staging D2H leg)
-            // rode the source's stream, returning after only the destination
-            // sync would let the caller free/reuse the source buffer while the
-            // DMA still reads it. One extra host wait on an already-synchronous
-            // path; correctness over microseconds.
-            if (source_device.is_cuda()) {
-                c10::cuda::CUDAGuard g2(source_device);
-                at::cuda::getCurrentCUDAStream(source_device.index()).synchronize();
-            }
+            t = copy_stage_tensor(t, want_device);
         } catch (...) {
             lk.lock();
             auto it_r = slots_.find({stage_id, slot});
@@ -887,24 +779,9 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         const double xfer_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - xfer_t0).count();
 
-        // Every card-to-card latent move through the BUS, one line. There is a
-        // second, retry-only device-change point: Stage::take_or_cached
-        // (stage_dag.cpp) re-migrates a cached input when an unrecoverable OOM
-        // re-pools the stage and the scheduler re-places it on another GPU. That
-        // path emits neither this line nor TransferDone, so "no [stage-xfer]
-        // lines" means a job stayed on one GPU only in the absence of an OOM
-        // retry. Rate is the honest figure to watch: the copy is
-        // small, but this branch also carries a FULL-device synchronize on the
-        // destination, so the cost is per-handoff rather than per-byte.
         const int src_idx = source_device.is_cuda() ? source_device.index() : -1;
-        const int dst_idx = want_device.is_cuda()   ? want_device.index()   : -1;
-
-        // Measured in prod over 895 handoffs: avg 0.0 ms, max 5 ms. The copy is
-        // small enough that the cost is noise, so this is debug-level rather than
-        // info — and the paired XFER_OUT/XFER_IN queue_stages rows it used to
-        // publish were dropped as not worth the row volume. The StageKind enum
-        // values are deliberately retained (here and in the DB ENUM) so the
-        // reporting can be switched back on without a schema change.
+        const int dst_idx = want_device.is_cuda() ? want_device.index() : -1;
+        // This duration includes the dependency and completion waits for this hop.
         spdlog::debug("[stage-xfer] {} slot={} cuda:{} -> cuda:{} {:.2f} MiB in {:.1f} ms ({:.2f} GB/s)",
                       stage_id, slot, src_idx, dst_idx,
                       bytes / (1024.0 * 1024.0), xfer_ms,

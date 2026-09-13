@@ -308,6 +308,7 @@ private:
     // string for no reason.
     mutable std::mutex                     cache_mu_;   // protects input_cache_
     std::unordered_map<int, torch::Tensor> input_cache_;
+    std::uint64_t input_cache_generation_ = 0;
     int oom_attempts_ = 0;
     int requeue_count_ = 0;
     mutable std::mutex oom_mu_;   // protects oom_devices_

@@ -300,3 +300,22 @@ result revisions, terminal races and shutdown ownership. Test settings are in
 `tests/job_lifetime.ini`; environment overrides are removed. This source batch
 has not yet built or run. The ongoing mixed workload still executes 97b1e66;
 its results must not be attributed to these later source changes.
+
+
+## Third mixed workload result
+
+Run `b838c6a16e8349829a4a364128f65273` on build 97b1e66 failed and was
+stopped after sustained absence of further results. The harness completed its
+own cancellation/report path: 32 successes, 60 execution errors, four interrupted
+claims, 182 unsubmitted fixtures; all 278 fixtures accounted for. The log window
+is valid and contains eight tripwire lines. Execution errors include 48
+co-residency refusals, seven cold-infeasible refusals, two BLAS internal errors,
+one illegal memory access, and two abandoned-context refusals. This is not a
+successful mixed-workload validation and the new illegal-access report must be
+investigated alongside the earlier library failures. The local service was
+stopped afterward. No remote service was changed.
+
+Source 9bd5a93 (completion publication) is being built separately and did not
+run in that workload. Its validation log is `logs/build-completion-publication.log`.
+The linked lifetime test replaces the old source-extraction fixture and therefore
+must be built with the full core, not run using a stale extracted method body.

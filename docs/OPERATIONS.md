@@ -100,3 +100,8 @@ backtrace in this daemon; do not mistake that block for a spontaneous GPU fault.
 
 Maltose does not have `rg`; use available read-only tools there. Its daemon log
 is approximately 2.94 GB: bound tail windows rather than repeatedly scanning it.
+
+
+Local update at 06:01 CDT: the third mixed workload failed and its scoped report
+was saved; glucose's local service was stopped for the next build and exclusive
+checks. The 05:48 PID above is historical. Preserve the loopback listener.

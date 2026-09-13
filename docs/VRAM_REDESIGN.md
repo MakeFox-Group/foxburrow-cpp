@@ -1,7 +1,7 @@
 # VRAM execution redesign
 
-Status: investigation in progress, 2026-09-13. No implementation changes or
-tests yet. Requirements are in REQUIREMENTS.md; access and restrictions are in
+Status: transaction replacement in progress, 2026-09-13. Not built or tested
+yet. Requirements are in REQUIREMENTS.md; access and restrictions are in
 OPERATIONS.md. Remote systems remain read-only. All execution tests run locally
 after substantial change batches. Remove superseded implementations and
 compatibility paths when replacing mechanisms.
@@ -51,12 +51,38 @@ fence-trims. No restart has been performed during this investigation.
   between funding attempts and may be harvested, leading to refunds and
   repeated reclamation. These mechanisms need replacement, not timer tuning.
 
-Read directly so far: vmm_space.cpp lines 1-1460; vmm_space.hpp lines 1-420;
-stage.cpp lines 1-220; gpu_runner.cpp timing publication; gpu.cpp watchdog
-lines 2470-2778. Continue through the full allocation transaction, release,
-fencing, driver recovery, and callers before committing to a replacement.
+Read directly so far: the full vmm_space.cpp allocation, release, harvest,
+fencing, capture and driver-recovery implementation; most of vmm_space.hpp;
+vmm_driver.cpp; stage.cpp lines 1-220; gpu_runner.cpp timing publication;
+gpu.cpp eviction hook and watchdog; cuda_arena.cpp transient allocation,
+admission calculations and vacate event recording; testset driver and part of
+the external WebSocket client and vmm_check. Continue reading arena resident
+ownership and scheduler placement before changing their contracts.
 Existing guards protect real async lifetimes; deleting control loops must not
 discard those guarantees.
+
+## Implementation checkpoint
+
+Replaced virtual-address placement and the entire allocation ladder with an
+allocation transaction. It retains all backing references, atomically claims
+pool handles and fresh-byte reservations, harvests only the uncovered deficit,
+and permits one eviction pass. Physical acquisition precedes mapping; a failed
+create keeps acquired handles and seeks existing backing for the remainder.
+Mapping failures unwind through the existing quarantine protection. Placement
+searches fully mapped runs across size classes, including block interiors,
+and skips granules being committed or drained. No timed allocation waits,
+retry refunds, pool raids, or per-failure squeeze attacks remain in alloc().
+
+This checkpoint is intentionally unvalidated. Remove obsolete accounting
+fields/comments, review capture and abandon exits, and add coverage for exact
+pool ownership, mapped-interior reuse, and concurrent reclamation before the
+first build/test batch. The outer arena/scheduler retry paths and telemetry-
+driven watchdog policies still need replacement; this is not system completion.
+
+The testset harness can report success after a worker exception loses jobs,
+does not inspect daemon tripwires, and depends on an untracked WebSocket client
+whose endpoint comes from an environment variable. Fix these before using a
+workload run as acceptance evidence.
 
 ## Next work
 

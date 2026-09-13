@@ -228,6 +228,23 @@ that scalar estimate with shared-allocation-aware preparation peak claims,
 selected inside the checkpoint winner before host eviction. Increasing a scalar
 estimate would not fix preparation planning.
 
+Host publication/retirement checkpoint: 88434b3. Remaining preparation design:
+`load_sdxl_checkpoint_master` computes a whole-file estimate and gives it to
+`get_or_produce_gated`; only the nested loader then claims shared components.
+Move planning inside the winning checkpoint producer, before reservation and
+payload reads. `SafetensorsFile::open_impl` already computes the exact compact
+selected source ranges before allocating them. The same header can supply the
+produced components' target representations, preserving integer-buffer dtypes.
+The loader currently reserves each destination slab as tensor bytes plus 256
+bytes per tensor; `Weights::reserve_pinned` may split that request and fall back
+to pageable tensors. A proposed peak must therefore account for actual slab
+capacity, alignment and partially filled slabs beside pageable fallback, not
+just `Weights::bytes()`. The source buffer remains alive through conversion.
+Do not install component producers before checkpoint single-flight selection.
+Also retain charges if already-published components survive a later sibling
+preparation failure. Simply moving the existing scalar reservation into the
+loader would leave these ownership and peak-storage gaps unresolved.
+
 Dispatcher::prepare_pipeline_for_generate still resolves registry entries,
 waits for hashes, resolves LoRAs and chooses bundles on GPU lanes for non-SDXL
 families. Inspect actual component master creation before moving these paths:

@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include <ATen/cudnn/Handle.h>
 #include <ATen/cuda/CUDAContext.h>         // getCurrentCUDABlas{,Lt}Handle: aliasing check
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -77,6 +78,7 @@ GpuRunner::GpuRunner(Lane& lane, foxburrow::StageBus& bus)
           try {
               loop();
           } catch (const foxburrow::CancelledSignal&) {
+              startup_failed(std::current_exception());
               shutdown();   // close inbox admission before announcing the dead runner
               // Ordinary cancellation is absorbed per work item in loop(). An
               // escaped cancellation ends this runner, so its card must stop
@@ -84,12 +86,14 @@ GpuRunner::GpuRunner(Lane& lane, foxburrow::StageBus& bus)
               spdlog::error("[gpu-{}] runner: cancel escaped to the thread entry; runner unavailable", lane_.index());
               try { lane_.card().go_offline("runner thread exited after escaped cancellation"); } catch (...) {}
           } catch (const std::exception& e) {
+              startup_failed(std::current_exception());
               shutdown();
               spdlog::critical("[gpu-{}] runner thread died with an unhandled "
                                "exception (card going offline, daemon survives): {}",
                                lane_.index(), e.what());
               try { lane_.card().go_offline("runner thread died"); } catch (...) {}
           } catch (...) {
+              startup_failed(std::current_exception());
               shutdown();
               spdlog::critical("[gpu-{}] runner thread died with a non-std exception "
                                "(card going offline, daemon survives)", lane_.index());
@@ -106,7 +110,7 @@ GpuRunner::~GpuRunner() {
 bool GpuRunner::try_push(Work w) noexcept {
     try {
         std::lock_guard lk(mu_);
-        if (stop_.load(std::memory_order_acquire)) return false;
+        if (!ready_ || startup_error_ || stop_.load(std::memory_order_acquire)) return false;
         inbox_.push_back(std::move(w));
         // Assignment itself cannot precede the allocating operation. If it
         // fails, erase exactly the newly appended item before releasing mu_.
@@ -155,6 +159,22 @@ std::size_t GpuRunner::inbox_depth() const {
     return inbox_.size();
 }
 
+void GpuRunner::wait_ready() {
+    std::unique_lock lk(mu_);
+    cv_.wait(lk, [this] { return ready_; });
+    if (startup_error_) std::rethrow_exception(startup_error_);
+}
+
+void GpuRunner::startup_failed(std::exception_ptr error) {
+    {
+        std::lock_guard lk(mu_);
+        if (ready_) return;
+        startup_error_ = std::move(error);
+        ready_ = true;
+    }
+    cv_.notify_all();
+}
+
 void GpuRunner::loop() {
     // Pin this runner to its GPU's NUMA node for life. One runner == one GPU,
     // and ALL of this GPU's host-side load work runs on this thread: the
@@ -170,133 +190,49 @@ void GpuRunner::loop() {
                      lane_.index(), node);
     }
 
-    // WARM cuBLAS FOR THIS THREAD+STREAM, SERIALLY, BEFORE ANY WORK.
-    //
-    // getCurrentCUDABlasHandle() takes a THREAD-LOCAL handle, then looks the
-    // (handle, stream) pair up in a PROCESS-GLOBAL std::map of workspaces and
-    // INSERTS on a miss — with no lock. One runner thread per device made that
-    // safe by construction. GPU-split did not: two runner threads share a device
-    // and each brings its own handle, so the first GEMM on each lane races the
-    // other inserting into the same map. Concurrent std::map insertion is
-    // undefined behaviour, and the benign-looking outcome is two streams handed
-    // the SAME workspace pointer — two lanes' GEMMs scribbling on one scratch
-    // buffer.
-    //
-    // Measured, and this is what sent me here: repeating step 0 of the DiT with
-    // identical inputs and bit-identical weights returns a DIFFERENT tensor when
-    // a peer lane is running (maxabsdiff 4.9 and 13.3) and a bit-exact one when
-    // solo (0.0). The forward itself is pure — every tensor in it is local,
-    // build_rope caches nothing, the module has no writable buffers — so the
-    // divergence has to come from state underneath it.
-    //
-    // Doing one tiny matmul per (thread, stream) under a process-wide lock makes
-    // every entry this runner will ever need exist before any lane is running
-    // work. After that the map is only ever read, and concurrent reads of a
-    // std::map are safe. The default stream is warmed too: not every op inside a
-    // stage honours the lane's stream guard.
+    // Handles are thread-local. Initialize each execution stream before the
+    // scheduler's startup barrier and the final boot memory measurement.
+    // The installed library protects its workspace maps with shared_mutex;
+    // independent lanes do not need a host-wide initialization lock.
     {
-        static std::mutex blas_warm_mu;
-        std::lock_guard<std::mutex> lk(blas_warm_mu);
         const int dev = lane_.card().cuda_index();
-        try {
-            c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
-            // NAME the warm-up's allocations: these were the map's
-            // "unknown [bootstrap]" (one cuBLAS workspace per lane thread ×
-            // stream). Nothing in VRAM goes unnamed.
-            fb::AllocOwnerScope _own(std::string("cublas_workspace lane ") +
-                                     std::to_string(lane_.index()));
-            // ROUTE THEM TO THE WORKSPACE BAND. cuBLAS and cuBLASLt each keep the
-            // workspace they allocate here for the life of the (handle, stream) --
-            // 2 x workspace_grant per lane, 2 GiB across a video card's four
-            // lanes. This warm-up runs before any stage, outside every scope, so
-            // those allocations carried no lifetime and fell through the ladder
-            // into the MIDDLE: measured as a persistent 2.02 GiB block at the top
-            // of the activation space, which is exactly what left H3's medium
-            // transients too little room and spilled them into the big class's
-            // region as pins. The carve sizes the ws band for every lane's pair;
-            // this scope is what makes the allocations land there.
-            fb::LifetimeScope _lt(fb::Lifetime::Workspace);
-            auto opts = torch::TensorOptions()
-                            .dtype(torch::kBFloat16)
-                            .device(torch::Device(torch::kCUDA, dev));
-            auto a = torch::ones({16, 16}, opts);
-            for (int pass = 0; pass < 2; ++pass) {
-                // pass 0: this lane's stream. pass 1: the device default stream.
-                std::optional<c10::cuda::CUDAStreamGuard> sg;
-                if (pass == 0) sg.emplace(lane_.stream());
+        c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(dev));
+        fb::AllocOwnerScope owner("library_workspace lane " + std::to_string(lane_.index()));
+        fb::LifetimeScope lifetime(fb::Lifetime::Workspace);
+        for (const auto stream : {lane_.stream(), c10::cuda::getDefaultCUDAStream(dev)}) {
+            c10::cuda::CUDAStreamGuard stream_guard(stream);
+            (void)at::cuda::getCurrentCUDABlasHandle();
+            (void)at::cuda::getCUDABlasLtWorkspace();
+            (void)at::native::getCudnnHandle();
+            // Produce and consume on the same stream. Allocating a on the
+            // default stream and reading it on a nonblocking lane races its fill.
+            for (const auto dtype : {torch::kHalf, torch::kBFloat16}) {
+                const auto options = torch::TensorOptions().dtype(dtype)
+                    .device(torch::Device(torch::kCUDA, dev));
+                auto a = torch::ones({16, 16}, options);
                 auto c = a.matmul(a);
-                c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev));
-                torch::cuda::synchronize(dev);
+                auto x = torch::ones({1, 8, 16, 16}, options);
+                auto w = torch::ones({8, 8, 3, 3}, options);
+                auto y = torch::conv2d(x, w, {}, 1, 1);
+                stream.synchronize();
             }
-            spdlog::info("[gpu-{}] cuBLAS workspace warmed for this thread "
-                         "(lane stream + default stream)", lane_.index());
-            // WARM THE fp8 DYNAMIC-QUANTISE SCRATCH TOO, for exactly the reason
-            // the cuBLAS map above is warmed here.
-            //
-            // quantize_dynamic keeps a thread_local scratch -- gmax, inv, and a
-            // 16-slot ring of scale buffers -- lazily built on its first call.
-            // That is 18 allocations in a tight loop, and left alone they fire
-            // on this lane's FIRST forward, unserialized, alongside every other
-            // lane doing the same. Step 0 of the first forward is precisely
-            // where the residual fp8 multilane NaN lives, so concentrating an
-            // allocation burst there works against the thing it was meant to
-            // fix. Under this lock it happens once, before any lane runs work.
-            //
-            // Its own try: a card without the e4m3 conversion path should log
-            // that and carry on, not read as a cuBLAS failure.
-            try {
-                c10::cuda::CUDAStreamGuard sg(lane_.stream());
-                auto warm = torch::ones({8}, opts);
-                (void)foxburrow::fp8::quantize_dynamic(warm);
-                torch::cuda::synchronize(dev);
-                spdlog::info("[gpu-{}] fp8 dynamic-quantise scratch warmed "
-                             "(gmax + inv + {}-slot scale ring)",
-                             lane_.index(), 16);
-            } catch (const std::exception& e) {
-                spdlog::warn("[gpu-{}] fp8 quantise warm-up failed: {}",
-                             lane_.index(), e.what());
-            }
-
-            // HANDLE ALIASING: the half of the cuBLAS question that was only
-            // ever eyeballed.
-            //
-            // The workspace hypothesis above was settled by a probe that
-            // compared workspace POINTERS across lanes automatically. That same
-            // probe also logged the two HANDLES, but nothing ever compared them
-            // -- a human was expected to read two log lines from two lanes and
-            // notice. The probe has since been deleted, and the residual fp8
-            // multilane NaN is still open, so the question is answered here
-            // instead of left to a future investigator to re-instrument.
-            //
-            // If two lanes on ONE device are handed the same cuBLAS or cuBLASLt
-            // handle, one lane reconfiguring it (stream, math mode, workspace)
-            // while the other is mid-call is a host-side race that reads exactly
-            // like the NaN being chased. Permanent, always on, and costs one map
-            // insert per lane at startup -- not per GEMM.
-            {
-                static std::mutex h_mu;
-                static std::map<std::pair<int, const void*>, std::uint32_t> h_seen;
-                const void* blh = static_cast<const void*>(at::cuda::getCurrentCUDABlasHandle());
-                const void* lth = static_cast<const void*>(at::cuda::getCurrentCUDABlasLtHandle());
-                std::lock_guard<std::mutex> hk(h_mu);
-                for (const auto& [k, owner] : {std::pair{std::pair{dev, blh}, "cuBLAS"},
-                                               std::pair{std::pair{dev, lth}, "cuBLASLt"}}) {
-                    const auto me = static_cast<std::uint32_t>(lane_.index());
-                    auto [it, fresh] = h_seen.emplace(k, me);
-                    if (!fresh && it->second != me) {
-                        spdlog::error("[gpu-{}] {} HANDLE ALIASED with lane {} on "
-                                      "device {} (handle {}). Two lanes sharing one "
-                                      "handle can reconfigure it under each other "
-                                      "mid-call — this is a host-side race and a "
-                                      "candidate for the fp8 multilane NaN.",
-                                      lane_.index(), owner, it->second, dev, k.second);
-                    }
-                }
-            }
-        } catch (const std::exception& e) {
-            spdlog::warn("[gpu-{}] cuBLAS warm-up failed: {}", lane_.index(), e.what());
         }
+        if (at::cuda::getCurrentDeviceProperties()->major * 10 +
+            at::cuda::getCurrentDeviceProperties()->minor >= 89) {
+            c10::cuda::CUDAStreamGuard stream_guard(lane_.stream());
+            auto a = torch::ones({8}, torch::TensorOptions().dtype(torch::kBFloat16)
+                                       .device(torch::Device(torch::kCUDA, dev)));
+            (void)foxburrow::fp8::quantize_dynamic(a);
+            lane_.stream().synchronize();
+        }
+        spdlog::info("[gpu-{}] library resources ready on cuda:{} (lane and default streams)",
+                     lane_.index(), dev);
     }
+    {
+        std::lock_guard lk(mu_);
+        ready_ = true;
+    }
+    cv_.notify_all();
 
     while (true) {
         Work w;

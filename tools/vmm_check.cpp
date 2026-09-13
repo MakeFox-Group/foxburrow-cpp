@@ -1496,6 +1496,42 @@ bool case19(int dev) {
     return !failed.load();
 }
 
+bool case20(int dev) {
+    std::printf("case 20: one physical admission ledger and boot resource ceiling\n");
+    const std::size_t MiB = std::size_t(1) << 20;
+    fb::VmmSpace::Stats st;
+    st.budget = 100 * MiB;
+    st.committed = 60 * MiB;
+    st.committed_idle = 30 * MiB;
+    st.pool_held = 20 * MiB;
+    st.in_flight = 10 * MiB;
+    st.harvest_inflight = 10 * MiB;
+    st.idle_fenced = 12 * MiB;
+    check(st.available_bytes() == 38 * MiB,
+          "admission excludes pending reservations and incomplete fences");
+    check(st.available_after_fences() == 50 * MiB,
+          "eviction completion is credited once, without VA-vacancy credit");
+    st.va_live = 500 * MiB;
+    st.va_reserved = 800 * MiB;
+    check(st.available_bytes() == 38 * MiB, "virtual geometry cannot mint physical capacity");
+    RT(cudaSetDevice(dev));
+    fb::VmmSpace sp;
+    if (!sp.init(dev, 128 * MiB, 4).ok) return false;
+    sp.seal_boot_budget(64 * MiB);
+    auto live = sp.alloc(48 * MiB, fb::VmmSpace::Band::workspace);
+    check(live.span.has_value(), "allocation fits final boot ceiling");
+    auto over = sp.alloc(32 * MiB, fb::VmmSpace::Band::workspace);
+    check(!over.span, "final boot ceiling governs physical allocation");
+    check(sp.stats().budget == 64 * MiB && sp.stats().physical <= 64 * MiB,
+          "admission and ownership expose the same sealed capacity");
+    bool rejected = false;
+    try { sp.seal_boot_budget(128 * MiB); } catch (const std::logic_error&) { rejected = true; }
+    check(rejected, "boot measurement cannot be repeated during execution");
+    if (live.span) sp.release_span(*live.span);
+    sp.empty_cache();
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1554,6 +1590,7 @@ int main(int argc, char** argv) {
         ok &= case17(dev);
         ok &= case18(dev);
         ok &= case19(dev);
+        ok &= case20(dev);
     }
     if (!ok || g_failures.load() != 0) {
         std::printf("\nSUITE RESULT: FAIL (%d check(s))\n", g_failures.load());

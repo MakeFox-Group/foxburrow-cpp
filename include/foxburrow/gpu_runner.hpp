@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <deque>
+#include <exception>
 #include <thread>
 #include <variant>
 
@@ -53,8 +54,12 @@ public:
 
     std::size_t inbox_depth() const;
 
+    // Startup barrier: no scheduler work until this thread owns its library state.
+    void wait_ready();
+
 private:
     void loop();
+    void startup_failed(std::exception_ptr error);
 
     Lane&                   lane_;
     foxburrow::StageBus&    bus_;
@@ -62,6 +67,8 @@ private:
     std::condition_variable cv_;
     std::deque<Work>        inbox_;
     std::atomic<bool>       stop_{false};
+    bool                    ready_ = false;
+    std::exception_ptr      startup_error_;
     // (The per-runner `stages_in_flight_` counter is DELETED. Occupancy is a
     // property of the CARD, and this runner is single-threaded and synchronous,
     // so it could only ever read 1 — the contention warn and the overlap

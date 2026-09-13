@@ -24,7 +24,8 @@ TRIPWIRE = re.compile(
     r"\[nan-retry\]|(?:mean|std|min|max)\s*[:=]\s*[-+]?nan\b|"
     r"NaN (?:decode|latent)|degenerate latent|ILLEGAL GRANULE TRANSITION|"
     r"MemUnmap FAILED|illegal memory access|device-side assert|"
-    r"\[fb-ring\].*ENTRY EXHAUSTED", re.IGNORECASE)
+    r"(?:CUBLAS|CUDNN)_STATUS_(?:INTERNAL_ERROR|ALLOC_FAILED)|"
+    r"CUDA error: unknown error|\[fb-ring\].*ENTRY EXHAUSTED", re.IGNORECASE)
 
 def fixture(w, h):
     key = (int(w), int(h))
@@ -146,7 +147,7 @@ async def run_job(job, url, job_id, deadline_s):
         # A readiness refusal before acceptance is queueing. Any execution
         # failure, including capacity, is a defect even if a retry could pass.
         retryable = result.get("code") in (
-            "cold_model", "cold_infeasible", "capacity", "draining")
+            "cold_model", "cold_infeasible", "capacity", "wont_fit", "draining")
         if result["status"] == "ok" or result.get("accepted") or not retryable:
             return {**result, "wall_s": round(time.monotonic() - start, 3),
                     "readiness_refusals": refused}

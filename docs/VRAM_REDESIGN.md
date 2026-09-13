@@ -149,3 +149,27 @@ Continue with library handle/workspace ownership and the remaining outer
 arena/scheduler/watchdog control loops. Boot prewarming on the main thread
 alone cannot establish every lane's library state. The runner also has a
 serialized per-thread BLAS warmup; inspect it before replacing that contract.
+
+## Library startup ownership
+
+Verified installed libtorch `2.13.0+cu132`, build hash
+`cf30153c4c131c8164ee7798e5022d810682e2cb`, against its exact upstream
+`aten/src/ATen/cuda/CublasHandlePool.cpp` and `aten/src/ATen/cudnn/Handle.cpp`.
+Workspace maps are mutex-protected, handles belong to execution threads,
+and CUDA BLAS/Lt share their workspace by default in this build. Removed
+obsolete claims about unprotected map insertion and a universal pair of
+persistent workspaces per lane from the runner initialization.
+
+Runner initialization now creates BLAS, Lt workspace and cuDNN state on each
+execution thread before a scheduler startup barrier. Warm tensor production
+and consumption share a stream. Startup errors abort startup rather than
+quietly deferring resource failure to the first accepted job. After all runners
+and pinned models initialize, a final boot-only measurement seals each arena's
+physical ceiling; probes start afterward. No runtime measurement is introduced
+by this path. Added sealed-budget/admission coverage to vmm_check.
+
+Library internal failures now retain service-fault classification rather than
+blaming request parameters. The workload log tripwires include BLAS/DNN internal
+and allocation errors and CUDA unknown errors. These changes await the next
+combined build and local workload run. The existing runtime watchdog and
+unmanaged late library/module allocations remain unresolved.

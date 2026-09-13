@@ -3875,17 +3875,8 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
     std::size_t immovable = 0;
     for (const auto& sl : slots_)
         if (sl.occupied() && sl.policy_pins() > 0) immovable += sl.capacity();
-    // MINUS THE SQUEEZE, so the ceiling agrees with what alloc() actually
-    // spends against (budget − squeeze, the AIMD record of memory the driver
-    // has demonstrably refused). span_.bytes == budget by construction
-    // (carve hands the same value to Span and space_.init).
-    const std::size_t cap = span_.bytes > sq ? span_.bytes - sq : 0;
-    // NO vacant credit here (audit C5): this ceiling is SPAN-based — vacant
-    // slots' bytes are already inside span_.bytes, so adding vacant_bytes_
-    // double-counted them and advertised a ceiling above span − squeeze,
-    // admitting structurally impossible work. The three va_live-based
-    // denominators keep the credit (there the bytes ARE excluded by va_live
-    // and genuinely harvestable).
+    const auto budget = space_.budget();
+    const auto cap = budget - std::min(budget, sq);
     return cap > immovable ? cap - immovable : 0;
 }
 

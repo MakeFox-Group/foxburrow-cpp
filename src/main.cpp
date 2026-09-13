@@ -1565,7 +1565,6 @@ int main(int argc, char** argv) {
             continue;
         }
         auto& g = *gp;
-        g.start_nvml_probe();
         // Host-wide, idempotent: the CPU meter starts with the first card's
         // probe and stops with the probes.
         foxburrow::CpuMeter::instance().start();
@@ -2181,58 +2180,12 @@ int main(int argc, char** argv) {
     // (2.5 GiB unaccounted on the 5070, mis-reported as FOREIGN DRIFT).
     dispatcher.warm_pinned_models();
 
-    // RE-ANCHOR each card's reserved overhead now that the pinned models are
-    // warm: everything startup has cost driver-side — context plus the
-    // cubins/cuDNN plans the warmup forwards made the driver materialise —
-    // is total − free − carve at this instant. The per-card wiring above
-    // stored the pre-warm figure; ratchet up to the measurement so the
-    // foreign-fence watchdog charges our own startup to the reserve.
-    if (foxburrow::Gpus::initialised()) {
-        const auto ncards = foxburrow::Gpus::instance().card_count();
-        for (std::size_t ci = 0; ci < ncards; ++ci) {
-            auto& g = foxburrow::Gpus::instance().card(static_cast<int>(ci));
-            if (g.lane_indices().empty()) continue;
-            const int d = g.cuda_index();
-            if (d < 0) continue;
-            const auto* ar = fb::FbCudaAllocator::instance().arena(d);
-            // Under lazy decommit our driver-side footprint is COMMITTED
-            // physical, not the budget — the same terms the drift watchdog
-            // models against.
-            std::size_t ours = 0;
-            if (ar != nullptr && ar->carved()) {
-                const auto st = ar->space_stats();
-                // + in_flight: a sibling card's warm thread
-                // mid-commit or mid-trim at re-anchor time is ours; missing
-                // either inflates this card's ctx-overhead reserve for the
-                // whole process lifetime.
-                ours = st.committed + st.pool_held + st.in_flight;
-            }
-            std::size_t free_b = 0, total_b = 0;
-            if (cudaSetDevice(d) != cudaSuccess ||
-                cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-                cudaGetLastError();
-                continue;
-            }
-            if (total_b <= free_b + ours) continue;
-            const std::size_t measured = total_b - free_b - ours;
-            // THIS RUN's measurement only: the persisted high-water is
-            // deleted with the reserve model (2.11.c) — a poisoned figure
-            // shrinking a boot's budget was incident class 2.
-            g.raise_ctx_overhead(measured);
-            spdlog::info("gpu[cuda:{}] post-warm reserve re-anchor: {} MiB "
-                         "driver-side outside our committed set "
-                         "(ctx+cubins+plans), measured fresh this boot",
-                         d, measured >> 20);
-        }
-    }
-
     // §D/§18 tuning manifest: validate the cross-knob ordering lints at startup so
     // a jointly-invalid operator config (e.g. k_soft >= k_hard, keeper_top_n >
     // prewarm_top_n) is caught here, not as a silent perf cliff at runtime.
     if (auto bad = foxburrow::tuning_manifest().lint()) {
         spdlog::error("[tuning] manifest lint FAILED: {} — refusing to start", *bad);
-        // Same reason as the teardown at the end of main: the probes are already
-        // running by here (start_nvml_probe ran during per-card wiring) and they
+        // Stop any registered probes before their event bus is destroyed.
         // publish into `bus`, an automatic in this scope.
         if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
         foxburrow::CpuMeter::instance().stop();
@@ -2327,6 +2280,28 @@ int main(int argc, char** argv) {
         std::chrono::seconds(ini.scheduler.job_stall_deadline_seconds),
         ini.scheduler.cpu_bake_slots,
         ini.scheduler.cpu_load_slots);
+    // Runner construction waits for every execution thread's library handles
+    // and workspace allocations. This is the final boot measurement, before
+    // driver.start() and before the network listener accepts any work.
+    fb::FbCudaAllocator::instance().emptyStockCache();
+    for (auto* card : foxburrow::Gpus::instance().all()) {
+        if (card->lane_indices().empty()) continue;
+        const int dev = card->cuda_index();
+        auto* arena = fb::FbCudaAllocator::instance().arena(dev);
+        if (!arena || !arena->carved()) continue;
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev));
+        std::size_t free_bytes = 0, total_bytes = 0;
+        C10_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const auto owned = arena->space_stats().physical;
+        const auto capacity = std::min(total_bytes, free_bytes + owned);
+        arena->seal_boot_budget(capacity);
+        card->raise_ctx_overhead(total_bytes - capacity);
+        spdlog::info("[boot-memory] cuda:{} owned={} MiB external={} MiB budget={} MiB",
+                     dev, owned >> 20, (total_bytes - capacity) >> 20,
+                     arena->space_stats().budget >> 20);
+    }
+    for (auto* card : foxburrow::Gpus::instance().all())
+        if (!card->lane_indices().empty()) card->start_nvml_probe();
     // LoRA bake backend (cpu / gpu / auto). auto → GPU on hosts whose CPU lacks AVX512 (old prod boxes
     // that host-merge at ~20s/LoRA), CPU on AVX512 hosts (Silver). Resolved once here for the whole daemon.
     foxburrow::set_bake_backend(foxburrow::parse_bake_backend(ini.scheduler.bake_backend));

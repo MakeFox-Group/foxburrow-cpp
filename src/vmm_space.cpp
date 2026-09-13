@@ -769,7 +769,8 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                     }
                 }
                 const auto squeeze = squeeze_.load(std::memory_order_relaxed);
-                const auto effective = budget_ - std::min(budget_, squeeze);
+                const auto current_budget = budget();
+                const auto effective = current_budget - std::min(current_budget, squeeze);
                 const auto held = committed_bytes_ + in_flight_bytes_ +
                     pool_.size() * gran_ +
                     harvest_inflight_.load(std::memory_order_relaxed);
@@ -2321,6 +2322,18 @@ void VmmSpace::abandon() noexcept {
 // ---------------------------------------------------------------------------
 // accounting
 // ---------------------------------------------------------------------------
+
+void VmmSpace::seal_boot_budget(std::size_t measured_capacity) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (boot_budget_sealed_) throw std::logic_error("VMM boot budget already sealed");
+    if (!initialised()) throw std::logic_error("VMM boot budget before initialization");
+    const auto ceiling = std::min(budget(), measured_capacity & ~(gran_ - 1));
+    const auto held = committed_bytes_ + pool_.size() * gran_ + in_flight_bytes_
+                    + harvest_inflight_.load(std::memory_order_relaxed);
+    if (ceiling < held) throw std::runtime_error("boot resources exceed measured VMM budget");
+    budget_.store(ceiling, std::memory_order_relaxed);
+    boot_budget_sealed_ = true;
+}
 
 VmmSpace::Stats VmmSpace::stats() const noexcept {
     Stats st;

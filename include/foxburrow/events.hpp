@@ -256,6 +256,12 @@ inline ErrorClass classify_error(const std::string& s) {
     // were cancelled at users on 2026-09-02 (ids 31937644..31937687).
     if (s.find("CUDA error: unknown error") != std::string::npos)
         return ErrorClass::Capacity;
+    // A library's internal failure does not establish invalid user input.
+    // Preserve it as a service execution fault; device loss and allocation
+    // errors have their more specific classifications above.
+    if (s.find("CUBLAS_STATUS_INTERNAL_ERROR") != std::string::npos
+     || s.find("CUDNN_STATUS_INTERNAL_ERROR") != std::string::npos)
+        return ErrorClass::Retryable;
     // A between-stages (or never-started) stall reap is the burrow failing
     // to SCHEDULE, never a defect in the job (gate #3 STAPLE-300S-PARK: a
     // parked stage of a healthy job used to fall through to Retryable — a

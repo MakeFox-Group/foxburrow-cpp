@@ -1175,6 +1175,9 @@ public:
     //
     // The space's ledger, verbatim (getDeviceStats, the fence watchdog, the
     // /vram reshape all read it).
+    void seal_boot_budget(std::size_t measured_capacity) {
+        space_.seal_boot_budget(measured_capacity);
+    }
     [[nodiscard]] VmmSpace::Stats space_stats() const noexcept {
         return space_.stats();
     }

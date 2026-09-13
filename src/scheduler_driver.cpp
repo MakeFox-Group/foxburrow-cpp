@@ -608,6 +608,9 @@ SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
                 Gpus::instance().lane(static_cast<int>(i)), bus_));
         }
     }
+    // Every runner initializes before any accepted job can reach an inbox.
+    // An initialization failure aborts startup instead of failing the first job.
+    for (auto& runner : runners_) runner->wait_ready();
     accept_pins_.assign(runners_.size(), 0);   // §B2 per-GPU accept-counter (driver-loop-only access)
     active_job_.assign(runners_.size(), JobId{});   // one active generation job per GPU (serialization)
     // §S.2 stage-pool-exec: the whole-DAG ACCEPT gate over the real feasibility predicate.

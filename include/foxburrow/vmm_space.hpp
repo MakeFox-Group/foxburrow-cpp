@@ -233,7 +233,10 @@ public:
 
     [[nodiscard]] bool        initialised() const noexcept { return inited_.load(std::memory_order_acquire); }
     [[nodiscard]] int         device() const noexcept { return device_; }
-    [[nodiscard]] std::size_t budget() const noexcept { return budget_; }
+    [[nodiscard]] std::size_t budget() const noexcept { return budget_.load(std::memory_order_relaxed); }
+    // One final boot measurement after every runner initializes its libraries.
+    // May only reduce the physical ceiling, before scheduler admission starts.
+    void seal_boot_budget(std::size_t measured_capacity);
     [[nodiscard]] std::size_t granule() const noexcept { return gran_; }
 
     // FENCE RECONCILIATION (WORKING_PLAN 2.2.e). The watchdog measures the
@@ -879,7 +882,8 @@ private:
 
     int          device_ = -1;
     std::size_t  gran_   = 0;
-    std::size_t  budget_ = 0;
+    std::atomic<std::size_t> budget_{0};
+    bool boot_budget_sealed_ = false;
     std::atomic<bool> inited_{false};
     std::atomic<bool> abandoned_{false};
     // The abandon fence — see DriverClaim. Batches hold it SHARED across their

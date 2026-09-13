@@ -1,7 +1,8 @@
 # VRAM execution redesign
 
-Status: transaction replacement in progress, 2026-09-13. Not built or tested
-yet. Requirements are in REQUIREMENTS.md; access and restrictions are in
+Status: transaction replacement built and VMM suite passed locally on both
+GPUs, 2026-09-13 04:46 CDT. Full workload validation follows. Requirements are
+in REQUIREMENTS.md; access and restrictions are in
 OPERATIONS.md. Remote systems remain read-only. All execution tests run locally
 after substantial change batches. Remove superseded implementations and
 compatibility paths when replacing mechanisms.
@@ -86,7 +87,30 @@ Replaced the testset harness with a self-contained INI-configured WebSocket
 claim client. It accounts for every selected job, checks request/epoch/result
 identity and payload size, acknowledges delivered results, and saves a scoped
 daemon log with tripwire matches. Accepted execution failures are failures,
-not retried successes. Test execution has not started at this checkpoint.
+not retried successes.
+
+## Validation checkpoint
+
+Both daemon and standalone test build passed, including the stage-body bus
+access check. The VMM suite passed on native CUDA devices 0 and 1, including
+pinned-host copy integrity, 200,000-operation driver-call-free reuse per device,
+fence/retirement exclusion, mapped-interior/larger-block reuse, and 800 concurrent
+GPU buffer integrity checks per device while explicit reclamation ran. Logs:
+`logs/build-vram-transaction-final.log`, `logs/vmm-transaction-check.log`.
+This does not establish scheduler or complete workload correctness.
+
+The local service was stopped for exclusive GPU tests. Its SIGTERM handler
+prints a FATAL/backtrace block even for an ordinary systemctl stop; this was
+not an allocator fault. The local service had live network work before stopping.
+For workload testing, the ignored local `conf/foxburrow.ini` listener was changed
+from `0.0.0.0` to `127.0.0.1`. Keep that isolation while the rewrite is under test.
+No remote configuration or process was changed.
+
+Additional source violations found during review: main.cpp still accepts
+environment overrides for logging, upstream allocator configuration, and GPU
+visibility, and constructs CUDA_VISIBLE_DEVICES itself. Remove those paths
+and expose any needed settings through INI/API. Existing watchdog capacity
+actions still use driver-free measurements. These remain outstanding.
 
 ## Next work
 

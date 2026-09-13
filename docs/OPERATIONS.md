@@ -72,5 +72,11 @@ existing emitted metrics so observation does not inject driver contention.
 The local production-shaped workload suite is `tools/testset/run_testset.py`,
 with frozen fixtures and its instructions in `tools/testset/README.md`.
 `tools/vmm_check.cpp` tests space-level mechanisms, not the full daemon.
-Neither tool has been run for the current redesign. Inspect the runner and
-protocol before execution; test only locally and after a substantial batch.
+The VMM suite passed locally on both devices on September 13 at 04:46 CDT.
+The workload harness has been rewritten; current results are recorded in
+VRAM_REDESIGN.md. Test only locally and after a substantial batch.
+
+During the current validation, the local INI listener is `127.0.0.1` instead of
+its previous `0.0.0.0`. Preserve loopback isolation while testing: the old local
+service was accepting live network jobs. SIGTERM intentionally prints a FATAL
+backtrace in this daemon; do not mistake that block for a spontaneous GPU fault.

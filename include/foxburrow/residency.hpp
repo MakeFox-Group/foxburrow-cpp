@@ -20,6 +20,7 @@
 #include "foxburrow/component_id.hpp"   // ComponentPayloadHash: content residency
 #include "foxburrow/cuda_arena.hpp"
 
+#include <c10/cuda/CUDAStream.h>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -350,19 +351,18 @@ public:
     ~TenancyPins();
     TenancyPins(TenancyPins&& o) noexcept { *this = std::move(o); }
     TenancyPins& operator=(TenancyPins&& o) noexcept {
+        if (this == &o) return *this;
         release();
-        // gens_ MUST travel with held_. Every stage guard in the daemon is
-        // move-assigned into place, and leaving the generations behind emptied
-        // gens_ on the guard that actually releases -- the refill check in
-        // release() was index-guarded, so it silently never ran and the
-        // 'PINNED TENANT WAS REFILLED' detector was dead in every stage.
-        // The shadow reservation travels for the same reason.
-        device_ = o.device_; held_ = std::move(o.held_); gens_ = std::move(o.gens_);
-        names_ = std::move(o.names_); bases_ = std::move(o.bases_);
-        shadow_res_ = o.shadow_res_; shadow_res_dev_ = o.shadow_res_dev_;
-        o.device_ = -1; o.held_.clear(); o.gens_.clear(); o.names_.clear();
-        o.bases_.clear();
-        o.shadow_res_ = 0; o.shadow_res_dev_ = -1;
+        device_ = o.device_;
+        held_ = std::move(o.held_);
+        streams_ = std::move(o.streams_);
+        shadow_res_ = o.shadow_res_;
+        shadow_res_dev_ = o.shadow_res_dev_;
+        o.device_ = -1;
+        o.held_.clear();
+        o.streams_.clear();
+        o.shadow_res_ = 0;
+        o.shadow_res_dev_ = -1;
         return *this;
     }
     TenancyPins(const TenancyPins&)            = delete;
@@ -388,7 +388,7 @@ public:
     // black-render class hides in — callers that believed they held loaded
     // weights use this to fail honestly instead of sampling displaced bytes.
     [[nodiscard]] bool holds(TenantId t) const noexcept {
-        for (auto h : held_) if (h == t) return true;
+        for (const auto& h : held_) if (h.token == t) return true;
         return false;
     }
 
@@ -400,21 +400,17 @@ public:
     }
 
 private:
-    int                   device_ = -1;
-    std::vector<TenantId> held_;
-    // Occupancy generation of each held tenant AT PIN TIME. Compared on release;
-    // a change proves the slot was refilled under a live stage. Parallel to
-    // held_ by index -- both are appended together and cleared together.
-    std::vector<std::uint64_t> gens_;
-    // Span base of the arena slot each pin landed on (0 = band pin). Parallel
-    // to held_. Release unpins BY BASE — the identity a mid-stage rename
-    // cannot move — never by the name the row happens to carry at stage end.
-    std::vector<std::uintptr_t> bases_;
-    // The tenant NAME each held token resolved to at pin time, parallel to
-    // held_ and gens_. Generation is per-name, and a token's row can be
-    // recycled; without this the check compared one tenant's generation
-    // against another's and reported a refill that never happened.
-    std::vector<std::string> names_;
+    struct Held {
+        TenantId token;
+        std::uintptr_t base;
+        std::uint64_t generation;
+        std::string name;
+    };
+    int device_ = -1;
+    std::vector<Held> held_;
+    // Capture the actual producer streams when taking pins. A moved guard
+    // must not synchronize the releasing thread's unrelated current stream.
+    std::vector<c10::cuda::CUDAStream> streams_;
     // P2 shadow reservation riding this guard; 0 = none.
     std::uint64_t shadow_res_     = 0;
     int           shadow_res_dev_ = -1;

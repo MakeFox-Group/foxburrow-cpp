@@ -444,7 +444,7 @@ int main(int argc, char** argv) {
                     // the existing offline authority so clients stop being
                     // routed at a poisoned card. Guarded on power so the
                     // 250 ms cadence cannot spam error_count with cascades.
-                    if (a->poisoned_bytes() > 0) {
+                    if (a->failed_completion()) {
                         auto& card = foxburrow::Gpus::instance().card(d);
                         if (card.power_status() == foxburrow::Gpu::Power::Online) {
                             // Tell the shared-module guard FIRST: its event
@@ -461,7 +461,7 @@ int main(int argc, char** argv) {
                             // process life — expected in a test config.
                             foxburrow::poison_device(d);
                             card.go_offline(
-                                "poisoned context: deferred-free event errored, " +
+                                "producer completion failed, " +
                                     std::to_string(a->poisoned_bytes() >> 20) +
                                     " MiB quarantined (D52)",
                                 /*announce=*/true);
@@ -1972,15 +1972,8 @@ int main(int argc, char** argv) {
                 if (card.cuda_index() != device) continue;
                 for (const auto& e : card.residency_snapshot()) {
                     if (e.pinned || e.policy_pinned) continue;
-                    // NEVER offer a component that was loaded or used seconds ago:
-                    // it is in (or just past) its load->pin window, about to be
-                    // forwarded through. The cheapest-cover reclaim prefers the
-                    // SMALLEST covering tenant, which made freshly-loaded CLIPs
-                    // the prime victim -- measured on the 3-lane prod 5090:
-                    // 52 "DISPLACED between load and pin" reloads in 31 jobs,
-                    // two escalating to job re-queues. A tenant idle >= 5 s is
-                    // genuinely cold; one younger is somebody's working set.
-                    if (e.idle_s < 5.0) continue;
+                    // Ownership checks in the retirement hook protect handoffs
+                    // and active users. Recent use is a retention preference.
                     // TENANT, not label. retire_tenant matches on the tenant,
                     // and a label is not unique -- an SDXL checkpoint's three
                     // components share one. Passing the label matched nothing

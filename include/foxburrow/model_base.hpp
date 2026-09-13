@@ -653,7 +653,7 @@ public:
 
     // FIRST valid slot on the card. Callers use this for "keep this alive"
     // pins; with per-lane streamed copies each slot carries its own token, so a
-    // caller that needs ITS lane's token must ask through on(g, lane_slot).
+    // caller that needs ITS lane's token must ask through copy_on(g, lane_slot).
     [[nodiscard]] std::uint64_t device_token_on(const Gpu& g) const noexcept override {
         std::lock_guard<std::mutex> lk(copies_mu_);
         const int card = model_card_index(g);
@@ -776,11 +776,11 @@ public:
     // lying by exactly the size of the model.
     //
     // The case that makes this load-bearing: materialise() registers the ledger
-    // Entry as its LAST act, but on() only publishes the DeviceCopy into copies_
+    // Entry as its LAST act, but copy_on() only publishes the DeviceCopy into copies_
     // afterwards, once it has retaken copies_mu_. An eviction landing in that
     // window -- a cross-GPU reserve_aux evicting from a foreign thread, or a
     // lane's OOM hard_teardown -- found no published copy, erased nothing, and
-    // said `true` anyway. The ledger dropped the Entry and on() then published a
+    // said `true` anyway. The ledger dropped the Entry and copy_on() then published a
     // copy carrying a DEAD token, after which every unload/touch/pin on it is a
     // no-op and the memory is unreclaimable for the life of the process.
     // Reporting the truth makes that unload DECLINE, and the ledger retries once
@@ -821,7 +821,7 @@ public:
 
 protected:
     // Subclasses implement the actual load. Called ONCE per (model, card) --
-    // Model::on() holds the per-card latch across it, so N runner threads
+    // Model::copy_on() holds the per-card latch across it, so N runner threads
     // racing for the same model on the same card produce one copy, not N.
     virtual DeviceCopy materialise(Gpu&) = 0;
 
@@ -993,27 +993,9 @@ private:
         return slot;
     }
 
-    // Plan §2's `HostWeights master_`, spelled with the type this codebase
-    // ALREADY has for the concept: Weights is "the materialised host-side
-    // tensors for ONE component of a checkpoint at a specific inference dtype"
-    // (weights.hpp). I first wrote a parallel HostWeights class and it was a
-    // strictly worse duplicate -- the divergent twin this rewrite keeps
-    // deleting. Weights brings, and my version lacked:
-    //
-    //   * load_into(module, device, dtype) -- the phase-B pour, DMA'd through
-    //     PinnedStagingRing::copy_h2d. Hand-rolled copy_ loops bypass the
-    //     pinned staging ring entirely, which is a regression on the one path
-    //     this whole change exists to make fast.
-    //   * LoadStats missing/unused accounting, so a master that disagrees with
-    //     its module says so instead of silently half-filling it.
-    //   * an on-the-fly dtype fallback when master and target disagree.
-    //   * home_node(), which the scheduler's NUMA affinity term reads.
-    //   * documented lock-free concurrent load_into from N GpuRunner threads.
-    //
-    // shared_ptr<const>: a master is built once and then logically immutable,
-    // and the SDXL checkpoint bag already hands its components out this way, so
-    // a per-component master can alias the bag's Weights rather than copying
-    // multi-GiB tensors to own them.
+    // Shared immutable host weights retain their transfer metadata and NUMA
+    // placement. Component masters can alias a checkpoint's backing rather
+    // than duplicating it per device or model label.
     std::shared_ptr<const Weights> master_;
     // Guards master_ itself (short, never held across I/O). Mutable so the const
     // readers -- master(), host_bytes(), for_each_host_alloc() -- can take it.

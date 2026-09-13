@@ -811,6 +811,18 @@ public:
     // D52 quarantine: bytes withheld from reuse because their deferred-free
     // event errored (poisoned context). Nonzero = this device is dying.
     [[nodiscard]] std::size_t poisoned_bytes() const noexcept;
+    // A failed producer synchronization has no reusable completion proof.
+    // This state has no invented byte charge; its owners retain their pins.
+    void mark_completion_failed() noexcept {
+        completion_failed_.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] bool completion_failed() const noexcept {
+        return completion_failed_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool failed_completion() const noexcept {
+        return completion_failed() || poisoned_bytes() != 0;
+    }
+
     // TEST HOOK ([defaults] fb_simulate_poison_device): fakes the D52 signal
     // so the poison→offline→abandon path can be exercised on healthy
     // hardware. No block is actually withheld — only the counter moves.
@@ -1627,6 +1639,7 @@ private:
     // WITHOUT returning to a band; only abandon_device (P4) reclaims them by
     // freeing the whole carve. Nonzero = the device is dying; surfaced loudly.
     std::size_t              poisoned_bytes_ = 0;
+    std::atomic<bool>        completion_failed_{false};
     // Set by abandon(): the carve's addresses are dead with their context.
     std::atomic<bool>        abandoned_{false};
     StreamStats              sstats_{};

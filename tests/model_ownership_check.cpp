@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cstring>
 #include <iostream>
+#include <future>
+#include <condition_variable>
 #include <sstream>
 #include <thread>
 
@@ -88,6 +90,53 @@ void ownership(foxburrow::Gpu& card) {
         check(model.drop_copy_idx(card.cuda_index()), "completed concurrent owner releases retirement");
     }
 }
+void stream_pins(int device) {
+    c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device));
+    const auto producer = c10::cuda::getStreamFromPool(false, device);
+    auto& residency = foxburrow::residency_of(device);
+    foxburrow::ComponentTenancy tenant;
+    tenant.label = "pin-completion-check";
+    tenant.unload = [] { return true; };
+    const auto token = residency.adopt(std::move(tenant));
+    foxburrow::TenancyPins pins;
+    {
+        c10::cuda::CUDAStreamGuard guard(producer);
+        pins.adopt(device, token);
+    }
+    check(pins.holds(token), "pin acquired on producer stream");
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool open = false;
+    } gate;
+    const auto queued = cudaLaunchHostFunc(producer.stream(), [](void* context) {
+        auto& gate = *static_cast<Gate*>(context);
+        std::unique_lock lock(gate.mutex);
+        gate.cv.wait(lock, [&] { return gate.open; });
+    }, &gate);
+    if (queued != cudaSuccess) throw std::runtime_error("cannot enqueue completion gate");
+    std::promise<void> entered, completed;
+    auto begun = entered.get_future();
+    auto finished = completed.get_future();
+    std::thread releaser([&, held = std::move(pins)]() mutable {
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+        entered.set_value();
+        held.release();
+        completed.set_value();
+    });
+    begun.wait();
+    check(finished.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout,
+          "foreign-thread release waits for captured producer stream");
+    check(!residency.forget(token), "eviction declines while producer completion is blocked");
+    {
+        std::lock_guard lock(gate.mutex);
+        gate.open = true;
+    }
+    gate.cv.notify_one();
+    releaser.join();
+    check(residency.forget(token), "producer completion releases pin for retirement");
+}
+
 void transfers(const std::vector<int>& devices) {
     if (devices.size() < 2) throw std::runtime_error("transfer coverage requires two configured devices");
     fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
@@ -117,6 +166,16 @@ void transfers(const std::vector<int>& devices) {
                   "cross-device VMM copy preserves every value across granules");
         }
     }
+    for (const int device : devices) {
+        stream_pins(device);
+        auto* arena = fb::FbCudaAllocator::instance().arena(device);
+        arena->mark_completion_failed();
+        check(arena->failed_completion(), "failed completion remains visible to recovery");
+        const auto allocation = arena->allocate(4096, fb::Lifetime::Job, 0, {}, nullptr);
+        check(allocation.fail == fb::VmmSpace::Fail::poisoned,
+              "failed completion refuses allocation as a device fault");
+    }
+
 }
 
 } // namespace

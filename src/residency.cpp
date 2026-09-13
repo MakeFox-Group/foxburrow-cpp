@@ -7,6 +7,8 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/planner_shadow.hpp"   // shadow reservation release
 
 #include <spdlog/spdlog.h>
@@ -531,9 +533,9 @@ bool CardResidency::pin(TenantId t, std::uintptr_t* slot_base, bool policy) {
                           device_, static_cast<unsigned long long>(t));
             return false;
         }
+        tenant = it->second.e.tenant;
         ++it->second.pins;
         it->second.used = Clock::now();
-        tenant = it->second.e.tenant;
     }
     std::uintptr_t base = 0;
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_))
@@ -727,184 +729,85 @@ std::size_t stage_attrib_bytes() noexcept {
 
 TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
     : device_(device) {
-    auto& r = residency_of(device);
     held_.reserve(tenants.size());
-    for (const TenantId t : tenants) {
-        if (t == kNoTenant) continue;
-        // Record ONLY a pin that LANDED. Recording first and pinning after is
-        // how the old version came to release pins it never took when a throw
-        // unwound it partway through the set -- and recording a pin that
-        // no-opped (stale token whose row was already evicted, a normal thing
-        // for ensure_vram_for_stage to hand in) made release() "unpin" a pin
-        // that was never taken.
-        std::uintptr_t base = 0;
-        if (!r.pin(t, &base)) continue;
-        held_.push_back(t);
-        // SNAPSHOT THE OCCUPANCY GENERATION. Compared at release; a change
-        // proves the slot's bytes were replaced while this guard held a pin on
-        // them, which is the failure that reads as healthy inputs and a nan
-        // output. See the check in release().
-        gens_.push_back(r.tenant_generation(t));
-        names_.push_back(r.tenant_name(t));
-        bases_.push_back(base);
-        // Read the size HERE, under the pin that just landed. At stage end the
-        // pin is gone and the row may name a different model.
-        stage_attrib_note(t, r.tenant_bytes(t));
+    try {
+        for (const auto t : tenants) adopt(device, t);
+    } catch (...) {
+        release();
+        throw;
     }
 }
 
 void TenancyPins::adopt(int device, TenantId t) {
     if (t == kNoTenant || device < 0) return;
-    if (device_ >= 0 && device_ != device) {
-        throw std::logic_error(
-            "TenancyPins::adopt: tenant on device " + std::to_string(device) +
-            " handed to a guard holding device " + std::to_string(device_));
-    }
+    if (device_ >= 0 && device_ != device)
+        throw std::logic_error("TenancyPins cannot hold tenants from different devices");
+    const auto stream = c10::cuda::getCurrentCUDAStream(device);
+    if (std::find(streams_.begin(), streams_.end(), stream) == streams_.end())
+        streams_.push_back(stream);
     auto& r = residency_of(device);
-    std::uintptr_t base = 0;
-    if (!r.pin(t, &base)) return;  // stale or retiring: no pin landed, record nothing
+    // Allocate bookkeeping before taking the pin; publishing a Held record
+    // after pinning is a nonthrowing move into already reserved storage.
+    held_.reserve(held_.size() + 1);
+    Held held{t, 0, 0, r.tenant_name(t)};
+    if (!r.pin(t, &held.base)) return;
     device_ = device;
-    held_.push_back(t);
-    // Keep gens_ index-aligned with held_, exactly as the constructor does.
-    // Skipping it here left every adopted tenant outside the refill check --
-    // and the LoRA case this method exists for is precisely the tenant whose
-    // bytes get rewritten mid-stage.
-    gens_.push_back(r.tenant_generation(t));
-    names_.push_back(r.tenant_name(t));
-    bases_.push_back(base);
+    held_.push_back(std::move(held));
+    held_.back().generation = r.tenant_generation(t);
     stage_attrib_note(t, r.tenant_bytes(t));
 }
 
 TenancyPins::~TenancyPins() { release(); }
 
 void TenancyPins::release() noexcept {
-    // A PIN MUST OUTLIVE THE GPU WORK THAT USED THE PINNED BYTES.
-    //
-    // It did not, and that is the NaN. Slot bytes carry NO stream tracking at
-    // all — Arena::record_use deliberately skips slot interiors because "the
-    // slot's whole span is reclaimed at once, under a pin that already forbids
-    // doing so mid-use". So slot safety rests entirely on this pin. But the
-    // pin is CPU-scoped: TenancyPins lives inside Stage::run, while the lane's
-    // stream is only drained afterwards, in the runner's TraceBracket
-    // destructor. Between those two points the slot is unpinned and this lane's
-    // kernels are still reading the weights.
-    //
-    // A peer lane evicting in that window reuses the span, and the next stage's
-    // first allocations land on memory still in flight. That is why every
-    // observed failure is step 0 — the first forward after the UNet handle is
-    // acquired — in both the base and hires passes, why it recovers on an
-    // immediate retry, and why it happens with the fp8 layers fully frozen on
-    // sane scales as readily as while they calibrate.
-    //
-    // THIS LANE'S STREAM ONLY. Not the device, not a lock, not a barrier: other
-    // lanes own other streams and are none of our business, exactly as the
-    // runner's own boundary sync argues. Lanes stay fully parallel and no
-    // weights are duplicated. The cost is near zero because the runner performs
-    // this very sync moments later at the stage boundary; this just puts it on
-    // the correct side of the unpin.
     if (device_ >= 0 && !held_.empty()) {
         try {
-            c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(device_));
-            at::cuda::getCurrentCUDAStream(device_).synchronize();
+            for (const auto& stream : streams_) stream.synchronize();
         } catch (...) {
-            // A failed sync must not leak the pins; fall through and unpin.
+            // Completion is unknown. The residency and arena pins remain
+            // owned by the failed device until hook-free abandonment. Neither
+            // a destructor nor a failed synchronization permits their reuse.
+            poison_device(device_);
+            if (auto* arena = fb::FbCudaAllocator::instance().arena(device_))
+                arena->mark_completion_failed();
+            try {
+                spdlog::error("[residency] dev={} stream completion failed; retaining {} pins and stage reservation until device abandonment",
+                              device_, held_.size());
+                if (Gpus::initialised())
+                    Gpus::instance().card(device_).go_offline(
+                        "pinned model stream completion failed", false);
+            } catch (...) {}
+            held_.clear();
+            streams_.clear();
+            shadow_res_ = 0;
+            shadow_res_dev_ = -1;
+            device_ = -1;
+            return;
         }
     }
-    // The shadow reservation releases even when no pins were held — a stage
-    // can legitimately reserve room while pinning nothing yet resident.
-    if (shadow_res_ != 0) {
-        planner_shadow_release(shadow_res_dev_, shadow_res_);
-        shadow_res_     = 0;
-        shadow_res_dev_ = -1;
-    }
-    if (device_ < 0 || held_.empty()) {
-        held_.clear(); gens_.clear(); names_.clear(); bases_.clear();
-        return;
-    }
-    auto& r = residency_of(device_);
-    for (std::size_t i = 0; i < held_.size(); ++i) {
-        const TenantId t = held_[i];
-        // THE CHECK. A pin is supposed to make refill impossible, so a
-        // generation that moved while we held one is not a performance note --
-        // it is proof that a live stage read bytes belonging to something else,
-        // and it is the difference between "the output was nan" and knowing WHY.
-        //
-        // Reported per tenant, with both generations, so the refill line that
-        // did it can be found: [fb-slot] logs lane, key and gen on every refill.
-        if (i < gens_.size()) {
-            const std::uint64_t before = gens_[i];
-            const std::uint64_t now    = r.tenant_generation(t);
-            // The token is stable under a pin -- tokens are never reused and
-            // forget() refuses a pinned row -- but its NAME is not: the in-place
-            // LoRA bake renames the slot and row mid-stage. Generation resolves
-            // by name, and until the shadow Ledger followed that rename the two
-            // reads here hit two different tenants' counters and this line
-            // reported "1806 -> 1" refills that never happened (a real refill
-            // only ever bumps UP). The name is carried so a report names the
-            // model, and says so when the rename happened under the pin.
-            const std::string& was = i < names_.size() ? names_[i] : std::string();
-            const std::string is_now = r.tenant_name(t);
-            const bool renamed = !was.empty() && !is_now.empty() && was != is_now;
-            // A RENAME IS NOT A REFILL, and separating them is what keeps this
-            // guard worth reading.
-            //
-            // WeightSlot::rename() stamps a fresh generation (outside a
-            // fill/release, a rename is the ONLY thing that moves it),
-            // while the Ledger deliberately keeps the generation across a
-            // rename because the BYTES kept their tenant. Now that the read
-            // takes the higher of the two, the in-place LoRA bake — which
-            // renames the slot mid-stage by design — would raise `now` and trip
-            // this line every time. That is exactly the false positive the
-            // "1806 -> 1" note above records someone else chasing.
-            //
-            // So a moved generation ACCOMPANIED BY a name change is the known
-            // benign path and is reported as the label change it is; a moved
-            // generation under an UNCHANGED name is the real thing.
-            if (before != 0 && now != 0 && before != now && renamed) {
-                spdlog::info("[fb-slot] dev={} tenant '{}' was renamed to '{}' "
-                             "under a live pin (generation {} -> {}) — the "
-                             "in-place bake path, not a refill.",
-                             device_, was, is_now, before, now);
-            } else if (before != 0 && now != 0 && before != now) {
-                const std::string is = is_now;
-                spdlog::error("[fb-slot] dev={} PINNED TENANT WAS REFILLED UNDER A "
-                              "LIVE STAGE — token={} tenant='{}'{} generation {} -> {}. "
-                              "The stage that held this pin read another model's "
-                              "weights; its output is not trustworthy.",
-                              device_, static_cast<unsigned long long>(t),
-                              was.empty() ? is : was,
-                              (!was.empty() && !is.empty() && was != is)
-                                  ? " (renamed to '" + is + "' under the pin)" : "",
-                              before, now);
-            }
-            // AND THE CASE THE CONDITION ABOVE THROWS AWAY.
-            //
-            // `now == 0` does not mean "nothing happened" -- it means the
-            // tenant resolves to NO SLOT AT ALL, i.e. it was evicted outright
-            // while this guard held a pin on it. That is strictly worse than a
-            // refill (the bytes are not another model's, they are gone), and
-            // requiring now != 0 above excluded it from the only detector that
-            // watches for it. forget() is documented to refuse a pinned row, so
-            // this is unreachable by design: if it ever prints, the design is
-            // wrong somewhere, and that is exactly what makes it worth printing.
-            if (before != 0 && now == 0) {
-                spdlog::error("[fb-slot] dev={} PINNED TENANT VANISHED UNDER A "
-                              "LIVE STAGE — token={} tenant='{}' had generation "
-                              "{} and now resolves to no slot. A pinned row was "
-                              "evicted; any stage holding it read freed bytes.",
-                              device_, static_cast<unsigned long long>(t),
-                              was.empty() ? r.tenant_name(t) : was, before);
-            }
+    // A bookkeeping failure must also keep the remaining pins owned. Report
+    // it instead of terminating while unwinding another stage failure.
+    try {
+        for (const auto& held : held_) {
+            auto& r = residency_of(device_);
+            const auto now = r.tenant_generation(held.token);
+            const auto name = r.tenant_name(held.token);
+            const bool renamed = !held.name.empty() && !name.empty() && name != held.name;
+            if (held.generation != 0 && now != held.generation && !renamed)
+                spdlog::error("[fb-slot] dev={} pinned tenant '{}' changed or vanished: token={} generation {} -> {}",
+                              device_, held.name, held.token, held.generation, now);
+            r.unpin(held.token, held.base);
         }
-        // Release BY SLOT BASE — the identity captured when the pin landed.
-        // The rename this very function just classified as benign is exactly
-        // what makes the name unreliable here.
-        r.unpin(t, i < bases_.size() ? bases_[i] : 0);
+        if (shadow_res_ != 0) planner_shadow_release(shadow_res_dev_, shadow_res_);
+    } catch (...) {
+        try { spdlog::error("[residency] dev={} pin release bookkeeping failed", device_); }
+        catch (...) {}
     }
     held_.clear();
-    gens_.clear();
-    names_.clear();
-    bases_.clear();
+    streams_.clear();
+    shadow_res_ = 0;
+    shadow_res_dev_ = -1;
+    device_ = -1;
 }
 
 }  // namespace foxburrow

@@ -617,184 +617,68 @@ std::vector<std::string> vram_map_lines(int device) {
     return out;
 }
 
-// Evict unpinned BAND-BACKED tenants until the card can serve `need`.
-//
-// make_room's reclaim ladder walks the arena's SLOT table only, and the
-// families that hand-place their tensors (H3, LTX — mixed-dtype checkpoints
-// no uniform walk can lay out) have no slots at all: measured on a solo H3,
-// `stage reserve need=15865 MiB` against `slots=0` freed nothing, the middle
-// band stayed 21 GiB live with the PREVIOUS stages' encoders, and the DiT's
-// own forward transients starved. This is the admitted-stage half of the
-// D67 fix: the reserve path can now displace anything residency holds
-// unpinned — market-priced order (bytes × heat, see below) — while the keep
-// set (about to be pinned, not yet) is never named a victim.
-// `hot_spared_bytes`, when non-null, receives the Σ bytes of unpinned
-// residents the HOT VETO (idle < 5 s) kept off every eviction path here —
-// bytes that are structurally present but reachable only via the torch
-// (whose stream drain is the one sequencing that makes displacing a hot
-// tenant safe). The reserve path subtracts them when deciding whether the
-// torch rung must fire (audit r4 MEDIUM: counting them as obtainable made
-// the terminal rung unreachable exactly when the veto was what starved the
-// ask, and the stage proceeded hopefully into a mid-forward OOM bounce).
+// Price all idle tenants, including recently used ones. Pins and the owner's
+// atomic retirement check protect active lifetimes; recency only changes cost.
 static std::size_t evict_unpinned_for(Gpu& card, std::size_t need,
                                       const std::unordered_set<TenantId>& keep,
-                                      std::size_t* hot_spared_bytes = nullptr) {
-    std::size_t freed = 0;
-    if (hot_spared_bytes != nullptr) *hot_spared_bytes = 0;
-    if (card.available_bytes() >= need) return freed;
-
+                                      std::size_t* held_bytes = nullptr) {
+    if (held_bytes) *held_bytes = 0;
     const auto covered = [&] {
         const auto* arena = card.arena();
         return arena ? arena->admissible_after_fences() : card.available_bytes();
     };
-    auto snap = card.residency_snapshot();
-    // THE MARKET (P3 §5.3, wired): price = bytes × heat, selection by
-    // market::price_cover — the same brain Ledger::price_eviction uses, so
-    // the daemon and the Ledger can never disagree about whom to displace.
-    //
-    // Heat is the measured demand signal, not a comment's guess:
-    //   demand  — DemandTracker's decay-weighted request rate for the
-    //             tenant's LABEL (local submits + bot-side hints; the demand
-    //             key and ResidentComponent::label are both the model stem).
-    //   recency — exp2(-idle_s / 60): a tenant touched seconds ago is a
-    //             guaranteed re-buy over the link (half-life 60 s), one idle
-    //             for five minutes is a probable-never reload (~3%). This
-    //             generalises the old cold-before-hot cliff: 31 s idle and
-    //             300 s idle used to price identically; now they don't.
-    // The 0.1 base keeps zero-demand tenants ordered by size×recency rather
-    // than collapsing to free; the 1e-3 floor keeps prices comparable.
-    auto& dt = DemandTracker::instance();
-    std::vector<const ResidentComponent*> elig;
-    std::vector<market::Cand>             cands;
-    std::vector<market::Cand>             quote_cands;   // r5 B2: hot = bytes 0
-    for (const auto& s : snap) {
-        if (s.pinned || keep.count(s.token) != 0) continue;
-        const double demand  = s.label.empty() ? 0.0 : dt.demand(s.label);
-        const double recency = std::exp2(-s.idle_s / 60.0);
-        double heat = std::max(1e-3, (0.1 + demand) * recency);
-        // VIDEO-state card: every non-video generate tenant is FREE to evict
-        // (owner: do not spend effort saving SDXL on a video card). Reuses
-        // the market's existing 1e-3 floor — no new constant.
+    if (covered() >= need) return 0;
+    const auto snap = card.residency_snapshot();
+    auto& demand = DemandTracker::instance();
+    std::vector<const ResidentComponent*> eligible;
+    std::vector<market::Cand> candidates;
+    for (const auto& resident : snap) {
+        if (resident.pinned || resident.policy_pinned || keep.count(resident.token)) continue;
+        const double rate = resident.label.empty() ? 0.0 : demand.demand(resident.label);
+        double heat = std::max(1e-3, (0.1 + rate) * std::exp2(-resident.idle_s / 60.0));
         if (card.video_state() == Gpu::CardVideoState::Video) {
-            const auto tf = family_from_string(s.family);
-            if (tf != ModelFamily::Unknown && !family_is_video(tf)) heat = 1e-3;
+            const auto family = family_from_string(resident.family);
+            if (family != ModelFamily::Unknown && !family_is_video(family)) heat = 1e-3;
         }
-        // Idle floor as VETO (supersedes r5 B2's price-only reading). A
-        // tenant touched within the last beat is in — or seconds past — its
-        // load->pin window: kernels against its weights are enqueued or
-        // about to be, and its pin has not landed yet. r5 B2 let the
-        // BACKSTOP still reach it ("last rung before a torch"), and that
-        // rung is exactly what evicted a CLIP-L 20 ms after a peer lane
-        // loaded it, with encode kernels queued — the vacate went
-        // host-immediate and the eventual cuMemUnmap under the in-flight
-        // read killed the CUDA context (one of the five prod context
-        // deaths). So hot tenants are hidden from the market (bytes=0 twin,
-        // which both price_cover branches skip) AND skipped by the backstop
-        // walk below. When only hot tenants remain, this path fails short
-        // and the caller's ladder escalates to the torch — which kills the
-        // jobs those kernels belong to and drains their lane streams
-        // (torch_card) before residency is reclaimed, the one sequencing
-        // that makes displacing a hot tenant safe. heat=1e9 survives as the
-        // marker the skip keys on (and keeps Σ bytes×heat finite).
-        //
-        // CONSIDERED AND REJECTED: exempting the requesting job's OWN
-        // just-used components from this veto (the h3 incident's shape — its
-        // 25.9 GiB text encoder, idle 0.3 s, hot-vetoed against its own
-        // dit_sample). The safety argument would need "no other lane can be
-        // in this tenant's load->pin window", and nothing here can prove
-        // that: the snapshot's idle_s is LABEL-level, not lane-level, this
-        // function does not know which lane last touched the tenant, and
-        // co-residency caps (video:1) are config, not structure — a config
-        // edit would silently turn the exemption unsound into exactly the
-        // context-death class the veto exists for. The real fix lives where
-        // the knowledge lives: the pipeline releases its own finished
-        // components BEFORE the stage reserve (MinimaxH3Pipeline::
-        // release_for_dit_sample, called from the decomposer), so its own
-        // tenants are gone rather than exempted.
-        //
-        // The families that DELIBERATELY keep those components store-warm
-        // (LTX: tae reused at decode, gemma by the next job — a release
-        // hoist would destroy wanted warmth) are handled ELSEWHERE, and
-        // still not by weakening this veto: reserve_stage_run's
-        // SELF-SACRIFICE rung lets the stage name its own warm tenants
-        // sacrificial, and converts them only when the alternative is the
-        // torch — after a torch-identical lane-stream drain, through the
-        // same decline-honouring unload. The veto here stays absolute.
-        const bool hot = s.idle_s < 5.0;
-        if (hot) heat = 1e9;
-        if (hot && hot_spared_bytes != nullptr) *hot_spared_bytes += s.bytes;
-        elig.push_back(&s);
-        cands.push_back({s.bytes, heat});
-        quote_cands.push_back({hot ? std::uint64_t{0} : s.bytes, heat});
+        eligible.push_back(&resident);
+        candidates.push_back({resident.bytes, heat});
     }
-    const std::size_t deficit =
-        need - std::min(need, covered());
-    const market::Quote quote = market::price_cover(deficit, quote_cands);
-    if (!quote.picks.empty()) {
-        spdlog::info("[{}] eviction market: ask={:.0f} MiB quoted {} tenant(s) "
-                     "covers={:.0f} MiB price={:.1f}",
-                     card.device().str(), deficit / (1024.0 * 1024.0),
-                     quote.picks.size(), quote.covers / (1024.0 * 1024.0),
-                     quote.price / (1024.0 * 1024.0));
-    }
-    auto try_unload = [&](const ResidentComponent& s, double heat) {
-        bool fg = false;
-        const std::size_t got = card.unload_model(s.token, &fg);
-        freed += got;
-        // A GRANTED unload (even a zero-byte row) empties a weight slot whose
-        // granules only become reusable once the slot VACATES; without this
-        // soft reap the early-exit test `available_bytes() >= need` never
-        // sees the bytes and the loop keeps evicting past what it needed.
-        if (fg)
-            if (auto* a = card.arena()) (void)a->reap_free_slots();
-        if (got > 0) {
-            spdlog::info("[{}] reserve evict: dropped {} ({:.0f} MiB, "
-                         "heat={:.3f}) for the stage's working set",
-                         card.device().str(), s.tenant,
-                         got / (1024.0 * 1024.0), heat);
+    const auto deficit = need - std::min(need, covered());
+    const auto quote = market::price_cover(deficit, candidates);
+    std::size_t freed = 0;
+    auto retire = [&](std::size_t index) {
+        const auto& resident = *eligible[index];
+        bool granted = false;
+        const auto bytes = card.unload_model(resident.token, &granted);
+        if (!granted) {
+            if (held_bytes) *held_bytes += resident.bytes;
+            return;
         }
+        freed += bytes;
+        if (auto* arena = card.arena()) (void)arena->reap_free_slots();
+        if (bytes)
+            spdlog::info("[{}] reserve evict: dropped {} ({} MiB, heat={:.3f})",
+                         card.device().str(), resident.tenant, bytes >> 20, candidates[index].heat);
     };
-    std::vector<char> quoted(cands.size(), 0);
-    for (const std::size_t i : quote.picks) {
+    std::vector<bool> visited(candidates.size(), false);
+    for (const auto index : quote.picks) {
         if (covered() >= need) break;
-        quoted[i] = 1;
-        try_unload(*elig[i], cands[i].heat);
+        visited[index] = true;
+        retire(index);
     }
-    // Backstop beyond the quote: a quoted victim may DECLINE (holders_on — a
-    // live forward still reads it) and an unload's measured frees can
-    // undershoot the snapshot's bytes. Walk the remaining pool cheapest-heat
-    // first until the need is met; an empty quote (structural) lands here too
-    // and evicts best-effort.
-    //
-    // HOT IS A VETO HERE TOO (the heat=1e9 class, idle < 5 s): see the veto
-    // comment at the heat computation above. Displacing a tenant whose
-    // kernels are enqueued is only safe on the torch path, where the streams
-    // are drained first; this path never does that, so it spares them and
-    // lets the caller escalate.
-    std::vector<std::size_t> rest;
-    for (std::size_t i = 0; i < cands.size(); ++i)
-        if (quoted[i] == 0) rest.push_back(i);
-    std::sort(rest.begin(), rest.end(), [&](std::size_t a, std::size_t b) {
-        return cands[a].heat < cands[b].heat;
+    // A selected owner may decline after the quote. Try the remaining owners
+    // once each, stopping as soon as actual released backing covers the ask.
+    std::vector<std::size_t> remaining;
+    for (std::size_t index = 0; index < candidates.size(); ++index)
+        if (!visited[index]) remaining.push_back(index);
+    std::sort(remaining.begin(), remaining.end(), [&](auto left, auto right) {
+        return candidates[left].heat < candidates[right].heat;
     });
-    for (const std::size_t i : rest) {
+    for (const auto index : remaining) {
         if (covered() >= need) break;
-        if (cands[i].heat >= 1e9) {
-            spdlog::info("[{}] reserve evict (BACKSTOP, hot): sparing {} "
-                         "({:.0f} MiB, idle {:.1f}s < 5s — load->pin window); "
-                         "shortfall escalates instead of evicting it",
-                         card.device().str(), elig[i]->tenant,
-                         elig[i]->bytes / (1024.0 * 1024.0), elig[i]->idle_s);
-            continue;
-        }
-        try_unload(*elig[i], cands[i].heat);
+        retire(index);
     }
-    // hot_spared only means anything when this pass ENDED SHORT — if the
-    // cold evictions met the need, the veto starved nothing, and reporting
-    // the (untouched) hot bytes would fire the caller's torch rung against
-    // a card that has the room.
-    if (hot_spared_bytes != nullptr && covered() >= need)
-        *hot_spared_bytes = 0;
+    if (held_bytes && covered() >= need) *held_bytes = 0;
     return freed;
 }
 
@@ -956,55 +840,11 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
     Gpu& card = Gpus::instance().card(dev.index());
     if (!card.has_residency()) return {};
 
-    // MAKE ROOM FIRST, THEN PIN.
-    //
-    // `need` arrived here from the very beginning and was READ ONLY to test it
-    // against zero. Every caller computed its working set, passed it in, and the
-    // function pinned the keep set and returned -- so the three families that
-    // use this entry point (Anima, LTX, H3) never asked the card for room at
-    // all. The sibling reserve_for_stage has always done it, and says why: a
-    // stage knows its working set before it pins anything, and that is the only
-    // moment the card is still negotiable. Once every concurrent stage has
-    // pinned what it needs, a later reclaim finds nothing and the allocation
-    // falls through to stock.
-    //
-    // MEASURED on Glucose. ltx_dit_sample declares keep={LtxDit} and needs
-    // ~17.7 GiB of live activations (live_peak=17713MiB). Meanwhile ltx_gemma
-    // (8,845 MiB), ltx_connector (3,076 MiB) and ltx_tae (1,385 MiB) sat
-    // resident from earlier stages -- unpinned, evictable, and never asked to
-    // leave, because nothing on this path ever called make_room. The sample
-    // then OOM'd on a card carrying ~13 GiB of components it was not using, and
-    // LTX ran at a ZERO percent completion rate: 40 stages, 12 failed jobs, and
-    // exactly one [rtt] completion line in six minutes, that one being SDXL.
-    //
-    // Order is the correctness argument, not a preference. Reclaim must run
-    // while this stage's own keep set is still UNPINNED-and-resident? No -- the
-    // opposite: make_room runs BEFORE card.pin so the eviction planner is free
-    // to displace the PREVIOUS stage's leftovers, and the pin that follows then
-    // protects only what this stage declared. Pinning first would make our own
-    // keep set immovable (correct) AND leave the leftovers pinned by nobody yet
-    // un-reclaimed (the bug), because the allocation that triggers reclaim
-    // happens later, inside the forward, when it is already too late to fail
-    // gracefully.
-    // P2: the book's verdict FIRST, because it also answers what to make room
-    // for. The declared `need` is a static under-estimate for exactly the
-    // families that OOM (D55 — video costs modeled post-tiling); the profiler
-    // has measured the real peak. Evicting for max(declared, measured) is
-    // what turns "reserve, then starve mid-forward" into "reserve, and the
-    // room is actually there" — observed on H3: make_room(declared) left
-    // 20 GiB of prior tenants resident and the DiT's own transients fell
-    // through to a stock that had nothing.
     ShadowVerdict verdict{};
     if (dev.is_cuda())
         verdict = planner_shadow_observe(dev.index(), family, stage, need, card);
     const std::size_t room_ask = std::max(need, verdict.working_set);
 
-    // GRANT-SAFE SPAN (the ensure_vram_for_stage twin, same measured leak):
-    // the book granted at observe; a throw before adoption — make_room's
-    // CUDA path, an eviction hook — leaked it, and the video families'
-    // ~22 GB grants exhaust the book fastest (measured: an ltx/encode_video
-    // 120 s timeout with the pool re-ratcheted to 28 GB on the build that
-    // fixed only the SDXL span). Release-on-unwind, disarm at adoption.
     struct GrantUnwind {
         int device;
         std::uint64_t id;
@@ -1015,8 +855,6 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
     } grant_unwind{dev.index(), verdict.id};
 
     if (dev.is_cuda()) {
-        // Publish the keep set for the R1 reclaim hook's benefit across this
-        // window (audit C10) — restored on every exit below.
         struct KeepScope {
             ~KeepScope() { if (sc) const_cast<StageCtx*>(sc)->keep = nullptr; }
             const StageCtx* sc;
@@ -1024,67 +862,17 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
         if (keep_scope.sc)
             const_cast<StageCtx*>(keep_scope.sc)->keep = &keep;
         (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
-        // Slots reaped; now the band-backed remainder (H3/LTX have no slots
-        // at all — make_room alone frees nothing on their cards).
-        std::size_t hot_spared = 0;
-        (void)evict_unpinned_for(card, room_ask, keep, &hot_spared);
+        std::size_t held_bytes = 0;
+        (void)evict_unpinned_for(card, room_ask, keep, &held_bytes);
 
-        // REFUSE, DO NOT PROCEED HOPEFULLY. `need` used to be read only to
-        // test against zero. Measured glucose 2026-08-31: 154 h3/text_encode
-        // reserves proceeded on need=25884 against a card structurally
-        // 428 MiB short (a leaked 4898 MiB slot pin), each spending 25.6 s
-        // building a 25884 MiB page-locked host master before dying on its
-        // last 40 MiB ask — a livelock, since h3 had nowhere else to go.
-        //
-        // The test is the STRUCTURAL one — ceiling minus pinned slot bytes —
-        // NOT admissible_bytes(): that subtracts va_live, which a concurrent
-        // lane's in-flight activations contaminate (bytes neither make_room
-        // nor evict_unpinned_for can reclaim, but which drain on their own
-        // in seconds — refusing on them would bounce jobs a two-lane card
-        // seats routinely; lactose's 5080 runs LTX+SDXL in parallel by
-        // policy). Pinned slots are the thing reclaim provably cannot touch,
-        // and they are exactly what starved the incident. Nothing here
-        // waits: make_room's settle is the non-blocking cudaEventQuery sweep.
         if (const auto* ar = card.arena()) {
             const auto fit = ar->can_fit(room_ask);
-            // ceiling already subtracts POLICY pins; subtracting immovable
-            // (stage + policy) here counted policy pins twice (audit C6).
             std::size_t structural =
                 fit.ceiling > fit.stage_pinned_bytes
                     ? fit.ceiling - fit.stage_pinned_bytes : 0;
-            // TORCH-RUNG REACHABILITY (audit r4 MEDIUM): bytes the hot veto
-            // spared are structurally present but unreachable by every
-            // non-torch path — the veto's own comment promises "this path
-            // fails short and the caller's ladder escalates to the torch",
-            // and a gate that counts hot bytes as obtainable breaks exactly
-            // that promise: the stage proceeds hopefully, the R1 hook vetoes
-            // the same tenants mid-forward, and the job bounces for as long
-            // as the touch cadence stays under 5 s. Subtract them HERE ONLY.
-            // The REFUSAL below stays on the plain structural test: hot is a
-            // <=5 s transient, and refusing on transients bounces jobs — the
-            // same doctrine that keeps va_live contamination out of it.
             std::size_t torch_reachable =
-                structural > hot_spared ? structural - hot_spared : 0;
+                structural > held_bytes ? structural - held_bytes : 0;
             bool torched = false;
-            // FENCE-SETTLE BEFORE THE TORCH RUNG (glucose 04:27:01, 0f0d005).
-            // Since 892754e, slot vacates and ring releases gate their
-            // granules behind lane-stream events, so bytes a release just
-            // freed are HARVEST-INVISIBLE for the events' lifetime —
-            // typically milliseconds. This gate read that transient
-            // shortfall as permanent and went terminal: the h3 incident's
-            // second torch fired (into TORCH COOLDOWN, job bounced) while
-            // the 25,884 MiB the ask needed was already released and merely
-            // fenced — it settled 5 ms after the decision. So: when the
-            // fenced-but-unfired bytes could cover the shortfall, sweep the
-            // fences (arena slot fences lift the space-side vacate guards)
-            // and the pending frees in a bounded event-query loop and
-            // re-measure before deciding to torch. Bounded at 500 ms total;
-            // NO lock is held across any wait (the arena/space methods take
-            // and drop their own mu_ internally); a settle that times out
-            // proceeds to the torch exactly as before. A ~half-second
-            // bounded settle on the last rung before torching a card is the
-            // cheap side of that trade: the torch itself kills peers and
-            // re-buys their residency over PCIe.
             if (torch_reachable < room_ask) {
                 if (fb::Arena* arw = card.arena(); arw != nullptr) {
                     const std::size_t fenced0 =
@@ -1102,8 +890,8 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                                 fits.ceiling > fits.stage_pinned_bytes
                                     ? fits.ceiling - fits.stage_pinned_bytes
                                     : 0;
-                            torch_reachable = structural > hot_spared
-                                                  ? structural - hot_spared
+                            torch_reachable = structural > held_bytes
+                                                  ? structural - held_bytes
                                                   : 0;
                             if (torch_reachable >= room_ask) {
                                 spdlog::info(
@@ -1140,80 +928,6 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                     }
                 }
             }
-            // SELF-SACRIFICE RUNG (the LTX torch class, glucose 04:09-04:26:
-            // 5 of the hour's 6 torches). ltx/dit_sample's reserve found the
-            // SAME job's own just-used components — gemma 8845, connector
-            // 3076, audio connector 770, tae 1385 MiB — hot-vetoed (idle
-            // < 5 s because THIS job had just used them), read the 14,075
-            // hot-spared MiB as torch-only-reachable, and torched a card
-            // whose torch then dropped exactly those 4 rows, 0 peers killed,
-            // 0 declined. The h3 shape (9360f75) was fixed by releasing
-            // before the reserve, but LTX DELIBERATELY keeps these
-            // store-warm (tae is reused at decode, gemma by the next job),
-            // so a release hoist would destroy wanted warmth on every job
-            // including the roomy-card majority. Instead the stage NAMES
-            // them sacrificial and this rung — which runs only when the
-            // alternative is the torch — converts them.
-            //
-            // SAFETY (why this does not reopen the context-death class the
-            // hot veto exists for — the CLIP-L evicted 20 ms after a peer
-            // lane loaded it, cuMemUnmap under an in-flight read): this is
-            // NOT a veto exemption at the market/backstop (that stays
-            // rejected — see the veto comment in evict_unpinned_for: idle_s
-            // is label-level and "no peer lane is mid load->pin" is
-            // unprovable there). Four interlocking guards, each honest
-            // about what it covers:
-            //   1. drain_lane_streams — the torch's deadline-bounded
-            //      per-lane-stream event drain (one implementation, shared;
-            //      torch_card runs it after its peer kills, this rung runs
-            //      it with peers alive, which is why guards 2-4 exist).
-            //      After a clean drain no already-enqueued kernel, on ANY
-            //      lane, can still be reading the victims' bytes. A drain
-            //      that TIMES OUT or ERRORS aborts the sacrifice outright —
-            //      unlike the torch, nothing here has killed the enqueuers,
-            //      so "proceed under the vacate fence" is not enough; the
-            //      ladder falls through to the torch, which re-drains after
-            //      its kills.
-            //   2. Any use enqueued AFTER the drain must come from a stage
-            //      that holds the component's DeviceCopy — copy handles are
-            //      minted under the store's own lock, so a handed-out copy
-            //      is holder-visible before its holder can enqueue — and
-            //      then unload_model's hook sees holders_on > 0 and
-            //      DECLINES: the bytes stay, the shortfall stands, and the
-            //      ladder escalates exactly as before. Pinned rows likewise
-            //      decline. Nothing is ripped from a reader.
-            //   3. The residue guard 2 could not prove on its own: a peer
-            //      between the store PUBLISHING a copy and ADOPTING it —
-            //      copy_on() has returned, the caller has not yet taken the
-            //      inner holder, holders_on reads 0 (the CLIP-L class,
-            //      measured 20-38 ms). CLOSED AT THE SOURCE: ComponentStore::
-            //      get holds a handout count on the master from copy_on_held
-            //      (taken under the same lock that publishes the copy) until
-            //      the Loaded has adopted the module, and Model::drop_copy
-            //      DECLINES while that count is non-zero — so the unload
-            //      below either lands before the peer's copy_on (the peer
-            //      then materialises fresh) or declines. This rung used to
-            //      bound that window with a 1 s idle floor instead, and the
-            //      floor spared EXACTLY the rows the rung exists to spend:
-            //      a stage's own just-finished components are idle ~0 s at
-            //      the next stage's reserve by construction (lactose
-            //      05:57:37.740: connectors idle 0.0 s, 3845 MiB hot-vetoed,
-            //      the rung ran, freed nothing, and the second torch hit
-            //      the cooldown). No time bound remains here; the guard is
-            //      structural.
-            //   4. Even past all that, the frees behind a granted unload
-            //      stay stream-ordered (pending-free events) and vacates
-            //      stay behind the arena's vacate fence — the durable
-            //      guarantee, belt and braces here rather than the whole
-            //      argument.
-            // No lock is held across the drain or the unloads (mu_-under-
-            // s.mu cannot arise: nothing here takes either).
-            //
-            // WARMTH IS PRESERVED where it is wanted: only the stage that
-            // passed the set can spend it, only at this rung — every other
-            // job's reserve still hot-vetoes these tenants, and this job's
-            // own routine path (cold eviction met the need, or fence-settle
-            // covered it) never reaches here.
             if (torch_reachable < room_ask && !sacrificial.empty()
                 && drain_lane_streams(dev.index(),
                                       std::chrono::milliseconds(2000),
@@ -1222,20 +936,15 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                 std::size_t sac_rows     = 0;
                 std::size_t sac_declined = 0;   // held/pinned/handout — stays
                 std::size_t sac_gone     = 0;   // granted with 0 bytes: row
-                                                // already retired, or empty
                 for (const TenantId t : sacrificial) {
                     if (t == kNoTenant || keep.count(t) != 0) continue;
                     bool fg = false;
                     const std::size_t got = card.unload_model(t, &fg);
                     sac_freed += got;
                     if (got > 0) ++sac_rows;   // rows that FREED, not
-                                               // already-gone grants
                     else if (fg) ++sac_gone;
                     else ++sac_declined;
                 }
-                // The rung's outcome is ALWAYS said (audit of the lactose
-                // incident: a silent rung — nothing freed, no line — left
-                // the torch that followed unexplained in the log).
                 if (sac_freed == 0)
                     spdlog::warn(
                         "[{}] stage reserve ({}/{}) self-sacrifice freed "
@@ -1247,26 +956,18 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                         sac_gone, room_ask >> 20, torch_reachable >> 20);
                 if (sac_freed > 0) {
                     if (fb::Arena* arw = card.arena(); arw != nullptr) {
-                        // Streams just drained, so the fences/pendings the
-                        // unloads parked are retirable NOW; lift and harvest
-                        // them, then vacate the emptied slots (band-backed
-                        // components reap to nothing, harmlessly).
                         arw->sweep_slot_fences();
                         (void)arw->settle_pending();
                         (void)arw->reap_free_slots();
                     }
-                    // Fresh hot accounting: the sacrifice shrank the
-                    // hot-spared pool, and cold eviction may now finish the
-                    // job (early-exits and zeroes hot_spared if the need is
-                    // already met).
                     (void)evict_unpinned_for(card, room_ask, keep,
-                                             &hot_spared);
+                                             &held_bytes);
                     const auto fits = ar->can_fit(room_ask);
                     structural = fits.ceiling > fits.stage_pinned_bytes
                                      ? fits.ceiling - fits.stage_pinned_bytes
                                      : 0;
-                    torch_reachable = structural > hot_spared
-                                          ? structural - hot_spared : 0;
+                    torch_reachable = structural > held_bytes
+                                          ? structural - held_bytes : 0;
                     spdlog::info(
                         "[{}] stage reserve ({}/{}) self-sacrifice: dropped "
                         "{} of this job's own warm component(s) ({} MiB) — "
@@ -1278,21 +979,7 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                                                     : "");
                 }
             }
-            // NO torch_can_help GATE (D4 reverted per its own audit): the
-            // gate assumed a torch cannot move stage_pinned_bytes, but
-            // torch_card KILLS peer jobs and their stage pins lift as their
-            // stages unwind — asynchronously, i.e. AFTER the fit2 re-measure
-            // below, which is why the "ten byte-identical refusals,
-            // pinned invariant" evidence was a measured-too-early artifact,
-            // not proof of futility. Gating on it foreclosed torches that
-            // would have helped one beat later. The leaked-pin incident this
-            // branch was built for is now prevented at the SOURCE
-            // (HandleScope, D2), and the phantom-credit fix (D1) means the
-            // ladder above actually works — so reaching here at all should
-            // be exceedingly rare.
             if (torch_reachable < room_ask) {
-                // R2 (owner ruling): torch once, progress-guarded by the
-                // ledger, re-measure; only then is refusal honest physics.
                 if (const auto* sc = current_stage_ctx();
                     sc != nullptr && sc->live != nullptr
                     && TorchLedger::instance().request(
@@ -1300,19 +987,15 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                            {sc->live->oom_attempts(),
                             sc->live->requeue_count()})) {
                     spdlog::warn("[{}] stage reserve ({}/{}) {} MiB short of "
-                                 "torch-reachable bytes (hot-vetoed {} MiB) "
+                                 "torch-reachable bytes (held by owners {} MiB) "
                                  "— TORCHING the card (owner ruling R2)",
                                  dev.str(), family ? family : "?",
                                  stage ? stage : "?",
                                  (room_ask - torch_reachable) >> 20,
-                                 hot_spared >> 20);
+                                 held_bytes >> 20);
                     bool torch_denied = false;
                     (void)torch_card(dev.index(), sc->job, sc->op_tag,
                                      &torch_denied);
-                    // A cooldown denial must not burn the futility stamp —
-                    // no torch ran, and the stale stamp made this stage's
-                    // next same-progress request falsely futile for as long
-                    // as its counters stood still (gate #5 re-check).
                     if (torch_denied)
                         TorchLedger::instance().cancel(
                             dev.index(), sc->job, sc->stage,
@@ -1321,14 +1004,6 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                     VideoPreemption::instance().disarm(dev.index());
                     (void)fb::FbCudaAllocator::make_room(dev.index(), room_ask);
                     (void)evict_unpinned_for(card, room_ask, keep);
-                    // HONEST FLAG (audit r5 F4): a cooldown denial means no
-                    // torch ran, and this flag feeds only the words — the
-                    // recovered/REFUSED lines' torched= and the thrown
-                    // "...and a full torch" suffix. Claiming a torch that
-                    // never happened sent refusal triage down the wrong
-                    // path (the function's own decision-before-words rule).
-                    // The ledger side is already handled by the cancel
-                    // above; the re-measure below is right either way.
                     torched = !torch_denied;
                     const auto fit2 = ar->can_fit(room_ask);
                     structural = fit2.ceiling > fit2.stage_pinned_bytes
@@ -1337,22 +1012,11 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                 }
             }
             if (structural < room_ask) {
-                // CURRENT numbers, one sample (audit r2 G1): the old line
-                // printed the PRE-torch fit while structural came from the
-                // post-torch fit2 — three figures that never reconciled,
-                // which is exactly the measured-too-early artifact that
-                // produced the D4 mistake. Re-measure once, print that.
                 const auto fitn = ar->can_fit(room_ask);
-                // Decision variable = the SAME fresh sample any line below
-                // prints (r3 F5), and the DECISION comes before the WORDS
-                // (r4 F5): a "REFUSED" warn followed by a successful
-                // fall-through reserve was a lie in the log.
                 const std::size_t structural_now =
                     fitn.ceiling > fitn.stage_pinned_bytes
                         ? fitn.ceiling - fitn.stage_pinned_bytes : 0;
                 if (structural_now >= room_ask) {
-                    // The re-measure says it fits after all (a peer's pins
-                    // lifted between samples) — fall through and reserve.
                     spdlog::info("[{}] stage reserve ({}/{}) recovered on "
                                  "re-measure: need={} MiB, {} MiB structural "
                                  "now (torched={})",
@@ -1372,8 +1036,6 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                                  fitn.immovable_bytes >> 20,
                                  card.available_bytes() >> 20, torched,
                                  ar->occupancy());
-                    // OOM-WORDED so the runner's is_oom substring classifier
-                    // routes it to reassign, exactly as anima_pipeline does.
                     throw std::runtime_error(
                         "CUDA out of memory: " +
                         std::string(family ? family : "?") + "/" +
@@ -1382,10 +1044,6 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
                         std::to_string(structural_now >> 20) +
                         " MiB structurally after reclaim" +
                         (torched ? " and a full torch" : "") +
-                        // Tagged byte-gate: this is minted AFTER reclaim and
-                        // (possibly) a torch already ran. Untagged, the
-                        // runner's default class was the destructive one and
-                        // it requested a SECOND torch for it.
                         " [fb-class=byte-gate]");
                 }
             }
@@ -1393,17 +1051,10 @@ TenancyPins reserve_stage_run(torch::Device dev, const char* family,
     }
 
     auto pins = card.pin(keep);
-    // The grant lives exactly as long as the stage: released by the pin
-    // guard's RAII, so contention between real concurrent stages shows up in
-    // the book as real held reservations.
     if (verdict.id != 0)
         pins.adopt_shadow_reservation(dev.index(), verdict.id);
     grant_unwind.armed = false;   // adopted — the pins' RAII owns it now
 
-    // Say what was asked for and what the card had afterwards. Without this the
-    // whole path was silent -- the family/stage parameters were unnamed, so a
-    // reservation left no trace and "did this stage reserve at all?" could only
-    // be answered by reading the source.
     spdlog::info("[{}] stage reserve ({}/{}): need={:.0f} MiB keep={} tenant(s) "
                  "available={:.0f} MiB",
                  dev.str(), family ? family : "?", stage ? stage : "?",
@@ -2031,7 +1682,7 @@ void Gpu::go_online() {
     // a passing 16 MiB probe would otherwise flap the card Online mid-death.
     // Nothing recovers an abandoned carve in-process, so the card stays
     // Offline until restart (round-9 audit).
-    if (const auto* a = arena(); a != nullptr && (a->abandoned() || a->poisoned_bytes() > 0)) {
+    if (const auto* a = arena(); a != nullptr && (a->abandoned() || a->failed_completion())) {
         std::string why;
         { std::lock_guard<std::mutex> lk(state_mu_); why = offline_reason_; }
         spdlog::error("[cuda:{}] go_online REFUSED: the VMM arena is {} (context "
@@ -2162,7 +1813,7 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
             // Probing an abandoned or dying carve is futile (go_online would
             // refuse anyway) and each tick pays a process-wide emptyCache;
             // exit and leave the card Offline until restart (round-9 audit).
-            if (const auto* a = arena(); a != nullptr && (a->abandoned() || a->poisoned_bytes() > 0)) {
+            if (const auto* a = arena(); a != nullptr && (a->abandoned() || a->failed_completion())) {
                 recovery_probe_running_.store(false, std::memory_order_release);
                 spdlog::error("[cuda:{}] recovery probe: arena {} — exiting; card "
                               "stays Offline until restart",

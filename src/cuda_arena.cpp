@@ -2791,7 +2791,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                                 cudaStream_t stream) noexcept {
     AllocOut out;
     if (!carved()) return out;                       // refused
-    if (abandoned_.load(std::memory_order_acquire)) {
+    if (abandoned_.load(std::memory_order_acquire) || completion_failed()) {
         // TYPED. A default `refused` here skipped the shim's poisoned
         // reroute, ran the full eviction ladder against a dead arena, and
         // reached throw_oom with Reason::none — a requeue onto a card that is
@@ -2802,7 +2802,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     }
     if (bytes == 0) return out;
     std::unique_lock<std::mutex> lk(mu_);
-    if (abandoned_.load(std::memory_order_relaxed)) {
+    if (abandoned_.load(std::memory_order_relaxed) || completion_failed()) {
         out.fail = VmmSpace::Fail::poisoned;
         out.reason = VmmSpace::Reason::poisoned;
         return out;

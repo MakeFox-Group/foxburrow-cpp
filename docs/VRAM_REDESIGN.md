@@ -221,3 +221,34 @@ model_ownership_check also exercises managed cross-granule tensor copies in
 both directions. This is an identified protocol mismatch, not yet established
 as the cause of the mixed workload's BLAS errors. Peer-access mapping on cards
 that do support it still needs review.
+
+
+## Validated transfer batch and completion ownership
+
+Commit 2433f00 built successfully. `model_ownership_check` passed on both local
+GPUs, including 400 forced publication/adoption/retirement rendezvous rounds
+and 20 cross-granule VMM tensor copies in each direction. The 256 MiB test
+arenas deliberately fall below the daemon's legacy hires capability floor;
+those startup diagnostics do not indicate a transfer-test failure. Evidence:
+`logs/build-transfer-ownership.log`, `logs/model-ownership-transfer-check.log`.
+
+The next batch captures the actual CUDA streams in TenancyPins and moves them
+with the guard. Pin bookkeeping is one record per acquired pin instead of four
+separately allocating parallel vectors. Failed synchronization retains the row
+and slot pins plus the stage reservation until device abandonment; an explicit
+completion-failure flag drives offline/quiesce recovery without inventing a byte
+charge. The former catch-and-unpin path discarded the only completion guard.
+
+The five-second eviction veto is removed. All idle owners enter the same cost
+selection regardless of age; their publication/holder checks can decline
+retirement atomically. The fallback walk tries each remaining owner at most
+once and stops on actual reusable or fenced backing. The old reserve-stage
+recovery ladder still exists; its protected-byte term now reports actual owner
+refusals, not an arbitrary age window. Its waits and card-wide escalation need
+further redesign. This batch has not yet been built or executed.
+
+The second workload's failure-instant telemetry confirms driver-free memory
+was only 1 MiB at the first BLAS error, with stock reserved/live both 32 MiB
+and arena committed 30514 MiB. This supports external-library starvation as a
+remaining cause; boot sealing alone does not account for later module/library
+storage. No fixed extra safety margin is being presented as a solution.

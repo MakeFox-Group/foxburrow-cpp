@@ -5,9 +5,10 @@ to be approximately 98% implemented BEFORE any further testing. The fifth
 mixed run was interrupted deliberately after three completed jobs; its active
 claims were cancelled before stopping the local service. No further tests or
 build/test cycles until the replacement mechanisms are substantially complete.
-Next implementation batch: replace whole-job admission/ownership gates with
-unified stage dispatch and coordinated physical resource claims; remove obsolete
-paths. The fourth complete mixed run remains the baseline: 60/278 passed,
+Current source uses unified stage dispatch, retained execution ownership,
+external allocation consumption and shared SDXL host preparation. Next: make
+span allocation transact with execution commitments, finish component/resource
+plans and move the remaining model families' preparation off GPU lanes. The fourth complete mixed run remains the baseline: 60/278 passed,
 218 failed. No new Xid occurred, but the system remains badly broken.
 Keep Restart=no and loopback isolation. Remote hosts remain read-only.
 Current owner instructions in REQUIREMENTS.md supersede older plans below.
@@ -177,6 +178,43 @@ The current claim envelope is not proof of actual memory fit. Existing stage
 cost declarations still include guessed constants; runtime extension can reject
 an underestimated envelope and must be replaced by complete pre-execution plans.
 The CUDA unknown-error diagnosis is not resolved by these untested changes.
+
+## Immediate continuation
+
+The normal main checkout is the only workspace. Recent source checkpoints:
+24acbcf removes driver-snapshot memory policy; dabc37b checks and defers encoder
+teardown; 079d855 shares SDXL component preparation and selected source reads;
+88e9c20 consumes external allocations inside stage commitments; 4500ea6 retains
+execution identities on transient and workspace allocations. All are pushed,
+UNBUILT and UNTESTED. Do not start the old local binary against this source or
+resume the workload until the replacement mechanisms are substantially complete.
+
+The next allocator step must coordinate commitment checking with span serving,
+not merely sample allocated bytes after the fact. Today Gpu owns the commitment
+map, Arena supplies grouped live transient/workspace owners and external owners,
+and VmmSpace funds physical handles. Pending allocations, slots, rings and graph
+pools still need to consume commitments atomically; existing live-span grouping
+alone cannot prevent a running stage from exceeding its plan. Warm shared inputs
+also need explicit storage credit. Follow the real stream/graph ownership when
+extending that integration; never refund on logical tensor destruction.
+
+The host-loading follow-up must place shared-component selection inside the
+checkpoint pool's winning producer but before reserve_host can evict useful
+masters. Creating component producers before the checkpoint single-flight
+selection can deadlock: a checkpoint winner could wait for a component whose
+producer is itself waiting on that checkpoint. The present whole-file scalar
+host reservation remains a guess. Its lifetime ends before model insertion,
+leaving a publication gap. Replacing this requires shared-allocation-aware
+preparation claims and an atomic handoff into the pool; increasing a scalar
+estimate would not fix either ownership problem.
+
+Dispatcher::prepare_pipeline_for_generate still resolves registry entries,
+waits for hashes, resolves LoRAs and chooses bundles on GPU lanes for non-SDXL
+families. Inspect actual component master creation before moving these paths:
+Model::ensure_master currently receives a loader from materialise(), so simply
+warming a raw file would not complete the required host representation. No
+runtime memory-fit claim can be made until these declarations and ownership
+transfers are complete.
 
 ## Verified evidence
 

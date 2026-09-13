@@ -1,0 +1,76 @@
+# Access and operations
+
+Verified 2026-09-13, approximately 04:20 America/Chicago. Recheck process state
+before acting; checkout revisions do not establish the running executable.
+
+## Authorization
+
+Local test-bot and local burrow restarts are authorized. All other hosts and
+production MariaDB are read-only until specifically authorized. All workload
+tests run locally, after substantial implementation batches. No remote builds,
+configuration changes, deployments, database writes, or restarts are authorized.
+
+## Hosts
+
+SSH uses `makefoxbot` with the existing local SSH key authentication. Use the
+addresses below; do not assume the hostnames resolve. The established key is
+`~/.ssh/id_ed25519`; never copy key material or credentials into this repository.
+
+| Host | Address | Executable | Config | Live log |
+| --- | --- | --- | --- | --- |
+| glucose | local | `/home/makefoxbot/dev/foxburrow-cpp/build/foxburrowd` | `/home/makefoxbot/dev/foxburrow-cpp/conf/foxburrow.ini` | `/home/makefoxbot/dev/foxburrow-cpp/logs/foxburrowd.log` |
+| maltose | `10.0.2.192` | `/usr/foxburrow/bin/foxburrowd` | `/usr/foxburrow/conf/settings.ini` | `/usr/foxburrow/logs/foxburrowd.log` |
+| sucrose | `10.0.2.219` | `/home/makefoxbot/foxburrow-cpp/build/foxburrowd` | `/home/makefoxbot/foxburrow-cpp/conf/settings.ini` | `/home/makefoxbot/foxburrow-cpp/logs/foxburrowd.log` |
+| carbohydrate | `10.0.2.30` | `/home/makefoxbot/foxburrow-cpp/build/foxburrowd` | `/home/makefoxbot/foxburrow-cpp/conf/foxburrow.ini` | `/home/makefoxbot/foxburrow-cpp/logs/foxburrowd.log` |
+| lactose | `10.0.2.213` | unverified | unverified | unverified |
+
+All four reachable burrows use `foxburrow.service`. Remote source checkouts
+are `/home/makefoxbot/foxburrow-cpp`; all three reachable remote checkouts
+reported `1de9a24`. Maltose runs an installed binary outside that checkout.
+Lactose returned `No route to host`; historical paths must not be treated as
+verified. Its 5080 was moved into glucose, which now serves a 5080 and 5090.
+
+Use `systemctl show foxburrow -p MainPID -p ExecMainStartTimestamp -p ExecStart`
+and `/proc/<pid>/exe`, `/proc/<pid>/fd/1` to verify execution and log locations.
+At observation glucose had started at 03:56:12 September 13, sucrose at
+21:10:06 September 12, maltose at 21:48:14 September 8, and carbohydrate at
+21:42:09 September 8 (all CDT).
+
+## Database and bot
+
+MariaDB is on carbohydrate, `10.0.2.30`. Production database: `makefoxbot`;
+test database: `makefoxbot_test`. Local test-bot repository:
+`/home/makefoxbot/dev/bot`. Its `conf/settings.ini` contains the `[mysql]`
+connection settings (`server`, `database`, `username`, `password`). Read them
+without printing secrets. Authenticated MariaDB access over SSH to carbohydrate
+is verified. Passwordless `sudo mariadb` fails authentication; do not rely on it.
+Do not copy credentials into commands recorded in documentation or into Git.
+
+Before querying large tables, inspect indexes and schema. Use short, bounded
+queries and `SET STATEMENT max_statement_time=5 FOR SELECT ...`. Production
+reads must not become long-running blockers of partition maintenance or writes.
+Never select prompts or result blobs when stage metadata answers the question.
+
+Verified `queue_stages` indexes: `idx_queue(queue_id)`,
+`idx_gpu_started(gpu_uuid, started_at)`, `idx_stage_started(stage, started_at)`,
+`idx_started(started_at)`. `queue` has a primary key on `id` and indexes on
+`date_added`, `(worker,id)`, and `(model,id)`, among others.
+
+Stage records contain duration, wall start, load time, co-residency overlap,
+VRAM-wait, allocation time, H2D bytes, GPU identity, and energy. These are
+different measurements with overlapping intervals; do not sum overlays as
+independent durations. The runner currently reports duration as wall minus
+component loads, so it includes allocator stalls.
+
+## Observation and testing
+
+Logs append across boots and carry time-of-day without a date. Scope historical
+observations to a known boot and date before counting. Read complete event
+windows around located failures. Avoid frequent GPU-driver probes; prefer
+existing emitted metrics so observation does not inject driver contention.
+
+The local production-shaped workload suite is `tools/testset/run_testset.py`,
+with frozen fixtures and its instructions in `tools/testset/README.md`.
+`tools/vmm_check.cpp` tests space-level mechanisms, not the full daemon.
+Neither tool has been run for the current redesign. Inspect the runner and
+protocol before execution; test only locally and after a substantial batch.

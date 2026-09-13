@@ -185,6 +185,21 @@ across hosts.
     testing, troubleshooting, and production. Expose settings through the
     appropriate INI or API/WS interface.
 
+26. **Replace obsolete code completely.** Redesign and rewrite whatever the
+    investigation requires. Remove superseded implementations and compatibility
+    paths rather than keeping the old system alongside its replacement.
+
+27. **Remote machines are read-only unless specifically authorized.** Reading
+    server state, burrow logs, and the production database is authorized.
+    Restarting the local test bot and local burrow is authorized. No remote
+    modifications or restarts without specific owner permission.
+
+28. **Execute tests locally after substantial batches of changes.** All
+    workload execution and validation run on the development host. Inspect
+    existing production-shaped test tools before using them. Do not spend
+    repeated test cycles on small edits; assemble a coherent change batch,
+    then build and validate it. Remote observation remains read-only.
+
 ## Continuity
 
 Read this file before changing execution, scheduling, caching, memory,

@@ -792,3 +792,6 @@ install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/fb_post_install.cmake")
 
 add_executable(job_lifetime_check EXCLUDE_FROM_ALL tests/job_lifetime_test.cpp)
 target_link_libraries(job_lifetime_check PRIVATE foxburrow_core Threads::Threads)
+
+add_executable(video_encoder_check EXCLUDE_FROM_ALL tests/video_encoder_check.cpp)
+target_link_libraries(video_encoder_check PRIVATE foxburrow_core Threads::Threads)

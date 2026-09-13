@@ -150,7 +150,7 @@ public:
     void run(foxburrow::Lane&, foxburrow::StageBus&) override {}
 };
 
-void bus_transfer(int source, int destination, bool strided) {
+void bus_transfer(int source, int destination, bool strided, std::chrono::milliseconds timeout) {
     foxburrow::StageBus bus;
     InputStage stage;
     bus.declare("transfer-producer", 0, 1);
@@ -160,15 +160,23 @@ void bus_transfer(int source, int destination, bool strided) {
         std::mutex mutex;
         std::condition_variable cv;
         bool open = false;
-    } gate;
+        bool timed_out = false;
+        std::chrono::milliseconds timeout;
+    } gate{{}, {}, false, false, timeout};
     {
         c10::cuda::CUDAStreamGuard guard(producer);
         auto input = torch::zeros({513, 2048},
             torch::TensorOptions().dtype(torch::kInt32).device(torch::Device(torch::kCUDA, source)));
+        // Load the actual add kernel before blocking its stream. CUDA lazy
+        // loading can synchronously wait during the first launch; placing that
+        // first launch behind an indefinite host gate would deadlock the test.
+        input.add_(1);
+        input.add_(-1);
+        producer.synchronize();
         TORCH_CHECK(cudaLaunchHostFunc(producer.stream(), [](void* context) {
             auto& gate = *static_cast<Gate*>(context);
             std::unique_lock lock(gate.mutex);
-            gate.cv.wait(lock, [&] { return gate.open; });
+            gate.timed_out = !gate.cv.wait_for(lock, gate.timeout, [&] { return gate.open; });
         }, &gate) == cudaSuccess, "cannot queue transfer producer gate");
         input.add_(37);
         if (strided) input = input.t();
@@ -208,6 +216,8 @@ void bus_transfer(int source, int destination, bool strided) {
     gate.cv.notify_one();
     auto result = taken.get();
     cleared.get();
+    producer.synchronize();
+    check(!gate.timed_out, "producer test gate did not expire");
     check(result.size(0) == (strided ? 2048 : 513) && result.size(1) == (strided ? 513 : 2048),
           "bus transfer preserves strided source geometry");
     check(result.eq(37).all().item<bool>(), "bus transfer preserves last-owner source through completion");
@@ -218,7 +228,7 @@ void bus_transfer(int source, int destination, bool strided) {
     check(cache_absent, "completed transfer cannot resurrect a cancelled input cache");
 }
 
-void transfers(const std::vector<int>& devices) {
+void transfers(const std::vector<int>& devices, std::chrono::milliseconds timeout) {
     if (devices.size() < 2) throw std::runtime_error("transfer coverage requires two configured devices");
     fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
     fb::FbCudaAllocator::set_serve_weights(true);
@@ -248,8 +258,8 @@ void transfers(const std::vector<int>& devices) {
         }
     }
     for (const int source : devices) for (const int destination : devices) {
-        bus_transfer(source, destination, false);
-        bus_transfer(source, destination, true);
+        bus_transfer(source, destination, false, timeout);
+        bus_transfer(source, destination, true, timeout);
     }
     for (const int device : devices) {
         stream_pins(device);
@@ -288,7 +298,8 @@ int main(int argc, char** argv) {
             any = true;
         }
         if (!any) throw std::runtime_error("no configured devices");
-        transfers(native_devices);
+        torch::set_num_threads(config.get<int>("ownership_check.cpu_threads"));
+        transfers(native_devices, std::chrono::milliseconds(config.get<int>("ownership_check.gate_timeout_ms")));
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

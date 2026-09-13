@@ -401,3 +401,28 @@ fault windows and the high fault addresses; no recorded pointer yet establishes
 an exact address match. The planned fix replaces the native NVFP4 GEMM boundary
 with per-call owned device scalars and validates numerical results across cards
 and concurrent streams. Do not describe it as proven fixed before those checks.
+
+Both failed runs confirm the first-device sequence: run 11bcd943 loads Gemma
+on native 1 at 05:11:09, verifies NVFP4 there at 05:11:12, then faults just
+after loading Gemma on native 0 at 05:13:41. Run b838c6 similarly verifies on
+native 1 at 05:49:39, then faults on the first native-0 Gemma at 05:52:02.
+The direct cuBLASLt replacement and concurrent numerical test are committed
+in 4bf5392; the batch is building. The old process-wide first-call verifier and
+silent software-dequant fallback were removed with the replaced native path.
+
+At 06:42 the linked pointer-ownership check confirmed the defect in the installed
+binary without launching through a foreign address: requested cuda:1 returned
+alpha 0x7fa31a600000 and beta 0x7fa31a800004, both owner cuda:1; requesting cuda:0
+returned the same addresses, still owner cuda:1. The replacement executed on
+both cards without an Xid, but its first numerical check exceeded the chosen
+0.008 relative-RMS threshold in two cases. The reference had rounded decoded
+operands to bf16 before multiplication. It is being replaced with independent
+fp32 decoding; no numerical pass is claimed and no threshold was relaxed.
+
+The stage-transfer check initially stalled because its first integer-add kernel
+launch required CUDA lazy loading while the same stream was intentionally
+blocked by an indefinite test host callback. GDB confirmed the main thread in
+cuLaunchKernel from Tensor::add_, with the callback waiting on the test gate.
+The standalone check was terminated with SIGTERM, not restarted automatically.
+The revised check warms that kernel and bounds the callback wait through INI.
+No new kernel Xid was logged during these checks.

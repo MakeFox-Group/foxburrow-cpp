@@ -26,6 +26,29 @@ void inspect_library_scalars(const std::vector<int>& devices) {
         }
     }
 }
+torch::Tensor decode_reference(const torch::Tensor& packed, const torch::Tensor& scales,
+                               float global, bool blocked) {
+    const auto raw = packed.to(torch::kCPU).contiguous();
+    const auto scale = scales.to(torch::kFloat32).to(torch::kCPU).contiguous();
+    const int64_t rows = raw.size(0), columns = raw.size(1) * 2;
+    auto decoded = torch::empty({rows, columns}, torch::kFloat32);
+    const auto* bytes = raw.data_ptr<std::uint8_t>();
+    const auto* factors = scale.data_ptr<float>();
+    auto* output = decoded.data_ptr<float>();
+    constexpr float grid[] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const int64_t scale_columns = (columns / 16 + 3) / 4 * 4;
+    for (int64_t row = 0; row < rows; ++row) for (int64_t col = 0; col < columns; ++col) {
+        const auto byte = bytes[row * (columns / 2) + col / 2];
+        const int code = col % 2 ? byte & 15 : byte >> 4;
+        const int64_t block = col / 16;
+        const auto index = blocked ? (row / 128) * scale_columns * 128 + (block / 4) * 512 +
+                                    (row % 32) * 16 + ((row % 128) / 32) * 4 + block % 4
+                                   : row * (columns / 16) + block;
+        output[row * columns + col] = (code & 8 ? -grid[code & 7] : grid[code & 7]) * factors[index] * global;
+    }
+    return decoded;
+}
+
 void run(int device, int lane, const std::vector<Shape>& shapes,
          const boost::property_tree::ptree& config, std::barrier<>& start) {
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
@@ -60,22 +83,25 @@ void run(int device, int lane, const std::vector<Shape>& shapes,
                           .reshape({m, k}).to(torch::kBFloat16);
         auto bias = torch::full({n}, 0.125 * (lane + 1), input.options());
         auto [packed, plain_blocks, activation_global] = foxburrow::nvfp4::quant_activation_cuda(input);
-        auto decoded_input = foxburrow::dequant_nvfp4_to_bf16(
-            packed, plain_blocks, activation_global.item<float>(), k, false).to(torch::kFloat32);
-        auto decoded_weight = foxburrow::dequant_nvfp4_to_bf16(weight, blocks, global_value, k, true)
-                                  .to(torch::kFloat32);
-        auto reference = (decoded_input.matmul(decoded_weight.t()) + bias.to(torch::kFloat32)).to(torch::kCPU);
+        // Decode quantized operands directly into fp32. Rounding them through
+        // bf16 first creates a different reference, especially under cancellation.
+        auto decoded_input = decode_reference(packed, plain_blocks, activation_global.item<float>(), false).to(dev);
+        auto decoded_weight = decode_reference(cpu_weight, cpu_scales, global_value, true).to(dev);
+        auto reference = decoded_input.matmul(decoded_weight.t()).to(torch::kCPU);
+        auto biased_reference = reference + bias.to(torch::kFloat32).to(torch::kCPU);
         const double rms = reference.square().mean().sqrt().item<double>();
         require(rms > 0, "empty reference signal");
         std::vector<torch::Tensor> results;
         for (int iteration = 0; iteration < iterations; ++iteration)
-            results.push_back(foxburrow::nvfp4::nvfp4_linear(input, weight, blocks, global, bias));
+            results.push_back(foxburrow::nvfp4::nvfp4_linear(
+                input, weight, blocks, global, iteration % 2 ? bias : torch::Tensor{}));
         // No synchronization between submissions. Independent lanes vary both
         // activation and weight globals while every result remains observable.
-        for (const auto& result : results) {
-            auto actual = result.to(torch::kFloat32).to(torch::kCPU);
+        for (std::size_t iteration = 0; iteration < results.size(); ++iteration) {
+            auto actual = results[iteration].to(torch::kFloat32).to(torch::kCPU);
+            const auto& expected = iteration % 2 ? biased_reference : reference;
             require(actual.isfinite().all().item<bool>(), "non-finite native NVFP4 result");
-            const double relative = (actual - reference).square().mean().sqrt().item<double>() / rms;
+            const double relative = (actual - expected).square().mean().sqrt().item<double>() / rms;
             if (relative >= tolerance) {
                 std::cerr << "cuda:" << device << " lane=" << lane << " shape=" << m << 'x' << n << 'x' << k
                           << " relative_rms=" << relative << '\n';
@@ -105,6 +131,7 @@ int main(int argc, char** argv) {
         }
         const int lanes = config.get<int>("nvfp4.lanes");
         require(devices.size() >= 2 && lanes >= 2 && !shapes.empty(), "check requires multiple devices and streams");
+        torch::set_num_threads(config.get<int>("nvfp4.cpu_threads"));
         inspect_library_scalars(devices);
         fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
         fb::FbCudaAllocator::set_serve_weights(true);

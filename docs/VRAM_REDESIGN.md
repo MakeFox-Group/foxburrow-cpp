@@ -156,6 +156,19 @@ persistent intermediates, graphs and library workspaces still need consumption
 and lifetime integration with execution commitments; this external slice does
 not establish full stage fit.
 
+Transient and library-workspace allocations now retain a shared immutable
+execution identity from the GPU runner. The existing allocation-lifetime map,
+including frees still waiting for stream completion, supplies admission with
+actual storage grouped by owner. Active execution storage consumes its private
+commitment; outputs and workspaces surviving producer completion remain charged
+independently. Unowned boot workspace is also included. /vram exposes these
+owner/byte groups. Faulted arenas cannot provide a new execution ceiling.
+This batch remains UNBUILT and UNTESTED. Allocation-time enforcement still
+needs to transact with commitments before serving spans; graph pools, resident
+slots, streamed rings, cross-thread preparation and input-sharing credit need
+the same integration. Grouping existing live spans closes one accounting gap
+but does not establish an atomic reservation-to-allocation contract.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a

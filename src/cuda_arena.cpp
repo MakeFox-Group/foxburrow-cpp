@@ -50,6 +50,14 @@ LifetimeScope::~LifetimeScope() { t_lifetime = prev_; }
 Lifetime LifetimeScope::current() noexcept { return t_lifetime; }
 
 namespace {
+thread_local std::shared_ptr<const std::string> t_execution;
+}
+ExecutionScope::ExecutionScope(std::shared_ptr<const std::string> owner) noexcept
+    : previous_(std::move(t_execution)) { t_execution = std::move(owner); }
+ExecutionScope::~ExecutionScope() { t_execution = std::move(previous_); }
+const std::shared_ptr<const std::string>& ExecutionScope::current() noexcept { return t_execution; }
+
+namespace {
 thread_local std::string t_tenant;
 }  // namespace
 
@@ -3078,7 +3086,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         try {
             lane_live_[s.base] =
                 LaneLive{lane, s.bytes, /*logical_freed=*/false,
-                         /*workspace=*/lt == Lifetime::Workspace};
+                         /*workspace=*/lt == Lifetime::Workspace, ExecutionScope::current()};
         } catch (...) {
             stream_uses_.erase(s.base);
             (void)space_.release_span(s);
@@ -3837,12 +3845,25 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
 }
 
 VmmSpace::ExecutionCapacity Arena::execution_capacity() const {
-    if (!carved()) return {};
+    if (!carved() || failed_completion()) return {};
     std::lock_guard lock(mu_);
     auto result = space_.execution_capacity();
     for (const auto& slot : slots_)
         if (slot.occupied() && slot.policy_pins() > 0)
             result.ceiling -= std::min(result.ceiling, slot.capacity());
+    // Logical free does not refund physical ownership. These records leave
+    // lane_live_ only after their actual streams retire or storage quarantines.
+    std::map<std::shared_ptr<const std::string>, std::size_t,
+             std::owner_less<std::shared_ptr<const std::string>>> owned;
+    for (const auto& [address, allocation] : lane_live_) {
+        (void)address;
+        auto& bytes = owned[allocation.execution];
+        if (allocation.bytes > SIZE_MAX - bytes)
+            throw std::overflow_error("execution storage accounting overflow");
+        bytes += allocation.bytes;
+    }
+    result.storage.reserve(owned.size());
+    for (const auto& [owner, bytes] : owned) result.storage.push_back({owner, bytes});
     return result;
 }
 

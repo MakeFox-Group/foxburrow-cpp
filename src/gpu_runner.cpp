@@ -284,6 +284,7 @@ void GpuRunner::loop() {
                 }
             }
         } claim_completion{lane_, w};
+        fb::ExecutionScope execution_scope(lane_.card().stage_execution_owner(w->id()));
         lane_.set_busy();
         foxburrow::StageCtx stage_ctx_storage;   // R2: outlives the block below
         // Record the checkpoint this unit of work is on so the status frame can

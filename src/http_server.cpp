@@ -6078,6 +6078,11 @@ void handle_one_request(
                         j["external_claimed_bytes"] = physical.external;
                         j["external_cleanup_queued"] = a->has_deferred_releases();
                         j["failed_release_bytes"] = physical.failed_release;
+                        j["execution_storage"] = nlohmann::json::array();
+                        for (const auto& storage : a->execution_capacity().storage)
+                            j["execution_storage"].push_back({
+                                {"stage_id", storage.owner ? *storage.owner : std::string{}},
+                                {"bytes", storage.bytes}});
                         j["external_allocations"] = nlohmann::json::array();
                         for (const auto& allocation : a->external_allocations())
                             j["external_allocations"].push_back({

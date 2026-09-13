@@ -103,6 +103,19 @@ private:
     Lifetime prev_;
 };
 
+// Immutable execution identity retained by allocations after their producer
+// finishes. Helpers that allocate on another host thread must propagate it.
+class ExecutionScope {
+public:
+    explicit ExecutionScope(std::shared_ptr<const std::string> owner) noexcept;
+    ~ExecutionScope();
+    ExecutionScope(const ExecutionScope&) = delete;
+    ExecutionScope& operator=(const ExecutionScope&) = delete;
+    [[nodiscard]] static const std::shared_ptr<const std::string>& current() noexcept;
+private:
+    std::shared_ptr<const std::string> previous_;
+};
+
 // alloc_as(Lifetime, Fn) lived here — "explicit per-allocation override for the
 // sites where scope is the wrong answer" — and had ZERO callers for its entire
 // life. Deleted. Together with the enum note above it advertised a tagging
@@ -1710,6 +1723,7 @@ private:
         // lane, for memory that is behaving exactly as intended, and a
         // tripwire that always fires is a tripwire nobody reads.
         bool          workspace     = false;
+        std::shared_ptr<const std::string> execution;
     };
     std::unordered_map<std::uintptr_t, LaneLive> lane_live_;
     // There is deliberately NO settle-time byte counter beside these: the

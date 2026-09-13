@@ -61,6 +61,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -248,9 +249,14 @@ public:
         std::string owner;
         std::string execution;
     };
+    struct ExecutionStorage {
+        std::shared_ptr<const std::string> owner;
+        std::size_t bytes = 0;
+    };
     struct ExecutionCapacity {
         std::size_t ceiling = 0; // physical budget less unreleased driver handles
         std::vector<ExternalAllocation> external;
+        std::vector<ExecutionStorage> storage;
     };
     [[nodiscard]] ExecutionCapacity execution_capacity() const;
     std::uint64_t claim_external(std::size_t bytes, std::string owner,

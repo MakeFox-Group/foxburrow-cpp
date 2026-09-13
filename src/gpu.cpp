@@ -1060,13 +1060,25 @@ std::size_t Gpu::claimed_bytes_locked(const fb::VmmSpace::ExecutionCapacity& cap
             throw std::overflow_error("external execution byte overflow");
         total += additional;
     }
+    for (const auto& storage : capacity.storage) {
+        const auto owner = storage.owner ? *storage.owner : std::string{};
+        auto& remaining = private_remaining[owner];
+        const auto covered = std::min(remaining, storage.bytes);
+        remaining -= covered;
+        const auto additional = storage.bytes - covered;
+        if (additional > SIZE_MAX - total)
+            throw std::overflow_error("execution allocation byte overflow");
+        total += additional;
+    }
     return total;
 }
 
 bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::string& reason) {
     if (power_status() != Power::Online) { reason = "card offline"; return false; }
+    if (!arena() || arena()->failed_completion()) { reason = "physical arena unavailable"; return false; }
     StageClaim claim;
     claim.stage = stage.id();
+    claim.execution = std::make_shared<const std::string>(claim.stage);
     claim.job = stage.job_id();
     claim.family = family;
     claim.model = stage.model_ref().label;
@@ -1146,6 +1158,12 @@ bool Gpu::resize_stage_claim(const std::string& stage, std::size_t bytes) {
     if (claimed_bytes_locked(capacity, &candidate, stage) > capacity.ceiling) return false;
     it->second.bytes = bytes;
     return true;
+}
+
+std::shared_ptr<const std::string> Gpu::stage_execution_owner(const std::string& stage) const {
+    std::lock_guard lock(stage_claim_mu_);
+    const auto found = stage_claims_.find(stage);
+    return found == stage_claims_.end() ? nullptr : found->second.execution;
 }
 
 std::size_t Gpu::stage_external_capacity(const std::string& stage) const {

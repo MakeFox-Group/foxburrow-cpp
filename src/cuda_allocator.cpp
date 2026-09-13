@@ -1567,12 +1567,15 @@ void FbCudaAllocator::enablePeerAccess(c10::DeviceIndex dev, c10::DeviceIndex to
 }
 cudaError_t FbCudaAllocator::memcpyAsync(void* dst, int dstDevice, const void* src,
                                          int srcDevice, size_t count, cudaStream_t stream,
-                                         bool p2p_enabled) {
-    if (fallback_ != nullptr)
-        return fallback_->memcpyAsync(dst, dstDevice, src, srcDevice, count, stream,
-                                      p2p_enabled);
+                                         bool /*p2p_enabled*/) {
+    // The stock allocator cannot identify our VMM allocations. Without peer
+    // access it assumes cudaMalloc backing and chooses an invalid cross-device
+    // primitive. The explicit peer copy supports both kinds of allocation.
+    if (srcDevice != dstDevice)
+        return cudaMemcpyPeerAsync(dst, dstDevice, src, srcDevice, count, stream);
     return cudaMemcpyAsync(dst, src, count, cudaMemcpyDeviceToDevice, stream);
 }
+
 std::shared_ptr<tc::AllocatorState>
 FbCudaAllocator::getCheckpointState(c10::DeviceIndex device, c10::MempoolId_t id) {
     return fallback_ != nullptr ? fallback_->getCheckpointState(device, id) : nullptr;

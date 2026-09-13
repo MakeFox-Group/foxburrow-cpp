@@ -209,3 +209,15 @@ NVIDIA's CUPTI documentation forbids allocation/driver API calls inside its
 callbacks (except specified synchronization calls). Therefore a CUPTI callback
 that reclaims VMM backing is not a supported solution. No such callback or
 runtime driver-free policy was added in this batch.
+
+A separate transfer defect is now corrected in source: the shim delegated
+cross-device copies to the stock allocator, whose expandable-segment census
+does not include our VMM backing. It consequently chose cudaMemcpyAsync on
+non-peer-access cards. The installed allocator header and exact upstream
+CUDACachingAllocator.cpp explicitly require cudaMemcpyPeerAsync in that case.
+Local NVML topology confirms peer reads are unsupported between the two cards.
+The shim now selects the explicit peer copy for every cross-device transfer;
+model_ownership_check also exercises managed cross-granule tensor copies in
+both directions. This is an identified protocol mismatch, not yet established
+as the cause of the mixed workload's BLAS errors. Peer-access mapping on cards
+that do support it still needs review.

@@ -1,6 +1,9 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/model_base.hpp"
+#include "foxburrow/cuda_allocator.hpp"
+#include "foxburrow/cuda_arena.hpp"
+#include <c10/cuda/CUDAGuard.h>
 
 #include <boost/property_tree/ini_parser.hpp>
 #include <torch/torch.h>
@@ -85,6 +88,37 @@ void ownership(foxburrow::Gpu& card) {
         check(model.drop_copy_idx(card.cuda_index()), "completed concurrent owner releases retirement");
     }
 }
+void transfers(const std::vector<int>& devices) {
+    if (devices.size() < 2) throw std::runtime_error("transfer coverage requires two configured devices");
+    fb::FbCudaAllocator::install(fb::AllocatorMode::Own);
+    fb::FbCudaAllocator::set_serve_weights(true);
+    fb::Arena::CarveRequest request;
+    request.capacity = std::size_t(256) << 20;
+    request.lanes = 1;
+    request.lane_band = std::size_t(16) << 20;
+    request.job_band = std::size_t(16) << 20;
+    request.workspace = std::size_t(16) << 20;
+    request.pool_reserve = std::size_t(16) << 20;
+    for (const auto& outcome : fb::FbCudaAllocator::carve_all(request, devices))
+        if (!outcome.ok) throw std::runtime_error("transfer arena carve failed: " + outcome.detail);
+    const auto expected = torch::arange(1048583, torch::TensorOptions().dtype(torch::kInt32));
+    fb::AllocOwnerScope owner("transfer_check");
+    fb::LifetimeScope lifetime(fb::Lifetime::Job);
+    for (const int source : devices) for (const int destination : devices) {
+        if (source == destination) continue;
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(source));
+        auto input = expected.to(torch::Device(torch::kCUDA, source));
+        const auto* arena = fb::FbCudaAllocator::instance().arena(source);
+        check(arena && arena->owns_address(reinterpret_cast<std::uintptr_t>(input.data_ptr())),
+              "transfer source uses managed VMM backing");
+        for (int round = 0; round < 20; ++round) {
+            auto output = input.to(torch::Device(torch::kCUDA, destination), true);
+            check(output.to(torch::kCPU).equal(expected),
+                  "cross-device VMM copy preserves every value across granules");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -98,6 +132,7 @@ int main(int argc, char** argv) {
         std::istringstream devices(config.get<std::string>("vmm_check.devices"));
         int dev;
         bool any = false;
+        std::vector<int> native_devices;
         foxburrow::EventBus bus;
         while (devices >> dev) {
             cudaDeviceProp props{};
@@ -105,9 +140,11 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("cannot enumerate configured CUDA device");
             foxburrow::Gpu card(dev, "ownership-check-" + std::to_string(dev), props.name, props, &bus);
             ownership(card);
+            native_devices.push_back(dev);
             any = true;
         }
         if (!any) throw std::runtime_error("no configured devices");
+        transfers(native_devices);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

@@ -180,30 +180,12 @@ std::size_t torch_card(int dev, const JobId& own_job,
     std::size_t killed = 0;
     for (const auto& j : wq.list_jobs()) {
         if (!j || j->id() == own_job) continue;
-        // home_gpu() is a LANE index; dev is a CUDA ORDINAL. Comparing them
-        // raw killed jobs on the WRONG CARD on any split/multi-card host
-        // (audit F3, critical). Map through the lane table, always.
-        const auto scheduling = j->scheduling_snapshot();
-        const int h = scheduling.home_gpu;
-        if (h < 0
-            || h >= static_cast<int>(Gpus::instance().lane_count())
-            || Gpus::instance().lane(h).card().cuda_index() != dev) continue;
-        const auto st = scheduling.state;
-        if (st == JobState::Done || st == JobState::Failed
-            || st == JobState::Cancelled) continue;
-        // STALE-CHARGE PROTECTION (gate #3): a peer whose RUNNING stage
-        // executes on a DIFFERENT card is only a book entry here — killing
-        // it destroys progress elsewhere and frees nothing physical the
-        // residency strip below does not already take.
-        if (const int el = wq.job_running_exec_gpu(j->id());
-            el >= 0 && el < static_cast<int>(Gpus::instance().lane_count())
-            && Gpus::instance().lane(el).card().cuda_index() != dev) {
-            spdlog::info("[torch] dev={} sparing peer job {} — its running "
-                         "stage executes on cuda:{} (book charge only here)",
-                         dev, j->id(),
-                         Gpus::instance().lane(el).card().cuda_index());
-            continue;
-        }
+        // Only stages physically claimed on this card can be recovery peers.
+        // The job's first-placement telemetry cannot identify current ownership.
+        const auto active = Gpus::instance().card(dev).active_stage_jobs();
+        if (std::find(active.begin(), active.end(), j->id()) == active.end()) continue;
+        const auto st = j->state();
+        if (st == JobState::Done || st == JobState::Failed || st == JobState::Cancelled) continue;
         // Scarcity protection, MEASURED: a peer strictly SCARCER than us
         // (fewer online cards can run its op) survives — killing it does
         // not re-queue, it destroys. Ties and everything else are killable:

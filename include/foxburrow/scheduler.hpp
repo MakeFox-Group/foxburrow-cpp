@@ -116,6 +116,10 @@ using PlacementDecision = std::variant<Placement, RejectReason>;
 void install_gpu_op_allowed(std::function<bool(int gpu_index, const std::string& op_tag)> fn);
 bool gpu_op_allowed(int gpu_index, const std::string& op_tag);
 
+void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn);
+bool gpu_model_allowed(int lane, const std::string& model);
+bool gpu_stage_allowed(int lane, const Stage& stage);
+
 class Scheduler {
 public:
     Scheduler();

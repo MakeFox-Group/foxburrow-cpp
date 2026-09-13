@@ -111,34 +111,13 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
     // Stage-level deny first, against the RAW tag.
     if (g.deny_stages.count(op_tag) > 0) return false;
 
-    // CAPABILITY FENCE — the family's own stages, gated on the RAW tag.
-    //
-    // Without this, deny_capabilities stops a card being ADVERTISED for a family
-    // but does not stop that family's work landing on it. canonical_gate_op
-    // deliberately collapses every family's denoise into "unet_sample", so
-    // deny_ops cannot express "no anima, yes sdxl" -- and with all-stage
-    // mobility the placer puts the stage wherever it fits.
-    //
-    // MEASURED, not theoretical: a 4070S configured `deny_capabilities = anima`
-    // ran anima_dit_sample TWICE (1561 ms on gpu-0) while the slot table
-    // advertised anima total=1 for the other card. Three "anima total=1" jobs
-    // therefore ran concurrently across two cards. That is also why a 12 GiB
-    // card was loading a family deliberately confined to the 32 GiB one.
-    //
-    // Gated on capabilities_derived (the RESOLVED set) rather than
-    // deny_capabilities, so an allow_ops-shaped config fences correctly too.
-    // Skipped while that set is still empty: compute_derived_caps builds it by
-    // probing this function, and although it only ever probes LEAF tags
-    // ("unet_sample"), never a family-prefixed one, an empty-set no-op makes the
-    // ordering safe by construction rather than by that coincidence.
-    if (!g.capabilities_derived.empty()) {
-        for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_",
-                                "anima_", "ltx_", "h3_"}) {
-            const std::size_t n = std::char_traits<char>::length(fam);
-            if (op_tag.size() > n && op_tag.compare(0, n, fam) == 0) {
-                if (!gpu_has_capability(g, std::string(fam, n - 1))) return false;
-                break;
-            }
+    // Engine prohibitions are explicit policy. Derived whole-job capabilities
+    // cannot forbid a permitted stage simply because another stage is absent.
+    for (const char* family : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_", "ltx_", "h3_"}) {
+        const auto length = std::char_traits<char>::length(family);
+        if (op_tag.size() > length && op_tag.compare(0, length, family) == 0) {
+            if (g.deny_capabilities.count(std::string(family, length - 1))) return false;
+            break;
         }
     }
 

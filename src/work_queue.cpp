@@ -378,6 +378,31 @@ bool WorkQueue::inputs_satisfied_locked(const Stage& s) const {
     return true;
 }
 
+bool WorkQueue::assign_stage(const Stage& expected_stage, int lane, std::uint64_t claim_epoch) {
+    std::lock_guard lock(mu_);
+    auto found = stages_.find(expected_stage.id());
+    if (found == stages_.end() || found->second.stage.get() != &expected_stage) return false;
+    const auto owner = found->second.owner.lock();
+    const auto current = jobs_.find(expected_stage.job_id());
+    if (!owner || current == jobs_.end() || current->second != owner) return false;
+    const auto state = owner->state();
+    if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled) return false;
+    if (expected_stage.state() != StageState::Ready) return false;
+    if (!found->second.stage->set_state(StageState::Assigned)) return false;
+    if (owner->home_gpu() < 0) {
+        owner->set_home_gpu(lane);
+        if (bus_) {
+            bus_->publish(JobAssigned{owner->id(), lane, owner->attempt_id()});
+            bus_->publish(JobAccepted{owner->id(), lane, owner->attempt_id()});
+        }
+    }
+    if (bus_) {
+        bus_->publish(StageAssigned{expected_stage.id(), owner->id(), lane});
+        bus_->publish(StageClaimed{expected_stage.id(), owner->id(), lane, claim_epoch});
+    }
+    return true;
+}
+
 void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
     JobId       job_id;
     std::string op_tag;
@@ -417,19 +442,6 @@ int WorkQueue::job_running_exec_gpu(const JobId& job) const {
             return bk.exec_gpu;
     }
     return -1;
-}
-
-void WorkQueue::on_job_started(const Job& expected_attempt, int gpu_index) {
-    const auto& id = expected_attempt.id();
-    {
-        std::lock_guard lk(mu_);
-        auto it = jobs_.find(id);
-        if (it == jobs_.end() || it->second.get() != &expected_attempt) return;
-        const auto state = it->second->state();
-        if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
-            return;
-        if (bus_) bus_->publish(JobAssigned{id, gpu_index, expected_attempt.attempt_id()});
-    }
 }
 
 void WorkQueue::on_stage_complete(const StageId& id) {

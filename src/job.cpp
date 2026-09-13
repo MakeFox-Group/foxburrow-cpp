@@ -183,7 +183,7 @@ Job::TerminalSnapshot Job::terminal_snapshot() const {
 Job::SchedulingSnapshot Job::scheduling_snapshot() const {
     std::lock_guard lk(mu_);
     return {state_.load(std::memory_order_relaxed), pinned_gpu_, service_tier_,
-            urgency_budget_ms_, home_gpu_, pin_firmed_, arm_gen_};
+            urgency_budget_ms_, home_gpu_};
 }
 
 JobTimings Job::timings() const {

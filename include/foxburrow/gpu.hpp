@@ -634,7 +634,8 @@ private:
         std::map<std::string, std::size_t> shared;
     };
     std::unordered_map<std::string, StageClaim> stage_claims_;
-    std::size_t claimed_bytes_locked() const;
+    std::size_t claimed_bytes_locked(const StageClaim* candidate = nullptr,
+                                     std::string_view replacing = {}) const;
     std::map<std::string, int> max_parallel_;
     std::string         uuid_;
     std::string         name_;

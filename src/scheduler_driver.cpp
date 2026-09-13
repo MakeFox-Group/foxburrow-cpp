@@ -373,22 +373,16 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                         excluded.insert(static_cast<int>(i));
                 continue;
             }
-            if (!ready_pool_.try_claim(stage->id(), item.enqueued_epoch, lane)) {
-                card.release_stage_claim(stage->id());
-                break;
-            }
+            struct ClaimRollback {
+                Gpu& card;
+                const StageId& stage;
+                bool transferred = false;
+                ~ClaimRollback() { if (!transferred) card.release_stage_claim(stage); }
+            } rollback{card, stage->id()};
+            if (!ready_pool_.try_claim(stage->id(), item.enqueued_epoch, lane)) break;
             ready_pool_.withdraw(stage->id());
-            if (!runners_[lane]->try_push(stage)) {
-                card.release_stage_claim(stage->id());
-                break;
-            }
-            if (owner->home_gpu() < 0) {
-                owner->set_home_gpu(lane); // first-placement telemetry, never a placement constraint
-                events_.publish(JobAssigned{owner->id(), lane, owner->attempt_id()});
-                events_.publish(JobAccepted{owner->id(), lane, owner->attempt_id()});
-            }
-            events_.publish(StageAssigned{stage->id(), owner->id(), lane});
-            events_.publish(StageClaimed{stage->id(), owner->id(), lane, item.enqueued_epoch});
+            if (!runners_[lane]->try_push(stage, item.enqueued_epoch)) break;
+            rollback.transferred = true;
             break;
         }
     }

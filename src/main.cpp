@@ -2250,6 +2250,10 @@ int main(int argc, char** argv) {
             return false;
         }
     });
+    foxburrow::install_gpu_model_allowed([&dispatcher](int lane, const std::string& model) {
+        try { return foxburrow::gpu_allows_model(dispatcher.gpu_config(lane), model); }
+        catch (...) { return false; }
+    });
     foxburrow::set_dispatcher_for_generate(&dispatcher);
     // Shared StageBus for stage handoffs (uses the existing
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).

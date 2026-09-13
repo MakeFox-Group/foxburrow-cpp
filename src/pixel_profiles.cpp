@@ -21,7 +21,7 @@ namespace {
 // demand advertisement and HTTP status blocked for the parse, every
 // minute, fleet-wide (maltose runs this same code and lost 3 of 9 cards'
 // advertisements to it; glucose stages billed whole walls as
-// contention). Refresh runs on a detached background thread,
+// contention). Refresh runs on an owned background task,
 // single-flight, and INCREMENTALLY: per-file byte offsets, only newly
 // appended lines ingested into a clone, then an atomic snapshot swap.
 // A shrunk/removed file triggers one full off-thread rebuild.

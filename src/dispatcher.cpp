@@ -2478,20 +2478,7 @@ void Dispatcher::finalize_model_gates(bool warn) {
         std::unique_lock lk(w->gpu_mu);
         // Split lanes each hold their own GpuConfig copy, so expand per lane.
         finalize_gpu_model_gates(w->gpu, *registry_, extra, warn);
-        // allow_models/deny_models filter the ADVERTISEMENT; they are not
-        // consulted by placement. An operator who wrote them expecting "never
-        // run this model on this card" has no such gate, so say so once — at
-        // startup only (warn), not on every registry settle.
-        if (warn && (!w->gpu.allow_models.empty() || !w->gpu.deny_models.empty())
-                 && w->gpu.allow_ops.empty() && w->gpu.deny_ops.empty()
-                 && w->gpu.deny_stages.empty() && w->gpu.deny_capabilities.empty()) {
-            spdlog::warn("[{}] allow_models/deny_models are set but no op gate is: "
-                         "those lists only filter what this burrow ADVERTISES, and "
-                         "placement ignores them — a stage can still run here on a "
-                         "denied model. Use deny_ops / deny_stages / "
-                         "deny_capabilities to keep work off this card.",
-                         w->gpu.name.empty() ? w->gpu.uuid : w->gpu.name);
-        }
+
     }
 }
 

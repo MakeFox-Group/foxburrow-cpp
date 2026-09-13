@@ -8,6 +8,7 @@
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/scheduler.hpp"
 #include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
 #include "foxburrow/shared_module_guard.hpp"   // poison_device at the offline gate
 #include "foxburrow/gpus.hpp"              // lane->ordinal mapping (audit F3)
@@ -106,18 +107,22 @@ GpuRunner::~GpuRunner() {
     if (thread_.joinable()) thread_.join();
 }
 
-bool GpuRunner::try_push(Work w) noexcept {
+bool GpuRunner::try_push(Work w, std::uint64_t claim_epoch) noexcept {
     try {
         std::lock_guard lk(mu_);
         if (!ready_ || startup_error_ || stop_.load(std::memory_order_acquire)) return false;
+        if (!w || !lane_.card().stage_claimed(w->id())
+            || !gpu_stage_allowed(lane_.index(), *w)
+            || lane_.card().power_status() != Gpu::Power::Online) return false;
         inbox_.push_back(std::move(w));
         // Assignment itself cannot precede the allocating operation. If it
         // fails, erase exactly the newly appended item before releasing mu_.
         bool assigned = false;
         try {
             const auto& item = inbox_.back();
-            assigned = item && item->set_state(StageState::Assigned);
+            assigned = item && WorkQueue::instance().assign_stage(*item, lane_.index(), claim_epoch);
         } catch (...) {
+            if (inbox_.back()) inbox_.back()->set_state(StageState::Ready);
             inbox_.pop_back();
             return false;
         }
@@ -259,7 +264,7 @@ void GpuRunner::loop() {
                 } catch (...) {
                     if (auto* arena = lane.card().arena()) arena->mark_completion_failed();
                     foxburrow::poison_device(lane.card().cuda_index());
-                    try { lane.card().go_offline("stage claim completion failed"); } catch (...) {}
+                    try { lane.card().go_offline("stage claim completion failed", false); } catch (...) {}
                 }
                 lane.set_ready();
             }

@@ -161,27 +161,17 @@ public:
         if (ms > 0.0) urgency_budget_ms_ = ms;
     }
 
-    // §S.2.1 stage-pool-exec ACCEPT state: the home GPU the whole DAG is pinned to
-    // (latent-locality; -1 = unpinned), the provisional-pin firm flag (soft at ACCEPT
-    // -> hard at CLAIM, §7.2.2), and the arm-gen that keys the one-shot progress bond
-    // (bumped on each re-float so a pre-switch reclaim rolls the un-consumed bond back).
+    // The first GPU is telemetry. Only the explicit user pin constrains placement.
     struct SchedulingSnapshot {
         JobState state;
         std::optional<int> pinned_gpu;
         ServiceTier tier;
         std::optional<double> urgency_budget_ms;
         int home_gpu;
-        bool pin_firmed;
-        std::uint64_t arm_gen;
     };
     SchedulingSnapshot scheduling_snapshot() const;
     int              home_gpu()    const { return scheduling_snapshot().home_gpu; }
     void             set_home_gpu(int g) { std::lock_guard lk(mu_); home_gpu_ = g; }
-    bool             pin_firmed()  const { return scheduling_snapshot().pin_firmed; }
-    bool             firm_pin()          { std::lock_guard lk(mu_); bool was = pin_firmed_; pin_firmed_ = true; return !was; }
-    void             release_pin()       { std::lock_guard lk(mu_); home_gpu_ = -1; pin_firmed_ = false; }
-    std::uint64_t    arm_gen()     const { return scheduling_snapshot().arm_gen; }
-    void             bump_arm_gen()      { std::lock_guard lk(mu_); ++arm_gen_; }
     JobTimings       timings()      const;
     // SLA wait anchor: the bot sends queued_ms_ago (ms since the job entered its queue, preserved across
     // reclaims). Back-date enqueued_at off submitted_at so the scheduler's wait grows from the ORIGINAL
@@ -262,8 +252,6 @@ private:
     ServiceTier           service_tier_ = ServiceTier::Premium;
     std::optional<double> urgency_budget_ms_{};   // §U.7 bot-supplied SLA ceiling
     int                   home_gpu_ = -1;
-    bool                  pin_firmed_ = false;
-    std::uint64_t         arm_gen_ = 0;
     JobTimings            timings_{};
     std::string           error_;
     JobResult             result_;

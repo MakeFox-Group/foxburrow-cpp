@@ -37,6 +37,24 @@ bool gpu_op_allowed(int gpu_index, const std::string& op_tag) {
     return g_gpu_op_allowed ? g_gpu_op_allowed(gpu_index, op_tag) : true;
 }
 
+namespace { std::function<bool(int, const std::string&)> g_gpu_model_allowed; }
+void install_gpu_model_allowed(std::function<bool(int, const std::string&)> fn) {
+    g_gpu_model_allowed = std::move(fn);
+}
+bool gpu_model_allowed(int lane, const std::string& model) {
+    return !g_gpu_model_allowed || g_gpu_model_allowed(lane, model);
+}
+bool gpu_stage_allowed(int lane, const Stage& stage) {
+    if (!gpu_op_allowed(lane, stage.op_tag())) return false;
+    const auto& card = Gpus::instance().lane(lane).card();
+    const auto keys = stage.keep_set(card);
+    for (const auto& key : keys)
+        if (!key.ref.label.empty() && !gpu_model_allowed(lane, key.ref.label)) return false;
+    if (keys.empty() && stage.role() == StageRole::Atomic)
+        return gpu_model_allowed(lane, stage.model_ref().label);
+    return true;
+}
+
 namespace {
 
 // The fleet's MEASURED PCIe Gen3 x16 ceiling (5.7 GB/s) — used as the real/theoretical
@@ -409,7 +427,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
         s.wait_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - enqueued_at).count();
     if (Gpus::initialised() && Gpus::instance().lane_count() > 0) {
-        s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance().card(0));
+        s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance().lane(0).card());
         s.vram_cost_for = [&stage](const Gpu& g) { return stage.expected_vram_cost(g); };
     }
     s.output_pixels = stage.footprint_pixels();   // 0 for non-pixel-bounded stages
@@ -530,6 +548,16 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         foxburrow::broker_instance().reconcile_keepers(now_ms, warm);
     }
 
+    auto models_allowed = [&](int lane) {
+        const auto& card = gpus.lane(lane).card();
+        const auto keys = sch.keep_keys_for ? sch.keep_keys_for(card) : std::vector<ContentKey>{};
+        for (const auto& key : keys)
+            if (!key.ref.label.empty() && !gpu_model_allowed(lane, key.ref.label)) return false;
+        if (keys.empty() && classify_stage(sch.op_tag) == StageRole::Atomic)
+            return gpu_model_allowed(lane, sch.model_ref.label);
+        return true;
+    };
+
     // Validate the pin's explicit configuration errors up front. A valid pin
     // restricts the candidate set below; it never bypasses feasibility.
     if (sch.pinned_gpu) {
@@ -544,7 +572,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         }
         // A pin must NOT override the card's deny_ops (defense-in-depth alongside
         // the HTTP gate): tag pinned to a deny_ops=tag card is rejected, never run.
-        if (!gpu_op_allowed(idx, sch.op_tag)) {
+        if (!gpu_op_allowed(idx, sch.op_tag) || !models_allowed(idx)) {
             // Wording matters (F5): "denies op" classifies Capacity (routing
             // miss → re-route). A USER PIN to a card that cannot run the op
             // is a deterministic config error, so it must not carry that
@@ -867,7 +895,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // (the 4070 denies every wan_* stage, yet dominated the log).
         // deny_ops: never auto-route a denied op here (e.g. tag → a deny_ops=tag
         // card). This is the auto-route counterpart to the pinned-branch + HTTP gate.
-        if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag)) {
+        if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag) || !models_allowed(static_cast<int>(i))) {
             last_reason = lane_tag(gpus, static_cast<int>(i)) + " denies op " + sch.op_tag;
             continue;
         }

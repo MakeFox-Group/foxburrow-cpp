@@ -119,10 +119,12 @@ public:
     std::vector<std::shared_ptr<Stage>> ready_stages() const;
     std::vector<std::shared_ptr<Stage>> stages_of(const JobId& job_id) const;
 
+    // Called with the runner inbox locked, before work becomes observable.
+    bool assign_stage(const Stage& expected_stage, int lane, std::uint64_t claim_epoch);
+
     // Runner calls this just before invoking Stage::run so the
     // StageStarted catalog event fires with the actual execution GPU.
     void on_stage_started(const StageId& id, int gpu_index);
-    void on_job_started(const Job& expected_attempt, int gpu_index);
 
     // Called by the runner after Stage::run completes successfully.
     // Marks the stage Done, increments published counts for its

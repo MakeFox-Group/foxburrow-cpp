@@ -1026,18 +1026,26 @@ bool Gpu::model_pinned(TenantId t) const {
     return residency_of(device().index()).is_pinned(t);
 }
 
-std::size_t Gpu::claimed_bytes_locked() const {
+std::size_t Gpu::claimed_bytes_locked(const StageClaim* candidate, std::string_view replacing) const {
     std::size_t total = 0;
     std::map<std::string, std::size_t> shared;
-    for (const auto& [id, claim] : stage_claims_) {
+    auto include = [&](const StageClaim& claim) {
         std::size_t own_shared = 0;
         for (const auto& [key, bytes] : claim.shared) {
             own_shared += bytes;
             shared[key] = std::max(shared[key], bytes);
         }
-        total += claim.bytes - std::min(claim.bytes, own_shared);
+        const auto private_bytes = claim.bytes - std::min(claim.bytes, own_shared);
+        if (private_bytes > SIZE_MAX - total) throw std::overflow_error("stage claim byte overflow");
+        total += private_bytes;
+    };
+    for (const auto& [id, claim] : stage_claims_)
+        if (id != replacing) include(claim);
+    if (candidate) include(*candidate);
+    for (const auto& [key, bytes] : shared) {
+        if (bytes > SIZE_MAX - total) throw std::overflow_error("stage claim shared-byte overflow");
+        total += bytes;
     }
-    for (const auto& [key, bytes] : shared) total += bytes;
     return total;
 }
 
@@ -1084,15 +1092,14 @@ bool Gpu::try_claim_stage(const Stage& stage, const std::string& family, std::st
         reason = "configured parallelism limit";
         return false;
     }
-    stage_claims_.emplace(stage.id(), std::move(claim));
     // This is a commitment envelope, not another physical allocation charge.
     // The arena remains the owner of every mapped/pending physical byte.
     const auto ceiling = arena() ? arena()->max_admissible_bytes() : arena_total_vram();
-    if (claimed_bytes_locked() > ceiling) {
-        stage_claims_.erase(stage.id());
+    if (claimed_bytes_locked(&claim) > ceiling) {
         reason = "active stages hold the execution budget";
         return false;
     }
+    stage_claims_.emplace(stage.id(), std::move(claim));
     return true;
 }
 
@@ -1101,12 +1108,12 @@ bool Gpu::resize_stage_claim(const std::string& stage, std::size_t bytes) {
     auto it = stage_claims_.find(stage);
     if (it == stage_claims_.end()) return false;
     if (bytes <= it->second.bytes) return true;
-    const auto old = it->second.bytes;
-    it->second.bytes = bytes;
+    auto candidate = it->second;
+    candidate.bytes = bytes;
     const auto ceiling = arena() ? arena()->max_admissible_bytes() : arena_total_vram();
-    if (claimed_bytes_locked() <= ceiling) return true;
-    it->second.bytes = old;
-    return false;
+    if (claimed_bytes_locked(&candidate, stage) > ceiling) return false;
+    it->second.bytes = bytes;
+    return true;
 }
 
 void Gpu::release_stage_claim(const std::string& stage) {

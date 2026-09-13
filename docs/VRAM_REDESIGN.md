@@ -33,6 +33,17 @@ inflation/hold-down machinery are removed from advertisements. The remaining
 completed-geometry profile reader is named pixel_profiles and owns its refresh
 tasks through shutdown. No tests or build cycles have run.
 
+Further implementation: model allow/deny lists now bind placement and the
+runner enqueue boundary, instead of filtering advertisements alone. Engine bans
+use explicit configuration; a card missing one operation from a whole-job
+capability can still execute a permitted stage. WorkQueue assigns the exact
+stage attempt and queues assignment events while the inbox is locked, before
+execution becomes observable. The provisional home-pin flags are removed;
+recovery locates peers through actual physical-card stage claims. Claim insert
+and resize compute the prospective budget before mutation, and failed inbox
+publication rolls back the claim. Uncertain CUDA completion retains the claim
+on the offline device. These are source changes, not validation results.
+
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external
 library allocations, allocation consumption of outstanding stage claims, and a

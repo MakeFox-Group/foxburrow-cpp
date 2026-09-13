@@ -38,7 +38,7 @@ public:
     // Allocate inbox storage and assign work under the same lock that makes
     // it visible to the runner. Failure leaves its state and pending count
     // unchanged; a terminal item is never admitted.
-    bool try_push(Work w) noexcept;
+    bool try_push(Work w, std::uint64_t claim_epoch) noexcept;
 
     // Cooperative shutdown. Drains current work then exits.
     void shutdown();

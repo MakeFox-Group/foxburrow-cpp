@@ -1,16 +1,15 @@
 # VRAM execution redesign
 
-Status, September 13 at 06:50 CDT: the local burrow is stopped and the fourth
-mixed workload is being prepared. The NVFP4 GEMM replacement passes 128 numerical
-comparisons across two devices and two concurrent streams per device; the
-linked library scalar check confirms the old path returns cuda:1 addresses for
-cuda:0. Stage-transfer/cancellation ownership and real WorkQueue completion
-checks pass. The rewritten NVENC encoder passed 392 independently decoded frames.
-No mixed workload has passed; memory-pressure and stage-placement defects remain.
-Local automatic restart is temporarily disabled in the runtime systemd override
-recorded in OPERATIONS.md. Preserve loopback isolation. Remote hosts remain
-read-only. Dated checkpoints below preserve evidence; the latest checkpoint
-supersedes earlier running-state reports.
+Status, September 13 at 07:00 CDT: the local burrow is STOPPED after the
+fourth mixed run completed all 278 fixtures: 60 passed, 218 failed. No new Xid
+was recorded. Gemma's cuda:1-to-cuda:0 first-use transition passed text encoding;
+the later connector failed in FlashAttention. The standalone native NVFP4 check
+passed 128 concurrent numerical comparisons. The next LoRA cleanup and driver
+error-logging batch is building; its output-mutation check is not yet run.
+Memory-pressure and stage-placement defects remain. Keep the local runtime
+Restart=no override and loopback isolation. Remote hosts remain read-only.
+Dated checkpoints below preserve evidence; latest checkpoints supersede earlier
+running-state reports. See OPERATIONS.md and REQUIREMENTS.md.
 
 ## Verified evidence
 
@@ -474,3 +473,19 @@ INI log-level configuration, before device work. It uses the existing logger,
 makes no CUDA calls inside the callback and retains the sink for process
 teardown. This collects the driver explanation for otherwise opaque errors
 without environment settings. This follow-up batch is not built or tested yet.
+
+Fourth run completed at 06:57:52: 60 successful, 218 failed, no missing or
+interrupted fixtures. Failures: 144 co-residency refusals, 23 cold_infeasible,
+51 CUDA unknown errors. The scoped log contains 9575 tripwire lines, including
+repeated library fallback warnings; no new kernel Xid occurred. Ten upscales,
+six background removals, three LTX videos and four H3 videos completed. This is
+a failed workload, not recovery validation. Local service was stopped cleanly
+at 06:59 for the following build and checks; automatic restart stays disabled.
+
+At 07:05 the LoRA cleanup and CUDA error callback build succeeded. The expanded
+NVFP4 check passed 128 numerical comparisons with selected outputs mutated in
+place while independent streams continued GEMMs. An isolated library-pressure
+check is being built from the failing 1536x10240x1280 half GEMM and bf16
+attention geometry. It compares cold and primed kernels under the same
+ledger-derived occupancy, with all test settings in INI. Driver snapshots are
+telemetry; they do not set runtime occupancy. No pressure-check result yet.

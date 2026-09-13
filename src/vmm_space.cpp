@@ -769,9 +769,7 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band) noexcept {
                         charged += gran_; in_flight_bytes_ += gran_;
                     }
                 }
-                const auto squeeze = squeeze_.load(std::memory_order_relaxed);
-                const auto current_budget = budget();
-                const auto effective = current_budget - std::min(current_budget, squeeze);
+                const auto effective = budget();
                 const auto held = committed_bytes_ + in_flight_bytes_ +
                     pool_.size() * gran_ +
                     harvest_inflight_.load(std::memory_order_relaxed) +
@@ -1520,97 +1518,7 @@ bool VmmSpace::release_physical_handle_(CUmemGenericAllocationHandle handle) noe
     return false;
 }
 
-std::size_t VmmSpace::yield_to_driver(std::size_t bytes) noexcept {
-    // Same non-harvest guards as trim(): no cuMem traffic while ANY device
-    // captures (a MemUnmap under a live graph capture is an invalidated
-    // graph at best), and an abandoned space has a zero-driver-calls
-    // contract (verify audit findings on 5fac31e).
-    if (!initialised() || abandoned() || bytes == 0)
-        return 0;
-    // Held across the harvest AND the releases below, for the same reason trim
-    // holds one: the granules are unmapped under mu_ before the driver calls run.
-    DriverClaim claim(*this);
-    if (!claim) return 0;
-    std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        // No exclusion (0,0): this is demand-driven rescue for an
-        // out-of-arena consumer, and it has no retry window of its own.
-        //
-        // WORKSPACE FIRST. An NVENC session, a cuBLAS internal cudaMalloc or a
-        // first-use cubin load should eat disposable memory before it eats a
-        // resident model's backing. Before the split this function harvested
-        // with no lifetime term at all, so a video encoder starting up could
-        // decommit a warm DiT's granules — the only video-only exposure in the
-        // set, and it cost nothing to close.
-        // span_atomic=FALSE: every victim is MemRelease'd below. A 32 MiB NVENC
-        // rescue must not decommit a 4898 MiB vacated slot whole and then log
-        // "4898 MiB decommitted (32 MiB asked)".
-        const std::size_t want_g = (bytes + gran_ - 1) / gran_;
-        // kTierBoth: lifetime-first ordering (all of workspace before any of
-        // durable) is this caller's doctrine, and the geometry a combined
-        // call could mis-order — a workspace vacancy ahead of durable Tier A
-        // — does not exist (only durable slots are ever idle_span'd).
-        const std::size_t got =
-            harvest_idle_locked_(want_g, Band::workspace, kTierBoth, victims);
-        // Then durable, because refusing a foreign consumer outright is worse
-        // than giving up a dead weight slot's backing — this is the same
-        // "10 confirmed HIGH findings if the give-back disappears" contract.
-        //
-        // NOT harvest_peer_locked_, for trim()'s reason exactly: cross_band_takes
-        // means "an ALLOCATION had to cross the bands", and it is the one signal
-        // the rollout watches to decide whether the frontier is mis-placed. A
-        // yield is not an allocation and visits both bands BY DESIGN (workspace
-        // first, durable as the rescue), so routing it through the counted path
-        // made every routine NVENC/cuBLAS first-use rescue on a video host read
-        // as a frontier fault. Same call, same tiering, without the count.
-        if (got < want_g)
-            (void)harvest_idle_locked_(want_g - got, Band::durable, kTierBoth, victims);
-    }
-    if (victims.empty()) return 0;
-    // Unmap + release OUTSIDE mu_ (the MemRelease-under-lock audit rule).
-    std::size_t yielded = 0;
-    std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> y_ok;
-    y_ok.reserve(victims.size());
-    for (const auto& [va, h] : victims) {
-        if (abandoned()) break;   // 2.4.e
-        va_calls_.fetch_add(1, std::memory_order_relaxed);
-        // Failure restores + quarantines; releasing a still-mapped page hands
-        // it to a foreign allocation while our VA still reads it.
-        if (!unmap_or_restore_(va, h, "yield-to-driver")) continue;
-        if (release_physical_handle_(h)) yielded += gran_;
-        harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
-        y_ok.emplace_back(va, h);
-    }
-    finalize_drained_(y_ok, y_ok.size());   // unmaps landed; VAs reusable
-    // RESERVE WHAT WAS GIVEN AWAY (deep-audit H2/SR-3): without this the
-    // budget still permitted re-committing the yielded granules, so the
-    // very next allocation took them straight back — measured 05:58:26,
-    // 512 MiB yielded and the beneficiary's retry failing 71 ms later.
-    // RATE-LIMITED like the AIMD raiser above and capped at the same
-    // 128 MiB step (r-w1 SQ-1): an unlimited raiser beside a limited one
-    // is how 7.5 GiB was handed away in one burst last time; a yield
-    // storm now moves the squeeze at the same bounded pace as every other
-    // attack. The watchdog decay walks it back as pressure recedes; the
-    // setter's budget/4 cap bounds the total.
-    if (yielded > 0) {
-        const auto now_ms = steady_ms_();
-        auto prev = last_yield_ms_.load(std::memory_order_relaxed);
-        if (now_ms - prev >= 250 &&
-            last_yield_ms_.compare_exchange_strong(
-                prev, now_ms, std::memory_order_relaxed)) {
-            set_budget_squeeze(
-                squeeze_.load(std::memory_order_relaxed) +
-                std::min<std::size_t>(yielded, std::size_t(128) << 20));
-        }
-    }
-    spdlog::info("[vmm] dev={} yield-to-driver: {} MiB decommitted "
-                 "({} MiB asked), squeeze now {} MiB — bounded rescue for "
-                 "an out-of-arena consumer", device_, yielded >> 20,
-                 bytes >> 20,
-                 squeeze_.load(std::memory_order_relaxed) >> 20);
-    return yielded;
-}
+
 
 void VmmSpace::reset_peaks() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1701,7 +1609,7 @@ bool VmmSpace::idle_span(Span s, bool vacate_fence,
     }
     const std::size_t bytes = it->second;   // STORED extent, never the ask
     // TRIPWIRE, not a gate: "only durable slots are ever idle_span'd" is the
-    // premise trim()/yield_to_driver()'s kTierBoth lifetime-first ordering
+    // premise release_idle()'s kTierBoth lifetime-first ordering
     // rests on (a workspace vacancy is the one geometry that ordering could
     // mis-rank against durable Tier A, and it must not exist). The sole
     // caller today is the arena's slot reap, which vacates durable carves
@@ -2086,9 +1994,7 @@ bool VmmSpace::capture_gate_up() noexcept {
 // trim / empty_cache
 // ---------------------------------------------------------------------------
 
-VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
-                                    std::size_t driver_free_target,
-                                    std::size_t min_retain) noexcept {
+VmmSpace::TrimReport VmmSpace::release_idle(std::size_t bytes) noexcept {
     TrimReport rep;
     if (!initialised() || abandoned()) return rep;
     // Held for the WHOLE trim, not tested once: both passes below issue driver
@@ -2096,8 +2002,8 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
     // honoured by bailing out once granules are already unmapped.
     DriverClaim claim(*this);
     if (!claim) return rep;   // capture window: no cuMem traffic (2.8.a)
-    if (driver_free_now >= driver_free_target) return rep;
-    std::size_t deficit = driver_free_target - driver_free_now;
+    if (!bytes) return rep;
+    std::size_t deficit = bytes;
 
     // Pass 1: POOLED handles are free to give back.
     std::vector<CUmemGenericAllocationHandle> to_release;
@@ -2116,11 +2022,9 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
         if (release_physical_handle_(h)) rep.pooled_released += gran_;
         harvest_inflight_.fetch_sub(gran_, std::memory_order_relaxed);
     }
-    deficit = (driver_free_target - driver_free_now)
-        - std::min(driver_free_target - driver_free_now, rep.pooled_released);
+    deficit = bytes - std::min(bytes, rep.pooled_released);
 
-    // Pass 2: ref==0, unpinned, unquarantined, mapped granules — but never
-    // below min_retain committed bytes.
+    // Pass 2: release mapped granules with no live references, pins, or quarantine.
     //
     // SELECTION IS harvest_idle_locked_'s, NOT A SECOND COPY OF IT. This loop
     // used to carry its own victim scan, and the two drifted: the harvest grew
@@ -2150,10 +2054,10 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> victims;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (committed_bytes_ <= min_retain) break;
-            const std::size_t room_g = (committed_bytes_ - min_retain) / gran_;
+            if (!committed_bytes_) break;
+            const std::size_t room_g = committed_bytes_ / gran_;
             const std::size_t want_g =
-                std::min(room_g, (deficit + gran_ - 1) / gran_);
+                std::min(room_g, deficit / gran_ + (deficit % gran_ != 0));
             if (want_g == 0) break;
             // span_atomic=FALSE at both: every victim below is MemRelease'd, so
             // a Tier B overshoot is bytes handed to the driver that this trim
@@ -2161,7 +2065,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
             // 256 MiB fence deficit taking a 4898 MiB vacated slot whole is
             // ~4,900 driver calls under the shared lock — the amplification this
             // design exists to remove, arriving through the fix for it.
-            // kTierBoth: same lifetime-first rationale as yield_to_driver's
+            // kTierBoth: the shared selector's lifetime-first rationale;
             // note — a workspace vacancy, the one geometry this could
             // mis-order against durable Tier A, does not exist.
             const std::size_t got =
@@ -2172,14 +2076,6 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
             // to cross the bands", which is a frontier-placement signal. A
             // trim deliberately visits both and would drown it.
             //
-            // min_retain IS NOW RESPECTED, by want_g and by span_atomic=false
-            // together. want_g has always been clamped to (committed - min_retain)
-            // /gran_; what defeated it was Tier B overshooting want_g by a whole
-            // vacant span, so a 128-granule budget could take 2,449. With the
-            // overshoot off at this consumer, the clamp is the bound it reads
-            // like. It is still checked per batch rather than per granule, so a
-            // peer's concurrent commit can move committed_bytes_ underneath the
-            // batch — a hint, not a ledger invariant.
         }
         if (victims.empty()) break;
         std::vector<std::pair<std::uintptr_t, CUmemGenericAllocationHandle>> t_ok;
@@ -2225,7 +2121,7 @@ VmmSpace::TrimReport VmmSpace::trim(std::size_t driver_free_now,
 
 VmmSpace::TrimReport VmmSpace::empty_cache() noexcept {
     // The whole pool plus every idle granule, same exclusions.
-    return trim(0, ~std::size_t(0) >> 1, 0);
+    return release_idle(~std::size_t(0) >> 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -2345,7 +2241,7 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner) {
     {
         std::lock_guard lock(mu_);
         if (abandoned()) return 0;
-        const auto ceiling = budget() - std::min(budget(), budget_squeeze());
+        const auto ceiling = budget();
         const auto external = external_bytes_.load(std::memory_order_relaxed);
         if (charge > ceiling || external > ceiling - charge) return 0;
         if (next_external_id_ == UINT64_MAX)
@@ -2359,7 +2255,7 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner) {
     // stay protected. No driver-free snapshot sets or changes this charge.
     auto deficit = [&]() {
         std::lock_guard lock(mu_);
-        const auto ceiling = budget() - std::min(budget(), budget_squeeze());
+        const auto ceiling = budget();
         const auto held = committed_bytes_ + pool_.size() * gran_ + in_flight_bytes_
             + harvest_inflight_.load(std::memory_order_relaxed)
             + external_bytes_.load(std::memory_order_relaxed) + failed_release_bytes_;
@@ -2367,7 +2263,7 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner) {
     };
     try {
         auto need = deficit();
-        if (need) (void)trim(0, need, 0);
+        if (need) (void)release_idle(need);
         need = deficit();
         if (need && g_reclaim_hook && !t_in_reclaim && !capture_gate_up()) {
             t_in_reclaim = true;
@@ -2375,7 +2271,7 @@ std::uint64_t VmmSpace::claim_external(std::size_t bytes, std::string owner) {
             catch (...) { t_in_reclaim = false; throw; }
             t_in_reclaim = false;
             need = deficit();
-            if (need) (void)trim(0, need, 0);
+            if (need) (void)release_idle(need);
         }
         if (!abandoned() && deficit() == 0) return id;
     } catch (...) {
@@ -2436,9 +2332,7 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.va_live_peak    = va_live_peak_;
     st.committed_peak  = committed_peak_;
     st.reserved_peak   = reserved_peak_;
-    st.budget_squeeze  = squeeze_.load(std::memory_order_relaxed);
     st.phys_granted_hw = phys_granted_hw_.load(std::memory_order_relaxed);
-    st.last_shortfall_ms = last_attack_ms_.load(std::memory_order_relaxed);
     st.driver_va_calls = va_calls_.load(std::memory_order_relaxed);
     st.allocs           = allocs_.load(std::memory_order_relaxed);
     st.allocs_zero_call = allocs_zero_call_.load(std::memory_order_relaxed);

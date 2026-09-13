@@ -253,13 +253,6 @@ std::string lane_activity_snapshot(int device);
 // dies with the hint machinery.
 inline constexpr std::size_t kDriverFenceFloor = 128ull << 20;
 
-// The bounded rescue quantum for out-of-arena driver consumers (NVENC
-// session class ~512 MiB — the encoder valve's measured threshold; cuBLAS/
-// cuDNN workspace class sits below it). Used by the OOM backstop, the video
-// reclaim ladder, and the NVENC valve when they ask yield_to_driver for
-// room. Same policy-constant class as kDriverFenceFloor above.
-inline constexpr std::size_t kDriverRescueBytes = 512ull << 20;
-
 // Max-dims SDXL hires single-stage cost. OWNER RULE: a 12 GiB card MUST be able
 // to place max-dimension hires jobs. Hoisted here from a function-local in
 // cuda_allocator.cpp so the BOOT check and the RUNTIME check use one number
@@ -1194,24 +1187,6 @@ public:
     [[nodiscard]] VmmSpace::Stats space_stats() const noexcept {
         return space_.stats();
     }
-    // Trim engine (WORKING_PLAN 2.6): called from the ~5 s watchdog cycle
-    // with a fresh cudaMemGetInfo reading, never per-allocation — and only
-    // under driver-fence pressure (free < kDriverFenceFloor), so this is
-    // NOT a periodic fence-lift liveness path (audit r4 LOW: the old claim
-    // here overstated it). Liveness needs none: every consumer that a
-    // standing fence could block sweeps on entry (allocate rung 0,
-    // reap_free_slots, settle_pending/settle_wait, yield_to_driver, and
-    // this trim), so a fired fence lifts at the first moment anything
-    // wants the bytes; on a genuinely idle card it simply stays armed —
-    // bounded state, one guard per span base, events out of the pool.
-    // The sweep below is still FIRST so this trim can reclaim what earlier
-    // vacates' events already allow.
-    VmmSpace::TrimReport trim_space(std::size_t driver_free_now,
-                                    std::size_t driver_free_target,
-                                    std::size_t min_retain) noexcept {
-        sweep_slot_fences();
-        return space_.trim(driver_free_now, driver_free_target, min_retain);
-    }
     // emptyCache contract (2.9.f): settle what events allow, reap free
     // slots, then release pooled handles and decommit idle granules.
     VmmSpace::TrimReport empty_cache() noexcept;
@@ -1227,21 +1202,6 @@ public:
     // ring carve sites — is the whole of the pin machinery in service.
     // resetPeakStats passthrough.
     void reset_space_peaks() noexcept { space_.reset_peaks(); }
-    // Fence reconciliation (2.2.e): the watchdog posts the measured foreign
-    // pressure each cycle; the space's ledger yields that much budget.
-    void set_budget_squeeze(std::size_t b) noexcept {
-        space_.set_budget_squeeze(b);
-    }
-    // CHEAP READ — one relaxed atomic load, NO LOCK, no scan. Use this rather
-    // than space_stats().budget_squeeze anywhere the squeeze is the only field
-    // wanted: VmmSpace::stats() takes mu_ (the hot allocation lock) and walks
-    // both granules_ (~12-16k entries on a 24-32 GiB card) and the VA free
-    // list. planner_discounted_ceiling() was paying that on every placement
-    // decision for this one number, and this codebase has already taken a
-    // production outage from O(N) work under a dispatch-path lock.
-    [[nodiscard]] std::size_t budget_squeeze() const noexcept {
-        return space_.budget_squeeze();
-    }
     [[nodiscard]] std::size_t external_allocation_size(std::size_t bytes) const {
         const auto quantum = space_.granule();
         if (!quantum || bytes > SIZE_MAX - (quantum - 1))
@@ -1257,13 +1217,6 @@ public:
     [[nodiscard]] std::vector<VmmSpace::ExternalAllocation> external_allocations() const {
         return space_.external_allocations();
     }
-    // Bounded idle->driver rescue (see VmmSpace::yield_to_driver). Fence
-    // sweep first, same liveness reasoning as trim_space.
-    std::size_t yield_to_driver(std::size_t bytes) noexcept {
-        sweep_slot_fences();
-        return space_.yield_to_driver(bytes);
-    }
-
     // VACATE-FENCE SWEEP (host-async, never blocks): query the fence events
     // recorded at slot vacate and lift the space-side guard for every span
     // whose events have all fired. Bounded work — a cudaEventQuery per

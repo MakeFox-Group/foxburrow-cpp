@@ -230,18 +230,9 @@ void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested
     // fixed one is honest where a config knob would imply it still gates.
     constexpr std::size_t kReserveBytes = 512ULL << 20;
     Gpu& card = Gpus::instance().card(device_.index());
-    const bool reg = card.has_residency();
-    // The arena's own free figure, not a cudaMemGetInfo poll. It is exact --
-    // every byte counted is one we handed out -- so the fallback poll below only
-    // runs on a card we are not the allocator for.
-    std::size_t free_b = 0;
-    if (reg && card.available_bytes() != SIZE_MAX) {
-        free_b = card.available_bytes();
-    } else {
-        std::size_t total_b = 0;
-        c10::cuda::CUDAGuard g(device_);
-        cudaMemGetInfo(&free_b, &total_b);
-    }
+    if (!card.has_residency())
+        throw std::logic_error("block prefetch requires a managed GPU memory ledger");
+    const std::size_t free_b = card.available_bytes();
     const std::size_t headroom = (free_b > kReserveBytes) ? (free_b - kReserveBytes) : 0;
 
     // Operator's requested upper bound. 0 = no ceiling (let formula pick freely).

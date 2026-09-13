@@ -239,54 +239,6 @@ public:
     void seal_boot_budget(std::size_t measured_capacity);
     [[nodiscard]] std::size_t granule() const noexcept { return gran_; }
 
-    // FENCE RECONCILIATION (WORKING_PLAN 2.2.e). The watchdog measures the
-    // foreign set's growth beyond the boot model each ~5 s cycle and posts
-    // it here; the commit ledger enforces budget - squeeze so the space
-    // stops re-committing into memory a foreign consumer now holds. Posted
-    // fresh every cycle — it relaxes when the foreign set shrinks, unlike
-    // the deleted persisted ratchets. Clamped to budget/4 so a wild
-    // measurement cannot starve the card (the maltose ratchet lesson).
-    //
-    // THE DECAY NOW REACHES ZERO. A LEARNED FLOOR used to clamp it, and it is
-    // deleted — six iterations, six production failure modes, and by the last
-    // one it had stopped being a learner at all. Two measurements retire it:
-    //
-    //  1. ITS INPUT IS NOT A QUANTITY OF BYTES. gpu.cpp fed it the AIMD
-    //     squeeze, which is built only by squeeze_ + 128 MiB per failed
-    //     commit, rate-limited to one attack per 250 ms. Its magnitude
-    //     therefore measures how LONG a shortfall episode lasted, not how many
-    //     bytes are missing — 5.5 s of any episode saturates it at the
-    //     budget_/4 SHAPE constant. And its arming gate (a shortfall within
-    //     the last tick) ANTI-CORRELATES with genuine refusals: maltose dev=5
-    //     armed it 2305 times with ZERO refusals and carried the fleet's
-    //     highest floor, while dev=1 armed it 15 times against 449 real
-    //     refusals and carried the lowest.
-    //
-    //  2. ITS OUTPUT HAD DEGENERATED INTO A CONSTANT. floor_cap() was
-    //     max(budget_ - phys_granted_hw_, 512 MiB), and phys_granted_hw_
-    //     reaches budget_ in the first MINUTE of a boot: glucose 2026-08-29
-    //     read `granted 31054MiB` of a 31058 MiB budget 57 s after carve, so
-    //     `measured` was 4 MiB and the cap read exactly 512 MiB on every
-    //     sample of the boot thereafter. Two hundred lines of stamps,
-    //     streaks, quiescence gates, 10-minute halvings and a CAS high water
-    //     were computing kOutOfArenaReserve. That is a guessed constant with
-    //     scar tissue around it, and the no-guessed-constants rule rejects it.
-    //
-    // What is REAL and is NOT deleted: a permanent ~400-650 MiB per-boot
-    // deficit per card, from this process's lazy first-use context growth
-    // (cubins, cuDNN plans, per-thread cuBLAS scratch). The floor was a broken
-    // instrument that happened to land near it. It is covered instead by the
-    // driver-free rescue on the watchdog's fence branch (gpu.cpp), which is
-    // sized from a shortfall the tick just MEASURED — see the comment there,
-    // and re-source that call site in the same commit as any change here or
-    // the process loses its only proactive give-back.
-    void set_budget_squeeze(std::size_t bytes) noexcept {
-        squeeze_.store(std::min(bytes, budget_ / 4), std::memory_order_relaxed);
-    }
-    [[nodiscard]] std::size_t budget_squeeze() const noexcept {
-        return squeeze_.load(std::memory_order_relaxed);
-    }
-
     // Driver allocations share this physical budget even when their API
     // cannot consume a VMM address. The charge precedes the driver call and
     // survives until the caller proves deallocation or cancels an unused claim.
@@ -380,7 +332,7 @@ public:
     // registers a guard over the span's granules IN THE SAME mu_ HOLD that
     // drops their refs, so there is no instant at which they are harvestable
     // unfenced. While the guard is FENCED, every harvest consumer (the alloc
-    // rungs, trim, yield_to_driver — all route through harvest_idle_locked_)
+    // allocation and idle release — all route through harvest_idle_locked_)
     // skips those granules, exactly the way pending frees are skipped: a
     // still-enqueued kernel on a lane stream may be reading these bytes, and
     // a cuMemUnmap under it is an invalid access that kills the whole CUDA
@@ -481,21 +433,10 @@ public:
         std::size_t granules_unmapped = 0;  // ref==0 idle granules decommitted
         std::size_t bytes_unmapped   = 0;
     };
-    // Release physical memory back to the driver until it has
-    // `driver_free_target` bytes free, given the caller's fresh
-    // cudaMemGetInfo reading. POOLED handles first (free to give back), then
-    // ref==0 unpinned granules — selection is harvest_idle_locked_'s, NOT an
-    // LRU: lifetime-first (all of workspace before any of durable), then
-    // gap-first + cold-tail-positional within a band (distance from the
-    // frontier ASCENDING; gr.lru only tiebreaks equal offsets in different
-    // chunks — dormant on a 1-chunk fleet), vacant spans last and stop-at-ask.
-    // A freshly-idled frontier-tail granule therefore goes FIRST; age does
-    // not protect it. min_retain: never trim below this many committed bytes
-    // (the committed-demand high-water guard).
-    // Driver calls run outside the mutex. No-op while the capture gate is up.
-    TrimReport trim(std::size_t driver_free_now,
-                    std::size_t driver_free_target,
-                    std::size_t min_retain) noexcept;
+    // Release at most the requested rounded physical capacity: pooled handles
+    // first, then completed idle backing. No driver-memory snapshot or retained
+    // floor supplies policy. Active uses and incomplete fences remain owned.
+    TrimReport release_idle(std::size_t bytes) noexcept;
 
     // emptyCache contract (WORKING_PLAN 2.9.f): release every POOLED handle
     // and decommit every ref==0 unpinned granule, honouring the exclusion
@@ -630,9 +571,7 @@ public:
         std::size_t va_live_peak      = 0;   // high-water of va_live
         std::size_t committed_peak    = 0;   // high-water of committed
         std::size_t reserved_peak     = 0;   // high-water of committed + pool_held
-        std::size_t budget_squeeze    = 0;   // live fence-reconciliation term
         std::size_t phys_granted_hw   = 0;   // most physical the driver has served
-        std::int64_t last_shortfall_ms = 0;  // steady-clock ms of last driver attack
         std::size_t pool_held         = 0;   // POOLED (created, unmapped) handle bytes
         std::size_t in_flight         = 0;   // COMMITTING right now
         // Physical handles claimed by a harvest, awaiting unmap/disposition.
@@ -688,29 +627,13 @@ public:
         // selecting victims once their pending fences cover the target.
         // This is not immediate allocation capacity.
         [[nodiscard]] std::size_t available_after_fences() const noexcept {
-            const auto effective = budget - std::min(budget, budget_squeeze);
+            const auto effective = budget;
             const auto held = committed + pool_held + in_flight + harvest_inflight + external + failed_release;
             return pool_held + committed_idle + (effective > held ? effective - held : 0);
         }
         bool        va_alarm          = false;  // >= 80 percent of reservation consumed
     };
     [[nodiscard]] Stats stats() const noexcept;
-
-    // TARGETED IDLE->DRIVER YIELD (the 2026-08-27 audit's verdict). The
-    // old full emptyCache sweeps were the process's only converter of idle
-    // arena granules into driver-free bytes — crude (they decommitted
-    // EVERYTHING, causing the sweep<->remap driver-lock storms), but load-
-    // bearing for every out-of-arena consumer: NVENC sessions, cuBLAS/cuDNN
-    // internal cudaMallocs, first-use cubin loads, foreign processes.
-    // Removing them without a replacement starves all of those (10 confirmed
-    // HIGH findings). This is the bounded replacement: decommit ONLY enough
-    // idle granules (pins/quarantine/refs excluded — harvest's rules; the
-    // selection is lifetime-first + cold-tail-positional, NOT an LRU — see
-    // trim()'s note) to
-    // yield `bytes` back to the driver, on THIS device only. Ignores the
-    // periodic trim's high-water retention by design — this is demand-driven
-    // rescue, not housekeeping. Returns bytes actually yielded.
-    std::size_t yield_to_driver(std::size_t bytes) noexcept;
 
     // resetPeakStats support: collapse the high-water marks to current.
     void reset_peaks() noexcept;
@@ -1196,14 +1119,6 @@ private:
     // Updated at exactly ONE site (Phase C, under mu_) because that is the only
     // transition that can RAISE the sum; the proof is written at that site.
     std::size_t   reserved_peak_   = 0;
-    std::atomic<std::size_t> squeeze_{0};   // fence reconciliation (2.2.e)
-    std::atomic<std::int64_t> last_attack_ms_{0};      // AIMD attack rate limit (per device)
-    // Yield-raise limiter, SEPARATE from last_attack_ms_ (r-w1 SQ-1/SQ-3):
-    // the watchdog's standing-reserve floor arms on last_attack_ms_ (a real
-    // MemCreate shortfall); a yield-driven squeeze raise must be paced but
-    // must NOT masquerade as an attack, or every yield arms the flat
-    // reserve on cards that never refused a MemCreate.
-    std::atomic<std::int64_t> last_yield_ms_{0};
     static std::int64_t steady_ms_() noexcept {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())

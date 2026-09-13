@@ -965,14 +965,8 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         // design had this property by construction; this rule restores it.
         if (lru_base != 0) {
             const auto sst = space_.stats();
-            // GUARDED, like every sibling (:639, :2079, :2740, :2769). Dormant
-            // only because set_budget_squeeze clamps the squeeze to budget_/4;
-            // it is one clamp change away from wrapping, and a wrapped eff is
-            // ~SIZE_MAX, which makes this test always false — refill-in-place
-            // silently stops and the ~10k-driver-calls-per-model-switch regime
-            // it exists to prevent comes back with no log line to say so.
-            const std::size_t eff = sst.budget > sst.budget_squeeze
-                                        ? sst.budget - sst.budget_squeeze : 0;
+            const auto unavailable = sst.external + sst.failed_release;
+            const auto eff = sst.budget - std::min(sst.budget, unavailable);
             // + in_flight: same undercount the watchdog's identity/drift
             // sites fixed — a peer's mid-commit is driver-held NOW, and
             // pretending otherwise picks a fresh carve that the space's
@@ -3829,11 +3823,6 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
     // NOT band-scoped — the ceiling is a fungible-byte question against the
     // one shared physical budget (admissible_bytes() carries the argument;
     // contiguity, the one non-fungible term, lives in max_contiguous_bytes).
-    // NOT space_.stats() — that takes the space's hot lock and walks the
-    // granule map, and this sits on the placement path (can_ever_fit is
-    // called per candidate per decision; the 2026-08-26 outage note above
-    // forbids stats() here by name). budget_squeeze() is one relaxed atomic.
-    const std::size_t sq = space_.budget_squeeze();
     std::lock_guard<std::mutex> lk(mu_);
     // The CEILING — "could this card ever run the job, once idle" — so it
     // subtracts POLICY pins only. Stage pins are transient waits, not
@@ -3843,7 +3832,7 @@ std::size_t Arena::max_admissible_bytes() const noexcept {
     for (const auto& sl : slots_)
         if (sl.occupied() && sl.policy_pins() > 0) immovable += sl.capacity();
     const auto budget = space_.budget();
-    const auto cap = budget - std::min(budget, sq);
+    const auto cap = budget;
     const auto external = space_.external_bytes() + space_.failed_release_bytes();
     const auto available = cap - std::min(cap, external);
     return available > immovable ? available - immovable : 0;

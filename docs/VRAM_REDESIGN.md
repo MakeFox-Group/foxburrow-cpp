@@ -93,9 +93,20 @@ fails the owning stage while keeping its resources charged.
 This entire batch is UNBUILT and UNTESTED. Remaining integration includes
 consuming external charges from their owning stage envelopes (currently the
 ceiling can count them twice), deferred external frees during concurrent graph
-capture, removal of driver-snapshot watchdog policy, full library workspace
-ownership and exact resource alternatives. No real workload has run on this
+capture, full library workspace ownership and exact resource alternatives. No real workload has run on this
 source and the failed 60/278 baseline remains the acceptance evidence.
+
+The watchdog now collects driver memory telemetry without trimming, changing
+capacity, or ratcheting a reserve. The mutable budget-squeeze counter and its
+public controls are removed. Physical idle release takes an explicit requested
+byte count and excludes active/fenced/quarantined owners; it no longer accepts
+driver-free thresholds or an independent retention floor. Encoder startup and
+runner recovery no longer guess a 512 MiB driver-free target. NVENC failures
+preserve their actual status rather than reclassifying unsupported-device
+errors as memory shortages. Upscaling and block-prefetch budgeting require the
+managed ledger, with no runtime driver-free fallback. The obsolete driver-yield
+entry points are removed. This checkpoint remains UNBUILT and UNTESTED;
+codec-owned allocations and library workspace planning remain incomplete.
 
 Still required: exact per-stage component/workspace declarations, resource-plan
 choice for streaming/tiling, accounting for persistent intermediates and external

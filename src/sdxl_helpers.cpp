@@ -544,9 +544,7 @@ torch::Tensor sdxl_vae_decode_to_image(
 // Responsibilities:
 //   • Cross-device transfer of the RGB image to whatever card the
 //     caller's UpscalerAuxFinder picked (aux_dev may be {} = local).
-//   • Per-card activation budget (local: mgr.available_for_activations,
-//     aux: cudaMemGetInfo × 0.85 — we don't manage the aux card's
-//     SDXLPipeline from here).
+//   • Per-card activation budget from the managed physical ledger.
 //   • Upscaler resolution via global_upscaler_cache().get_slot — slot
 //     ownership keeps the RRDBNet weights warm across calls; tiling
 //     rules come from the model's own properties.
@@ -610,23 +608,16 @@ EsrganResult sdxl_esrgan_upscale(
     // here is what picked tile=1024 on a card with 11.7 GiB resident and
     // hard-OOM'd on a 534 MiB alloc.
     Gpu& esrgan_card = Gpus::instance().card(esrgan_dev.index());
-    const bool esrgan_ledger = esrgan_card.has_residency();
-    std::size_t esrgan_budget;
-    if (esrgan_ledger && esrgan_card.available_bytes() != SIZE_MAX) {
-        esrgan_budget = esrgan_card.available_bytes();
-    } else {
-        c10::cuda::CUDAGuard g(esrgan_dev);
-        std::size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
-        esrgan_budget = static_cast<std::size_t>(double(free_b) * 0.85);
-    }
+    if (!esrgan_card.has_residency())
+        throw std::logic_error("SDXL upscaling requires a managed GPU memory ledger");
+    const std::size_t esrgan_budget = esrgan_card.available_bytes();
     const int up_tile_batch = std::max(1, tile_batch);
     // keep = the resident SDXL components on THIS card, so a backstop OOM evicts only
     // OTHER (stale) models and never the gen components this hires denoise still needs.
     // (esrgan_tiled_upscale adds the upscaler's own token.) SDXL reads its budget
     // directly and does NOT evict — that policy stays here, per-caller.
     std::unordered_set<TenantId> keep;
-    if (esrgan_ledger && esrgan_dev.is_cuda())
+    if (esrgan_dev.is_cuda())
         for (const auto& e : esrgan_card.residency_snapshot())
             if (e.family == "sdxl") keep.insert(e.token);
     auto up_res = esrgan_tiled_upscale(

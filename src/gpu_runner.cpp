@@ -1088,48 +1088,13 @@ void GpuRunner::loop() {
                         freed = 0;
                     }
                 }
-                // STOCK + BOUNDED YIELD on BOTH branches, never the full
-                // sweep. The full sweep here was the fleet-wide amplifier
-                // (3M driver calls/min, 19-32 s decodes, 2026-08-27) — but
-                // stock-only alone starves the DRIVER-side failures this
-                // backstop also catches (cuBLAS/cuDNN internal cudaMallocs,
-                // cubin loads, NVENC-init phrases in is_oom — audit findings
-                // C3/C4/C8). The teardown branch above frees ARENA room
-                // (retired tenants become idle granules) but hands the
-                // driver nothing, so a driver-side failure retried after
-                // teardown-only still hit the same wall (verify audit:
-                // "the quantum is never yielded on the failing path").
-                // Hoisted out of the else so the retry below is funded on
-                // every path; bounded, this card only.
+                // Return unused stock allocations before retrying. External
+                // allocations arrange their own ledger-backed physical space;
+                // a driver-free snapshot cannot authorize speculative eviction.
                 try {
                     fb::FbCudaAllocator::instance().emptyStockCache();
-                    // Yield ONLY when the driver is actually starved (r-w1
-                    // SQ-2, matching the other three yield sites): this is
-                    // the one path that runs because the ARENA is tight —
-                    // an unconditional yield here donated arena bytes (and,
-                    // now that yields raise the squeeze, taxed the ceiling)
-                    // for driver pressure that may not exist. Re-measure
-                    // after the flush; a roomy driver means the wall is
-                    // arena-side and the retry ladder owns it.
-                    // ON THIS LANE'S DEVICE (r-w1b B1): the runner thread's
-                    // ambient device is cuda:0 — reading it decided cuda:N's
-                    // yield with the wrong card's free count on every
-                    // multi-GPU host. And the ask is the DEFICIT, like the
-                    // other three rescue sites, not the full quantum.
-                    c10::cuda::CUDAGuard yg(static_cast<c10::DeviceIndex>(
-                        lane_.card().cuda_index()));
-                    std::size_t free_post = 0, tot_post = 0;
-                    if (cudaMemGetInfo(&free_post, &tot_post) != cudaSuccess) {
-                        free_post = 0;
-                        cudaGetLastError();
-                    }
-                    if (free_post < fb::kDriverRescueBytes)
-                        if (auto* ar = fb::FbCudaAllocator::instance().arena(
-                                lane_.card().cuda_index()))
-                            (void)ar->yield_to_driver(
-                                fb::kDriverRescueBytes - free_post);
                 } catch (const std::exception& te) {
-                    spdlog::error("[gpu-{}] OOM stock+yield drain failed: {}",
+                    spdlog::error("[gpu-{}] OOM stock drain failed: {}",
                                   lane_.index(), te.what());
                 }
                 // In-place retry after the hard-evict. Safe for atomic Jobs (their

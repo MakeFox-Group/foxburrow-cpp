@@ -479,7 +479,7 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  "fenced {} MiB) "
                  "pool={} MiB pending={} MiB servable_now={} MiB "
                  "admissible={} MiB vacant_backed={} MiB "
-                 "squeeze={} MiB driver_free={} MiB "
+                 "external={} MiB driver_free={} MiB "
                  // THE THREE GATE TERMS THIS LINE NEVER PRINTED, plus the
                  // two states that explain a refusal with room. in_flight /
                  // harvest_inflight / quarantined are terms of the very sum
@@ -513,7 +513,7 @@ c10::DataPtr wrap_serve(Arena* a, int dev, Lifetime lt, Span sp, size_t n) {
                  // D1-signature grep is only sound when both terms are
                  // sampled together.
                  admissible_now >> 20, st.vacant_backed >> 20,
-                 st.budget_squeeze >> 20,
+                 st.external >> 20,
                  fr >> 20,
                  st.in_flight >> 20, st.harvest_inflight >> 20,
                  st.quarantined >> 20, st.draining >> 20,

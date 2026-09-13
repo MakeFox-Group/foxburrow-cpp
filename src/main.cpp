@@ -273,7 +273,7 @@ int main(int argc, char** argv) {
                             // invited reading it as a card-wide figure on the
                             // one census line an operator watches.
                             "servable_ws={}MiB committed={}MiB (idle {}MiB) "
-                            "pool={}MiB squeeze={}MiB (granted {}MiB) "
+                            "pool={}MiB external={}MiB (granted {}MiB) "
                             "pending_free={}MiB "
                             // BAND CENSUS. dur/ws/gap are committed(idle) per
                             // band, and they SUM TO committed — the gap is a
@@ -374,7 +374,7 @@ int main(int argc, char** argv) {
                             (ss.bytes - prev_bytes[d]) >> 20,
                             a->max_contiguous_bytes() >> 20,
                             st.committed >> 20, st.committed_idle >> 20,
-                            st.pool_held >> 20, st.budget_squeeze >> 20,
+                            st.pool_held >> 20, st.external >> 20,
                             // granted = high water of physical the driver has
                             // served this space. TELEMETRY: it saturates within
                             // the first minute of a boot, so it is NOT a

@@ -26,10 +26,10 @@
 
 #include "foxburrow/video_encoder.hpp"
 
-#include <cuda_runtime.h>   // cudaMemGetInfo for the honest open-session diagnostic
+#include <cuda_runtime.h>
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] nvenc_max_sessions (INI, not env)
 #include "foxburrow/shared_module_guard.hpp"
-#include "foxburrow/cuda_allocator.hpp"   // bounded yield_to_driver at session open
+#include "foxburrow/cuda_allocator.hpp"
 
 #include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -452,41 +452,6 @@ private:
 class Encoder {
 public:
     Encoder(CUcontext ctx) {
-        // RELEASE VALVE. NVENC's session, DPB and bitstream buffers allocate
-        // from the DRIVER's free pool, not from any userspace allocator — and
-        // under a dense mixed load the stock fallback's cache hoards exactly
-        // that pool (measured: 12 MiB driver-free at session init on a card
-        // whose arena had 16 GiB available). When the pool is starved, hand
-        // stock's unused segments back to the driver before opening; the
-        // arena's carve is untouched.
-        {
-            // BOUNDED, THIS-DEVICE-ONLY. The full c10 emptyCache this valve
-            // used to call swept EVERY carved arena in the process; with
-            // lazy decommit keeping steady-state driver-free below 512 MiB,
-            // that meant an all-device sweep at essentially every session
-            // open — an encode-synchronized re-instance of the sweep<->remap
-            // driver-lock storm (2026-08-27 audit, findings C0/C5/C6/C7).
-            // yield_to_driver decommits only enough LRU idle granules on
-            // THIS card to fund the session, and emptyStockCache still
-            // returns the stock fallback's hoard.
-            std::size_t free_b = 0, total_b = 0;
-            int dev = -1;
-            if (cudaGetDevice(&dev) == cudaSuccess &&
-                cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                free_b < fb::kDriverRescueBytes) {
-                fb::FbCudaAllocator::instance().emptyStockCache();
-                std::size_t got = 0;
-                if (auto* ar = fb::FbCudaAllocator::instance().arena(dev))
-                    got = ar->yield_to_driver(fb::kDriverRescueBytes - free_b);
-                std::size_t after_b = 0;
-                (void)cudaMemGetInfo(&after_b, &total_b);
-                spdlog::info("nvenc: driver pool starved ({} MiB free) — "
-                             "yielded {} MiB from dev {} idle + stock, now "
-                             "{} MiB free",
-                             free_b >> 20, got >> 20, dev, after_b >> 20);
-            }
-        }
-
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS p{};
         p.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         p.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
@@ -494,56 +459,6 @@ public:
         p.apiVersion = NVENCAPI_VERSION;
 
         NVENCSTATUS st = nvenc_api().fn.nvEncOpenEncodeSessionEx(&p, &enc_);
-        if (st == NV_ENC_ERR_OUT_OF_MEMORY || st == NV_ENC_ERR_UNSUPPORTED_DEVICE) {
-            // BOTH codes mean "could not stand up a session here", and which one
-            // the driver picks is not a reliable signal about WHY.
-            //
-            //   OUT_OF_MEMORY (10)      - classically the per-system session cap.
-            //   UNSUPPORTED_DEVICE (2)  - reads like "this GPU cannot encode", and
-            //                             on a 5090 that is nonsense. Measured in
-            //                             production: one process, one session, one
-            //                             job slot, card at 30568/32607 MiB with the
-            //                             DiT+VAE still resident -- NVENC simply had
-            //                             no room for its own surfaces. Handling only
-            //                             code 10 sent this straight to the generic
-            //                             error path, so the bot showed a bare
-            //                             "NVENCSTATUS 2" and burned all 5 retries.
-            //
-            // Report BOTH candidate causes with the actual free VRAM, so the next
-            // person does not have to guess which one they are looking at.
-            std::size_t free_b = 0, total_b = 0;
-            // A failed query must not read as "0 MiB free" (capacity, torch-
-            // eligible) — a context sick enough to refuse cudaMemGetInfo is
-            // not a capacity problem a torch fixes. Cleared, like every
-            // other failed query in this tree, so the sticky error does not
-            // surface at an unrelated later check.
-            const bool mem_query_ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
-            if (!mem_query_ok) { free_b = total_b = 0; (void)cudaGetLastError(); }
-            spdlog::error("nvenc: OpenEncodeSessionEx failed ({}) with {:.0f} MiB free of {:.0f} MiB. "
-                          "This is a RESOURCE failure, not a capability one: either the card lacks room "
-                          "for the session's own surfaces (NVENC allocates OUTSIDE the torch caching "
-                          "allocator, so weights left resident from sampling are invisible to it), or the "
-                          "per-system concurrent session cap is reached.",
-                          static_cast<int>(st), free_b / (1024.0 * 1024.0), total_b / (1024.0 * 1024.0));
-            throw std::runtime_error(
-                "video_encoder: could not open an NVENC session (" + std::to_string(static_cast<int>(st))
-                + "): " + std::to_string(free_b >> 20) + " MiB free of "
-                + std::to_string(total_b >> 20) + " MiB — out of VRAM headroom for the encode session, "
-                  "or no free NVENC session on this system"
-                  // The class decides only whether the R2 torch may run; the
-                  // evict + emptyCache + yield backstop (the thing that actually
-                  // recovers NVENC surfaces) runs on both. Byte-gate when the
-                  // driver still holds a rescue quantum — a torch cannot free a
-                  // per-system NVENC session slot, and stripping residency for
-                  // one would destroy peers for nothing. Capacity only when the
-                  // driver is genuinely within that quantum of empty. Note the
-                  // file's own recorded incident (~2 GiB free, surfaces still
-                  // short) lands byte-gate: the backstop yields there; a torch
-                  // would not have helped it either. A failed query is
-                  // byte-gate: a sick context is not a capacity fault.
-                + ((!mem_query_ok || free_b >= fb::kDriverRescueBytes)
-                       ? " [fb-class=byte-gate]" : " [fb-class=capacity]"));
-        }
         nv_check(nullptr, st, "NvEncOpenEncodeSessionEx");
     }
     ~Encoder() {
@@ -1180,34 +1095,7 @@ VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
         init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
         init.encodeConfig = &cfg;
 
-        {
-            const NVENCSTATUS ist = api.fn.nvEncInitializeEncoder(enc, &init);
-            if (ist == NV_ENC_ERR_OUT_OF_MEMORY ||
-                ist == NV_ENC_ERR_UNSUPPORTED_DEVICE) {
-                // Same resource-failure pair the session OPEN handles, at the
-                // NEXT call: init allocates the encoder's internal surfaces
-                // (DPB, bitstream buffers) driver-side, and under pressure it
-                // fails with the same misleading UNSUPPORTED_DEVICE. Measured
-                // live during a dense prod-mix soak: open succeeded, init
-                // returned 2 with a garbage last-error string, and the generic
-                // path failed the job. Name it as what it is — out of memory
-                // in the foreign region — so the runner's OOM backstop
-                // (hard-evict + emptyCache, which returns stock-held segments
-                // to the DRIVER, exactly where NVENC allocates) retries it
-                // instead of burning the job.
-                std::size_t free_b = 0, total_b = 0;
-                (void)cudaMemGetInfo(&free_b, &total_b);
-                spdlog::error("nvenc: InitializeEncoder failed ({}) with {:.0f} MiB "
-                              "driver-free of {:.0f} MiB — encode surfaces did not fit "
-                              "the foreign region", static_cast<int>(ist),
-                              free_b / (1024.0 * 1024.0), total_b / (1024.0 * 1024.0));
-                throw std::runtime_error(
-                    "video_encoder: NvEncInitializeEncoder out of memory for encode "
-                    "surfaces (NVENCSTATUS " + std::to_string(static_cast<int>(ist)) +
-                    ", " + std::to_string(free_b >> 20) + " MiB driver-free)");
-            }
-            nv_check(enc, ist, "NvEncInitializeEncoder");
-        }
+        nv_check(enc, api.fn.nvEncInitializeEncoder(enc, &init), "NvEncInitializeEncoder");
         initialized = true;
 
         // Conversion and encoder I/O share this session stream. Each pending

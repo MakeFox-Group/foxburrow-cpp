@@ -434,7 +434,6 @@ public:
         auto req = params_copy_for(*gj);
         if (auto* disp = dispatcher_for_generate())
             disp->bake_loras_for(req, job_id());   // CPU resolve + host-bake; the job HOLDS the baked bag
-        set_state(StageState::Done);
     }
 };
 
@@ -463,7 +462,6 @@ public:
         auto req = params_copy_for(*gj);
         if (auto* disp = dispatcher_for_generate())
             disp->load_checkpoint_for(req, job_id());   // CPU resolve + disk read; the job HOLDS the clean bag
-        set_state(StageState::Done);
     }
 };
 
@@ -552,7 +550,6 @@ public:
             pipe->unload_clip_g();
             throw;
         }
-        set_state(StageState::Done);
     }
 private:
     int width_, height_;
@@ -656,7 +653,6 @@ public:
         bus.publish(id(), kSlotSdxlXFinal,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
                     g.device());
-        set_state(StageState::Done);
     }
 private:
     int width_, height_;
@@ -714,7 +710,6 @@ public:
         auto img = pipe->vae_decode_x_final(
             ctx->x_final, ctx->width, ctx->height, req);
         bus.publish(id(), out_slot_, tensor_from_image(img), g.device());
-        set_state(StageState::Done);
     }
 private:
     int out_slot_, width_, height_;
@@ -783,7 +778,6 @@ public:
         const std::size_t n = static_cast<std::size_t>(img.height) * img.width * 3;
         img.rgb.assign(c.data_ptr<std::uint8_t>(), c.data_ptr<std::uint8_t>() + n);
         bus.publish(id(), kSlotImageBytes, tensor_from_image(img), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -843,7 +837,6 @@ public:
         bus.publish(id(), kSlotImageBytes,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
                     g.device());
-        set_state(StageState::Done);
     }
 private:
     int width_, height_;
@@ -908,7 +901,6 @@ public:
         bus.publish(id(), kSlotImageBytes,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
                     g.device());
-        set_state(StageState::Done);
     }
 private:
     int width_, height_;
@@ -984,7 +976,6 @@ public:
         bus.publish(id(), kSlotImageBytes,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
                     g.device());
-        set_state(StageState::Done);
     }
 private:
     int width_, height_;
@@ -1021,10 +1012,9 @@ public:
         r.bytes = foxburrow::encode_png_rgb(
             img.width, img.height,
             std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-        WorkQueue::instance().on_job_complete(*gj, std::move(r));
+        set_job_result(std::move(r));
         // Release any cached per-job state from the four-stage chain.
         SdxlBaseContextRegistry::instance().release(gj->attempt_id());
-        set_state(StageState::Done);
     }
 };
 
@@ -1273,7 +1263,6 @@ public:
         auto text_hidden = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotTextHidden,
                     std::move(text_hidden), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1304,7 +1293,6 @@ public:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x = pipe->stage_init_latent(req);
         bus.publish(id(), kSlotInitLatent, std::move(x), g.device());
-        set_state(StageState::Done);
     }
 private:
     int width_, height_;
@@ -1353,7 +1341,6 @@ private:
         auto x_init      = take_or_cached(bus, 1, g.device());
         auto x_final = pipe->stage_dit_sample(req, text_hidden, x_init);
         bus.publish(id(), kSlotXFinal, std::move(x_final), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1389,7 +1376,6 @@ private:
         auto x_final = take_or_cached(bus, 0, g.device());
         auto img = pipe->stage_vae_decode(req, x_final);
         bus.publish(id(), kSlotImageFp32, std::move(img), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1422,8 +1408,7 @@ public:
         r.bytes = foxburrow::encode_png_rgb(
             img.width, img.height,
             std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-        WorkQueue::instance().on_job_complete(*gj, std::move(r));
-        set_state(StageState::Done);
+        set_job_result(std::move(r));
     }
 };
 
@@ -1511,7 +1496,6 @@ public:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto ctx = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotF2TextHidden, std::move(ctx), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1542,7 +1526,6 @@ public:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto noise = pipe->stage_init_latent(req);
         bus.publish(id(), kSlotF2InitNoise, std::move(noise), g.device());
-        set_state(StageState::Done);
     }
 private:
     int width_, height_;
@@ -1592,7 +1575,6 @@ private:
         auto noise    = take_or_cached(bus, 1, g.device());
         auto img_lat = pipe->stage_dit_sample(req, text_ctx, noise);
         bus.publish(id(), kSlotF2ImgLat, std::move(img_lat), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1628,7 +1610,6 @@ private:
         auto img_lat = take_or_cached(bus, 0, g.device());
         auto img_out = pipe->stage_vae_decode(req, img_lat);
         bus.publish(id(), kSlotF2ImageFp32, std::move(img_out), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1659,8 +1640,7 @@ public:
         r.bytes = foxburrow::encode_png_rgb(
             img.width, img.height,
             std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-        WorkQueue::instance().on_job_complete(*gj, std::move(r));
-        set_state(StageState::Done);
+        set_job_result(std::move(r));
     }
 };
 
@@ -1760,7 +1740,6 @@ public:
         bus.publish(id(), kSlotAnimaT5Neg, std::move(cond.t5_neg), g.device());
         bus.publish(id(), kSlotAnimaT5wPos, std::move(cond.t5w_pos), g.device());
         bus.publish(id(), kSlotAnimaT5wNeg, std::move(cond.t5w_neg), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1791,7 +1770,6 @@ public:
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotAnimaInit, pipe->stage_init_latent(req), g.device());
-        set_state(StageState::Done);
     }
 private:
     int width_, height_;
@@ -1852,7 +1830,6 @@ private:
         auto x_init  = take_or_cached(bus, 6, g.device());
         auto x_final = pipe->stage_dit_sample(req, cond, x_init);
         bus.publish(id(), kSlotAnimaXFinal, std::move(x_final), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1889,7 +1866,6 @@ private:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x_final = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaImage, pipe->stage_vae_decode(req, x_final), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1915,8 +1891,7 @@ public:
         r.bytes = foxburrow::encode_png_rgb(
             img.width, img.height,
             std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
-        WorkQueue::instance().on_job_complete(*gj, std::move(r));
-        set_state(StageState::Done);
+        set_job_result(std::move(r));
     }
 };
 
@@ -1941,7 +1916,6 @@ public:
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotAnimaBasePix, pipe->stage_decode_init_pixels(req), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -1975,7 +1949,6 @@ public:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto base = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaUpPix, pipe->stage_esrgan_upscale(req, base), g.device());
-        set_state(StageState::Done);
     }
 private:
     int hr_w_, hr_h_;
@@ -2009,7 +1982,6 @@ public:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto up = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_encode(req, up), g.device());
-        set_state(StageState::Done);
     }
 private:
     int hr_w_, hr_h_;
@@ -2079,7 +2051,6 @@ private:
         auto x_hr_init = take_or_cached(bus, 6, g.device());
         auto x_final = pipe->stage_dit_sample_hires(req, cond, x_hr_init);
         bus.publish(id(), kSlotAnimaXFinalHr, std::move(x_final), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -2105,7 +2076,6 @@ public:
         auto* pipe = ensure_anima_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotAnimaInit, pipe->stage_encode_init_only(req), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -2137,7 +2107,6 @@ public:
         pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x_base = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_init(req, x_base), g.device());
-        set_state(StageState::Done);
     }
 private:
     int hr_w_, hr_h_;
@@ -2431,7 +2400,6 @@ public:
             pipe->stage_keep(), /*churn_floor=*/0,
             foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_gemma"}));
         bus.publish(id(), kSlotLtxCtx, pipe->stage_text_encode(req), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -2478,7 +2446,6 @@ public:
                 g.cuda_index(), {"ltx_connector", "ltx_audio_connector"}));
         auto ctx = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxCtx, pipe->stage_connect(req, ctx), g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -2520,7 +2487,6 @@ public:
             pipe->stage_keep(), /*churn_floor=*/0,
             foxburrow::ltx_sacrificial_for_stage(g.cuda_index(), {"ltx_tae"}));
         bus.publish(id(), kSlotLtxCond, pipe->stage_image_encode(req, geo_), g.device());
-        set_state(StageState::Done);
     }
 private:
     foxburrow::LtxPipeline::Geometry geo_;
@@ -2631,7 +2597,6 @@ public:
         auto cond = has_cond_ ? take_or_cached(bus, 1, g.device()) : torch::Tensor();
         bus.publish(id(), kSlotLtxLatent,
                     pipe->stage_dit_sample(req, geo_, ctx, cond), g.device());
-        set_state(StageState::Done);
     }
 private:
     foxburrow::LtxPipeline::Geometry geo_;
@@ -2708,7 +2673,6 @@ public:
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxClip,
                     pipe->stage_vae_decode(req, geo_, latent), g.device());
-        set_state(StageState::Done);
     }
 private:
     foxburrow::LtxPipeline::Geometry geo_;
@@ -2784,8 +2748,7 @@ public:
         JobResult r;
         r.content_type = "video/mp4";
         r.bytes = pipe->stage_encode_video(req, geo_, clip);
-        WorkQueue::instance().on_job_complete(*gj, std::move(r));
-        set_state(StageState::Done);
+        set_job_result(std::move(r));
     }
 private:
     foxburrow::LtxPipeline::Geometry geo_;
@@ -2927,7 +2890,6 @@ public:
         auto out = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotH3States, out.states, g.device());
         bus.publish(id(), kSlotH3Tags,   out.tags,   g.device());
-        set_state(StageState::Done);
     }
 };
 
@@ -2964,7 +2926,6 @@ public:
             g.device(), "h3", "image_encode", expected_vram_cost(g),
             pipe->stage_keep(), /*churn_floor=*/0);
         bus.publish(id(), kSlotH3Cond, pipe->stage_image_encode(req, geo_), g.device());
-        set_state(StageState::Done);
     }
 private:
     foxburrow::MinimaxH3Pipeline::Geometry geo_;
@@ -3112,7 +3073,6 @@ public:
         auto out = pipe->stage_dit_sample(req, geo_, states, tags, cond);
         bus.publish(id(), kSlotH3Video, out.video, g.device());
         bus.publish(id(), kSlotH3Audio, out.audio, g.device());
-        set_state(StageState::Done);
     }
 private:
     foxburrow::MinimaxH3Pipeline::Geometry geo_;
@@ -3165,7 +3125,6 @@ public:
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotH3Clip,
                     pipe->stage_vae_decode(req, geo_, latent), g.device());
-        set_state(StageState::Done);
     }
 private:
     foxburrow::MinimaxH3Pipeline::Geometry geo_;
@@ -3207,7 +3166,6 @@ public:
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotH3Wave,
                     pipe->stage_audio_decode(req, geo_, latent), g.device());
-        set_state(StageState::Done);
     }
 private:
     foxburrow::MinimaxH3Pipeline::Geometry geo_;
@@ -3274,8 +3232,7 @@ public:
         JobResult r;
         r.content_type = "video/mp4";
         r.bytes = pipe->stage_encode_video(req, geo_, clip, wave);
-        WorkQueue::instance().on_job_complete(*gj, std::move(r));
-        set_state(StageState::Done);
+        set_job_result(std::move(r));
     }
 private:
     foxburrow::MinimaxH3Pipeline::Geometry geo_;

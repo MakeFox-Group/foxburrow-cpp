@@ -37,6 +37,8 @@
 #include <vector>
 
 namespace foxburrow {
+
+struct JobResult;
 class StageBus;   // forward (defined in stage.hpp)
 }
 
@@ -190,11 +192,12 @@ public:
     std::string error_message() const;
     void        set_error(std::string msg);
 
-    // Execute. Implementations read inputs from `bus`, run the op on
-    // `g`, publish outputs to `bus`. On success, must call set_state
-    // (Done); on failure, set_error + set_state(Failed). The scheduler
-    // does NOT catch exceptions thrown from run — subclasses must
-    // wrap.
+    // Prepare outputs and return; the executor verifies completion before
+    // WorkQueue commits Done and promotes consumers. Throw on failure.
+    // Finalizers defer their payload here rather than publishing job success.
+    void set_job_result(JobResult result);
+    std::unique_ptr<JobResult> take_job_result();
+
     virtual void run(Lane& lane, foxburrow::StageBus& bus) = 0;
 
     // ── Per-stage OOM retry ───────────────────────────────────────────────────
@@ -275,6 +278,8 @@ protected:
     torch::Tensor take_or_cached(foxburrow::StageBus& bus, int input_idx, torch::Device dev);
 
 private:
+    // Written and consumed by this stage's executor only.
+    std::unique_ptr<JobResult> job_result_;
     StageId         id_;
     JobId           job_id_;
     OpTag           op_tag_;

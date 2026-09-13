@@ -307,12 +307,6 @@ std::shared_ptr<Job> WorkQueue::get_job_for_stage(const StageId& id) const {
     return current != jobs_.end() && current->second == owner ? owner : nullptr;
 }
 
-void WorkQueue::on_stage_job_complete(const StageId& id, JobResult result) {
-    // Retain the exact owner across the unlocked handoff. The completion door
-    // checks identity again under mu_, including replacement in this window.
-    if (auto owner = get_job_for_stage(id)) on_job_complete(*owner, std::move(result));
-}
-
 std::vector<std::shared_ptr<Job>> WorkQueue::list_jobs(
     std::optional<JobState> state_filter,
     std::optional<JobKind>  kind_filter) const
@@ -452,6 +446,8 @@ void WorkQueue::on_job_started(const Job& expected_attempt, int gpu_index) {
 void WorkQueue::on_stage_complete(const StageId& id) {
     std::vector<std::pair<StageId, JobId>> newly_ready;
     JobId done_job_id;
+    std::shared_ptr<Job> completed_owner;
+    std::unique_ptr<JobResult> result;
     {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
@@ -459,22 +455,15 @@ void WorkQueue::on_stage_complete(const StageId& id) {
         const auto owner = it->second.owner.lock();
         const auto current = jobs_.find(it->second.stage->job_id());
         if (!owner || current == jobs_.end() || current->second != owner) return;
-        // LATE-DONE DROP (reap/cancel resurrection fix): a runner that was still executing when
-        // reap_stalled (or cancel()/on_stage_failed's cascade) flipped this stage Cancelled/Failed —
-        // and failed its DAG — may STILL report this stage Done afterwards. Both the reaper and this
-        // completion path mutate stage state under mu_, so we observe the reaper's terminal flip here:
-        // if the stage was reaped to Cancelled/Failed, this Done is a stale write from a reaped runner.
-        // Drop it — re-stamping Done would flip the stage back out of terminal AND re-run the downstream
-        // readiness rescan, resurrecting a job the reaper already failed and (potentially) cleaned up.
-        // CRITICAL: do NOT no-op on Done. Self-finalizing stages — atomic upscale/bgremove/tag/caption AND
-        // the self-finalizing generate stages — set Done in run() BEFORE calling on_stage_complete, so they
-        // legitimately arrive here already-Done and MUST fall through to the rescan/completion below, or the
-        // job hangs forever. Only the reaped terminal states (Cancelled/Failed) are dropped.
+        // Only the executor calls this after its completion barrier. A late
+        // or repeated completion cannot reopen a terminal stage or job.
         const StageState cur = it->second.stage->state();
-        if (cur == StageState::Cancelled || cur == StageState::Failed) {
+        if (cur == StageState::Done || cur == StageState::Cancelled || cur == StageState::Failed) {
             return;
         }
-        it->second.stage->set_state(StageState::Done);
+        if (!it->second.stage->set_state(StageState::Done)) return;
+        result = it->second.stage->take_job_result();
+        completed_owner = owner;
         it->second.finished_at = std::chrono::steady_clock::now();   // watchdog liveness
         done_job_id = it->second.stage->job_id();
         for (const auto& decl : it->second.stage->outputs()) {
@@ -497,6 +486,7 @@ void WorkQueue::on_stage_complete(const StageId& id) {
             bus_->publish(StageReady{sid, jid});
         }
     }
+    if (result) on_job_complete(*completed_owner, std::move(*result));
 }
 
 bool WorkQueue::requeue_stage(const StageId& id) {

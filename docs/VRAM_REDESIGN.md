@@ -279,3 +279,24 @@ output is needed, including teardown and failure paths. No encoder change is
 included in this batch. Existing encoder surfaces also allocate outside the
 arena with cuMemAllocPitch; session-internal storage remains another external
 consumer. These are separate from proof of the BLAS failure cause.
+
+
+## Completion publication follow-up (unbuilt)
+
+Further review found the stage body could mark itself Done and publish a final
+job result before the runner's GPU completion check, which lived only in a
+noexcept destructor. Stage bodies now prepare outputs and optionally retain a
+final JobResult; WorkQueue commits success and promotes consumers only after
+the executor's throwing stream barrier. The runner marks failed completion for
+quarantine and keeps destructor cleanup from swallowing it into a success.
+Removed the immediate stage-job-completion entry point and all body-owned Done
+stamps. Failed attempts no longer feed the planner's completed-stage watermark.
+
+Replaced source-extraction lifetime tests and inert queue fixtures with a
+linked `job_lifetime_check` target using the actual Job, Stage, WorkQueue and
+SchedulerDriver implementations. Covers deferred results, dependency promotion,
+cancellation/failure before completion, old attempts, duplicate completion,
+result revisions, terminal races and shutdown ownership. Test settings are in
+`tests/job_lifetime.ini`; environment overrides are removed. This source batch
+has not yet built or run. The ongoing mixed workload still executes 97b1e66;
+its results must not be attributed to these later source changes.

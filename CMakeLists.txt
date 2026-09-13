@@ -789,3 +789,6 @@ install(DIRECTORY DESTINATION logs)
 # which is exactly how the first version shipped a syntax error that aborted
 # the entire install.
 install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/fb_post_install.cmake")
+
+add_executable(job_lifetime_check EXCLUDE_FROM_ALL tests/job_lifetime_test.cpp)
+target_link_libraries(job_lifetime_check PRIVATE foxburrow_core Threads::Threads)

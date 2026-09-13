@@ -368,8 +368,7 @@ public:
         JobResult r;
         r.content_type = "application/json";
         r.bytes.assign(body.begin(), body.end());
-        WorkQueue::instance().on_stage_job_complete(id(), std::move(r));
-        set_state(StageState::Done);
+        set_job_result(std::move(r));
     }
 private:
     std::vector<std::uint8_t> image_;
@@ -395,8 +394,7 @@ public:
         JobResult r;
         r.content_type = "image/png";
         r.bytes = std::move(png);
-        WorkQueue::instance().on_stage_job_complete(id(), std::move(r));
-        set_state(StageState::Done);
+        set_job_result(std::move(r));
     }
 private:
     std::vector<std::uint8_t> image_;
@@ -425,8 +423,7 @@ public:
         JobResult r;
         r.content_type = "image/png";
         r.bytes        = std::move(result.png);
-        WorkQueue::instance().on_stage_job_complete(id(), std::move(r));
-        set_state(StageState::Done);
+        set_job_result(std::move(r));
     }
 private:
     std::vector<std::uint8_t> image_;

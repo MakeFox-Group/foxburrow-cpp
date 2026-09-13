@@ -1,6 +1,20 @@
+#include "foxburrow/job.hpp"
+#include "foxburrow/stage.hpp"
+#include "foxburrow/stage_bus.hpp"
+#include "foxburrow/work_queue.hpp"
+#include "foxburrow/owned_tasks.hpp"
+#include "foxburrow/scheduler_driver.hpp"
+#include <boost/property_tree/ini_parser.hpp>
+#include <barrier>
+#include <future>
+#include <iostream>
+
 using namespace foxburrow;
 using namespace std::chrono_literals;
 
+void check(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
 class ProbeJob final : public Job {
 public:
     explicit ProbeJob(std::string id) : Job(std::move(id), JobKind::Tag, SchedulingClass::Tag) {}
@@ -8,165 +22,126 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     bool decomposes() const override { return false; }
 };
-
-int main() {
-    // A blocked old runner resumes after cancellation and an actual submit of
-    // a replacement. Its successful and failed callbacks must both be ignored.
-    EventBus events;
-    WorkQueue queue;
-    queue.bus_ = &events;
-    auto old = std::make_shared<ProbeJob>("reused");
-    queue.submit(old);
-    std::barrier barrier(2);
-    std::thread runner([&] {
-        barrier.arrive_and_wait();
-        barrier.arrive_and_wait();
-        queue.on_job_complete(*old, JobResult{{1, 2, 3}, "image/png"});
-        queue.on_job_failed(*old, "old failure");
-    });
-    barrier.arrive_and_wait();
-    old->set_state(JobState::Cancelled);
-    auto replacement = std::make_shared<ProbeJob>("reused");
-    queue.submit(replacement);
-    assert(replacement->attempt_id() != old->attempt_id());
-    barrier.arrive_and_wait();
-    runner.join();
-    assert(queue.jobs_.at("reused") == replacement);
-    assert(replacement->state() == JobState::Queued);
-    assert(replacement->result().bytes.empty());
-    assert(replacement->error_message().empty());
-    assert(events.done.empty() && events.failed.empty());
-
-    // An old stage must not resolve the replacement even before its new DAG
-    // is admitted. The stage completion helper repeats identity validation.
-    queue.stages_["reused#0"] = {std::make_shared<Stage>(), old};
-    assert(!queue.get_job_for_stage("reused#0"));
-    queue.on_stage_job_complete("reused#0", JobResult{{4}, "image/png"});
-    assert(replacement->state() == JobState::Queued);
-    queue.stages_["reused~1#0"] = {std::make_shared<Stage>(), replacement};
-    assert(queue.get_job_for_stage("reused~1#0") == replacement);
-    queue.on_stage_job_complete("reused~1#0", JobResult{{5}, "image/png"});
-    assert(replacement->state() == JobState::Done);
-    assert(events.done == std::vector<std::uint64_t>{replacement->attempt_id()});
-
-    // Result versions survive delayed/repeated acknowledgements across ID
-    // reuse. A live job's bytes also cannot be released before completion.
-    auto first_result = replacement->result();
-    assert(first_result.revision != 0);
-    assert(!queue.release_result("reused", 0));
-    assert(queue.release_result("reused", first_result.revision));
-    assert(!queue.release_result("reused", first_result.revision));
-    auto retry = std::make_shared<ProbeJob>("reused");
-    queue.submit(retry);
-    retry->set_result(JobResult{{9, 8}, "image/png", first_result.revision});
-    auto live_result = retry->result();
-    assert(live_result.revision != first_result.revision);
-    assert(!queue.release_result("reused", live_result.revision));
-    queue.on_job_complete(*retry, retry->result());
-    const auto new_result = retry->result();
-    assert(new_result.revision != live_result.revision);
-    assert(!queue.release_result("reused", first_result.revision));
-    assert(!queue.release_result("reused", live_result.revision));
-    assert(retry->result().bytes == new_result.bytes);
-    assert(queue.release_result("reused", new_result.revision));
-    assert(retry->result_meta().content_type == "image/png");
-    assert(events.released.back() == retry->attempt_id());
-
-    // Competing terminal writers and reaper-like readers use the actual Job
-    // methods. The winning timestamp never changes after terminal publication.
-    for (int i = 0; i < 300; ++i) {
-        ProbeJob job("state");
-        job.set_state(JobState::Running);
-        auto hold = std::make_shared<int>(1);
-        job.add_hold(hold);
-        assert(hold.use_count() == 2);
-        std::barrier start(4);
-        std::atomic<bool> writers_done{false};
-        std::thread done([&] { start.arrive_and_wait(); job.set_state(JobState::Done); });
-        std::thread cancel([&] { start.arrive_and_wait(); job.set_state(JobState::Cancelled); });
-        std::thread fail([&] { start.arrive_and_wait(); job.set_state(JobState::Failed); });
-        std::thread reader([&] {
-            while (!writers_done.load()) {
-                auto state = job.state();
-                auto t = job.timings();
-                if (state == JobState::Done || state == JobState::Failed || state == JobState::Cancelled)
-                    assert(t.completed_at >= t.started_at && t.completed_at.time_since_epoch().count() != 0);
-            }
-        });
-        start.arrive_and_wait();
-        done.join(); cancel.join(); fail.join();
-        writers_done.store(true); reader.join();
-        const auto completed = job.timings().completed_at;
-        assert(hold.use_count() == 1);
-        assert(!job.set_state(JobState::Running));
-        job.set_state(JobState::Done);
-        job.set_state(JobState::Failed);
-        job.set_state(JobState::Cancelled);
-        assert(job.timings().completed_at == completed);
-        job.add_hold(hold);
-        assert(hold.use_count() == 1);
+class ProbeStage final : public Stage {
+public:
+    explicit ProbeStage(const JobId& job, bool dependent = false)
+        : Stage(job, "completion_probe", SchedulingClass::Tag, {}) {
+        if (dependent) declare_after({0, 0, {}});
     }
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    void run(Lane&, StageBus&) override {}
+};
 
-    // Destruction must remain blocked until a held preparation task has
-    // finished every access to its owner's storage. No timeout permits escape.
-    std::promise<void> started, release, joining;
-    auto released = release.get_future().share();
-    std::atomic<bool> touched{false};
-    auto tasks = std::make_unique<OwnedTasks>();
-    tasks->start([&] { started.set_value(); released.wait(); touched.store(true); });
-    started.get_future().wait();
-    auto destroy = std::async(std::launch::async, [&] {
-        joining.set_value();
-        tasks.reset();
-    });
-    joining.get_future().wait();
-    assert(destroy.wait_for(100ms) == std::future_status::timeout);
-    assert(!touched.load());
-    release.set_value();
-    destroy.get();
-    assert(touched.load());
+int main(int argc, char** argv) {
+    if (argc != 3 || std::string(argv[1]) != "--config") return 2;
+    try {
+        boost::property_tree::ptree config;
+        boost::property_tree::read_ini(argv[2], config);
+        const auto hold = std::chrono::milliseconds(config.get<int>("lifetime.hold_ms"));
+        const int rounds = config.get<int>("lifetime.rounds");
+        check(hold.count() > 0 && rounds > 0, "test configuration must be positive");
+        auto& queue = WorkQueue::instance();
+        queue.set_accepting(true);
+        auto old = std::make_shared<ProbeJob>("reused");
+        queue.submit(old);
+        auto old_stage = std::make_shared<ProbeStage>(old->id());
+        check(queue.admit_stage_dag(*old, {old_stage}), "old DAG admitted");
+        old_stage->set_job_result(JobResult{{1}, "image/png"});
+        queue.cancel(old->id());
+        auto replacement = std::make_shared<ProbeJob>(old->id());
+        queue.submit(replacement);
+        queue.on_stage_complete(old_stage->id());
+        queue.on_job_complete(*old, JobResult{{2}, "image/png"});
+        queue.on_job_failed(*old, "late old error");
+        check(queue.get_job_for_stage(old_stage->id()) == nullptr, "old stage cannot resolve replacement");
+        check(replacement->state() == JobState::Queued && replacement->result().bytes.empty(),
+              "old completion cannot mutate replacement");
 
-    // Exercise the actual driver stop implementation, including a preparation
-    // held beyond the retired 30-second timeout when the slow probe is enabled.
-    std::promise<void> prep_started, prep_release, stop_started;
-    auto prep_ready = prep_release.get_future().share();
-    auto driver = std::make_unique<SchedulerDriver>();
-    driver->runners_.push_back(7);
-    auto* held_driver = driver.get();
-    driver->prep_tasks_.start([&] {
-        prep_started.set_value();
-        prep_ready.wait();
-        assert(held_driver->runners_.at(0) == 7);
-        held_driver->wake();
-    });
-    prep_started.get_future().wait();
-    auto driver_destroy = std::async(std::launch::async, [&] {
-        stop_started.set_value();
-        driver.reset();
-    });
-    stop_started.get_future().wait();
-    const char* hold_env = std::getenv("FOXBURROW_LIFETIME_HOLD_MS");
-    const auto hold_ms = std::chrono::milliseconds(hold_env ? std::stoll(hold_env) : 100);
-    assert(driver_destroy.wait_for(hold_ms) == std::future_status::timeout);
-    prep_release.set_value();
-    driver_destroy.get();
+        auto first = std::make_shared<ProbeStage>(replacement->id());
+        auto final = std::make_shared<ProbeStage>(replacement->id(), true);
+        check(queue.admit_stage_dag(*replacement, {first, final}), "replacement DAG admitted");
+        first->set_state(StageState::Running);
+        check(final->state() == StageState::Pending, "consumer waits for committed producer");
+        queue.on_stage_complete(first->id());
+        check(final->state() == StageState::Ready, "producer completion releases consumer");
+        final->set_state(StageState::Running);
+        final->set_job_result(JobResult{{5}, "image/png"});
+        check(final->state() == StageState::Running && replacement->result().bytes.empty(),
+              "prepared payload does not publish premature success");
+        queue.on_stage_complete(final->id());
+        check(final->state() == StageState::Done && replacement->state() == JobState::Done,
+              "completion commits final stage and payload");
+        const auto result = replacement->result();
+        check(result.bytes == std::vector<std::uint8_t>{5}, "deferred result delivered");
+        queue.on_stage_complete(final->id());
+        check(replacement->result().revision == result.revision, "duplicate completion cannot replace result");
+        check(!queue.release_result(replacement->id(), 0), "zero revision refused");
+        check(queue.release_result(replacement->id(), result.revision), "exact result acknowledgement releases payload");
+        check(!queue.release_result(replacement->id(), result.revision), "repeated acknowledgement refused");
 
-    // A granted warm keeps the driver alive; stopping closes admission and
-    // waits for the original permit even after an external lookup is cleared.
-    SchedulerDriver warming;
-    assert(warming.try_begin_warm(true));
-    auto stop_warming = std::async(std::launch::async, [&] { warming.stop(); });
-    while (!warming.stop_.load()) std::this_thread::yield();
-    assert(!warming.try_begin_warm(true));
-    assert(stop_warming.wait_for(100ms) == std::future_status::timeout);
-    warming.end_warm();
-    stop_warming.get();
-    assert(warming.warm_in_flight_ == 0);
+        auto cancelled = std::make_shared<ProbeJob>("cancel-before-barrier");
+        queue.submit(cancelled);
+        auto cancelled_stage = std::make_shared<ProbeStage>(cancelled->id());
+        check(queue.admit_stage_dag(*cancelled, {cancelled_stage}), "cancellation DAG admitted");
+        cancelled_stage->set_state(StageState::Running);
+        cancelled_stage->set_job_result(JobResult{{7}, "image/png"});
+        queue.cancel(cancelled->id());
+        queue.on_stage_complete(cancelled_stage->id());
+        check(cancelled->state() == JobState::Cancelled && cancelled->result().bytes.empty(),
+              "cancellation before completion suppresses prepared result");
 
-    // Rapid completions repeatedly exercise the finished-thread reap path.
-    OwnedTasks repeated;
-    std::atomic<int> completed{0};
-    for (int i = 0; i < 100; ++i) repeated.start([&] { ++completed; });
-    repeated.join();
-    assert(completed == 100);
+        auto failed = std::make_shared<ProbeJob>("failed-barrier");
+        queue.submit(failed);
+        auto failed_stage = std::make_shared<ProbeStage>(failed->id());
+        check(queue.admit_stage_dag(*failed, {failed_stage}), "failure DAG admitted");
+        failed_stage->set_state(StageState::Running);
+        failed_stage->set_job_result(JobResult{{8}, "image/png"});
+        queue.on_stage_failed(failed_stage->id(), "producer completion failed");
+        queue.on_stage_complete(failed_stage->id());
+        check(failed->state() == JobState::Failed && failed->result().bytes.empty(),
+              "failed completion suppresses prepared result");
+
+        for (int index = 0; index < rounds; ++index) {
+            ProbeJob job("terminal-race");
+            job.set_state(JobState::Running);
+            auto held = std::make_shared<int>(1);
+            job.add_hold(held);
+            std::barrier start(4);
+            std::thread done([&] { start.arrive_and_wait(); job.set_state(JobState::Done); });
+            std::thread cancel([&] { start.arrive_and_wait(); job.set_state(JobState::Cancelled); });
+            std::thread fail([&] { start.arrive_and_wait(); job.set_state(JobState::Failed); });
+            start.arrive_and_wait();
+            done.join(); cancel.join(); fail.join();
+            const auto stamp = job.timings().completed_at;
+            check(held.use_count() == 1, "terminal transition releases holds");
+            check(!job.set_state(JobState::Running), "terminal job cannot restart");
+            job.set_state(JobState::Done);
+            check(job.timings().completed_at == stamp, "terminal timestamp remains stable");
+        }
+        std::promise<void> started, release;
+        auto ready = release.get_future().share();
+        auto tasks = std::make_unique<OwnedTasks>();
+        tasks->start([&] { started.set_value(); ready.wait(); });
+        started.get_future().wait();
+        auto destroying = std::async(std::launch::async, [&] { tasks.reset(); });
+        const bool waited = destroying.wait_for(hold) == std::future_status::timeout;
+        release.set_value();
+        destroying.get();
+        check(waited, "owned task destruction waits for completion");
+        EventBus events;
+        StageBus bus;
+        SchedulerDriver driver(events, bus);
+        check(driver.try_begin_warm(true), "warm permit granted");
+        auto stopping = std::async(std::launch::async, [&] { driver.stop(); });
+        const bool warm_waited = stopping.wait_for(hold) == std::future_status::timeout;
+        driver.end_warm();
+        stopping.get();
+        check(warm_waited, "driver shutdown waits for a granted warm");
+        check(!driver.try_begin_warm(true), "shutdown closes warm admission");
+        std::cout << "job lifetime checks: PASS\n";
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
 }

@@ -155,7 +155,6 @@ public:
     // Job; reusable public IDs alone cannot authorize an asynchronous write.
     void on_job_complete(const Job& expected_attempt, JobResult result);
     void on_job_failed(const Job& expected_attempt, std::string error);
-    void on_stage_job_complete(const StageId& id, JobResult result);
 
     // Bot/REST acknowledges receipt of the result body. The daemon
     // frees `result.bytes` immediately (metadata stays for metadata_ttl

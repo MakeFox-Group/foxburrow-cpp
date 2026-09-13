@@ -533,219 +533,78 @@ void GpuRunner::loop() {
                 struct TraceBracket {
                     int dev;
                     std::uint32_t lane;
-                    // Carried so the watermark can be ATTRIBUTED. A peak with
-                    // no family is only a number; the gate needs to know whose
-                    // working set it measured.
                     std::string family;
                     std::size_t pixels;
+                    c10::cuda::CUDAStream stream;
+                    bool completed = false;
                     TraceBracket(int d, std::uint32_t l, const std::string& tag,
                                  std::string fam, std::size_t px)
-                        : dev(d), lane(l), family(std::move(fam)), pixels(px) {
+                        : dev(d), lane(l), family(std::move(fam)), pixels(px),
+                          stream(c10::cuda::getCurrentCUDAStream(d)) {
                         fb::set_lane(l);
-                        // NEW STAGE => the transient band was reset, so every
-                        // device tensor cached across calls is now pointing at
-                        // bytes the arena may have given to someone else. See
-                        // fb::stage_epoch.
                         fb::bump_stage_epoch();
-                        // Start this stage's weight attribution empty. Same
-                        // thread as the pins it will collect and the read in
-                        // the destructor -- see stage_attrib_reset.
                         foxburrow::stage_attrib_reset();
-                        // Record what this lane is running, so a NaN on ANOTHER
-                        // lane can name it. See fb::set_lane_activity.
                         fb::set_lane_activity(d, l, tag);
                         fb::Tracer::instance().stage_begin(d, l, tag);
                     }
-                    ~TraceBracket() { try {
-                        // The stage watermark comes from the ARENA's own
-                        // lane-transient accounting now (transients only —
-                        // the shadow's lane watermark counted whole-model
-                        // weight loads against the loading lane, which is
-                        // the documented ws-profile contamination). Peak
-                        // resets at drain_lane, i.e. the same boundary.
-                        std::pair<std::size_t, std::size_t> wm{0, 0};
-                        if (auto* a =
-                                fb::FbCudaAllocator::instance().arena(dev))
-                            wm = a->lane_watermark(lane);
-                        const auto slive = wm.first;
-                        const auto speak = wm.second;
-                        foxburrow::StageProfiler::instance().stash_carve_peak(
-                            dev, lane, speak);
-                        // THE MEASURED WORKING SET. Both figures are the
-                        // lane's LOGICAL transient counters (frees count the
-                        // moment they are issued, not when they settle), so
-                        // `speak - slive` is the concurrent workspace this
-                        // stage actually needed — not its allocation
-                        // turnover under settle latency, which is what the
-                        // physical counters measure and what inflated the
-                        // sdxl ws p95 to 16.5 GiB and refused every
-                        // second distinct model per card. Fed to the planner
-                        // rather than through the journal: the journal is
-                        // disabled when [dirs] profiles is unset, and a gate
-                        // that silently reverts to a hardcoded constant when
-                        // logging is off is exactly the failure mode being
-                        // removed here.
-                        foxburrow::planner_note_stage_watermark(
-                            dev, family.c_str(), nullptr, pixels, slive, speak,
-                            foxburrow::stage_attrib_bytes());
-                        fb::set_lane_activity(dev, lane, "idle");
-                        fb::Tracer::instance().stage_end(dev, lane);
-                        // Info, not debug: the A/B evidence must land in the
-                        // default log the soak reads, or step c's gate can
-                        // never accumulate. One short line per stage — the
-                        // fb-trace line above is already per-stage.
-                        spdlog::info("[shadow-peak] dev={} lane={} "
-                                     "live={}MiB peak={}MiB",
-                                     dev, lane, slive >> 20, speak >> 20);
-                        // SYNCHRONISE BEFORE RECLAIMING. The drain below decides
-                        // what is dead from CPU-side liveness -- refcounts --
-                        // and a refcount says nothing about whether the GPU has
-                        // finished with the bytes. A stage's kernels are still
-                        // in flight when its last C++ handle goes out of scope,
-                        // so reclaiming here handed live-on-device memory to the
-                        // next stage, which wrote its own activations over work
-                        // that had not landed yet.
-                        //
-                        // Z-Image is where it showed: the DiT sample logs a
-                        // healthy x_final (std 0.80, no NaN), the block stack is
-                        // clean across 288 probes, the arena never hands out
-                        // overlapping spans -- and the very next stage reads that
-                        // same latent as all-NaN. It is a Heisenbug by nature:
-                        // adding a probe that calls .item<>() between the two
-                        // stages inserts a sync and the frame comes out correct.
-                        //
-                        // One sync per stage boundary, ON THE LANE'S OWN STREAM
-                        // -- which is what this comment always said and what the
-                        // code did NOT do.
-                        //
-                        // torch::cuda::synchronize(dev) waits for EVERY stream on
-                        // the card. At one lane per device that is the same
-                        // thing. At four it means a stage cannot finish until
-                        // every OTHER lane's in-flight work finishes too, and
-                        // the tail sets the pace for all of them.
-                        //
-                        // MEASURED in production: sdxl_denoise_base "done in
-                        // 119051ms" on a card where that stage's own work is
-                        // ~2700ms, sitting behind a 186-second LTX dit_sample on
-                        // another lane. Users saw 7-12s of GPU time bill out as
-                        // minutes of wall clock, on a burrow that was not
-                        // overloaded -- it was serialised by its own barrier.
-                        //
-                        // The invariant here is narrow and it is per-lane: THIS
-                        // lane's kernels must have landed before the drain below
-                        // resets THIS lane's transient band. Other lanes own
-                        // other bands and are none of our business.
-                        //
-                        // component_model.hpp already learned this ("CURRENT
-                        // STREAM, NOT THE DEVICE" -- a 15x H2D gap that was peer
-                        // waiting, not bandwidth). The runner never did.
-                        // NEVER THROW FROM THIS DESTRUCTOR. It runs while the
-                        // stage's own exception is unwinding, and on a
-                        // sticky-faulted context cudaStreamSynchronize returns
-                        // that fault again: C10_CUDA_CHECK turned it into a
-                        // throw from a noexcept destructor, i.e.
-                        // __cxa_call_terminate for the whole daemon
-                        // (foxburrowd.crash.log block at :27458 —
-                        // AcceleratorError "illegal memory access",
-                        // GpuRunner::loop+0x12df, sdxl_denoise_base in flight;
-                        // ZERO "fault — taking GPU offline" lines fleet-wide
-                        // in 3 days because the process died first). Raw
-                        // runtime calls, rc logged; cudaGetLastError cannot
-                        // clear a sticky error and is not expected to. The
-                        // arena's vacate fences keep the drain below correct
-                        // when the sync is skipped. The libtorch DataPtr
-                        // deleters reachable from Stage::clear_input_cache
-                        // are the other noexcept free class (round-9 R9-2,
-                        // fixed at StageBus::take).
-                        if (dev >= 0) {
-                            int prev = -1;
-                            if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; (void)cudaGetLastError(); }
-                            if (cudaSetDevice(dev) == cudaSuccess) {
-                                const cudaError_t rc = cudaStreamSynchronize(
-                                    at::cuda::getCurrentCUDAStream(dev).stream());
-                                if (rc != cudaSuccess) {
-                                    (void)cudaGetLastError();
-                                    spdlog::error("[gpu] dev={} lane={} stage-boundary stream "
-                                                  "sync failed ({}) — context dying; boundary "
-                                                  "teardown continues without it",
-                                                  dev, lane, cudaGetErrorName(rc));
+                    void complete() {
+                        auto* arena = fb::FbCudaAllocator::instance().arena(dev);
+                        if (arena && arena->failed_completion())
+                            throw std::runtime_error("fb: device memory is poisoned (dying context): producer completion failed");
+                        try {
+                            stream.synchronize();
+                        } catch (...) {
+                            if (arena) arena->mark_completion_failed();
+                            foxburrow::poison_device(dev);
+                            throw;
+                        }
+                        completed = true;
+                    }
+                    ~TraceBracket() {
+                        // On success the throwing barrier has already passed.
+                        // On unwind retain the original exception and quarantine
+                        // unknown completion; never publish success from here.
+                        if (!completed) {
+                            try { complete(); }
+                            catch (...) {
+                                try { spdlog::error("[gpu] dev={} lane={} completion failed during stage unwind", dev, lane); }
+                                catch (...) {}
+                            }
+                        }
+                        try {
+                            auto* arena = fb::FbCudaAllocator::instance().arena(dev);
+                            const auto watermark = arena ? arena->lane_watermark(lane)
+                                : std::pair<std::size_t, std::size_t>{0, 0};
+                            const auto [live, peak] = watermark;
+                            foxburrow::StageProfiler::instance().stash_carve_peak(dev, lane, peak);
+                            // Failed attempts cannot teach admission that a
+                            // partial forward is a complete working set.
+                            if (completed && std::uncaught_exceptions() == 0)
+                                foxburrow::planner_note_stage_watermark(
+                                    dev, family.c_str(), nullptr, pixels, live, peak,
+                                    foxburrow::stage_attrib_bytes());
+                            fb::set_lane_activity(dev, lane, "idle");
+                            fb::Tracer::instance().stage_end(dev, lane);
+                            spdlog::info("[shadow-peak] dev={} lane={} live={}MiB peak={}MiB", dev, lane, live >> 20, peak >> 20);
+                            if (arena) {
+                                if (foxburrow::runtime_tuning().block_probe) {
+                                    const auto stats = arena->stream_stats();
+                                    spdlog::info("[fb-stream] dev={} attempted={} recorded={} deferred={} immediate={} pending={} MiB",
+                                                 dev, stats.attempted, stats.recorded, stats.deferred,
+                                                 stats.immediate, arena->pending_free_bytes() >> 20);
                                 }
-                            } else {
-                                const cudaError_t rc = cudaGetLastError();
-                                spdlog::error("[gpu] dev={} lane={} stage-boundary "
-                                              "cudaSetDevice failed ({}) — boundary sync "
-                                              "SKIPPED; context dying",
-                                              dev, lane, cudaGetErrorName(rc));
+                                // Accounting only: drain_lane frees no storage.
+                                const auto residual = arena->drain_lane(lane);
+                                if (residual.residual_bytes > (16ull << 20))
+                                    spdlog::warn("[fb-band] dev={} lane={} retains {} MiB in {} blocks at stage boundary (peak {} MiB)",
+                                                 dev, lane, residual.residual_bytes >> 20,
+                                                 residual.residual_blocks, residual.peak_bytes >> 20);
                             }
-                            if (prev >= 0 && prev != dev && cudaSetDevice(prev) != cudaSuccess)
-                                (void)cudaGetLastError();
+                        } catch (...) {
+                            try { spdlog::error("[gpu] dev={} lane={} stage accounting cleanup failed", dev, lane); }
+                            catch (...) {}
                         }
-                        // The lane's stage boundary. READ THE drain_lane NOTE
-                        // BELOW BEFORE REASONING ABOUT THIS SITE — a comment
-                        // here used to claim the transient band "ceases to
-                        // exist and is re-created, so whatever interior holes a
-                        // stage left cannot outlive it". That was true of the
-                        // pre-VMM banded arena and false since; the correcting
-                        // note ten lines down was added when it cost a NaN
-                        // investigation a whole refuted hypothesis, but the
-                        // wrong sentence above it was never deleted and a
-                        // reader hits it first. Deleted now.
-                        if (auto* a = fb::FbCudaAllocator::instance().arena(dev)) {
-                            if (foxburrow::runtime_tuning().block_probe) {
-                                const auto s = a->stream_stats();
-                                spdlog::info("[fb-stream] dev={} attempted={} recorded={} "
-                                             "deferred={} immediate={} pending={} MiB",
-                                             dev, s.attempted, s.recorded, s.deferred,
-                                             s.immediate, a->pending_free_bytes() >> 20);
-                            }
-                            const auto r = a->drain_lane(lane);
-                            // WHAT drain_lane ACTUALLY DOES: it walks lane_live_,
-                            // counts the lane's live blocks, and resets
-                            // lane_peak_. IT FREES NOTHING. The previous comment
-                            // here said it "keeps exactly those, reclaims
-                            // everything else, and pulls the bump cursor back" —
-                            // true of the pre-VMM banded arena, false since, and
-                            // it cost a NaN investigation on 2026-08-30 a whole
-                            // refuted hypothesis (that the 4.9 GiB UNet load was
-                            // overwriting a reclaimed conditioning tensor).
-                            // Blocks crossing this boundary die with their
-                            // DataPtr deleters, not here.
-                            //
-                            // So this line is a TRIPWIRE, not a reclaim: a large
-                            // residual means a stage left more live on the lane
-                            // than it should have. It does not mean anything was
-                            // freed, and a residual is not a leak by itself.
-                            constexpr std::size_t kResidualWarnBytes = 16ull << 20;
-                            if (r.residual_bytes > kResidualWarnBytes) {
-                                spdlog::warn("[fb-band] dev={} lane={} left {} MiB in "
-                                             "{} blocks at the stage boundary (peak {} MiB) "
-                                             "— something is Transient that should not be, "
-                                             "OR a requeued/parked stage retains its "
-                                             "take_or_cached inputs (expected under "
-                                             "universal retry — not a leak)",
-                                             dev, lane, r.residual_bytes >> 20,
-                                             r.residual_blocks, r.peak_bytes >> 20);
-                            }
-                        }
-                    } catch (const std::exception& e) {
-                        // Belt for everything else in this destructor
-                        // (arena watermark, profiler, planner, tracer,
-                        // drain_lane, spdlog): a throw here is a process
-                        // terminate, never a recoverable error. The log call
-                        // itself can throw (sink/format under memory pressure),
-                        // so it sits in its own net -- shared_module_guard's
-                        // fence_release does the same.
-                        try {
-                            spdlog::error("[gpu] dev={} lane={} stage-boundary teardown threw — "
-                                          "swallowed (a throw here is a process terminate): {}",
-                                          dev, lane, e.what());
-                        } catch (...) {}
-                    } catch (...) {
-                        try {
-                            spdlog::error("[gpu] dev={} lane={} stage-boundary teardown threw a "
-                                          "non-std exception — swallowed", dev, lane);
-                        } catch (...) {}
-                    } }
+                    }
                 } _fb_trace(lane_.card().device().index(),
                             static_cast<std::uint32_t>(lane_.split_slot()),
                             // Job id rides the lane's stage tag so anything
@@ -795,6 +654,7 @@ void GpuRunner::loop() {
 
                 try {
                     stage.run(lane_, bus_);
+                    _fb_trace.complete();
                 } catch (const foxburrow::CancelledSignal&) {
                     // RELEASE THE WORKSPACE, KEEP THE MODELS.
                     //
